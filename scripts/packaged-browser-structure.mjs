@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { promises as fs, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { isUtf8 } from 'node:buffer';
 import { applyStructureProfile, structureProfile } from './packaged-browser-structure-cold.mjs';
 
@@ -49,8 +50,31 @@ function canonicalPlan(modules) {
   return `{\n  "schemaVersion": 2,\n  "modules": [${blocks.join(',')}\n  ],\n  "dependencyCycles": []\n}\n`;
 }
 
-/** Test-only persisted revision written before server ownership; no workflow, compiler or model runs. */
-export async function seedStructure(root) {
+/**
+ * Publishes the seeded candidate's structure projection with the packaged application's own encoder
+ * (`web-structure-projection`, the trusted backfill path), before the measured JVM starts. The command holds
+ * the store's web ownership and exits; its output names the committed format and SHA-256.
+ */
+export function publishStructureProjection({ launcher, cwd, env, root, jobId, runId, timeoutMs = 300_000 }) {
+  const started = Date.now();
+  return new Promise((resolve, reject) => {
+    execFile(launcher, ['web-structure-projection', '--data-dir', root, '--job', jobId, '--run', runId],
+      { cwd, env, timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+        const match = /^structure-projection format=(\d+) sha256=([0-9a-f]{64})$/m.exec(stdout);
+        if (error || !match) {
+          reject(new Error(`Structure projection publication failed: ${error?.message ?? 'no commitment reported'}\n${String(stderr).slice(-4096)}`));
+          return;
+        }
+        resolve({ formatVersion: Number(match[1]), sha256: match[2], elapsedMs: Date.now() - started });
+      });
+  });
+}
+
+/**
+ * Test-only persisted revision written before server ownership; no workflow, compiler or model runs. With an
+ * [encoder], the projection is then published through the packaged application's own publication path.
+ */
+export async function seedStructure(root, encoder = null) {
   await fs.mkdir(root, { mode: 0o700 });
   const jobId = 'f'.repeat(32), runId = 'run_structure_scale', revisionId = 'revision_structure_scale';
   const directory = join(root, jobId);
@@ -126,8 +150,9 @@ export async function seedStructure(root) {
     await fs.mkdir(dirname(join(tree, path)), { recursive: true, mode: 0o700 });
     await fs.writeFile(join(tree, path), bytes, { flag: 'wx', mode: 0o600 });
   }
+  const projection = encoder ? await publishStructureProjection({ ...encoder, root, jobId, runId }) : null;
   return { jobId, runId, revisionId, functions: FUNCTIONS, modules: modules.length, modelBytes: Buffer.byteLength(model),
-    functionAddress, functionId, moduleId };
+    functionAddress, functionId, moduleId, projection };
 }
 
 const ROWS = `[...document.querySelectorAll('table[aria-label], table')].filter(table => table.querySelector('caption')?.textContent === 'Recovered functions')
