@@ -5291,6 +5291,90 @@ internal fun recordedRepairHistoryCapture(
     throw RepairHistorySnapshotRefusal()
 }
 
+/**
+ * Canonical facts about one fully accepted graph run, decoded from bytes the caller has already
+ * captured and authenticated. These are inputs to an attestation, never acceptance by themselves.
+ */
+internal class RepairRecordedAcceptanceFacts internal constructor(
+    val graphSha256: String,
+    val profileSha256: String,
+    val indexSha256: String,
+    val run: RepairRunState,
+    val head: ModuleRevisionNode,
+    val acceptedProof: RepairValidationProof,
+    /** The run's observation for [head], when one was recorded. */
+    val observation: RepairValidationObservation?,
+    sources: Collection<IndexedSource>,
+    sourceBlobs: Collection<RepairRecordedSourceBlob>,
+) {
+    /** Every indexed source installed at [head], sorted by path. */
+    val sources: List<IndexedSource> = Collections.unmodifiableList(sources.sortedBy { it.path })
+    /** The retained content-addressed copy of each source in [sources], in the same order. */
+    val sourceBlobs: List<RepairRecordedSourceBlob> = Collections.unmodifiableList(sourceBlobs.sortedBy { it.path })
+    val sourceRevisionSha256: String get() = revisionSha256(sources)
+}
+
+/** The graph's retained blob for one accepted source: `reports/repair-revisions/blobs/<blobSha256>`. */
+internal data class RepairRecordedSourceBlob(val path: String, val blobSha256: String, val bytes: Long) {
+    val relativePath: String get() = "reports/repair-revisions/blobs/$blobSha256"
+}
+
+/** The graph's own canonical source-revision digest, computed over independently observed sources. */
+internal fun installedRepairSourceRevisionSha256(sources: Collection<IndexedSource>): String = revisionSha256(sources)
+
+/**
+ * Pure decode for read-only acceptance attestation. It applies the same canonical admission as
+ * [recordedRepairHistoryCapture] but never opens a graph, takes its lock, recovers a pending attempt
+ * or touches the filesystem. A graph that would need a declared legacy origin, has a pending attempt
+ * or whose latest run did not fully accept its current head is refused.
+ */
+internal fun recordedRepairAcceptanceFacts(
+    graphPayload: ByteArray,
+    recoveryBindingPayload: ByteArray,
+): RepairRecordedAcceptanceFacts = try {
+    val budget = recordedRepairHistoryReadBudget(graphPayload)
+    require(graphPayload.size.toLong() <= revisionGraphReadLimit(budget))
+    require(recoveryBindingPayload.isNotEmpty() && recoveryBindingPayload.size.toLong() <= budget.maximumGraphBytes)
+    val graphBytes = graphPayload.copyOf()
+    val canonical = parseCanonicalGraph(graphBytes, "attested repair graph")
+    val state = canonical.state
+    require(state.budget == budget)
+    requireRevisionGraphAdmission(state, graphBytes.size.toLong(), canonical.nullNodeWire,
+        purpose = DeclaredOriginPurpose.LOCAL_RECORDED) { _ -> error("attestation reads no declared legacy origin") }
+    val binding = parseCanonicalRecoveryBinding(recoveryBindingPayload.copyOf())
+    validateRepairRunContract(state)
+    val rootPaths = validateRecordedGraphHeader(state, binding)
+    validateRecordedGraphBody(state, rootPaths)
+    validateRecordedAgentAssociations(state)
+    // The same terminal predicate the writer uses before it issues a publication commitment.
+    require(state.pending == null)
+    val run = state.runs.last()
+    require(run.status == RepairRunStatus.FULLY_ACCEPTED && run.acceptedHeadId != null &&
+        run.acceptedHeadId == state.fullyAcceptedHeadId && state.headId == run.acceptedHeadId)
+    val head = state.nodes.single { it.id == run.acceptedHeadId }
+    val observation = run.validationObservations.entries.singleOrNull {
+        it.invocation.runId == run.id && it.invocation.candidateRevisionId == head.id
+    }
+    val sources = revisionSourcesAt(state.nodes, head.id).values
+    require(revisionSha256(sources) == head.sourceRevisionSha256)
+    // The last delta of each path in the head's lineage names the blob that retains its bytes.
+    val byId = state.nodes.associateBy { it.id }
+    val lastDeltas = TreeMap<String, RevisionFileDelta>()
+    generateSequence(head) { node -> node.parentId?.let { byId.getValue(it) } }.take(state.nodes.size).toList()
+        .asReversed().forEach { node -> node.changes.forEach { lastDeltas[it.path] = it } }
+    val blobs = sources.map { source ->
+        val delta = lastDeltas.getValue(source.path)
+        require(delta.afterSha256 == source.sha256 && delta.afterBytes == source.bytes &&
+            delta.afterBlobSha256.matches(REPAIR_BLOB_DIGEST))
+        RepairRecordedSourceBlob(source.path, delta.afterBlobSha256, delta.afterBytes)
+    }
+    RepairRecordedAcceptanceFacts(sha256(graphBytes), state.profileSha256, state.indexSha256, run, head,
+        requireNotNull(state.acceptedProof), observation, sources, blobs)
+} catch (_: Exception) {
+    // Never retain a private parser message, source path, cause or suppressed exception.
+    throw RepairHistorySnapshotRefusal()
+}
+
 /** Compare only to these already semantically validated G1 bytes; not a standalone graph validator.
  * The reader must still complete all final declared/G2/B2 checks before publishing this diagnostic.
  */
