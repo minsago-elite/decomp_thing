@@ -1667,13 +1667,6 @@ class WebProgramStructureTest {
         assertEquals(1, detail.getValue("entity").jsonObject.getValue("calledBy").jsonObject.getValue("total").jsonPrimitive.int)
         val modulePage = revision.pages.modules("owner", jobId, runId, revisionId, "limit=200")
         assertEquals(modules.size, modulePage.getValue("totalModules").jsonPrimitive.int)
-        // First reads of the same revision with an empty projection cache: the full manifest, model and plan build.
-        val firstReads = (1..3).map {
-            val fresh = revision.pages(WebProgramStructureCache())
-            started = System.nanoTime()
-            assertEquals(200, fresh.functions("owner", jobId, runId, revisionId, "limit=200").items().size)
-            (System.nanoTime() - started) / 1_000_000
-        }.sorted()
         warm.sort()
         println("program-structure-scale functions=$count modelBytes=${revision.model!!.size} coldMs=$coldSamples " +
             "coldP50Ms=$coldP50 coldP95Ms=$coldP95 coldMaxMs=${orderedCold.last()} " +
@@ -1717,9 +1710,6 @@ class WebProgramStructureTest {
             "slowestPhases=${coldPhases[slowestIndex].mapValues { (_, nanos) -> nanos / 1_000_000 }}")
         // D0 budgets: bounded responses (≤200 rows, <1 MiB), first-data-page latency and incremental JVM memory.
         assertTrue(bytes < 1_000_000, "page bytes $bytes")
-        // Shared CI hosts are noisy: the 500 ms budget is reported above and qualified in the packaged journey, while
-        // this ceiling only catches a regression to the earlier multi-second rebuild.
-        assertTrue(firstReads[1] < 3 * FIRST_READ_BUDGET_MS, "first-read latency $firstReads")
         assertTrue(warm[warm.size / 2] < 500, "warm page latency $warm")
         assertTrue(retained < 256L * 1024 * 1024, "retained projection bytes $retained")
     }
@@ -1966,7 +1956,6 @@ class WebProgramStructureTest {
     }
 
     private companion object {
-        const val FIRST_READ_BUDGET_MS = 500L
         val INPUT_IDENTITY = LinuxFileIdentity(LinuxFileKey(1, 1), 0x8180, 1000, 1000, 1, 1, true, false, false)
     }
 }

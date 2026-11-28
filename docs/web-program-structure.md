@@ -405,11 +405,9 @@ both ways and requires identical neighborhoods, scorecards, comparisons, selecto
 population digests, record selection and cache charges. The reader joins planned modules to
 manifest files by path and records model columns without decoding text bodies. Captures stay
 serialized; the parsers check interruption cooperatively, and capture admission is released
-when the read returns. `WebProgramStructureTest` reports the median
-of three first reads with empty projection caches against the 500 ms budget and fails only above three times that
-budget, so noisy shared CI hosts catch a regression without flaking; on a host with load average about 15 they
-took 166–310 ms (previously 0.84–1.14 s), with warm page reads p50 1–2 ms, entity
-detail about 20 ms and a retained projection of about 45 MB.
+when the read returns. The first-read budget is the fresh-cache p95 gate above, qualified
+again in the packaged journey. On a host with load average about 15, warm page reads took
+p50 1–2 ms, entity detail about 20 ms, and a retained projection was about 45 MB.
 
 The packaged journey also opens a call neighborhood from function detail (tables
 158 ms, worker drawing 234 ms after the click), inspects a node by keyboard, reads a
