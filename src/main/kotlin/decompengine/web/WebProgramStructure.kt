@@ -59,6 +59,8 @@ internal class WebStructureTable(
     val calls: Array<Array<String>>,
     val referencedGlobals: Array<Array<String>>,
     val stringCounts: IntArray,
+    /** A stored default order, adopted only when it is exactly this table's address order. */
+    private val presetAddressOrder: IntArray? = null,
     /** Recorded identity to row; the model reader builds it while it checks identity uniqueness. */
     val index: Map<String, Int> = HashMap<String, Int>(ids.size * 2).also { map ->
         ids.forEachIndexed { i, id -> check(map.put(id, i) == null) { "Recorded entity ID is duplicated." } }
@@ -89,7 +91,19 @@ internal class WebStructureTable(
     private val addressOrder = Comparator<Int> { a, b -> compareAddress(a, b) }
     // Total orders with an identity tie-break, built on first use; canonical models are already address-ordered.
     val byAddress: IntArray by lazy {
-        if ((1 until ids.size).all { compareAddress(it - 1, it) < 0 }) IntArray(ids.size) { it } else order(addressOrder)
+        presetAddressOrder?.takeIf(::isAddressOrder)
+            ?: if ((1 until ids.size).all { compareAddress(it - 1, it) < 0 }) IntArray(ids.size) { it } else order(addressOrder)
+    }
+    private fun isAddressOrder(order: IntArray): Boolean {
+        if (order.size != ids.size) return false
+        val seen = BooleanArray(ids.size)
+        for (position in order.indices) {
+            val row = order[position]
+            if (row !in ids.indices || seen[row]) return false
+            seen[row] = true
+            if (position > 0 && compareAddress(order[position - 1], row) >= 0) return false
+        }
+        return true
     }
     val byName: IntArray by lazy {
         order(Comparator { a, b ->
@@ -355,17 +369,21 @@ internal fun interface WebStructureRecordReader {
 internal class WebStructureParse<T>(val value: T?, val outcome: WebStructureOutcome)
 
 /**
- * One declared evidence record as read from the store, with its computed digest and parse. [record] is null when the
- * record exceeded its byte bound. It is used only after [committed] matches it to the manifest entry that commits it.
+ * One declared evidence record as read from the store, with its computed digest and parse. Its record digest is null when
+ * the record exceeded its byte bound. It is used only after [committed] matches it to the manifest entry that commits it.
  */
-internal class WebStructureEvidence<T>(val record: StableRegularFile?, val computedSha256: String?, val parse: WebStructureParse<T>?) {
+internal class WebStructureEvidence<T>(private val recordSha256: String?, private val sizeBytes: Long, val computedSha256: String?,
+    val parse: WebStructureParse<T>?) {
+    constructor(record: StableRegularFile?, computedSha256: String?, parse: WebStructureParse<T>?) :
+        this(record?.sha256, record?.bytes?.size?.toLong() ?: 0L, computedSha256, parse)
+
     class Committed<T>(val sizeBytes: Long, val parse: WebStructureParse<T>)
 
     /** Null when over its bound; a record whose bytes differ from the committed digest is refused as a changed revision. */
     fun committed(entry: GeneratedFileEvidence): Committed<T>? {
-        if (record == null) return null
-        if (record.sha256 != entry.sha256 || computedSha256 != entry.sha256) revisionSourceChanged()
-        return Committed(record.bytes.size.toLong(), checkNotNull(parse))
+        if (recordSha256 == null) return null
+        if (recordSha256 != entry.sha256 || computedSha256 != entry.sha256) revisionSourceChanged()
+        return Committed(sizeBytes, checkNotNull(parse))
     }
 }
 
@@ -434,6 +452,35 @@ internal object WebProgramStructureBuilder {
     }
 
     /**
+     * The sequential canonical build. Each declared record is read through [readEvidence] only after the validated
+     * manifest commits it, on the calling thread; [readEvidence] returns null over its bound and refuses a record
+     * whose stable read differs from the committed digest. Nothing is read or parsed ahead of the manifest.
+     */
+    fun buildDiagnosed(
+        snapshot: WebRevisionSourceSnapshot,
+        profile: ReconstructionProfile,
+        manifest: SourceTreeManifest,
+        readEvidence: (GeneratedFileEvidence, Int) -> ByteArray?,
+        timing: ((String, Long) -> Unit)?,
+        retention: ((WebStructureRetention) -> Unit)?,
+    ): WebProgramStructureIndex {
+        fun <R> committed(declaration: String, maximum: Int, phase: String,
+            parse: (ByteArray) -> WebStructureParse<R>): () -> WebStructureEvidence<R> = {
+            val file = checkNotNull(evidenceFile(profile, manifest, declaration))
+            val bytes = readEvidence(file, maximum)
+            if (bytes == null) WebStructureEvidence(null, null, null)
+            else {
+                val started = System.nanoTime()
+                val parsed = try { parse(bytes) } finally { timing?.invoke(phase, System.nanoTime() - started) }
+                // readEvidence has already matched the stable read's digest to this manifest entry.
+                WebStructureEvidence(file.sha256, bytes.size.toLong(), file.sha256, parsed)
+            }
+        }
+        return build(snapshot, profile, manifest, committed("program-model-evidence", MAXIMUM_MODEL_BYTES, "parse-model", ::parseModel),
+            committed("module-plan-evidence", MAXIMUM_PLAN_BYTES, "parse-canonical-plan", ::parsePlan), timing, retention)
+    }
+
+    /**
      * Bind the parsed records to the manifest that commits them. The callbacks are invoked only for a record the
      * manifest commits; each returns the bytes already bounded by the store, whose digest is checked here.
      */
@@ -453,9 +500,7 @@ internal object WebProgramStructureBuilder {
         }
         val ref = snapshot.reference
         // Identity order, not display order: the same IDs the listings, readers, search and diffs resolve.
-        val fileIds = measured("index-source-files") {
-            snapshot.files.associate { file -> file.evidence.path to snapshot.fileId(file) }
-        }
+        val fileIds = measured("index-source-files") { snapshot.fileIds() }
         val shared = declaredPath(profile, "shared-interface")?.takeIf { it in fileIds }
         val sourceBytes = fileIds.entries.sumOf { 128L + 2L * (it.key.length + it.value.length) }
         val initialCharges = LongArray(WebStructureCharge.entries.size).also {
@@ -486,7 +531,7 @@ internal object WebProgramStructureBuilder {
             return result(WebStructureOutcome("invalid", "MODEL_INPUT_MISMATCH"), model, parsed.schemaVersion)
         }
         try {
-            // Admit the peak speculative parse together with snapshot identities before any discounts.
+            // Admit the peak parse together with snapshot identities before any discounts.
             budget.charge(0)
             val charges = parsed.retainedCharges
             check(charges.sum() == parsed.retainedBytes)
@@ -851,7 +896,7 @@ internal object WebProgramStructureBuilder {
             return WebStructureTable(kind, ids.toTypedArray(), names.toTypedArray(), addresses.toArray(),
                 hasAddress.toArray(), status.toTypedArray(), offsets.toArray(), IntArray(size) { OWNER_UNOWNED },
                 BooleanArray(size), BooleanArray(size),
-                calls.toTypedArray(), globals.toTypedArray(), strings.toArray(), index)
+                calls.toTypedArray(), globals.toTypedArray(), strings.toArray(), index = index)
         }
 
         private class LongColumn(initialCapacity: Int = 16) {

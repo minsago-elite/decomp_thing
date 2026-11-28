@@ -269,6 +269,21 @@ class JobStore internal constructor(
         return current
     }
 
+    /**
+     * Stages one run-level sidecar beside the run's reports and atomically publishes it under [name]; the
+     * caller commits its digest only afterwards. A crash leaves at most an uncommitted file or a temporary.
+     */
+    internal fun publishRunSidecar(jobId: String, runId: String, name: String, bytes: ByteArray) {
+        require(name.matches(Regex("[a-z0-9][a-z0-9.-]{0,63}"))) { "invalid run sidecar name" }
+        val directory = runReportsDirectory(jobId, runId)
+        val temporary = Files.createTempFile(directory, ".$name.", ".staged")
+        try {
+            AtomicJobMetadataPublisher.writeAndForce(temporary, bytes)
+            AtomicJobMetadataPublisher.replace(temporary, directory.resolve(name))
+            AtomicJobMetadataPublisher.confirmDirectory(directory)
+        } finally { Files.deleteIfExists(temporary) }
+    }
+
     internal fun resolveRunArtifact(jobId: String, runId: String, relativePath: String): Path {
         require(relativePath.isNotBlank() && !relativePath.contains('\\')) { "invalid workflow artifact path" }
         val segments = relativePath.split('/')
@@ -476,6 +491,27 @@ class JobStore internal constructor(
             relativePath.split('/').let { parts -> parts.size <= 32 && parts.none { it.isBlank() || it == "." || it == ".." } }
         ) { "artifact path must be a canonical report path" }
         return streamContainedFile(jobId, relativePath, declaredSize, consume, cancellationCheck)
+    }
+
+    /**
+     * A bounded streaming SHA-256 receipt of one canonical report artifact: the same pinned-descriptor, single-name
+     * and revalidation rules as [streamArtifact], without retaining or classifying the body.
+     */
+    internal fun digestArtifact(jobId: String, relativePath: String, maximumBytes: Long): decompengine.repair.StableFileDigest {
+        jobDirectory(jobId)
+        requireCanonicalReportPath(relativePath)
+        var authorized = -1L
+        return try {
+            decompengine.repair.hashStableRegularFile(root, "$jobId/$relativePath", { size ->
+                if (size > maximumBytes) throw decompengine.repair.RepairBudgetExceededException("receipt exceeds read limit")
+                authorized = size
+            }, { _, total -> require(total <= authorized) { "artifact grew while it was read" } }, {},
+                validateMetadata = { descriptor ->
+                    if (descriptor.identity.linkCount != 1) throw JobStoreException("artifact has more than one filesystem name")
+                }, classifyUtf8 = false, chunkBytes = 256 * 1024)
+        } catch (_: IOException) {
+            throw JobStoreException("artifact is unavailable or its path changed")
+        }
     }
 
     /** Inventory input reads retain the store's private upload ceiling, with the same admission accounting. */

@@ -335,7 +335,8 @@ class WebJobService(
         storageWriterExclusion { decompengine.jobs.RetainedStorageUsage.measure(store.storageRoot, maximumBytes).logicalBytes }
     })
     private val sourceCatalogEvidence = WebSourceCatalogEvidence(sourceProfiles, ::readSourceCatalogInput, ::readArtifact,
-        ::verifySourceCatalogInput, ::verifySourceCatalogArtifact, ::compareSourceCatalogArtifact, ::streamSourceCatalogArtifact)
+        ::verifySourceCatalogInput, ::verifySourceCatalogArtifact, ::compareSourceCatalogArtifact,
+        digestArtifact = ::digestSourceCatalogArtifact, streamArtifact = ::streamSourceCatalogArtifact)
     private val programStructureCache = WebProgramStructureCache()
 
     /** Installs a deterministic retained-byte ceiling before tests admit any upload. */
@@ -894,6 +895,15 @@ class WebJobService(
         }
     }
 
+    /** Bounded streaming SHA-256 of one report artifact under the same ownership checks as a capture; no body is retained. */
+    @Synchronized
+    private fun digestSourceCatalogArtifact(jobId: String, path: String, maximumBytes: Long): decompengine.repair.StableFileDigest {
+        requireInitializedRead()
+        val segments = canonicalReportSegments(path)
+        if (segments[1] == "runs") getAttempt(jobId, segments[2]) else presentation(jobId)
+        return store.digestArtifact(jobId, path, maximumBytes)
+    }
+
     private inline fun sourceCatalogVerification(verify: () -> Unit) {
         try { verify() } catch (failure: Exception) {
             if (failure is InterruptedException || Thread.currentThread().isInterrupted) throw failure
@@ -1406,6 +1416,37 @@ class WebJobService(
                 null
             } ?: return null
         return synchronized(this) { recordAcceptance(job.id, completed, reference) }
+    }
+
+    /**
+     * Builds the candidate's structure projection with the strict canonical readers, stages and atomically
+     * publishes its sidecar beside the source tree, then commits the sidecar's digest to the attempt record at
+     * the versions the build read. Best effort: any refusal leaves the attempt on the canonical reader.
+     */
+    internal fun publishStructureProjection(jobId: String, runId: String): WorkflowAttempt? {
+        val (jobVersion, attempt) = synchronized(this) {
+            if (closed || stopping) return null
+            val snapshot = (attempts?.inspect(jobId) as? WorkflowJobInspection.Available)?.snapshot ?: return null
+            snapshot.version to (snapshot.attempts.singleOrNull { it.runId == runId } ?: return null)
+        }
+        val candidate = attempt.candidate ?: return null
+        if (!attempt.state.terminal || attempt.structureProjection != null) return null
+        return try {
+            val reference = revisionSourceReference(jobId, runId, candidate.revisionId)
+            if (reference.attemptVersion != attempt.version) return null
+            val bytes = sourceCatalogEvidence.encodeProjection(reference) ?: return null
+            val sha256 = WebExplorationArtifact.sha256(bytes)
+            synchronized(this) {
+                if (closed || stopping) return null
+                getAttempt(jobId, runId)
+                store.publishRunSidecar(jobId, runId, WebStructureProjectionCodec.FILE_NAME, bytes)
+                checkNotNull(attempts).recordStructureProjection(jobId, runId, jobVersion, attempt.version,
+                    decompengine.jobs.WorkflowStructureProjection(WebStructureProjectionCodec.FORMAT_VERSION, sha256)).attempt
+            }
+        } catch (failure: Exception) {
+            if (failure is InterruptedException) Thread.currentThread().interrupt()
+            null
+        }
     }
 
     /** Called under the service monitor. recordAcceptedRevision refuses a second acceptance for the attempt. */
@@ -2159,6 +2200,9 @@ class WebJobService(
                 // Still owned: no new attempt can supersede this one while its acceptance is verified.
                 publishAcceptance(job, adapter, attempt.runId, context.reportsDirectory)?.let { accepted ->
                     synchronized(this@WebJobService) { attempt = accepted }
+                }
+                publishStructureProjection(job.id, attempt.runId)?.let { projected ->
+                    synchronized(this@WebJobService) { attempt = projected }
                 }
             } catch (failure: Exception) {
                 synchronized(this@WebJobService) {

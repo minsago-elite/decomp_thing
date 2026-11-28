@@ -62,6 +62,7 @@ fun main(args: Array<String>) {
         "gcc-engine-native-calls" -> runGccEngineCommand(args.drop(1), fullRecoveryExport = false, nativeCallObservations = true)
         "llvm-native-runtime-measurement" -> runLlvmNativeRuntimeMeasurement(args.drop(1))
         "web" -> runWeb(args.drop(1))
+        "web-structure-projection" -> kotlin.system.exitProcess(decompengine.web.runWebStructureProjection(args.drop(1)))
         null, "help", "--help", "-h" -> printHelp()
         else -> {
             val exitCode = renderUnknownCommand(args.first(), System.getenv().values)

@@ -17,9 +17,11 @@ import kotlin.test.assertTrue
 /**
  * Synthetic persisted revisions of one job, read through the real capture path with synchronous callbacks only:
  * no store, listener, compiler or browser is opened. Each revision commits a program model, a module plan and,
- * unless omitted, a confidence record rendered like the producer's schema-2 record.
+ * unless omitted, a confidence record rendered like the producer's schema-2 record. With [projected], each publishable
+ * revision also commits a structure projection sidecar encoded by the publication path, and reads decode it (#536).
  */
-internal class WebStructureFixture(val cache: WebProgramStructureCache = WebProgramStructureCache(capacity = 2)) {
+internal class WebStructureFixture(val cache: WebProgramStructureCache = WebProgramStructureCache(capacity = 2),
+    val projected: Boolean = false) {
     val jobId = "a".repeat(32)
     val profile = GeneratedCMakeReconstructionProfile.descriptor
     private val inputBytes = "input".toByteArray()
@@ -27,6 +29,8 @@ internal class WebStructureFixture(val cache: WebProgramStructureCache = WebProg
     private var inode = 10L
     val files = HashMap<String, StableRegularFile>()
     val reads: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
+    /** Capture phases of every structure read, in order; a projected read decodes and never parses the model. */
+    val phases: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
     private val references = HashMap<Pair<String, String>, WebRevisionSourceReference>()
     private val evidence = WebSourceCatalogEvidence(listOf(profile), { captured(inputBytes).copy(identity = INPUT_IDENTITY) }) { _, path, maximum ->
         reads += path
@@ -37,8 +41,12 @@ internal class WebStructureFixture(val cache: WebProgramStructureCache = WebProg
     val pages = WebProgramStructurePages { job, run, revision, project ->
         val reference = references[run to revision] ?: throw WebAccessDenied(404, "REVISION_NOT_FOUND", "No such revision.")
         check(job == jobId)
-        evidence.readStructure(reference, cache, project)
+        evidence.readStructureDiagnosed(reference, cache, { phase, _ -> phases += phase }, null, project)
     }
+
+    /** The index one read of [runId]/[revisionId] projects, through the same cache as [pages]. */
+    fun index(runId: String, revisionId: String): WebProgramStructureIndex =
+        evidence.readStructureDiagnosed(references.getValue(runId to revisionId), cache, { phase, _ -> phases += phase }, null) { index, _ -> index }
 
     fun sha(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
     private fun captured(bytes: ByteArray) = StableRegularFile(bytes, sha(bytes),
@@ -94,7 +102,8 @@ internal class WebStructureFixture(val cache: WebProgramStructureCache = WebProg
 
     /** Persist one revision of this job; records left null are not committed by its manifest. */
     fun revision(runId: String, revisionId: String, model: RecoveredProgramModel?, plan: ModulePlan?,
-        accepted: Set<String> = emptySet(), confidence: ByteArray? = model?.let { m -> plan?.let { confidence(m, it, accepted) } },
+        accepted: Set<String> = emptySet(), unresolvedImplementations: List<String> = emptyList(),
+        confidence: ByteArray? = model?.let { m -> plan?.let { confidence(m, it, accepted, unresolvedImplementations) } },
         modelBytes: ByteArray? = model?.toJson()?.toByteArray()): WebRevisionSourceReference {
         val modules = plan?.modules?.map { it.id }.orEmpty()
         val sources = (listOf("Makefile", "include/decomp_types.h") + modules.flatMap { listOf("src/modules/$it.c", "include/modules/$it.h") })
@@ -118,7 +127,7 @@ internal class WebStructureFixture(val cache: WebProgramStructureCache = WebProg
                 GeneratedFileEvidence(path, sha(bytes), "fixture",
                     acceptedImplementation = if (ProjectFileRole.MODULE_IMPLEMENTATION in declaration.roles) module in accepted else null,
                     roles = declaration.roles, contentKind = declaration.contentKind)
-            }, unresolvedEntityIds = unresolved, unresolvedImplementationIds = emptyList()).toJson().toByteArray()
+            }, unresolvedEntityIds = unresolved, unresolvedImplementationIds = unresolvedImplementations.sorted()).toJson().toByteArray()
         val descriptor = buildJsonObject {
             put("schemaVersion", 3); put("sourceRevisionSha256", sourceSha)
             put("sourceInputs", JsonArray(sources.toSortedMap().map { (path, bytes) -> buildJsonObject {
@@ -128,7 +137,13 @@ internal class WebStructureFixture(val cache: WebProgramStructureCache = WebProg
         val root = "reports/runs/$runId/source-tree"
         (records.mapKeys { "$root/${it.key}" } + mapOf("$root/source_tree_manifest.json" to manifest,
             "$root/reports/build_contract.json" to descriptor)).forEach { (path, bytes) -> files[path] = captured(bytes) }
-        return WebRevisionSourceReference(jobId, runId, revisionId, sourceSha, "version_$runId").also { references[runId to revisionId] = it }
+        val canonical = WebRevisionSourceReference(jobId, runId, revisionId, sourceSha, "version_$runId")
+        val stored = if (projected) evidence.encodeProjection(canonical) else null
+        val reference = if (stored == null) canonical else {
+            files[WebSourceCatalogEvidence.projectionPath(runId)] = captured(stored)
+            canonical.copy(structureProjection = decompengine.jobs.WorkflowStructureProjection(WebStructureProjectionCodec.FORMAT_VERSION, sha(stored)))
+        }
+        return reference.also { references[runId to revisionId] = it }
     }
 
     private val schema: JsonObject = Json.parseToJsonElement(Files.readString(Path.of("contracts/web/v1/contract.schema.json"))).jsonObject

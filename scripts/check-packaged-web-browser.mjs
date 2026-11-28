@@ -566,7 +566,10 @@ try {
   const sourcesFixture = values.mode === 'sources' ? await seedSources(data) : null;
   const restartFixture = values.mode === 'restart' ? await seedHistory(data) : null;
   const scaleFixture = values.mode === 'scale' ? await seedScale(data) : null;
-  const structureFixture = values.mode === 'structure' || values.mode === 'structure-cold' ? await seedStructure(data) : null;
+  // #536: the seed publishes the candidate's structure projection with the packaged encoder before launch.
+  const structureFixture = values.mode === 'structure' || values.mode === 'structure-cold' ? await seedStructure(data, {
+    launcher: join(installation.app, 'bin/llm_bin_patch'), cwd: installation.working, env: installation.environment }) : null;
+  if (structureFixture) report.structureProjection = structureFixture.projection;
   const liveFixture = values.mode === 'live' ? await seedLive(data) : null;
   const populated = !!(logFixture || historyFixture || restartFixture || sourcesFixture || scaleFixture || structureFixture || liveFixture);
   const libraryText = (logFixture || historyFixture || restartFixture) ? 'synthetic-history.elf' : sourcesFixture ? 'synthetic-sources.elf' : scaleFixture ? 'synthetic-project-09999.elf'

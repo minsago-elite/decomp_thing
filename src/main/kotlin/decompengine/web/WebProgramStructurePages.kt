@@ -128,7 +128,7 @@ internal class WebProgramStructurePages(
                     val ordered = if (order == "asc") position else orderRows.size - 1 - position
                     val row = matches?.get(position) ?: orderRows[ordered]
                     val item = entityItem(index, table, row, policy)
-                    val size = item.toString().toByteArray(Charsets.UTF_8).size + 1
+                    val size = item.toString().let(::utf8ByteLength) + 1
                     if (items.isNotEmpty() && bytes + size > MAXIMUM_ITEM_BYTES) break
                     bytes += size; items += item
                 }
@@ -707,7 +707,7 @@ internal class WebProgramStructurePages(
         return current
     }
 
-    private fun utf8Bytes(value: JsonElement): Int = value.toString().toByteArray(Charsets.UTF_8).size
+    private fun utf8Bytes(value: JsonElement): Int = value.toString().let(::utf8ByteLength)
 
     private fun <T> bounded(values: List<T>, limit: Int, render: (T) -> JsonElement): JsonObject = buildJsonObject {
         put("total", values.size); put("items", JsonArray(values.take(limit).map(render)))
@@ -908,4 +908,22 @@ internal class WebProgramStructurePages(
         /** Only identifiers that match the URL selector grammar are addressable; others remain listed without a link. */
         fun addressable(value: String): Boolean = SELECTOR.matches(value)
     }
+}
+
+/** Exactly `value.toByteArray(Charsets.UTF_8).size` without the copy; an unpaired surrogate encodes as the one-byte '?'. */
+internal fun utf8ByteLength(value: String): Int {
+    var bytes = 0
+    var index = 0
+    while (index < value.length) {
+        val character = value[index]
+        bytes += when {
+            character.code < 0x80 -> 1
+            character.code < 0x800 -> 2
+            character.isHighSurrogate() && index + 1 < value.length && value[index + 1].isLowSurrogate() -> { index++; 4 }
+            character.isSurrogate() -> 1
+            else -> 3
+        }
+        index++
+    }
+    return bytes
 }

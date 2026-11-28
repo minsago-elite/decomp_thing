@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useLayoutEffect, useState } from 'preact/hooks';
 import type { ComponentChildren, Ref } from 'preact';
 import { structureCopy as copy } from '../copy/structure';
 import { message } from '../shared/messages';
@@ -15,7 +15,9 @@ export function useStructureRead<T>(key: string, read: (signal: AbortSignal) => 
   const [refresh, setRefresh] = useState(0);
   const fullKey = `${key}/${refresh}`;
   const [state, setState] = useState<SourceReadState<T>>({ key: fullKey, state: 'loading' });
-  useEffect(() => beginSourceRead(fullKey, read, setState), [fullKey]);
+  // Start the request when the view commits, not after its first paint: a throttled browser otherwise
+  // spends the layout and paint of the loading view before the first data request is even sent (#536).
+  useLayoutEffect(() => beginSourceRead(fullKey, read, setState), [fullKey]);
   return [currentSourceRead(state, fullKey), () => setRefresh(value => value + 1)];
 }
 

@@ -205,19 +205,45 @@ internal class WebRedactionPolicy private constructor(
 
     private fun leaksLiteral(value: String): Boolean = literals.any { value.contains(it) }
 
+    /**
+     * Whether no rule of [redactOnce] can change [source]: it holds only `[A-Za-z0-9_.]`, no configured literal and
+     * none of the token-rule prefixes. Every other rule needs `:`, `=`, `@`, `/`, `\`, `-` or whitespace: URL
+     * user info, header and assignment credentials, private roots (each holds a separator) and generic paths.
+     */
+    private fun inertIdentifier(source: String): Boolean {
+        for (character in source) {
+            if (!(character in 'a'..'z' || character in 'A'..'Z' || character in '0'..'9' || character == '_' || character == '.')) return false
+        }
+        // The token rule is case-sensitive; its other prefixes (sk-, sk-ant-, xox?-) need a hyphen.
+        if (source.contains("gh") || source.contains("github_pat_") || source.contains("AKIA") || source.contains("AIza")) return false
+        return !leaksLiteral(source)
+    }
+
     private fun json(value: JsonElement, opaque: Boolean, routing: Boolean = false): JsonElement = when (value) {
         // Exact-byte previews of recorded program output are digest-bound job content: their text is checked
         // against the hexadecimal bytes, so a substitution would corrupt the record without hiding the bytes.
-        is JsonObject -> if (value.keys == BYTE_PREVIEW_KEYS) value
-            else JsonObject(value.mapValues { (key, child) ->
-                val safe = json(child, opaqueKey(key), routingKey(key))
+        is JsonObject -> if (value.keys == BYTE_PREVIEW_KEYS) value else {
+            // An unchanged object is returned as is; only a changed one is copied, in the same key order.
+            var changed: LinkedHashMap<String, JsonElement>? = null
+            for ((key, child) in value) {
+                val projected = json(child, opaqueKey(key), routingKey(key))
                 // Redaction may expand a valid near-limit name/prose field. Withhold the whole
                 // field rather than truncate a replacement (or return an undecodable document).
                 val maximum = PUBLIC_TEXT_BOUNDS[key]
-                if (safe != child && maximum != null && safe is JsonPrimitive && safe.isString && safe.content.length > maximum)
-                    JsonPrimitive(SECRET_MARK) else safe
-            })
-        is JsonArray -> JsonArray(value.map { json(it, opaque, routing) })
+                val safe = if (projected != child && maximum != null && projected is JsonPrimitive && projected.isString &&
+                    projected.content.length > maximum) JsonPrimitive(SECRET_MARK) else projected
+                if (safe !== child) (changed ?: LinkedHashMap<String, JsonElement>(value).also { changed = it })[key] = safe
+            }
+            changed?.let(::JsonObject) ?: value
+        }
+        is JsonArray -> {
+            var changed: MutableList<JsonElement>? = null
+            for ((index, child) in value.withIndex()) {
+                val safe = json(child, opaque, routing)
+                if (safe !== child) (changed ?: value.toMutableList().also { changed = it })[index] = safe
+            }
+            changed?.let(::JsonArray) ?: value
+        }
         is JsonNull -> value
         is JsonPrimitive -> if (!value.isString) value else {
             val content = value.content
@@ -298,6 +324,7 @@ internal class WebRedactionPolicy private constructor(
     }
 
     private fun redactOnce(source: String, paths: Boolean = true): String {
+        if (inertIdentifier(source)) return source
         val syntaxPresence = SyntaxPresence(source)
         // Collect complete spans against the same original text. Sequential substitutions can erase
         // the assignment prefix/quote before syntax masking, or split an overlapping configured literal.

@@ -391,17 +391,21 @@ first-page p95 to 1 s. Both profiles also gate the browser heap and JVM RSS budg
   This is sampled process RSS for this synthetic journey; it does not establish a
   maximum over every request pattern or long-running session.
 
-A first read builds the projection. The reader joins planned modules to manifest
-files by path, records model columns without decoding text bodies, and parses the
-profile-declared model and plan on two virtual-thread workers while the manifest is
-parsed; each record is used only after the manifest commits it and its digest matches,
-so the result equals a sequential read. Captures stay serialized, so at most two
-worker bodies run. Cancellation requests interruption and the parsers check it cooperatively;
-read/library operations may still take time to exit. Capture admission remains held until
-both bodies actually exit, including after rejection or an unused speculative record, so
-subsequent metadata/structure reads receive `SOURCE_CATALOG_BUSY` while they drain.
-`WebStructureCaptureCancellationTest` holds both bodies across cancellation and checks
-this bound and eventual admission recovery. `WebProgramStructureTest` reports the median
+A first read builds the projection. When the attempt record commits a structure
+projection sidecar, published with the candidate by the trusted encoder (#536), the read
+decodes it after checking its committed SHA-256 and format, its binding to this attempt,
+revision, input, manifest, descriptor and a registered profile, and bounded streaming
+receipts of the model and plan records. The sidecar also carries the manifest facts the
+graph and scorecard join: the profile (from its binding), the confidence record and whether
+the profile declares one, and both manifest-unresolved counts. Without a sidecar, or when
+any check refuses it, the reader parses the manifest and then the profile-declared model
+and plan, sequentially: each record is opened only after the manifest commits it, and used
+only when its digest matches. `WebStructureProjectionParityTest` reads the same revisions
+both ways and requires identical neighborhoods, scorecards, comparisons, selector lookups,
+population digests, record selection and cache charges. The reader joins planned modules to
+manifest files by path and records model columns without decoding text bodies. Captures stay
+serialized; the parsers check interruption cooperatively, and capture admission is released
+when the read returns. `WebProgramStructureTest` reports the median
 of three first reads with empty projection caches against the 500 ms budget and fails only above three times that
 budget, so noisy shared CI hosts catch a regression without flaking; on a host with load average about 15 they
 took 166–310 ms (previously 0.84–1.14 s), with warm page reads p50 1–2 ms, entity
