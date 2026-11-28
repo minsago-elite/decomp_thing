@@ -773,9 +773,9 @@ it('ends the job once, with the reference, when the ordered organization reread 
   const { auth, reread, save, reads, submit } = await organizedJob();
   try {
     save.focus(); submit();
-    await waitFor(() => expect(reads()).toBeGreaterThan(0));
-    // The save's library notification also refreshes this view; both reads share the held answer.
-    await act(async () => { await new Promise(done => setTimeout(done, 20)); });
+    // The save's reread and the refresh its library notification triggers both share the held answer. The notification
+    // arrives over a real BroadcastChannel, so wait for that second read itself rather than for a fixed time.
+    await waitFor(() => expect(reads()).toBe(2));
     const issued = reads();
     await reread.settle({ err: goneWith(canonicalId) });
     const notice = await screen.findByText(`${jobCopy.thisJobWasDeleted} Reference ID: ${canonicalId}.`);
