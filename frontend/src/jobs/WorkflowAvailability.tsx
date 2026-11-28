@@ -5,8 +5,8 @@ import type { RuntimeSnapshot } from '../session/session';
 import { message } from '../shared/messages';
 import { StateMark, capabilityTone } from '../shared/StateMark';
 import { launchStartable, reportedCapabilityFacts } from './capabilityFacts';
-import { StartCheck, StartControlsStatus, startOption } from './startControls';
-import type { StartControlsView } from './startControls';
+import { StartCheck, StartControlsStatus, startDecision } from './startControls';
+import type { StartControlsView, StartDecision } from './startControls';
 
 import { MetadataReceipt } from '../shared/MetadataReceipt';
 import type { ReceiptTime } from '../shared/receiptTime';
@@ -25,6 +25,9 @@ type JobFacts = Pick<Job, 'acceptedRevisionId'>;
 function CapabilityReport({ capability, job, attemptHistory, startControls }: {
   capability: Capability; job?: JobFacts | undefined; attemptHistory?: string | undefined; startControls?: StartControlsView | undefined;
 }) {
+  const decision = job && capability.launch && startControls ? startDecision(capability, startControls) : null;
+  // Current server facts decide the input guidance; the history-based advice stays for when they are unavailable.
+  const admitted = decision && decision.kind !== 'unchecked' && decision.kind !== 'unreported' ? decision.option.inputRevisionIds : null;
   return <li>
     <p class="capability-heading">{message(copy.capabilityReport, {
       identity: <code>{capability.id}</code>, state: <StateMark tone={capabilityTone(capability.state)}>{capability.state}</StateMark>,
@@ -41,18 +44,29 @@ function CapabilityReport({ capability, job, attemptHistory, startControls }: {
         <dt>{copy.launchRequiredTools}</dt>
         <dd>{capability.launch.requiredTools.join(', ') || copy.launchNoRequiredTools}</dd>
         <dt>{copy.launchRecordedInput}</dt>
-        <dd>{inputPrerequisite(capability.launch.input, job)}
+        <dd>{admitted ? admittedInput(capability.launch.input, admitted) : <>{inputPrerequisite(capability.launch.input, job)}
           {capability.launch.input === 'recorded-required' && <> {message(copy.launchInputAttemptResult, {
             history: attemptHistory ? <a href={attemptHistory}>{copy.launchInputAttemptHistory}</a> : copy.launchInputAttemptHistory,
-          })} {copy.launchInputRetainedSource}</>}</dd>
+          })} {copy.launchInputRetainedSource}</>}</>}</dd>
       </>}
-      {job && capability.launch && startControls?.state === 'ready' && <>
+      {decision && decision.kind !== 'unchecked' && <>
         <dt>{startEligibilityCopy.forThisJob}</dt>
-        <dd><StartCheck option={startOption(startControls, capability.id)} /></dd>
+        <dd><StartCheck decision={decision} shownCode={capability.reasonCode} /></dd>
       </>}
     </dl>
     {job && !capability.launch && <p>{copy.launchIntentNotReported}</p>}
   </li>;
+}
+
+function admittedInput(input: NonNullable<Capability['launch']>['input'], revisions: readonly string[]) {
+  const listed = revisions.map((revision, index) => <Fragment key={revision}>{index > 0 && startEligibilityCopy.listSeparator}<code>{revision}</code></Fragment>);
+  switch (input) {
+    case 'none': return copy.launchInputNone;
+    case 'accepted-optional': return revisions[0]
+      ? message(startEligibilityCopy.inputOptionalAdmitted, { revision: <code>{revisions[0]}</code> }) : startEligibilityCopy.inputOptionalNone;
+    case 'recorded-required': return revisions.length > 0
+      ? message(startEligibilityCopy.inputRequiredAdmitted, { revisions: <>{listed}</> }) : startEligibilityCopy.inputRequiredNone;
+  }
 }
 
 function inputPrerequisite(input: NonNullable<Capability['launch']>['input'], job: JobFacts) {
@@ -95,15 +109,15 @@ export function WorkflowAvailability({ runtime, receipt, job, attemptHistory, st
       {workflows.map(workflow => {
         const capabilities = runtime.capabilities.filter(capability => capability.workflows.includes(workflow));
         const launchable = capabilities.filter(capability => capability.launch != null);
-        // Server start checks, when read for this job version, decide; a capability without one cannot start.
-        const checked = job && startControls?.state === 'ready'
-          ? launchable.some(capability => launchStartable(capability) && startOption(startControls, capability.id)?.available === true) : null;
+        // One decision per option, shared with each report row and the start form.
+        const decisions: StartDecision[] | null = job && startControls ? launchable.map(capability => startDecision(capability, startControls)) : null;
         return <li key={workflow}>
           <h4>{labels[workflow]}</h4>
           <div>
             {launchable.length === 0 ? <p><StateMark tone="blocked">{copy.startUnavailable}</StateMark></p>
-              : checked === true ? <p><StateMark tone="settled">{startEligibilityCopy.workflowReady}</StateMark></p>
-              : checked === false ? <p><StateMark tone="blocked">{startEligibilityCopy.workflowBlocked}</StateMark></p>
+              : decisions?.some(decision => decision.kind === 'ready') ? <p><StateMark tone="settled">{startEligibilityCopy.workflowReady}</StateMark></p>
+              : decisions && startControls?.state !== 'ready' ? <p><StateMark tone="unknown">{startEligibilityCopy.workflowUnchecked}</StateMark></p>
+              : decisions ? <p><StateMark tone="blocked">{startEligibilityCopy.workflowBlocked}</StateMark></p>
               : launchable.some(launchStartable) ? <p><StateMark tone="settled">{copy.startReady}</StateMark></p>
               : <p><StateMark tone="blocked">{copy.startNotReady}</StateMark></p>}
             {capabilities.length === 0 ? <p>{copy.noCapabilityForThisWorkflow}</p> : <ul class="capability-reports">

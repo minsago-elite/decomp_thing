@@ -178,20 +178,30 @@ export const gitRepositoryCopy = {
 /** Start checks for one job (#503): the server's admission guards, read before any start is sent. */
 export const startEligibilityCopy = {
   reading: "Reading this job's start checks from the server…",
+  refreshing: "Reading this job's start checks again. The facts below are from the previous read, and nothing can start until the new read finishes.",
   read: "The server checked this job's start guards when this page read them. They can change before you start, and the server checks them again then.",
-  stale: "This job changed while its start checks were read. Refresh the job to read them again.",
-  failed: "This job's start checks could not be read. Options are shown by their reported state only, and the server still checks this job when you start.",
+  stale: "This job changed while its start checks were read. Refresh the job to read them again; nothing can start until then.",
+  failed: "This job's start checks could not be read, so nothing can start from this page now.",
   retry: "Read start checks again",
   forThisJob: "For this job",
   canStart: "Can start now.",
-  checkedAtStart: "Can start now. The server checks the sandbox helpers when you start this option.",
+  checkedAtStart: "Can start now. The server checks the sandbox helpers when you start this option, and refuses the start if they are unavailable.",
   cannotStart: "Cannot start now:",
+  activeRunBrief: "This job already has an active attempt; see the note above.",
   notReported: "The server did not report start checks for this option on this job, so it cannot start.",
+  runtimeOlder: "The server's checks for this job found nothing missing, but this page's runtime report is older and still says this option is not ready. Reload the page, or refresh readiness on the Runtime page, before starting it.",
   workflowReady: "At least one option for this workflow can start for this job now. Choose it in the start form below.",
   workflowBlocked: "No option for this workflow can start for this job now. Each option below says what is missing.",
-  prerequisiteUnavailable: "A runtime prerequisite for this option is missing ({reason}).",
-  prerequisiteUnchecked: "A runtime prerequisite for this option has not been checked yet ({reason}).",
+  formUnchecked: "Starting needs this job's current start checks from the server. Their status is shown above, under workflow availability.",
+  workflowUnchecked: "This job's start checks are not available, so no option for this workflow can start from this page now.",
+  prerequisiteUnavailableShown: "A runtime prerequisite is missing: {message}",
+  prerequisiteUncheckedShown: "A runtime prerequisite has not been checked yet: {message}",
   unknownReason: "The server reported a reason this page does not recognize ({reason}).",
+  listSeparator: ", ",
+  inputRequiredAdmitted: "Required. The server accepts these revisions recorded by this job: {revisions}. Choose one in the start form.",
+  inputRequiredNone: "Required. The server reports no revision recorded by this job that this workflow can start from.",
+  inputOptionalAdmitted: "Optional. Without a revision, this workflow starts from the uploaded binary alone. The server also accepts the accepted revision {revision}.",
+  inputOptionalNone: "Optional. This workflow starts from the uploaded binary alone; the server reports no accepted revision to specify.",
 } as const;
 
 /** Closed server reason vocabulary; any other code is shown with startEligibilityCopy.unknownReason. */
@@ -202,5 +212,24 @@ export const startReasonCopy: Readonly<Record<string, string>> = {
   ACTIVE_RUN: "This job already has an active attempt. Wait for it to finish, or cancel it, before starting another.",
   CAPACITY_UNAVAILABLE: "The server's workflow workers and queue are full. Try again after current work finishes.",
   INPUT_REVISION_REQUIRED: "This option starts from a revision this job recorded, and the job has none yet. Complete a reconstruction first.",
-  INPUT_REVISION_UNAVAILABLE: "The revisions this job recorded no longer have retained source, so this option has nothing to start from.",
+  INPUT_REVISION_UNAVAILABLE: "The revisions this job recorded no longer have retained source, so this option has nothing to start from. Run a new reconstruction to record a revision with retained source.",
+  STORE_LIMIT: "This job has reached its limit of retained attempts, so it cannot record another one.",
+};
+
+/**
+ * Closed plain-language explanations of the server's prerequisite codes (#503): what is wrong and what to do next,
+ * or that this server build cannot run the option at all. Other codes use startEligibilityCopy's generic template.
+ */
+export const prerequisiteCopy: Readonly<Record<string, string>> = {
+  EXPLORATION_HELPERS_UNQUALIFIED: "This server build cannot run exploration: ownership and cancellation of its helper processes are not yet qualified for production use. No setting on this server enables it.",
+  MODULE_COMPILATION_UNQUALIFIED: "This server build cannot run this option: compiling generated C is not yet contained and qualified for production agent reconstruction. No setting on this server enables it.",
+  REPAIR_VALIDATOR_UNQUALIFIED: "This server build cannot run repair: its contained candidate validator is not yet qualified for production use. No setting on this server enables it.",
+  PREREQUISITES_UNKNOWN: "The server has not determined this option's runtime prerequisites yet, so whether it can run is unknown. Reload the page, or refresh readiness on the Runtime page, to check them.",
+  HARNESS_NOT_CONFIGURED: "No agent harness is configured on the server. An operator must configure one, then reload this page.",
+  HARNESS_CONFIGURATION_INVALID: "The server's agent harness configuration is invalid. An operator must correct it, then reload this page.",
+  HARNESS_UNSUPPORTED: "The configured agent harness is not supported by this server. An operator must select a supported harness, then reload this page.",
+  AGENT_PREFLIGHT_FAILED: "The last operator inspection could not start the configured agent. Check the agent configuration, run the inspection again on the Runtime page, then reload this page.",
+  SANDBOX_HELPER_MISSING: "The sandbox helpers this option needs are not installed on the server. An operator must install them, then reload this page.",
+  SANDBOX_HELPER_UNCHECKED: "The sandbox helpers have not been checked yet, and another prerequisite is also unmet. Resolve it first; the server then checks the helpers when you start.",
+  GHIDRA_MISSING: "The bundled Ghidra distribution is missing from this server. Reinstall the complete application, then reload this page.",
 };

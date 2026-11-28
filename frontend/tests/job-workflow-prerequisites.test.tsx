@@ -120,8 +120,8 @@ it.each(['metadata', 'missing-metadata'])('leads from the required-input guidanc
   try {
     render(<App basePath="/nested" session={session} />);
     await screen.findByRole('heading', { name: 'Workflow availability for this job' });
-    // The overview reads only the job record and names the field, not any attempt's IDs.
-    expect(transport.get.mock.calls.map(call => call[0])).toEqual(['job']);
+    // The overview reads the job record and this job's start checks, and names the field, not any attempt's IDs.
+    await waitFor(() => expect(transport.get.mock.calls.map(call => call[0])).toEqual(['job', 'workflowStartControls']));
     expect(inputValue('Repair').textContent).toContain('Open a completed attempt in attempt history and use its Result revision. If it has none, check another attempt.');
     expect(inputValue('Repair').textContent).toContain('Source is unverified here.');
     expect(screen.queryByText(result)).toBeNull();

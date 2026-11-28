@@ -1,20 +1,22 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { ApiClientError } from '../api/client';
-import type { Job, WorkflowStartControls, WorkflowStartOption } from '../api/generated';
-import { startEligibilityCopy as copy, startReasonCopy } from '../copy/job';
+import type { Capability, Job, WorkflowStartControls, WorkflowStartOption } from '../api/generated';
+import { prerequisiteCopy, startEligibilityCopy as copy, startReasonCopy } from '../copy/job';
 import { usePrivateTransport } from '../session/PrivateTransport';
-import { message } from '../shared/messages';
+import { message, textMessage } from '../shared/messages';
 import { isDeletedJob } from '../shared/retainMetadata';
+import { launchStartable } from './capabilityFacts';
 
 /**
- * The server's start checks for one observed job version. Only `ready` carries facts; every other state leaves
- * the views on their capability-report behaviour, and the start command still re-checks every guard.
+ * The server's start checks for one observed job version. Only `ready` carries facts. `refreshing` keeps the last
+ * facts for the same job version on screen while a newer read is in flight; they explain, but do not admit a start.
+ * `failureCode` is the server's refusal of the read itself, when it gave one.
  */
 export type StartControlsView =
   | { state: 'reading'; retry: () => void }
-  | { state: 'ready'; controls: WorkflowStartControls; retry: () => void }
+  | { state: 'ready'; controls: WorkflowStartControls; refreshing: boolean; retry: () => void }
   | { state: 'stale'; retry: () => void }
-  | { state: 'failed'; retry: () => void };
+  | { state: 'failed'; failureCode: string | null; retry: () => void };
 
 /**
  * Reads `GET J/start-controls` once per applied job observation. It is a read-only projection: it never starts
@@ -26,7 +28,9 @@ export function useStartControls(basePath: string, job: Pick<Job, 'jobId' | 'ver
   const [attempt, setAttempt] = useState(0);
   const jobId = job?.jobId; const version = job?.version;
   const key = job ? `${job.jobId}/${job.version}/${observation}/${attempt}` : null;
-  const [state, setState] = useState<{ key: string; controls: WorkflowStartControls | null; failed: boolean } | null>(null);
+  const [state, setState] = useState<{ key: string; controls: WorkflowStartControls | null; failed: string | null | false } | null>(null);
+  // The last settled facts, so a newer read of the same job version does not make its explanations flicker away.
+  const [last, setLast] = useState<WorkflowStartControls | null>(null);
   const deleted = useRef(onDeleted); deleted.current = onDeleted;
   useEffect(() => {
     if (key === null || jobId === undefined) return;
@@ -36,66 +40,110 @@ export function useStartControls(basePath: string, job: Pick<Job, 'jobId' | 'ver
       if (controller.signal.aborted) return;
       if (response.data.jobId !== jobId) throw new ApiClientError('invalid_response');
       setState({ key, controls: response.data, failed: false });
+      setLast(response.data);
     }).catch((failure: unknown) => {
       if (controller.signal.aborted) return;
-      setState({ key, controls: null, failed: true });
+      setState({ key, controls: null, failed: failure instanceof ApiClientError ? failure.serverCode ?? null : null });
+      setLast(null);
       if (isDeletedJob(failure)) deleted.current?.(failure);
     });
     return () => { controller.abort(); };
   }, [client, jobId, key]);
   const retry = () => { setAttempt(value => value + 1); };
   const current = state?.key === key ? state : null;
-  if (!current || (!current.controls && !current.failed)) return { state: 'reading', retry };
-  if (!current.controls) return { state: 'failed', retry };
+  if (!current || (!current.controls && current.failed === false)) {
+    return last && last.jobId === jobId && last.jobVersion === version
+      ? { state: 'ready', controls: last, refreshing: true, retry } : { state: 'reading', retry };
+  }
+  if (!current.controls) return { state: 'failed', failureCode: current.failed || null, retry };
   if (current.controls.jobVersion !== version) return { state: 'stale', retry };
-  return { state: 'ready', controls: current.controls, retry };
+  return { state: 'ready', controls: current.controls, refreshing: false, retry };
 }
 
-/** The server's entry for one capability, or undefined when the facts are absent or name no such option. */
-export function startOption(view: StartControlsView | undefined, capabilityId: string): WorkflowStartOption | undefined {
-  return view?.state === 'ready' ? view.controls.options.find(option => option.capabilityId === capabilityId) : undefined;
+/**
+ * The one start decision for an option, shared by the overview summary, its report row and the start form.
+ * Only `ready` may be started; every other kind explains why not.
+ */
+export type StartDecision =
+  /** No current server facts: nothing can start until they are read. */
+  | { kind: 'unchecked' }
+  /** The server's checks name no entry for this option on this job. */
+  | { kind: 'unreported' }
+  | { kind: 'refused'; option: WorkflowStartOption }
+  /** The server found nothing missing, but the session's runtime report still says the option is not ready. */
+  | { kind: 'runtimeOlder'; option: WorkflowStartOption }
+  | { kind: 'ready'; option: WorkflowStartOption };
+
+export function startDecision(capability: Pick<Capability, 'id' | 'state' | 'reasonCode'>, view: StartControlsView | undefined): StartDecision {
+  if (view?.state !== 'ready') return { kind: 'unchecked' };
+  const option = view.controls.options.find(entry => entry.capabilityId === capability.id);
+  if (!option) return { kind: 'unreported' };
+  if (!option.available) return { kind: 'refused', option };
+  if (!launchStartable(capability)) return { kind: 'runtimeOlder', option };
+  return { kind: 'ready', option };
 }
 
-/** True only when server facts are present and say this option would be refused. */
-export function startRefused(view: StartControlsView | undefined, capabilityId: string): boolean {
-  return view?.state === 'ready' && startOption(view, capabilityId)?.available !== true;
-}
-
-/** Plain explanation of one reason; a code outside the known vocabulary is named, never guessed at. */
-export function StartReason({ reason, option }: { reason: string; option: WorkflowStartOption }) {
+/**
+ * Plain explanation of one reason; a code outside the known vocabulary is named, never guessed at. A known
+ * prerequisite code has its own explanation; any other uses the server's fixed sentence in a generic template.
+ * The code follows for diagnostics unless the surrounding report already shows that same code.
+ */
+export function StartReason({ reason, option, shownCode, brief = [] }: {
+  reason: string; option: WorkflowStartOption; shownCode?: string | null | undefined; brief?: readonly string[] | undefined;
+}) {
+  if (reason === 'ACTIVE_RUN' && brief.includes(reason)) return <>{copy.activeRunBrief}</>;
   if (reason === 'WORKFLOW_PREREQUISITE_UNAVAILABLE' && option.prerequisite) {
-    return <>{message(option.prerequisite.unknown ? copy.prerequisiteUnchecked : copy.prerequisiteUnavailable,
-      { reason: <code>{option.prerequisite.reasonCode}</code> })}</>;
+    const { reasonCode, unknown, message: text } = option.prerequisite;
+    const code = reasonCode === shownCode ? null : <> (<code>{reasonCode}</code>)</>;
+    const known = prerequisiteCopy[reasonCode];
+    if (known) return <>{known}{code}</>;
+    return <>{textMessage(unknown ? copy.prerequisiteUncheckedShown : copy.prerequisiteUnavailableShown, { message: text })}{code}</>;
   }
   const text = startReasonCopy[reason];
   return <>{text ?? message(copy.unknownReason, { reason: <code>{reason}</code> })}</>;
 }
 
-/** One option's start checks: whether it can start now, and otherwise every missing prerequisite. */
-export function StartCheck({ option, id }: { option: WorkflowStartOption | undefined; id?: string }) {
-  if (!option) return <p id={id}>{copy.notReported}</p>;
-  if (option.available) return <p id={id}>{option.checkedAtStart ? copy.checkedAtStart : copy.canStart}</p>;
-  return <div id={id}>
-    <p>{copy.cannotStart}</p>
-    <ul class="start-reasons">
-      {option.reasons.map(reason => <li key={reason}><StartReason reason={reason} option={option} /></li>)}
-    </ul>
-  </div>;
+/**
+ * One option's start decision in plain language, listing every server reason. [brief] names reasons the surrounding
+ * view already explains once (the form's active-attempt note); they are listed with a short pointer to it.
+ */
+export function StartCheck({ decision, brief = [], shownCode = null }: { decision: StartDecision; brief?: readonly string[]; shownCode?: string | null }) {
+  switch (decision.kind) {
+    case 'unchecked': return null;
+    case 'unreported': return <p>{copy.notReported}</p>;
+    case 'runtimeOlder': return <p>{copy.runtimeOlder}</p>;
+    case 'ready': return <p>{decision.option.checkedAtStart ? copy.checkedAtStart : copy.canStart}</p>;
+    case 'refused': return <div>
+      <p>{copy.cannotStart}</p>
+      <ul>
+        {decision.option.reasons.map(reason => <li key={reason}>
+          <StartReason reason={reason} option={decision.option} shownCode={shownCode} brief={brief} />
+        </li>)}
+      </ul>
+    </div>;
+  }
+}
+
+function statusText(view: StartControlsView): string {
+  switch (view.state) {
+    case 'reading': return copy.reading;
+    case 'ready': return view.refreshing ? copy.refreshing : copy.read;
+    case 'stale': return copy.stale;
+    case 'failed': {
+      const reason = view.failureCode ? startReasonCopy[view.failureCode] : undefined;
+      return reason ? `${copy.failed} ${reason}` : copy.failed;
+    }
+  }
 }
 
 /**
- * Section-level status of the read; failures are explained in place rather than announced as alerts. The wrapper
- * persists across states and takes focus on retry, so removing the retry button never drops focus to the document.
+ * Section-level status of the read: one persistent status line whose text changes in place, so each settled read is
+ * announced once. Retrying removes its button, so focus moves to that line rather than to the document.
  */
 export function StartControlsStatus({ view }: { view: StartControlsView }) {
-  const wrapper = useRef<HTMLDivElement>(null);
-  return <div ref={wrapper} tabIndex={-1} class="start-controls-status">
-    {view.state === 'reading' ? <p role="status">{copy.reading}</p>
-      : view.state === 'ready' ? <p>{copy.read}</p>
-      : view.state === 'stale' ? <p>{copy.stale}</p>
-      : <>
-        <p>{copy.failed}</p>
-        <button type="button" onClick={() => { wrapper.current?.focus(); view.retry(); }}>{copy.retry}</button>
-      </>}
+  const line = useRef<HTMLParagraphElement>(null);
+  return <div>
+    <p ref={line} role="status" tabIndex={-1}>{statusText(view)}</p>
+    {view.state === 'failed' && <button type="button" onClick={() => { line.current?.focus(); view.retry(); }}>{copy.retry}</button>}
   </div>;
 }

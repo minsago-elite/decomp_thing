@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/pr
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type * as ClientModule from '../src/api/client';
 import { ApiClientError } from '../src/api/errors';
-import type { Bootstrap, Job, Run, WorkflowStart } from '../src/api/generated';
+import type { Bootstrap, Job, Run, WorkflowStart, WorkflowStartControls } from '../src/api/generated';
 import { App } from '../src/app/App';
 import { createBrowserSession } from '../src/session/session';
 
@@ -20,11 +20,22 @@ const launch = fixture<Bootstrap>('bootstrap-workflow-launch');
 const queued = fixture<Run>('run-queued');
 const sessions: ReturnType<typeof createBrowserSession>[] = [];
 
-/** The job route answering job reads in order (the last one repeating) and refusing every other read. */
+const startable = fixture<WorkflowStartControls>('start-controls-available');
+/**
+ * The job route answering job reads in order (the last one repeating), with start checks (#503) for the job version
+ * last served (busy while it is queued or running), and refusing every other read.
+ */
 function serveJob(...versions: Job[]) {
+  let current = versions[0]!;
   transport.get.mockImplementation(kind => {
+    if (kind === 'workflowStartControls') {
+      const busy = current.status === 'queued' || current.status === 'running';
+      return Promise.resolve({ data: { ...startable, jobVersion: current.version, options: startable.options.map(option => busy
+        ? { ...option, available: false, reasons: ['ACTIVE_RUN'], checkedAtStart: false, inputRevisionIds: [] } : option) } });
+    }
     if (kind !== 'job') return Promise.reject(new ApiClientError('http_error', { serverCode: 'NOT_FOUND' }));
-    return Promise.resolve({ data: versions.length > 1 ? versions.shift() : versions[0] });
+    current = versions.length > 1 ? versions.shift()! : versions[0]!;
+    return Promise.resolve({ data: current });
   });
 }
 async function open() {
@@ -36,7 +47,8 @@ async function open() {
   await value.initialize({ kind: 'absent' });
   history.replaceState(null, '', `/nested/jobs/${job.jobId}`);
   render(<App basePath="/nested" session={value} />);
-  fireEvent.click(await screen.findByLabelText('Exploration: local tools'));
+  await waitFor(() => expect(screen.getByLabelText<HTMLInputElement>('Exploration: local tools').disabled).toBe(false));
+  fireEvent.click(screen.getByLabelText('Exploration: local tools'));
 }
 const start = () => screen.getByRole('button', { name: 'Start Exploration' });
 
@@ -87,7 +99,8 @@ it('resends a lost start with its original key, body and If-Match after a refres
   await waitFor(() => expect(transport.get.mock.calls.filter(([kind]) => kind === 'job')).toHaveLength(2));
   lose();
   expect(await screen.findByText(/did not confirm/)).toBeTruthy();
-  expect(start()).toHaveProperty('disabled', false);
+  // The resend waits for the start checks of the newer version the refresh observed.
+  await waitFor(() => expect(start()).toHaveProperty('disabled', false));
   fireEvent.click(start());
   await waitFor(() => expect(location.pathname).toBe(`/nested/jobs/${job.jobId}/runs/run_held`));
   expect(transport.post).toHaveBeenCalledTimes(2);

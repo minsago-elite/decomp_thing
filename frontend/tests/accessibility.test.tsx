@@ -171,13 +171,16 @@ it('has no automated WCAG A/AA violations on the workflow launch form with setti
   sessions.push(value);
   await value.initialize({ kind: 'absent' });
   history.replaceState(null, '', `/nested/jobs/${jobId}`);
+  responses.workflowStartControls = () => fixture('start-controls-available');
   render(<App basePath="/nested" session={value} />);
-  fireEvent.click(await screen.findByLabelText('Exploration: local tools'));
+  await waitFor(() => expect(screen.getByLabelText<HTMLInputElement>('Exploration: local tools').disabled).toBe(false));
+  fireEvent.click(screen.getByLabelText('Exploration: local tools'));
   await settle();
   expect(screen.getByRole('region', { name: 'Configuration to submit' })).toBeTruthy();
   fireEvent.input(screen.getByLabelText('Wall-clock limit (ms)'), { target: { value: 'invalid' } });
   await settle();
   expect(await violations()).toEqual([]);
+  Reflect.deleteProperty(responses, 'workflowStartControls');
 });
 
 for (const controls of ['start-controls-prerequisite', 'start-controls-active-run']) {

@@ -4,14 +4,14 @@ import { ApiClientError, withApiFailureReference } from '../api/client';
 import type { Capability, ExecutionLimits, Job, Run, Workflow, WorkflowLaunch as Launch, WorkflowStart } from '../api/generated';
 import { runPath } from '../app/paths';
 import { launchCopy as copy } from '../copy/launch';
-import { jobCopy } from '../copy/job';
+import { jobCopy, startEligibilityCopy } from '../copy/job';
 import { usePrivateTransport } from '../session/PrivateTransport';
 import type { BrowserSession, RuntimeSnapshot } from '../session/session';
 import { restoreSettledFocus, useDepartingFocus } from '../shared/departingFocus';
 import { isDeletedJob } from '../shared/retainMetadata';
 import { message, textMessage } from '../shared/messages';
 import { launchStartable } from './capabilityFacts';
-import { StartCheck, startOption, startRefused } from './startControls';
+import { StartCheck, startDecision } from './startControls';
 import type { StartControlsView } from './startControls';
 
 type LaunchOption = Capability & { launch: Launch; limits: ExecutionLimits };
@@ -151,8 +151,8 @@ function OptionFacts({ option }: { option: LaunchOption }) {
 export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onStarted, onDeleted, startControls }: {
   job: Job; runtime: RuntimeSnapshot; basePath: string; session: Pick<BrowserSession, 'csrf'>;
   /**
-   * The server's start checks for this job version (#503). When read, an option they refuse is not offered and
-   * only revisions they admit are listed; otherwise options follow their reported state and the server decides.
+   * The server's start checks for this job version (#503). A new start needs a current, settled read that admits
+   * the option; only revisions it admits are listed. Without one, options are described but none can start.
    */
   startControls?: StartControlsView;
   onRefresh: () => void; onStarted: (path: string) => void;
@@ -162,8 +162,11 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   const { client } = usePrivateTransport(basePath);
   const options = useMemo(() => launchOptions(runtime), [runtime]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const offered = (option: LaunchOption) => launchStartable(option) && !startRefused(startControls, option.id);
-  const selected = options.find(option => option.id === selectedId && offered(option)) ?? null;
+  const decide = (option: LaunchOption) => startDecision(option, startControls);
+  // A choice stays visible while checks are read again or unavailable, but only a settled admitting read can start it.
+  const selected = options.find(option => option.id === selectedId && ['ready', 'unchecked'].includes(decide(option).kind)) ?? null;
+  // Only a settled read for this job version admits a start; refreshing facts still explain, but do not admit.
+  const checked = startControls?.state === 'ready' && !startControls.refreshing;
   const [limits, setLimits] = useState<Record<LimitKey, string> | null>(null);
   const [inputRevisionId, setInputRevisionId] = useState<string>('');
   const [pending, setPending] = useState(false);
@@ -172,11 +175,18 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   const [intent, setIntent] = useState<{ settings: string; key: string; body: WorkflowStart; version: string } | null>(null);
   const [startedPath, setStartedPath] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
-  // The server's ACTIVE_RUN guard when its checks were read; the job's reported status only without them.
+  // A settled read that refuses the chosen option ends that choice, so a later read can never re-select it silently.
+  const refusedChoice = checked && selectedId !== null && options.some(option => option.id === selectedId && decide(option).kind !== 'ready');
+  useLayoutEffect(() => {
+    if (!refusedChoice || active.current) return;
+    setSelectedId(null); setLimits(null); setInputRevisionId('');
+  }, [refusedChoice]);
+  // The server's ACTIVE_RUN guard when its checks were read; the job's reported status only describes it otherwise.
   const checks = startControls?.state === 'ready' && startControls.controls.options.length > 0 ? startControls.controls : null;
   const jobBusy = checks ? checks.options.some(option => option.reasons.includes('ACTIVE_RUN'))
     : job.status === 'queued' || job.status === 'running';
-  const admittedInputs = selected ? startOption(startControls, selected.id)?.inputRevisionIds : undefined;
+  const selectedDecision = selected ? decide(selected) : null;
+  const admittedInputs = selectedDecision?.kind === 'ready' ? selectedDecision.option.inputRevisionIds : [];
   const { revisions, failed: revisionsFailed, retry: retryRevisions } = useRevisions(basePath, job, selected?.launch.input === 'recorded-required'
     || selected?.launch.input === 'accepted-optional', onDeleted);
   useEffect(() => () => { active.current?.abort(); active.current = null; }, []);
@@ -219,8 +229,15 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   const values = selected && limits ? limits : null;
   const problems = selected && values ? Object.fromEntries(limitKeys.map(key =>
     [key, limitProblem(key, values[key], selected.limits[key], values)])) as Record<LimitKey, string | null> : null;
-  const inputMissing = selected?.launch.input === 'recorded-required' && inputRevisionId === '';
-  const body: WorkflowStart | null = selected && values && problems && limitKeys.every(key => problems[key] === null) && !inputMissing ? {
+  // Revisions this form can offer now: recorded by this job, of the option's kind, and admitted by the current checks.
+  const listed = selected && revisions ? revisions.filter(revision => (selected.launch.input === 'recorded-required'
+    || revision.id === job.acceptedRevisionId) && admittedInputs.includes(revision.id)) : null;
+  // A selection the latest read no longer lists is never summarised or sent; the user chooses again.
+  const inputValid = inputRevisionId === '' || (listed?.some(revision => revision.id === inputRevisionId) ?? false);
+  const withdrawn = !inputValid && listed !== null;
+  const inputMissing = selected?.launch.input === 'recorded-required' && (inputRevisionId === '' || !inputValid);
+  const body: WorkflowStart | null = selected && values && problems && limitKeys.every(key => problems[key] === null)
+    && !inputMissing && inputValid ? {
     workflow: selected.workflows[0]!, inputRevisionId: inputRevisionId === '' ? null : inputRevisionId,
     harnessCapabilityId: selected.launch.harnessCapabilityId,
     // The exact option the user chose; the server refuses rather than substitute another one.
@@ -232,7 +249,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
 
   async function submit(event: Event) {
     event.preventDefault();
-    if (!body || !settings || pending || active.current || jobBusy) return;
+    if (!body || !settings || pending || active.current || jobBusy || !checked) return;
     const csrfToken = session.csrf();
     if (!csrfToken) { setNotice({ text: copy.sessionLost, refresh: false, alert: true }); return; }
     const command = intent?.settings === settings ? intent
@@ -279,17 +296,20 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
         {options.map(option => {
           const id = `launch-${option.id}`;
           const reported = launchStartable(option);
-          const ready = offered(option);
+          const decision = decide(option);
+          const ready = decision.kind === 'ready';
           return <div class="launch-option" key={option.id}>
             <input type="radio" name="workflow-option" id={id} value={option.id} disabled={!ready}
               checked={selected?.id === option.id} aria-describedby={`${id}-facts`} onChange={() => { choose(option); }} />
             <label for={id}>{textMessage(copy.optionLabel, { workflow: workflowLabels[option.workflows[0]!], mode: modeLabels[option.launch.mode] })}</label>
             <div id={`${id}-facts`} class="launch-facts">
               <p>{message(copy.optionState, { state: <code>{option.state}</code> })}</p>
-              {reported && option.state !== 'supported' && startControls?.state !== 'ready' && <p>{copy.checkedAtStart}</p>}
-              {!reported && <p>{option.message ? textMessage(copy.optionUnavailable, { reason: option.message }) : copy.optionUnavailableWithoutReason}
-                {option.reasonCode && <> <code>{option.reasonCode}</code></>}</p>}
-              {reported && startControls?.state === 'ready' && <StartCheck option={startOption(startControls, option.id)} />}
+              {/* With server facts, they explain the option once; the session report explains it only without them. */}
+              {decision.kind === 'unchecked' ? <>
+                {reported && option.state !== 'supported' && <p>{copy.checkedAtStart}</p>}
+                {!reported && <p>{option.message ? textMessage(copy.optionUnavailable, { reason: option.message }) : copy.optionUnavailableWithoutReason}
+                  {option.reasonCode && <> <code>{option.reasonCode}</code></>}</p>}
+              </> : <StartCheck decision={decision} brief={jobBusy ? ['ACTIVE_RUN'] : []} />}
               <OptionFacts option={option} />
             </div>
           </div>;
@@ -306,17 +326,18 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
             {/* Retrying removes this button; focus lands on the section heading rather than the document. */}
             <button type="button" onClick={() => { settle('input'); retryRevisions(); }}>{copy.retryRevisions}</button>
           </>}
-          {revisions !== null && selected.launch.input === 'recorded-required' && revisions.length === 0 && <p>{copy.noRecordedRevisions}</p>}
-          {revisions !== null && (revisions.length > 0 || selected.launch.input === 'accepted-optional') && <>
+          {listed !== null && selected.launch.input === 'recorded-required' && listed.length === 0 && <p>{copy.noRecordedRevisions}</p>}
+          {listed !== null && (listed.length > 0 || selected.launch.input === 'accepted-optional') && <>
             <label for="launch-input">{copy.inputRevision}</label>
-            <select id="launch-input" value={inputRevisionId} required={selected.launch.input === 'recorded-required'}
-              aria-describedby={selected.launch.input === 'recorded-required' ? 'launch-input-help' : undefined}
+            <select id="launch-input" value={inputValid ? inputRevisionId : ''} required={selected.launch.input === 'recorded-required'}
+              aria-describedby={[selected.launch.input === 'recorded-required' ? 'launch-input-help' : '', withdrawn ? 'launch-input-withdrawn' : '']
+                .filter(Boolean).join(' ') || undefined}
+              aria-invalid={withdrawn ? 'true' : undefined}
               onChange={event => { setInputRevisionId(event.currentTarget.value); }}>
               {selected.launch.input === 'recorded-required' ? <option value="">{copy.chooseRevision}</option> : <option value="">{copy.inputUploaded}</option>}
-              {revisions.filter(revision => (selected.launch.input === 'recorded-required' || revision.id === job.acceptedRevisionId)
-                && (admittedInputs === undefined || admittedInputs.includes(revision.id)))
-                .map(revision => <option key={revision.id} value={revision.id}>{revision.label}</option>)}
+              {listed.map(revision => <option key={revision.id} value={revision.id}>{revision.label}</option>)}
             </select>
+            {withdrawn && <p id="launch-input-withdrawn" class="field-error">{copy.revisionWithdrawn}</p>}
           </>}
         </>}
         <h4>{copy.limits}</h4>
@@ -345,7 +366,8 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
             output: body.limits.maxOutputBytes, tools: body.limits.maxToolCalls })}</dd>
         </dl>
       </section>}
-      <button type="submit" disabled={!body || pending || jobBusy}>
+      {!checked && <p>{startEligibilityCopy.formUnchecked}</p>}
+      <button type="submit" disabled={!body || pending || jobBusy || !checked}>
         {textMessage(copy.start, { workflow: selected ? workflowLabels[selected.workflows[0]!] : copy.workflowOption })}</button>
     </form>
     <div>
