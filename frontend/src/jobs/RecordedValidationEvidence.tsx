@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { AddressTooLong } from '../shared/addressLength';
 import type { Report, ValidationBytePreview, ValidationHistory, ValidationOwner } from '../api/generated';
 import { withApiFailureReference } from '../api/errors';
 import { isDeletedJob } from '../shared/retainMetadata';
@@ -20,9 +21,11 @@ function requestedValidation(search: string, preserveRouteContext = false) {
   try {
     const location = preserveRouteContext ? validationRouteLocation(search) : validationLocation(search);
     // Only validation-owned keys identify a restoration; other attempt query state (#495 artifact catalog) must not restart it.
-    return { location, key: validationSearch(location), invalid: false };
+    return { location, key: validationSearch(location), invalid: false, tooLong: false };
   }
-  catch { return { location: null, key: 'invalid:' + search.slice(0, 4097), invalid: true }; }
+  catch (failure: unknown) {
+    return { location: null, key: 'invalid:' + search.slice(0, 4097), invalid: true, tooLong: failure instanceof AddressTooLong };
+  }
 }
 
 export function RecordedValidationEvidence({ jobId, runId, basePath, navigation, onDeleted }: {
@@ -97,7 +100,14 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
           reportId: saved.snapshot.reportId, casePage: saved.page } : null, comparisonPage: window };
     }
     const selectedSearch = validationSearch(location);
-    const search = nav.preserveRouteContext ? validationRouteSearch(actualSearch, selectedSearch) : selectedSearch;
+    let search: string;
+    try { search = nav.preserveRouteContext ? validationRouteSearch(actualSearch, selectedSearch) : selectedSearch; }
+    catch {
+      // Other attempt query state leaves no room for this selection: keep the address, end the read and explain.
+      binding.active = null;
+      setStored(previous => previous ? { ...previous, loading: false, error: copy.addressTooLong } : previous);
+      return null;
+    }
     installed.current = { binding, key: selectedSearch }; binding.requestSearch = selectedSearch;
     if (selectedSearch !== requested.key) nav.navigate(search, actualSearch);
     return selectedSearch;
@@ -171,7 +181,8 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
     installed.current = { binding, key: requested.key };
     binding.active?.abort(); setSavedBaseline(null); setComparisonPage(1);
     if (requested.invalid) {
-      setStored({ binding, locationKey: requested.key, history: null, selected: null, report: null, loading: false, error: copy.savedSelectionInvalid });
+      setStored({ binding, locationKey: requested.key, history: null, selected: null, report: null, loading: false,
+        error: requested.tooLong ? copy.savedAddressTooLong : copy.savedSelectionInvalid });
       return;
     }
     const location = requested.location;

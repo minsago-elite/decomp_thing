@@ -18,6 +18,7 @@ import { ActivityStages } from './ActivityStages';
 import { useIdentityDigests } from './activityCorrelation';
 import { activityCategoryLocation, activityCategorySearch, activityWindowLocation, activityWindowSearch,
   type ActivityNavigation } from './activityNavigation';
+import { AddressTooLong } from '../shared/addressLength';
 import { appPath, runViewPath } from '../app/paths';
 import { isDeletedJob } from '../shared/retainMetadata';
 import { jobCopy } from '../copy/job';
@@ -34,10 +35,10 @@ export function Activity({ jobId, runId, basePath, navigation, onDeleted }: {
 }) {
   let window: ReturnType<typeof activityWindowLocation>;
   try { window = activityWindowLocation(navigation?.search ?? ''); }
-  catch {
+  catch (failure: unknown) {
     return <section aria-labelledby="activity-history-title">
       <h2 id="activity-history-title">{activityHistoryCopy.title}</h2>
-      <p role="alert">{activityHistoryCopy.invalid}</p>
+      <p role="alert">{failure instanceof AddressTooLong ? activityHistoryCopy.tooLong : activityHistoryCopy.invalid}</p>
       <a href={runViewPath(basePath, jobId, runId, 'activity')}>{activityHistoryCopy.fresh}</a>
     </section>;
   }
@@ -64,18 +65,23 @@ function LiveActivity({ jobId, runId, basePath, windowLinks, onDeleted }: { jobI
   const [rows, setRows] = useState<WebEvent[]>([]);
   const [error, setError] = useState('');
   const [deleted, setDeleted] = useState(false);
-  // On the routed Activity view the category filter is attempt URL state, replaced in place as it is refined (#495).
-  // The task digest input stays in this view only, and the combined overview keeps both filters local.
+  // On the routed Overview and Activity views the category filter is attempt URL state, replaced in place as it is
+  // refined (#495). The task digest input stays in this view only. The router-less embedding keeps both locally.
   const route = useLocation();
-  const routedAddress = windowLinks && route.url ? new URL(route.url, window.location.origin) : null;
+  const routedAddress = route.url ? new URL(route.url, window.location.origin) : null;
   const savedCategory = routedAddress ? activityCategoryLocation(routedAddress.search) : null;
   const [localGroup, setLocalGroup] = useState<'all' | ActivityGroup>('all');
+  // A category that would make the address too long is refused in place; the filter and address stay as they were.
+  const [overflow, setOverflow] = useState<string | null>(null);
   const group = savedCategory ? savedCategory.group : localGroup;
   const setGroup = (next: 'all' | ActivityGroup) => {
     if (!routedAddress) { setLocalGroup(next); return; }
     // A late change from a view the user already left must not rewrite another address.
     if (window.location.pathname !== routedAddress.pathname) return;
-    const search = activityCategorySearch(window.location.search, next);
+    let search: string;
+    try { search = activityCategorySearch(window.location.search, next); }
+    catch { setOverflow(window.location.search); return; }
+    setOverflow(null);
     if (search !== window.location.search) route.route(`${routedAddress.pathname}${search}`, true);
   };
   const [taskDigest, setTaskDigest] = useState('');
@@ -248,6 +254,8 @@ function LiveActivity({ jobId, runId, basePath, windowLinks, onDeleted }: { jobI
     <fieldset class="activity-filters">
       <legend>{copy.filterThisActivityPage}</legend>
       {savedCategory?.invalid && <p role="alert">{copy.savedCategoryInvalid}</p>}
+      {savedCategory?.tooLong && <p role="alert">{copy.savedCategoryTooLong}</p>}
+      {overflow !== null && overflow === routedAddress?.search && <p role="alert">{copy.categoryAddressTooLong}</p>}
       <label>{copy.observationCategory}<select value={group} onChange={event => setGroup(event.currentTarget.value as 'all' | ActivityGroup)}>
           <option value="all">{copy.allObservations}</option><option value="stages">{copy.stages}</option>
           <option value="messages">{copy.messageMetadata}</option><option value="plans">{copy.planMetadata}</option>

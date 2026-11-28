@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import { useLocation } from 'preact-iso/router';
+import { AddressTooLong, ownsQuery } from '../shared/addressLength';
 
 /**
  * Exploration evidence state saved in an attempt address (#495). Only the public artifact digest and positions
@@ -29,8 +30,9 @@ function sameLocation(first: ExplorationLocation, second: ExplorationLocation): 
 
 /** Read only the exploration keys; other attempt query state, such as validation or artifact selection, is left to its owner. */
 export function explorationLocation(search: string): ExplorationLocation {
-  if (search.length > 4096) return invalidLocation();
-  const params = new URLSearchParams(search);
+  // Over-long addresses without these keys are another owner's; with them, AddressTooLong is not an invalid selection.
+  const params = ownsQuery(search, key => (KEYS as readonly string[]).includes(key));
+  if (params === null) return null;
   if (KEYS.some(key => params.getAll(key).length > 1)) return invalidLocation();
   const mode = params.get(MODE_KEY), artifact = params.get(ARTIFACT_KEY), source = params.get(SOURCE_KEY),
     page = params.get(PAGE_KEY), selected = params.get(CASE_KEY);
@@ -70,6 +72,10 @@ export type ExplorationSelection = {
   invalid: boolean;
   /** Other attempt query state left no room for this selection; it was explained rather than dropped. */
   tooLong: boolean;
+  /** The address carries a saved selection but is too long to be read; it is explained, never treated as invalid. */
+  savedTooLong: boolean;
+  /** The address query this selection was read from, for focus restoration after Back and Forward. */
+  search: string;
   /** Increments on every explicit read, so Refresh reads again even when the address already holds its selection. */
   refresh: number;
   /** Selecting pushes history; `replace` keeps the current entry. Only `reread` (Read or Refresh) repeats a read. */
@@ -86,14 +92,15 @@ export function useExplorationSelection(): ExplorationSelection {
   const [refresh, setRefresh] = useState(0);
   const [overflow, setOverflow] = useState<string | null>(null);
   if (!route.url) {
-    return { routed: false, saved: local, invalid: false, tooLong: false, refresh, select: (next, options = {}) => {
+    return { routed: false, saved: local, invalid: false, tooLong: false, savedTooLong: false, search: '', refresh, select: (next, options = {}) => {
       setLocal(next); if (options.reread) setRefresh(value => value + 1);
     } };
   }
   const address = new URL(route.url, window.location.origin);
-  let saved: ExplorationLocation = null, invalid = false;
-  try { saved = explorationLocation(address.search); } catch { invalid = true; }
-  return { routed: true, saved, invalid, tooLong: overflow === address.search, refresh, select: (next, options = {}) => {
+  let saved: ExplorationLocation = null, invalid = false, savedTooLong = false;
+  try { saved = explorationLocation(address.search); }
+  catch (failure: unknown) { if (failure instanceof AddressTooLong) savedTooLong = true; else invalid = true; }
+  return { routed: true, saved, invalid, tooLong: overflow === address.search, savedTooLong, search: address.search, refresh, select: (next, options = {}) => {
     // A late activation from a view the user already left must not rewrite another address.
     if (window.location.pathname !== address.pathname) return;
     const current = window.location.search;

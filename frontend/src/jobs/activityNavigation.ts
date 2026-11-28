@@ -1,5 +1,6 @@
 import type { Events, WebEvent } from '../api/generated';
 import type { ActivityGroup } from './ActivityRow';
+import { AddressTooLong, MAX_ADDRESS_QUERY, ownsQuery } from '../shared/addressLength';
 
 export type ActivityWindow = { after: string; through: string; event: string | null };
 export type ActivityNavigation = { search: string; currentSearch: () => string | null };
@@ -13,7 +14,9 @@ export function invalidActivityWindow(): never { throw new Error('Unverified act
 /** These are opaque public journal cursors, never source text or task search input. */
 export function activityWindowLocation(search: string): ActivityWindow | null {
   if (search === '' || search === '?') return null;
-  if (search.length > 4096 || !search.startsWith('?') || /[^\x21-\x7e]|[#\\]/.test(search)) return invalidActivityWindow();
+  // An over-long address without window keys is another owner's to explain; with them it is too long, not invalid.
+  if (search.length > MAX_ADDRESS_QUERY && ownsQuery(search, key => owned.has(key)) === null) return null;
+  if (!search.startsWith('?') || /[^\x21-\x7e]|[#\\]/.test(search)) return invalidActivityWindow();
   try { decodeURIComponent(search.replace(/\+/g, ' ')); } catch { return invalidActivityWindow(); }
   const params = new URLSearchParams(search);
   if (![...owned].some(key => params.has(key))) return null;
@@ -69,20 +72,27 @@ const categories: readonly ActivityGroup[] = ['stages', 'messages', 'plans', 'us
  * filter input never enters the address. All observations is the absent key. A malformed or unknown saved value
  * shows all observations and is reported, never guessed.
  */
-export function activityCategoryLocation(search: string): { group: 'all' | ActivityGroup; invalid: boolean } {
-  const values = search.length > 4096 ? [] : new URLSearchParams(search).getAll(CATEGORY_KEY);
-  if (search.length > 4096 || values.length > 1) return { group: 'all', invalid: true };
+export function activityCategoryLocation(search: string): { group: 'all' | ActivityGroup; invalid: boolean; tooLong: boolean } {
+  let params: URLSearchParams | null;
+  try { params = ownsQuery(search, key => key === CATEGORY_KEY); }
+  catch { return { group: 'all', invalid: false, tooLong: true }; }
+  const values = params?.getAll(CATEGORY_KEY) ?? [];
+  if (values.length > 1) return { group: 'all', invalid: true, tooLong: false };
   const [value] = values;
-  if (value === undefined) return { group: 'all', invalid: false };
+  if (value === undefined) return { group: 'all', invalid: false, tooLong: false };
   const group = categories.find(category => category === value);
-  return group === undefined ? { group: 'all', invalid: true } : { group, invalid: false };
+  return group === undefined ? { group: 'all', invalid: true, tooLong: false } : { group, invalid: false, tooLong: false };
 }
 
-/** Replace only the category key, keeping saved windows and every other owner's attempt query state. */
+/**
+ * Replace only the category key, keeping saved windows and every other owner's attempt query state. A category that
+ * would take the query past the shared limit throws AddressTooLong; clearing the category is always possible.
+ */
 export function activityCategorySearch(current: string, group: 'all' | ActivityGroup): string {
   const params = new URLSearchParams(current);
   params.delete(CATEGORY_KEY);
   if (group !== 'all') params.set(CATEGORY_KEY, group);
-  const encoded = params.toString();
-  return encoded ? `?${encoded}` : '';
+  const encoded = params.toString(), search = encoded ? `?${encoded}` : '';
+  if (group !== 'all' && search.length > MAX_ADDRESS_QUERY) throw new AddressTooLong();
+  return search;
 }

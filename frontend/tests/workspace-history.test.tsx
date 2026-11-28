@@ -9,6 +9,7 @@ import { App } from '../src/app/App';
 import { runViewPath, type RunView } from '../src/app/paths';
 import { activityCategoryLocation, activityCategorySearch } from '../src/jobs/activityNavigation';
 import { createBrowserSession } from '../src/session/session';
+import { AddressTooLong } from '../src/shared/addressLength';
 
 // Authored wire DTOs and a mocked transport only; jsdom history drives Back, Forward and a remount that stands in for reload.
 const transport = vi.hoisted(() => ({
@@ -177,24 +178,86 @@ it.each(['?activityCategory=bogus', '?activityCategory=plans&activityCategory=to
     } finally { auth.dispose(); cleanup(); }
   });
 
-it('keeps the combined overview activity filter local', async () => {
+it('keeps the Overview category filter in its own address through another tab, Back and reload', async () => {
   const auth = await session();
-  history.replaceState(null, '', `${at('overview')}?activityCategory=plans`);
+  history.replaceState(null, '', at('overview'));
   try {
+    const view = render(<App basePath="/nested" session={auth} />);
+    await shows('overview');
+    await screen.findByRole('combobox', { name: 'Observation category' });
+    const entries = history.length;
+    fireEvent.change(category(), { target: { value: 'plans' } });
+    await waitFor(() => expect(location.search).toBe('?activityCategory=plans'));
+    fireEvent.input(screen.getByRole('textbox', { name: 'Task digest contains' }), { target: { value: 'private-filter' } });
+    expect(location.search).toBe('?activityCategory=plans');
+    expect(history.length).toBe(entries);
+    fireEvent.click(screen.getByRole('link', { name: 'Evidence' }));
+    await shows('evidence');
+    await traverse('back', `${at('overview')}?activityCategory=plans`);
+    await shows('overview');
+    await waitFor(() => expect(category().value).toBe('plans'));
+    expect(screen.getByRole<HTMLInputElement>('textbox', { name: 'Task digest contains' }).value).toBe('');
+    view.unmount();
     render(<App basePath="/nested" session={auth} />);
     await shows('overview');
-    expect((await screen.findByRole<HTMLSelectElement>('combobox', { name: 'Observation category' })).value).toBe('all');
-    fireEvent.change(category(), { target: { value: 'usage' } });
-    await waitFor(() => expect(category().value).toBe('usage'));
-    expect(location.search).toBe('?activityCategory=plans');
+    await waitFor(() => expect(category().value).toBe('plans'));
+    expect(transport.stream).not.toHaveBeenCalled();
   } finally { auth.dispose(); cleanup(); }
-});
+}, 15000);
+
+it.each(['overview', 'activity'] as const)('refuses a %s category that would make the address too long and keeps the live panel', async tab => {
+  const auth = await session();
+  // 4,090 query characters leave no room for &activityCategory=plans.
+  const crowded = `?x=${'y'.repeat(4087)}`;
+  expect(crowded).toHaveLength(4090);
+  history.replaceState(null, '', `${at(tab)}${crowded}`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await shows(tab);
+    await screen.findByRole('combobox', { name: 'Observation category' });
+    expect(screen.queryByRole('alert')).toBeNull();
+    const entries = history.length;
+    fireEvent.change(category(), { target: { value: 'plans' } });
+    expect(await screen.findByText('The address is too long to also save this observation category, so the filter was not changed. Clear other selections saved in the address, then choose the category again.')).toBeTruthy();
+    expect(location.search).toBe(crowded);
+    expect(history.length).toBe(entries);
+    await waitFor(() => expect(category().value).toBe('all'));
+    // The live panel stays: no saved-window error replaces it.
+    expect(screen.getByRole('button', { name: 'Follow activity' })).toBeTruthy();
+    expect(screen.queryByText(/saved activity window is invalid/u)).toBeNull();
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it('treats an over-long Activity address without its keys as absent and explains one that carries them', async () => {
+  const auth = await session();
+  history.replaceState(null, '', `${at('activity')}?x=${'y'.repeat(4100)}`);
+  try {
+    const view = render(<App basePath="/nested" session={auth} />);
+    await shows('activity');
+    expect(await screen.findByRole('button', { name: 'Follow activity' })).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    view.unmount();
+    history.replaceState(null, '', `${at('activity')}?activityCategory=plans&x=${'y'.repeat(4100)}`);
+    const second = render(<App basePath="/nested" session={auth} />);
+    expect(await screen.findByText('This address is longer than 4,096 characters, so the observation category saved in it is not read. All observations are shown.')).toBeTruthy();
+    expect(category().value).toBe('all');
+    second.unmount();
+    history.replaceState(null, '', `${at('activity')}?after=cursor_a&through=cursor_b&x=${'y'.repeat(4100)}`);
+    render(<App basePath="/nested" session={auth} />);
+    expect(await screen.findByText(/so the activity window saved in it is not read/u)).toBeTruthy();
+    expect(screen.queryByText(/saved activity window is invalid/u)).toBeNull();
+    expect(transport.get.mock.calls.every(([kind]) => kind === 'run')).toBe(true);
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
 
 it('parses only the closed category vocabulary and keeps other attempt query state', () => {
-  expect(activityCategoryLocation('')).toEqual({ group: 'all', invalid: false });
-  expect(activityCategoryLocation('?after=a&through=b&activityCategory=usage')).toEqual({ group: 'usage', invalid: false });
-  expect(activityCategoryLocation('?activityCategory=all')).toEqual({ group: 'all', invalid: true });
-  expect(activityCategoryLocation(`?x=${'y'.repeat(4096)}`)).toEqual({ group: 'all', invalid: true });
+  expect(activityCategoryLocation('')).toEqual({ group: 'all', invalid: false, tooLong: false });
+  expect(activityCategoryLocation('?after=a&through=b&activityCategory=usage')).toEqual({ group: 'usage', invalid: false, tooLong: false });
+  expect(activityCategoryLocation('?activityCategory=all')).toEqual({ group: 'all', invalid: true, tooLong: false });
+  expect(activityCategoryLocation(`?x=${'y'.repeat(4096)}`)).toEqual({ group: 'all', invalid: false, tooLong: false });
+  expect(activityCategoryLocation(`?activityCategory=plans&x=${'y'.repeat(4096)}`)).toEqual({ group: 'all', invalid: false, tooLong: true });
   expect(activityCategorySearch('?after=a&through=b', 'stages')).toBe('?after=a&through=b&activityCategory=stages');
   expect(activityCategorySearch('?after=a&activityCategory=stages&through=b', 'all')).toBe('?after=a&through=b');
+  expect(() => activityCategorySearch(`?x=${'y'.repeat(4087)}`, 'plans')).toThrow(AddressTooLong);
+  expect(activityCategorySearch(`?activityCategory=plans&x=${'y'.repeat(4087)}`, 'all')).toBe(`?x=${'y'.repeat(4087)}`);
 });

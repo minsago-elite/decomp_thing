@@ -1,4 +1,5 @@
 import type { Report, ValidationHistory, ValidationOwner } from '../api/generated';
+import { AddressTooLong, MAX_ADDRESS_QUERY, ownsQuery } from '../shared/addressLength';
 
 export type ValidationNavigation = {
   search: string; currentSearch: () => string | null;
@@ -97,7 +98,8 @@ export function validationLocationOwner(history: ValidationHistory, selection: V
 
 function routeQuery(search: string): URLSearchParams {
   if (search === '' || search === '?') return new URLSearchParams();
-  if (search.length > 4096 || !search.startsWith('?') || /[^\x21-\x7e]|[#\\]/.test(search)) return invalid();
+  if (search.length > MAX_ADDRESS_QUERY) throw new AddressTooLong();
+  if (!search.startsWith('?') || /[^\x21-\x7e]|[#\\]/.test(search)) return invalid();
   try { decodeURIComponent(search.replace(/\+/g, ' ')); } catch { return invalid(); }
   return new URLSearchParams(search);
 }
@@ -107,6 +109,8 @@ function ownsValidationQuery(key: string): boolean {
 
 /** Other run query state stays outside this strict validation namespace. */
 export function validationRouteLocation(search: string): ValidationLocation | null {
+  // An over-long address without validation keys is another owner's; with them it throws AddressTooLong, not invalid.
+  if (search.length > MAX_ADDRESS_QUERY && ownsQuery(search, ownsValidationQuery) === null) return null;
   const selected = new URLSearchParams();
   for (const [key, value] of routeQuery(search)) if (ownsValidationQuery(key)) selected.append(key, value);
   const encoded = selected.toString();

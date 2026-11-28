@@ -34,7 +34,9 @@ it('parses only complete bounded public cursor windows and preserves opaque spel
     '?after=before&through=cursor_2&after=other', '?after=before&through=cursor_2&event=cursor_1&event=cursor_2',
     '?after=before&through=cursor_2&log=some-log', '?after=before&through=cursor_2&event=before',
     '?after=before&through=%252f', '?after=before&through=%', '?after=before&through=%00',
-    '?after=' + 'a'.repeat(129) + '&through=cursor_2', '?' + 'q'.repeat(4096)]) expect(() => activityWindowLocation(invalid)).toThrow();
+    '?after=' + 'a'.repeat(129) + '&through=cursor_2', '?after=before&through=cursor_2&q=' + 'q'.repeat(4096)]) expect(() => activityWindowLocation(invalid)).toThrow();
+  // An over-long address without window keys is another owner's state, not an invalid window (#495).
+  expect(activityWindowLocation('?' + 'q'.repeat(4096))).toBeNull();
 });
 
 it('validates complete attempt-bound contiguous pages and clips at the requested end', () => {

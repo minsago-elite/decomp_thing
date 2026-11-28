@@ -7,6 +7,7 @@ import { message, textMessage } from '../shared/messages';
 import { usePrivateTransport } from '../session/PrivateTransport';
 import { formatExactBytes } from './metadataFormat';
 import { isDeletedJob } from '../shared/retainMetadata';
+import { AddressTooLong, ownsQuery } from '../shared/addressLength';
 
 const ARTIFACT_PAGE_LIMIT = 50;
 
@@ -38,8 +39,10 @@ function invalidLocation(): never { throw new Error('The saved artifact selectio
 
 /** Read only this catalog's keys; other attempt query state, such as validation selection, is left to its owner. */
 export function artifactLocation(search: string): ArtifactLocation {
-  if (search.length > 4096) return invalidLocation();
-  const params = new URLSearchParams(search), scopes = params.getAll(SCOPE_KEY), cursors = params.getAll(CURSOR_KEY);
+  // An over-long address without catalog keys is another owner's; with them it throws AddressTooLong, not invalid.
+  const params = ownsQuery(search, key => key === SCOPE_KEY || key === CURSOR_KEY);
+  if (params === null) return null;
+  const scopes = params.getAll(SCOPE_KEY), cursors = params.getAll(CURSOR_KEY);
   if (scopes.length === 0) return cursors.length === 0 ? null : invalidLocation();
   const [scope] = scopes, [cursor] = cursors;
   if (scopes.length !== 1 || cursors.length > 1 || (scope !== 'run' && scope !== 'revision')
@@ -79,14 +82,14 @@ function useCatalogSelection(revisionId: string | null): {
   const activated = useRef(false);
   if (!route.url) return { selection: local, invalid: false, tooLong: false, activated, select: next => { activated.current = true; setLocal(next); } };
   const address = new URL(route.url, window.location.origin);
-  let saved: ArtifactLocation = null, invalid = false;
+  let saved: ArtifactLocation = null, invalid = false, savedTooLong = false;
   try {
     saved = artifactLocation(address.search);
     if (saved?.scope === 'revision' && revisionId === null) { saved = null; invalid = true; }
-  } catch { invalid = true; }
+  } catch (failure: unknown) { if (failure instanceof AddressTooLong) savedTooLong = true; else invalid = true; }
   const selection = saved === null ? { request: 0, revisionOnly: false, cursor: null }
     : { request: 1 + refresh, revisionOnly: saved.scope === 'revision', cursor: saved.cursor };
-  return { selection, invalid, tooLong: overflow === address.search, activated, select: (next, replace = false) => {
+  return { selection, invalid, tooLong: savedTooLong || overflow === address.search, activated, select: (next, replace = false) => {
     // A late click from a view the user already left must not rewrite another address.
     if (window.location.pathname !== address.pathname) return;
     const current = window.location.search;
