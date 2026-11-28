@@ -203,30 +203,49 @@ is available, the reader can filter the catalog to that revision. The Evidence
 view also links the exploration and validation reports.
 
 Each history row also links its attempt's artifacts: the Evidence view opens with
-`?artifacts=run` and reads the catalog bound to that `runId`. A page whose binding names
-another attempt is withheld. The row's acceptance is labelled as that attempt's recorded
-acceptance (#502).
+`?artifacts=run` and reads the catalog bound to that `runId`. Because the reader arrived by
+a link, the list's heading takes focus with scrolling, while Back, Forward and reload
+restores keep the browser's scroll position. A page whose binding names
+another attempt is withheld. The row shows the attempt's recorded acceptance as readable
+copy beside its recorded value (#502).
 
 Every attempt view has a **This attempt and the job** section. It states that the page's
-evidence, report snapshots, sources and artifacts belong to that attempt and its own
-result revision, and it links to the job overview, which owns the accepted
-reconstruction. On request it reads `GET /jobs/{jobId}` once and compares recorded
-identities only:
+evidence, report snapshots and artifacts belong to that attempt, and that its sources and
+revision-bound artifacts belong to its own result revision. Progress journals and
+exploration reports have no revision binding. The section links to the job overview, which
+owns the accepted reconstruction. On request it reads `GET /jobs/{jobId}` once and states
+the attempt's position: the job's `latestRunId`, or an earlier attempt (which links the
+latest). It then compares two separate facts with the job's `acceptedRevisionId`: the
+attempt's own `resultRevisionId` and its recorded acceptance.
 
-- whether this attempt is the job's `latestRunId` or an earlier attempt (which links the
-  latest);
-- whether its `resultRevisionId` with recorded acceptance is the job's
-  `acceptedRevisionId`;
-- whether its acceptance was superseded by a later accepted revision;
-- whether another attempt recorded the accepted revision, or no revision is accepted.
+- Revision IDs are content addressed (`source_<sha256>`), so equal IDs mean equal sources,
+  not the same attempt.
+- The job record does not name the attempt its acceptance refers to, so no outcome
+  attributes the job's acceptance to the viewed attempt:
+  - recorded acceptance of the same revision says that the job overview locates the
+    accepting attempt;
+  - the same revision without recorded acceptance is a neutral outcome with no refresh
+    prompt, since refreshing cannot change a shared revision.
+- A different recorded acceptance is reported as superseded, but only for an earlier
+  attempt with a result revision. `recordAcceptedRevision` binds only the latest
+  completed candidate, updates the job record atomically and nothing clears it. So
+  recorded acceptance on the latest attempt, recorded acceptance without a result
+  revision, and recorded acceptance while the job names none are reported as
+  disagreements between the two records. Each asks the reader to refresh the attempt and
+  compare again.
+- Only a final attempt record (completed, failed, cancelled or interrupted) can rule itself
+  out and report that another attempt recorded the job's acceptance. A record without a
+  final result names only the accepted revision.
 
-When the two observations disagree, the section says so and asks for a refresh instead
-of reconciling them. Examples are a matching revision without recorded acceptance, or
-recorded acceptance that the job record does not name. A job record that lists no
-latest attempt shows no standing. A response for another job is refused, and a
-confirmed deletion ends the attempt route. Nothing in this section, or anywhere else on
-an earlier attempt's pages, labels that attempt as the accepted reconstruction. This is
-covered by `frontend/tests/attempt-standing.test.tsx`. The real-listener test
+Each comparison is bound to the attempt version shown when it was requested. Refreshing the
+attempt to another version discards the comparison, settled or in flight, and asks for a
+new one. The settled result is also announced through a polite status summary, and the
+section is `aria-busy` while it reads. The read settles in one state update, so a Compare
+button that the browser blurred while disabled gets focus back. The control offers
+**Compare again** only after a job record has been compared. A job
+record that lists no latest attempt shows no standing. A response for another job is
+refused, and a confirmed deletion ends the attempt route. This is covered by
+`frontend/tests/attempt-standing.test.tsx`. The real-listener test
 `WebRevisionSourceRoutesTest` covers the earlier attempt's artifact catalog. It checks
 that the attempt keeps its own run and revision binding and opaque identities after a
 later candidate is accepted. It also checks that cross-run revision filters and replayed

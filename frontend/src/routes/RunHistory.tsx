@@ -18,6 +18,7 @@ import { canRetainMetadata, isDeletedJob, metadataFailureKind } from '../shared/
 import { onLibraryChange } from '../jobs/libraryChannel';
 import { forgetAttemptCommandForDeletedJob } from '../jobs/attemptCommandRecovery';
 import { artifactRouteSearch } from '../jobs/ArtifactCatalog';
+import { RecordedAcceptance } from '../jobs/RecordedAcceptance';
 import { focusSurvivingNotice, useDepartingFocus } from '../shared/departingFocus';
 
 function History({ jobId, basePath, session, onDeleted }: { jobId: string; basePath: string; session: BrowserSession; onDeleted: (failure: unknown) => void }) {
@@ -99,7 +100,7 @@ function History({ jobId, basePath, session, onDeleted }: { jobId: string; baseP
     {data?.items.length === 0 && <p>{copy.noDurableAttemptsAreRecordedForThisJobLegacyActivity}</p>}
     {data && <ul aria-label={copy.recordedAttempts}>{data.items.map(run => <li key={run.runId}>
       <a href={runPath(basePath, jobId, run.runId)}>{textMessage(commonCopy.labeledValue, { label: run.workflow, value: run.runId })}</a>
-      <p>{displayMessage(copy.state, { state: run.state, acceptance: run.acceptance })}</p>
+      <p>{displayMessage(copy.state, { state: run.state, acceptance: <RecordedAcceptance acceptance={run.acceptance} /> })}</p>
       <time dateTime={run.createdAt} title={run.createdAt}>{formatExactTimestamp(run.createdAt)}</time>
       <p class="job-actions">
         <a href={runViewPath(basePath, jobId, run.runId, 'activity')} aria-label={textMessage(copy.activityFor, { runId: run.runId })}>{copy.activity}</a>
