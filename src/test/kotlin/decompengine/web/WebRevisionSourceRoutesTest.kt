@@ -191,6 +191,68 @@ class WebRevisionSourceRoutesTest {
         assertTrue(String(foreign.body()).contains("SOURCE_FILE_NOT_FOUND"))
     }
 
+    /** #502: an earlier attempt's artifacts stay reachable through its own run and revision binding after a later acceptance. */
+    @Test fun `an earlier attempt's artifact catalog stays bound to its own run and revision after a later candidate is accepted`() = withFixture { fixture ->
+        fun binding(value: JsonObject) = value.getValue("binding").jsonObject.let { listOf("jobId", "runId", "revisionId").map { key -> it.getValue(key).jsonPrimitive.contentOrNull } }
+        fun catalog(query: String) = data(get(fixture, "${fixture.api}/artifacts?$query"), "artifacts")
+        fun items(page: JsonObject) = page.getValue("items").jsonArray.map { it.jsonObject }
+        val earlier = "runId=${fixture.first.runId}&revisionId=${fixture.first.revisionId}"
+        val before = catalog(earlier)
+        assertEquals(listOf(fixture.jobId, fixture.first.runId, fixture.first.revisionId), binding(before))
+        assertEquals(listOf("source-manifest", "build-contract"), items(before).map { it.getValue("family").jsonPrimitive.content })
+        assertTrue(items(before).all { binding(it) == listOf(fixture.jobId, fixture.first.runId, fixture.first.revisionId) })
+        val manifestBytes = Files.readAllBytes(fixture.first.tree.resolve("source_tree_manifest.json"))
+        val manifest = items(before).first()
+        assertEquals(sha256(manifestBytes), manifest.getValue("sha256").jsonPrimitive.content)
+        assertEquals("source-inventory-checked", manifest.getValue("verification").jsonPrimitive.content)
+
+        fixture.restart { owner ->
+            val snapshot = (owner.inspect(fixture.jobId) as WorkflowJobInspection.Available).snapshot
+            val attempt = snapshot.attempts.single { it.runId == fixture.second.runId }
+            val candidate = requireNotNull(attempt.candidate)
+            owner.recordAcceptedRevision(fixture.jobId, attempt.runId, snapshot.version, attempt.version, WorkflowAcceptanceReference(
+                fixture.jobId, attempt.runId, candidate.revisionId, candidate.sourceSha256, "graph_node", "acceptance_artifact", candidate.sourceSha256))
+        }
+        // The later acceptance neither relabels nor replaces the earlier attempt's listing or opaque identities.
+        val after = catalog(earlier)
+        assertEquals(items(before), items(after))
+        assertEquals(listOf(fixture.jobId, fixture.second.runId, fixture.second.revisionId),
+            binding(catalog("runId=${fixture.second.runId}&revisionId=${fixture.second.revisionId}")))
+        // Another attempt's revision identity never resolves inside the earlier attempt, and unknown attempts are refused.
+        val crossRun = get(fixture, "${fixture.api}/artifacts?runId=${fixture.first.runId}&revisionId=${fixture.second.revisionId}")
+        assertEquals(404, crossRun.statusCode()); assertTrue(String(crossRun.body()).contains("REVISION_NOT_FOUND"))
+        val unknownRun = get(fixture, "${fixture.api}/artifacts?runId=run_unknown")
+        assertEquals(404, unknownRun.statusCode()); assertTrue(String(unknownRun.body()).contains("RUN_NOT_FOUND"))
+        // Continuation is bounded and signed for this filter: it cannot be replayed against another attempt's filter.
+        fun next(page: JsonObject) = page.getValue("page").jsonObject.getValue("nextCursor").jsonPrimitive.contentOrNull
+        val first = catalog("$earlier&limit=1")
+        val cursor = assertNotNull(next(first))
+        assertEquals(items(after).take(1), items(first))
+        // Each page advances over the fixed family candidates; an absent family (no archive here) ends with an empty page.
+        val continued = mutableListOf<JsonObject>(); var position: String? = cursor; var pages = 0
+        while (position != null && pages++ < 4) {
+            val page = catalog("$earlier&limit=1&cursor=$position")
+            assertTrue(items(page).size <= 1); continued += items(page); position = next(page)
+        }
+        assertNull(position)
+        assertEquals(items(after).drop(1), continued)
+        val replayed = get(fixture, "${fixture.api}/artifacts?runId=${fixture.second.runId}&limit=1&cursor=$cursor")
+        assertEquals(400, replayed.statusCode()); assertTrue(String(replayed.body()).contains("INVALID_CURSOR"))
+        // The content route is session-authorized, job-contained and serves exactly the listed bytes.
+        val href = manifest.getValue("contentHref").jsonPrimitive.content
+        val anonymous = client.send(HttpRequest.newBuilder(URI("http://127.0.0.1:${fixture.server.serverPort}$href")).timeout(Duration.ofSeconds(30))
+            .header("Accept", "application/octet-stream").GET().build(), HttpResponse.BodyHandlers.ofByteArray())
+        assertEquals(401, anonymous.statusCode())
+        val artifactId = manifest.getValue("artifactId").jsonPrimitive.content
+        assertEquals(404, get(fixture, "/w/api/v1/jobs/${"b".repeat(32)}/artifacts/$artifactId/content", "application/octet-stream").statusCode())
+        val download = get(fixture, href, "application/octet-stream")
+        assertEquals(200, download.statusCode()); assertContentEquals(manifestBytes, download.body())
+        // Changed bytes behind an earlier attempt's identity are a conflict, never a silent substitution.
+        Files.write(fixture.first.tree.resolve("source_tree_manifest.json"), manifestBytes + "\n".toByteArray())
+        val changed = get(fixture, href, "application/octet-stream")
+        assertEquals(409, changed.statusCode()); assertTrue(String(changed.body()).contains("ARTIFACT_CHANGED"))
+    }
+
     @Test fun `manifest-only reports and notes are browsable through the real reader with digest checks`() = withFixture { fixture ->
         val files = flat(fixture, fixture.first)
         val recorded = files.filter { it.getValue("commitment").jsonPrimitive.content == "manifest-digest" }
