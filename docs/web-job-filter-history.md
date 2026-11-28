@@ -13,10 +13,11 @@ a pending read completed after Back. No actual service, native process, provider
 authenticated session or browser is started by those controls. Original commands, bounds, native fixtures,
 assertions and bundle budgets remain unchanged. Qualification uses ordinary Actions on the exact source.
 
-This advances selection preservation in #527 and filter history in #495. Their full original acceptance
-criteria remain binding. Run/revision/workspace-tab URL state, comparisons, directory/row pagination,
-restored scroll/focus across every resource and full packaged navigation acceptance are not completed by
-the filter correction. The design contract remains docs/web-navigation.md; #495 and parent #167 stay open.
+This advanced selection preservation in #527 and filter history in #495. The design contract remains
+docs/web-navigation.md. Under the #495 scope decision, the attempt URL state below completes #495 for every view
+that exists today. URL state for the Revisions and Git routes moves to #583 with those routes, and the job
+Artifacts catalog to #551; the attempt artifact list keeps its own keys below. Parent #167 tracks its other
+children.
 
 ## Attempt artifact catalog
 
@@ -40,9 +41,9 @@ inspected case. Sources and cases are zero-based positions within that digest's 
 sorted order). Case identities, reported sources, arguments and bytes are untrusted producer data and never enter
 the address. The first page and an unfiltered list are implicit.
 
-Reading the report, opening the case list, filtering, paging and inspecting a case push history. Refresh replaces
-the entry: refreshing the report closes its case list, and refreshing the case list returns to its first unfiltered
-page. Back, Forward and reload restore the selection with only the bounded report read and one case-artifact read;
+Reading the report, opening the case list, filtering and paging push history. Inspecting a case keeps the page and
+filter, so it replaces the entry, and a run of inspections takes one Back. Refresh replaces the entry: refreshing the
+report closes its case list, and refreshing the case list returns to its first unfiltered page. Back, Forward and reload restore the selection with only the bounded report read and one case-artifact read;
 moving between pages, filters and inspected cases of an opened list reads nothing. An entry without these keys shows
 the unread panel and reads nothing.
 
@@ -51,17 +52,54 @@ case read, and the current artifact's cases are never shown in its place. Malfor
 with an explanation and no read. A source, page or case that the artifact does not have is reported and the list
 falls back to all cases from the first page; it never selects a different case. In each case the next selection
 replaces the entry instead of keeping it as a Back destination. A report without displayable case details says that
-a saved case selection cannot be shown. Validation, artifact catalog and other attempt query keys are preserved.
+a saved case selection cannot be shown, and a record whose case details were omitted reports a saved source, page or
+case it cannot apply next to the omitted-details status. Validation, artifact catalog and other attempt query keys are preserved.
 The router-less embedding keeps the same selection in component state.
 
 ## Activity category
 
-On the named Activity route, the live panel's observation category filter is `activityCategory`, one of `stages`,
-`messages`, `plans`, `usage`, `tools` or `other`; All observations is the absent key. The filter applies to the
-current page only, so a change replaces the entry rather than adding one. Back, Forward and reload return to the
-chosen category, and choosing it starts no activity read. An unrecognized or duplicated saved value shows all
-observations with an explanation and is replaced by the next change. The task digest input stays in the view and
-never enters the address, consistent with saved activity windows. The combined Overview keeps both filters local.
+On the attempt Overview and Activity routes, the live panel's observation category filter is `activityCategory`,
+one of `stages`, `messages`, `plans`, `usage`, `tools` or `other`; All observations is the absent key. Each route
+keeps its own value. The filter applies to the current page only, so a change replaces the entry rather than adding
+one. Back, Forward and reload return to the chosen category, and choosing it starts no activity read. An
+unrecognized or duplicated saved value shows all observations with an explanation and is replaced by the next
+change. The task digest input stays in the view and never enters the address, consistent with saved activity
+windows. The router-less embedding keeps both filters in component state.
+
+## Build log position
+
+On the Build log route, a deliberately opened position is `log={sha256}` (the recording's SHA-256) with
+`logLine={n}` (a one-based line). Opening an earlier range saves its first line, and going to a whole-log search
+result saves that line; both push history. Going to the newest lines pushes an entry without a position, and
+following new lines replaces the entry without one. Loading later lines and scrolling do not add entries. The whole-log
+search text and the in-page find never enter the address.
+
+Back, Forward and reload read that exact recording again from ten lines before the saved line and scroll to it.
+Restoring clears the previous entry's lines first, so a failed read shows its error and Retry, and Retry reads the
+saved position again. A recording with other bytes is reported with both digests and none of its lines are shown in
+place of the saved position; an explicit control opens the newest lines of the current log and replaces the entry. A
+line the recording does not have, and an unavailable or oversized log, are reported explicitly. A malformed saved
+position is explained and the newest lines are shown.
+
+## Address length
+
+Every owner of attempt query state reads and writes at most 4,096 characters of query text. A query that carries none
+of an owner's keys is absent state for that owner, however long, and is never reported as an invalid selection. A
+saved selection in an over-long query is explained as too long to read, and nothing is read for it. A change that
+would take the query past the limit is refused in place: the address, the entry and the current panel stay as they
+were, with an explanation. This applies to the exploration, Activity window and category, build-log position,
+artifact catalog and validation keys.
+
+## Focus after Back and Forward
+
+A pathname change moves focus to the route heading, as the [navigation contract](web-navigation.md#history-traversal-and-heading-focus)
+describes. Back and Forward between entries of one route re-render it in place instead. When such a traversal
+removes or disables the focused control, focus moves to a surviving control and scrolls it into view. Focus that
+survives, or that the reader already moved, is left alone. The check waits until the restored entry's own read
+settles. In the exploration case list, focus lands on the inspected case, the page control leading back to the
+entry just left, the source filter, or Read retained case details once the list closes. In the evidence panel it
+lands on Read exploration evidence. In the build log it lands on the log lines. Read and Refresh controls that a
+browser blurred while they were disabled for their read get focus back once it settles.
 
 ## Attempt URL state summary
 
@@ -71,15 +109,18 @@ never enters the address, consistent with saved activity windows. The combined O
 | Attempt tab (Overview, Activity, Evidence, Build log) | Path suffix: none, `/activity`, `/evidence`, `/logs` | Push on navigation |
 | Library filters and page | `/` query, see above and [job pagination](web-job-pagination.md) | Push on submit and paging |
 | Attempt history page | `J/runs?cursor=` | Push on paging |
-| Saved activity window | `after`, `through`, optional `event` | Push on opening |
-| Activity category | `activityCategory` | Replace |
+| Saved activity window (Activity) | `after`, `through`, optional `event` | Push on opening |
+| Activity category (Overview and Activity) | `activityCategory` | Replace |
+| Build log position (Build log) | `log`, `logLine` | Push; following replaces |
 | Validation observation and comparison | `validation*`, `baseline*`, `comparisonPage` ([navigation](web-navigation.md#saved-validation-observations-and-comparisons)) | Push on selection |
 | Artifact catalog | `artifacts`, `artifactCursor` | Push; Refresh replaces |
-| Exploration report and cases | `exploration`, `explorationArtifact`, `explorationSource`, `explorationPage`, `explorationCase` | Push; Refresh replaces |
-| Source position, snapshot pin, search and comparison | Source route query ([navigation](web-navigation.md#first-source-observation-in-history)) | Push; first pin replaces |
-| Structure search, kind and page | Structure route query | Push |
+| Exploration report and cases (Overview and Evidence) | `exploration`, `explorationArtifact`, `explorationSource`, `explorationPage`, `explorationCase` | Push; inspecting and Refresh replace |
+| Source file position and snapshot pin | `byte`, `line`; `sourceSha256`, `metadataVersion` ([navigation](web-navigation.md#first-source-observation-in-history)); fragments stay with the browser | Push; first pin replaces |
+| Source directory page, search and comparison | Directory `cursor`; search `q`, `match`, `case`, `directory`, `path`; comparison route | Push |
+| Structure filters, sort, kind and page | Function `sort`, `order`, `search`, `status`, `evidence`, `ownership`, `module`, `cursor`; module `kind`, `cursor` | Push |
 
 A stale attempt or revision id stays in the address and its links; the route shows its explicit unavailable state
 and never substitutes another attempt or revision. The job overview has no tabs. The activity task digest, build-log
-search text and the source preview's row window stay in the view. These controls are JSDOM route tests with an inert
-transport; they do not claim physical scroll or focus restoration across resources.
+search text and the source preview's row window stay in the view. The JSDOM route tests use an inert transport; the
+packaged history journey in pinned Chrome checks the same Back, Forward, reload and focus behaviour with keyboard
+input. Scroll is not restored to a pixel offset; the restored target is focused and in view.

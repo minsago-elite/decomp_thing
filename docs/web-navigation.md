@@ -310,9 +310,10 @@ retained exploration and validation panels. The overview preserves its combined 
 Navigation and browser Back/Forward only select read-only views. A result-source link continues
 to use the revision recorded by that attempt; it never advances to the latest job revision.
 
-These routes implement the currently available attempt views. The full workspace Structure,
-Revisions, Artifacts and Git routes, URL-bound continuation/comparison state and physical
-scroll/selection restoration still require their original implementation and qualification.
+These routes implement the currently available attempt views, and their remaining query state is
+summarized in [job filter history](web-job-filter-history.md#attempt-url-state-summary). The Revisions
+and Git routes and their URL state belong to #583, and the job Artifacts catalog to #551. Scroll is
+not restored to a pixel offset; a restored target is focused and in view.
 
 
 ## Job snapshot page history
@@ -434,8 +435,9 @@ or the full cross-resource scroll/selection acceptance.
 
 The run component subscribes to the router's URL directly. Validation metadata
 owns the validation/baseline/comparison query namespace; unrelated existing run
-query context is preserved. The artifact catalog, exploration evidence and
-Activity category keys, and a summary of all attempt URL state, are in
+query context is preserved. The artifact catalog, exploration evidence, Activity
+category and build-log position keys, the shared address-length rule, focus after
+Back and Forward, and a summary of all attempt URL state are in
 [job filter history](web-job-filter-history.md#attempt-url-state-summary). Namespace keys remain strictly parsed, and requests
 and publication are fenced by the complete current URI. A legacy embedding
 without a router still uses its supplied navigation port or explicit local reads.
@@ -470,9 +472,9 @@ selection fields make no Activity request. A gap, missing selected event, mismat
 response or exhausted read bound preserves the URL and shows recovery. Retry is
 explicit. New route/client bindings abort and reject obsolete responses.
 
-This is an event-window foundation. Log ranges, task/session/revision evidence
-destinations, complete workspace addressing and physical scroll/focus/selection
-qualification remain with their existing open acceptance criteria.
+This is an event-window foundation. Build-log positions have their own keys on the
+Build log route ([build log position](web-job-filter-history.md#build-log-position)).
+Task, session and revision evidence destinations remain with their own issues.
 
 
 ## First source observation in history
