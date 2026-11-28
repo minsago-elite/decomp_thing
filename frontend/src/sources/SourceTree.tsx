@@ -10,7 +10,7 @@ import { restoreSettledFocus } from '../shared/departingFocus';
 import { usePrivateTransport } from '../session/PrivateTransport';
 import { beginSourceRead, bindDirectory, directoryReadRoute, removedDirectory, sourcePreviewNotice, sourceReadMessage } from './navigation';
 import { sourceDiffPath } from './diff';
-import { EMPTY_SOURCE_TREE, SOURCE_TREE_INDENT_LEVELS, SOURCE_TREE_ROW_LIMIT, canContinue, collapseBranch, continueBranch, entryIdentity,
+import { EMPTY_SOURCE_TREE, SOURCE_TREE_INDENT_LEVELS, SOURCE_TREE_ROW_LIMIT, canContinue, canRetry, collapseBranch, continueBranch, entryIdentity,
   expandBranch, expansionCost, retryBranch, settleBranch, withinRowLimit } from './tree';
 import type { SourceBranch, SourceTreeAnnouncement, SourceTreeState } from './tree';
 
@@ -144,8 +144,9 @@ export function SourceTree({ selected, page, basePath, pin, maximumChunkBytes, o
         {removedDirectory(branch.failure)
           // The selector is gone from this revision: recover unpinned, from the revision root or a comparison.
           ? <p><a href={sourceDirectoryPath(basePath, selected)}>{copy.openRoot}</a>{' '}<a href={sourceDiffPath(basePath, selected)}>{copy.compareRevisions}</a></p>
-          : branch.total === null || continuable ? <button type="button" onClick={event => retry(branch, event.currentTarget)}>{copy.treeRetry}</button>
-          : branch.nextCursor !== null ? ownPage(branch.directoryId, branch.displayName) : null}
+          // A retry is offered only when its read still fits the row budget; otherwise the directory's own page reads it.
+          : canRetry(state, pageRows, branch) ? <button type="button" onClick={event => retry(branch, event.currentTarget)}>{copy.treeRetry}</button>
+          : branch.total === null || branch.nextCursor !== null ? ownPage(branch.directoryId, branch.displayName) : null}
       </div>}
       {branch.items.length > 0 && entries(branch.items, branch.directoryId, textMessage(copy.treeContents, { name: branch.displayName }), depth)}
       {remaining > 0 && <p>{textMessage(pluralForm(remaining, { one: copy.treeIncompleteOne, other: copy.treeIncomplete }),

@@ -29,7 +29,7 @@ export interface SourceBranch {
 
 /** What the tree's one persistent polite status region last reported. */
 export type SourceTreeAnnouncement =
-  | { kind: 'loading'; name: string }
+  | { kind: 'loading'; directoryId: string; name: string }
   | { kind: 'loaded'; name: string; count: number; total: number }
   | null;
 
@@ -86,7 +86,7 @@ export function expandBranch(state: SourceTreeState, pageRows: number, child: Re
   const branches = new Map(state.branches);
   branches.set(child.directoryId, { directoryId: child.directoryId, parentId, displayName: child.displayName,
     sourceFileCount: child.sourceFileCount, items: [], total: null, nextCursor: null, status: 'loading', failure: null, reserved: cost });
-  return { state: { branches, limited, announcement: { kind: 'loading', name: child.displayName } }, read: true };
+  return { state: { branches, limited, announcement: { kind: 'loading', directoryId: child.directoryId, name: child.displayName } }, read: true };
 }
 
 /** Read the next page of an incomplete branch when the budget allows; the branch keeps its loaded entries meanwhile. */
@@ -96,7 +96,7 @@ export function continueBranch(state: SourceTreeState, pageRows: number, directo
   const cost = continuationCost(branch);
   if (!withinRowLimit(pageRows, state, cost)) return { state, cursor: null };
   const branches = new Map(state.branches).set(directoryId, { ...branch, status: 'loading', failure: null, reserved: cost });
-  return { state: { ...state, branches, announcement: { kind: 'loading', name: branch.displayName } }, cursor: branch.nextCursor };
+  return { state: { ...state, branches, announcement: { kind: 'loading', directoryId, name: branch.displayName } }, cursor: branch.nextCursor };
 }
 
 /** Whether an explicit continuation of this branch could be read now. */
@@ -138,10 +138,15 @@ export function settleBranch(state: SourceTreeState, directoryId: string, outcom
   return { ...state, branches, announcement };
 }
 
-/** Retry a failed branch: its first page again, or its next page when the budget allows. */
+/** Whether a failed branch's read could be retried now: its first page or its next page must still fit the budget. */
+export function canRetry(state: SourceTreeState, pageRows: number, branch: SourceBranch): boolean {
+  return branch.total === null ? withinRowLimit(pageRows, state, expansionCost(childOf(branch))) : canContinue(state, pageRows, branch);
+}
+
+/** Retry a failed branch: its first page again, or its next page, only when the budget allows that read. */
 export function retryBranch(state: SourceTreeState, pageRows: number, directoryId: string): { state: SourceTreeState; read: boolean; cursor: string | null } {
   const branch = state.branches.get(directoryId);
-  if (!branch || branch.status !== 'failed') return { state, read: false, cursor: null };
+  if (!branch || branch.status !== 'failed' || !canRetry(state, pageRows, branch)) return { state, read: false, cursor: null };
   if (branch.total !== null) {
     const ready = { ...state, branches: new Map(state.branches).set(directoryId, { ...branch, status: 'ready' as const, failure: null }) };
     const continued = continueBranch(ready, pageRows, directoryId);
@@ -168,5 +173,7 @@ export function collapseBranch(state: SourceTreeState, directoryId: string): { s
   }
   const gone = new Set([directoryId, ...discarded]);
   const limited = new Map([...state.limited].filter(([id, parentId]) => !gone.has(id) && !gone.has(parentId)));
-  return { state: { ...state, branches, limited }, discarded };
+  // A cancelled read must not leave its "Loading contents of …" announcement standing.
+  const announcement = state.announcement?.kind === 'loading' && gone.has(state.announcement.directoryId) ? null : state.announcement;
+  return { state: { branches, limited, announcement }, discarded };
 }

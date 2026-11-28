@@ -377,10 +377,13 @@ it('abandons a pending expansion when its directory is collapsed', async () => {
   expect(signal?.aborted).toBe(false);
   fireEvent.click(toggle('src'));
   expect(signal?.aborted).toBe(true);
+  // The cancelled read leaves no "Loading contents of src…" standing in the polite status region.
+  expect(status().textContent).toBe('');
   release(server.serve('revisionDirectory', `/jobs/${jobId}/runs/run_1/revisions/revision_1/source-directories/${server.directories.get('src')}?limit=50`));
   await settle();
   expect(toggle('src').getAttribute('aria-expanded')).toBe('false');
   expect(mounted()).toBe(2);
+  expect(status().textContent).toBe('');
 });
 
 it.each([
@@ -451,6 +454,29 @@ it('refuses a continuation retry that the row budget no longer allows and offers
   expect(within(failed).queryByRole('button', { name: sourceCopy.treeLoadMore })).toBeNull();
   expect(within(failed).getByRole('link', { name: textMessage(sourceCopy.treeOpenDirectory, { name: 'many files' }) })
     .getAttribute('href')).toBe(`${revisionPath('revision_1')}/sources/${server.directories.get('many files')}?${pinned}`);
+}, LARGE_TREE_MS);
+
+it('offers a failed first-page retry only while it fits, otherwise the own page (A-J3 round 2)', async () => {
+  const server = syntheticServer('revision_1', largeTree());
+  await open(server, `${revisionPath('revision_1')}/sources/root`);
+  const manyId = server.directories.get('many files')!;
+  transport.get.mockImplementation((kind, route) => route.includes(`/source-directories/${manyId}`)
+    ? Promise.reject(new ApiClientError('timeout')) : Promise.resolve().then(() => server.serve(kind, route)));
+  fireEvent.click(toggle('many files'));
+  await settle();
+  expect(within(region('many files')).getByRole('alert')).toBeTruthy();
+  expect(within(region('many files')).getByRole('button', { name: sourceCopy.treeRetry })).toBeTruthy();
+  // Siblings then use the budget: 50 + 17 × 25 = 475 rows, so the failed directory's 50-row first page no longer fits.
+  for (const name of modules(17)) { fireEvent.click(toggle(name)); await settle(); }
+  expect(mounted()).toBe(475);
+  const before = transport.get.mock.calls.length;
+  const failed = region('many files');
+  // Without the fix the retry stayed, read nothing and replaced the error with the row-limit notice.
+  expect(within(failed).queryByRole('button', { name: sourceCopy.treeRetry })).toBeNull();
+  expect(within(failed).getByRole('alert')).toBeTruthy();
+  expect(within(failed).getByRole('link', { name: textMessage(sourceCopy.treeOpenDirectory, { name: 'many files' }) })
+    .getAttribute('href')).toBe(`${revisionPath('revision_1')}/sources/${manyId}?${pinned}`);
+  expect(transport.get.mock.calls.length).toBe(before);
 }, LARGE_TREE_MS);
 
 it('keeps a read that settles before the next render when a sibling is expanded at once (G-J1)', async () => {

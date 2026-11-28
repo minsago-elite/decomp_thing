@@ -3,7 +3,7 @@ import { expect, it } from 'vitest';
 import type { RevisionDirectory, RevisionDirectoryChild, RevisionDirectoryEntry } from '../src/api/generated';
 import { ApiClientError } from '../src/api/errors';
 import { sourcePreviewNotice } from '../src/sources/navigation';
-import { EMPTY_SOURCE_TREE, SOURCE_TREE_ROW_LIMIT, acceptBranchPage, canContinue, collapseBranch, continueBranch, continuationCost, entryPrecedes,
+import { EMPTY_SOURCE_TREE, SOURCE_TREE_ROW_LIMIT, acceptBranchPage, canContinue, canRetry, collapseBranch, continueBranch, continuationCost, entryPrecedes,
   expandBranch, mountedRows, retryBranch, settleBranch } from '../src/sources/tree';
 import type { SourceBranch, SourceTreeState } from '../src/sources/tree';
 
@@ -147,18 +147,46 @@ it('retries a failed continuation only when the budget allows, and never silentl
   expect(refused.state).toBe(state);
 });
 
+it('offers a failed first page again only while its read still fits the row budget (A-J3 round 2)', () => {
+  const owner = child('late', 1, 120);
+  let state = expandBranch(EMPTY_SOURCE_TREE, 50, owner, 'root').state;
+  state = settleBranch(state, owner.directoryId, { failure: new ApiClientError('timeout') });
+  expect(canRetry(state, 50, state.branches.get(owner.directoryId)!)).toBe(true);
+  expect(retryBranch(state, 50, owner.directoryId)).toMatchObject({ read: true, cursor: null });
+  // Siblings then fill the budget to 475 rows: a 50-row first page no longer fits.
+  for (let index = 0; index < 17; index++) state = opened(state, child(`module ${index}`, 10 + index, 500), names(25, 100 + index * 25), 25, null);
+  expect(mountedRows(50, state)).toBe(475);
+  const failed = state.branches.get(owner.directoryId)!;
+  expect(canRetry(state, 50, failed)).toBe(false);
+  // Without the fix the retry silently turned the error into an over-limit mark and read nothing.
+  const refused = retryBranch(state, 50, owner.directoryId);
+  expect(refused).toMatchObject({ read: false, cursor: null });
+  expect(refused.state).toBe(state);
+  expect(refused.state.branches.get(owner.directoryId)!.status).toBe('failed');
+  // A small directory whose first page still fits keeps its retry.
+  const small = child('small', 2, 20);
+  let tight = expandBranch(state, 50, small, 'root').state;
+  tight = settleBranch(tight, small.directoryId, { failure: new ApiClientError('timeout') });
+  expect(canRetry(tight, 50, tight.branches.get(small.directoryId)!)).toBe(true);
+});
+
 it('announces the start and the complete or partial outcome of each settled read', () => {
   const owner = child('src', 1, 120);
   const started = expandBranch(EMPTY_SOURCE_TREE, 50, owner, 'root');
-  expect(started.state.announcement).toEqual({ kind: 'loading', name: 'src' });
+  expect(started.state.announcement).toEqual({ kind: 'loading', directoryId: owner.directoryId, name: 'src' });
   const partial = settleBranch(started.state, owner.directoryId, { page: page(owner, names(50), 120, 'next_1') });
   expect(partial.announcement).toEqual({ kind: 'loaded', name: 'src', count: 50, total: 120 });
   const small = child('one', 2, 1);
   const complete = opened(partial, small, names(1, 500), 1, null);
   expect(complete.announcement).toEqual({ kind: 'loaded', name: 'one', count: 1, total: 1 });
-  // A settled read whose branch was collapsed meanwhile changes nothing.
+  // Collapsing a pending branch cancels its read and clears its loading announcement; a late settle changes nothing.
   const gone = collapseBranch(started.state, owner.directoryId).state;
+  expect(gone.announcement).toBeNull();
   expect(settleBranch(gone, owner.directoryId, { page: page(owner, names(50), 120, 'next_1') })).toBe(gone);
+  // Another directory's pending announcement survives an unrelated collapse, and a settled outcome is kept.
+  const other = expandBranch(complete, 50, child('other', 3, 10), 'root').state;
+  expect(collapseBranch(other, small.directoryId).state.announcement).toEqual({ kind: 'loading', directoryId: `dir_3_1_${hex(3)}`, name: 'other' });
+  expect(collapseBranch(complete, owner.directoryId).state.announcement).toEqual(complete.announcement);
 });
 
 it('explains preview availability from server declarations and the reported runtime only', () => {
