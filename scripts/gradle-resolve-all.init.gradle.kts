@@ -12,8 +12,14 @@ allprojects {
         description = "Resolves every resolvable configuration without leniency"
         doLast {
             resolvable.sortedBy { it.name }.forEach { configuration ->
-                val files = configuration.incoming.artifactView { lenient(false) }.files.files
-                println("resolved $projectPath ${configuration.name}: ${files.size} files")
+                val artifacts = configuration.incoming.artifactView { lenient(false) }.artifacts.artifacts
+                val modules = artifacts.map { it.id.componentIdentifier }
+                    .filterIsInstance<org.gradle.api.artifacts.component.ModuleComponentIdentifier>()
+                    .map { "${it.group}:${it.module}:${it.version}" }.toSortedSet()
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(modules.joinToString("\n").toByteArray()).joinToString("") { "%02x".format(it) }
+                println("resolved $projectPath ${configuration.name}: ${artifacts.size} files, " +
+                    "${modules.size} modules, module digest ${digest.take(16)}")
             }
         }
     }

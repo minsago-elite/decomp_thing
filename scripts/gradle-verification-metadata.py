@@ -19,10 +19,19 @@ check COMMITTED REGENERATED SUPPLEMENT KEYRING
 build-repository METADATA FILES_2_1 OUTPUT
     Copy every pinned artifact from a Gradle cache's files-2.1 tree into a new
     Maven-layout repository, keeping only files whose SHA-256 matches the
-    metadata, plus their detached .asc signatures. Fail if a pinned artifact is
-    missing. Then write verified-repository.sha256.
+    metadata, plus their detached .asc signatures. A file is published at the
+    URL that its pinned Gradle Module file declares. Fail if a pinned artifact
+    is missing. Each module gets a maven-metadata.xml that lists exactly its
+    pinned versions. Then write verified-repository.sha256.
+
+validate-repository METADATA REPOSITORY
+    Fail unless REPOSITORY holds exactly the layout build-repository derives from
+    METADATA, byte for byte: every pinned file, every version listing and the
+    manifest. The only other files allowed are detached .asc signatures of
+    pinned files. Run it before using a restored repository.
 """
 import hashlib
+import json
 import re
 import sys
 import xml.etree.ElementTree as ET
@@ -248,41 +257,146 @@ def check(committed_path, regenerated_path, supplement_path, keyring):
           f"({len(extra)} supplemental); {rules} exact trusted-key rules are valid")
 
 
+def module_urls(data, label):
+    """Map each file name in a Gradle Module file to the URL it is published at."""
+    try:
+        module = json.loads(data)
+    except ValueError as error:
+        fail(f"{label}: invalid Gradle Module file: {error}")
+    urls = {}
+    for variant in module.get("variants", []):
+        for entry in variant.get("files", []):
+            name, url = entry.get("name"), entry.get("url")
+            if not (isinstance(name, str) and isinstance(url, str) and SAFE_NAME.fullmatch(url)):
+                fail(f"{label}: unsupported file entry {entry}")
+            if urls.setdefault(name, url) != url:
+                fail(f"{label}: {name} has more than one URL")
+    return urls
+
+
+def repository_layout(pinned, read):
+    """Return {relative path: bytes} for the pinned files that read() supplies.
+
+    read(key, url) returns candidate byte strings for a pinned key published at
+    url. Only bytes whose SHA-256 matches the pin are used. Files are published at
+    the URL that their pinned Gradle Module file declares, and each module gets a
+    maven-metadata.xml listing exactly its pinned versions, which Gradle reads for
+    version ranges.
+    """
+    def pick(key, url):
+        return next((d for d in read(key, url) if hashlib.sha256(d).hexdigest() == pinned[key]), None)
+
+    published = {}
+    modules = {k: pick(k, k[3]) for k in pinned if k[3].endswith(".module")}
+    for key, data in modules.items():
+        if data is not None:
+            for name, url in module_urls(data, ":".join(key)).items():
+                if (*key[:3], name) in pinned:
+                    published[(*key[:3], name)] = url
+    found, missing = {}, []
+    for key in sorted(pinned):
+        url = published.get(key, key[3])
+        data = modules[key] if key in modules else pick(key, url)
+        if data is None:
+            missing.append(key)
+        else:
+            found[(*key[:3], url)] = data
+    if missing:
+        fail(f"{len(missing)} pinned artifact(s) are missing or altered, for example {missing[:3]}")
+    layout = {Path(*g.split("."), n, v, f).as_posix(): d for (g, n, v, f), d in found.items()}
+    if len(layout) != len(pinned):
+        fail("two pinned files map to the same repository path")
+    versions = {}
+    for group, name, version, _ in pinned:
+        versions.setdefault((group, name), set()).add(version)
+    for (group, name), values in sorted(versions.items()):
+        listing = "".join(f"<version>{v}</version>" for v in sorted(values))
+        layout[Path(*group.split("."), name, "maven-metadata.xml").as_posix()] = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            f"<metadata><groupId>{group}</groupId><artifactId>{name}</artifactId>"
+            f"<versioning><versions>{listing}</versions></versioning></metadata>\n").encode()
+    return layout, set(found)
+
+
+def write_manifest(output, entries):
+    manifest = "".join(f"{hashlib.sha256(d).hexdigest()}  {p}\n" for p, d in sorted(entries.items()))
+    (output / MANIFEST).write_text(manifest, encoding="ascii")
+    return hashlib.sha256(manifest.encode()).hexdigest()
+
+
 def build_repository(metadata, files, output):
     pinned = pins(parse(metadata), metadata)
     files, output = Path(files), Path(output)
     if output.exists() or output.is_symlink():
         fail(f"{output} already exists")
-    found = {}
+    candidates = {}
     for path in sorted(files.glob("*/*/*/*/*")):
-        group, name, version, _, file = path.relative_to(files).parts
-        if path.is_symlink() or not path.is_file():
-            continue
-        signed = file.endswith(".asc")
-        key = (group, name, version, file.removesuffix(".asc") if signed else file)
-        if key not in pinned or not all(SAFE_NAME.fullmatch(p) for p in (group, name, version, file)):
-            continue
-        data = path.read_bytes()
-        if not signed and hashlib.sha256(data).hexdigest() != pinned[key]:
-            continue
-        found.setdefault((key, signed), data)
-    missing = sorted(k for k in pinned if (k, False) not in found)
-    if missing:
-        fail(f"{len(missing)} pinned artifact(s) are missing from {files}, for example {missing[:3]}")
-    manifest = []
-    for ((group, name, version, file), signed), data in sorted(found.items()):
-        relative = Path(*group.split("."), name, version, file + (".asc" if signed else ""))
+        parts = path.relative_to(files).parts
+        if not path.is_symlink() and path.is_file() and all(SAFE_NAME.fullmatch(p) for p in parts):
+            candidates.setdefault((*parts[:3], parts[4]), []).append(path)
+
+    def read(key, url):
+        return [p.read_bytes() for p in candidates.get(key, []) + candidates.get((*key[:3], url), [])]
+
+    layout, published = repository_layout(pinned, read)
+    # Detached signatures aren't pinned. Gradle uses them only to verify the
+    # signature of a pinned file, whose SHA-256 it still checks, so a bad one can
+    # only fail the build.
+    for group, name, version, url in published:
+        for path in candidates.get((group, name, version, url + ".asc"), [])[:1]:
+            layout[Path(*group.split("."), name, version, url + ".asc").as_posix()] = path.read_bytes()
+    for relative, data in layout.items():
         target = output / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
-        manifest.append(f"{hashlib.sha256(data).hexdigest()}  {relative.as_posix()}")
-    (output / MANIFEST).write_text("\n".join(manifest) + "\n", encoding="ascii")
-    signatures = sum(1 for (_, signed) in found if signed)
-    print(f"verified repository: {len(pinned)} pinned artifacts and {signatures} signatures in {output}")
+    digest = write_manifest(output, layout)
+    signatures = sum(1 for p in layout if p.endswith(".asc"))
+    print(f"verified repository: {len(pinned)} pinned artifacts, {signatures} signatures, "
+          f"manifest {digest}")
+
+
+def validate_repository(metadata, repository):
+    """Require REPOSITORY to be exactly what the committed metadata determines."""
+    pinned = pins(parse(metadata), metadata)
+    root = Path(repository)
+    if root.is_symlink() or not root.is_dir():
+        fail(f"{root} is not a directory")
+    present = {}
+    for path in root.rglob("*"):
+        relative = path.relative_to(root).as_posix()
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            fail(f"{root}: unexpected entry {relative}")
+        if path.is_file() and relative != MANIFEST:
+            present[relative] = path
+
+    def read(key, url):
+        path = present.get(Path(*key[0].split("."), *key[1:3], url).as_posix())
+        return [path.read_bytes()] if path else []
+
+    expected, published = repository_layout(pinned, read)
+    signatures = {Path(*g.split("."), n, v, u + ".asc").as_posix() for g, n, v, u in published}
+    for relative, path in present.items():
+        if relative in expected:
+            if path.read_bytes() != expected[relative]:
+                fail(f"{root}: {relative} differs from the pinned content")
+        elif relative not in signatures:
+            fail(f"{root}: {relative} is not a pinned file")
+    absent = sorted(set(expected) - set(present))
+    if absent:
+        fail(f"{root}: missing {absent[:3]}")
+    manifest = root / MANIFEST
+    entries = {r: p.read_bytes() for r, p in present.items()}
+    expected_manifest = "".join(f"{hashlib.sha256(d).hexdigest()}  {p}\n" for p, d in sorted(entries.items()))
+    if not manifest.is_file() or manifest.read_text(encoding="ascii") != expected_manifest:
+        fail(f"{root}: {MANIFEST} doesn't match the repository")
+    print(f"verified repository matches {metadata}: {len(pinned)} pinned artifacts, "
+          f"{len(present) - len(expected)} signatures, manifest "
+          f"{hashlib.sha256(expected_manifest.encode()).hexdigest()}")
 
 
 def main():
-    commands = {"finalize": (finalize, 2), "check": (check, 4), "build-repository": (build_repository, 3)}
+    commands = {"finalize": (finalize, 2), "check": (check, 4), "build-repository": (build_repository, 3),
+                "validate-repository": (validate_repository, 2)}
     if len(sys.argv) < 2 or sys.argv[1] not in commands or len(sys.argv) - 2 != commands[sys.argv[1]][1]:
         raise SystemExit(__doc__)
     function, _ = commands[sys.argv[1]]
