@@ -104,6 +104,20 @@ it.each(['overview', 'activity', 'evidence', 'logs'] as const)('keeps a stale at
   } finally { auth.dispose(); cleanup(); }
 });
 
+it('keeps a stale revision id in the source address and explains it without reading another revision', async () => {
+  const auth = await session();
+  const stale = `${at('overview')}/revisions/revision_missing/sources/root`;
+  transport.get.mockImplementation(() => Promise.reject(new ApiClientError('http_error', { status: 404, serverCode: 'REVISION_NOT_FOUND' })));
+  history.replaceState(null, '', stale);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    expect((await screen.findByRole('alert')).textContent).toContain('This recorded input or snapshot is unavailable.');
+    expect(location.pathname).toBe(stale);
+    expect(transport.get.mock.calls.length).toBeGreaterThan(0);
+    expect(transport.get.mock.calls.every(([, path]) => path.includes('/revisions/revision_missing/'))).toBe(true);
+  } finally { auth.dispose(); cleanup(); }
+});
+
 it('keeps the Activity tab category filter in the address in place while the task digest stays local', async () => {
   const auth = await session();
   history.replaceState(null, '', at('activity'));
