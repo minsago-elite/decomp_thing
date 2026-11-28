@@ -107,6 +107,9 @@ internal class BuiltinJournal private constructor(
         terminal = kind == BuiltinJournalKind.TERMINAL
     }
 
+    /** Match-only predicate on an original value: does any declared spelling occur in it? */
+    fun declares(value: String): Boolean = guarded { redactor.matches(value) }
+
     /** Harness-designated content (provider, tool and caller values) only; schema-owned fields never pass here. */
     fun content(value: JsonElement): JsonElement = guarded { redactor.redactContent(value) }
 
@@ -125,18 +128,38 @@ internal class BuiltinJournal private constructor(
         internal fun compliantBytes(bytes: ByteArray, redactor: BuiltinRedactor) =
             !redactor.matches(bytes.decodeToString(throwOnInvalidSequence = true))
 
-        /** Re-read the inspected journal without following links and scan its exact committed bytes. */
+        internal class CommittedScan(val sha256: String, val bytes: Long, val clean: Boolean, val carry: String)
+
+        /**
+         * Stream committed bytes once from the channel's current position: a digest plus a match-only scan
+         * over the same reads, holding only a bounded carry rather than the prefix.
+         */
+        internal fun scanCommitted(channel: FileChannel, limit: Long, redactor: BuiltinRedactor): CommittedScan {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val scan = BuiltinStreamingScan(redactor)
+            val buffer = ByteBuffer.allocate(8192)
+            var read = 0L
+            while (true) {
+                buffer.clear()
+                val size = channel.read(buffer)
+                if (size < 0) break
+                check(size > 0 && size <= limit - read)
+                read += size; digest.update(buffer.array(), 0, size); scan.update(buffer.array(), 0, size)
+            }
+            val clean = scan.finish()
+            return CommittedScan(digest.digest().joinToString("") { "%02x".format(it) }, read, clean, scan.carry)
+        }
+
+        /** Re-read the inspected journal without following links and stream-scan its exact committed bytes. */
         internal fun compliantCommittedBytes(configuration: BuiltinJournalConfiguration, inspection: BuiltinJournalInspection,
             expected: BuiltinJournalCommitment, redactor: BuiltinRedactor): Boolean {
             check(expected.bytes in 1..configuration.maximumBytes)
-            val raw = FileChannel.open(configuration.path, READ, NOFOLLOW_LINKS).use { channel ->
+            val scanned = FileChannel.open(configuration.path, READ, NOFOLLOW_LINKS).use { channel ->
                 check(channel.size() == expected.bytes)
-                val buffer = ByteBuffer.allocate(expected.bytes.toInt())
-                while (buffer.hasRemaining()) check(channel.read(buffer) > 0)
-                buffer.array()
+                scanCommitted(channel, expected.bytes, redactor)
             }
-            check(hash(raw) == inspection.contentSha256)
-            return compliantBytes(raw, redactor)
+            check(scanned.bytes == expected.bytes && scanned.sha256 == inspection.contentSha256)
+            return scanned.clean
         }
 
         fun open(configuration: BuiltinJournalConfiguration, request: AgentExecutionRequest, secrets: List<String>): BuiltinJournal {
@@ -233,25 +256,15 @@ internal class BuiltinJournal private constructor(
                 val key = Files.readAttributes(configuration.path, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey() ?: error("No identity")
                 verifyParent(configuration.path); verifyFile(configuration.path, key)
                 check(channel.size() == expected.bytes)
-                val digest = MessageDigest.getInstance("SHA-256")
-                val buffer = ByteBuffer.allocate(8192)
-                val committed = java.io.ByteArrayOutputStream(expected.bytes.toInt())
-                var read = 0L
-                while (true) {
-                    buffer.clear()
-                    val size = channel.read(buffer)
-                    if (size < 0) break
-                    check(size > 0 && size <= expected.bytes - read)
-                    read += size; digest.update(buffer.array(), 0, size); committed.write(buffer.array(), 0, size)
-                }
-                check(read == expected.bytes && digest.digest().joinToString("") { "%02x".format(it) } == inspection.contentSha256)
-                // The tree check above cannot see serialization escapes; scan the exact bytes under this lock.
-                val raw = committed.toByteArray()
-                check(compliantBytes(raw, redactor))
+                // The tree check above cannot see serialization escapes; digest and scan the exact bytes in one
+                // streamed pass under this lock, keeping only a bounded carry.
+                val scanned = scanCommitted(channel, expected.bytes, redactor)
+                check(scanned.bytes == expected.bytes && scanned.sha256 == inspection.contentSha256)
+                check(scanned.clean)
                 verifyFile(configuration.path, key)
                 val journal = BuiltinJournal(configuration, channel, lock, key, redactor)
                 journal.count = expected.records; journal.bytes = expected.bytes; journal.head = expected.headSha256
-                journal.tail = raw.decodeToString().takeLast(redactor.carry)
+                journal.tail = scanned.carry
                 return journal to inspection.records.last().getValue("payload").jsonObject
             } catch (_: Exception) {
                 try { channel?.close() } catch (_: Exception) { }

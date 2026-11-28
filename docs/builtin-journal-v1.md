@@ -36,7 +36,13 @@ Declared secrets are admitted fail closed. Configuration is refused, before any 
 provider call or tool effect, when a secret has fewer than 8 or more than 4096 characters, is a JSON
 literal (`true`, `false`, `null`), contains only digits, contains or is contained in the
 `[REDACTED]` marker, consists only of the `*` evidence mask, contains or is contained in a redaction
-alias spelling (below), or is not valid Unicode text. These
+alias spelling (below), or is not valid Unicode text. It is also refused when any of its matched
+spellings occurs in the fixed serialized syntax of the journal and archive: every schema key as
+`"key":` and with each literal it can carry, every record kind and fixed enum value as `"value"` and
+`"key":"value"`, and fixed literals such as `"version":1` and `"schemaVersion":1`. That corpus is
+generated from `BuiltinTranscriptSchema` (enum values from their enum constants), and a drift test
+requires every schema-owned key and fixed value in real journals and archives to be registered there.
+Fixed syntax spanning several fields is not enumerated; the byte scan below fails it closed at write. These
 shapes would let redaction rewrite evidence vocabulary (versions, booleans, counts) or let the
 marker or mask itself spell a declared secret.
 
@@ -63,13 +69,15 @@ declared spelling anywhere fails the append closed. This also catches redaction 
 itself spell a declared secret. Because serialization can create a spelling the record tree never
 contained (a real tab written as `\t`, or characters joined across a record separator), the exact
 UTF-8 bytes of each frame, joined to the end of the previous frame, are scanned as well. Reopening a
-checkpoint scans the exact committed bytes it rehashes under its lock, and archive export scans both
-the raw committed journal bytes and the final archive bytes. Each also checks every committed record,
+checkpoint digests and scans the exact committed bytes in one streamed pass under its lock, and archive
+export stream-scans the raw committed journal bytes and scans the final archive bytes. Streamed scans
+keep only a carry of the longest spelling minus one character, never the whole prefix. Each also checks every committed record,
 envelope included, and refuses a prefix written under older or weaker rules without rewriting it.
 
 Tool-call IDs and tool names are correlation keys, so redaction never collapses two of them into one
 `[REDACTED]`. An ID or name that redaction would change is persisted as a stable alias,
-`[REDACTED-call-N]` or `[REDACTED-tool-N]`, numbered by first appearance within the invocation
+`[REDACTED-call-N]` or `[REDACTED-tool-N]`, decided by a match-only test on the original value (full
+redaction is never run on an identifier), numbered by first appearance within the invocation
 (`N` has at most six digits, above any journal's 100,000-record bound) and
 reused for every definition, proposal, policy decision, request, result and checkpoint reference to
 it. An original value can never take an alias form, and each alias must itself pass the policy.

@@ -313,9 +313,9 @@ class BuiltinInvocationArchiveTest {
         val leaking = BuiltinInvocationArchiveIdentity("repair", taskSecret, invocation.identity.promptSha256,
             invocation.identity.binding, invocation.identity.journal)
         assertFailsWith<BuiltinJournalException> { capture(invocation, invocation.secrets + taskSecret, leaking) }
-        // "journalComplete" is an archive receipt key only; it is never rewritten, so export fails closed.
+        // "journalComplete" is an archive receipt key only; fixed syntax is refused at admission, never rewritten.
         assertFalse(Files.readString(invocation.configuration.path).contains("journalComplete"))
-        assertFailsWith<BuiltinJournalException> { capture(invocation, invocation.secrets + "journalComplete") }
+        assertFailsWith<IllegalArgumentException> { capture(invocation, invocation.secrets + "journalComplete") }
         assertTrue(capture(invocation).verified.candidateEvidenceComplete)
     }
 
@@ -341,8 +341,12 @@ class BuiltinInvocationArchiveTest {
     }
 
     @Test fun `redacted call ids and tool names keep distinct aliases and the archive verifies`() {
-        val secrets = listOf("private-one", "private-two", "toolsecret-a", "toolsecret-b")
-        for (scenario in listOf("equal", "different")) {
+        for (scenario in listOf("equal", "different", "overlap")) {
+            // "overlap": redacting the ID would yield "[REDACTED]-tail", which spells the extra secret. The alias
+            // decision is match-only on the original, so the call still completes under an alias.
+            val secrets = listOf("private-one", "private-two", "toolsecret-a", "toolsecret-b") +
+                (if (scenario == "overlap") listOf("ED]-tail") else emptyList())
+            val firstId = if (scenario == "overlap") "private-one-tail" else "private-one"
             val journalDirectory = Files.createDirectory(directory.resolve("alias-$scenario"))
             Files.setPosixFilePermissions(journalDirectory, PosixFilePermissions.fromString("rwx------"))
             val configuration = BuiltinJournalConfiguration(journalDirectory.resolve("journal.jsonl"),
@@ -361,11 +365,11 @@ class BuiltinInvocationArchiveTest {
                 override fun changes(control: BuiltinExecutionControl) = emptyList<AgentFileChange>()
                 override fun close() = Unit
             }
-            val second = if (scenario == "equal") ModelToolCall("private-two", "toolsecret-a", buildJsonObject { put("text", "same") })
+            val second = if (scenario != "different") ModelToolCall("private-two", "toolsecret-a", buildJsonObject { put("text", "same") })
                 else ModelToolCall("private-two", "toolsecret-b", buildJsonObject { put("text", "other") })
             var turns = 0
             val provider = ModelProvider { _, _ ->
-                if (turns++ == 0) response(listOf(ModelToolCall("private-one", "toolsecret-a", buildJsonObject { put("text", "same") }), second))
+                if (turns++ == 0) response(listOf(ModelToolCall(firstId, "toolsecret-a", buildJsonObject { put("text", "same") }), second))
                 else response()
             }
             val receipt = BuiltinAgentHarness(provider, { _, _ -> session }, secrets = secrets, journalConfiguration = configuration)
@@ -380,7 +384,7 @@ class BuiltinInvocationArchiveTest {
             val records = Json.parseToJsonElement(serialized).jsonObject.getValue("records").jsonArray.map { it.jsonObject }
             val requests = records.filter { it["kind"] == JsonPrimitive("TOOL_REQUEST") }.map { it.getValue("payload").jsonObject }
             assertEquals(listOf("[REDACTED-call-1]", "[REDACTED-call-2]"), requests.map { it.getValue("id").jsonPrimitive.content }, scenario)
-            assertEquals(if (scenario == "equal") listOf("[REDACTED-tool-1]", "[REDACTED-tool-1]") else listOf("[REDACTED-tool-1]", "[REDACTED-tool-2]"),
+            assertEquals(if (scenario == "different") listOf("[REDACTED-tool-1]", "[REDACTED-tool-2]") else listOf("[REDACTED-tool-1]", "[REDACTED-tool-1]"),
                 requests.map { it.getValue("name").jsonPrimitive.content }, scenario)
             assertEquals(listOf("[REDACTED-call-1]", "[REDACTED-call-2]"), records.filter { it["kind"] == JsonPrimitive("TOOL_RESULT") }
                 .map { it.getValue("payload").jsonObject.getValue("callId").jsonPrimitive.content }, scenario)
@@ -389,4 +393,32 @@ class BuiltinInvocationArchiveTest {
             assertTrue(verifyBuiltinInvocationArchive(document.bytes, identity, commitment).candidateEvidenceComplete, scenario)
         }
     }
+
+    @Test fun `real journals and archives use only registered fixed vocabulary`() {
+        for (ending in listOf("done", "refused", "failed")) {
+            val document = capture(invocation("vocabulary-$ending", ending))
+            assertBuiltinFixedVocabulary(root(document))
+        }
+    }
+}
+
+/**
+ * Drift guard for [BuiltinTranscriptSchema]: every schema-owned key, and every fixed value at a key
+ * that carries one, must be registered. Tool arguments, tool parameter schemas and hash-keyed
+ * repetition counts are content, not schema, and are skipped.
+ */
+internal fun assertBuiltinFixedVocabulary(value: JsonElement) {
+    fun walk(element: JsonElement, key: String?) {
+        when (element) {
+            is JsonObject -> element.forEach { (child, nested) ->
+                assertTrue(child in BuiltinTranscriptSchema.keys, "unregistered schema key: $child")
+                if (child !in setOf("arguments", "parameters", "repeated")) walk(nested, child)
+            }
+            is JsonArray -> element.forEach { walk(it, key) }
+            is JsonPrimitive -> if (element.isString && key != null) BuiltinTranscriptSchema.values[key]?.let {
+                assertTrue(element.content in it, "unregistered fixed value for $key: ${element.content}")
+            }
+        }
+    }
+    walk(value, null)
 }

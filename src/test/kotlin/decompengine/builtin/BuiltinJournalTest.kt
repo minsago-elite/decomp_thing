@@ -62,7 +62,7 @@ class BuiltinJournalTest {
 
     @Test fun `inadmissible secrets are refused and schema-owned literals never change type`() {
         listOf("true", "false", "null", "12345678", "short-1", "REDACTED", "", "prefix[REDACTED]", "********",
-            "ACTED-call-12", "x[REDACTED-tool-3]y")
+            "ACTED-call-12", "x[REDACTED-tool-3]y", "inputTokens", "CHECKPOINT", "\"kind\":\"TERMINAL\"", "\"schemaVersion\":1")
             .forEachIndexed { index, secret ->
                 val refused = configuration("refused-$index")
                 // The sanitized configuration reason survives; it never contains the refused value.
@@ -278,23 +278,58 @@ class BuiltinJournalTest {
         assertFalse(Files.readString(defended.path).contains("alpha-tail"))
     }
 
-    @Test fun `schema keys record kinds and envelopes are never rewritten and fail closed`() {
-        for ((secret, kind, payload) in listOf(
-            Triple("inputTokens", BuiltinJournalKind.STATE, buildJsonObject { putJsonObject("usage") { put("inputTokens", 5) } }),
-            Triple("CHECKPOINT", BuiltinJournalKind.CHECKPOINT, buildJsonObject { put("state", "fixture") }),
-        )) {
-            val configuration = configuration("schema-$secret")
-            val journal = BuiltinJournal.open(configuration, request(), listOf(secret))
-            journal.use {
-                val prefix = it.evidence.commitment
-                assertFailsWith<BuiltinJournalException> { it.append(kind, payload) }
-                assertEquals(prefix.bytes, Files.size(configuration.path))
+    @Test fun `fixed syntax is refused at admission and syntax spanning fields fails closed at write`() {
+        for (secret in listOf("inputTokens", "CHECKPOINT", "\"kind\":\"TERMINAL\"", "\"schemaVersion\":1")) {
+            val refused = configuration("fixed-${secret.hashCode()}")
+            val failure = assertFailsWith<IllegalArgumentException> { BuiltinJournal.open(refused, request(), listOf(secret)) }
+            assertEquals("Declared built-in secrets must not occur in fixed journal or archive syntax", failure.message)
+            assertFalse(Files.exists(refused.path))
+            assertFailsWith<IllegalArgumentException> {
+                BuiltinAgentHarness(ModelProvider { _, _ -> error("unused") }, { _, _ -> error("unused") }, secrets = listOf(secret))
             }
-            val raw = Files.readString(configuration.path)
-            assertFalse(raw.contains(secret), "schema-owned field written verbatim")
-            assertFalse(raw.contains("[REDACTED]"), "schema-owned field rewritten")
-            assertEquals(1, inspect(configuration, BuiltinJournalCommitment(1, Files.size(configuration.path), inspectHead(configuration))).records.size)
         }
+        // Not a single registered unit, so admitted; the frame bytes contain it and the append fails closed.
+        val spanning = "\"STATE\",\"payload\":{"
+        val configuration = configuration("spanning")
+        val journal = BuiltinJournal.open(configuration, request(), listOf(spanning))
+        journal.use {
+            val prefix = it.evidence.commitment
+            assertFailsWith<BuiltinJournalException> { it.append(BuiltinJournalKind.STATE, buildJsonObject { put("state", "fixture") }) }
+            assertEquals(prefix.bytes, Files.size(configuration.path))
+        }
+        val raw = Files.readString(configuration.path)
+        assertFalse(raw.contains(spanning)); assertFalse(raw.contains("[REDACTED]"))
+        assertEquals(1, inspect(configuration, BuiltinJournalCommitment(1, Files.size(configuration.path), inspectHead(configuration))).records.size)
+    }
+
+    @Test fun `committed byte scans stream with a bounded carry instead of buffering the prefix`() {
+        val needle = "needle-secret-9"
+        val redactor = BuiltinRedactor(listOf(needle))
+        fun scan(bytes: ByteArray): BuiltinJournal.Companion.CommittedScan {
+            val file = directory.resolve("scan-${bytes.size}-${bytes.contentHashCode()}.bin")
+            Files.write(file, bytes)
+            return java.nio.channels.FileChannel.open(file, java.nio.file.StandardOpenOption.READ).use {
+                BuiltinJournal.scanCommitted(it, bytes.size.toLong(), redactor)
+            }
+        }
+        // A secret straddling the 8 KiB read boundary, and a multibyte character split across it.
+        assertFalse(scan(("a".repeat(8190) + needle + "b".repeat(100)).toByteArray()).clean)
+        assertTrue(scan(("a".repeat(8191) + "\u00e9" + "b".repeat(100)).toByteArray()).clean)
+        assertFailsWith<IllegalStateException> { scan(byteArrayOf(0x61, 0xC3.toByte())) }
+        val large = ByteArray(32 * 1024 * 1024) { 'x'.code.toByte() }
+        val file = directory.resolve("large-prefix.bin")
+        Files.write(file, large)
+        val threads = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
+        val before = threads.currentThreadAllocatedBytes
+        val scanned = java.nio.channels.FileChannel.open(file, java.nio.file.StandardOpenOption.READ).use {
+            BuiltinJournal.scanCommitted(it, large.size.toLong(), redactor)
+        }
+        val allocated = threads.currentThreadAllocatedBytes - before
+        assertTrue(scanned.clean); assertEquals(large.size.toLong(), scanned.bytes)
+        assertEquals(decompengine.project.sha256(large), scanned.sha256)
+        assertTrue(scanned.carry.length <= needle.length - 1)
+        // Fixed buffers plus the carry: allocation does not grow with the 32 MiB prefix.
+        assertTrue(allocated < 1024L * 1024, "scan allocated $allocated bytes")
     }
 
     @Test fun `partial provider streams and interrupted completion validation remain unresolved`() {

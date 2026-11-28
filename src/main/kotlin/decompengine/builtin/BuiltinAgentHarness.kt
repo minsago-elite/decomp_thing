@@ -282,6 +282,8 @@ class BuiltinAgentHarness(
                 check(tools.checkpointAuthoritySha256(control) == restoredAuthoritySha256)
                 tools.restoreCheckpointStage(checkNotNull(restoredSourceSha256), control)
                 check(tools.checkpointSnapshot(control)?.sha256 == restoredSourceSha256)
+                // Restored entries are bound by the validated checkpoint digest; reuse their body digests.
+                control.evidenceDigests = contextEntries.associate { it.id to it.sha256 }
                 journal!!.append(BuiltinJournalKind.RESUME, buildJsonObject {
                     put("checkpointHeadSha256", resume.headSha256); put("checkpointRecords", resume.records)
                 })
@@ -487,10 +489,15 @@ class BuiltinAgentHarness(
             // redaction is detected on restore and redacted text never becomes restored model context.
             val persisted = JsonObject(value + mapOf("context" to journalContext(definitions),
                 "usedCallIds" to usedCallIdsJson(), "contextEntries" to contextEntriesJson()))
+            // Redaction or aliasing changed the state, so restore would reject it: record it as evidence only,
+            // publish no resume reference, and keep the live run going instead of suspending.
+            val resumable = persisted == value
             journal!!.append(BuiltinJournalKind.CHECKPOINT, buildJsonObject {
                 put("resumeState", persisted)
                 put("stateSha256", checkpointStateHash(value, journalConfiguration!!.maximumRecordBytes))
+                if (!resumable) put("resumable", false)
             })
+            if (!resumable) return false
             checkpoint = checkpointStore.publish(journal!!.evidence.commitment)
             return checkpointConfiguration!!.decide(modelCalls, toolCalls) == BuiltinCheckpointAction.SUSPEND
         }
@@ -592,10 +599,11 @@ class BuiltinAgentHarness(
             val active = journal
             if (value == null || !redact || active == null) return original
             check(!BUILTIN_REDACTION_ALIAS.containsMatchIn(value)) // An original can never impersonate an alias.
-            if (active.content(original) == original) return original
+            // Decide with a match-only predicate on the original; never run full redaction on an identifier.
+            if (!active.declares(value)) return original
             val names = aliases.getValue(kind)
             val alias = names.getOrPut(value) { builtinRedactionAlias(kind, names.size + 1) }
-            check(active.content(JsonPrimitive(alias)) == JsonPrimitive(alias))
+            check(!active.declares(alias))
             return JsonPrimitive(alias)
         }
 

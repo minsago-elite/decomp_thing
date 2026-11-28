@@ -60,6 +60,10 @@ internal fun admitBuiltinSecrets(secrets: Collection<String>): List<String> {
                 else -> true
             }
         }) { "Declared built-in secrets must be valid Unicode text" }
+        // Every admitted spelling must stay clear of schema-owned serialized syntax (keys, kinds, fixed values).
+        require(builtinRedactionPatterns(listOf(secret)).none(BuiltinTranscriptSchema::collides)) {
+            "Declared built-in secrets must not occur in fixed journal or archive syntax"
+        }
     }
     return admitted.sortedByDescending { it.length }
 }
@@ -128,6 +132,9 @@ internal class BuiltinRedactor(secrets: Collection<String>) {
 
     fun matches(value: String) = coverage(value) != null
 
+    /** Match-only predicate over a reusable buffer; allocates nothing per call. */
+    fun matchesIn(text: StringBuilder): Boolean = patterns.any { text.indexOf(it) >= 0 }
+
     fun redactString(value: String): String {
         val covered = coverage(value) ?: return value
         val result = StringBuilder(value.length)
@@ -171,4 +178,59 @@ internal class BuiltinRedactor(secrets: Collection<String>) {
         val masked = String(CharArray(end - start) { offset -> if (covered[offset]) BUILTIN_EVIDENCE_MASK else value[start + offset] })
         return masked.takeIf { coverage(it, checkpoint = checkpoint) == null }
     }
+}
+
+/**
+ * Match-only scan of a UTF-8 byte stream that keeps just a bounded carry of decoded text, so a large
+ * committed prefix is never buffered whole. Malformed UTF-8 fails closed.
+ */
+internal class BuiltinStreamingScan(private val redactor: BuiltinRedactor) {
+    private val decoder = Charsets.UTF_8.newDecoder()
+        .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+        .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+    private val input = java.nio.ByteBuffer.allocate(CHUNK + 8)
+    private val output = java.nio.CharBuffer.allocate(CHUNK + 8)
+    /** Carry plus the latest decoded chunk; trimmed back to the carry after every scan. */
+    private val window = StringBuilder(CHUNK + 8 + redactor.carry)
+    private var finished = false
+    var clean = true
+        private set
+    /** Last decoded characters that a later chunk could complete into a declared spelling. */
+    val carry: String get() = window.toString()
+
+    fun update(bytes: ByteArray, offset: Int, length: Int) {
+        check(!finished)
+        var position = offset
+        while (position < offset + length) {
+            val count = minOf(input.remaining(), offset + length - position)
+            input.put(bytes, position, count); position += count
+            decode(endOfInput = false)
+        }
+    }
+
+    fun finish(): Boolean {
+        check(!finished)
+        decode(endOfInput = true)
+        output.clear(); check(!decoder.flush(output).isError); output.flip(); scan()
+        check(input.position() == 0)
+        finished = true
+        return clean
+    }
+
+    private fun decode(endOfInput: Boolean) {
+        input.flip(); output.clear()
+        check(!decoder.decode(input, output, endOfInput).isError)
+        input.compact(); output.flip()
+        scan()
+    }
+
+    private fun scan() {
+        if (!output.hasRemaining()) return
+        window.append(output)
+        if (redactor.matchesIn(window)) clean = false
+        val keep = redactor.carry
+        if (window.length > keep) window.delete(0, window.length - keep)
+    }
+
+    private companion object { const val CHUNK = 8192 }
 }
