@@ -475,15 +475,23 @@ Reconstruction and repair record a candidate whenever a canonical source digest
 exists: the schema-3 build contract's `sourceRevisionSha256`, or the repair
 graph's published head. The revision identifier is derived from the digest, so
 one identifier can never name different sources. A candidate is never
-acceptance. Production repair acceptance publication is **disabled** pending a
-qualified workflow-owned, bounded, read-only attestation of installed canonical
-sources, retained blobs and receipt bodies, including binary/profile/corpus and
-invocation bindings (#478). The recorded repair-history reader is diagnostic
-metadata only and must never authorize acceptance, even for a recorded accepted
-head or baseline. The explicit test-only publication seam exercises service/store
-integration with inert graphs; it is not production acceptance evidence. The
-service publication infrastructure rechecks the persisted candidate, versions and
-that the attempt is still the latest before recording any trusted reference.
+acceptance. Production repair acceptance is published only by a bounded,
+read-only attestation (#2017). The attempt must carry the repair binding its own
+dispatch persisted with completion. Under one read allowance, the verifier checks
+that the graph bytes, every installed source, each source's retained blob and the
+validation receipt body hash to that binding. The receipt's source, profile,
+index and corpus, and the graph observation's invocation and candidate, must also
+match it. Only an accepted head in release mode, validated under strict
+containment, is published. A ROOT baseline or a test-only node is never
+published. The verifier decodes captured bytes and never opens the graph, takes
+its lock or runs recovery. A refusal, an exhausted allowance or an interruption
+leaves the attempt completed but unpublished, and startup reconciliation retries
+it. The recorded repair-history reader is diagnostic metadata only and must never
+authorize acceptance. The service publication infrastructure rechecks the
+persisted candidate, versions and that the attempt is still the latest before
+recording any trusted reference, so acceptance is recorded at most once. This
+attests retained evidence only. Live production qualification of the contained
+validator is tracked separately (#2019).
 
 Production options declare no checkpoint policy yet, so `POST R/recover` and
 `GET R/controls` report resume as `RESUME_UNSUPPORTED`; an explicit retry starts a
