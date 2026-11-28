@@ -206,8 +206,7 @@ internal class WebSourceCatalogEvidence(
             val index = entry?.index ?: measured("build-projection") { WebStructureSpeculation().use { speculation ->
                 // Every registered profile declares the same record paths today; a path the manifest bytes do
                 // not even name is not read early. The validated manifest still admits or discards each result.
-                val text = if (earlyModelPath != null || earlyPlanPath != null) manifestText(captured.bytes) else ""
-                fun named(path: String?) = path?.takeIf { text.contains("\"" + it + "\"") }
+                fun named(path: String?) = path?.takeIf { namesLiteral(captured.bytes, "\"" + it + "\"") }
                 val early = WebProgramStructureBuilder.prefetch(named(earlyModelPath), named(earlyPlanPath), speculation) { path, maximum ->
                     try { readArtifact(reference.jobId, "$root/$path", maximum.toLong()) } catch (_: RepairBudgetExceededException) { null }
                 }
@@ -325,8 +324,17 @@ internal class WebSourceCatalogEvidence(
     companion object {
         // Separate metadata budget; legacy whole-tree capture retains its existing 1 MiB/4096-file limits.
         const val MAXIMUM_MANIFEST_BYTES = 16L * 1024 * 1024
-        /** Byte-for-byte text of unvalidated manifest bytes, for a literal-name hint only. */
-        private fun manifestText(bytes: ByteArray) = String(bytes, Charsets.ISO_8859_1)
+        /** Whether unvalidated manifest bytes contain [literal]'s UTF-8 bytes; a read hint only, never validation. */
+        private fun namesLiteral(bytes: ByteArray, literal: String): Boolean {
+            val needle = literal.toByteArray(Charsets.UTF_8)
+            if (needle.isEmpty()) return true
+            val first = needle[0]
+            for (start in 0..bytes.size - needle.size) {
+                if (bytes[start] != first) continue
+                if (java.util.Arrays.equals(bytes, start, start + needle.size, needle, 0, needle.size)) return true
+            }
+            return false
+        }
         private val JSON_LIMITS = StrictJsonLimits(
             maximumInputBytes = MAXIMUM_MANIFEST_BYTES.toInt(),
             maximumCanonicalBytes = MAXIMUM_MANIFEST_BYTES.toInt(),
