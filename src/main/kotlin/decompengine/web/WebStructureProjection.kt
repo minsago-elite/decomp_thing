@@ -1,5 +1,8 @@
 package decompengine.web
 
+import decompengine.project.GeneratedFileEvidence
+import decompengine.project.ProjectContentKind
+import decompengine.project.ProjectFileRole
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.nio.ByteBuffer
@@ -17,8 +20,16 @@ internal class WebStructureProjectionBinding(
     val model: WebStructureRecord, val plan: WebStructureRecord?,
 )
 
-/** One decoded projection: the index for the current reference and the retained-byte charges it was built with. */
-internal class WebStructureProjectionDecoded(val index: WebProgramStructureIndex, val retention: WebStructureRetention)
+/**
+ * Validated-manifest facts a projected read cannot recompute without parsing the manifest: the profile's
+ * confidence-evidence record and declaration, and the counts of manifest-unresolved entity and implementation IDs.
+ */
+internal class WebStructureManifestFacts(val confidenceFile: GeneratedFileEvidence?, val confidenceDeclared: Boolean,
+    val unresolvedEntities: Int, val unresolvedImplementations: Int)
+
+/** One decoded projection: the index for the current reference, its retained-byte charges and manifest facts. */
+internal class WebStructureProjectionDecoded(val index: WebProgramStructureIndex, val retention: WebStructureRetention,
+    val facts: WebStructureManifestFacts)
 
 internal class WebStructureProjectionRefused(reason: String) : Exception(reason)
 
@@ -26,10 +37,11 @@ internal class WebStructureProjectionRefused(reason: String) : Exception(reason)
  * Versioned binary form of an available [WebProgramStructureIndex], published beside (not inside) the candidate's
  * exported source tree. Layout, all integers big-endian:
  *
- * magic `DCSTPRJ1`, u32 format version, then five sections, each a u8 tag and a u32 byte length:
+ * magic `DCSTPRJ1`, u32 format version, then six sections, each a u8 tag and a u32 byte length:
  * 1 header (binding, outcomes, record digests, retained charges), 2 string table (u32 count, u32 byte lengths,
  * UTF-8 bytes), 3 identity-ordered source paths, 4 the three entity tables (columns, canonical model offsets and
- * references as string indices, and the default inventory order), 5 modules. Nothing may follow the last section.
+ * references as string indices, and the default inventory order), 5 modules, 6 manifest facts. Nothing may
+ * follow the last section.
  *
  * Decoding checks every count, index, length and allocation estimate before it allocates, and the result never
  * depends on the stored order being right: a table recomputes its address order when a preset is not valid.
@@ -50,7 +62,8 @@ internal object WebStructureProjectionCodec {
         index.available && index.model != null && index.tables.size == WebStructureKind.entries.size &&
             (index.plan != null || index.planOutcome.state == "not-recorded")
 
-    fun encode(index: WebProgramStructureIndex, binding: WebStructureProjectionBinding, retention: WebStructureRetention): ByteArray {
+    fun encode(index: WebProgramStructureIndex, binding: WebStructureProjectionBinding, retention: WebStructureRetention,
+        facts: WebStructureManifestFacts): ByteArray {
         require(publishable(index) && retention.bytes == index.retainedBytes)
         val strings = LinkedHashMap<String, Int>()
         fun ref(value: String): Int = strings.getOrPut(value) { strings.size }
@@ -126,6 +139,19 @@ internal object WebStructureProjectionCodec {
                     lists[0].forEach(section::writeInt)
                     for (list in lists.drop(1)) { section.writeInt(list.size); list.forEach(section::writeInt) }
                 }
+            }
+            section(out, 6) { section ->
+                val file = facts.confidenceFile
+                section.writeBoolean(file != null)
+                if (file != null) {
+                    section.text(file.path); section.text(file.sha256); section.text(file.generator); section.optionalText(file.promptSha256)
+                    section.writeInt(file.entityIds.size); file.entityIds.forEach { section.text(it) }
+                    section.writeByte(when (file.acceptedImplementation) { null -> NONE; false -> 0; true -> 1 })
+                    section.writeInt(file.roles.size); file.roles.forEach { section.text(it.wireName) }
+                    section.text(file.contentKind.wireName)
+                }
+                section.writeBoolean(facts.confidenceDeclared)
+                section.writeInt(facts.unresolvedEntities); section.writeInt(facts.unresolvedImplementations)
             }
         }
         return output.toByteArray().also { require(it.size <= MAXIMUM_BYTES) { "structure projection exceeds its byte ceiling" } }
@@ -243,6 +269,23 @@ internal object WebStructureProjectionCodec {
             WebStructureModule(id, sourcePath, headerPath, list(), list(), list(), list(), declaration, list())
         }
         moduleSection.end()
+        val factSection = input.section(6)
+        val confidence = if (!factSection.boolean()) null else {
+            val path = factSection.text(); val sha256 = factSection.text(); val generator = factSection.text()
+            val prompt = factSection.optionalText()
+            val entityCount = factSection.count(WebProgramStructureBuilder.MAXIMUM_MODEL_REFERENCES, 4)
+            charge(16L + 72L * entityCount)
+            val entityIds = List(entityCount) { factSection.text() }
+            val accepted = when (factSection.byte()) { NONE -> null; 0 -> false; 1 -> true; else -> refused("acceptance") }
+            val roles = List(factSection.count(ProjectFileRole.entries.size, 4)) { factSection.text() }.map { wire ->
+                ProjectFileRole.entries.singleOrNull { it.wireName == wire } ?: refused("role")
+            }.toSet()
+            val contentKind = factSection.text().let { wire -> ProjectContentKind.entries.singleOrNull { it.wireName == wire } ?: refused("content kind") }
+            GeneratedFileEvidence(path, sha256, generator, prompt, entityIds, accepted, roles, contentKind)
+        }
+        val facts = WebStructureManifestFacts(confidence, factSection.boolean(),
+            factSection.int().also { if (it < 0) refused("unresolved") }, factSection.int().also { if (it < 0) refused("unresolved") })
+        factSection.end()
         input.end()
         if (modules.isNotEmpty() && binding.plan == null) refused("modules without plan")
         for (table in tables) for (owner in table.owners) if (owner >= modules.size) refused("owner")
@@ -250,7 +293,7 @@ internal object WebStructureProjectionCodec {
         val index = WebProgramStructureIndex(reference, binding.manifestSha256, binding.descriptorSha256, binding.inputSha256,
             metadataVersion, WebStructureOutcome.AVAILABLE, binding.model, schema, planOutcome, binding.plan, tables, modules,
             revisionSourceFileIds(reference, paths), shared, unknown, retainedBytes)
-        WebStructureProjectionDecoded(index, WebStructureRetention(charges))
+        WebStructureProjectionDecoded(index, WebStructureRetention(charges), facts)
     }
 
     private val NO_IDENTIFIERS = emptyArray<String>()

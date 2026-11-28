@@ -1821,7 +1821,25 @@ class WebProgramStructureTest {
         val good = checkNotNull(revision.evidence.encodeProjection(revision.reference))
         val metadata = revisionSourceMetadataVersion(revision.files.getValue("reports/runs/$runId/source-tree/source_tree_manifest.json").sha256,
             revision.files.getValue("reports/runs/$runId/source-tree/reports/build_contract.json").sha256, revision.sourceSha)
-        WebStructureProjectionCodec.decode(good, revision.reference, metadata)
+        val decoded = WebStructureProjectionCodec.decode(good, revision.reference, metadata)
+        // The manifest facts a projected read cannot recompute travel with the projection.
+        val manifest = SourceTreeManifestReader.parse(String(revision.manifest, Charsets.UTF_8), profile)
+        assertEquals(listOf(manifest.unresolvedEntityIds.size, manifest.unresolvedImplementationIds.size),
+            listOf(decoded.facts.unresolvedEntities, decoded.facts.unresolvedImplementations))
+        assertEquals(1, decoded.facts.unresolvedImplementations)
+        assertEquals(WebProgramStructureBuilder.declaredPath(profile, "confidence-evidence") != null, decoded.facts.confidenceDeclared)
+        assertEquals(WebProgramStructureBuilder.evidenceFile(profile, manifest, "confidence-evidence")?.let { listOf(it.path, it.sha256, it.roles) },
+            decoded.facts.confidenceFile?.let { listOf(it.path, it.sha256, it.roles) })
+        // A declared confidence record round-trips with every manifest field (#1709 joins it on projected reads).
+        val confidence = GeneratedFileEvidence("reports/confidence.json", "e".repeat(64), "fixture", "f".repeat(64),
+            listOf("fn_0000000000401000", "fn_0000000000401100"), null, setOf(ProjectFileRole.EVIDENCE), ProjectContentKind.UTF8_TEXT)
+        val withFacts = WebStructureProjectionCodec.encode(decoded.index, WebStructureProjectionCodec.binding(good), decoded.retention,
+            WebStructureManifestFacts(confidence, true, 3, 4))
+        val facts = WebStructureProjectionCodec.decode(withFacts, revision.reference, metadata).facts
+        assertEquals(listOf(confidence.path, confidence.sha256, confidence.generator, confidence.promptSha256, confidence.entityIds,
+            confidence.acceptedImplementation, confidence.roles, confidence.contentKind, true, 3, 4),
+            facts.confidenceFile!!.let { listOf(it.path, it.sha256, it.generator, it.promptSha256, it.entityIds, it.acceptedImplementation,
+                it.roles, it.contentKind) } + listOf(facts.confidenceDeclared, facts.unresolvedEntities, facts.unresolvedImplementations))
         for (length in (0 until good.size step maxOf(1, good.size / 97)) + (good.size - 1)) {
             assertFailsWith<WebStructureProjectionRefused>("length $length") {
                 WebStructureProjectionCodec.decode(good.copyOf(length), revision.reference, metadata)

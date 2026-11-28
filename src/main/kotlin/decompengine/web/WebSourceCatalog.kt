@@ -225,7 +225,7 @@ internal class WebSourceCatalogEvidence(
     }
 
     private class CanonicalBuild(val index: WebProgramStructureIndex, val profile: decompengine.project.ReconstructionProfile,
-        val retention: WebStructureRetention)
+        val retention: WebStructureRetention, val facts: WebStructureManifestFacts)
 
     /** The strict canonical build: manifest, descriptor, model and plan records parsed and validated in order. */
     private fun canonical(reference: WebRevisionSourceReference, root: String, input: StableRegularFile, captured: StableRegularFile,
@@ -253,7 +253,10 @@ internal class WebSourceCatalogEvidence(
             charges = built
             retention?.invoke(built)
         }
-        return CanonicalBuild(index, profile, checkNotNull(charges))
+        val facts = WebStructureManifestFacts(WebProgramStructureBuilder.evidenceFile(profile, manifest, "confidence-evidence"),
+            WebProgramStructureBuilder.declaredPath(profile, "confidence-evidence") != null,
+            manifest.unresolvedEntityIds.size, manifest.unresolvedImplementationIds.size)
+        return CanonicalBuild(index, profile, checkNotNull(charges), facts)
     }
 
     /**
@@ -342,7 +345,7 @@ internal class WebSourceCatalogEvidence(
             if (!WebStructureProjectionCodec.publishable(index)) return null
             return WebStructureProjectionCodec.encode(index, WebStructureProjectionBinding(reference.jobId, reference.runId,
                 reference.revisionId, reference.sourceSha256, input.sha256, built.profile.id, built.profile.sha256, captured.sha256,
-                descriptor.sha256, checkNotNull(index.model), index.plan), built.retention)
+                descriptor.sha256, checkNotNull(index.model), index.plan), built.retention, built.facts)
         } finally { capturing.set(false) }
     }
 
