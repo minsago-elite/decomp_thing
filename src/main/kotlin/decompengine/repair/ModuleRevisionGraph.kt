@@ -5297,6 +5297,7 @@ internal fun recordedRepairHistoryCapture(
  */
 internal class RepairRecordedAcceptanceFacts internal constructor(
     val graphSha256: String,
+    val profileId: String,
     val profileSha256: String,
     val indexSha256: String,
     val run: RepairRunState,
@@ -5368,7 +5369,7 @@ internal fun recordedRepairAcceptanceFacts(
             delta.afterBlobSha256.matches(REPAIR_BLOB_DIGEST))
         RepairRecordedSourceBlob(source.path, delta.afterBlobSha256, delta.afterBytes)
     }
-    RepairRecordedAcceptanceFacts(sha256(graphBytes), state.profileSha256, state.indexSha256, run, head,
+    RepairRecordedAcceptanceFacts(sha256(graphBytes), state.profileId, state.profileSha256, state.indexSha256, run, head,
         requireNotNull(state.acceptedProof), observation, sources, blobs)
 } catch (_: Exception) {
     // Never retain a private parser message, source path, cause or suppressed exception.

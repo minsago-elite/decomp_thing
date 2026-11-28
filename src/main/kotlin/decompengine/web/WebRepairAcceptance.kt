@@ -164,8 +164,8 @@ private fun acceptedRelease(facts: RepairRecordedAcceptanceFacts, binding: Workf
 
 /**
  * The provider receipt body itself: a strict-contained, cleanup-verified behavior check whose every
- * case matched. Its retained name carries the invocation; its body names the candidate source,
- * profile, index and corpus, and its inputs must recompute that corpus.
+ * case matched. Its retained name carries the invocation; its body names the graph's profile and
+ * the candidate source, profile, index and corpus, and its inputs must recompute that corpus.
  */
 private fun releaseReceiptMatches(bytes: ByteArray, binding: WorkflowRepairBinding, facts: RepairRecordedAcceptanceFacts): Boolean {
     val root = parseNormalValidationJson(bytes)
@@ -177,6 +177,7 @@ private fun releaseReceiptMatches(bytes: ByteArray, binding: WorkflowRepairBindi
     val proof = facts.acceptedProof
     val inputs = root.getValue("inputs") as? JsonArray ?: return false
     return scalar("schemaVersion")?.intOrNull == 2 && text("provider") == ATTESTED_PROVIDER &&
+        text("profileId") == facts.profileId &&
         text("assurance") == "strict-contained" && scalar("cleanupVerified")?.booleanOrNull == true &&
         text("outcome") == "behavior-checked" && scalar("matches")?.booleanOrNull == true &&
         text("sourceRevisionSha256") == binding.sourceSha256 && text("profileSha256") == binding.profileSha256 &&

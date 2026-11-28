@@ -316,11 +316,17 @@ class WebRepairAcceptanceTest {
         assertNotNull(verifyRepairAcceptance(f.context()), "restored bytes no longer verify")
         Files.delete(source)
         assertNull(verifyRepairAcceptance(f.context()))
-        source.writeBytes(ReleaseAcceptanceFixture.REPAIRED)
-        // The retained blob must hold the same accepted bytes.
+    }
+
+    @Test
+    fun `acceptance is withheld for a changed retained blob`() = withRoot { root ->
+        val f = completed(root)
         val blob = f.project.resolve("reports/repair-revisions/blobs/${sha256(ReleaseAcceptanceFixture.REPAIRED)}")
-        blob.writeBytes(bytes)
+        // Same size, one changed byte: only the blob digest check can refuse it.
+        blob.writeBytes(ReleaseAcceptanceFixture.REPAIRED.copyOf().also { it[0] = (it[0] + 1).toByte() })
         assertNull(verifyRepairAcceptance(f.context()))
+        blob.writeBytes(ReleaseAcceptanceFixture.REPAIRED)
+        assertNotNull(verifyRepairAcceptance(f.context()), "restored blob no longer verifies")
         Files.delete(blob)
         assertNull(verifyRepairAcceptance(f.context()))
     }
@@ -331,10 +337,18 @@ class WebRepairAcceptanceTest {
         val binding = assertNotNull(f.attempt.repairBinding)
         val receipt = f.project.resolve("reports/repair-revisions/validation-receipts/${binding.invocationId}_${binding.receiptSha256}.json")
         val original = receipt.readBytes()
-        receipt.writeBytes(original.copyOf().also { it[it.size - 2] = ' '.code.toByte() })
+        // Same size and still a well-formed receipt: only the binding's receipt digest can refuse it.
+        val parsed = Json.parseToJsonElement(original.toString(Charsets.UTF_8)).jsonObject
+        assertEquals(JsonNull, parsed.getValue("sourceSnapshot"))
+        assertContentEquals(original, OracleJson.canonicalBytes(parsed))
+        receipt.writeBytes(OracleJson.canonicalBytes(JsonObject(parsed + ("sourceSnapshot" to JsonPrimitive(true)))))
+        assertEquals(original.size.toLong(), Files.size(receipt))
         assertNull(verifyRepairAcceptance(f.context()))
         receipt.writeBytes(original)
         assertNotNull(verifyRepairAcceptance(f.context()))
+        Files.delete(receipt)
+        assertNull(verifyRepairAcceptance(f.context()))
+        receipt.writeBytes(original)
         // A receipt whose body disagrees with the run is refused even when the graph committed its digest.
         for (edit in listOf<(Map<String, JsonElement>) -> Map<String, JsonElement>>(
             { it + ("matches" to JsonPrimitive(false)) },
@@ -342,6 +356,7 @@ class WebRepairAcceptanceTest {
             { it + ("profileSha256" to JsonPrimitive("1".repeat(64))) },
             { it + ("indexSha256" to JsonPrimitive("2".repeat(64))) },
             { it + ("sourceRevisionSha256" to JsonPrimitive("3".repeat(64))) },
+            { it + ("profileId" to JsonPrimitive("another-profile")) },
         )) {
             val edited = completed(root.resolve("edited-${System.nanoTime()}"), editReceipt = edit)
             assertNull(verifyRepairAcceptance(edited.context()))
