@@ -1563,6 +1563,24 @@ Pure captured-DTO controls cover 25,000 wide directories, deep Unicode/space pat
 stable IDs and cursor isolation. These controls do not qualify physical source reads,
 HTTP/browser navigation, empty directory support, timing, memory or the full D0 workload.
 
+The SPA renders each directory page as a disclosure list (#188). A directory's toggle
+reads only that directory's first page; each further page is one explicit request
+with its continuation. Nothing below an expanded directory is read until it is
+expanded too, and collapsing discards its loaded entries. Every expansion page must
+match the snapshot pin and the expanded row's parent, label and file count, and must
+continue the server's order without duplicates. Otherwise the branch shows a fixed
+refusal with a retry. One view mounts at most 500 rows, the D0 DOM/list budget.
+An expansion or page that could exceed it opens nothing and links to that directory's
+own page instead. Expanded state is not part of the URL, but every link names the exact
+job/run/revision, an opaque ID and the pin. File rows state why they cannot be
+previewed: not declared viewable, or over the 8 MiB reader limit. A runtime without
+previews is stated once. A directory selector from another revision
+(`SOURCE_DIRECTORY_NOT_FOUND`), an unregistered revision (`REVISION_NOT_FOUND`) and
+an unavailable snapshot (`503 SOURCE_REVISION_UNAVAILABLE`) each have fixed copy.
+Vitest route controls (`frontend/tests/source-tree.test.tsx`) run a contract-decoded
+24,623-file synthetic tree and count requests and bytes per expansion. They are jsdom
+controls, not packaged-browser timing or heap qualification.
+
 ### Bounded canonical input source reads
 
 The `source-files/F/chunk` and `source-files/F/content` routes bind `F` to the same
