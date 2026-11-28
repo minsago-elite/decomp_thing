@@ -1339,9 +1339,11 @@ journals fail with `PROGRESS_UNAVAILABLE`; replay gaps require a fresh snapshot
 via `EVENT_GAP` with typed recovery metadata. See [the implemented boundary and qualification limits](web-progress-adapter.md).
 
 The journal writer republishes by atomic rename, and a descriptor-pinned read that overlaps
-a rename sees its path binding change. Snapshot, polling and SSE reads now re-read the journal
-up to three times before reporting `503 PROGRESS_UNAVAILABLE`; budget refusals and
-interruption are not retried. Activity treats `503 PROGRESS_UNAVAILABLE` as transient: it
+a rename can see its path binding change. Snapshot, polling and SSE reads allow up to three
+attempts when storage reports that the artifact changed during the read. Missing journals,
+rejected paths and budget refusals end the server-side read on the first failure. Interruption
+ends retry eligibility.
+Activity treats `503 PROGRESS_UNAVAILABLE` as transient: it
 reconciles a fresh snapshot and reconnects within its existing four-retry, ±20% jittered
 budget, keeps SSE rather than falling back to polling, and shows the unavailable alert only
 when that budget is exhausted. Deterministic stable-reader and mocked-transport tests reproduce
@@ -1355,11 +1357,14 @@ installation, data store and origin, reauthenticates, and exercises tab suspensi
 pin writes and cross-attempt cancellation refusal over terminal fixtures. Exact-head packaged
 qualification remains required for these journeys.
 
-A dropped SSE peer (navigation, tab close, network loss) holds no workflow worker: its reservation is
-released when the next heartbeat or event write fails, and at the latest by the 30-second
-lease. Server stream shutdown closes observers only; it never cancels, completes or otherwise
-changes the observed attempt. Background tabs stop Activity reads and streams, first-page
-dashboard refreshes and upload-progress sampling until visible again; an upload in a hidden
+A failed heartbeat or event write ends the stream worker's observation of a dropped SSE peer.
+The 30-second lease starts stream cancellation and connection cleanup. Capacity is released
+after the stream worker exits and the connection closes successfully, so a blocked worker or
+unsuccessful close can keep the reservation charged past the lease. During server shutdown, a
+new connection can be closed at the outer HTTP admission gate before it reaches the stream
+admission check that returns `503 STREAMS_DRAINING`. Stream shutdown leaves the observed
+workflow's lifecycle unchanged. Background tabs suspend Activity reads and streams, first-page
+dashboard refreshes and upload-progress sampling until visible again. An upload in a hidden
 tab keeps transferring.
 
 ### Current scheduler snapshot
