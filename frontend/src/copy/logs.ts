@@ -44,4 +44,11 @@ export const logCopy = {
   searchNone: 'No line in the whole log contains “{query}”.',
   goTo: 'Go to line {line}',
   download: 'Download the redacted log',
+  savedInvalid: 'The build-log position saved in this address is invalid. The newest lines are shown instead.',
+  savedTooLong: 'This address is longer than 4,096 characters, so the build-log position saved in it is not read. The newest lines are shown instead.',
+  addressTooLong: 'The address is too long to also save this build-log position. These lines are shown, but Back and reload will not return to them. Clear other selections saved in the address.',
+  savedUnavailable: 'The build-log position saved in this address cannot be shown because the build log is unavailable.',
+  savedChanged: 'The build-log position saved in this address belongs to other log bytes, SHA-256 {saved}. The current build log is SHA-256 {current}, so its lines are not shown in place of the saved position.',
+  savedPosition: 'Line {line} saved in this address is not in this build log. No other lines were substituted.',
+  openNewest: 'Open the newest lines of the current build log',
 } as const;

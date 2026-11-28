@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useLocation } from 'preact-iso/router';
 import { logCopy as copy } from '../copy/logs';
 import { message as displayMessage, textMessage } from '../shared/messages';
 import { usePrivateTransport } from '../session/PrivateTransport';
@@ -8,6 +9,9 @@ import { apiPath } from '../app/paths';
 import { formatExactTimestamp } from './metadataFormat';
 import { isDeletedJob } from '../shared/retainMetadata';
 import { LOG_BUFFER_LINES, LOG_PAGE_LINES, lastLine, mergeLogRange, visibleWindow, type AvailableLog, type LogBuffer } from './logBuffer';
+import { logLocation, logRouteSearch, samePosition, type LogPosition } from './logNavigation';
+import { AddressTooLong } from '../shared/addressLength';
+import { useTraversalFocus } from '../shared/traversalFocus';
 
 /** Fixed row geometry lets the viewport render only visible rows of a large buffer. */
 export const LOG_ROW_PX = 20;
@@ -17,6 +21,9 @@ const FOLLOW_INTERVAL_MS = 3000;
 type Status = { state: 'loading' | 'ready' | 'missing' | 'error' } | { state: 'oversized'; limit: string };
 type Follow = 'off' | 'on' | 'scrolled';
 const terminal = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
+/** Why a saved position is not shown: other bytes now, or a line that this recording does not have. */
+type SavedIssue = { kind: 'changed'; saved: string; current: string } | { kind: 'position'; line: bigint };
+const positionKey = (position: LogPosition | null) => position === null ? 'newest' : `${position.sourceSha256}/${position.line}`;
 
 function Time({ value }: { value: string | null }) {
   return value ? <time dateTime={value} title={value}>{formatExactTimestamp(value)}</time> : <>{copy.notRecorded}</>;
@@ -57,6 +64,23 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
   const retryButton = useRef<HTMLButtonElement>(null);
   const oversizedNotice = useRef<HTMLParagraphElement>(null);
   const [attemptState, setAttemptState] = useState<string | null>(null);
+  // In the routed workbench a deliberately opened log position is attempt URL state (#495): the recording's digest
+  // and one line, never log text or search input. Back, Forward and reload read that exact recording again.
+  const route = useLocation();
+  const address = route.url ? new URL(route.url, window.location.origin) : null;
+  const routePath = useRef(address?.pathname ?? null);
+  let saved: LogPosition | null = null, savedInvalid = false, savedTooLong = false;
+  if (address) {
+    try { saved = logLocation(address.search); }
+    catch (failure: unknown) { if (failure instanceof AddressTooLong) savedTooLong = true; else savedInvalid = true; }
+  }
+  const [savedIssue, setSavedIssue] = useState<SavedIssue | null>(null);
+  // A position the address has no room for is shown but explained as not saved.
+  const [overflow, setOverflow] = useState<string | null>(null);
+  // The address whose position this view already shows, so its own pushes do not read again.
+  const installed = useRef<{ key: string; read: unknown } | null>(null);
+  const section = useRef<HTMLElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
   // Each completed follow read schedules the next one, including consecutive missing responses.
   const [followTick, setFollowTick] = useState(0);
   const followRef = useRef<Follow>('off');
@@ -78,7 +102,7 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
   };
 
   const read = useCallback(async (parameters: Record<string, string>, keep: 'start' | 'end' | 'replace',
-    scroll?: () => 'end' | bigint | null, intent: { follow?: boolean; sourceSha256?: string } = {}): Promise<AvailableLog | null> => {
+    scroll?: () => 'end' | bigint | null, intent: { follow?: boolean; sourceSha256?: string; exact?: boolean } = {}): Promise<AvailableLog | null> => {
     cancelReads();
     const ownGeneration = generation.current;
     const previousSource = bufferRef.current?.sourceSha256;
@@ -94,7 +118,16 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     try {
       let data = await fetchRange(parameters);
       if (!data || !current()) return null;
-      const changedSelection = data.state === 'available' && (
+      setSavedIssue(null);
+      if (intent.exact && data.state === 'available' && data.sourceSha256 !== intent.sourceSha256) {
+        // A saved position belongs to its recording; other bytes are reported and never shown in its place.
+        setError(''); setAttemptState(data.attempt.state); setSearchObservation(null);
+        bufferRef.current = null; setBuffer(null); setNotice('');
+        setSavedIssue({ kind: 'changed', saved: intent.sourceSha256 ?? '', current: data.sourceSha256 });
+        setStatus({ state: 'ready' });
+        return null;
+      }
+      const changedSelection = !intent.exact && data.state === 'available' && (
         (intent.follow && previousSource !== undefined && data.sourceSha256 !== previousSource) ||
         (intent.sourceSha256 !== undefined && data.sourceSha256 !== intent.sourceSha256));
       if (changedSelection) {
@@ -146,15 +179,52 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
   useEffect(() => {
     mounted.current = true;
     const active = requests.current;
-    void read({ tail: 'true', limit: '200' }, 'end', () => 'end');
     return () => {
       mounted.current = false;
+      installed.current = null;
       for (const controller of active) controller.abort();
       active.clear();
       // Release the loaded lines with the view; nothing is cached across routes.
       bufferRef.current = null;
     };
   }, [read]);
+
+  /** Read a saved position from its exact recording, then check that the line is one this recording has. */
+  const restore = useCallback((position: LogPosition) => {
+    pause();
+    const from = position.line > 10n ? position.line - 10n : 1n;
+    void read({ fromLine: String(from), limit: String(LOG_PAGE_LINES) }, 'replace', () => position.line,
+      { sourceSha256: position.sourceSha256, exact: true }).then(data => {
+      const loaded = bufferRef.current;
+      if (!data || !loaded || !mounted.current) return;
+      if (loaded.firstLine > position.line || lastLine(loaded) < position.line) {
+        bufferRef.current = null; setBuffer(null); setNotice(''); setSavedIssue({ kind: 'position', line: position.line });
+      }
+    });
+  }, [read]);
+  const newest = useCallback((keep: 'end' | 'replace') => read({ tail: 'true', limit: '200' }, keep, () => 'end'), [read]);
+  // Opening the view, and Back, Forward or reload to another saved position, reads what that address names.
+  const savedKey = savedInvalid || savedTooLong ? 'newest' : positionKey(saved);
+  useEffect(() => {
+    if (installed.current?.key === savedKey && installed.current.read === read) return;
+    const first = installed.current === null;
+    installed.current = { key: savedKey, read };
+    if (saved) restore(saved);
+    else void newest(first ? 'end' : 'replace');
+  }, [savedKey, read]);
+  /** Record a deliberate position in the address; Back then returns to the position it replaced. */
+  const publish = (next: LogPosition | null, replace = false) => {
+    if (!route.url || !mounted.current || window.location.pathname !== routePath.current) return;
+    const current = window.location.search;
+    let present: LogPosition | null = null;
+    try { present = logLocation(current); } catch { replace = true; }
+    if (samePosition(present, next) && installed.current) return;
+    let search: string;
+    try { search = logRouteSearch(current, next); } catch { setOverflow(current); return; }
+    setOverflow(null);
+    installed.current = { key: positionKey(next), read };
+    if (search !== current) route.route(`${routePath.current}${search}`, replace);
+  };
 
   const ended = attemptState !== null && terminal.has(attemptState);
   // A terminal attempt can still have pages after the reader's current window. Keep
@@ -214,7 +284,11 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     pause(); setFind('');
     // Little leading context: even maximal lines keep the target inside one byte-budgeted response.
     const from = line > 10n ? line - 10n : 1n;
-    void read({ fromLine: String(from), limit: String(LOG_PAGE_LINES) }, 'replace', () => line, { sourceSha256: searchObservation.sourceSha256 });
+    const sourceSha256 = searchObservation.sourceSha256;
+    void read({ fromLine: String(from), limit: String(LOG_PAGE_LINES) }, 'replace', () => line, { sourceSha256 }).then(data => {
+      // Only the searched recording's line is saved; a changed recording already reported its replacement.
+      if (data?.sourceSha256 === sourceSha256) publish({ sourceSha256, line });
+    });
   };
 
   const search = searchObservation?.sourceSha256 === buffer?.sourceSha256 ? searchObservation?.result : null;
@@ -224,13 +298,28 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
   const recover = (before?: () => void) => {
     if (recovery.current !== null) return;
     before?.();
-    void read({ tail: 'true', limit: '200' }, 'end', () => 'end');
+    // A saved position is checked again from its own recording; otherwise the newest lines are read.
+    if (saved) restore(saved); else void newest('end');
     recovery.current = generation.current;
     setRecovering(true);
   };
-  return <section aria-labelledby="log-title" aria-busy={status.state === 'loading' || recovering}>
-    <h2 id="log-title">{copy.title}</h2>
+  // Back or Forward that removes the focused control lands on the log lines, or the surviving recovery control.
+  // The check waits until the restored address has been read, since that read can disable or replace controls.
+  useTraversalFocus(section, address?.search ?? '', () => viewport.current ?? checkButton.current ?? retryButton.current ?? heading.current,
+    installed.current?.key === savedKey && requests.current.size === 0);
+  return <section aria-labelledby="log-title" aria-busy={status.state === 'loading' || recovering} ref={section}>
+    <h2 id="log-title" ref={heading} tabIndex={-1}>{copy.title}</h2>
     <p>{displayMessage(copy.boundary, { policy: <code>{copy.redactionPolicy}</code> })}</p>
+    {savedInvalid && <p role="alert">{copy.savedInvalid}</p>}
+    {savedTooLong && <p role="alert">{copy.savedTooLong}</p>}
+    {overflow !== null && overflow === address?.search && <p role="alert">{copy.addressTooLong}</p>}
+    {saved && (status.state === 'missing' || status.state === 'oversized') && <p role="alert">{copy.savedUnavailable}</p>}
+    {savedIssue && <div class="notice" role="alert">
+      <p>{savedIssue.kind === 'changed'
+        ? displayMessage(copy.savedChanged, { saved: <code>{savedIssue.saved}</code>, current: <code>{savedIssue.current}</code> })
+        : displayMessage(copy.savedPosition, { line: savedIssue.line.toString() })}</p>
+      <button type="button" onClick={() => { publish(null, true); void newest('replace'); }}>{copy.openNewest}</button>
+    </div>}
     {status.state === 'loading' && <p role="status">{copy.loading}</p>}
     {status.state === 'missing' && <>
       <p role="status">{copy.missing}</p>
@@ -262,15 +351,21 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
         <button type="button" disabled={buffer.firstLine <= 1n} onClick={() => {
           pause();
           // The server fills this page backward from the line before the window, so it is always adjacent.
-          void read({ beforeLine: String(buffer.firstLine), limit: String(LOG_PAGE_LINES) }, 'start');
+          const sourceSha256 = buffer.sourceSha256;
+          void read({ beforeLine: String(buffer.firstLine), limit: String(LOG_PAGE_LINES) }, 'start').then(data => {
+            // The opened earlier range is saved by its first line, so Back returns to the range it replaced.
+            const loaded = bufferRef.current;
+            if (data?.sourceSha256 === sourceSha256 && loaded?.sourceSha256 === sourceSha256) publish({ sourceSha256, line: BigInt(data.range.firstLine) });
+          });
         }}>{copy.loadEarlier}</button>
         <button type="button" disabled={lastLine(buffer) >= buffer.totalLines} onClick={() => {
           void read({ fromLine: String(lastLine(buffer) + 1n), limit: String(LOG_PAGE_LINES) }, 'end');
         }}>{copy.loadLater}</button>
-        <button type="button" onClick={() => { void read({ tail: 'true', limit: '200' }, 'end', () => 'end'); }}>{copy.newest}</button>
+        <button type="button" onClick={() => { void newest('end').then(data => { if (data) publish(null); }); }}>{copy.newest}</button>
         {!finished && <button type="button" onClick={() => {
           if (follow === 'on') { pause(); return; }
-          pause('on'); pendingScroll.current = 'end'; setFind('');
+          // Following moves to the newest lines; the entry no longer names a saved position.
+          pause('on'); pendingScroll.current = 'end'; setFind(''); publish(null, true);
         }}>{follow === 'on' ? copy.pause : follow === 'scrolled' ? copy.resume : copy.follow}</button>}
         <a class="button-link" href={apiPath(basePath, `/jobs/${jobId}/runs/${runId}/logs/build/content`)} download={`build-${runId}.log`}>{copy.download}</a>
       </div>
