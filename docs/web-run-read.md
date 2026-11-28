@@ -202,6 +202,37 @@ catalog read for artifacts bound to the job and attempt. When a result revision
 is available, the reader can filter the catalog to that revision. The Evidence
 view also links the exploration and validation reports.
 
+Each history row also links its attempt's artifacts: the Evidence view opens with
+`?artifacts=run` and reads the catalog bound to that `runId`. A page whose binding names
+another attempt is withheld. The row's acceptance is labelled as that attempt's recorded
+acceptance (#502).
+
+Every attempt view has a **This attempt and the job** section. It states that the page's
+evidence, report snapshots, sources and artifacts belong to that attempt and its own
+result revision, and it links to the job overview, which owns the accepted
+reconstruction. On request it reads `GET /jobs/{jobId}` once and compares recorded
+identities only:
+
+- whether this attempt is the job's `latestRunId` or an earlier attempt (which links the
+  latest);
+- whether its `resultRevisionId` with recorded acceptance is the job's
+  `acceptedRevisionId`;
+- whether its acceptance was superseded by a later accepted revision;
+- whether another attempt recorded the accepted revision, or no revision is accepted.
+
+When the two observations disagree, the section says so and asks for a refresh instead
+of reconciling them. Examples are a matching revision without recorded acceptance, or
+recorded acceptance that the job record does not name. A job record that lists no
+latest attempt shows no standing. A response for another job is refused, and a
+confirmed deletion ends the attempt route. Nothing in this section, or anywhere else on
+an earlier attempt's pages, labels that attempt as the accepted reconstruction. This is
+covered by `frontend/tests/attempt-standing.test.tsx`. The real-listener test
+`WebRevisionSourceRoutesTest` covers the earlier attempt's artifact catalog. It checks
+that the attempt keeps its own run and revision binding and opaque identities after a
+later candidate is accepted. It also checks that cross-run revision filters and replayed
+continuations are refused, that downloads are authorized, and that changed bytes return
+409.
+
 ## Recorded harness identity
 
 The attempt metadata includes its persisted `harnessCapabilityId` beside the

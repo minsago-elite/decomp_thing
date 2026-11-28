@@ -19,6 +19,7 @@ import { forgetAttemptCommandForDeletedJob } from '../jobs/attemptCommandRecover
 import { ExplorationEvidence } from '../jobs/ExplorationEvidence';
 import { RecordedValidationEvidence } from '../jobs/RecordedValidationEvidence';
 import { ArtifactCatalog } from '../jobs/ArtifactCatalog';
+import { AttemptStanding } from '../jobs/AttemptStanding';
 import type { ValidationNavigation } from '../jobs/validationNavigation';
 import { useSession } from '../session/useSession';
 import { receive } from '../shared/receiptTime';
@@ -133,6 +134,12 @@ function Details({ jobId, runId, basePath, session, view, navigation, onDeleted,
       {run.launchSelection?.mode === 'evidence-only' && <p role="note">{copy.recordedEvidenceOnlyLimitations}</p>}
       {run.previousRunId && <a href={runPath(basePath, jobId, run.previousRunId)}>{copy.openPreviousAttempt}</a>}
       {run.state === 'queued' && <QueuePosition key={`queue/${jobId}/${runId}/${run.version}`} jobId={jobId} runId={runId} basePath={basePath} observation={queueObservation} controlRef={queueControl} />}
+      </>}
+      {/* Every view of an attempt, earlier ones included, states that its evidence never stands in for the job's accepted reconstruction (#502). */}
+      <PanelBoundary name={panelBoundaryCopy.names.attemptStanding}>
+        <AttemptStanding key={`standing/${jobId}/${runId}`} jobId={jobId} run={run} basePath={basePath} onDeleted={onDeleted} departingFocus={departingFocus} />
+      </PanelBoundary>
+      {view === 'overview' && <>
       <h2>{copy.recordedLimits}</h2>
       <p>{displayMessage(outcomeCopy.limitsSource, { time: <time dateTime={run.createdAt} title={run.createdAt}>{formatExactTimestamp(run.createdAt)}</time> })}</p>
       <dl class="job-facts">

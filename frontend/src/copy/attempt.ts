@@ -345,7 +345,7 @@ export const runCopy = {
   "attemptIdentity": "Attempt identity",
   "workflow": "Workflow",
   "attemptState": "Attempt state",
-  "acceptance": "Acceptance",
+  "acceptance": "Recorded acceptance",
   "created": "Created",
   "started": "Started",
   "ended": "Ended",
@@ -376,7 +376,6 @@ export const runCopy = {
   "toolCalls": "Tool calls",
   "wallClockUsage2": "Wall-clock usage",
   "usageWasNotReportedForThisAttempt": "Usage was not reported for this attempt.",
-  "sourceAndArtifactNavigationForThisAttemptIsNotConnected": "Source and artifact navigation for this attempt is not connected yet.",
   "workflowAttempt": "Workflow attempt",
   "returnToJobOverview": "Return to job overview",
   "browseAttemptHistory": "Browse attempt history",
@@ -390,6 +389,36 @@ export const runCopy = {
   "originalUploadedInput": "Original uploaded input",
   "noResultRevisionRecorded": "No result revision recorded",
   "notReported": "Not reported"
+} as const;
+
+/**
+ * The selected attempt compared with the job record (#502). Each attempt keeps its own evidence; only the job record names
+ * the accepted reconstruction, so an earlier attempt is never presented as, or in place of, it.
+ */
+export const attemptStandingCopy = {
+  title: 'This attempt and the job',
+  boundary: 'Evidence, report snapshots, sources and artifacts on this page belong to this attempt and its own result revision. They do not replace or relabel the job’s accepted reconstruction.',
+  jobWork: 'Current and accepted work on the job overview',
+  read: 'Compare with the job record',
+  refresh: 'Compare again',
+  reading: 'Reading the job record…',
+  facts: 'Attempt standing in the job',
+  position: 'Position',
+  latest: 'Latest recorded attempt of this job.',
+  earlier: 'Earlier attempt. The latest recorded attempt is {runId}.',
+  openLatest: 'Open the latest attempt',
+  openLatestFor: 'Open the latest attempt {runId}',
+  accepted: 'Accepted reconstruction',
+  none: 'No accepted revision is recorded for this job. This attempt does not establish one.',
+  recorded: 'This attempt recorded the job’s accepted revision {revisionId}.',
+  superseded: 'This attempt recorded acceptance of revision {own}, but the job’s accepted revision is now {accepted}. This attempt’s sources and artifacts describe revision {own} only.',
+  other: 'The job’s accepted revision is {accepted}, recorded by another attempt. This attempt’s evidence does not replace it.',
+  unrecorded: 'This attempt records acceptance, but the job record names no accepted revision. Refresh the attempt, then compare again.',
+  unconfirmed: 'The job record names this attempt’s result revision {revisionId} as accepted, but this attempt record does not show that acceptance. Refresh the attempt, then compare again.',
+  unbound: 'The job record does not list any latest attempt, so it cannot be compared with this attempt. Refresh the attempt, then compare again.',
+  mismatch: 'The job record does not belong to this job, so no standing is shown.',
+  session: 'Reconnect the local session to compare this attempt with the job record.',
+  failed: 'The job record could not be read. This attempt’s own details are unchanged.',
 } as const;
 
 export const activityHistoryCopy = {
