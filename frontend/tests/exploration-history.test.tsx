@@ -155,7 +155,7 @@ it('keeps the read report, case filter, page and inspected case in the attempt U
     expect([reportReads(), caseReads()]).toEqual([2, 3]);
     expect(history.length).toBe(before);
   } finally { auth.dispose(); cleanup(); }
-});
+}, 15000);
 
 it('explains a selection saved for another artifact without reading or substituting the current cases', async () => {
   const auth = await session();

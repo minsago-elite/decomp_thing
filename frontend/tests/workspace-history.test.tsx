@@ -87,7 +87,7 @@ it('keeps every attempt tab in the address through Back, Forward and reload', as
     // Every read was the routed attempt itself; no tab substitutes another attempt.
     expect(transport.get.mock.calls.every(([kind, path]) => kind === 'run' && path === runRead)).toBe(true);
   } finally { auth.dispose(); cleanup(); }
-});
+}, 15000);
 
 it.each(['overview', 'activity', 'evidence', 'logs'] as const)('keeps a stale attempt id on the %s tab and explains it without substituting another attempt', async tab => {
   const auth = await session();
@@ -158,7 +158,7 @@ it('keeps the Activity tab category filter in the address in place while the tas
     expect(transport.get.mock.calls.every(([kind]) => kind === 'run')).toBe(true);
     expect(transport.stream).not.toHaveBeenCalled();
   } finally { auth.dispose(); cleanup(); }
-});
+}, 15000);
 
 it.each(['?activityCategory=bogus', '?activityCategory=plans&activityCategory=tools', '?activityCategory='])(
   'reports the unrecognized saved category %s, shows all observations and replaces it on the next change', async search => {

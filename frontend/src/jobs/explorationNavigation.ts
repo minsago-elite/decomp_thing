@@ -20,6 +20,13 @@ export type ExplorationLocation = { cases: ExplorationCaseLocation | null } | nu
 
 function invalidLocation(): never { throw new Error('The saved exploration selection is invalid.'); }
 
+function sameLocation(first: ExplorationLocation, second: ExplorationLocation): boolean {
+  if (first === null || second === null) return first === second;
+  const [a, b] = [first.cases, second.cases];
+  if (a === null || b === null) return a === b;
+  return a.artifactSha256 === b.artifactSha256 && a.source === b.source && a.page === b.page && a.selected === b.selected;
+}
+
 /** Read only the exploration keys; other attempt query state, such as validation or artifact selection, is left to its owner. */
 export function explorationLocation(search: string): ExplorationLocation {
   if (search.length > 4096) return invalidLocation();
@@ -50,8 +57,8 @@ export function explorationRouteSearch(current: string, next: ExplorationLocatio
     }
   }
   const encoded = params.toString(), search = encoded ? `?${encoded}` : '';
-  const parsed = explorationLocation(search);
-  if (JSON.stringify(parsed) !== JSON.stringify(next)) return invalidLocation();
+  // A selection the parser would read differently (such as an out-of-range position) is refused, never saved.
+  if (!sameLocation(explorationLocation(search), next)) return invalidLocation();
   return search;
 }
 
@@ -93,7 +100,7 @@ export function useExplorationSelection(): ExplorationSelection {
     let present: ExplorationLocation = null, broken = false;
     try { present = explorationLocation(current); } catch { broken = true; }
     // Compare the parsed selection, not the raw query, whose key order other owners may change.
-    if (!broken && JSON.stringify(present) === JSON.stringify(next)) {
+    if (!broken && sameLocation(present, next)) {
       setOverflow(null); if (options.reread) setRefresh(value => value + 1); return;
     }
     let search: string;
