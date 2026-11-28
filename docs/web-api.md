@@ -194,7 +194,8 @@ internal storage optimization and must not merge identity, permissions or histor
 | `GET`, `HEAD R/revisions/{revisionId}/archive-verifications/{operationId}` | `200 operation` | `archive.verify` operation state for this listener; #555 |
 | `GET J/repositories` | `200 gitRepositories` | Capability-gated repository summary and latest 20 operations; implemented by #201 |
 | `GET G`, `GET G/worktrees/{worktreeId}` | `200 gitWorkspace` | Capability-gated repository/worktree registry; `GET G` implemented by #201, worktrees #202 |
-| `GET G/{status,diff,history,refs,worktrees,remotes,conflicts}` | Bounded typed Git read | Scoped worktree/ref/object IDs; #202/#204/#207/#210/#211 |
+| `GET G/{status,history,diff,refs}` | `200 gitStatus`, `gitHistory`, `gitDiff`, `gitRefs` | Bounded, anchored pages; full object IDs; opaque file IDs; implemented by #202 |
+| `GET G/{worktrees,remotes,conflicts}` | Bounded typed Git read | Scoped worktree/ref/object IDs; #204/#207/#210/#211 |
 | `POST J/repositories` | `202 operation` | Strict `gitRepositoryInit`/`gitRepositoryAttach`, session/Origin/CSRF, job If-Match and idempotency; init/attach implemented by #201, clone #209 |
 | `POST G/operations` | `202 operation` | Named action, selected IDs, guards, idempotency; #203–#212 |
 | `GET G/operations/{operationId}` | `200 operation` | Durable outcome/recovery state; init/attach operations implemented by #201, others #209 |
@@ -332,11 +333,14 @@ job's current accepted revision. A different expected input is 409
 `INPUT_UNVERIFIED`, so recovery never silently starts from an unverified
 workspace. `retry` always publishes a new queued attempt linked through
 `previousRunId`, with `recovery.mode: retry` and no restored state. `resume`
-requires the registered adapter's trusted checkpoint policy, the exact recorded
-harness identity and a verified checkpoint; the new attempt records
-`recovery.restores` (`agent-session` or `project-evidence`) and the checkpoint
-digest, and the adapter receives the predecessor's workflow-owned report
-directory. Unsupported or unsafe resume is 409 with a specific code
+requires the exact recorded harness identity and an adapter that can both
+verify and consume a checkpoint. The successor records the admitted restoration
+mode in `recovery.restores` (`agent-session` or `project-evidence`) and the
+checkpoint digest. At dispatch the service rechecks both attempts, the digest
+of the captured bytes, and the restoration mode. The continuation receives
+a detached capture of at most 1 MiB. A changed checkpoint leaves the
+successor `failed` with reason `refused` and no candidate. Replaying the
+same command returns that successor. Unsupported or unsafe resume at admission is 409 with a specific code
 (`RESUME_UNSUPPORTED`, `HARNESS_CHANGED`, `CHECKPOINT_MISSING`,
 `CHECKPOINT_MISMATCH`, `CHECKPOINT_UNVERIFIED`, `WORKSPACE_UNVERIFIED`,
 `SESSION_QUARANTINED`, `CLEANUP_UNVERIFIED`). A newer attempt is 409
@@ -697,13 +701,72 @@ state except `available`:
 | Evidence condition | `state` | Exploration adapter | Revision-validation adapter |
 | --- | --- | --- | --- |
 | Unavailable: bytes missing, unreadable or changed during the bounded read | `unknown` | no captured report bytes | no normal receipt, or receipt bytes not captured |
-| Incomplete: fewer observations than the declared scope | `partial` | absent producer fields, versioned failure records | missing required scope, diff or identity evidence |
-| Unsupported producer version | `unsupported` | declared `schema`/`schemaVersion` it does not support | unsupported producer schema |
-| Corrupt or inconsistent bytes | `invalid` | malformed JSON, count/array mismatch, non-decimal counts | malformed or inconsistent receipt evidence |
+| Incomplete: fewer observations than the declared scope | `partial` | absent producer fields, versioned failure records, a version-2 report without `state` | missing required scope, diff or identity evidence |
+| Unsupported producer version | `unsupported` | well-typed `schema`/`schemaVersion` it does not support | unsupported producer schema |
+| Corrupt or inconsistent bytes | `invalid` | malformed JSON, nesting deeper than 32, count/array mismatch, non-decimal counts, any present field of the wrong producer type, a mistyped `schema`/`schemaVersion`, a version-2 `state` other than `"complete"`, `"complete"` with missing fields, unknown version-2 fields | malformed or inconsistent receipt evidence |
 | Structurally checked observations | `available` | exact counts with `authority: observations` | checked normal receipt and result |
 
 `WebExplorationReportTest`, `WebExplorationPreparationReportTest`,
 `RecordedRepairValidationDiagnosticTest` and `RecordedRepairValidationCasesTest` cover each row.
+
+The exploration adapter recognizes success schema `decomp-exploration` version 2 by `schema` and
+`schemaVersion` alone; `state` is a payload value of that version, not part of recognition:
+
+- `state` absent: `partial`, even when every other field is present.
+- `state: "complete"` with every field: `available` when the fields are consistent.
+- `state: "complete"` with a missing field, or any other `state` value (another string, a number): `invalid`.
+- A `schema` that is not a JSON string or a `schemaVersion` that is not a JSON integer: `invalid`,
+  not `unsupported`. Only a well-typed declaration this adapter does not support is `unsupported`.
+- A field outside the version-2 set: `invalid`, in partial and complete reports alike.
+
+Every field a report carries must have the producer's JSON type, whether the report is complete
+or partial, and in the legacy unversioned shape as well as version 2. A present but mistyped field
+is `invalid`, never `partial`. For example: `angr` must be an object or `null`; counts are unsigned
+decimal integers; flags are literal booleans; retained `stdinHex` is lowercase hexadecimal text.
+Presence and cross-field consistency (for example `candidateCount` equal to the candidate list
+length) are checked only when every field is present.
+
+Version-2 rows are checked against the same rules as the SPA's retained-case reader
+(`frontend/src/jobs/explorationCases.ts`), so a report classified `available` can always be opened
+there:
+
+- A candidate has exactly `id`, `source`, `args` and `stdinHex`. `id` and `source` are non-empty
+  strings of at most 128 characters, `args` is an array of at most 256 strings, and `stdinHex` is
+  lowercase hexadecimal. Candidate ids are distinct, and there are at most 1,000 candidates and
+  64 distinct sources.
+- An observation has exactly `candidateId`, `signature`, `exitCode`, `stdoutHex`, `stderrHex` and
+  `networkIsolated`. `exitCode` is a JSON integer in the signed 32-bit range, `networkIsolated` is a
+  literal boolean, both streams are lowercase hexadecimal, and `signature` equals
+  `exitCode:stdoutHex:stderrHex`. Each candidate has at most one observation, and there are at most
+  1,000 observations.
+- These row rules apply to partial and complete reports. Only a complete report must also have
+  every observation name a listed candidate, retained identities distinct from candidate ids, and
+  at most 64 sources including the retained-regression source.
+
+`WebExplorationReportTest` and `frontend/tests/exploration-cases.test.tsx` share one case list,
+`src/test/resources/web/exploration-v2-agreement.json`. The SPA must accept exactly the complete
+reports that the classifier marks `available`. The legacy unversioned shape keeps its tolerant row
+handling: malformed candidate or observation rows there are shown as not reported.
+
+The exploration classifier parses with the same nesting bound as the redacted report projection
+(`WebReportProjection.MAXIMUM_REPORT_DEPTH`, 32 levels). A report nested more deeply is `invalid`
+rather than `available`, so an available report cannot fail its JSON download for depth alone.
+
+The default legacy `GET /jobs/{J}` page uses the same exploration-state classifier on one bounded
+capture of the selected report. It distinguishes unknown, partial, unsupported and invalid data;
+only `available` data shows summary metrics and candidate rows. A legacy page's `available` label
+has the same limited meaning as the adapter state above: structure was checked, not acceptance or
+behavioral equivalence. Summary metrics, including the baseline output-signature count, come from
+the validated captured bytes. Candidate rows come only from the redacted report projection that
+the JSON download serves. Candidates are paired with observations by their original identifiers,
+because distinct identifiers can redact to the same text. Recorded standard output is decoded from
+hexadecimal and the redaction policy is applied to the decoded text before it is clipped and
+escaped. When the projection cannot supply rows, the page shows summary metrics and states that
+candidate rows are withheld instead of showing an empty table. Downloading the report performs a
+fresh bounded artifact read, separate from the capture used for classification. The legacy reconstruction-progress and repair-history
+panels print recorded counts (completed/total units, attempted/maximum attempts, attempt index)
+as their exact canonical decimal values and label an absent or malformed count as not reported,
+never as zero.
 
 `available` means the adapter verified the report's structure and bindings, not that the
 reconstruction was accepted: `acceptance` stays `not-evaluated` unless an acceptance artifact
@@ -711,12 +774,33 @@ supplies it.
 
 Sizes, counts and addresses keep their exact values on the wire and in the SPA. Unsigned
 counts and byte sizes are canonical decimal strings, and the SPA prints them unchanged
-(`formatExactBytes` adds only a unit label, never `Number` rounding). ELF entry addresses are
+(`formatExactBytes` adds only a unit label, never `Number` rounding). The legacy HTML page adds a
+human-readable binary unit and preserves the exact decimal byte count in parentheses (for example,
+`1.5 MiB (1572864 bytes)`; `KiB` uses 1,024 bytes and `MiB` uses 1,048,576 bytes). ELF entry addresses are
 hexadecimal strings shown as sent. Timestamps keep their original fractional digits and
 offset; the SPA only replaces `T` with a space and a trailing `Z` with ` UTC`. The exploration
-confidence `score` is the one JSON number, a producer ratio in `[0, 1]`, shown as received.
+confidence `score` is the one JSON number, a producer ratio in `[0, 1]`, shown as received in both
+the SPA and legacy HTML (the optional legacy gauge uses a numeric value only for its visual scale).
+The output-signature chart compares counters using `BigInt`. It calculates the approximate
+bar width with `Number(added) / Number(total)`. The table, accessible description, report
+summary and exported counts retain the original decimal strings.
+
+The exploration and recorded revision-validation report contracts contain no address fields.
+The job metadata contract carries the ELF entry address, and revision structure APIs describe
+addresses within a selected revision. Validation stream totals use decimal strings. Preview
+prefix and text lengths use bounded JSON integers, with at most 128 retained bytes per stream.
+A validation case page contains at most 20 rows.
+
 Each report carries its provenance: the `binding` (job, run, revision), `sourceArtifact`
 digest descriptor, `producerSchemaVersion`, `adapterVersion` and `limitations`.
+
+For exploration reports, `producerSchemaVersion` names a producer version only after the adapter
+validated the bytes as that version. It is `1` for a valid version-1 failure record (`partial`).
+It is `2` for a version-2 success report, both when the report is `available` and when it is
+`partial` because `state` is absent. It is `null` for the legacy unversioned shape, and for every
+`invalid`, `unsupported` and `unknown` result, including a malformed version-1 failure record or a
+malformed version-2 report. The SPA accepts version 2 as `available` with a summary or `partial`
+without one, and reads retained cases only from an `available` version-2 report.
 
 An exploration confidence score reports observed input/output breadth and active isolation,
 never universal equivalence. A graph root is an initial snapshot, not an accepted repair.
@@ -1046,6 +1130,88 @@ job page's minimal Git panel (`GitRepositoryPanel`) shows availability, the obse
 single initialization action from the latest attempt's candidate. The full Git UI belongs to
 #583.
 
+### Bounded Git status, history, diffs and refs
+
+`GET G/status`, `G/history`, `G/diff` and `G/refs` are capability-gated private reads (#574, #575).
+They accept only their listed query parameters, each at most once. `limit` is 1-200 and defaults
+to 50, and pages also stop early at a 256 KiB rendering budget. No read runs a hook, filter,
+textconv, external diff tool or submodule command, and no read refreshes the index with a lock.
+Every GitReads child also has a hard and soft 512 MiB address-space ceiling, including raw/numstat
+comparisons, selected patches and object-size reads. Enforcement is fail-closed; a missing limiter
+or an allocation failure returns an explicit repository-unavailable/corrupt error, never an
+unbounded retry.
+
+- `status` (`gitStatus`) parses `git status --porcelain=v2 -z --untracked-files=all
+  --ignored=matching --find-renames` byte by byte. Each entry reports its `staged` and `unstaged`
+  change (`added`, `modified`, `deleted`, `renamed`, `copied`, `type-changed` or `none`) and
+  whether it is untracked, ignored (by the source-only policy), conflicted (with the exact
+  conflict kind) or a submodule. Renames carry `originalPath`. `counts` covers the whole status.
+  `notices` explain the current state and its available next steps: clean, dirty, unborn,
+  detached, conflicted, busy (a queued or running operation) and incomplete (status output
+  exceeded 4 MiB). The read itself stays usable in every one of those states. The cursor is bound to
+  `worktreeVersion` plus all listed paths/states, including ignored entries; observable listing
+  changes cause a later page to answer `409 REF_CHANGED`.
+- `worktreeVersion` now digests HEAD plus every non-ignored status entry. That includes the
+  entry's index blob and the work-tree file's size and modification time, so re-editing an
+  already modified file or re-staging different content changes it. Native invalid-UTF-8 names
+  are observed using their exact filesystem bytes, not their escaped display names. Observation
+  errors other than a missing file fail explicitly rather than supplying a stable placeholder.
+  Ignored files never change this version. This is a bounded read fingerprint, not a source-content
+  identity: edits preserving size/mtime or beyond the status output bound may leave it unchanged.
+- `history` (`gitHistory`) lists commits from an exact `start` object (default HEAD; an unborn
+  branch has none). The output is NUL-delimited `git log` with full object IDs, all parents (merges
+  included), author, timestamps and a 200-character subject with an explicit truncation flag.
+  Parent arrays are never silently shortened. The raw history read (including its lookahead
+  commit) is capped at 128 KiB; this also bounds any one parent list below the schema's 3200
+  entries. Output above that bound returns `REPOSITORY_UNAVAILABLE`, not a partial parent list;
+  a smaller page limit can help when multiple commits exhaust the bound.
+  The cursor embeds the start object and offset, so a branch that moves after the first page
+  cannot shift later pages. A history entry's `mapping` is non-null only for an explicitly
+  recorded, validated commit-to-revision binding. A commit alone is never treated as a
+  reconstruction revision.
+- `diff` (`gitDiff`) compares `scope=staged` (index against HEAD, or against the empty tree on an
+  unborn branch), `scope=unstaged` (work tree against the index) or `scope=commit&commit=<full id>`
+  (against its first parent, or nothing for a root commit). Files come from `--raw -z --no-abbrev`
+  and `--numstat -z` with rename detection. Each carries its change, old and new blob IDs and
+  modes, line counts and a binary flag (`-` counts mean binary). The new blob's size comes from
+  `cat-file --batch-check` without reading the content. `file=<fileId>` returns that file alone
+  with a unified patch of at most 128 KiB, flagged `truncated` when cut. Binary files never
+  render content. Text patches whose current or original path is invalid UTF-8 or exceeds the
+  runner's 4,096 UTF-16-code-unit argument bound return `422 PATCH_UNAVAILABLE`; the exact listing
+  identity and display entry remain available, including for trees never checked out at HEAD.
+  Managed `info/attributes` restores automatic binary detection with `!diff`,
+  overriding source-controlled forced-text/binary/driver attributes. The exact previous managed
+  attributes layout is atomically upgraded on audit; unrecognized layouts are rejected without
+  rewriting them. No source or index bytes change during that upgrade. Abbreviated object IDs
+  are rejected with 422.
+- `refs` (`gitRefs`) pages through branches and tags with exact and peeled object IDs, stable
+  `refId`s and the branch HEAD currently names. Its cursor carries a digest of every ref listed
+  before it. If a branch or tag is created, deleted or moved ahead of the offset, the page answers
+  `409 REF_CHANGED` instead of repeating or skipping an entry.
+
+A path has exactly one status entry. After `git rm --cached`, Git reports both a staged deletion
+and an untracked record for the file, and these are merged into one entry with
+`staged: "deleted"` and `untracked: true`. The patch for a selected file is the section that
+belongs to its record:
+
+- a type change keeps both its deletion and addition sections;
+- an unresolved conflict returns Git's combined `diff --cc` section;
+- a metadata-only rename or mode change is matched by its header, quoted as Git quotes unusual
+  names.
+
+If the bounded capture ends before the selected section (for example, an unrelated subtree
+under a rename's former path fills the capture), the response reports `truncated: true`, even
+if its selected text is empty. An incomplete source capture is never presented as complete.
+
+Paths are display strings. Backslashes, control characters (newline, tab, escape and the like)
+and invalid UTF-8 bytes are escaped, and `pathEscaped` marks any name whose display differs from
+its bytes. Identity is the opaque `fileId`, derived from the exact bytes and the work tree, so
+look-alike names never share an identity. `GitReadsTest` checks every status category, real merge
+conflicts, unusual and invalid-UTF-8 names, anchored history pages across a merge and a moving
+branch, renames, binary sizes, a large patch truncated within its bound, staged diffs on an unborn
+branch, and paged peeled tags. `WebGitControllerTest` covers the HTTP shapes, cursors and
+refusals.
+
 ## Legacy compatibility
 
 `GET /api/jobs/{id}` and JSON-requested POST `/jobs` success responses use an explicit
@@ -1054,7 +1220,10 @@ public projection: `id`, `filename`, `status`, `created_at`, `updated_at`, `size
 are removed for privacy: stored diagnostic text can contain host paths, environment values or
 raw exceptions, including records predating redaction. No placeholder diagnostic is invented.
 ELF metadata keeps its existing field names and numeric types, including signed/numeric
-`entry_point`; its five categorical strings must exactly match `ElfMetadataReader` output,
+`entry_point`. Known limitation: `entry_point` is a signed 64-bit JSON integer, so an
+address at or above 2^63 (for example `0xffffffff81000000`) is encoded as its negative
+two's-complement value; the legacy job HTML instead shows `0x` plus lowercase hexadecimal.
+Its five categorical strings must exactly match `ElfMetadataReader` output,
 otherwise the historical job is unavailable with a fixed diagnostic. This legacy shape is not
 a v1 DTO. Execution POSTs still redirect.
 The persistence serializer and stored `job.json` format are unchanged.
