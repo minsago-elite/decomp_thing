@@ -434,7 +434,9 @@ or the full cross-resource scroll/selection acceptance.
 
 The run component subscribes to the router's URL directly. Validation metadata
 owns the validation/baseline/comparison query namespace; unrelated existing run
-query context is preserved. Namespace keys remain strictly parsed, and requests
+query context is preserved. The artifact catalog, exploration evidence and
+Activity category keys, and a summary of all attempt URL state, are in
+[job filter history](web-job-filter-history.md#attempt-url-state-summary). Namespace keys remain strictly parsed, and requests
 and publication are fenced by the complete current URI. A legacy embedding
 without a router still uses its supplied navigation port or explicit local reads.
 The original discovery/sign-out and restart/obsolete-response controls remain
