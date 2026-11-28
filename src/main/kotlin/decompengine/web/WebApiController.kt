@@ -101,6 +101,7 @@ internal class WebApiController(
         "jobs/[^/]+/runs/[^/]+/cancel",
         "jobs/[^/]+/runs/[^/]+/recover",
         "jobs/[^/]+/runs/[^/]+/controls",
+        "jobs/[^/]+/start-controls",
         "jobs/[^/]+/runs/[^/]+/queue-position",
         "jobs/[^/]+/artifacts/[^/]+/content",
         "jobs/[^/]+/runs/[^/]+/queue-position",
@@ -448,6 +449,14 @@ internal class WebApiController(
                         catch (_: IllegalArgumentException) { null }
                     if (jobs.getAttempt(parts[1], parts[3]).version != attempt.version) throw WebJobServiceException("REPORT_CHANGED", "The attempt changed during this read. Refresh its evidence.")
                     sendWebApiResponse(exchange, 200, "report", webExplorationReport(parts[1], parts[3], bytes, assets.basePath))
+                }
+                resource.matches(Regex("jobs/[^/]+/start-controls")) -> {
+                    access.authorize(exchange, WebEndpointPolicy.privateRead())
+                    requireNoWebApiQuery(exchange); requireJsonAccept(exchange)
+                    // The passive snapshot only: reading eligibility never starts a probe or an agent.
+                    val controls = jobs.workflowStartControls(resource.split('/')[1], readiness().prerequisites)
+                    exchange.responseHeaders.set("ETag", "\"${controls.jobVersion}\"")
+                    sendWebApiResponse(exchange, 200, "workflowStartControls", controls.toJson())
                 }
                 resource.matches(Regex("jobs/[^/]+/runs")) && exchange.requestMethod == "POST" -> {
                     workflowStarts.handle(exchange, resource.split('/')[1])

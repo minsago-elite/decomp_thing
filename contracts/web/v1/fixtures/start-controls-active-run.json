@@ -1,0 +1,60 @@
+{
+  "apiVersion": 1,
+  "kind": "workflowStartControls",
+  "requestId": "request_start_controls_2",
+  "data": {
+    "jobId": "1234567890abcdef1234567890abcdef",
+    "jobVersion": "job_version_1",
+    "options": [
+      {
+        "capabilityId": "workflow-explore-tools",
+        "workflow": "explore",
+        "harnessCapabilityId": null,
+        "available": false,
+        "reasons": [
+          "ACTIVE_RUN"
+        ],
+        "prerequisite": null,
+        "checkedAtStart": false,
+        "inputRevisionIds": []
+      },
+      {
+        "capabilityId": "workflow-reconstruct-agent",
+        "workflow": "reconstruct",
+        "harnessCapabilityId": "agent-acp",
+        "available": false,
+        "reasons": [
+          "ACTIVE_RUN"
+        ],
+        "prerequisite": null,
+        "checkedAtStart": false,
+        "inputRevisionIds": []
+      },
+      {
+        "capabilityId": "workflow-reconstruct-evidence-only",
+        "workflow": "reconstruct",
+        "harnessCapabilityId": "evidence-only",
+        "available": false,
+        "reasons": [
+          "ACTIVE_RUN"
+        ],
+        "prerequisite": null,
+        "checkedAtStart": false,
+        "inputRevisionIds": []
+      },
+      {
+        "capabilityId": "workflow-repair-agent",
+        "workflow": "repair",
+        "harnessCapabilityId": "agent-acp",
+        "available": false,
+        "reasons": [
+          "ACTIVE_RUN",
+          "INPUT_REVISION_REQUIRED"
+        ],
+        "prerequisite": null,
+        "checkedAtStart": false,
+        "inputRevisionIds": []
+      }
+    ]
+  }
+}

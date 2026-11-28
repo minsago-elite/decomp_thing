@@ -1,0 +1,25 @@
+{
+  "apiVersion": 1,
+  "kind": "workflowStartControls",
+  "requestId": "request_start_controls_9",
+  "data": {
+    "jobId": "1234567890abcdef1234567890abcdef",
+    "jobVersion": "job_version_1",
+    "options": [
+      {
+        "capabilityId": "workflow-repair-agent",
+        "workflow": "repair",
+        "harnessCapabilityId": "agent-acp",
+        "available": false,
+        "reasons": [
+          "INPUT_REVISION_REQUIRED"
+        ],
+        "prerequisite": null,
+        "checkedAtStart": false,
+        "inputRevisionIds": [
+          "revision_candidate_2"
+        ]
+      }
+    ]
+  }
+}

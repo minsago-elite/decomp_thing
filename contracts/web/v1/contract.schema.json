@@ -5227,6 +5227,120 @@
       ],
       "additionalProperties": false
     },
+    "workflowStartReason": {
+      "type": "string",
+      "enum": [
+        "RECOVERY_REQUIRED",
+        "SERVICE_STOPPED",
+        "UPLOAD_CAPACITY",
+        "WORKFLOW_PREREQUISITE_UNAVAILABLE",
+        "ACTIVE_RUN",
+        "CAPACITY_UNAVAILABLE",
+        "INPUT_REVISION_REQUIRED",
+        "INPUT_REVISION_UNAVAILABLE"
+      ]
+    },
+    "workflowStartOption": {
+      "type": "object",
+      "properties": {
+        "capabilityId": {
+          "$ref": "#/definitions/id"
+        },
+        "workflow": {
+          "$ref": "#/definitions/workflow"
+        },
+        "harnessCapabilityId": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "reasons": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/workflowStartReason"
+          },
+          "maxItems": 8,
+          "uniqueItems": true
+        },
+        "prerequisite": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "reasonCode": {
+                  "$ref": "#/definitions/id"
+                },
+                "unknown": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "reasonCode",
+                "unknown"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "checkedAtStart": {
+          "type": "boolean"
+        },
+        "inputRevisionIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/id"
+          },
+          "maxItems": 1025,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "capabilityId",
+        "workflow",
+        "harnessCapabilityId",
+        "available",
+        "reasons",
+        "prerequisite",
+        "checkedAtStart",
+        "inputRevisionIds"
+      ],
+      "additionalProperties": false
+    },
+    "workflowStartControls": {
+      "type": "object",
+      "properties": {
+        "jobId": {
+          "$ref": "#/definitions/id"
+        },
+        "jobVersion": {
+          "$ref": "#/definitions/version"
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/workflowStartOption"
+          },
+          "maxItems": 64
+        }
+      },
+      "required": [
+        "jobId",
+        "jobVersion",
+        "options"
+      ],
+      "additionalProperties": false
+    },
     "cancelReason": {
       "type": "string",
       "enum": [
@@ -12472,6 +12586,30 @@
         },
         "data": {
           "$ref": "#/definitions/attemptControls"
+        }
+      },
+      "required": [
+        "apiVersion",
+        "kind",
+        "requestId",
+        "data"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "apiVersion": {
+          "const": 1
+        },
+        "kind": {
+          "const": "workflowStartControls"
+        },
+        "requestId": {
+          "$ref": "#/definitions/requestId"
+        },
+        "data": {
+          "$ref": "#/definitions/workflowStartControls"
         }
       },
       "required": [

@@ -799,6 +799,46 @@
       "valid": false
     },
     {
+      "file": "fixtures/start-controls-available.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/start-controls-active-run.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/start-controls-prerequisite.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/start-controls-preview.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/invalid-start-controls-available-reason.json",
+      "valid": false
+    },
+    {
+      "file": "fixtures/invalid-start-controls-reason-order.json",
+      "valid": false
+    },
+    {
+      "file": "fixtures/invalid-start-controls-prerequisite-fact.json",
+      "valid": false
+    },
+    {
+      "file": "fixtures/invalid-start-controls-checked-prerequisite.json",
+      "valid": false
+    },
+    {
+      "file": "fixtures/invalid-start-controls-input-reason.json",
+      "valid": false
+    },
+    {
+      "file": "fixtures/invalid-start-controls-duplicate-option.json",
+      "valid": false
+    },
+    {
       "file": "fixtures/invalid-run-recovery-without-predecessor.json",
       "valid": false
     },

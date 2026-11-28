@@ -1,0 +1,56 @@
+package decompengine.web
+
+import decompengine.jobs.WorkflowKind
+import kotlinx.serialization.json.*
+
+/**
+ * Current start eligibility of one described workflow option for one job. [reasons] is a closed public
+ * vocabulary in admission order; an empty list means a start with valid request fields would pass every
+ * guard this read evaluates. It is not a reservation: the start command re-checks every guard.
+ */
+internal data class WebWorkflowStartOption(
+    val capabilityId: String,
+    val workflow: WorkflowKind,
+    val harnessCapabilityId: String?,
+    val reasons: List<String>,
+    /** The first unmet declared prerequisite when [reasons] contains WORKFLOW_PREREQUISITE_UNAVAILABLE. */
+    val prerequisite: WebPrerequisite?,
+    /** Admission runs the bounded sandbox helper check when the start is sent; this read never probes. */
+    val checkedAtStart: Boolean,
+    /** Input revisions admission would accept for this option now; empty when it takes none. */
+    val inputRevisionIds: List<String>,
+) {
+    init {
+        require(reasons.all { it in REASONS } && reasons.distinct() == reasons) { "unknown or repeated start reason" }
+        require((prerequisite != null) == ("WORKFLOW_PREREQUISITE_UNAVAILABLE" in reasons)) { "prerequisite reason requires its fact" }
+        require(prerequisite?.available != true && !(checkedAtStart && prerequisite != null))
+        require(inputRevisionIds.distinct() == inputRevisionIds)
+    }
+
+    fun toJson(): JsonObject = buildJsonObject {
+        put("capabilityId", capabilityId)
+        put("workflow", workflow.wireName)
+        put("harnessCapabilityId", harnessCapabilityId?.let(::JsonPrimitive) ?: JsonNull)
+        put("available", reasons.isEmpty())
+        put("reasons", JsonArray(reasons.map(::JsonPrimitive)))
+        put("prerequisite", prerequisite?.let { fact -> buildJsonObject {
+            put("reasonCode", checkNotNull(fact.reasonCode)); put("unknown", fact.unknown)
+        } } ?: JsonNull)
+        put("checkedAtStart", checkedAtStart)
+        put("inputRevisionIds", JsonArray(inputRevisionIds.map(::JsonPrimitive)))
+    }
+
+    companion object {
+        /** Same codes the start command refuses with; ordered as admission checks them. */
+        val REASONS = listOf("RECOVERY_REQUIRED", "SERVICE_STOPPED", "UPLOAD_CAPACITY", "WORKFLOW_PREREQUISITE_UNAVAILABLE",
+            "ACTIVE_RUN", "CAPACITY_UNAVAILABLE", "INPUT_REVISION_REQUIRED", "INPUT_REVISION_UNAVAILABLE")
+    }
+}
+
+/** Read-only `GET jobs/{id}/start-controls` projection, bound to the public job version it was computed for. */
+internal data class WebWorkflowStartControls(val jobId: String, val jobVersion: String, val options: List<WebWorkflowStartOption>) {
+    fun toJson(): JsonObject = buildJsonObject {
+        put("jobId", jobId); put("jobVersion", jobVersion)
+        put("options", JsonArray(options.map { it.toJson() }))
+    }
+}

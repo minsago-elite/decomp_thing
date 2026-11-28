@@ -271,6 +271,31 @@ def check_attempt_controls(data: dict) -> None:
         raise ValueError("an attempt cannot succeed itself")
 
 
+WORKFLOW_START_REASONS = ("RECOVERY_REQUIRED", "SERVICE_STOPPED", "UPLOAD_CAPACITY", "WORKFLOW_PREREQUISITE_UNAVAILABLE",
+                          "ACTIVE_RUN", "CAPACITY_UNAVAILABLE", "INPUT_REVISION_REQUIRED", "INPUT_REVISION_UNAVAILABLE")
+
+
+def check_workflow_start_controls(data: dict) -> None:
+    """Start eligibility lists every unmet guard in admission order; it never implies a reservation."""
+    identities = [option["capabilityId"] for option in data["options"]]
+    if len(identities) != len(set(identities)):
+        raise ValueError("a workflow start option appears more than once")
+    for option in data["options"]:
+        reasons = option["reasons"]
+        if option["available"] != (len(reasons) == 0):
+            raise ValueError("start option availability and reasons disagree")
+        if [WORKFLOW_START_REASONS.index(reason) for reason in reasons] != sorted(WORKFLOW_START_REASONS.index(reason) for reason in reasons):
+            raise ValueError("start reasons are not in admission order")
+        if (option["prerequisite"] is not None) != ("WORKFLOW_PREREQUISITE_UNAVAILABLE" in reasons):
+            raise ValueError("a prerequisite reason requires exactly its prerequisite fact")
+        if option["checkedAtStart"] and option["prerequisite"] is not None:
+            raise ValueError("a prerequisite checked at start cannot also be unmet")
+        if any(reason.startswith("INPUT_REVISION_") for reason in reasons) and option["inputRevisionIds"]:
+            raise ValueError("an input refusal cannot list admissible input revisions")
+        if not option["capabilityId"].startswith(f"workflow-{option['workflow']}-"):
+            raise ValueError("start option identity names a different workflow")
+
+
 def check_source_page(data: dict, version: str) -> None:
     items, page = data["items"], data["page"]
     if page["snapshotVersion"] != version or len(items) > min(page["limit"], data["totalFiles"]):
@@ -660,6 +685,8 @@ def check_semantics(document: dict) -> None:
         check_run(data)
     elif kind == "attemptControls":
         check_attempt_controls(data)
+    elif kind == "workflowStartControls":
+        check_workflow_start_controls(data)
     elif kind == "runs":
         items = data["items"]
         if len(items) > data["page"]["limit"] or len({item["runId"] for item in items}) != len(items):
