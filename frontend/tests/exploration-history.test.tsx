@@ -408,6 +408,24 @@ it('refuses a case-list selection that would make the address too long and keeps
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
+it('moves focus to the case-list heading when paging disables the activated page control', async () => {
+  const auth = await session();
+  history.replaceState(null, '', `${overview}?${opened}`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(pageText(20, 23, 1));
+    const next = screen.getByRole('button', { name: 'Next cases' });
+    next.focus(); fireEvent.click(next);
+    await screen.findByText(pageText(3, 23, 2));
+    expect(next).toHaveProperty('disabled', true);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Retained exploration cases' })));
+    const previous = screen.getByRole('button', { name: 'Previous cases' });
+    previous.focus(); fireEvent.click(previous);
+    await screen.findByText(pageText(20, 23, 1));
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Retained exploration cases' }));
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
 it('parses only the closed exploration keys, keeps other attempt query state and round-trips its own', () => {
   expect(explorationLocation('')).toBeNull();
   expect(explorationLocation(`?${validation}&artifacts=run`)).toBeNull();

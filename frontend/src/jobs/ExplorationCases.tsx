@@ -169,6 +169,14 @@ function CaseReader({ artifact, jobId, runId, basePath, producerSchemaVersion = 
     selection.select({ cases: { artifactSha256: artifact.sha256, ...next } }, { replace: view.mismatch || inspect });
   };
   const heading = useRef<HTMLHeadingElement>(null);
+  // A page control disabled by its own page change (Next on the last page) hands focus to the case-list heading.
+  const pagedFrom = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => {
+    const control = pagedFrom.current; pagedFrom.current = null;
+    if (!control || !(control.disabled || !control.isConnected)) return;
+    const active = document.activeElement;
+    if (active === null || active === document.body || active === control) heading.current?.focus();
+  });
   const sourceControl = useRef<HTMLSelectElement>(null);
   const previousControl = useRef<HTMLButtonElement>(null);
   const nextControl = useRef<HTMLButtonElement>(null);
@@ -251,8 +259,10 @@ function CaseReader({ artifact, jobId, runId, basePath, producerSchemaVersion = 
             </tr>)}</tbody></table>
         </div>
         <nav aria-label={copy.pagination}>
-          <button type="button" ref={previousControl} disabled={page === 0} onClick={() => { choose({ source: view.sourceIndex, page, selected: null }); }}>{copy.previous}</button>
-          <button type="button" ref={nextControl} disabled={(page + 1) * CASE_PAGE_SIZE >= filtered.length} onClick={() => { choose({ source: view.sourceIndex, page: page + 2, selected: null }); }}>{copy.next}</button>
+          <button type="button" ref={previousControl} disabled={page === 0} onClick={event => {
+            pagedFrom.current = event.currentTarget; choose({ source: view.sourceIndex, page, selected: null }); }}>{copy.previous}</button>
+          <button type="button" ref={nextControl} disabled={(page + 1) * CASE_PAGE_SIZE >= filtered.length} onClick={event => {
+            pagedFrom.current = event.currentTarget; choose({ source: view.sourceIndex, page: page + 2, selected: null }); }}>{copy.next}</button>
         </nav>
       </>}
       {detail && <CaseDetail value={detail} artifact={artifact} jobId={jobId} runId={runId} partial={partial} />}
