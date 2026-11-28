@@ -36,23 +36,28 @@ private fun aliasFragment(secret: String): Boolean = listOf("call", "tool").any 
  * Refused shapes would otherwise rewrite schema-owned values (versions, booleans, counts), or let the
  * marker or evidence mask itself spell a declared secret. Refusal messages never contain the value.
  */
+/** A sanitized configuration refusal: never wrapped as a journal failure and never contains the value. */
+internal class BuiltinSecretAdmissionException(message: String) : IllegalArgumentException(message)
+
+private inline fun admit(value: Boolean, message: () -> String) { if (!value) throw BuiltinSecretAdmissionException(message()) }
+
 internal fun admitBuiltinSecrets(secrets: Collection<String>): List<String> {
     val admitted = secrets.distinct()
     admitted.forEach { secret ->
-        require(secret.length in MINIMUM_BUILTIN_SECRET_LENGTH..MAXIMUM_BUILTIN_SECRET_LENGTH) {
+        admit(secret.length in MINIMUM_BUILTIN_SECRET_LENGTH..MAXIMUM_BUILTIN_SECRET_LENGTH) {
             "Declared built-in secrets must contain $MINIMUM_BUILTIN_SECRET_LENGTH to $MAXIMUM_BUILTIN_SECRET_LENGTH characters"
         }
-        require(secret !in setOf("true", "false", "null") && !secret.all { it in '0'..'9' }) {
+        admit(secret !in setOf("true", "false", "null") && !secret.all { it in '0'..'9' }) {
             "Declared built-in secrets must not be a JSON literal or contain only digits"
         }
-        require(!BUILTIN_REDACTION_MARKER.contains(secret) && !secret.contains(BUILTIN_REDACTION_MARKER)) {
+        admit(!BUILTIN_REDACTION_MARKER.contains(secret) && !secret.contains(BUILTIN_REDACTION_MARKER)) {
             "Declared built-in secrets must not contain or be contained in the redaction marker"
         }
-        require(!secret.all { it == BUILTIN_EVIDENCE_MASK }) { "Declared built-in secrets must not consist only of the evidence mask" }
-        require(!aliasFragment(secret) && !BUILTIN_REDACTION_ALIAS.containsMatchIn(secret)) {
+        admit(!secret.all { it == BUILTIN_EVIDENCE_MASK }) { "Declared built-in secrets must not consist only of the evidence mask" }
+        admit(!aliasFragment(secret) && !BUILTIN_REDACTION_ALIAS.containsMatchIn(secret)) {
             "Declared built-in secrets must not contain or be contained in a redaction alias"
         }
-        require(secret.indices.all { index ->
+        admit(secret.indices.all { index ->
             val character = secret[index]
             when {
                 character.isHighSurrogate() -> index + 1 < secret.length && secret[index + 1].isLowSurrogate()
@@ -61,7 +66,7 @@ internal fun admitBuiltinSecrets(secrets: Collection<String>): List<String> {
             }
         }) { "Declared built-in secrets must be valid Unicode text" }
         // Every admitted spelling must stay clear of schema-owned serialized syntax (keys, kinds, fixed values).
-        require(builtinRedactionPatterns(listOf(secret)).none(BuiltinTranscriptSchema::collides)) {
+        admit(builtinRedactionPatterns(listOf(secret)).none(BuiltinTranscriptSchema::collides)) {
             "Declared built-in secrets must not occur in fixed journal or archive syntax"
         }
     }

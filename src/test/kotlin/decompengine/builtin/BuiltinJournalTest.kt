@@ -63,7 +63,7 @@ class BuiltinJournalTest {
     @Test fun `inadmissible secrets are refused and schema-owned literals never change type`() {
         listOf("true", "false", "null", "12345678", "short-1", "REDACTED", "", "prefix[REDACTED]", "********",
             "ACTED-call-12", "x[REDACTED-tool-3]y", "inputTokens", "CHECKPOINT", "\"kind\":\"TERMINAL\"", "\"schemaVersion\":1",
-            "version\":2", "additionalProperties")
+            "version\":$BUILTIN_CHECKPOINT_STATE_VERSION", "additionalProperties")
             .forEachIndexed { index, secret ->
                 val refused = configuration("refused-$index")
                 // The sanitized configuration reason survives; it never contains the refused value.
