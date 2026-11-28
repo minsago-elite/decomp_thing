@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assertRetainedObservation, countRequestsForPath, hasSuccessfulResponseAfter, requireVisibleTarget } from './packaged-browser-stale-context.mjs';
+import { assertRetainedObservation, countRequestsForPath, hasSuccessfulResponseAfter, requireVisibleTarget, staleNoticeExpression } from './packaged-browser-stale-context.mjs';
 import { seedHistory } from './packaged-browser-history.mjs';
 
 const retained = { identityMarker: 'fixture', focusedTarget: true, selectionLength: 12, scrollY: 160, targetTop: 240, targetVisible: true,
@@ -73,4 +73,16 @@ test('only accepts a successful response received after recovery began', () => {
   assert.equal(hasSuccessfulResponseAfter(responses, 3, '/nested/api/v1/jobs/123', 'https://example.test'), false);
   assert.equal(hasSuccessfulResponseAfter([{ url: '/nested/api/v1/jobs/123', status: 503 }], 0,
     '/nested/api/v1/jobs/123', 'https://example.test'), false);
+});
+
+test('detects the stale notice by its shared markup and exact copy', () => {
+  const copy = 'Previously loaded metadata may be outdated. Refresh to read current details.';
+  const expression = staleNoticeExpression(copy);
+  const run = notices => new Function('document', `return ${expression};`)({ querySelectorAll: selector => {
+    assert.equal(selector, 'p.metadata-stale');
+    return notices.map(textContent => ({ textContent }));
+  } });
+  assert.equal(run([copy]), true);
+  assert.equal(run([]), false);
+  assert.equal(run([copy + ' extra']), false);
 });

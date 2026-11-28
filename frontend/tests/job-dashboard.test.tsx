@@ -305,7 +305,7 @@ it.each(['unavailable', 'unsupported', 'unknown', 'missing', 'empty'] as const)(
       await session.initialize({ kind: 'absent' });
       render(<App basePath="/nested" session={session} />);
       expect(await screen.findByRole('heading', { name: selected.displayFilename })).toBeTruthy();
-      expect(screen.getByText('Starting exploration, reconstruction, builds, validation or repair is unavailable in this preview.')).toBeTruthy();
+      expect(screen.getByText(/reported no workflow option that can be started/)).toBeTruthy();
       expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual(['Display preferences', 'Sign out', 'Refresh job', 'Save organization', 'Review what would be deleted']);
       fireEvent.click(screen.getByRole('link', { name: 'View reported workflow availability' }));
       expect(await screen.findByRole('heading', { level: 1, name: 'Runtime status' })).toBeTruthy();
@@ -320,7 +320,7 @@ it.each(['unavailable', 'unsupported', 'unknown', 'missing', 'empty'] as const)(
           expect(selectedCapability?.textContent).toContain('The selected harness cannot start these workflows.');
         }
       }
-      expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual(['Display preferences', 'Sign out', 'Check session', 'Read storage and maintenance preview']);
+      expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual(['Display preferences', 'Sign out', 'Check session', 'Read storage and maintenance preview', 'Preview export']);
       expect(gateway.bootstrap).toHaveBeenCalledOnce();
       expect(gateway.exchange).not.toHaveBeenCalled();
       expect(gateway.logout).not.toHaveBeenCalled();
@@ -533,14 +533,14 @@ it('retains job navigation through a transient metadata refresh and explicit rec
     expect(screen.getByRole('link', { name: 'Browse attempt history' })).toBe(historyLink);
     await act(async () => { rejectRefresh(new ApiClientError('timeout')); await Promise.resolve(); });
     expect(await screen.findByRole('alert')).toBeTruthy();
-    expect(screen.getByText('Previously loaded metadata may be outdated. Refresh to read current details.')).toBeTruthy();
+    expect(screen.getByText('Previously loaded job metadata may be outdated. Refresh the job to read current details.')).toBeTruthy();
     expect(screen.getByRole('heading', { name: selected.displayFilename })).toBeTruthy();
     expect(document.activeElement).toBe(historyLink);
     expect(transport.get).toHaveBeenCalledTimes(2);
     fireEvent.click(screen.getByRole('button', { name: 'Refresh job' }));
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
     await waitFor(() => expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Refresh job' }).disabled).toBe(false));
-    expect(screen.queryByText('Previously loaded metadata may be outdated. Refresh to read current details.')).toBeNull();
+    expect(screen.queryByText(/Previously loaded job metadata may be outdated/)).toBeNull();
     expect(screen.getByRole('link', { name: 'Browse attempt history' })).toBe(historyLink);
     expect(transport.get.mock.calls.map(call => call[0])).toEqual(['job', 'job', 'job']);
   } finally { auth.dispose(); }

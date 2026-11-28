@@ -1,12 +1,15 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { expect, it, vi } from 'vitest';
 import type { Bootstrap } from '../src/api/generated';
 import { ApiClientError } from '../src/api/errors';
 import { formatExactBytes } from '../src/copy/format';
 import Runtime from '../src/routes/Runtime';
 import { createBrowserSession } from '../src/session/session';
+
+// The Runtime view has several live regions; storage invalidation announces only in the storage summary's own status.
+const storageStatus = () => within(screen.getByRole('region', { name: 'Stored data' })).getByRole('status');
 
 it('projects existing session evidence, reports mismatches, and clears it at logout without probes', async () => {
   const fixture = JSON.parse(readFileSync(resolve(process.cwd(), '../contracts/web/v1/fixtures/bootstrap-scheduler-saturated.json'), 'utf8')) as { data: Bootstrap };
@@ -207,7 +210,7 @@ it('discards instance-bound storage and maintenance results when a refresh omits
     expect(screen.queryByText('Maintenance preview (dry run)')).toBeNull();
     expect(screen.getByRole('button', { name: 'Read storage and maintenance preview' })).toBe(read);
     expect(document.activeElement).toBe(read);
-    expect(screen.getByRole('status').textContent).toContain('Storage results were cleared because the local session changed.');
+    expect(storageStatus().textContent).toContain('Storage results were cleared because the local session changed.');
     expect(fetcher).toHaveBeenCalledTimes(2);
     // A second refresh still without identity keys identically, so only session invalidation can clear it.
     fireEvent.click(screen.getByRole('button', { name: 'Read storage and maintenance preview' }));
@@ -269,9 +272,9 @@ it('does not announce cleared storage results before they have been read', async
     await session.initialize({ kind: 'absent' });
     render(<Runtime identity={{ applicationVersion: '0.1.0', uiBuildId: data.uiBuildId }} session={session} />);
     await act(async () => { await session.refresh(); });
-    expect(screen.getByRole('status').textContent).toBe('');
+    expect(storageStatus().textContent).toBe('');
     await act(async () => { await session.refresh(); });
-    expect(screen.getByRole('status').textContent).toBe('');
+    expect(storageStatus().textContent).toBe('');
   } finally { session.dispose(); }
 });
 

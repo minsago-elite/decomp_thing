@@ -21,7 +21,10 @@ export function MetadataReceipt({ kind, receipt }: { kind: keyof typeof copy.lab
     ? <ReceiptText receipt={receipt} visible={visible} /> : copy.unknown })}</p>;
 }
 
-/** A consistent, non-live-region warning for a verified snapshot kept after a transient read failure. */
-export function StaleMetadataNotice() {
-  return <p class="metadata-stale">{copy.retainedMetadataMayBeOutdated}</p>;
+/**
+ * A consistent, non-live-region warning for a verified snapshot kept after a transient read failure.
+ * A route may name its own resource; the markup and placement stay shared.
+ */
+export function StaleMetadataNotice({ message: text = copy.retainedMetadataMayBeOutdated }: { message?: string }) {
+  return <p class="metadata-stale">{text}</p>;
 }

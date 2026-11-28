@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 
 const STALE_COPY = 'Previously loaded metadata may be outdated. Refresh to read current details.';
+// The Job route names its own resource in the shared notice markup.
+const JOB_STALE_COPY = 'Previously loaded job metadata may be outdated. Refresh the job to read current details.';
+// Every view renders its retained-snapshot warning through the shared StaleMetadataNotice markup.
+export function staleNoticeExpression(copy) {
+  return `[...document.querySelectorAll('p.metadata-stale')].some(notice => notice.textContent === ${JSON.stringify(copy)})`;
+}
 
 export function assertRetainedObservation(before, after, label, expectedStaleNotice = true, sameReceipt = true) {
   assert.equal(after.identityMarker, before.identityMarker, `${label}: the retained DOM node was replaced`);
@@ -61,7 +67,7 @@ export async function qualifyStaleContext({ fixture, tab, cdp, evaluate, ready, 
       apiPath: '/nested/api/v1/jobs', receipt: 'Displayed job library', target: 'ul[aria-label="Uploaded jobs"] li a[href="/nested/jobs/' + fixture.jobId + '"]',
       retry: 'Refresh jobs' },
     { name: 'job', route: `/nested/jobs/${fixture.jobId}`, ready: `document.querySelector('section[aria-labelledby="job-title"] h2')?.textContent === 'synthetic-history.elf'`,
-      apiPath: `/nested/api/v1/jobs/${fixture.jobId}`, receipt: 'Job metadata', target: 'section[aria-labelledby="job-title"] h2', retry: 'Refresh job' },
+      apiPath: `/nested/api/v1/jobs/${fixture.jobId}`, receipt: 'Job metadata', target: 'section[aria-labelledby="job-title"] h2', retry: 'Refresh job', staleCopy: JOB_STALE_COPY },
     { name: 'run', route: `/nested/jobs/${fixture.jobId}/runs/run_fixture_3`, ready: `document.body.innerText.includes('run_fixture_3')`,
       apiPath: `/nested/api/v1/jobs/${fixture.jobId}/runs/run_fixture_3`, receipt: 'Attempt metadata', target: 'dl.job-facts dd', retry: 'Refresh attempt' },
     { name: 'runHistory', route: `/nested/jobs/${fixture.jobId}/runs`, ready: `document.querySelector('ul[aria-label="Recorded attempts"] a[href$="/run_fixture_54"]')`,
@@ -71,6 +77,7 @@ export async function qualifyStaleContext({ fixture, tab, cdp, evaluate, ready, 
   ];
   const records = {};
   for (const view of views) {
+    const staleNotice = staleNoticeExpression(view.staleCopy ?? STALE_COPY);
     await cdp.call('Page.navigate', { url: browserOrigin + view.route }, tab.sessionId);
     await ready(tab, view.ready, `${view.name} stale-context fixture`);
     await requireVisibleTarget(tab, cdp, ready, `${view.name} visible receipt-age fixture`);
@@ -117,7 +124,7 @@ export async function qualifyStaleContext({ fixture, tab, cdp, evaluate, ready, 
       assert.equal(await Promise.race([failureSeen, new Promise((_, reject) => { failureTimer = setTimeout(() => reject(new Error(`${view.name}: bounded read fault was not observed`)), 10000); })]), view.apiPath);
     } finally { clearTimeout(failureTimer); resolveFailure = null; }
     assert.equal(failedPath, view.apiPath);
-    await ready(tab, `document.body.innerText.includes(${JSON.stringify(STALE_COPY)})`, `${view.name} stale-data notice`);
+    await ready(tab, staleNotice, `${view.name} stale-data notice`);
     const failed = await evaluate(tab, `(() => {
       const node = document.querySelector(${JSON.stringify(view.target)});
       const receipt = document.querySelector(${JSON.stringify(`[aria-label="${view.receipt}"] [data-received-at]`)});
@@ -128,7 +135,7 @@ export async function qualifyStaleContext({ fixture, tab, cdp, evaluate, ready, 
       return { identityMarker: node?.dataset.staleContextIdentity ?? null,
         focusedTarget: document.activeElement === node, selectionLength: getSelection()?.toString().length ?? 0,
         scrollY, targetTop, targetVisible, visibilityState: document.visibilityState, receiptAt: receipt?.dataset.receivedAt ?? null, age,
-        staleNotice: document.body.innerText.includes(${JSON.stringify(STALE_COPY)}) };
+        staleNotice: ${staleNotice} };
     })()`);
     assertRetainedObservation(before, failed, view.name + ' failed read');
     assert.equal(readCount(), initialReads + 1, `${view.name}: expected exactly one failed metadata request`);
@@ -144,7 +151,7 @@ export async function qualifyStaleContext({ fixture, tab, cdp, evaluate, ready, 
     await evaluate(tab, `(() => [...document.querySelectorAll('button')].find(button => button.textContent.trim() === ${JSON.stringify(view.retry)})?.click())()`);
     await waitFor(() => hasSuccessfulResponseAfter(tab.responses, responsesBeforeRecovery, view.apiPath, browserOrigin),
       `${view.name}: new recovery request did not receive HTTP 200`);
-    await ready(tab, `!document.body.innerText.includes(${JSON.stringify(STALE_COPY)}) && ${view.ready} &&
+    await ready(tab, `!(${staleNotice}) && ${view.ready} &&
       document.querySelector(${JSON.stringify(`[aria-label="${view.receipt}"] [data-received-at]`)})?.dataset.receivedAt !== ${JSON.stringify(before.receiptAt)}`,
       `${view.name} recovered receipt`);
     assert.equal(readCount(), readsBeforeRecovery + 1, `${view.name}: recovery did not make exactly one metadata read`);
@@ -158,7 +165,7 @@ export async function qualifyStaleContext({ fixture, tab, cdp, evaluate, ready, 
       return { identityMarker: node?.dataset.staleContextIdentity ?? null,
         focusedTarget: document.activeElement === node, selectionLength: getSelection()?.toString().length ?? 0,
         scrollY, targetTop, targetVisible, visibilityState: document.visibilityState, receiptAt: receipt?.dataset.receivedAt ?? null, age,
-        staleNotice: document.body.innerText.includes(${JSON.stringify(STALE_COPY)}) };
+        staleNotice: ${staleNotice} };
     })()`);
     assertRetainedObservation(before, recovered, view.name + ' recovered read', false, false);
     await capture(tab, `stale-context-${view.name}-recovered.png`);
