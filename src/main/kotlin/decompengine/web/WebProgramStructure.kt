@@ -294,7 +294,6 @@ internal object WebProgramStructureBuilder {
         readEvidence: (GeneratedFileEvidence, Int) -> ByteArray?,
         timing: ((String, Long) -> Unit)?,
         retention: ((WebStructureRetention) -> Unit)?,
-        early: EarlyRecords? = null,
     ): WebProgramStructureIndex {
         fun <T> measured(phase: String, action: () -> T): T {
             if (timing == null) return action()
@@ -323,27 +322,14 @@ internal object WebProgramStructureBuilder {
         val modelFile = evidenceFile(profile, manifest, "program-model-evidence")
             ?: return result(WebStructureOutcome("not-recorded",
                 if (declaredPath(profile, "program-model-evidence") == null) "PROFILE_DECLARES_NO_MODEL" else "MODEL_NOT_RECORDED"))
-        // An early read stands in only for the same path, digest and bound the validated manifest names.
-        val earlyModel = early?.model?.join()?.takeIf { it.admits(modelFile, MAXIMUM_MODEL_BYTES) }
-        val modelBytes = earlyModel?.let { timing?.invoke("read-model-evidence", it.readNanos); it.bytes }
-            ?: measured("read-model-evidence") { readEvidence(modelFile, MAXIMUM_MODEL_BYTES) }
+        val modelBytes = measured("read-model-evidence") { readEvidence(modelFile, MAXIMUM_MODEL_BYTES) }
             ?: return result(WebStructureOutcome("limit-exceeded", "MODEL_BYTES_EXCEEDED"))
         val model = WebStructureRecord(modelFile.path, modelFile.sha256, modelBytes.size.toLong())
         val implementationUnresolved = manifest.unresolvedImplementationIds.toHashSet()
         val recoveryUnresolved = manifest.unresolvedEntityIds.toHashSet()
         val parsed = try {
             budget.charge(0) // Also admit the snapshot/file-identity baseline when the model is empty.
-            // The early parse charged its own budget from zero. If this budget plus every early charge fits, no
-            // charge could have tripped here either, so its result or refusal is the sequential one.
-            val ahead = earlyModel?.parsedWithin(budget.bytes)
-            if (ahead == null) measured("parse-model") { ModelReader(modelBytes, implementationUnresolved, recoveryUnresolved, budget).read() }
-            else {
-                timing?.invoke("parse-model", earlyModel.parseNanos)
-                ahead.getOrThrow().also {
-                    budget.absorb(checkNotNull(earlyModel.charged))
-                    it.markUnresolved(implementationUnresolved, recoveryUnresolved)
-                }
-            }
+            measured("parse-model") { ModelReader(modelBytes, implementationUnresolved, recoveryUnresolved, budget).read() }
         }
             catch (failure: WebStructureFailure) { return result(WebStructureOutcome(failure.state, failure.reason), model) }
             catch (failure: Exception) {
@@ -369,20 +355,13 @@ internal object WebProgramStructureBuilder {
         var plan: ModulePlan? = null
         var resolutions: List<List<IntArray>> = emptyList()
         if (planFile != null) {
-            val earlyPlan = early?.plan?.join()?.takeIf { it.admits(planFile, MAXIMUM_PLAN_BYTES) }
-            val bytes = earlyPlan?.let { timing?.invoke("read-plan-evidence", it.readNanos); it.bytes }
-                ?: measured("read-plan-evidence") { readEvidence(planFile, MAXIMUM_PLAN_BYTES) }
+            val bytes = measured("read-plan-evidence") { readEvidence(planFile, MAXIMUM_PLAN_BYTES) }
             if (bytes == null) planOutcome = WebStructureOutcome("limit-exceeded", "PLAN_BYTES_EXCEEDED")
             else {
                 planRecord = WebStructureRecord(planFile.path, planFile.sha256, bytes.size.toLong())
                 planOutcome = try {
-                    val ahead = earlyPlan?.parsedWithin(0)
-                    val candidate = if (ahead == null) measured("parse-canonical-plan") {
+                    val candidate = measured("parse-canonical-plan") {
                         ModulePlanJson.readCanonical(bytes, MAXIMUM_PLAN_BYTES, {}, timing)
-                    } else {
-                        earlyPlan.events.forEach { (phase, nanos) -> timing?.invoke(phase, nanos) }
-                        timing?.invoke("parse-canonical-plan", earlyPlan.parseNanos)
-                        ahead.getOrThrow()
                     }
                     val planBudget = RetainedBudget(retainedBytes, "PLAN_RETAINED_BYTES_EXCEEDED", retainedCharges)
                     resolutions = measured("validate-plan") { validatePlan(candidate, parsed.tables, planBudget) }
@@ -473,11 +452,6 @@ internal object WebProgramStructureBuilder {
         }
         fun string(value: String, category: WebStructureCharge = WebStructureCharge.MODEL_STRINGS) =
             charge(64L + 2L * value.length, category)
-        /** Adds every charge of a budget that started from zero, keeping this budget's floors. */
-        fun absorb(other: RetainedBudget) {
-            val extra = other.charges()
-            for (category in WebStructureCharge.entries) if (extra[category.ordinal] > 0) charge(extra[category.ordinal], category)
-        }
     }
 
     /** Release only the duplicate object actually displaced from this retained slot. */
@@ -570,80 +544,7 @@ internal object WebProgramStructureBuilder {
 
     internal class WebStructureFailure(val state: String, val reason: String) : Exception(reason)
 
-    internal class ParsedModel(val schemaVersion: Int, val inputSha256: String, val tables: List<WebStructureTable>) {
-        /** The manifest's unresolved IDs, for a model parsed before the manifest was validated. */
-        fun markUnresolved(implementation: Set<String>, recovery: Set<String>) {
-            if (implementation.isEmpty() && recovery.isEmpty()) return
-            for (table in tables) for (row in 0 until table.size) {
-                table.implementationUnresolved[row] = table.ids[row] in implementation
-                table.recoveryUnresolved[row] = table.ids[row] in recovery
-            }
-        }
-    }
-
-    /**
-     * One evidence record read, then parsed, before manifest validation finished. [read] is the record
-     * when it was captured within its bound; any read refusal leaves it null and the sequential read runs.
-     */
-    internal class EarlyRecord<T>(val path: String, private val read: decompengine.repair.StableRegularFile?, val readNanos: Long,
-        private val parsed: Result<T>?, val parseNanos: Long, val events: List<Pair<String, Long>>, val charged: RetainedBudget?) {
-        val bytes: ByteArray get() = checkNotNull(read).bytes
-
-        fun admits(entry: GeneratedFileEvidence, maximum: Int): Boolean =
-            read != null && entry.path == path && read.bytes.size <= maximum && read.sha256 == entry.sha256
-
-        /** The early parse when no charge on top of [chargedBefore] could have tripped first; never an Error. */
-        fun parsedWithin(chargedBefore: Long): Result<T>? {
-            val result = parsed ?: return null
-            val failure = result.exceptionOrNull()
-            if (failure != null && (failure !is Exception || failure is CancellationException || failure is InterruptedException)) return null
-            if (charged != null && chargedBefore + charged.bytes > MAXIMUM_RETAINED_BYTES) return null
-            return result
-        }
-    }
-
-    internal class EarlyRecords(
-        val model: WebStructureSpeculation.Task<EarlyRecord<ParsedModel>>?,
-        val plan: WebStructureSpeculation.Task<EarlyRecord<ModulePlan>>?,
-    )
-
-    /**
-     * Starts reading and parsing the model and plan at the given declared paths. Reads stay in their
-     * sequential order on one helper (model, then plan); the two parses then overlap each other and
-     * manifest validation. Results are used only through [buildDiagnosed]'s admission checks.
-     */
-    fun prefetch(modelPath: String?, planPath: String?, speculation: WebStructureSpeculation,
-        read: (String, Int) -> decompengine.repair.StableRegularFile?): EarlyRecords {
-        fun capture(path: String, maximum: Int): Pair<decompengine.repair.StableRegularFile?, Long> {
-            val started = System.nanoTime()
-            val record = try { read(path, maximum)?.takeIf { it.bytes.size <= maximum } } catch (_: Exception) { null }
-            return record to System.nanoTime() - started
-        }
-        val modelRead = java.util.concurrent.CountDownLatch(1)
-        val model = modelPath?.let { path ->
-            speculation.start {
-                val (record, readNanos) = try { capture(path, MAXIMUM_MODEL_BYTES) } finally { modelRead.countDown() }
-                val budget = RetainedBudget(0L)
-                val started = System.nanoTime()
-                val parsed = record?.let { runCatching { ModelReader(it.bytes, emptySet(), emptySet(), budget).read() } }
-                EarlyRecord(path, record, readNanos, parsed, System.nanoTime() - started, emptyList(), budget)
-            }
-        }
-        if (model == null) modelRead.countDown()
-        val plan = planPath?.let { path ->
-            speculation.start {
-                modelRead.await()
-                val (record, readNanos) = capture(path, MAXIMUM_PLAN_BYTES)
-                val events = ArrayList<Pair<String, Long>>()
-                val started = System.nanoTime()
-                val parsed = record?.let {
-                    runCatching { ModulePlanJson.readCanonical(it.bytes, MAXIMUM_PLAN_BYTES, {}) { phase, nanos -> events += phase to nanos } }
-                }
-                EarlyRecord(path, record, readNanos, parsed, System.nanoTime() - started, events, null)
-            }
-        }
-        return EarlyRecords(model, plan)
-    }
+    private class ParsedModel(val schemaVersion: Int, val inputSha256: String, val tables: List<WebStructureTable>)
 
     /** Closed-shape single pass; entity bodies are skipped after their scalar columns are recorded. */
     private class ModelReader(

@@ -48,11 +48,6 @@ internal class WebSourceCatalogEvidence(
         this(profiles, readInput, readArtifact, null, null)
 
     private val profiles = profiles.associateBy { it.id to it.sha256 }
-    /** A record path shared by every registered profile, which a capture may start reading before validation. */
-    private fun sharedDeclaredPath(id: String): String? =
-        profiles.values.map { WebProgramStructureBuilder.declaredPath(it, id) }.distinct().singleOrNull()
-    private val earlyModelPath = sharedDeclaredPath("program-model-evidence")
-    private val earlyPlanPath = sharedDeclaredPath("module-plan-evidence")
     private val capturing = AtomicBoolean(false)
     private val searching = AtomicBoolean(false)
 
@@ -201,19 +196,7 @@ internal class WebSourceCatalogEvidence(
             val key = WebProgramStructureCache.Key(reference.jobId, reference.runId, reference.revisionId,
                 reference.sourceSha256, captured.sha256, descriptor.sha256, input.sha256)
             // Rebuild every miss, including byte-identical replacement with a new inode and the same digest key.
-            // A first read is mostly not-yet-compiled code, so independent parses overlap on helper threads.
-            // Each is consumed where the sequential order performed it, with the same result or refusal.
-            val index = entry?.index ?: measured("build-projection") { WebStructureSpeculation().use { speculation ->
-                // Every registered profile declares the same record paths today; a path the manifest bytes do
-                // not even name is not read early. The validated manifest still admits or discards each result.
-                fun named(path: String?) = path?.takeIf { namesLiteral(captured.bytes, "\"" + it + "\"") }
-                val early = WebProgramStructureBuilder.prefetch(named(earlyModelPath), named(earlyPlanPath), speculation) { path, maximum ->
-                    try { readArtifact(reference.jobId, "$root/$path", maximum.toLong()) } catch (_: RepairBudgetExceededException) { null }
-                }
-                val descriptorParse = speculation.start {
-                    val started = System.nanoTime()
-                    runCatching { OracleJson.parse(descriptor.bytes, JSON_LIMITS) } to System.nanoTime() - started
-                }
+            val index = entry?.index ?: measured("build-projection") { run {
                 val document = measured("parse-manifest-json") {
                     SourceTreeManifestByteReader.parse(captured.bytes, JSON_LIMITS)
                 }
@@ -223,12 +206,10 @@ internal class WebSourceCatalogEvidence(
                 require((document.fileCount ?: Int.MAX_VALUE) <= WebSourceCatalogSnapshot.MAXIMUM_FILES)
                 val manifest = measured("validate-manifest") { document.validate(profile, manifestProbe) }
                 require(manifest.inputSha256 == input.sha256)
-                val (descriptorParsed, descriptorNanos) = descriptorParse.join()
-                timing?.invoke("parse-descriptor-json", descriptorNanos)
-                val descriptorDocument = descriptorParsed.getOrThrow() as? JsonObject
+                val descriptorDocument = measured("parse-descriptor-json") { OracleJson.parse(descriptor.bytes, JSON_LIMITS) } as? JsonObject
                     ?: throw IllegalArgumentException("Source input descriptor is invalid.")
                 val snapshot = measured("parse-source-inputs") { parseWebRevisionSourceInputs(reference, manifest, captured.sha256, descriptorDocument, descriptor.sha256) }
-                WebProgramStructureBuilder.buildDiagnosed(snapshot, profile, manifest, ::evidence, timing, retention, early)
+                WebProgramStructureBuilder.buildDiagnosed(snapshot, profile, manifest, ::evidence, timing, retention)
             } }
             // Retention pins change the attempt version without changing the candidate; the projection depends
             // only on the keyed commitments, so it stays valid for the current reference.
@@ -324,17 +305,6 @@ internal class WebSourceCatalogEvidence(
     companion object {
         // Separate metadata budget; legacy whole-tree capture retains its existing 1 MiB/4096-file limits.
         const val MAXIMUM_MANIFEST_BYTES = 16L * 1024 * 1024
-        /** Whether unvalidated manifest bytes contain [literal]'s UTF-8 bytes; a read hint only, never validation. */
-        private fun namesLiteral(bytes: ByteArray, literal: String): Boolean {
-            val needle = literal.toByteArray(Charsets.UTF_8)
-            if (needle.isEmpty()) return true
-            val first = needle[0]
-            for (start in 0..bytes.size - needle.size) {
-                if (bytes[start] != first) continue
-                if (java.util.Arrays.equals(bytes, start, start + needle.size, needle, 0, needle.size)) return true
-            }
-            return false
-        }
         private val JSON_LIMITS = StrictJsonLimits(
             maximumInputBytes = MAXIMUM_MANIFEST_BYTES.toInt(),
             maximumCanonicalBytes = MAXIMUM_MANIFEST_BYTES.toInt(),
