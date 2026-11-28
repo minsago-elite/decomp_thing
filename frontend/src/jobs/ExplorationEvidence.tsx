@@ -7,10 +7,22 @@ import type { Report } from '../api/generated';
 import { withApiFailureReference } from '../api/errors';
 import { ExplorationCases } from './ExplorationCases';
 import { OutputSignatureBreadth } from './OutputSignatureBreadth';
+import { useExplorationSelection } from './explorationNavigation';
 
 import { receive } from '../shared/receiptTime';
 import type { Received } from '../shared/receiptTime';
 import { MetadataReceipt } from '../shared/MetadataReceipt';
+
+/** The retained-case format this report's artifact can show, or undefined when its case details cannot be shown. */
+function caseSchemaVersion(report: Report | undefined): 1 | 2 | null | undefined {
+  if (!report?.sourceArtifact || report.sourceArtifact.content?.projection === 'unavailable'
+    || (report.state !== 'available' && report.state !== 'partial') || report.adapterVersion !== 1) return undefined;
+  const version = report.producerSchemaVersion;
+  if (version === null) return null;
+  if (version === 2 && report.state === 'available') return 2;
+  if (version === 1 && report.state === 'partial') return 1;
+  return undefined;
+}
 
 export function ExplorationEvidence({ jobId, runId, basePath, onDeleted }: { jobId: string; runId: string; basePath: string;
   /** A confirmed RESOURCE_GONE tombstone ends the routed attempt instead of this panel (#512). */
@@ -18,13 +30,18 @@ export function ExplorationEvidence({ jobId, runId, basePath, onDeleted }: { job
 }) {
   const { client } = usePrivateTransport(basePath);
   const deletedHandler = useRef(onDeleted); deletedHandler.current = onDeleted;
-  const [request, setRequest] = useState(0);
-  const [observation, setReport] = useState<Received<Report> | null>(null);
+  // In the routed workbench the read report and its case selection are attempt URL state (#495).
+  const selection = useExplorationSelection();
+  const requested = selection.saved !== null;
+  const [stored, setReport] = useState<Received<Report> | null>(null);
+  const [storedLoading, setLoading] = useState(false);
+  const [storedError, setError] = useState('');
+  // Render from the address, so an entry without a read report never shows the previous entry's report.
+  const observation = requested ? stored : null, loading = requested && storedLoading, error = requested ? storedError : '';
   const report = observation?.value;
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
   useEffect(() => {
-    if (!request) return;
+    // An entry without a read report shows the unread panel; Back to it discards the report, as before it was read.
+    if (!requested) { setReport(null); setError(''); setLoading(false); return; }
     const controller = new AbortController(); setLoading(true); setError(''); setReport(null);
     void client.get('report', `/jobs/${jobId}/runs/${runId}/reports/exploration`, { signal: controller.signal }).then(response => {
       if (controller.signal.aborted) return;
@@ -39,13 +56,20 @@ export function ExplorationEvidence({ jobId, runId, basePath, onDeleted }: { job
       setError(withApiFailureReference(copy.explorationEvidenceCouldNotBeReadCheckTheSessionAnd, failure));
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => { controller.abort(); };
-  }, [client, jobId, runId, request]);
+  }, [client, jobId, runId, requested, selection.refresh]);
   const summary = report?.summary && 'confidence' in report.summary ? report.summary : null;
+  const savedCases = selection.saved?.cases ?? null;
+  const caseSchema = caseSchemaVersion(report);
   return <section aria-labelledby="exploration-evidence-title">
     <h2 id="exploration-evidence-title">{copy.explorationEvidence}</h2>
-    <button type="button" disabled={loading} onClick={() => setRequest(value => value + 1)}>{request ? copy.refreshExplorationEvidence : copy.readExplorationEvidence}</button>
+    {selection.invalid && <p role="alert">{copy.invalidSaved}</p>}
+    {selection.tooLong && <p role="alert">{copy.addressTooLong}</p>}
+    {/* Refreshing reads the report again and closes its case list, in place. */}
+    <button type="button" disabled={loading} onClick={() => selection.select({ cases: null }, { replace: requested, reread: true })}>
+      {requested ? copy.refreshExplorationEvidence : copy.readExplorationEvidence}</button>
     {loading && <p role="status">{copy.readingExplorationEvidence}</p>}
     {error && <p role="alert">{error}</p>}
+    {report && savedCases !== null && caseSchema === undefined && <p role="alert">{copy.savedCasesUnavailable}</p>}
     {report && <>
       <MetadataReceipt kind="exploration" receipt={observation?.receipt} />
       <p>{displayMessage(copy.state, { state: report.state, authority: report.authority })}</p>
@@ -75,12 +99,9 @@ export function ExplorationEvidence({ jobId, runId, basePath, onDeleted }: { job
           ? <p><strong>{copy.explorationDownloadUnavailable}</strong></p>
           : <>{report.sourceArtifact.content?.projection === 'redacted' && <p>{copy.explorationDownloadRedacted}</p>}
             <a href={report.sourceArtifact.contentHref} download="exploration.json">{copy.downloadObservedExplorationJSON}</a></>}
-        {report.sourceArtifact.content?.projection !== 'unavailable' &&
-          (report.state === 'available' || report.state === 'partial') && report.adapterVersion === 1 &&
-          (report.producerSchemaVersion === null || (report.producerSchemaVersion === 2 && report.state === 'available')
-            || (report.producerSchemaVersion === 1 && report.state === 'partial')) &&
+        {caseSchema !== undefined &&
           <ExplorationCases key={`${jobId}/${runId}/${report.sourceArtifact.sha256}`} artifact={report.sourceArtifact} jobId={jobId} runId={runId}
-            basePath={basePath} producerSchemaVersion={report.producerSchemaVersion} {...(onDeleted && { onDeleted })} />}
+            basePath={basePath} producerSchemaVersion={caseSchema} {...(onDeleted && { onDeleted })} />}
       </>}
       <p>{copy.explorationObservationsDoNotEstablishAcceptedReconstruction}</p>
     </>}

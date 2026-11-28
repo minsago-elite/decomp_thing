@@ -10,6 +10,8 @@ import type { RetainedCase, RetainedCases } from './explorationCases';
 import type { FailureRetainedCase, FailureRetainedCases } from './explorationFailureCases';
 import { parsePartialCases } from './explorationPreparationCases';
 import type { PreparationCase, PreparationCases } from './explorationPreparationCases';
+import { useExplorationSelection } from './explorationNavigation';
+import type { ExplorationCaseLocation } from './explorationNavigation';
 
 import { receive } from '../shared/receiptTime';
 import type { Received } from '../shared/receiptTime';
@@ -76,6 +78,27 @@ function CaseDetail({ value, artifact, jobId, runId, partial }: { value: Retaine
   </section>;
 }
 
+type CaseView = { source: string; sourceIndex: number | null; page: number; selected: number | null; mismatch: boolean };
+const firstView: CaseView = { source: '', sourceIndex: null, page: 0, selected: null, mismatch: false };
+
+/**
+ * Resolve saved positions against the exact parsed artifact. A source, page or case that this artifact does not have
+ * is reported and falls back to all cases from the first page; it never selects a different case in its place.
+ */
+export function resolveCaseView(data: RetainedCases | FailureRetainedCases | PreparationCases, saved: ExplorationCaseLocation): CaseView {
+  const mismatch = { ...firstView, mismatch: true };
+  const source = saved.source === null ? '' : data.sources[saved.source];
+  if (source === undefined) return mismatch;
+  const filtered = data.cases.flatMap((value, index) => !source || value.source === source ? [index] : []);
+  const page = saved.page - 1;
+  if (page > 0 && page * CASE_PAGE_SIZE >= filtered.length) return mismatch;
+  if (saved.selected !== null) {
+    const position = filtered.indexOf(saved.selected);
+    if (position < page * CASE_PAGE_SIZE || position >= (page + 1) * CASE_PAGE_SIZE) return mismatch;
+  }
+  return { source, sourceIndex: saved.source, page, selected: saved.selected, mismatch: false };
+}
+
 /** Explicit read only; navigation and filters never submit a workflow or persist report bytes. */
 type CasesProps = { artifact: Artifact; jobId: string; runId: string; basePath: string; producerSchemaVersion?: 1 | 2 | null;
   onDeleted?: (failure: unknown) => void };
@@ -90,19 +113,22 @@ export function ExplorationCases(props: CasesProps) {
 function CaseReader({ artifact, jobId, runId, basePath, producerSchemaVersion = null, onDeleted }: CasesProps) {
   const { client } = usePrivateTransport(basePath);
   const deletedHandler = useRef(onDeleted); deletedHandler.current = onDeleted;
-  const [intent, setIntent] = useState<{ client: typeof client } | null>(null);
+  // The opened list, source filter, page and inspected case are attempt URL state in the routed workbench (#495).
+  const selection = useExplorationSelection();
+  const saved = selection.saved?.cases ?? null;
+  // A selection saved for other bytes is explained without a read; this artifact's cases never stand in for it.
+  const stale = saved !== null && saved.artifactSha256 !== artifact.sha256;
+  // In the legacy embedding a read belongs to the client that issued it; changed authority discards its data.
+  const [readClient, setReadClient] = useState<typeof client | null>(null);
+  const active = saved !== null && !stale && (selection.routed || readClient === client);
   const [observation, setData] = useState<Received<RetainedCases | FailureRetainedCases | PreparationCases> | null>(null);
   const data = observation?.value;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [source, setSource] = useState('');
-  const [page, setPage] = useState(0);
-  const [selected, setSelected] = useState<string | null>(null);
-  const active = intent?.client === client;
   useEffect(() => {
-    if (!intent || intent.client !== client) { setData(null); setError(''); setLoading(false); return; }
+    if (!active) { setData(null); setError(''); setLoading(false); return; }
     const controller = new AbortController();
-    setLoading(true); setError(''); setData(null); setSelected(null); setPage(0); setSource('');
+    setLoading(true); setError(''); setData(null);
     void client.readArtifactText(artifact, { jobId, runId }, { signal: controller.signal }).then(text => {
       if (!controller.signal.aborted) setData(receive(producerSchemaVersion === 1 ? parsePartialCases(text)
         : parseRetainedCases(text, producerSchemaVersion === 2 ? 2 : null)));
@@ -112,17 +138,30 @@ function CaseReader({ artifact, jobId, runId, basePath, producerSchemaVersion = 
       setError(withApiFailureReference(copy.unavailable, failure));
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => { controller.abort(); };
-  }, [artifact, jobId, runId, client, intent, producerSchemaVersion]);
-  const filtered = useMemo(() => data?.cases.filter(value => !source || value.source === source) ?? [], [data, source]);
+  }, [artifact, jobId, runId, client, active, selection.refresh, producerSchemaVersion]);
+  const view = data && saved ? resolveCaseView(data, saved) : firstView;
+  const { source, page, selected } = view;
+  const filtered = useMemo(() => data?.cases.flatMap((value, index) => !source || value.source === source ? [{ value, index }] : []) ?? [], [data, source]);
   const visible = filtered.slice(page * CASE_PAGE_SIZE, (page + 1) * CASE_PAGE_SIZE);
-  const detail = filtered.find(value => caseKey(value) === selected);
+  const detail = selected === null ? undefined : data?.cases[selected];
   const partial = data && 'failure' in data ? data : null;
   const preparation = data && 'preparation' in data ? data : null;
+  /** Filtering, paging and inspecting push history; a mismatched saved selection is replaced instead. */
+  const choose = (next: Omit<ExplorationCaseLocation, 'artifactSha256'>) => {
+    selection.select({ cases: { artifactSha256: artifact.sha256, ...next } }, { replace: view.mismatch });
+  };
   return <section aria-labelledby="retained-cases-title" class="retained-cases">
     <h3 id="retained-cases-title">{copy.title}</h3>
     <p>{copy.scope}</p>
     {producerSchemaVersion === 1 ? <p>{copy.partialFormat}</p> : producerSchemaVersion === 2 ? <p>{copy.versionedOutcomes}</p> : <p>{copy.outcomesUnreported}</p>}
-    <button type="button" disabled={active && loading} onClick={() => setIntent({ client })}>{active ? copy.refresh : copy.read}</button>
+    {stale && <p role="alert">{message(copy.staleSaved, { digest: <code>{saved.artifactSha256}</code> })}</p>}
+    {selection.tooLong && <p role="alert">{copy.addressTooLong}</p>}
+    {/* Reading or refreshing opens all cases from the first page; refreshing, or replacing a stale selection, keeps the entry. */}
+    <button type="button" disabled={active && loading} onClick={() => {
+      setReadClient(client);
+      selection.select({ cases: { artifactSha256: artifact.sha256, source: null, page: 1, selected: null } },
+        { replace: active || stale, reread: true });
+    }}>{active ? copy.refresh : copy.read}</button>
     {active && loading && <p role="status">{copy.loading}</p>}
     {active && error && <p role="alert">{error}</p>}
     {active && data && <>
@@ -152,9 +191,10 @@ function CaseReader({ artifact, jobId, runId, basePath, producerSchemaVersion = 
       </> : <>
       <p>{preparation ? message(copy.preparationInputCount, { total: data.cases.length })
         : message(copy.observationCount, { count: data.observationCount, total: data.cases.length })}</p>
-      <label>{copy.filter} <select value={source ? String(data.sources.indexOf(source)) : ''} onChange={event => {
-        const value = event.currentTarget.value;
-        setSource(value === '' ? '' : data.sources[Number(value)] ?? ''); setPage(0); setSelected(null);
+      {view.mismatch && <p role="alert">{copy.mismatchedSaved}</p>}
+      <label>{copy.filter} <select value={view.sourceIndex === null ? '' : String(view.sourceIndex)} onChange={event => {
+        const value = event.currentTarget.value, index = Number(value);
+        choose({ source: value === '' || data.sources[index] === undefined ? null : index, page: 1, selected: null });
       }}>
         <option value="">{copy.allSources}</option>
         {data.sources.map((value, index) => <option key={value} value={String(index)}>{textPreview(value).text}</option>)}
@@ -163,17 +203,17 @@ function CaseReader({ artifact, jobId, runId, basePath, producerSchemaVersion = 
       {filtered.length === 0 ? <p>{copy.emptyCases}</p> : <>
         <div class="retained-case-table" role="region" aria-label={copy.table} tabIndex={0}>
           <table><caption>{copy.table}</caption><thead><tr><th scope="col">{copy.caseIdentity}</th><th scope="col">{copy.reportedSource}</th><th scope="col">{copy.observation}</th><th scope="col">{copy.inspect}</th></tr></thead>
-            <tbody>{visible.map(value => <tr key={caseKey(value)}>
+            <tbody>{visible.map(({ value, index }) => <tr key={caseKey(value)}>
               <th scope="row">{failureCase(value) || preparationCase(value) ? caseName(value) : <Preview value={value.id} />}</th><td><Preview value={value.source} /></td>
               <td>{value.observation ? message(copy.exitCode, { value: value.observation.exitCode })
                 : failureCase(value)?.outcome === 'failed' && partial ? copy.failureReasons[partial.failure.code]
                   : preparation ? copy.preparationUnobserved : partial ? copy.unobserved : copy.notRecorded}</td>
-              <td><button type="button" aria-pressed={selected === caseKey(value)} onClick={() => setSelected(caseKey(value))}>{message(copy.inspectCase, { id: caseName(value) })}</button></td>
+              <td><button type="button" aria-pressed={selected === index} onClick={() => { choose({ source: view.sourceIndex, page: page + 1, selected: index }); }}>{message(copy.inspectCase, { id: caseName(value) })}</button></td>
             </tr>)}</tbody></table>
         </div>
         <nav aria-label={copy.pagination}>
-          <button type="button" disabled={page === 0} onClick={() => { setPage(value => value - 1); setSelected(null); }}>{copy.previous}</button>
-          <button type="button" disabled={(page + 1) * CASE_PAGE_SIZE >= filtered.length} onClick={() => { setPage(value => value + 1); setSelected(null); }}>{copy.next}</button>
+          <button type="button" disabled={page === 0} onClick={() => { choose({ source: view.sourceIndex, page, selected: null }); }}>{copy.previous}</button>
+          <button type="button" disabled={(page + 1) * CASE_PAGE_SIZE >= filtered.length} onClick={() => { choose({ source: view.sourceIndex, page: page + 2, selected: null }); }}>{copy.next}</button>
         </nav>
       </>}
       {detail && <CaseDetail value={detail} artifact={artifact} jobId={jobId} runId={runId} partial={partial} />}
