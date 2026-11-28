@@ -1812,15 +1812,30 @@ class WebProgramStructureTest {
             evidence.readStructure(reference, WebProgramStructureCache()) { index, _ -> index }
         }.code)
         assertEquals(1, modelReads)
-        // An absent record is not an observed mismatch: it still falls back to the canonical reader's own outcome.
-        val absent = standard()
-        val absentReference = absent.commit()
-        absent.files.remove(modelPath)
-        val phases = mutableListOf<String>()
-        assertFailsWith<IllegalStateException> {
-            absent.evidence.readStructureMeasured(absentReference, WebProgramStructureCache(), { phase, _ -> phases += phase }) { index, _ -> index }
+        // Receipts fail closed: only a confirmed absence falls back to the canonical reader's own outcome;
+        // any other receipt failure propagates without a canonical reread.
+        for (confirmed in listOf(true, false)) {
+            val absent = standard()
+            val absentReference = absent.commit()
+            absent.files.remove(modelPath)
+            val canonical = WebSourceCatalogEvidence(listOf(profile), { captured(inputBytes).copy(identity = INPUT_IDENTITY) }) { _, path, maximum ->
+                val file = absent.files[path] ?: if (confirmed) throw decompengine.repair.StableRegularFileAbsentException()
+                    else error("Unexpected read $path")
+                if (file.bytes.size > maximum) throw RepairBudgetExceededException("fixture exceeds $maximum")
+                file
+            }
+            val phases = mutableListOf<String>()
+            val failure = assertFails {
+                canonical.readStructureMeasured(absentReference, WebProgramStructureCache(), { phase, _ -> phases += phase }) { index, _ -> index }
+            }
+            if (confirmed) {
+                assertTrue(failure is decompengine.repair.StableRegularFileAbsentException, "$failure")
+                assertTrue("projection-refused" in phases && "parse-manifest-json" in phases, "$phases")
+            } else {
+                assertTrue(failure is IllegalStateException, "$failure")
+                assertFalse("projection-refused" in phases || "parse-manifest-json" in phases, "$phases")
+            }
         }
-        assertTrue("projection-refused" in phases && "parse-manifest-json" in phases, "$phases")
     }
 
     @Test fun `a change observed while a receipt reads is a revision change without a canonical reread`() {
@@ -1860,6 +1875,77 @@ class WebProgramStructureTest {
             assertEquals(0, canonicalModelReads, "streaming=$streaming")
             assertFalse("projection-refused" in phases || "parse-manifest-json" in phases, "$phases")
         }
+    }
+
+    @Test fun `a receipt that sees the model replaced or removed during named authentication is 409 without a reread`() {
+        val parent = Files.createDirectories(Path.of("build/test-tmp/projection-receipts").toAbsolutePath())
+        val modelPath = "reports/runs/$runId/source-tree/reports/program_model.json"
+        val planPath = "reports/runs/$runId/source-tree/reports/module_plan.json"
+        for (case in listOf("replaced", "removed")) {
+            val root = Files.createTempDirectory(parent, "case-")
+            try {
+                // The real store's streaming receipt over real files; every other read stays on the fixture.
+                val store = decompengine.jobs.JobStore(root)
+                val job = store.createFromUpload("fixture.elf", decompengine.jobs.elfFixture()).id
+                val revision = standard()
+                val reference = revision.reference.copy(jobId = job)
+                val bytes = checkNotNull(revision.evidence.encodeProjection(reference))
+                revision.files[projectionPath] = captured(bytes)
+                val committed = reference.copy(structureProjection = decompengine.jobs.WorkflowStructureProjection(
+                    WebStructureProjectionCodec.FORMAT_VERSION, sha(bytes)))
+                for (path in listOf(modelPath, planPath)) {
+                    val target = root.resolve("$job/$path")
+                    Files.createDirectories(target.parent)
+                    Files.write(target, revision.files.getValue(path).bytes)
+                }
+                var canonicalModelReads = 0
+                val evidence = WebSourceCatalogEvidence(listOf(profile), { captured(inputBytes).copy(identity = INPUT_IDENTITY) },
+                    { _, path, maximum ->
+                        if (path == modelPath) canonicalModelReads++
+                        val file = revision.files[path] ?: error("Unexpected read $path")
+                        if (file.bytes.size > maximum) throw RepairBudgetExceededException("fixture exceeds $maximum")
+                        file
+                    }, null, null, null, { jobId, path, maximum -> store.digestArtifact(jobId, path, maximum) })
+                val model = root.resolve("$job/$modelPath")
+                var armed = true
+                // Inside the real named-open window: the name is replaced by identical bytes, or removed.
+                decompengine.acp.LinuxFilesystemSyscalls.namedOpenProbe = { name ->
+                    if (armed && name == "program_model.json") {
+                        armed = false
+                        if (case == "replaced") {
+                            val replacement = model.resolveSibling("replacement.json")
+                            Files.write(replacement, Files.readAllBytes(model))
+                            Files.move(replacement, model, java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                        } else Files.delete(model)
+                    }
+                }
+                try {
+                    assertEquals("SOURCE_REVISION_CHANGED", assertFailsWith<WebAccessDenied>(case) {
+                        evidence.readStructure(committed, WebProgramStructureCache()) { index, _ -> index }
+                    }.code)
+                } finally { decompengine.acp.LinuxFilesystemSyscalls.namedOpenProbe = null }
+                assertFalse(armed, case)
+                assertEquals(0, canonicalModelReads, case)
+                // Without a change, the same real receipt admits the sidecar.
+                if (case == "replaced") {
+                    val projected = evidence.readStructure(committed, WebProgramStructureCache()) { index, _ -> index }
+                    assertEquals(0, canonicalModelReads)
+                    assertEquals(functions.size, projected.table(WebStructureKind.FUNCTION).size)
+                }
+            } finally { root.toFile().deleteRecursively() }
+        }
+    }
+
+    @Test fun `a projection whose only module is empty round-trips without a refusal`() {
+        val revision = Revision(model(functions.take(1)), plan(planned("empty", emptyList())), listOf("empty"))
+        val switchable = Switchable(revision)
+        val canonical = switchable.read()
+        switchable.selected = revision.commit()
+        switchable.phases.clear()
+        val projected = switchable.read()
+        assertTrue("decode-projection" in switchable.phases && "projection-refused" !in switchable.phases, "${switchable.phases}")
+        assertEquals(1, projected.modules.size)
+        assertSameIndex(canonical, projected)
     }
 
     @Test fun `an identity without a lossless UTF-8 form is not published and stays distinct canonically`() {
@@ -1933,11 +2019,12 @@ class WebProgramStructureTest {
             }
         }
         assertFailsWith<WebStructureProjectionRefused> { WebStructureProjectionCodec.decode(good + 0, revision.reference, metadata) }
-        // The confidence record's validation copies (sorted copy and uniqueness set) are charged: 500,000 thirty-character
-        // IDs fit the decode budget without those copies (~66 MB) but not with them (~110 MB); 150,000 fit either way.
+        // The confidence record's validation copy (the sorted copy with its merge scratch; uniqueness is checked on
+        // neighbors) is charged: 500,000 fifty-eight-character IDs fit the decode budget without it (~94 MB) but not
+        // with it (~106 MB); 150,000 fit either way.
         fun withConfidenceIds(count: Int) = WebStructureProjectionCodec.encode(decoded.index, WebStructureProjectionCodec.binding(good),
             decoded.retention, WebStructureManifestFacts(GeneratedFileEvidence("reports/confidence.json", "e".repeat(64), "fixture", null,
-                List(count) { "e" + it.toString().padStart(29, '0') }, null, setOf(ProjectFileRole.EVIDENCE), ProjectContentKind.UTF8_TEXT), true, 0, 0))
+                List(count) { "e" + it.toString().padStart(57, '0') }, null, setOf(ProjectFileRole.EVIDENCE), ProjectContentKind.UTF8_TEXT), true, 0, 0))
         assertFailsWith<WebStructureProjectionRefused> { WebStructureProjectionCodec.decode(withConfidenceIds(500_000), revision.reference, metadata) }
         assertEquals(150_000, WebStructureProjectionCodec.decode(withConfidenceIds(150_000), revision.reference, metadata)
             .facts.confidenceFile!!.entityIds.size)

@@ -351,6 +351,8 @@ class JobStore internal constructor(
         throw JobStoreException("$subject is unavailable or its path changed")
     } catch (_: decompengine.repair.StableFileChangedException) {
         throw ArtifactChangedException("$subject changed while it was read")
+    } catch (_: decompengine.acp.LinuxRegularFileChangedException) {
+        throw ArtifactChangedException("$subject changed while it was authenticated")
     } catch (_: decompengine.repair.StableFileUnavailableException) {
         throw JobStoreException("$subject is unavailable")
     } catch (_: IOException) {
@@ -507,6 +509,9 @@ class JobStore internal constructor(
         } catch (_: decompengine.repair.StableFileChangedException) {
             // The same three outcomes as a capture: a change observed while hashing is never "unavailable".
             throw ArtifactChangedException("artifact changed while it was hashed")
+        } catch (_: decompengine.acp.LinuxRegularFileChangedException) {
+            // Substitution or disappearance during named authentication, or a different object on reopen.
+            throw ArtifactChangedException("artifact changed while it was authenticated")
         } catch (_: decompengine.repair.StableFileUnavailableException) {
             throw JobStoreException("artifact is unavailable")
         } catch (_: IOException) {

@@ -7577,16 +7577,24 @@ private fun readStableRegularFileInternal(
         val opened = mutableListOf<LinuxDescriptor>()
         var target: LinuxDescriptor? = null
         try {
-            var parent = openRepairRootDirectory(base)
-            opened += parent
-            require(parent.identity == pinnedDirectories.first().identity) { "stable absent-read root binding changed" }
-            parts.take(pinnedDirectories.size - 1).forEachIndexed { index, segment ->
-                parent = LinuxFilesystemSyscalls.openDirectoryAt(parent.fd, segment)
+            // Every prefix was pinned before the absence was observed: a different, missing or newly present
+            // binding now is a concurrent change, never an absence.
+            val confirmed = try {
+                var parent = openRepairRootDirectory(base)
                 opened += parent
-                require(parent.identity == pinnedDirectories[index + 1].identity) { "stable absent-read directory binding changed" }
+                requireUnchanged(parent.identity == pinnedDirectories.first().identity) { "stable absent-read root binding changed" }
+                parts.take(pinnedDirectories.size - 1).forEachIndexed { index, segment ->
+                    parent = LinuxFilesystemSyscalls.openDirectoryAt(parent.fd, segment)
+                    opened += parent
+                    requireUnchanged(parent.identity == pinnedDirectories[index + 1].identity) { "stable absent-read directory binding changed" }
+                }
+                target = LinuxFilesystemSyscalls.openPathAtOrNull(parent.fd, parts[pinnedDirectories.size - 1])
+                requireUnchanged(target == null) { "stable absent-read target appeared during revalidation" }
+                true
+            } catch (failure: java.io.IOException) {
+                throw StableFileChangedException("stable absent-read path binding changed").apply { initCause(failure) }
             }
-            target = LinuxFilesystemSyscalls.openPathAtOrNull(parent.fd, parts[pinnedDirectories.size - 1])
-            require(target == null) { "stable absent-read target appeared during revalidation" }
+            check(confirmed)
             cancellationCheck()
             throw StableRegularFileAbsentException()
         } finally {
@@ -7633,7 +7641,8 @@ private fun readStableRegularFileInternal(
                     readable, before.size().toInt(), maximumBytes.toInt(), cancellationCheck,
                 )
             } catch (_: LinuxResourceLimitException) {
-                throw RepairBudgetExceededException("stable file-read target $relative grew beyond $maximumBytes bytes")
+                // The size was admitted above; more bytes now is a concurrent change, not an oversized target.
+                throw StableFileChangedException("stable file-read target $relative grew after admission")
             }
             requireUnchanged(observed.observedCount == before.size()) {
                 "stable file-read descriptor changed while it was read: $relative"

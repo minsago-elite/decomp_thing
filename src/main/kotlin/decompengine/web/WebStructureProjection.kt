@@ -268,7 +268,8 @@ internal object WebStructureProjectionCodec {
         tableSection.end()
 
         val moduleSection = input.section(5)
-        val moduleCount = moduleSection.count(WebSourceCatalogSnapshot.MAXIMUM_FILES, 4 * 4 + 6 * 4)
+        // The smallest module is four string indices and five list counts (an empty module encodes to 36 bytes).
+        val moduleCount = moduleSection.count(WebSourceCatalogSnapshot.MAXIMUM_FILES, 4 * 4 + 5 * 4)
         charge(moduleCount * 256L)
         fun list(): List<String> {
             val size = moduleSection.count(MAXIMUM_MODULE_LIST, 4)
@@ -294,9 +295,9 @@ internal object WebStructureProjectionCodec {
                 ProjectFileRole.entries.singleOrNull { it.wireName == wire } ?: refused("role")
             }.toSet()
             val contentKind = factSection.text().let { wire -> ProjectContentKind.entries.singleOrNull { it.wireName == wire } ?: refused("content kind") }
-            // GeneratedFileEvidence validates by sorting a copy (reference array, merge scratch and the result) and
-            // by a uniqueness set (nodes and table); charge both before constructing it.
-            charge(3L * (16L + 8L * entityCount) + 64L + 48L * entityCount + 8L * Integer.highestOneBit(maxOf(1, entityCount * 2)) * 2 + 256L)
+            // GeneratedFileEvidence validates by sorting a copy (reference array, merge scratch and the result), then
+            // checks uniqueness on equal neighbors without another allocation; charge the copy before constructing it.
+            charge(3L * (16L + 8L * entityCount) + 256L)
             GeneratedFileEvidence(path, sha256, generator, prompt, entityIds, accepted, roles, contentKind)
         }
         val facts = WebStructureManifestFacts(confidence, factSection.boolean(),

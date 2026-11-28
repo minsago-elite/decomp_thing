@@ -604,8 +604,17 @@ internal object LinuxFilesystemSyscalls {
             if (failure.errno == ENOENT) return null
             throw failure
         }
+        namedOpenProbe?.let { probe ->
+            try { probe(name) } catch (failure: Throwable) { opened.close(); throw failure }
+        }
         return authenticateNamedRegularFile(parentFd, name, opened, "descriptor-relative regular file")
     }
+
+    /**
+     * Test seam only (null in production): runs between a descriptor-relative named open and its authentication,
+     * so a regression can replace or remove the named file inside that window with the real reader.
+     */
+    @Volatile internal var namedOpenProbe: ((String) -> Unit)? = null
 
     /** Opens the regular file pinned by [authorized] rather than resolving its workspace pathname again. */
     fun openReadableFrom(authorized: LinuxDescriptor): LinuxDescriptor = reopenRegularFile(
@@ -1266,7 +1275,7 @@ internal object LinuxFilesystemSyscalls {
         operation: String,
     ): LinuxDescriptor = authorized.whileOpen { authorizedFd ->
         val authorizedBefore = identity(authorizedFd)
-        requireRegularIdentity(authorized.identity, authorizedBefore, operation)
+        requireUnchangedRegularIdentity(authorized.identity, authorizedBefore, operation)
         val reopened = openDescriptor(
             AT_FDCWD,
             descriptorPath(authorizedFd).toString(),
@@ -1277,9 +1286,9 @@ internal object LinuxFilesystemSyscalls {
         try {
             val reopenedIdentity = identity(reopened.fd)
             val authorizedAfter = identity(authorizedFd)
-            requireRegularIdentity(authorizedBefore, reopenedIdentity, operation)
+            requireUnchangedRegularIdentity(authorizedBefore, reopenedIdentity, operation)
             if (!sameDescriptorObject(reopenedIdentity, authorizedAfter)) {
-                throw IOException("authorized regular-file identity changed while it was reopened")
+                throw LinuxRegularFileChangedException("authorized regular-file identity changed while it was reopened")
             }
             reopened
         } catch (failure: Throwable) {
@@ -1298,7 +1307,7 @@ internal object LinuxFilesystemSyscalls {
         val openedBefore = identity(opened.fd)
         requireRegularIdentity(opened.identity, openedBefore, "authenticate $description")
         val named = openPathAtOrNull(parentFd, name)
-            ?: throw IOException("$description disappeared while it was authenticated")
+            ?: throw LinuxRegularFileChangedException("$description disappeared while it was authenticated")
         named.use {
             val namedIdentity = identity(named.fd)
             val openedAfter = identity(opened.fd)
@@ -1321,6 +1330,13 @@ internal object LinuxFilesystemSyscalls {
     private fun requireDescriptorRelativeName(name: String) {
         require(name.isNotEmpty() && name != "." && name != ".." && '/' !in name && '\u0000' !in name) {
             "descriptor-relative regular-file name is invalid"
+        }
+    }
+
+    /** As [requireRegularIdentity] for an object already authenticated as a regular file: a mismatch is a change. */
+    private fun requireUnchangedRegularIdentity(expected: LinuxFileIdentity, actual: LinuxFileIdentity, operation: String) {
+        if (!sameDescriptorObject(expected, actual) || !actual.isRegularFile || actual.isDirectory || actual.isSymbolicLink) {
+            throw LinuxRegularFileChangedException("$operation observed a different object than the authenticated regular file")
         }
     }
 
@@ -1666,7 +1682,13 @@ internal class LinuxSyscallException(
 internal class LinuxResourceLimitException : IOException("filesystem read exceeds configured size limit")
 
 /** A regular name changed between two authenticated opens; callers may retry live observations. */
-internal class LinuxNamedRegularFileReplacedException : IOException("named regular file changed during authentication")
+/**
+ * A pinned or named regular file observably changed while it was authenticated or reopened: replaced, gone, or a
+ * different object. Callers that classify concurrent changes catch this before generic I/O failures.
+ */
+internal open class LinuxRegularFileChangedException(message: String) : IOException(message)
+
+internal class LinuxNamedRegularFileReplacedException : LinuxRegularFileChangedException("named regular file changed during authentication")
 
 private fun Map<String, Any>.getValue(name: String): Any =
     this[name] ?: throw IOException("filesystem provider did not expose unix:$name")
