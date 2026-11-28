@@ -5,6 +5,14 @@ interface AgentWorkflowProgress {
     fun beginTask(taskId: String, request: AgentExecutionRequest): AgentTaskProgress
     fun beginTask(taskId: String, request: AgentExecutionRequest, workflowRunId: String): AgentTaskProgress =
         beginTask(taskId, request)
+
+    /** Correlate a task's rows with the revisions its request was issued against. */
+    fun beginTask(
+        taskId: String,
+        request: AgentExecutionRequest,
+        workflowRunId: String,
+        revisions: AgentTaskRevisionCorrelation,
+    ): AgentTaskProgress = beginTask(taskId, request, workflowRunId)
     fun phase(phase: AgentWorkflowPhase, taskId: String? = null, acceptedRevisionSha256: String? = null)
     fun runState(observation: AgentWorkflowRunObservation) =
         phase(observation.phase, observation.taskId, observation.acceptedRevisionSha256)
@@ -27,6 +35,12 @@ interface AgentTaskProgress {
     fun event(event: AgentExecutionEvent)
     fun complete(receipt: AgentExecutionReceipt)
 
+    /**
+     * Complete with the revision correlation observed at completion. A display observer compares
+     * it with the correlation recorded when the task began and surfaces any disagreement.
+     */
+    fun complete(receipt: AgentExecutionReceipt, revisions: AgentTaskRevisionCorrelation?) = complete(receipt)
+
     companion object {
         val NONE = object : AgentTaskProgress {
             override fun event(event: AgentExecutionEvent) = Unit
@@ -39,6 +53,21 @@ enum class AgentWorkflowPhase {
     ANALYZING, PLANNING, AGENT_RUNNING, POLICY_CHECKING, BUILD_VALIDATING,
     BEHAVIOR_VALIDATING, ROLLED_BACK, ACCEPTED, UNRESOLVED, FAILED, COMPLETED,
     PROVISIONAL, COMPILE_VALID, REJECTED, EXHAUSTED, RESOURCE_EXHAUSTED, CANCELLED, INTERRUPTED,
+}
+
+/**
+ * Revision identities a task request was issued against: the canonical baseline and, when the
+ * workflow edits on top of an unaccepted candidate, its provisional parent. Display correlation only.
+ */
+data class AgentTaskRevisionCorrelation(
+    val canonicalBaselineRevisionId: String,
+    val provisionalParentRevisionId: String? = null,
+) {
+    init {
+        require(listOfNotNull(canonicalBaselineRevisionId, provisionalParentRevisionId).all {
+            it.isNotBlank() && it.length <= 4096
+        })
+    }
 }
 
 /** Correlation with durable workflow state, distinct from the display writer's own run UUID. */

@@ -21,12 +21,28 @@ internal class RepairProgressProjection(
 
     fun task(id: String, request: AgentExecutionRequest, graph: ModuleRevisionGraph): AgentTaskProgress {
         var task: AgentTaskProgress = AgentTaskProgress.NONE
-        observe { task = journal?.beginTask(id, request, graph.snapshot.runs.last().id) ?: AgentTaskProgress.NONE }
+        observe {
+            val snapshot = graph.snapshot
+            task = journal?.beginTask(id, request, snapshot.runs.last().id, revisions(snapshot)) ?: AgentTaskProgress.NONE
+        }
         return object : AgentTaskProgress {
             override fun event(event: AgentExecutionEvent) = observe { task.event(event) }
-            override fun complete(receipt: AgentExecutionReceipt) = observe { task.complete(receipt) }
+            override fun complete(receipt: AgentExecutionReceipt) = observe {
+                // An unreadable graph leaves completion revisions unknown rather than disabling the view.
+                val completion = try {
+                    revisions(graph.snapshot)
+                } catch (failure: Exception) {
+                    if (failure is InterruptedException) Thread.currentThread().interrupt()
+                    null
+                }
+                task.complete(receipt, completion)
+            }
         }
     }
+
+    /** The same canonical baseline and provisional parent named by the request's attempt authority. */
+    private fun revisions(snapshot: ModuleRevisionGraphSnapshot) =
+        AgentTaskRevisionCorrelation(snapshot.headId, snapshot.provisionalHeadId)
 
     fun state(graph: ModuleRevisionGraph, phase: AgentWorkflowPhase? = null, revisionId: String? = null) = observe {
         val snapshot = graph.snapshot

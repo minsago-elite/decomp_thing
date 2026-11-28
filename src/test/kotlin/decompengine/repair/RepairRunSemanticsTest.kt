@@ -167,6 +167,29 @@ class RepairRunSemanticsTest {
     }
 
     @Test
+    fun `repair task rows carry the canonical baseline and provisional parent their request named`() {
+        val fixture = fixture("broken", "pass1", "pass3")
+        val result = fixture.loop.runRepair(fixture.root, fixture.original, inputs, maxIterations = 3)
+        assertEquals(RepairRunStatus.FULLY_ACCEPTED, result.runState.status)
+        val nodes = ModuleRevisionGraph.open(fixture.root, profile).use { it.snapshot.nodes }
+        val baseline = sha256(nodes[0].id.toByteArray())
+        val provisional = sha256(nodes[1].id.toByteArray())
+        val events = AgentProgressJournal.read(fixture.root.resolve("reports"))!!.getValue("events").jsonArray.map { it.jsonObject }
+        val turns = events.filter { "turnId" in it }.groupBy { it.getValue("turnId").jsonPrimitive.content }.values.toList()
+        assertEquals(2, turns.size)
+        for ((index, rows) in turns.withIndex()) {
+            assertTrue(rows.size >= 2)
+            assertEquals(listOf("task_started", "agent_finished"), listOf(rows.first(), rows.last()).map { it.getValue("kind").jsonPrimitive.content })
+            for (row in rows) {
+                assertEquals(baseline, row.getValue("baselineRevisionIdSha256").jsonPrimitive.content, row.toString())
+                // The second attempt edits on top of the first attempt's provisional candidate.
+                assertEquals(if (index == 0) null else provisional, row["provisionalParentRevisionIdSha256"]?.jsonPrimitive?.content)
+            }
+            assertEquals("false", rows.last().getValue("revisionCorrelationMismatch").jsonPrimitive.content)
+        }
+    }
+
+    @Test
     fun `busy progress journal cannot change accepted source or cause a repair retry`() {
         val fixture = fixture("broken", "pass3")
         AgentProgressJournal(fixture.root.resolve("reports"), "repair").use {

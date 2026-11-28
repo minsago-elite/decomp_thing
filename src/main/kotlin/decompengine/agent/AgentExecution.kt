@@ -232,6 +232,8 @@ class AgentExecutionRequest(
     val sessionContinuation: AgentSessionContinuation? = null,
 ) {
     val schemaVersion: Int = AGENT_EXECUTION_CONTRACT_VERSION
+    /** Display-only notice of the provider session bound for this request; never request identity. */
+    val sessionBinding: AgentSessionBinding = AgentSessionBinding()
     val workspaceRoots: List<AgentWorkspaceRoot> = immutableList(workspaceRoots)
     val contextInputs: List<AgentContextInput> = immutableList(contextInputs)
 
@@ -269,6 +271,60 @@ data class AgentSessionReference(
     init {
         require(harnessId.isNotBlank()) { "session harness id must not be blank" }
         require(sessionId.isNotBlank()) { "session id must not be blank" }
+    }
+}
+
+/**
+ * Request-scoped observation that a harness bound its provider session before running the prompt.
+ * It lets display observers correlate live events with the session that the terminal receipt
+ * later records. It grants no authority: the receipt stays the session record of evidence, and a
+ * conflicting second binding is retained as a conflict instead of replacing the first session.
+ * Observer failures are contained so a display projection cannot fail the protocol.
+ */
+class AgentSessionBinding internal constructor() {
+    private val monitor = Any()
+    private var bound: AgentSessionReference? = null
+    private var conflicted = false
+    private val observers = mutableListOf<(AgentSessionReference, Boolean) -> Unit>()
+
+    val session: AgentSessionReference? get() = synchronized(monitor) { bound }
+    val conflict: Boolean get() = synchronized(monitor) { conflicted }
+
+    /** Record the provider session. Rebinding the same session is idempotent. */
+    fun bind(session: AgentSessionReference) {
+        val notify = synchronized(monitor) {
+            val previous = bound
+            when {
+                previous == null -> bound = session
+                previous.harnessId == session.harnessId && previous.sessionId == session.sessionId -> return
+                conflicted -> return
+                else -> conflicted = true
+            }
+            requireNotNull(bound) to observers.toList()
+        }
+        notify.second.forEach { observer -> contain { observer(notify.first, conflict) } }
+    }
+
+    /** The observer runs immediately when a session is already bound, then once per later change. */
+    fun observe(observer: (session: AgentSessionReference, conflict: Boolean) -> Unit) {
+        val current = synchronized(monitor) {
+            require(observers.size < MAXIMUM_OBSERVERS) { "too many session binding observers" }
+            observers += observer
+            bound?.let { it to conflicted }
+        }
+        current?.let { (session, conflict) -> contain { observer(session, conflict) } }
+    }
+
+    private inline fun contain(action: () -> Unit) {
+        try {
+            action()
+        } catch (failure: Exception) {
+            if (failure is InterruptedException) Thread.currentThread().interrupt()
+        }
+    }
+
+    private companion object {
+        const val MAXIMUM_OBSERVERS = 16
     }
 }
 

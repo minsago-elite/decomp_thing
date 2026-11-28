@@ -69,6 +69,10 @@ import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.collect
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.jupiter.api.Timeout
 
 @Timeout(value = 60, unit = TimeUnit.SECONDS)
@@ -1202,7 +1206,7 @@ class AcpAgentHarnessTest {
                 }
             }
         }
-        assertEquals(106, acpTestMethods.size, acpTestMethods.joinToString { it.name })
+        assertEquals(107, acpTestMethods.size, acpTestMethods.joinToString { it.name })
         assertTrue(
             acpTestMethods.all { it.returnType == Void.TYPE },
             acpTestMethods.filter { it.returnType != Void.TYPE }.joinToString {
@@ -1255,6 +1259,34 @@ class AcpAgentHarnessTest {
         assertFalse(diagnostics.stderrTruncated)
         assertFalse(diagnostics.forcedTermination)
         assertProcessStopped(diagnostics.pid)
+    }
+
+    @Test
+    fun `live ACP rows after session binding carry the bound session commitment`() {
+        val fixture = fixture()
+        val harness = harness("success")
+        val reports = Files.createTempDirectory("acp-progress-correlation-")
+        decompengine.jobs.AgentProgressJournal(reports, "reconstruction", maximumQueuedEvents = 1024).use { journal ->
+            val task = journal.beginTask("module", fixture.request, "workflow-run")
+            val receipt = harness.executeReceipt(fixture.request, task::event)
+            task.complete(receipt)
+        }
+        assertEquals("fixture-session", fixture.request.sessionBinding.session?.sessionId)
+        val session = MessageDigest.getInstance("SHA-256").digest("fixture-session".toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        val rows = decompengine.jobs.AgentProgressJournal.read(reports)!!.getValue("events").jsonArray.map { it.jsonObject }
+            .filter { "turnId" in it }
+        val kinds = rows.map { it.getValue("kind").jsonPrimitive.content }
+        assertEquals("task_started", kinds.first())
+        assertEquals("agent_finished", kinds.last())
+        assertTrue(kinds.containsAll(listOf("message", "plan", "tool", "file_change")), kinds.toString())
+        // The harness binds the session before the prompt, so every agent row is already correlated.
+        rows.drop(1).forEach { row ->
+            assertEquals(session, row.getValue("sessionIdSha256").jsonPrimitive.content, row.toString())
+        }
+        rows.dropLast(1).forEach { assertFalse("sessionCorrelationMismatch" in it) }
+        assertFalse(rows.last().getValue("sessionCorrelationMismatch").jsonPrimitive.boolean)
+        assertCleanTermination(harness)
     }
 
     @Test

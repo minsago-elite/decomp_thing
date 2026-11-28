@@ -130,13 +130,54 @@ class AgentProgressJournal private constructor(
         return beginCorrelatedTask(taskId, request, workflowRunId)
     }
 
-    private fun beginCorrelatedTask(taskId: String, request: AgentExecutionRequest, workflowRunId: String?): AgentTaskProgress {
+    override fun beginTask(
+        taskId: String,
+        request: AgentExecutionRequest,
+        workflowRunId: String,
+        revisions: AgentTaskRevisionCorrelation,
+    ): AgentTaskProgress {
+        require(workflowRunId.isNotBlank() && workflowRunId.length <= 4096)
+        return beginCorrelatedTask(taskId, request, workflowRunId, revisions)
+    }
+
+    private class SessionCorrelation(val commitment: String, val conflict: Boolean)
+
+    private class RevisionCommitments(val baseline: String, val provisionalParent: String?) {
+        constructor(revisions: AgentTaskRevisionCorrelation) : this(
+            digest(revisions.canonicalBaselineRevisionId),
+            revisions.provisionalParentRevisionId?.let(::digest),
+        )
+
+        fun stamp(builder: JsonObjectBuilder) {
+            builder.put("baselineRevisionIdSha256", baseline)
+            provisionalParent?.let { builder.put("provisionalParentRevisionIdSha256", it) }
+        }
+
+        fun agrees(other: RevisionCommitments) = baseline == other.baseline && provisionalParent == other.provisionalParent
+    }
+
+    private fun beginCorrelatedTask(
+        taskId: String,
+        request: AgentExecutionRequest,
+        workflowRunId: String?,
+        revisions: AgentTaskRevisionCorrelation? = null,
+    ): AgentTaskProgress {
         val safeTaskId = redactor.text(taskId)
         val binding = AgentExecutionRequestBinding.capture(request)
         val taskIdSha256 = digest(taskId)
         val workflowRun = workflowRunId?.let { redactor.text(it) to digest(it) }
+        val revisionCommitments = revisions?.let(::RevisionCommitments)
         val turnId = UUID.randomUUID().toString()
-        fun post(kind: String, body: JsonObjectBuilder.() -> Unit) = enqueue(kind) {
+        // The harness binds its provider session before the prompt; later rows carry that commitment.
+        val session = AtomicReference<SessionCorrelation?>()
+        request.sessionBinding.observe { bound, conflict ->
+            session.set(SessionCorrelation(digest(bound.sessionId), conflict))
+        }
+        fun post(
+            kind: String,
+            stampCorrelation: Boolean = true,
+            body: JsonObjectBuilder.() -> Unit,
+        ) = enqueue(kind) {
             put("taskId", safeTaskId)
             put("taskIdSha256", taskIdSha256)
             put("turnId", turnId)
@@ -144,6 +185,13 @@ class AgentProgressJournal private constructor(
             workflowRun?.let { (preview, commitment) ->
                 put("workflowRunId", preview)
                 put("workflowRunIdSha256", commitment)
+            }
+            if (stampCorrelation) {
+                session.get()?.let {
+                    put("sessionIdSha256", it.commitment)
+                    if (it.conflict) put("sessionCorrelationMismatch", true)
+                }
+                revisionCommitments?.stamp(this)
             }
             body()
         }
@@ -246,18 +294,35 @@ class AgentProgressJournal private constructor(
                 }
             }
 
+            override fun complete(receipt: AgentExecutionReceipt) = complete(receipt, null)
+
             @Synchronized
-            override fun complete(receipt: AgentExecutionReceipt) {
+            override fun complete(receipt: AgentExecutionReceipt, revisions: AgentTaskRevisionCorrelation?) {
                 check(!finished) { "progress task already completed" }
                 require(receipt.requestBinding == binding) { "progress receipt belongs to another request" }
                 finished = true
                 messages.clear()
-                post("agent_finished") {
+                val receiptSession = when (val outcome = receipt.outcome) {
+                    is AgentExecutionOutcome.Returned -> outcome.result.session
+                    is AgentExecutionOutcome.Failed -> outcome.failure.session
+                }?.let { digest(it.sessionId) }
+                val boundSession = session.get()
+                val completionRevisions = revisions?.let(::RevisionCommitments) ?: revisionCommitments
+                // The completion row states the receipt's session and the completion-time revisions.
+                // Every earlier row of this turn carried the bound values; disagreement is surfaced here.
+                post("agent_finished", stampCorrelation = false) {
+                    receiptSession?.let { put("sessionIdSha256", it) }
+                    if (boundSession != null) {
+                        put("sessionCorrelationMismatch", boundSession.conflict || boundSession.commitment != receiptSession)
+                    }
+                    completionRevisions?.stamp(this)
+                    if (revisionCommitments != null && completionRevisions != null) {
+                        put("revisionCorrelationMismatch", !revisionCommitments.agrees(completionRevisions))
+                    }
                     put("validationPending", true)
                     when (val outcome = receipt.outcome) {
                         is AgentExecutionOutcome.Returned -> {
                             put("stopReason", outcome.result.stopReason.name.lowercase())
-                            outcome.result.session?.let { put("sessionIdSha256", digest(it.sessionId)) }
                             outcome.result.usage?.let { usage ->
                                 usage.inputTokens?.let { put("inputTokens", it) }
                                 usage.outputTokens?.let { put("outputTokens", it) }
@@ -268,7 +333,6 @@ class AgentProgressJournal private constructor(
                         }
                         is AgentExecutionOutcome.Failed -> {
                             put("failureKind", outcome.failure.kind.name.lowercase())
-                            outcome.failure.session?.let { put("sessionIdSha256", digest(it.sessionId)) }
                             // Arbitrary exception text can contain credentials; retain classification.
                         }
                     }
