@@ -1,3 +1,112 @@
+import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const token = /^[A-Za-z0-9_-]{32,128}$/;
+const credentialRoute = /^(?:\/nested)?\/api\/v1\/(?:session(?:\/csrf)?|bootstrap)$/;
+
+/** Collect credentials from the owned HTTP exchanges before any artifact can be retained. */
+export function createCredentialObserver(sensitiveValues) {
+  const cookieNames = new Set();
+  const origins = new Set();
+  const pending = new Map();
+  const expectedCookies = new Set();
+  const issuedCookies = new Map();
+  const requestCookies = new Map();
+  const observedBodies = new Set();
+  const observedBindings = new Set();
+  let terminalError;
+  const cookieFor = key => issuedCookies.get(key) ?? requestCookies.get(key);
+  const recordBinding = key => {
+    const cookie = cookieFor(key);
+    if (cookie && observedBodies.has(key)) observedBindings.add(cookie);
+  };
+  const register = value => {
+    if (typeof value !== 'string' || !token.test(value)) return false;
+    if (!sensitiveValues.includes(value)) sensitiveValues.push(value);
+    return true;
+  };
+  const owns = url => {
+    try { return origins.has(new URL(url).origin); } catch { return false; }
+  };
+  const headers = (values, url, key) => {
+    if (!owns(url)) return;
+    for (const [name, value] of Object.entries(values ?? {})) {
+      if (typeof value !== 'string') continue;
+      switch (name.toLowerCase()) {
+        case 'cookie':
+        case 'set-cookie':
+          for (const field of value.split(/[;\r\n]/)) {
+            const [cookieName, credential] = field.trim().split('=');
+            if (cookieNames.has(cookieName) && register(credential) && key) {
+              const cookies = name.toLowerCase() === 'set-cookie' ? issuedCookies : requestCookies;
+              cookies.set(key, credential);
+              recordBinding(key);
+            }
+          }
+          break;
+        case 'x-csrf-token':
+          register(value);
+      }
+    }
+  };
+  const flush = async (timeoutMs = 15_000) => {
+    if (terminalError) throw terminalError;
+    const deadline = performance.now() + timeoutMs;
+    while (true) {
+      const expired = performance.now() >= deadline;
+      // CSRF is stable for one cookie. A canceled or unobservable revalidation can
+      // only be covered by a successful credential body bound to that exact cookie.
+      for (const [key, item] of pending) {
+        if ((item.outcome || expired) && observedBindings.has(cookieFor(key))) pending.delete(key);
+      }
+      const unreadable = [...pending.values()].filter(item => item.outcome === 'unreadable').length;
+      const missingCookies = [...expectedCookies].filter(key => !issuedCookies.has(key)).length;
+      if (!unreadable && !pending.size && !missingCookies) return;
+      if (expired) {
+        const routes = [...new Set([...pending.values()].map(item => `${item.method} ${item.path} ${item.outcome ?? 'pending'}`))];
+        terminalError = new Error(`Owned session credential observation is incomplete (${unreadable} unreadable bodies, ${pending.size} pending responses, ${missingCookies} missing issued cookies${routes.length ? `; ${routes.join(', ')}` : ''})`);
+        throw terminalError;
+      }
+      await delay(25);
+    }
+  };
+  return {
+    addOrigin(origin, basePath) {
+      origins.add(origin);
+      cookieNames.add('decomp_session_' + createHash('sha256').update(origin + '\n' + basePath).digest('hex').slice(0, 16));
+    },
+    headers,
+    response(key, response, method) {
+      if (!owns(response.url)) return;
+      headers(response.headers, response.url, key);
+      const path = new URL(response.url).pathname;
+      if (response.status === 200 && credentialRoute.test(path) && method === (path.endsWith('/session') ? 'POST' : 'GET')) {
+        if (method === 'POST') expectedCookies.add(key);
+        pending.set(key, { method, path });
+      }
+    },
+    failed(key, canceled) {
+      const item = pending.get(key);
+      if (item) item.outcome = canceled ? 'canceled' : 'failed';
+    },
+    finished(key, read) {
+      const item = pending.get(key);
+      if (!item || item.completion) return;
+      item.completion = Promise.resolve().then(read).then(({ body, base64Encoded }) => {
+        const json = JSON.parse(base64Encoded ? Buffer.from(body, 'base64').toString('utf8') : body);
+        if (!register(json.data?.csrfToken)) {
+          item.outcome = 'unreadable';
+        } else {
+          observedBodies.add(key);
+          recordBinding(key);
+          pending.delete(key);
+        }
+      }).catch(() => { item.outcome = 'unreadable'; });
+    },
+    flush,
+  };
+}
+
 // Artifact-only redaction. Product canary checks must continue to inspect raw observations.
 export function createArtifactSanitizer(sensitiveValues) {
   const safeDiagnostic = (value) => {
@@ -10,14 +119,24 @@ export function createArtifactSanitizer(sensitiveValues) {
     if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [safeDiagnostic(key), safeEvidence(item)]));
     return typeof value === 'string' ? safeDiagnostic(value) : value;
   };
-  return { safeDiagnostic, safeEvidence };
+  const safeText = (value, limit) => safeDiagnostic(value).slice(0, limit);
+  return { safeDiagnostic, safeEvidence, safeText };
+}
+
+// A raw size-limited process ring can start inside a credential. Keep only complete
+// leading lines before final redaction, once the credential registry is complete.
+export function completeProcessTail(text, limit) {
+  const tail = text.slice(-limit);
+  if (text.length < limit) return text;
+  const boundary = tail.indexOf('\n');
+  return boundary === -1 ? '' : tail.slice(boundary + 1);
 }
 
 // Fail closed on unavailable DOM or credential text, even on successful journey captures.
 // Editable values are inspected before hiding controls, since value properties need not be in HTML.
-export function screenshotGuardExpression(sensitiveValues, { allowMainAnchor = false, hideFields = true } = {}) {
+export function screenshotGuardExpression(sensitiveValues, { hideFields = true } = {}) {
   return `(() => {
-    if ((location.hash !== '' && !(${allowMainAnchor} && location.hash === '#main')) ||
+    if ((location.hash !== '' && location.hash !== '#main') ||
         !document.body || !document.documentElement) return false;
     const fields = [...document.querySelectorAll('input, textarea, [contenteditable]')];
     const surfaces = [document.documentElement.outerHTML, document.body.innerText, ...fields.map(element => element.value ?? element.textContent ?? '')];

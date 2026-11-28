@@ -20,6 +20,13 @@ import kotlin.test.assertTrue
 
 /** Keeps the packaged fake-engine lane's output a real verified source archive without a browser or JVM launch. */
 class PackagedFakeEngineTest {
+    @Test
+    fun `disk full proof requires a successful open and the kernel ENOSPC write errno`() {
+        val missing = java.nio.file.Path.of("/dev/full/packaged-missing-device")
+        assertFailsWith<com.sun.jna.LastErrorException> { verifyDiskFullWrite(missing) }
+        assertFailsWith<IllegalStateException> { verifyDiskFullWrite(java.nio.file.Path.of("/dev/null")) }
+        verifyDiskFullWrite(java.nio.file.Path.of("/dev/full"))
+    }
     private fun attempt(jobId: String, runId: String) = WorkflowAttempt(runId, jobId, WorkflowKind.RECONSTRUCT, WorkflowRunState.RUNNING,
         "version_fixture", Instant.EPOCH, Instant.EPOCH, null, null, null, null, PackagedFakeReconstruction.LIMITS, null, null, null, null)
 

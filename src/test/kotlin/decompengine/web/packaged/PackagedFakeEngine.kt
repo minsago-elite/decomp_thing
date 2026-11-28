@@ -1,5 +1,13 @@
 package decompengine.web.packaged
 
+import com.sun.jna.LastErrorException
+import com.sun.jna.Library
+import com.sun.jna.Memory
+import com.sun.jna.Native
+import com.sun.jna.NativeLong
+import com.sun.jna.Platform
+import com.sun.jna.Pointer
+import decompengine.acp.LinuxFilesystemSyscalls
 import decompengine.agent.AgentWorkflowPhase
 import decompengine.agent.AgentWorkflowRunObservation
 import decompengine.jobs.BestEffortProgressJournal
@@ -24,10 +32,35 @@ import decompengine.web.WebUiMode
 import decompengine.web.startWebServerWithShutdownHook
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
+
+private interface DiskFullDevice : Library {
+    @Throws(LastErrorException::class)
+    fun open(path: String, flags: Int): Int
+    @Throws(LastErrorException::class)
+    fun write(fd: Int, buffer: Pointer, length: NativeLong): NativeLong
+    fun close(fd: Int): Int
+}
+
+internal fun verifyDiskFullWrite(path: Path) {
+    val device = Native.load(Platform.C_LIBRARY_NAME, DiskFullDevice::class.java)
+    val fd = device.open(path.toString(), 1) // O_WRONLY, without creating a missing device.
+    try {
+        Memory(4096).use { buffer ->
+            buffer.clear()
+            try {
+                device.write(fd, buffer, NativeLong(buffer.size()))
+                error("The disk-full control write succeeded")
+            } catch (failure: LastErrorException) {
+                if (failure.errorCode != LinuxFilesystemSyscalls.ENOSPC) throw failure
+            }
+        }
+    } finally {
+        device.close(fd)
+    }
+}
 
 /**
  * Test-owned packaged lane. The browser driver puts this class next to the unmodified application
@@ -71,15 +104,11 @@ internal class PackagedFakeReconstruction(private val control: Path, private val
             await(runId, 3)
             observe(AgentWorkflowPhase.BUILD_VALIDATING)
             if (Files.exists(control.resolve("$runId.enospc"))) {
-                // A genuine ENOSPC from the kernel, without filling a shared filesystem.
-                try { FileOutputStream("/dev/full").use { it.write(ByteArray(4096)); it.flush() } }
-                catch (failure: java.io.IOException) {
-                    observe(AgentWorkflowPhase.FAILED)
-                    marker(runId, "enospc")
-                    // The private failure text carries the server secret; no view, log or record may retain it.
-                    throw java.io.IOException("${failure.message} while writing ${System.getenv(SECRET)}", failure)
-                }
-                error("The disk-full control did not observe ENOSPC")
+                verifyDiskFullWrite(Path.of("/dev/full"))
+                observe(AgentWorkflowPhase.FAILED)
+                marker(runId, "enospc")
+                // The private failure text carries the server secret; no view, log or record may retain it.
+                throw java.io.IOException("ENOSPC while writing ${System.getenv(SECRET)}")
             }
             val tree = context.reportsDirectory.resolve("source-tree")
             val input = Files.readAllBytes(context.job.binaryPath)

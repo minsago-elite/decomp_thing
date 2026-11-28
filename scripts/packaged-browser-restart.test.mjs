@@ -590,11 +590,12 @@ async function runDriverFinalizer({ report, root, sensitiveValues, values = { mo
     browser: 'browser', application: 'application', vite: null, forcedKill: new Set(), profile: '/fake/profile', browserTmp: null,
     safeDiagnostic: value => scrubTokens(String(value), sensitiveValues),
     safeEvidence: value => scrubTokens(value, sensitiveValues), targets: [], trace: [], serverLog: '',
+    credentials: { flush: async () => {} }, completeProcessTail: String, safeText: String,
     writeArtifact: async () => {}, residualProcesses: async () => [],
     cdpDiagnostics: { snapshot: () => ({ calls: calls.length }) },
     removeOwnedWork: async () => { calls.push('remove work'); },
     fs: { rm: async path => { calls.push(`rm ${path}`); }, writeFile: async () => { throw new Error('driver must publish through publishReport'); } },
-    console: { log: text => { calls.push('log'); logs.push(String(text)); } } });
+    console: { error() {}, log: text => { calls.push('log'); logs.push(String(text)); } } });
   let failure = null;
   await vm.runInContext(`(async () => {${block}\n})()`, context).catch(error => { failure = error; });
   return { calls, logs, process, failure };

@@ -42,13 +42,18 @@ export function evaluateBudgets(document, fixture, measurements, baseline = null
   validateBudgets(document);
   const declared = document.fixtures[fixture];
   if (!declared) throw new Error(`No scale budgets are declared for fixture ${fixture}`);
+  if (baseline !== null && (Object.keys(baseline).length !== Object.keys(declared.budgets).length ||
+      !Object.keys(declared.budgets).every(metric => Object.hasOwn(baseline, metric) &&
+        Number.isFinite(baseline[metric]) && baseline[metric] >= 0))) {
+    throw new Error(`Invalid baseline measurements for ${fixture}`);
+  }
   const comparisons = [];
   const used = new Set();
   for (const [metric, budget] of Object.entries(declared.budgets)) {
     const measured = measurements[metric];
     const exemption = document.exemptions.find((item) => item.fixture === fixture && item.metric === metric);
     const previous = baseline?.[metric];
-    const row = { metric, unit: budget.unit, max: budget.max, measured: Number.isFinite(measured) ? measured : null,
+    const row = { metric, unit: budget.unit, max: budget.max, measured: Number.isFinite(measured) && measured >= 0 ? measured : null,
       baseline: Number.isFinite(previous) ? previous : null, status: 'within' };
     if (row.measured === null) row.status = 'missing';
     else if (row.baseline !== null && row.measured > row.baseline * document.regressionTolerance && row.measured > budget.max / 2) row.status = 'regressed';
@@ -76,11 +81,26 @@ export function assertBudgets(result) {
 }
 
 /** Read a previous driver report's measurements for the same fixture, if it has one. */
-export async function readBaseline(path, fixture) {
-  const report = JSON.parse(await fs.readFile(path, 'utf8'));
-  const budgets = report.budgets;
-  if (!budgets || budgets.fixture !== fixture) throw new Error(`Baseline report has no ${fixture} budget measurements`);
-  return Object.fromEntries(budgets.comparisons.filter((row) => Number.isFinite(row.measured)).map((row) => [row.metric, row.measured]));
+export async function readBaseline(path, fixture, document) {
+  return parseBaselineReport(JSON.parse(await fs.readFile(path, 'utf8')), fixture, document);
+}
+
+export function parseBaselineReport(report, fixture, document) {
+  const budgets = report?.budgets;
+  const declared = validateBudgets(document).fixtures[fixture];
+  if (!declared || budgets?.fixture !== fixture || budgets.mode !== declared.mode || !Array.isArray(budgets.comparisons)) {
+    throw new Error(`Baseline report has no comparable ${fixture} budget measurements`);
+  }
+  const measurements = new Map();
+  for (const row of budgets.comparisons) {
+    if (!Object.hasOwn(declared.budgets, row?.metric) || measurements.has(row.metric) ||
+        row.unit !== declared.budgets[row.metric].unit || !Number.isFinite(row.measured) || row.measured < 0) {
+      throw new Error(`Invalid or duplicate baseline measurement for ${fixture}`);
+    }
+    measurements.set(row.metric, row.measured);
+  }
+  if (measurements.size !== Object.keys(declared.budgets).length) throw new Error(`Incomplete baseline measurements for ${fixture}`);
+  return Object.fromEntries(measurements);
 }
 
 /**
@@ -109,11 +129,19 @@ export function createPeakTracker() {
  */
 export function createTransferLedger(maximumRequests = 20000) {
   const requests = new Map();
+  let overflowed = false;
   const entry = (requestId, url) => {
     let item = requests.get(requestId);
-    if (!item && requests.size < maximumRequests) requests.set(requestId, item = { url: url ?? null, bytes: 0, finished: false });
+    if (!item) {
+      if (requests.size === maximumRequests) overflowed = true;
+      else requests.set(requestId, item = { url: url ?? null, bytes: 0, finished: false });
+    }
     if (item && item.url === null && url) item.url = url;
     return item;
+  };
+  const entries = () => {
+    if (overflowed) throw new Error('Payload transfer ledger overflowed');
+    return [...requests].map(([requestId, item]) => ({ requestId, ...item }));
   };
   return {
     received(requestId, url, bytes) {
@@ -126,9 +154,39 @@ export function createTransferLedger(maximumRequests = 20000) {
       item.finished = true;
       if (Number.isFinite(totalBytes)) item.bytes = Math.max(item.bytes, totalBytes);
     },
-    entries: () => [...requests.values()].map((item) => ({ ...item })),
-    total: (matches) => [...requests.values()].filter((item) => item.url !== null && matches(item.url)).reduce((sum, item) => sum + item.bytes, 0),
+    entries,
+    total: (matches) => entries().filter((item) => item.url !== null && matches(item.url)).reduce((sum, item) => sum + item.bytes, 0),
   };
+}
+
+export function measureDashboardTransfers(ledger, pageIds, expectedPages = 50) {
+  const listing = ledger.entries().filter((entry) => entry.url?.endsWith('/api/v1/jobs'));
+  const complete = new Set(listing.filter((entry) => entry.finished && entry.bytes > 0).map((entry) => entry.requestId));
+  if (pageIds.length !== expectedPages || new Set(pageIds).size !== expectedPages || !pageIds.every(id => complete.has(id))) {
+    throw new Error(`Missing payload evidence for one or more of the ${expectedPages} dashboard pages`);
+  }
+  return { listingPayloadBytesPerPage: Math.max(...listing.map(entry => entry.bytes)),
+    listingPayloadBytesTotal: listing.reduce((sum, entry) => sum + entry.bytes, 0) };
+}
+
+export function measureWorkflowTransfers(targets) {
+  const api = targets.flatMap(target => {
+    const requests = new Map(target.requests.map(request => [request.requestId, request.method]));
+    return target.transfers.entries().filter(entry => entry.url?.includes('/api/v1/'))
+      .map(entry => ({ ...entry, method: requests.get(entry.requestId) }));
+  });
+  for (const [method, path, streaming] of [
+    ['POST', /\/api\/v1\/session$/],
+    ['POST', /\/api\/v1\/jobs$/],
+    ['POST', /\/api\/v1\/jobs\/[^/]+\/runs$/],
+    ['GET', /\/events$/, true],
+    ['POST', /\/archive-verifications$/],
+  ]) {
+    if (!api.some(entry => entry.method === method && path.test(entry.url) && entry.bytes > 0 && (streaming || entry.finished))) {
+      throw new Error(`Missing workflow API payload evidence for ${method} ${path.source}`);
+    }
+  }
+  return api.reduce((sum, entry) => sum + entry.bytes, 0);
 }
 
 /** Linux /proc resource observation of one owned process; unavailable values stay absent. */

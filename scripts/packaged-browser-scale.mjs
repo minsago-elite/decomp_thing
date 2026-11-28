@@ -1,5 +1,6 @@
 import { qualifyFilterContrast } from './packaged-browser-contrast.mjs';
 import assert from 'node:assert/strict';
+import { measureDashboardTransfers } from './web-scale-budgets.mjs';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -52,13 +53,15 @@ export async function seedScale(root) {
   return { count, ids };
 }
 
-export async function qualifyScale({ fixture, makeTarget, cdp, evaluate, ready, browserOrigin }) {
+export async function qualifyScale({ fixture, makeTarget, cdp, evaluate, ready, waitFor, browserOrigin }) {
   const tab = await makeTarget();
   const rows = `Array.from(document.querySelectorAll('ul[aria-label="Uploaded jobs"] li h4 a')).map(a => a.getAttribute('href'))`;
   const timings = [];
+  const pageIds = [];
   let peakBrowserHeapBytes = 0;
   let peakDomNodes = 0;
   await cdp.call('Performance.enable', {}, tab.sessionId);
+  let responseFrom = tab.responses.length;
   let start = performance.now();
   await cdp.call('Page.navigate', { url: browserOrigin + '/nested/?limit=200' }, tab.sessionId);
   for (let page = 0; page < 50; page++) {
@@ -66,6 +69,9 @@ export async function qualifyScale({ fixture, makeTarget, cdp, evaluate, ready, 
     await ready(tab, `(${rows})[0] === ${JSON.stringify(expected[0])} && (${rows}).length === 200`, `scale dashboard page ${page + 1}`);
     timings.push(performance.now() - start);
     assert.deepEqual(await evaluate(tab, rows), expected);
+    const pageId = await waitFor(() => tab.responses.slice(responseFrom).find(response => response.status === 200 &&
+      response.url.endsWith('/api/v1/jobs') && !pageIds.includes(response.requestId))?.requestId, `payload response for dashboard page ${page + 1}`);
+    pageIds.push(pageId);
     if (page) assert.equal(await evaluate(tab, 'document.activeElement.textContent'), 'Job results');
     const metrics = (await cdp.call('Performance.getMetrics', {}, tab.sessionId)).metrics;
     peakBrowserHeapBytes = Math.max(peakBrowserHeapBytes, metrics.find(m => m.name === 'JSHeapUsedSize').value);
@@ -73,6 +79,7 @@ export async function qualifyScale({ fixture, makeTarget, cdp, evaluate, ready, 
     if (page < 49) {
       // Exercise the native keyboard activation path, including focus handoff after rendering.
       await evaluate(tab, `[...document.querySelectorAll('button')].find(b => b.textContent === 'Next page').focus()`);
+      responseFrom = tab.responses.length;
       start = performance.now();
       await cdp.call('Input.dispatchKeyEvent', { type: 'keyDown', text: '\r', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, tab.sessionId);
       await cdp.call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, tab.sessionId);
@@ -180,10 +187,8 @@ export async function qualifyScale({ fixture, makeTarget, cdp, evaluate, ready, 
   await ready(tab, `!document.querySelector('#job-filter-error') && document.activeElement.textContent === 'Job results'`, 'invalid date reset recovery');
   const filterContrast = await qualifyFilterContrast({ tab, cdp, evaluate });
   // Comparable #648 measurements for the named dashboard-10000-jobs budget.
-  const listing = tab.transfers.entries().filter((entry) => entry.url?.endsWith('/api/v1/jobs'));
   const measurements = { peakBrowserHeapBytes: Math.round(peakBrowserHeapBytes), maxPageLatencyMs: Math.round(Math.max(...timings)),
-    listingPayloadBytesPerPage: Math.max(...listing.map((entry) => entry.bytes)),
-    listingPayloadBytesTotal: listing.reduce((sum, entry) => sum + entry.bytes, 0),
+    ...measureDashboardTransfers(tab.transfers, pageIds),
     peakDomNodes };
   assert.deepEqual(tab.exceptions, []);
   assert.ok(tab.requests.every(request => ['GET', 'HEAD'].includes(request.method)));

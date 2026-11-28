@@ -119,7 +119,7 @@ jobs:
       - name: Verify live dashboard audit preservation controls
         run: node --test scripts/packaged-browser-live.test.mjs | tee "$RUNNER_TEMP/frontend-ci/live-audit-tests.txt"
       - name: Verify scale budgets and packaged canary and artifact controls
-        run: node --test scripts/web-scale-budgets.test.mjs scripts/packaged-browser-canary.test.mjs scripts/packaged-browser-artifacts.test.mjs | tee "$RUNNER_TEMP/frontend-ci/packaged-gates-tests.txt"
+        run: node --test scripts/web-scale-budgets.test.mjs scripts/packaged-browser-canary.test.mjs scripts/packaged-browser-artifacts.test.mjs scripts/packaged-browser-workflow.test.mjs | tee "$RUNNER_TEMP/frontend-ci/packaged-gates-tests.txt"
       - name: Check frontend freshness diagnostic controls
         timeout-minutes: 1
         run: python3 -B scripts/test-frontend-freshness.py --verbose
@@ -308,6 +308,7 @@ jobs:
         run: |
           node scripts/check-packaged-web-browser.mjs \
             --archive "$WEB_TEST_ARCHIVE" \
+            --budget-baseline "$GITHUB_WORKSPACE/contracts/web/scale-baselines/dashboard-10000-jobs.json" \
             --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
             --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode scale --no-sandbox
       - name: Verify bounded Git history and diff API with ten thousand commits
@@ -351,6 +352,7 @@ jobs:
         run: |
           node scripts/check-packaged-web-browser.mjs \
             --archive "$WEB_TEST_ARCHIVE" --fixture-jar "$GITHUB_WORKSPACE/build/packaged-web-fixture/packaged-web-fixture.jar" \
+            --budget-baseline "$GITHUB_WORKSPACE/contracts/web/scale-baselines/fake-engine-workflow.json" \
             --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
             --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode workflow --no-sandbox
       - name: Exercise explicit Vite proxy against the same packaged JVM

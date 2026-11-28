@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { assertBudgets, createPeakTracker, createTransferLedger, evaluateBudgets, validateBudgets } from './web-scale-budgets.mjs';
+import { assertBudgets, createPeakTracker, createTransferLedger, evaluateBudgets, measureDashboardTransfers,
+  measureWorkflowTransfers, parseBaselineReport, validateBudgets } from './web-scale-budgets.mjs';
 
 const checked = JSON.parse(readFileSync(new URL('../contracts/web/scale-budgets-v1.json', import.meta.url)));
 const document = () => ({ schemaVersion: 1, regressionTolerance: 1.5, exemptions: [], fixtures: {
@@ -37,7 +38,7 @@ test('a baseline regression fails even below the ceiling once it is material', (
   assert.deepEqual(result.violations, ['payloadBytes']);
   assert.throws(() => assertBudgets(result), /payloadBytes: regressed measured=800 max=1000 bytes baseline=500 tolerance=1.5x/);
   // Small absolute values do not turn noise into regressions.
-  assert.deepEqual(evaluateBudgets(document(), 'large-fixture', { payloadBytes: 300, latencyMs: 20 }, { payloadBytes: 100 }).violations, []);
+  assert.deepEqual(evaluateBudgets(document(), 'large-fixture', { payloadBytes: 300, latencyMs: 20 }, { payloadBytes: 100, latencyMs: 19 }).violations, []);
 });
 
 test('exemptions require scope, a linked follow-up and a bounded higher ceiling', () => {
@@ -89,5 +90,62 @@ test('the transfer ledger keeps interrupted and open streams without double-coun
   assert.deepEqual(ledger.entries().filter((item) => !item.finished).map((item) => item.bytes), [700, 900, 5000]);
   const bounded = createTransferLedger(1);
   bounded.received('first', '/nested/api/v1/jobs', 10); bounded.received('second', '/nested/api/v1/jobs', 10);
-  assert.equal(bounded.total(api), 10);
+  assert.throws(() => bounded.total(api), /ledger overflowed/);
+});
+
+test('dashboard budgets require a positive completed response for every distinct paginated page', () => {
+  const ledger = createTransferLedger();
+  const pageIds = Array.from({ length: 50 }, (_, index) => String(index));
+  for (const id of pageIds.slice(0, -1)) ledger.finished(id, '/nested/api/v1/jobs', 10);
+  ledger.received('49', '/nested/api/v1/jobs', 20);
+  assert.throws(() => measureDashboardTransfers(ledger, pageIds), /Missing payload evidence/);
+  assert.throws(() => measureDashboardTransfers(ledger, [...pageIds.slice(0, -1), '0']), /Missing payload evidence/);
+  ledger.finished('49', '/nested/api/v1/jobs', 21);
+  assert.deepEqual(measureDashboardTransfers(ledger, pageIds), { listingPayloadBytesPerPage: 21, listingPayloadBytesTotal: 511 });
+});
+
+test('workflow budgets reject empty, incomplete and overflowing API ledgers', () => {
+  const transfers = createTransferLedger();
+  const requests = [];
+  const target = { transfers, requests };
+  assert.throws(() => measureWorkflowTransfers([target]), /Missing workflow API payload evidence/);
+  const paths = [['POST', 'session'], ['POST', 'jobs'], ['POST', 'jobs/a/runs'], ['GET', 'jobs/a/runs/r/events'],
+    ['POST', 'jobs/a/runs/r/revisions/c/archive-verifications']];
+  for (const [index, [method, path]] of paths.entries()) {
+    requests.push({ requestId: index, method });
+    if (index === 3) transfers.received(index, '/nested/api/v1/' + path, 5);
+    else if (index < 4) transfers.finished(index, '/nested/api/v1/' + path, 10);
+  }
+  assert.throws(() => measureWorkflowTransfers([target]), /archive-verifications/);
+  transfers.finished(4, '/nested/api/v1/' + paths[4][1], 10);
+  assert.equal(measureWorkflowTransfers([target]), 45);
+  const bounded = createTransferLedger(1);
+  bounded.finished('first', '/nested/api/v1/session', 10);
+  bounded.finished('omitted', '/nested/api/v1/jobs', 10);
+  assert.throws(() => measureWorkflowTransfers([{ ...target, transfers: bounded }]), /ledger overflowed/);
+});
+
+test('baselines must contain each declared unit and one finite, non-negative value per metric', () => {
+  const rows = [{ metric: 'payloadBytes', unit: 'bytes', measured: 500 }, { metric: 'latencyMs', unit: 'milliseconds', measured: 0 }];
+  const parse = comparisons => parseBaselineReport({ budgets: { fixture: 'large-fixture', mode: 'scale', comparisons } }, 'large-fixture', document());
+  assert.deepEqual(parse(rows), { payloadBytes: 500, latencyMs: 0 });
+  for (const invalid of [[], rows.slice(1), [...rows, rows[0]], [rows[0], { ...rows[1], unit: 'bytes' }],
+    ...[undefined, Infinity, NaN, -1, '500'].map(measured => [{ ...rows[0], measured }, rows[1]]),
+    [rows[0], { ...rows[1], metric: 'unknown' }]]) {
+    assert.throws(() => parse(invalid), /baseline measurement/);
+  }
+  assert.throws(() => evaluateBudgets(document(), 'large-fixture', {}, {}), /Invalid baseline/);
+});
+
+test('both packaged CI budget lanes use comparable checked-in reference measurements', () => {
+  const ci = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  for (const [fixture, { mode, budgets }] of Object.entries(checked.fixtures)) {
+    const relative = `contracts/web/scale-baselines/${fixture}.json`;
+    const reference = JSON.parse(readFileSync(new URL('../' + relative, import.meta.url)));
+    assert.equal(Object.keys(parseBaselineReport(reference, fixture, checked)).length, Object.keys(budgets).length);
+    const step = ci.split(/^      - name: /m).find(value => value.includes(`--mode ${mode} --no-sandbox`));
+    assert.ok(step?.includes(`--budget-baseline "$GITHUB_WORKSPACE/${relative}"`));
+    assert.match(reference.reference.driverCommit, /^[a-f0-9]{40}$/);
+    assert.match(reference.reference.archiveSha256, /^[a-f0-9]{64}$/);
+  }
 });

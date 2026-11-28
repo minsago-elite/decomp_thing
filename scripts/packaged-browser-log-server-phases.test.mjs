@@ -350,6 +350,7 @@ function launchContext(mode, factory, { failAt = 0, failure = new Error('synthet
     waitFor: async (check) => { children.at(-1).stdout.emit('data', Buffer.from('ready http://127.0.0.1:4000\n')); return check(); },
     createServerPhaseCollector: factory,
     application: undefined, applicationOutput: '', applicationError: '', applicationPhases: null, serverLog: '', launches: 0,
+    credentials: { addOrigin() {} },
   });
   vm.runInContext(launchSlice(), context);
   return { context, children };
@@ -439,6 +440,7 @@ async function runFinalizer(body, { mode = 'logs', collector = null, rejectAppli
     browser: { name: 'browser' }, application, vite: undefined, values: { mode, 'keep-workdir': false }, forcedKill: new Set(), report,
     safeDiagnostic: (value) => String(value), process: processFake,
     safeEvidence: value => value, targets: [], trace: [], serverLog: '',
+    credentials: { flush: async () => {} }, completeProcessTail: String, safeText: String,
     writeArtifact: async name => { log.push(`artifact:${name}`); },
     residualProcesses: async () => [],
     cdpDiagnostics: { snapshot: () => { log.push('cdpDiagnostics'); return { targets: 0 }; } },

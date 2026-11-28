@@ -6,6 +6,11 @@ export const WORKFLOW_CANARY_VIEWS = [
   'interrupted attempt', 'completed retry', 'recorded source', 'verified source archive', 'failed attempt',
 ];
 
+/** Latch raw events before diagnostic retention caps or sanitization apply. */
+export function observeRawBrowserCanary(target, canary, event) {
+  if (canary && JSON.stringify(event)?.includes(canary)) target.rawCanarySeen = true;
+}
+
 function validStorage(value) {
   if (typeof value !== 'string') return false;
   try {
@@ -34,7 +39,7 @@ export function createCanaryTracker(canary) {
         `Unavailable or malformed console observation: ${label}`);
       // Do not include the raw secret (or page contents) in an assertion's diagnostic.
       assert.ok(!view.text.includes(canary) && !Object.values(view.storage).some(value => value.includes(canary)) &&
-        !target.console.some(entry => entry.text.includes(canary)), `The server secret canary escaped redaction: ${label}`);
+        !target.rawCanarySeen && !target.console.some(entry => entry.text.includes(canary)), `The server secret canary escaped redaction: ${label}`);
       observations.push(label);
     },
     summary(requiredViews) {

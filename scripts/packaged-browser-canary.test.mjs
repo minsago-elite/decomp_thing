@@ -1,11 +1,24 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { createCanaryTracker, WORKFLOW_CANARY_VIEWS } from './packaged-browser-canary.mjs';
+import { createCanaryTracker, observeRawBrowserCanary, WORKFLOW_CANARY_VIEWS } from './packaged-browser-canary.mjs';
 
 const canary = 'synthetic-fixture-secret-negative-control';
 const cleanView = () => ({ text: '<html>safe</html>', storage: { local: '{}', session: '{}' }, injectedFlag: 'undefined', injectedImages: 0 });
 const target = () => ({ console: [] });
+
+test('raw console, browser log and exception leaks latch even beyond diagnostic retention', async () => {
+  for (const event of [
+    { args: [{ description: 'x'.repeat(2500) + canary }] },
+    { source: 'network', text: 'x'.repeat(2500) + canary },
+    { exceptionDetails: { text: 'Uncaught', exception: { description: canary } } },
+  ]) {
+    const page = { console: Array.from({ length: 500 }, () => ({ text: 'safe' })), log: [], exceptions: [] };
+    observeRawBrowserCanary(page, canary, event);
+    observeRawBrowserCanary(page, canary, { text: 'later safe event' });
+    await assert.rejects(createCanaryTracker(canary).observe(page, async () => cleanView(), 'recorded source'), /escaped redaction/);
+  }
+});
 
 test('canary coverage requires every mounted live and retained view', async () => {
   const tracker = createCanaryTracker(canary);

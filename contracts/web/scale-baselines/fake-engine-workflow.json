@@ -1,0 +1,41 @@
+{
+  "reference": {
+    "driverCommit": "02c5f1220ab1e28fa11423cc3c6306154806d55c",
+    "archiveSha256": "1eb1924b4dbb05d946d7df8687fcb534cbc3d6c0f16d15017b280bbacc02cbb4",
+    "chrome": "Chrome/149.0.7827.55",
+    "node": "24.20.0",
+    "javaMajor": 21,
+    "jvmOptions": "-Xmx512m"
+  },
+  "budgets": {
+    "fixture": "fake-engine-workflow",
+    "mode": "workflow",
+    "comparisons": [
+      {
+        "metric": "apiPayloadBytesTotal",
+        "unit": "bytes",
+        "measured": 33109
+      },
+      {
+        "metric": "peakBrowserHeapBytes",
+        "unit": "bytes",
+        "measured": 9129224
+      },
+      {
+        "metric": "serverPeakRssBytes",
+        "unit": "bytes",
+        "measured": 280371200
+      },
+      {
+        "metric": "serverThreads",
+        "unit": "count",
+        "measured": 61
+      },
+      {
+        "metric": "serverOpenFiles",
+        "unit": "count",
+        "measured": 59
+      }
+    ]
+  }
+}

@@ -9,6 +9,16 @@ import { nativeDownloadByClick } from './packaged-browser-native-download.mjs';
 // Kept identical to PackagedFakeReconstruction.LIMITS.
 const LIMITS = { wallClockMs: '180000', idleMs: '180000', maxOutputBytes: '16777216', maxToolCalls: '0' };
 const launchSelection = { capabilityId: 'workflow-reconstruct-evidence-only', mode: 'evidence-only' };
+
+export function assertStorageRefusal(response) {
+  assert.deepEqual(response, { status: 503, code: 'UPLOAD_STORAGE' }, 'The disk-full upload did not reach the storage refusal');
+}
+
+export function assertNoResultRevision(attempt, state, runId) {
+  assert.equal(attempt?.runId, runId, 'The durable attempt must match the selected run');
+  assert.equal(attempt?.state, state, 'Unexpected durable attempt state');
+  assert.equal(attempt?.resultRevisionId, null, 'An interrupted or failed attempt recorded a result revision');
+}
 // Untrusted user-controlled name: markup and a bidi override must stay inert text.
 const UPLOAD_NAME = '<img src=x onerror=globalThis.__decompInjected=3>\u202Efdl.elf';
 
@@ -44,8 +54,11 @@ export async function qualifyWorkflow(context) {
     await ready(target, `document.body.innerText.includes('Local session connected.')`, 'fixture session');
   };
   // The adapter's marker precedes the service's terminal record; wait for the recorded state itself.
-  const settled = (run, state) => waitFor(async () => (await evaluate(main, `fetch('/nested/api/v1/jobs/' + location.pathname.split('/')[3] + '/runs/${run}', { headers: { Accept: 'application/json' } })
-    .then(response => response.json()).then(body => body.data?.state)`)) === state, `recorded ${state} state for ${run}`, 30000);
+  const settled = (run, state) => waitFor(async () => {
+    const attempt = await evaluate(main, `fetch('/nested/api/v1/jobs/' + location.pathname.split('/')[3] + '/runs/${run}', { headers: { Accept: 'application/json' } })
+      .then(response => response.json()).then(body => body.data)`);
+    return attempt?.state === state ? attempt : null;
+  }, `recorded ${state} state for ${run}`, 30000);
   const injected = (target) => evaluate(target, `({ flag: typeof globalThis.__decompInjected, images: [...document.querySelectorAll('main img')].filter(image => image.getAttribute('src') === 'x').length })`);
 
   // 1. Disk-full upload admission is refused truthfully, and nothing is published.
@@ -55,6 +68,13 @@ export async function qualifyWorkflow(context) {
   await cdp.call('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
     const original = window.fetch;
     window.fetch = async function(input, options) {
+      if (options?.method === 'POST' && new URL(String(input), location.href).pathname === '/nested/api/v1/jobs') {
+        const response = await original.apply(this, arguments);
+        if (response.status === 503) {
+          window.__fixtureUploadRefusal = { status: response.status, code: (await response.clone().json()).error?.code };
+        }
+        return response;
+      }
       if (window.__replayFixtureStart || options?.method !== 'POST' ||
           !/^\\/nested\\/api\\/v1\\/jobs\\/[0-9a-f]{32}\\/runs$/.test(new URL(String(input), location.href).pathname)) {
         return original.apply(this, arguments);
@@ -85,11 +105,12 @@ export async function qualifyWorkflow(context) {
   await ready(main, `document.body.innerText.includes('Selected: ') && [...document.querySelectorAll('button')].some(button => button.textContent === 'Upload binary' && !button.disabled)`, 'disk-full fixture selection');
   await submit();
   await ready(main, `document.body.innerText.includes('The server has no upload capacity. Wait or free storage, then retry this file.')`, 'disk-full upload refusal');
+  assertStorageRefusal(await evaluate(main, 'window.__fixtureUploadRefusal'));
   assert.equal(await fs.stat(data).then(async () => (await fs.readdir(data)).filter(name => /^[a-f0-9]{32}$/.test(name)).length, () => 0), 0,
     'A disk-full refusal published a job');
   await observeCanary(main, 'disk-full upload');
   await context.sample('disk-full upload');
-  result.diskFullUpload = { refused: true, jobsPublished: 0, explanation: 'no upload capacity' };
+  result.diskFullUpload = { refused: true, jobsPublished: 0, code: 'UPLOAD_STORAGE', explanation: 'no upload capacity' };
   await fs.rm(join(control, 'disk-full'));
 
   // 2. Upload an untrusted name through the same control, then start explicitly with one key.
@@ -180,11 +201,12 @@ export async function qualifyWorkflow(context) {
   await signIn(main);
   await cdp.call('Page.navigate', { url: `${origin}/nested/jobs/${jobId}/runs/${runId}` }, main.sessionId);
   await ready(main, `document.querySelector('h1')?.textContent === 'Workflow attempt' && /interrupted/i.test(document.body.innerText)`, 'interrupted attempt after restart');
+  assertNoResultRevision(await settled(runId, 'interrupted'), 'interrupted', runId);
   const interrupted = await text(main);
   assert.ok(!/\bRunning\b/.test(interrupted) && !interrupted.includes(sourceBrowse), 'Restarted attempt claimed progress or sources');
   await observeCanary(main, 'interrupted attempt');
   await context.sample('after restart');
-  result.restart = { attemptInterrupted: true, sourcesClaimed: false };
+  result.restart = { attemptInterrupted: true, sourcesClaimed: false, resultRevisionId: null };
 
   // 5. Explicit retry through the attempt controls, then complete it.
   await evaluate(main, `[...document.querySelectorAll('button')].find(button => button.textContent === 'Read available actions').click()`);
@@ -226,14 +248,14 @@ export async function qualifyWorkflow(context) {
   await marker(third.runId, 'started');
   await step(third.runId, 3);
   await marker(third.runId, 'enospc');
-  await settled(third.runId, 'failed');
+  assertNoResultRevision(await settled(third.runId, 'failed'), 'failed', third.runId);
   await cdp.call('Page.navigate', { url: `${origin}/nested/jobs/${jobId}/runs/${third.runId}` }, main.sessionId);
   await ready(main, `/failed/i.test(document.body.innerText) && document.querySelector('h1')?.textContent === 'Workflow attempt'`, 'disk-full attempt failure');
   assert.equal(await evaluate(main, `[...document.querySelectorAll('a')].some(a => a.textContent === ${JSON.stringify(sourceBrowse)})`), false,
     'A disk-full attempt offered sources');
   await observeCanary(main, 'failed attempt');
   await context.sample('engine disk full');
-  result.engineDiskFull = { errno: 'ENOSPC', attemptFailed: true, sourcesOffered: false };
+  result.engineDiskFull = { errno: 'ENOSPC', attemptFailed: true, sourcesOffered: false, resultRevisionId: null };
 
   // 8. Canary and untrusted content across live and retained views, storage and logs.
   const leaks = [];

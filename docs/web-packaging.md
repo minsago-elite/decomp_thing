@@ -276,7 +276,10 @@ rather than host ergonomics.
 [`web-scale-budgets.mjs`](../scripts/web-scale-budgets.mjs) fails a run with a
 table of measured value, ceiling and unit. A missing measurement also fails.
 `--budget-baseline /absolute/previous/report.json` compares each metric with the
-same fixture's earlier report. A run fails if a metric grew beyond
+same fixture's earlier report. CI uses the checked-in measurements under
+[`contracts/web/scale-baselines/`](../contracts/web/scale-baselines), which record
+the source revision, distribution digest, and tool versions. A baseline must
+include every metric once, in its declared unit. A run fails if a metric grew beyond
 `regressionTolerance` and is above half its ceiling. An exemption must give its
 fixture, metric, scope, a linked follow-up issue and a bounded higher ceiling. It
 is reported only for the run it excuses.

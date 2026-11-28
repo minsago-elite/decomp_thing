@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { createArtifactSanitizer, screenshotGuardExpression } from './packaged-browser-artifacts.mjs';
+import { createHash } from 'node:crypto';
+import { completeProcessTail, createArtifactSanitizer, createCredentialObserver, screenshotGuardExpression } from './packaged-browser-artifacts.mjs';
 import { createCanaryTracker } from './packaged-browser-canary.mjs';
 
 const canary = 'synthetic-fixture-secret-negative-control';
@@ -61,10 +62,76 @@ test('screenshot guard fails closed on uncleared fragment, unavailable DOM and r
 });
 
 test('ordinary journey captures preserve the keyboard skip anchor and visible controls', () => {
-  const guard = screenshotGuardExpression([canary], { allowMainAnchor: true, hideFields: false });
+  const guard = screenshotGuardExpression([canary], { hideFields: false });
   const field = { value: 'safe', style: {} };
   assert.equal(runInNewContext(guard, page({ hash: '#main', fields: [field] })), true);
   assert.equal(field.style.visibility, undefined);
   assert.equal(runInNewContext(guard, page({ hash: '#bootstrap=unconsumed' })), false);
   assert.equal(runInNewContext(guard, page({ hash: '#main', text: canary })), false);
+});
+
+test('failure capture admits only the exact keyboard skip anchor and hides editable controls', () => {
+  const guard = screenshotGuardExpression([canary]);
+  const field = { value: 'safe', style: {} };
+  assert.equal(runInNewContext(guard, page({ hash: '#main', fields: [field] })), true);
+  assert.equal(field.style.visibility, 'hidden');
+  assert.equal(runInNewContext(guard, page({ hash: '#main-other' })), false);
+  assert.equal(runInNewContext(guard, page({ hash: '#main', text: canary })), false);
+});
+
+test('collects HttpOnly session cookies and CSRF from owned traffic before redaction and truncation', async () => {
+  const values = [];
+  const observer = createCredentialObserver(values);
+  const { safeEvidence, safeText } = createArtifactSanitizer(values);
+  const origin = 'http://127.0.0.1:12345';
+  observer.addOrigin(origin, '/nested/');
+  const cookieName = 'decomp_session_' + createHash('sha256').update(origin + '\n/nested/').digest('hex').slice(0, 16);
+  const cookie = 'fixture-session-cookie-'.padEnd(43, 'S');
+  const csrf = 'fixture-csrf-token-'.padEnd(43, 'C');
+  observer.headers({ 'Set-Cookie': `${cookieName}=${cookie}; Path=/nested/; HttpOnly` }, origin + '/nested/api/v1/session', 'exchange');
+  observer.response('exchange', { status: 200, url: origin + '/nested/api/v1/session' }, 'POST');
+  const flushing = observer.flush();
+  observer.finished('exchange', async () => ({ body: JSON.stringify({ data: { csrfToken: csrf } }) }));
+  await flushing;
+  observer.headers({ 'X-CSRF-Token': 'e'.repeat(43), 'Cookie': `${cookieName}=${'e'.repeat(43)}` }, 'https://unowned.invalid/');
+  assert.deepEqual(values, [cookie, csrf]);
+  for (const credential of values) {
+    const text = 'x'.repeat(1985) + credential;
+    assert.equal(safeText(text, 2000), 'x'.repeat(1985) + '[redacted]');
+    assert.equal(safeText('x'.repeat(185) + credential, 200), 'x'.repeat(185) + '[redacted]');
+    assert.equal(safeEvidence({ server: credential, error: credential, [credential]: credential }).server, '[redacted]');
+    assert.equal(completeProcessTail(credential + '\npublic line', 25), 'public line');
+    assert.equal(runInNewContext(screenshotGuardExpression(values), page({ hash: '#main', text: credential })), false);
+  }
+});
+
+test('a successful session exchange with absent cookie or unobservable CSRF fails closed', async () => {
+  const origin = 'http://127.0.0.1:12345';
+  for (const body of ['{}', '{"data":{"csrfToken":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}']) {
+    const observer = createCredentialObserver([]);
+    observer.addOrigin(origin, '/nested/');
+    observer.response('exchange', { status: 200, url: origin + '/nested/api/v1/session' }, 'POST');
+    observer.finished('exchange', async () => ({ body }));
+    await assert.rejects(observer.flush(100), /credential observation is incomplete/);
+  }
+});
+
+test('canceled bootstrap can only reuse the observed CSRF binding of the same cookie', async () => {
+  const origin = 'http://127.0.0.1:12345';
+  const session = origin + '/nested/api/v1/session';
+  const bootstrap = origin + '/nested/api/v1/bootstrap';
+  const observer = createCredentialObserver([]);
+  observer.addOrigin(origin, '/nested/');
+  const name = 'decomp_session_' + createHash('sha256').update(origin + '\n/nested/').digest('hex').slice(0, 16);
+  const cookie = 'a'.repeat(43);
+  observer.response('session', { status: 200, url: session, headers: { 'Set-Cookie': `${name}=${cookie}; HttpOnly` } }, 'POST');
+  observer.finished('session', async () => ({ body: JSON.stringify({ data: { csrfToken: 'b'.repeat(43) } }) }));
+  observer.headers({ Cookie: `${name}=${cookie}` }, bootstrap, 'same');
+  observer.response('same', { status: 200, url: bootstrap }, 'GET');
+  observer.failed('same', true);
+  await observer.flush();
+  observer.headers({ Cookie: `${name}=${'c'.repeat(43)}` }, bootstrap, 'different');
+  observer.response('different', { status: 200, url: bootstrap }, 'GET');
+  observer.failed('different', true);
+  await assert.rejects(observer.flush(0), /GET \/nested\/api\/v1\/bootstrap canceled/);
 });
