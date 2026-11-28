@@ -51,6 +51,10 @@ REQUIRED_SUCCESS = {
 }
 
 DEFAULT_DEADLINE_SECONDS = 1500
+WORKER_MAIN = 'decompengine.ghidra.BundledGhidraWorker'
+# #2009: the export supervisor is exec'd from its parent's pinned descriptor, then its grace.
+SUPERVISOR_IMAGE = re.compile(r'/proc/([0-9]+)/fd/[0-9]+')
+UNSIGNED = re.compile(r'[0-9]+')
 DEFAULT_CLEANUP_RESERVE_SECONDS = 240
 
 
@@ -331,11 +335,52 @@ def proc(pid):
     try:
         raw = Path(f'/proc/{pid}/stat').read_text()
         fields = raw[raw.rfind(')') + 2:].split()
+        cmdline = Path(f'/proc/{pid}/cmdline').read_bytes()
         return dict(pid=pid, state=fields[0], ppid=int(fields[1]),
                     startTicks=int(fields[19]), cpuTicks=int(fields[11]) + int(fields[12]),
-                    command=Path(f'/proc/{pid}/cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace'))
+                    command=cmdline.replace(b'\0', b' ').decode(errors='replace'),
+                    argv=[a.decode(errors='replace') for a in cmdline.split(b'\0')[:-1]])
     except (OSError, ValueError, IndexError):
         return None
+
+
+def supervised_argv(argv):
+    """The worker argv an export supervisor (pinned /proc descriptor image, leftover grace) runs, else None."""
+    if len(argv) > 3 and SUPERVISOR_IMAGE.fullmatch(argv[0]) and UNSIGNED.fullmatch(argv[1]) and argv[2].startswith('/'):
+        return argv[2:]
+    return None
+
+
+def is_worker_jvm(argv, java):
+    """The real worker: the pinned Java binary is the image and the worker main class is an argument."""
+    return java is not None and len(argv) > 1 and argv[0] == java and WORKER_MAIN in argv[1:]
+
+
+def process_role(p, java):
+    """Classify by argv shape only; a supervisor carries the worker command but is never the worker."""
+    worker = supervised_argv(p.get('argv', []))
+    if worker is not None and WORKER_MAIN in worker[1:]:
+        return 'export-supervisor'
+    if is_worker_jvm(p.get('argv', []), java):
+        return 'export-worker'
+    return None
+
+
+def actual_analysis_worker(processes, java, binary):
+    """The one live supervised worker JVM analysing binary, or None before it has exec'd."""
+    live = [p for p in processes if p is not None]
+    candidates = [p for p in live if is_worker_jvm(p['argv'], java) and
+                  str(binary) in p['command'] and 'archival_reconstruction' in p['command']]
+    require(len(candidates) <= 1, 'ambiguous actual analysis worker')
+    if not candidates:
+        return None
+    worker = candidates[0]
+    parents = [p for p in live if p['pid'] == worker['ppid']]
+    image = SUPERVISOR_IMAGE.fullmatch(parents[0]['argv'][0]) if len(parents) == 1 and parents[0]['argv'] else None
+    # The supervisor ran its parent's pinned descriptor and started exactly this worker command.
+    require(image is not None and int(image.group(1)) == parents[0]['ppid'] and
+            supervised_argv(parents[0]['argv']) == worker['argv'], 'actual analysis worker is not supervised')
+    return worker
 
 
 def alive(identity):
@@ -380,6 +425,7 @@ class Commands:
     def __init__(self, evidence, budget):
         self.evidence, self.budget, self.children, self.identities, self.commands = evidence, budget, [], {}, []
         self.reaped = []
+        self.worker_java = None
         require(ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0, 'cannot become child subreaper')
         self.env = os.environ.copy()
         for key in ('GHIDRA_HOME', 'JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS', '_JAVA_OPTIONS', 'CLASSPATH'):
@@ -400,7 +446,9 @@ class Commands:
                 try:
                     child, status = os.waitpid(p['pid'], os.WNOHANG)
                     if child:
+                        known = self.identities.get((child, p['startTicks']), p)
                         self.reaped.append(dict(pid=child, startTicks=p['startTicks'], status=status,
+                                                role=process_role(known, self.worker_java),
                                                 monotonicNs=time.monotonic_ns()))
                 except ChildProcessError:
                     pass
@@ -490,7 +538,8 @@ class Commands:
             require(time.monotonic() < deadline, 'owned descendants could not be reaped')
             if child == 0:
                 time.sleep(.05)
-        write(self.evidence / 'process-ownership.json', list(self.identities.values()))
+        write(self.evidence / 'process-ownership.json',
+              [p | dict(role=process_role(p, self.worker_java)) for p in self.identities.values()])
         write(self.evidence / 'reaped-adopted.json', self.reaped)
         self.budget.check_cleanup('owned process reaping')
         require(not any(alive(p) for p in self.identities.values()), 'owned process survived cleanup')
@@ -674,6 +723,7 @@ def qualify(args, evidence, budget):
                               'verifyAtomicGhidraBundlePublication', 'prepareGhidraInstallOverlapProbe'], 'prepare', 1200)
         config = json.loads((ROOT / 'build/ghidra-install-overlap-probe.json').read_text())
         write(evidence / 'probe-config.json', config)
+        commands.worker_java = config['java']
         commands.run([config['java'], '-version'], 'jdk-version')
         require(digest(Path(config['archive']), budget) == ARCHIVE_SHA, 'Ghidra release archive pin mismatch')
         archive_report = ROOT / 'build/reports/ghidra-distribution-archives.json'
@@ -755,13 +805,11 @@ def qualify(args, evidence, budget):
             nonlocal ready
             if not app_log.exists() or marker not in app_log.read_text(errors='replace'):
                 return False
-            matches = [p for p in commands.identities.values() if
-                       'decompengine.ghidra.BundledGhidraWorker ' in p['command'] and
-                       str(binary) in p['command'] and 'archival_reconstruction' in p['command'] and alive(p)]
-            require(len(matches) <= 1, 'ambiguous actual analysis worker')
-            if not matches:
+            worker = actual_analysis_worker([alive(p) for p in commands.identities.values()],
+                                            config['java'], binary)
+            if worker is None:
                 return False
-            ready = alive(matches[0]) | dict(monotonicNs=time.monotonic_ns(), marker=marker, log=str(app_log))
+            ready = worker | dict(monotonicNs=time.monotonic_ns(), marker=marker, log=str(app_log))
             return ready
 
         wait_for(commands, readiness, [installer, reconstruction], 120, 'actual analysis readiness')
@@ -931,6 +979,65 @@ class Controls(unittest.TestCase):
             temp.write_text('manifest')
             temp.replace(root / 'bundle.sha256')
             self.assertIn('bundle.sha256', diff(before, snapshot(root), ('inode',)))
+
+    JAVA = '/usr/lib/jvm/jdk/bin/java'
+    BINARY = '/repo/build/ghidra-install-overlap/current/fixture'
+
+    def worker_argv(self, label='overlap'):
+        return [self.JAVA, '-XX:-UsePerfData', '-cp', '/repo/lib/a.jar', WORKER_MAIN, '/repo/ghidra',
+                'await-parent-launch', 'analyze', f'/repo/build/{label}/archival_reconstruction/x', self.BINARY]
+
+    def process(self, pid, ppid, argv):
+        return dict(pid=pid, ppid=ppid, state='S', startTicks=pid * 10, cpuTicks=1,
+                    argv=argv, command=' '.join(argv))
+
+    def supervised(self, probe, supervisor, worker, label='overlap'):
+        argv = self.worker_argv(label)
+        return [self.process(supervisor, probe, [f'/proc/{probe}/fd/39', '1000'] + argv),
+                self.process(worker, supervisor, argv)]
+
+    def test_supervised_tree_identifies_only_the_worker_jvm(self):
+        tree = [self.process(9173, 6976, [self.JAVA, 'decompengine.project.InstalledGhidraOverlapProbe', self.BINARY])]
+        tree += self.supervised(9173, 9225, 9226)
+        worker = actual_analysis_worker(tree, self.JAVA, self.BINARY)
+        self.assertEqual((worker['pid'], worker['ppid']), (9226, 9225))
+        self.assertEqual([process_role(p, self.JAVA) for p in tree], [None, 'export-supervisor', 'export-worker'])
+
+    def test_supervisor_before_worker_exec_is_not_ready(self):
+        supervisor, forked = self.supervised(9173, 9225, 9226)
+        # Between fork and exec the child still carries the supervisor image and argv.
+        forked = forked | dict(argv=supervisor['argv'], command=supervisor['command'])
+        self.assertIsNone(actual_analysis_worker([supervisor, forked, None], self.JAVA, self.BINARY))
+
+    def test_two_supervised_worker_jvms_are_ambiguous(self):
+        tree = self.supervised(9173, 9225, 9226) + self.supervised(9173, 9300, 9301)
+        with self.assertRaisesRegex(RuntimeError, 'ambiguous actual analysis worker'):
+            actual_analysis_worker(tree, self.JAVA, self.BINARY)
+
+    def test_two_worker_jvms_under_one_supervisor_are_ambiguous(self):
+        tree = self.supervised(9173, 9225, 9226) + [self.process(9227, 9225, self.worker_argv())]
+        with self.assertRaisesRegex(RuntimeError, 'ambiguous actual analysis worker'):
+            actual_analysis_worker(tree, self.JAVA, self.BINARY)
+
+    def test_unsupervised_worker_jvm_is_refused(self):
+        _, worker = self.supervised(9173, 9225, 9226)
+        with self.assertRaisesRegex(RuntimeError, 'not supervised'):
+            actual_analysis_worker([worker | dict(ppid=9173)], self.JAVA, self.BINARY)
+        # A parent that is not its own parent's pinned descriptor, or runs another command, is no supervisor.
+        supervisor, worker = self.supervised(9173, 9225, 9226)
+        for parent in (supervisor | dict(ppid=1), supervisor | dict(argv=supervisor['argv'][:-1] + ['other'])):
+            with self.assertRaisesRegex(RuntimeError, 'not supervised'):
+                actual_analysis_worker([parent, worker], self.JAVA, self.BINARY)
+
+    def test_worker_shape_requires_the_pinned_java_image(self):
+        supervisor, worker = self.supervised(9173, 9225, 9226)
+        self.assertIsNone(actual_analysis_worker([supervisor, worker], '/other/bin/java', self.BINARY))
+        self.assertIsNone(actual_analysis_worker([supervisor, worker], self.JAVA, '/repo/other-fixture'))
+
+    def test_live_proc_records_argv(self):
+        current = proc(os.getpid())
+        self.assertEqual(current['argv'][0], Path(f'/proc/{os.getpid()}/cmdline').read_bytes().split(b'\0')[0].decode())
+        self.assertEqual(current['command'].split(' ')[0], current['argv'][0])
 
     def test_source_index_pins_modes_object_ids_and_gitlinks(self):
         parsed = parse_source_index(b'160000 ' + b'a' * 40 + b' 0\tmodule\0' +
