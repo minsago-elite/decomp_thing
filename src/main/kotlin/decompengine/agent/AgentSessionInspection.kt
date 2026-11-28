@@ -2,6 +2,7 @@ package decompengine.agent
 
 import decompengine.acp.LinuxDescriptor
 import decompengine.acp.LinuxFileIdentity
+import decompengine.acp.LinuxFileKey
 import decompengine.acp.LinuxFilesystemSyscalls
 import decompengine.acp.LinuxSyscallException
 import decompengine.acp.permissions
@@ -64,12 +65,38 @@ data class AgentSessionJournalBinding(val workflowSha256: String, val taskIdSha2
 /** An inspection ran out of time. Like interruption it always propagates and is never a refusal. */
 class AgentSessionInspectionDeadlineException(message: String) : RuntimeException(message)
 
+/** Test-only observation of inspection progress; production passes [NONE]. Events never change the result. */
+internal fun interface AgentSessionInspectionProbe {
+    fun event(name: String)
+
+    companion object {
+        val NONE = AgentSessionInspectionProbe {}
+        /** Suffixed with the snapshot ordinal: 1 before the workspace hash, 2 for the recheck. */
+        const val RECORD_PINNED = "record-pinned:"
+        /** Suffixed with the member's relative path. */
+        const val MEMBER_PINNED = "member-pinned:"
+        const val MEMBER_REVALIDATED = "member-revalidated:"
+        const val WORKSPACE_HASHED = "workspace-hashed"
+    }
+}
+
 /**
  * Descriptor-relative, read-only journal inspection. Every ancestor is pinned by an `O_NOFOLLOW` directory
  * open, so a swapped ancestor cannot redirect a later read. Entries are first pinned with `O_PATH`, which is
  * inert: closing it never releases a POSIX lock. Type, permissions, link count and the lock inode are checked
  * on that pinned inode before any readable handle exists, and readable handles reopen only the pinned inode
- * with `O_NONBLOCK`, so a raced FIFO, link or alias of `session.lock` is refused without being opened.
+ * with `O_NONBLOCK`, so a raced FIFO, link or alias of `session.lock` is refused without being opened. After
+ * each read the names are revalidated with no-follow `O_PATH` handles, so a publication after the pin refuses.
+ *
+ * Threat model. Inspection is an advisory, point-in-time, read-only check. The journal directory is private to
+ * its owner (same uid), and the owner's publication protocol (fsynced pending file, atomic rename, lock held for
+ * the whole session) is trusted. A hostile same-uid process that renames entries inside the owner's journal is
+ * out of scope, because it could already rewrite anything there. Residual risk under that model: such a process
+ * could rename the lock inode over `session.json` between the alias check and the readable reopen, and closing
+ * that handle would release the owner's POSIX lock; the owner protocol never renames its lock. A Resumable
+ * result therefore authorizes nothing by itself: any live resume (#2020,
+ * https://github.com/minsago-elite/decomp_thing/issues/2020) MUST revalidate the journal under the owner's own
+ * lock, through [AgentSessionJournal.open] and [AgentSessionJournal.reconcileWorkspace], before acting on it.
  */
 internal object AgentSessionInspector {
     private const val MAXIMUM_MEMBER_BYTES = 16L * 1024 * 1024
@@ -94,50 +121,54 @@ internal object AgentSessionInspector {
         return pinned.use { inspect(it, roots, checkActive, binding) }
     }
 
-    /**
-     * [afterWorkspaceHashed] is a test seam between the workspace hash and the record recheck; [clock] times
-     * only the workspace hash's own ten-second bound.
-     */
+    /** Inspects a pinned journal directory; [probe] receives the test events named in [AgentSessionInspectionProbe]. */
     fun inspect(directory: LinuxDescriptor, roots: List<AgentWorkspaceRoot>, checkActive: () -> Unit,
-        binding: AgentSessionJournalBinding?, afterWorkspaceHashed: () -> Unit = {},
-        clock: () -> Long = System::nanoTime): AgentSessionInspection {
-        val first = when (val snapshot = snapshot(directory, checkActive, binding)) {
-            is Snapshot.Refused -> return refuse(snapshot.reason)
+        binding: AgentSessionJournalBinding?, probe: AgentSessionInspectionProbe = AgentSessionInspectionProbe.NONE,
+        clock: () -> Long = System::nanoTime): AgentSessionInspection =
+        inspectRecord(directory, roots, checkActive, binding, probe, clock).first
+
+    /** As [inspect], also returning the verified record's inode for a caller's final consistency pass. */
+    internal fun inspectRecord(directory: LinuxDescriptor, roots: List<AgentWorkspaceRoot>, checkActive: () -> Unit,
+        binding: AgentSessionJournalBinding?, probe: AgentSessionInspectionProbe = AgentSessionInspectionProbe.NONE,
+        clock: () -> Long = System::nanoTime): Pair<AgentSessionInspection, LinuxFileKey?> {
+        fun refused(reason: AgentSessionInspectionRefusal) = refuse(reason) to null
+        val first = when (val snapshot = snapshot(directory, checkActive, binding, probe, 1)) {
+            is Snapshot.Refused -> return refused(snapshot.reason)
             is Snapshot.Record -> snapshot
         }
-        stateRefusal(first)?.let { return refuse(it) }
+        stateRefusal(first)?.let { return refused(it) }
         val observed = try {
-            captureWorkspace(first.journal.workspaceFiles, roots, first.lock, checkActive, clock)
+            captureWorkspace(first.journal.workspaceFiles, roots, first.lock, checkActive, clock, probe)
         } catch (failure: InterruptedException) {
             throw failure
         } catch (failure: AgentSessionInspectionDeadlineException) {
             throw failure
         } catch (_: IOException) {
-            return refuse(AgentSessionInspectionRefusal.WORKSPACE_UNVERIFIED)
+            return refused(AgentSessionInspectionRefusal.WORKSPACE_UNVERIFIED)
         } catch (_: IllegalArgumentException) {
-            return refuse(AgentSessionInspectionRefusal.WORKSPACE_UNVERIFIED)
+            return refused(AgentSessionInspectionRefusal.WORKSPACE_UNVERIFIED)
         }
-        if (observed != first.journal.workspaceFiles) return refuse(AgentSessionInspectionRefusal.WORKSPACE_UNVERIFIED)
+        if (observed != first.journal.workspaceFiles) return refused(AgentSessionInspectionRefusal.WORKSPACE_UNVERIFIED)
         val journal = first.journal
         if (journal.sessionId == null || journal.phase !in LOADABLE_PHASES || journal.completedSessionIds.none { it == journal.sessionId }) {
-            return refuse(AgentSessionInspectionRefusal.NOT_RESUMABLE)
+            return refused(AgentSessionInspectionRefusal.NOT_RESUMABLE)
         }
-        afterWorkspaceHashed()
+        probe.event(AgentSessionInspectionProbe.WORKSPACE_HASHED)
         checkActive()
         // The owner may have published while the workspace was hashed: only an unchanged record verifies.
-        val second = when (val snapshot = snapshot(directory, checkActive, binding)) {
-            is Snapshot.Refused -> return refuse(
+        val second = when (val snapshot = snapshot(directory, checkActive, binding, probe, 2)) {
+            is Snapshot.Refused -> return refused(
                 if (snapshot.reason == AgentSessionInspectionRefusal.MISSING) AgentSessionInspectionRefusal.TAMPERED else snapshot.reason)
             is Snapshot.Record -> snapshot
         }
         // A quarantine manifest can appear beside an unchanged record, so the state is classified again either way.
-        stateRefusal(second)?.let { return refuse(it) }
+        stateRefusal(second)?.let { return refused(it) }
         if (second.recordKey != first.recordKey || !second.bytes.contentEquals(first.bytes) || second.lock.key != first.lock.key) {
-            return refuse(AgentSessionInspectionRefusal.WORKSPACE_UNVERIFIED)
+            return refused(AgentSessionInspectionRefusal.WORKSPACE_UNVERIFIED)
         }
         checkActive()
         return AgentSessionInspection.Resumable(journal.sha256, journal.workflowSha256, journal.taskId,
-            journal.completedTurns, journal.acceptedRevisionSha256)
+            journal.completedTurns, journal.acceptedRevisionSha256) to second.recordKey
     }
 
     private fun stateRefusal(record: Snapshot.Record): AgentSessionInspectionRefusal? = when {
@@ -148,16 +179,21 @@ internal object AgentSessionInspector {
 
     private sealed interface Snapshot {
         data class Refused(val reason: AgentSessionInspectionRefusal) : Snapshot
-        class Record(val recordKey: Any, val bytes: ByteArray, val journal: InspectedJournal, val lock: LinuxFileIdentity,
+        class Record(val recordKey: LinuxFileKey, val bytes: ByteArray, val journal: InspectedJournal, val lock: LinuxFileIdentity,
             val quarantineManifest: Boolean) : Snapshot
     }
 
-    /** One pinned, bounded read of the record. Pending markers are checked before absence is reported. */
-    private fun snapshot(directory: LinuxDescriptor, checkActive: () -> Unit, binding: AgentSessionJournalBinding?): Snapshot = try {
+    /**
+     * One pinned, bounded read of the record. Pending markers are checked before absence is reported and again
+     * after the read, and the record and lock names are revalidated after it: a publication after the pin shows
+     * as a new inode and is refused as unverified rather than read as current.
+     */
+    private fun snapshot(directory: LinuxDescriptor, checkActive: () -> Unit, binding: AgentSessionJournalBinding?,
+        probe: AgentSessionInspectionProbe, ordinal: Int): Snapshot = try {
         checkActive()
         val directoryIdentity = directory.whileOpen(LinuxFilesystemSyscalls::identity)
         if (!directoryIdentity.isDirectory || directoryIdentity.key != directory.identity.key) throw IOException("session directory changed")
-        if (exists(directory, "session.json.pending") || exists(directory, "quarantine.json.pending")) {
+        if (pendingPublication(directory)) {
             Snapshot.Refused(AgentSessionInspectionRefusal.TAMPERED)
         } else {
             val record = pathAt(directory, "session.json")
@@ -169,6 +205,7 @@ internal object AgentSessionInspector {
                 requirePrivate(record.identity, directory = false)
                 // Refuse an alias of the lock before any readable handle could release the owner's POSIX lock.
                 if (record.identity.key == lock.key) throw IOException("session record aliases its lock")
+                probe.event("${AgentSessionInspectionProbe.RECORD_PINNED}$ordinal")
                 val bytes = LinuxFilesystemSyscalls.openReadableFrom(record).use { readable ->
                     LinuxFilesystemSyscalls.read(readable, AgentSessionJournal.MAXIMUM_RECORD_BYTES, checkActive)
                 }
@@ -177,7 +214,13 @@ internal object AgentSessionInspector {
                         sessionDigest(journal.taskId.toByteArray()) != binding.taskIdSha256)) {
                     throw IOException("session journal is filed under another workflow or task")
                 }
-                Snapshot.Record(record.identity.key, bytes, journal, lock, exists(directory, "quarantine.json"))
+                checkActive()
+                when {
+                    pendingPublication(directory) -> Snapshot.Refused(AgentSessionInspectionRefusal.TAMPERED)
+                    namedKey(directory, "session.json") != record.identity.key || namedKey(directory, "session.lock") != lock.key ->
+                        Snapshot.Refused(AgentSessionInspectionRefusal.WORKSPACE_UNVERIFIED)
+                    else -> Snapshot.Record(record.identity.key, bytes, journal, lock, exists(directory, "quarantine.json"))
+                }
             }
         }
     } catch (failure: InterruptedException) {
@@ -210,6 +253,12 @@ internal object AgentSessionInspector {
 
     private fun exists(directory: LinuxDescriptor, name: String): Boolean = pathAt(directory, name)?.use { true } ?: false
 
+    /** The inode a name denotes now, through a no-follow `O_PATH` handle, or null when it is absent. */
+    internal fun namedKey(directory: LinuxDescriptor, name: String): LinuxFileKey? = pathAt(directory, name)?.use { it.identity.key }
+
+    internal fun pendingPublication(directory: LinuxDescriptor): Boolean =
+        exists(directory, "session.json.pending") || exists(directory, "quarantine.json.pending")
+
     private fun requirePrivate(identity: LinuxFileIdentity, directory: Boolean) {
         if (identity.isSymbolicLink || (if (directory) !identity.isDirectory else !identity.isRegularFile) ||
             identity.mode.permissions and 0x3f != 0 || (!directory && identity.linkCount != 1)) {
@@ -219,10 +268,12 @@ internal object AgentSessionInspector {
 
     /**
      * Descriptor-relative workspace hash with the owner's bounds: 16 MiB per member, 32 MiB in all and ten
-     * seconds. Members must be unaliased regular files on the root's mount and never the journal's lock inode.
+     * seconds, checked again after the last filesystem operation. Members must be unaliased regular files on the
+     * root's mount and never the journal's lock inode, and each name must still denote the hashed inode afterwards.
      */
     private fun captureWorkspace(files: Map<AgentWorkspacePath, String?>, roots: List<AgentWorkspaceRoot>,
-        lock: LinuxFileIdentity, checkActive: () -> Unit, clock: () -> Long): Map<AgentWorkspacePath, String?> {
+        lock: LinuxFileIdentity, checkActive: () -> Unit, clock: () -> Long,
+        probe: AgentSessionInspectionProbe): Map<AgentWorkspacePath, String?> {
         require(files.size in 1..4096)
         val started = clock()
         val check = {
@@ -234,7 +285,7 @@ internal object AgentSessionInspector {
         var remaining = MAXIMUM_INVENTORY_BYTES
         val pinnedRoots = mutableMapOf<String, LinuxDescriptor>()
         try {
-            return files.keys.associateWith { file ->
+            val observed = files.keys.associateWith { file ->
                 check()
                 val root = roots.singleOrNull { it.id == file.rootId } ?: throw IllegalArgumentException("unknown workspace root")
                 val rootDescriptor = pinnedRoots.getOrPut(root.id) { pinDirectory(root.path, check) }
@@ -254,13 +305,27 @@ internal object AgentSessionInspector {
                         parent?.close()
                         parent = next
                     }
-                    val entry = pathAt(parent ?: rootDescriptor, components.last()) ?: return@associateWith null
-                    entry.use { hashMember(it, rootDescriptor.identity, lock, minOf(MAXIMUM_MEMBER_BYTES, remaining), check) }
-                        .also { (_, bytes) -> remaining -= bytes }.first
+                    val directory = parent ?: rootDescriptor
+                    val entry = pathAt(directory, components.last()) ?: return@associateWith null
+                    val (digest, bytes) = entry.use {
+                        probe.event("${AgentSessionInspectionProbe.MEMBER_PINNED}${file.relativePath}")
+                        hashMember(it, rootDescriptor.identity, lock, minOf(MAXIMUM_MEMBER_BYTES, remaining), check)
+                            .also { _ ->
+                                if (namedKey(directory, components.last()) != it.identity.key) {
+                                    throw IOException("session workspace member was replaced while it was hashed")
+                                }
+                            }
+                    }
+                    probe.event("${AgentSessionInspectionProbe.MEMBER_REVALIDATED}${file.relativePath}")
+                    remaining -= bytes
+                    digest
                 } finally {
                     parent?.close()
                 }
             }
+            // The elapsed bound also covers the last member's read and revalidation.
+            check()
+            return observed
         } finally {
             pinnedRoots.values.forEach(LinuxDescriptor::close)
         }

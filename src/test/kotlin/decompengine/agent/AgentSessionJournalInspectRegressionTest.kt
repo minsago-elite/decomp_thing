@@ -1,8 +1,8 @@
 package decompengine.agent
 
 import decompengine.agent.AgentSessionJournalFixtures.completedState
-import decompengine.agent.AgentSessionJournalFixtures.encode
 import decompengine.agent.AgentSessionJournalFixtures.privateFile
+import decompengine.agent.AgentSessionJournalFixtures.publish
 import decompengine.agent.AgentSessionJournalFixtures.sha
 import decompengine.agent.AgentSessionJournalFixtures.write
 import decompengine.oracle.core.OracleJson
@@ -39,19 +39,16 @@ class AgentSessionJournalInspectRegressionTest {
         return write(journal, state(overrides))
     }
 
-    /** The owner's publication shape: a new private inode renamed over the record. */
-    private fun publish(directory: Path, state: JsonObject) {
-        val pending = directory.resolve("publish.tmp")
-        privateFile(pending, encode(state))
-        Files.move(pending, directory.resolve("session.json"), ATOMIC_MOVE, REPLACE_EXISTING)
-    }
 
     private fun refusal(reason: AgentSessionInspectionRefusal) = AgentSessionInspection.Refused(reason)
 
     private fun inspectPinned(afterWorkspaceHashed: () -> Unit = {}, clock: () -> Long = System::nanoTime,
-        checkActive: () -> Unit = {}): AgentSessionInspection =
+        checkActive: () -> Unit = {}, probe: (String) -> Unit = {}): AgentSessionInspection =
         AgentSessionInspector.pinDirectory(journal, {}).use { pinned ->
-            AgentSessionInspector.inspect(pinned, roots, checkActive, binding, afterWorkspaceHashed, clock)
+            AgentSessionInspector.inspect(pinned, roots, checkActive, binding, { event ->
+                probe(event)
+                if (event == AgentSessionInspectionProbe.WORKSPACE_HASHED) afterWorkspaceHashed()
+            }, clock)
         }
 
     /** Kernel POSIX locks held on [file]'s inode, as `/proc/locks` reports them. */
@@ -168,6 +165,49 @@ class AgentSessionJournalInspectRegressionTest {
         temporary.resolve("sessions").toFile().deleteRecursively()
         fixture()
         assertIs<AgentSessionInspection.Resumable>(inspectPinned())
+    }
+
+    // Round 2, finding 2: names are revalidated after each read.
+
+    @Test
+    fun `an owner publication after the record or a member is pinned does not verify`() {
+        // Same bytes on a new inode: only the post-read name revalidation can see this publication.
+        for (ordinal in 1..2) {
+            fixture()
+            assertEquals(refusal(AgentSessionInspectionRefusal.WORKSPACE_UNVERIFIED), inspectPinned(probe = { event ->
+                if (event == "${AgentSessionInspectionProbe.RECORD_PINNED}$ordinal") publish(journal, state())
+            }), "record pinned $ordinal")
+            fixture()
+            assertEquals(refusal(AgentSessionInspectionRefusal.TAMPERED), inspectPinned(probe = { event ->
+                if (event == "${AgentSessionInspectionProbe.RECORD_PINNED}$ordinal") {
+                    privateFile(journal.resolve("session.json.pending"), "partial".toByteArray())
+                }
+            }), "pending after record pinned $ordinal")
+            Files.delete(journal.resolve("session.json.pending"))
+        }
+        fixture()
+        assertEquals(refusal(AgentSessionInspectionRefusal.WORKSPACE_UNVERIFIED), inspectPinned(probe = { event ->
+            if (event == "${AgentSessionInspectionProbe.MEMBER_PINNED}module.c") {
+                val replacement = source.resolve("module.c.new")
+                Files.writeString(replacement, content)
+                Files.move(replacement, source.resolve("module.c"), ATOMIC_MOVE, REPLACE_EXISTING)
+            }
+        }))
+        fixture()
+        assertIs<AgentSessionInspection.Resumable>(inspectPinned())
+    }
+
+    // Round 2, finding 4: the workspace bound is checked after the last filesystem operation.
+
+    @Test
+    fun `the workspace deadline is checked after the last member is read and revalidated`() {
+        fixture()
+        var expired = false
+        assertFailsWith<AgentSessionInspectionDeadlineException> {
+            inspectPinned(clock = { if (expired) 11_000_000_000L else 0L }, probe = { event ->
+                if (event == "${AgentSessionInspectionProbe.MEMBER_REVALIDATED}module.c") expired = true
+            })
+        }
     }
 
     // Blocker 3: a resumable journal needs a completed turn of its current session.

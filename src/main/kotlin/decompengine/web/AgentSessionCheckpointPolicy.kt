@@ -1,10 +1,12 @@
 package decompengine.web
 
 import decompengine.acp.LinuxDescriptor
+import decompengine.acp.LinuxFileKey
 import decompengine.acp.LinuxFilesystemSyscalls
 import decompengine.acp.LinuxSyscallException
 import decompengine.agent.AgentSessionInspection
 import decompengine.agent.AgentSessionInspectionDeadlineException
+import decompengine.agent.AgentSessionInspectionProbe
 import decompengine.agent.AgentSessionInspectionRefusal
 import decompengine.agent.AgentSessionInspector
 import decompengine.agent.AgentSessionJournalBinding
@@ -24,11 +26,17 @@ import java.io.IOException
  * remains the only path that quarantines.
  *
  * Traversal is descriptor-relative through [AgentSessionInspector], counts journals as it discovers them and polls
- * the deadline and cancellation throughout; both propagate rather than becoming a refusal. Verified means every
- * retained journal, filed under its own module and workflow identity, holds a cleanup-verified conversation with a
- * completed turn of its current session over an unchanged workspace, and was unchanged when rechecked. It is an upper bound, not a live resume: the agent adapter registers no continuation, so the service
- * still refuses resume as `RESUME_UNSUPPORTED`, and agent execution stays fenced by module-compilation
- * containment. Live ACP session resume is tracked by #2020.
+ * the deadline and cancellation throughout, including before every return; both propagate rather than becoming a
+ * refusal. Verified means every retained journal, filed under its own module and workflow identity, holds a
+ * cleanup-verified conversation with a completed turn of its current session over an unchanged workspace, was
+ * unchanged when rechecked, and was still the same record, with the same directory membership and no pending or
+ * quarantine marker, in one bounded final pass over all journals.
+ *
+ * Verified is an advisory, point-in-time result under the inspector's threat model (owner-private journals, a
+ * trusted owner publication protocol). It is an upper bound, not a live resume: the agent adapter registers no
+ * continuation, so the service still refuses resume as `RESUME_UNSUPPORTED`, and agent execution stays fenced by
+ * module-compilation containment. Live ACP session resume (#2020) must revalidate each journal under the owner's
+ * own lock before acting on this result.
  */
 internal class AgentSessionCheckpointPolicy(
     private val maximumJournals: Int = MAXIMUM_JOURNALS,
@@ -37,16 +45,25 @@ internal class AgentSessionCheckpointPolicy(
 ) : DurableWebWorkflowCheckpointPolicy {
     init { require(maximumJournals in 1..MAXIMUM_JOURNALS && deadlineNanos > 0) }
 
-    override fun inspect(request: DurableWebWorkflowCheckpointRequest): DurableWebWorkflowCheckpoint = inspect(request) {}
+    override fun inspect(request: DurableWebWorkflowCheckpointRequest): DurableWebWorkflowCheckpoint =
+        inspect(request, AgentSessionInspectionProbe.NONE)
 
-    /** [afterWorkspaceHashed] is the inspector's test seam, invoked once per journal. */
-    internal fun inspect(request: DurableWebWorkflowCheckpointRequest, afterWorkspaceHashed: () -> Unit): DurableWebWorkflowCheckpoint {
+    /** [probe] receives the inspector's test events plus [JOURNAL_INSPECTED], [FINAL_PASS] and [DIGESTED]. */
+    internal fun inspect(request: DurableWebWorkflowCheckpointRequest, probe: AgentSessionInspectionProbe): DurableWebWorkflowCheckpoint {
         val started = clock()
         // Interruption and the deadline propagate from every poll; the service records them as unverified.
         val checkActive = {
             if (Thread.currentThread().isInterrupted) throw InterruptedException("checkpoint inspection interrupted")
             if (clock() - started >= deadlineNanos) throw AgentSessionInspectionDeadlineException("checkpoint inspection exceeded its deadline")
         }
+        val result = evaluate(request, checkActive, probe)
+        // Every normal return, refusal or verified, is inside the elapsed bound.
+        checkActive()
+        return result
+    }
+
+    private fun evaluate(request: DurableWebWorkflowCheckpointRequest, checkActive: () -> Unit,
+        probe: AgentSessionInspectionProbe): DurableWebWorkflowCheckpoint {
         val reports = request.predecessorReportsDirectory.toAbsolutePath().normalize()
         LinuxFilesystemSyscalls.requireSupported(reports)
         val sourceTree = reports.resolve("source-tree")
@@ -62,6 +79,8 @@ internal class AgentSessionCheckpointPolicy(
             return refuse(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH)
         }
         val verified = mutableListOf<Pair<String, AgentSessionInspection.Resumable>>()
+        val membership = linkedMapOf<String, List<String>>()
+        val records = mutableMapOf<String, LinuxFileKey>()
         var worst: DurableWebWorkflowCheckpointRefusal? = null
         var discovered = 0
         try {
@@ -72,20 +91,30 @@ internal class AgentSessionCheckpointPolicy(
                         // Count journals as they are discovered: a listing never exceeds the remaining budget.
                         val workflows = digestNames(moduleDirectory, maximumJournals - discovered, checkActive)
                         discovered += workflows.size
+                        membership[module] = workflows
                         for (workflow in workflows) {
                             checkActive()
-                            val inspection = moduleDirectory.whileOpen { LinuxFilesystemSyscalls.openDirectoryAt(it, workflow) }.use { journal ->
-                                AgentSessionInspector.inspect(journal, roots, checkActive,
-                                    AgentSessionJournalBinding(workflow, module), afterWorkspaceHashed)
+                            val (inspection, record) = moduleDirectory.whileOpen { LinuxFilesystemSyscalls.openDirectoryAt(it, workflow) }.use { journal ->
+                                AgentSessionInspector.inspectRecord(journal, roots, checkActive,
+                                    AgentSessionJournalBinding(workflow, module), probe)
                             }
+                            probe.event("$JOURNAL_INSPECTED$module/$workflow")
                             val refusal = when (inspection) {
                                 is AgentSessionInspection.Refused -> refusalFor(inspection.reason)
-                                is AgentSessionInspection.Resumable -> { verified.add("$module/$workflow" to inspection); null }
+                                is AgentSessionInspection.Resumable -> {
+                                    verified.add("$module/$workflow" to inspection)
+                                    records["$module/$workflow"] = checkNotNull(record)
+                                    null
+                                }
                             }
                             if (refusal != null && (worst == null || PRECEDENCE.indexOf(refusal) < PRECEDENCE.indexOf(worst))) worst = refusal
                         }
                     }
                 }
+                worst?.let { return refuse(it) }
+                if (verified.isEmpty()) return refuse(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISSING)
+                probe.event(FINAL_PASS)
+                finalPassRefusal(sessions, membership, records, checkActive)?.let { return refuse(it) }
             }
         } catch (failure: InterruptedException) {
             throw failure
@@ -96,8 +125,6 @@ internal class AgentSessionCheckpointPolicy(
         } catch (_: IllegalArgumentException) {
             return refuse(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH)
         }
-        worst?.let { return refuse(it) }
-        if (verified.isEmpty()) return refuse(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISSING)
         checkActive()
         val identity = OracleJson.canonicalBytes(buildJsonObject {
             put("schema", "agent-session-checkpoint-v1")
@@ -108,7 +135,42 @@ internal class AgentSessionCheckpointPolicy(
                 }
             }))
         })
-        return DurableWebWorkflowCheckpoint.Verified(sha256(identity), WorkflowResumeRestoration.AGENT_SESSION)
+        val checkpoint = DurableWebWorkflowCheckpoint.Verified(sha256(identity), WorkflowResumeRestoration.AGENT_SESSION)
+        probe.event(DIGESTED)
+        return checkpoint
+    }
+
+    /**
+     * One bounded pass over every journal inspected: the same module and workflow membership, no pending or
+     * quarantine marker, and each record name still denoting the inode that verified. It cannot make the result
+     * more than point-in-time; it only refuses a change made while another journal was being inspected.
+     */
+    private fun finalPassRefusal(sessions: LinuxDescriptor, membership: Map<String, List<String>>,
+        records: Map<String, LinuxFileKey>, checkActive: () -> Unit): DurableWebWorkflowCheckpointRefusal? {
+        val mismatch = DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH
+        if (digestNames(sessions, maximumJournals, checkActive) != membership.keys.sorted()) return mismatch
+        for ((module, workflows) in membership) {
+            checkActive()
+            val refusal = sessions.whileOpen { LinuxFilesystemSyscalls.openDirectoryAt(it, module) }.use { moduleDirectory ->
+                if (digestNames(moduleDirectory, maximumJournals, checkActive) != workflows) return@use mismatch
+                for (workflow in workflows) {
+                    checkActive()
+                    val refusal = moduleDirectory.whileOpen { LinuxFilesystemSyscalls.openDirectoryAt(it, workflow) }.use { journal ->
+                        when {
+                            AgentSessionInspector.pendingPublication(journal) -> mismatch
+                            AgentSessionInspector.namedKey(journal, "quarantine.json") != null ->
+                                DurableWebWorkflowCheckpointRefusal.SESSION_QUARANTINED
+                            AgentSessionInspector.namedKey(journal, "session.json") != records["$module/$workflow"] -> mismatch
+                            else -> null
+                        }
+                    }
+                    if (refusal != null) return@use refusal
+                }
+                null
+            }
+            if (refusal != null) return refusal
+        }
+        return null
     }
 
     /** Sorted names of a pinned directory, refused above [budget] entries or when any is not a digest. */
@@ -123,6 +185,10 @@ internal class AgentSessionCheckpointPolicy(
 
     companion object {
         const val MAXIMUM_JOURNALS = 256
+        /** Probe events: suffixed with `<module>/<workflow>`, then one each after the final pass begins and the digest. */
+        const val JOURNAL_INSPECTED = "journal-inspected:"
+        const val FINAL_PASS = "final-pass"
+        const val DIGESTED = "digested"
         const val DEADLINE_NANOS = 30_000_000_000L
         private val DIGEST = Regex("[0-9a-f]{64}")
 

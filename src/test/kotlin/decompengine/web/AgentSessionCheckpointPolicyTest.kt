@@ -3,10 +3,12 @@ package decompengine.web
 import decompengine.agent.AgentSessionJournalFixtures
 import decompengine.agent.AgentSessionJournalFixtures.completedState
 import decompengine.agent.AgentSessionJournalFixtures.privateFile
+import decompengine.agent.AgentSessionJournalFixtures.publish
 import decompengine.agent.AgentSessionJournalFixtures.sha
 import decompengine.agent.AgentSessionJournalFixtures.tree
 import decompengine.agent.AgentSessionJournalFixtures.write
 import decompengine.agent.AgentSessionInspectionDeadlineException
+import decompengine.agent.AgentSessionInspectionProbe
 import decompengine.jobs.Job
 import decompengine.jobs.WorkflowAttempt
 import decompengine.jobs.WorkflowKind
@@ -180,13 +182,62 @@ class AgentSessionCheckpointPolicyTest {
         val changing = module("module-b")
         module("module-a")
         var changed = false
-        val outcome = AgentSessionCheckpointPolicy().inspect(request()) {
-            if (!changed) {
+        val outcome = AgentSessionCheckpointPolicy().inspect(request()) { event ->
+            if (event == AgentSessionInspectionProbe.WORKSPACE_HASHED && !changed) {
                 changed = true
                 privateFile(changing.resolve("session.json.pending"), "partial".toByteArray())
             }
         }
         assertEquals(DurableWebWorkflowCheckpoint.Refused(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH), outcome)
+    }
+
+    @Test
+    fun `a journal changed while another is inspected is refused by the final pass`() {
+        // Modules are inspected in digest order; change the first while the second's member is being hashed.
+        val (first, second) = listOf("module-a", "module-b").sortedBy { sha(it) }
+        val changes = listOf<Pair<(Path) -> Unit, DurableWebWorkflowCheckpointRefusal>>(
+            { journal: Path -> publish(journal, completedState(first, mapOf("$first.c" to sha("/* $first */\n")))) } to
+                DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH,
+            { journal: Path -> privateFile(journal.resolve("quarantine.json"), "{}".toByteArray()) } to
+                DurableWebWorkflowCheckpointRefusal.SESSION_QUARANTINED,
+            { journal: Path -> privateFile(journal.resolve("session.json.pending"), "partial".toByteArray()) } to
+                DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH,
+            { journal: Path -> Files.createDirectories(journal.parent.resolve(sha("late-workflow"))); Unit } to
+                DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH,
+            { _: Path -> Files.createDirectories(sessions.resolve(sha("late-module"))); Unit } to
+                DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH,
+        )
+        for ((change, expected) in changes) {
+            temporary.resolve("reports").toFile().deleteRecursively()
+            val journal = module(first); module(second)
+            val outcome = AgentSessionCheckpointPolicy().inspect(request()) { event ->
+                if (event == "${AgentSessionInspectionProbe.MEMBER_PINNED}$second.c") change(journal)
+            }
+            assertEquals(DurableWebWorkflowCheckpoint.Refused(expected), outcome)
+        }
+        temporary.resolve("reports").toFile().deleteRecursively()
+        module(first); module(second)
+        assertIs<DurableWebWorkflowCheckpoint.Verified>(AgentSessionCheckpointPolicy().inspect(request()) {})
+    }
+
+    @Test
+    fun `the deadline is checked before refusal and verified returns, after the last operation`() {
+        var expired = false
+        val policy = AgentSessionCheckpointPolicy(deadlineNanos = 1_000, clock = { if (expired) 10_000L else 0L })
+        module("module-a")
+        Files.writeString(sourceTree.resolve("module-a.c"), "unexplained edit\n")
+        assertEquals(DurableWebWorkflowCheckpoint.Refused(DurableWebWorkflowCheckpointRefusal.WORKSPACE_UNVERIFIED),
+            policy.inspect(request()) {})
+        assertFailsWith<AgentSessionInspectionDeadlineException> {
+            policy.inspect(request()) { event -> if (event.startsWith(AgentSessionCheckpointPolicy.JOURNAL_INSPECTED)) expired = true }
+        }
+        expired = false
+        temporary.resolve("reports").toFile().deleteRecursively()
+        module("module-a")
+        assertIs<DurableWebWorkflowCheckpoint.Verified>(policy.inspect(request()) {})
+        assertFailsWith<AgentSessionInspectionDeadlineException> {
+            policy.inspect(request()) { event -> if (event == AgentSessionCheckpointPolicy.DIGESTED) expired = true }
+        }
     }
 
     @Test

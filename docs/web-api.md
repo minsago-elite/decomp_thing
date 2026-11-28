@@ -498,7 +498,19 @@ workspace that differs from the durable hashes to `WORKSPACE_UNVERIFIED`, a tamp
 or misfiled journal to `CHECKPOINT_MISMATCH`, no completed conversation to
 `CHECKPOINT_MISSING`, and completed, cleanup-verified journals to a verified
 `agent-session` checkpoint. That checkpoint is an upper bound and is covered only by
-fixture journals. Agent execution also stays fenced by module-compilation
+fixture journals. Inspection reads descriptor-relative: ancestors are opened without
+following links, entries are pinned and their type, permissions, link count and
+lock inode are checked before any readable open, and each name is revalidated after
+its read. A final bounded pass rechecks every journal's record, markers and directory
+membership before `Verified` is returned. Its threat model: inspection is an advisory,
+point-in-time, read-only check. The journal directory is private to its owner (same
+uid), and the owner's publication protocol is trusted. A hostile same-uid process that
+renames entries inside the owner's journal is out of scope, because it could already
+rewrite anything there; for example, renaming the lock inode over `session.json`
+between the alias check and the read could release the owner's lock, and the owner
+protocol never does that. A verified result authorizes nothing by itself: any future
+live resume ([#2020](https://github.com/minsago-elite/decomp_thing/issues/2020), B2)
+must revalidate the journal under the owner's own lock before acting on it. Agent execution also stays fenced by module-compilation
 containment. Live agent-session resume is pending B2 in
 [#2020](https://github.com/minsago-elite/decomp_thing/issues/2020). An explicit retry starts a
 fresh linked attempt with the predecessor's own option and recorded (possibly

@@ -11,6 +11,7 @@ import kotlinx.serialization.json.put
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import kotlin.io.path.isRegularFile
@@ -85,6 +86,13 @@ internal object AgentSessionJournalFixtures {
         privateFile(directory.resolve("session.lock"), ByteArray(0))
         privateFile(directory.resolve("session.json"), encode(state))
         return directory
+    }
+
+    /** The owner's publication shape: a new private inode renamed over the record. */
+    fun publish(directory: Path, state: JsonObject) {
+        val pending = directory.resolve("publish.tmp")
+        privateFile(pending, encode(state))
+        Files.move(pending, directory.resolve("session.json"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     }
 
     fun privateFile(path: Path, bytes: ByteArray) {
