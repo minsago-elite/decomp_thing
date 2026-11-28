@@ -10,6 +10,7 @@ import { usePrivateTransport } from '../session/PrivateTransport';
 import { ActivityRow } from './ActivityRow';
 import { ActivityStages } from './ActivityStages';
 import { useIdentityDigests } from './activityCorrelation';
+import { turnCompletions } from './turnCorrelation';
 import { activityWindowCapacity, activityWindowLocation, activityWindowPageLimit, activityWindowSearch,
   appendActivityWindowPage, invalidActivityWindow, type ActivityNavigation, type ActivityWindow } from './activityNavigation';
 
@@ -73,6 +74,7 @@ export function ActivityHistory({ jobId, runId, basePath, navigation, window, on
   }, [binding, client, jobId, runId, retry]);
   const path = runViewPath(basePath, jobId, runId, 'activity');
   const identities = useIdentityDigests(state.snapshot?.run ?? null);
+  const completions = useMemo(() => turnCompletions(state.rows), [state.rows]);
   return <section aria-labelledby="activity-history-title" aria-busy={state.loading}>
     <h2 id="activity-history-title">{copy.title}</h2>
     <p>{copy.boundary}</p>
@@ -87,7 +89,7 @@ export function ActivityHistory({ jobId, runId, basePath, navigation, window, on
     {state.rows.length > 0 && <ActivityStages run={state.snapshot?.run ?? null} events={state.rows} />}
     <ol aria-label={copy.observations}>
       {state.rows.map(event => <ActivityRow key={event.cursor!} event={event} basePath={basePath}
-        selected={window.event === event.cursor} identities={identities}
+        selected={window.event === event.cursor} identities={identities} completions={completions}
         inspectionHref={`${path}${activityWindowSearch({ ...window, event: event.cursor })}`} />)}
     </ol>
   </section>;

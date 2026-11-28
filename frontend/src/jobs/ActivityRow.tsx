@@ -9,6 +9,7 @@ import { runPath, sourceDirectoryPath } from '../app/paths';
 import { additionalProgressReferences } from './progressReferences';
 import { activityCorrelationCopy as correlationCopy } from '../copy/activityCorrelation';
 import { correlate, type IdentityDigests, type KnownIdentityKind } from './activityCorrelation';
+import { turnCorrelation, type TurnCompletions, type TurnCorrelationState } from './turnCorrelation';
 
 export type ActivityGroup = 'stages' | 'messages' | 'plans' | 'tools' | 'usage' | 'other';
 export function activityGroup(event: WebEvent): ActivityGroup {
@@ -67,6 +68,32 @@ function Reference({ kind, digest, identities, event, basePath, onSelectTask }: 
   </dd>;
 }
 
+function turnStatus(correlation: TurnCorrelationState) {
+  const turn = correlationCopy.turn;
+  switch (correlation.state) {
+    case 'not-yet-known': return turn.notYetKnown;
+    case 'known-at-completion': return displayMessage(turn.knownAtCompletion, { digest: <code>{correlation.digest}</code> });
+    case 'awaiting-completion': return displayMessage(turn.awaitingCompletion, { digest: <code>{correlation.digest}</code> });
+    case 'confirmed': return displayMessage(turn.confirmed, { digest: <code>{correlation.digest}</code> });
+    case 'completion': return displayMessage(turn.completion, { digest: <code>{correlation.digest}</code> });
+    case 'recorded': return displayMessage(turn.recorded, { digest: <code>{correlation.digest}</code> });
+    case 'mismatch': return correlation.digest === null ? turn.mismatchUnrecorded
+      : displayMessage(turn.mismatch, { digest: <code>{correlation.digest}</code> });
+  }
+}
+
+/** Session and revision correlation resolved through the row's turn; always visible on task rows. */
+function TurnCorrelationSummary({ event, completions }: { event: WebEvent; completions: TurnCompletions }) {
+  const correlation = turnCorrelation(event, completions);
+  if (!correlation) return null;
+  return <>
+    <p data-correlation="session" data-state={correlation.session.state}>{displayMessage(correlationCopy.turn.session, { status: turnStatus(correlation.session) })}</p>
+    <p data-correlation="revision" data-state={correlation.revision.state}>{displayMessage(correlationCopy.turn.revision, { status: turnStatus(correlation.revision) })}</p>
+  </>;
+}
+
+const noCompletions: TurnCompletions = new Map();
+
 function RecordedPermission({ decision }: { decision: keyof typeof copy.permissionDecisions | undefined }) {
   return <div role="group" aria-label={copy.permissionRecorded}>
     <dl class="job-facts">
@@ -77,9 +104,11 @@ function RecordedPermission({ decision }: { decision: keyof typeof copy.permissi
   </div>;
 }
 
-export function ActivityRow({ event, basePath, selected = false, inspectionHref, identities = null, onSelectTask }: {
+export function ActivityRow({ event, basePath, selected = false, inspectionHref, identities = null, onSelectTask, completions = noCompletions }: {
   event: WebEvent; basePath: string; selected?: boolean; inspectionHref?: string;
   identities?: IdentityDigests | null; onSelectTask?: (digest: string) => void;
+  /** Completion rows of the loaded page, used to confirm or contradict this row's correlation. */
+  completions?: TurnCompletions;
 }) {
   const [referencesOpen, setReferencesOpen] = useState(false);
   // Correlation rows materialize only while open, so a full page stays inexpensive to render.
@@ -96,6 +125,7 @@ export function ActivityRow({ event, basePath, selected = false, inspectionHref,
       {event.payload.observationKind === 'permission' && <RecordedPermission decision={event.payload.fields.decision} />}
       {event.payload.fields.status && <p>{displayMessage(copy.observedStatus, { status: event.payload.fields.status })}</p>}
       <p>{displayMessage(copy.writer, { writer: event.payload.writerId })}</p>
+      <TurnCorrelationSummary event={event} completions={completions} />
       {event.payload.observationKind === 'plan' && <p>{displayMessage(copy.planEntries, { count: event.payload.fields.entryCount ?? copy.notRecorded, truncated: event.payload.fields.entriesTruncated ? copy.truncatedPlan : '' })}</p>}
       <p>{displayMessage(copy.omitted, { count: event.payload.omittedFieldCount, sequenceGap: event.payload.fields.sourceSequenceGap ? copy.sequenceGap : '', textOmitted: event.payload.fields.textOmitted ? copy.textOmitted : '', trackingExhausted: event.payload.fields.messageTrackingExhausted ? copy.trackingExhausted : '' })}</p>
       <ObservedUsage observation={event.payload} occurredAt={event.occurredAt} sequence={event.sequence} />
@@ -107,6 +137,8 @@ export function ActivityRow({ event, basePath, selected = false, inspectionHref,
           <dt>{copy.taskDigest}</dt><Reference kind="task" digest={event.payload.fields.taskIdSha256} identities={identities} event={event} basePath={basePath} onSelectTask={onSelectTask} />
           <dt>{copy.sessionDigest}</dt><Reference kind="session" digest={event.payload.fields.sessionIdSha256} identities={identities} event={event} basePath={basePath} onSelectTask={onSelectTask} />
           <dt>{copy.revisionDigest}</dt><Reference kind="revision" digest={event.payload.fields.revisionIdSha256} identities={identities} event={event} basePath={basePath} onSelectTask={onSelectTask} />
+          <dt>{correlationCopy.baselineRevision}</dt><dd><code>{event.payload.fields.baselineRevisionIdSha256 ?? copy.notRecorded}</code></dd>
+          <dt>{correlationCopy.provisionalParentRevision}</dt><dd><code>{event.payload.fields.provisionalParentRevisionIdSha256 ?? copy.notRecorded}</code></dd>
           <dt>{copy.workflowRunDigest}</dt><Reference kind="workflow" digest={event.payload.fields.workflowRunIdSha256} identities={identities} event={event} basePath={basePath} onSelectTask={onSelectTask} />
           <dt>{copy.turn}</dt><dd><code>{event.payload.fields.turnId ?? copy.notRecorded}</code></dd>
           <dt>{copy.requestDigest}</dt><dd><code>{event.payload.fields.requestSha256 ?? copy.notRecorded}</code></dd>
@@ -128,6 +160,10 @@ export function ActivityRow({ event, basePath, selected = false, inspectionHref,
     </> : event.type === 'run.state' ? <>
       <p>{displayMessage(copy.recordedRunState, { state: event.payload.state })}</p>
       <p>{displayMessage(copy.recordedRunAcceptance, { acceptance: event.payload.acceptance })}</p>
-    </> : <p>{displayMessage(copy.otherObservation, { type: event.type })}</p>}
+      <TurnCorrelationSummary event={event} completions={completions} />
+    </> : <>
+      <p>{displayMessage(copy.otherObservation, { type: event.type })}</p>
+      <TurnCorrelationSummary event={event} completions={completions} />
+    </>}
   </li>;
 }

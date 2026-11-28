@@ -169,8 +169,9 @@ it('links the exact attempt and exposes digest-only correlation without inventin
   const link = await screen.findByRole('link', { name: `Attempt ${snapshot.data.run.runId}` });
   expect(link.getAttribute('href')).toBe(`/nested/jobs/${snapshot.data.run.jobId}/runs/${snapshot.data.run.runId}`);
   fireEvent.click(screen.getByText('Correlation details for sequence 9007199254740993'));
-  expect(await screen.findByText('e'.repeat(64))).toBeTruthy();
-  expect(screen.getByText('f'.repeat(64))).toBeTruthy();
+  // The session digest is also on the always-visible session line; wait for the disclosure itself.
+  expect(await screen.findByText('f'.repeat(64))).toBeTruthy();
+  expect(screen.getByText('e'.repeat(64), { selector: 'dd > code' })).toBeTruthy();
   expect(screen.getByText('b'.repeat(64))).toBeTruthy();
   expect(screen.getByText('d'.repeat(64))).toBeTruthy();
   expect(screen.getByText('turn_fixture_1')).toBeTruthy();
