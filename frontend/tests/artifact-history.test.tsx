@@ -229,3 +229,20 @@ it('parses only the closed catalog keys and preserves other attempt query state'
   expect(artifactRouteSearch('', { scope: 'revision', cursor: null })).toBe('?artifacts=revision');
   expect(() => artifactRouteSearch('', { scope: 'run', cursor: '../x' })).toThrow();
 });
+
+it('treats an over-long address without catalog keys as absent, and explains one that carries them', async () => {
+  const auth = await session();
+  history.replaceState(null, '', `${overview}?x=${'y'.repeat(4100)}`);
+  try {
+    const view = render(<App basePath="/nested" session={auth} />);
+    expect(await screen.findByRole('button', { name: 'List retained artifacts' })).toBeTruthy();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(screen.queryByRole('alert')).toBeNull();
+    view.unmount();
+    history.replaceState(null, '', `${overview}?artifacts=run&x=${'y'.repeat(4100)}`);
+    render(<App basePath="/nested" session={auth} />);
+    expect(await screen.findByText(/The address is too long to also save the artifact list/u)).toBeTruthy();
+    expect(screen.queryByText(/invalid or no longer applies/u)).toBeNull();
+    expect(artifactReads()).toEqual([]);
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);

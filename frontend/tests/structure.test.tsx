@@ -425,3 +425,79 @@ it('uses identical count units for non-BMP structure preview text and its advert
     await screen.findByText(expected);
   } finally { auth.dispose(); }
 });
+
+it('restores the function filters, sort and page cursor through Back, Forward and reload with the form in step', async () => {
+  const auth = await session();
+  const filtered = { ...inventory, matchedFunctions: 5 };
+  const last = { ...inventory, items: inventory.items.slice(0, 2), page: { ...inventory.page, nextCursor: null } };
+  transport.get.mockImplementation((_kind, path) => Promise.resolve({ data: path.includes('cursor=') ? last : path.includes('search=help') ? filtered : inventory }));
+  history.replaceState(null, '', `${revision}/functions`);
+  const filters = '?sort=name&search=help&evidence=unresolved';
+  const traverse = async (direction: 'back' | 'forward', search: string) => {
+    await act(() => { if (direction === 'back') history.back(); else history.forward(); });
+    await waitFor(() => expect(location.search).toBe(search));
+  };
+  const form = () => ({ search: (screen.getByRole('searchbox', { name: copy.search }) as HTMLInputElement).value,
+    evidence: (screen.getByRole('combobox', { name: copy.evidenceFilter }) as HTMLSelectElement).value,
+    sort: (screen.getByRole('combobox', { name: copy.sort }) as HTMLSelectElement).value });
+  try {
+    const view = render(<App basePath="/nested" session={auth} />);
+    await screen.findByText('Showing 1–3 of 5 matching functions (5 recorded).');
+    const initial = form();
+    fireEvent.input(screen.getByRole('searchbox', { name: copy.search }), { target: { value: 'help' } });
+    fireEvent.change(screen.getByRole('combobox', { name: copy.evidenceFilter }), { target: { value: 'unresolved' } });
+    fireEvent.change(screen.getByRole('combobox', { name: copy.sort }), { target: { value: 'name' } });
+    fireEvent.click(screen.getByRole('button', { name: copy.apply }));
+    await waitFor(() => expect(location.search).toBe(filters));
+    fireEvent.click(await screen.findByRole('button', { name: copy.next }));
+    const paged = `${filters}&cursor=${inventory.page.nextCursor}`;
+    await waitFor(() => expect(location.search).toBe(paged));
+    await screen.findByText('Showing 4–5 of 5 matching functions (5 recorded).');
+
+    await traverse('back', filters);
+    await screen.findByText('Showing 1–3 of 5 matching functions (5 recorded).');
+    expect(form()).toEqual({ search: 'help', evidence: 'unresolved', sort: 'name' });
+    await traverse('back', '');
+    await waitFor(() => expect(form()).toEqual(initial));
+    await traverse('forward', filters);
+    await waitFor(() => expect(form()).toEqual({ search: 'help', evidence: 'unresolved', sort: 'name' }));
+    await traverse('forward', paged);
+    await screen.findByText('Showing 4–5 of 5 matching functions (5 recorded).');
+    view.unmount(); transport.get.mockClear();
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText('Showing 4–5 of 5 matching functions (5 recorded).');
+    expect(form()).toEqual({ search: 'help', evidence: 'unresolved', sort: 'name' });
+    expect(transport.get).toHaveBeenCalledWith('functionInventory',
+      `${api}/functions?sort=name&search=help&evidence=unresolved&cursor=${inventory.page.nextCursor}&limit=100`, expect.anything());
+  } finally { auth.dispose(); }
+}, 15000);
+
+it('restores the module detail owned-kind selection through Back, Forward and reload', async () => {
+  const auth = await session();
+  const detail = fixture<ModuleDetail>('module-detail');
+  transport.get.mockImplementation((_kind, path) => {
+    const kind = new URL(path, 'https://structure.invalid').searchParams.get('kind') ?? 'functions';
+    return Promise.resolve({ data: { ...detail, owned: { ...detail.owned, kind } } });
+  });
+  const module = `${revision}/modules/extra`;
+  history.replaceState(null, '', module);
+  const shown = (kind: 'functions' | 'globals') => screen.findByRole('table', { name: copy.ownedKinds[kind] });
+  const traverse = async (direction: 'back' | 'forward', search: string) => {
+    await act(() => { if (direction === 'back') history.back(); else history.forward(); });
+    await waitFor(() => expect(location.search).toBe(search));
+  };
+  try {
+    const view = render(<App basePath="/nested" session={auth} />);
+    await shown('functions');
+    fireEvent.click(screen.getByRole('link', { name: copy.ownedKinds.globals }));
+    await waitFor(() => expect(location.search).toBe('?kind=globals'));
+    await shown('globals');
+    expect(screen.getByRole('link', { name: copy.ownedKinds.globals }).getAttribute('aria-current')).toBe('page');
+    await traverse('back', ''); await shown('functions');
+    await traverse('forward', '?kind=globals'); await shown('globals');
+    view.unmount(); transport.get.mockClear();
+    render(<App basePath="/nested" session={auth} />);
+    await shown('globals');
+    expect(transport.get.mock.calls.every(([, path]) => path.includes('kind=globals'))).toBe(true);
+  } finally { auth.dispose(); }
+}, 15000);

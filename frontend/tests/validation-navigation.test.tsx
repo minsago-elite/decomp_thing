@@ -1,16 +1,21 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { useEffect, useState } from 'preact/hooks';
 import { beforeEach, expect, it, vi } from 'vitest';
 import type * as ClientModule from '../src/api/client';
-import type { ResponseOf } from '../src/api/generated';
+import type { Bootstrap, ResponseOf, Run } from '../src/api/generated';
+import { App } from '../src/app/App';
+import { createBrowserSession } from '../src/session/session';
 import { RecordedValidationEvidence } from '../src/jobs/RecordedValidationEvidence';
 import { validationLocation, validationObservationLocation, validationRouteLocation, validationRouteSearch, validationSearch } from '../src/jobs/validationNavigation';
 import type { ValidationLocation } from '../src/jobs/validationNavigation';
 
 const transport = vi.hoisted(() => ({ get: vi.fn<(kind: string, path: string, options: { signal: AbortSignal }) => Promise<unknown>>() }));
 vi.mock('../src/api/client', async load => ({ ...await load<typeof ClientModule>(), createApiClient: () => transport }));
+// The routed controls mount the whole attempt Evidence view; its other panels are inert here.
+vi.mock('../src/jobs/ExplorationEvidence', () => ({ ExplorationEvidence: () => null }));
+vi.mock('../src/jobs/ArtifactCatalog', () => ({ ArtifactCatalog: () => null }));
 // Authored metadata and a virtual DOM/history only; no session, server, provider or validation process.
 const fixture = <T,>(name: string) => JSON.parse(readFileSync(resolve(process.cwd(), `../contracts/web/v1/fixtures/${name}.json`), 'utf8')) as T;
 const historyFixture = () => fixture<ResponseOf<'validationHistory'>>('validation-history');
@@ -207,3 +212,89 @@ it('aborts a superseded URI read and refuses its late report without rewriting t
   expect(location.pathname).toBe('/nested/runtime');
   expect(location.search).toBe('');
 });
+
+// Routed controls: the real attempt Evidence route, its router and jsdom history; Back, Forward and a remount for reload.
+async function routedSession() {
+  const bootstrap = fixture<{ data: Bootstrap }>('bootstrap').data;
+  const value = createBrowserSession({
+    bootstrap: () => Promise.resolve({ ...bootstrap, basePath: '/nested/', sessionExpiresAt: new Date(Date.now() + 60000).toISOString() }),
+    exchange: vi.fn(), logout: () => Promise.resolve(),
+  }, '/nested');
+  await value.initialize({ kind: 'absent' });
+  return value;
+}
+function respondRouted() {
+  respond();
+  const metadata = transport.get.getMockImplementation()!;
+  const attempt = { ...fixture<{ data: Run }>('run-completed-unaccepted').data, jobId, runId };
+  transport.get.mockImplementation((kind, path, options) => kind === 'run' ? Promise.resolve({ data: attempt }) : metadata(kind, path, options));
+}
+const validationReads = () => transport.get.mock.calls.filter(([kind]) => kind !== 'run').length;
+async function traverse(direction: 'back' | 'forward', search: string) {
+  await act(() => { if (direction === 'back') history.back(); else history.forward(); });
+  await waitFor(() => expect(`${location.pathname}${location.search}`).toBe(pathname + search));
+}
+
+it('restores the routed validation selection, comparison window and case page through Back, Forward and reload', async () => {
+  respondRouted(); const auth = await routedSession();
+  const first = validationSearch({ ...saved('after', 2), baseline: selected('before'), comparisonPage: 2 });
+  install(first);
+  try {
+    const view = render(<App basePath="/nested" session={auth} />);
+    const rows = async (count: number) => waitFor(() => expect(screen.getByRole('table', { name: 'Complete-corpus mismatch changes' })
+      .querySelectorAll('tbody tr')).toHaveLength(count));
+    await rows(7); expect(screen.getByText('case_21')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Previous comparison window' }));
+    await rows(60);
+    const second = location.search;
+    expect(validationLocation(second)?.comparisonPage).toBe(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Next validation cases' }));
+    await screen.findByText('case_41');
+    const third = location.search;
+    expect(validationLocation(third)?.selected?.casePage).toBe(3);
+
+    await traverse('back', second); await rows(60); expect(await screen.findByText('case_21')).toBeTruthy();
+    await traverse('back', first); await rows(7);
+    await traverse('forward', second); await rows(60);
+    await traverse('forward', third); expect(await screen.findByText('case_41')).toBeTruthy();
+    view.unmount(); transport.get.mockClear();
+    render(<App basePath="/nested" session={auth} />);
+    expect(await screen.findByText('case_41')).toBeTruthy();
+    expect(location.search).toBe(third);
+    expect(validationReads()).toBeGreaterThan(0);
+    for (const [kind, path] of transport.get.mock.calls) if (kind !== 'run') expect(path).toContain(`historyGraph=${valueGraph()}`);
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it('treats an over-long routed address without validation keys as absent, and explains one that carries them', async () => {
+  respondRouted(); const auth = await routedSession();
+  install(`?x=${'y'.repeat(4100)}`);
+  try {
+    const view = render(<App basePath="/nested" session={auth} />);
+    expect(await screen.findByRole('button', { name: 'Read validation evidence' })).toBeTruthy();
+    // Let the restoration effect run before asserting that it reported nothing.
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(screen.queryByRole('alert')).toBeNull();
+    view.unmount();
+    install(`${validationSearch(saved())}&x=${'y'.repeat(4100)}`);
+    render(<App basePath="/nested" session={auth} />);
+    expect(await screen.findByText(/longer than 4,096 characters, so the validation selection saved in it is not read/u)).toBeTruthy();
+    expect(screen.queryByText(/selection is invalid/u)).toBeNull();
+    expect(validationReads()).toBe(0);
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it('keeps the address and explains when a validation selection has no room in it', async () => {
+  respondRouted(); const auth = await routedSession();
+  const crowded = `?x=${'y'.repeat(4047)}`;
+  install(crowded);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const entries = history.length;
+    fireEvent.click(await screen.findByRole('button', { name: 'Read validation evidence' }));
+    expect(await screen.findByText('The address is too long to also save this validation selection, so it was not saved. Clear other selections saved in the address, then select it again.')).toBeTruthy();
+    expect(location.search).toBe(crowded);
+    expect(history.length).toBe(entries);
+    expect(screen.queryByText(/could not be read/u)).toBeNull();
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
