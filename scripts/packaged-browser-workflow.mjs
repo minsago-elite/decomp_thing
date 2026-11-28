@@ -259,6 +259,9 @@ async function verifyAndDownloadArchive(context, target, jobId, runId, expectedS
   await evaluate(target, `${button('Show source archive status')}.click()`);
   await ready(target, `!!${button('Verify archive integrity')}`, 'source archive verification control');
   await evaluate(target, `${button('Verify archive integrity')}.click()`);
+  const archiveState = `document.querySelector('[data-archive-state]')?.dataset.archiveState`;
+  const terminal = await ready(target, `['verified', 'failed'].includes(${archiveState}) && ${archiveState}`, 'terminal source archive verification');
+  assert.equal(terminal, 'verified', await evaluate(target, `document.querySelector('[data-archive-state]')?.innerText`));
   const text = 'Download the verified source archive (ZIP)';
   await ready(target, `document.querySelector('[data-archive-state="verified"]') &&
     [...document.querySelectorAll('.source-archive a[download]')].some(link => link.textContent === ${JSON.stringify(text)})`,

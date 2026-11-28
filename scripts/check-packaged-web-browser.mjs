@@ -503,6 +503,11 @@ async function prepareArchive(archivePath) {
   await fs.mkdir(working);
   const tmp = join(working, 'tmp');
   await fs.mkdir(tmp);
+  // The archive verifier normalizes extracted paths and needs an absolute JVM temporary root.
+  // Use a Java argument file so the launcher can consume paths containing spaces.
+  const javaTmp = tmp.replaceAll('\\', '\\\\').replaceAll('"', '\\"')
+    .replaceAll('\n', '\\n').replaceAll('\r', '\\r').replaceAll('\t', '\\t').replaceAll('\f', '\\f');
+  await fs.writeFile(join(working, 'java-options'), `-XX:-UsePerfData\n"-Djava.io.tmpdir=${javaTmp}"\n`, { flag: 'wx' });
   // Git scale is the one packaged mode that exercises the server's real Git
   // import capability. Keep it unavailable to every other mode, but expose
   // the host executable through the same owned, Node-free launcher PATH.
@@ -513,8 +518,7 @@ async function prepareArchive(archivePath) {
   }
   // Gradle uses xargs with its default external echo command while parsing JVM options.
   await fs.symlink('/usr/bin/echo', join(bins, 'echo'));
-  const environment = { PATH: bins, JAVA_HOME: javaHome, LANG: 'C.UTF-8', TMPDIR: tmp,
-    JDK_JAVA_OPTIONS: '-XX:-UsePerfData -Djava.io.tmpdir=tmp' };
+  const environment = { PATH: bins, JAVA_HOME: javaHome, LANG: 'C.UTF-8', TMPDIR: tmp, JDK_JAVA_OPTIONS: '@java-options' };
   let fixture = null;
   if (values.mode === 'workflow') {
     // The fake engine's production build step compiles a fixed generated C tree; Node remains absent.
