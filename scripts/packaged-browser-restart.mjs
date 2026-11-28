@@ -610,10 +610,10 @@ export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluat
   evidence.backgroundTab = { hiddenRequests: 0, hiddenNoticeShown: true, foregroundReadsDuringObservation: progressReads(peer) - peerReadsBefore,
     openStreamsBeforeBackground: streamsBeforeBackground.length, allPreviousStreamsClosed: streamsBeforeBackground.every(id => old.eventStreams.get(id)?.open === false) };
 
+  const streamsBefore = old.streams;
   await cdp.call('Target.closeTarget', { targetId: peer.targetId });
   await cdp.call('Page.bringToFront', {}, old.sessionId);
   await ready(old, `document.visibilityState === 'visible' && document.body.innerText.includes('Following retained activity.')`, 'survivor resumes');
-  const streamsBefore = old.streams;
   const deadline = Date.now() + 10000;
   while (old.streams <= streamsBefore && Date.now() < deadline) await delay(50);
   assert.ok(old.streams > streamsBefore, 'Survivor did not reopen its activity stream');
