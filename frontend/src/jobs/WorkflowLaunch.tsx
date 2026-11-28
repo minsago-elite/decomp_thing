@@ -11,6 +11,8 @@ import { restoreSettledFocus, useDepartingFocus } from '../shared/departingFocus
 import { isDeletedJob } from '../shared/retainMetadata';
 import { message, textMessage } from '../shared/messages';
 import { launchStartable } from './capabilityFacts';
+import { StartCheck, startOption, startRefused } from './startControls';
+import type { StartControlsView } from './startControls';
 
 type LaunchOption = Capability & { launch: Launch; limits: ExecutionLimits };
 type LimitKey = keyof ExecutionLimits;
@@ -146,8 +148,13 @@ function OptionFacts({ option }: { option: LaunchOption }) {
  * report; the server revalidates all of them. One intent keeps one idempotency key, so a resend
  * after a lost answer replays rather than starting twice.
  */
-export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onStarted, onDeleted }: {
+export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onStarted, onDeleted, startControls }: {
   job: Job; runtime: RuntimeSnapshot; basePath: string; session: Pick<BrowserSession, 'csrf'>;
+  /**
+   * The server's start checks for this job version (#503). When read, an option they refuse is not offered and
+   * only revisions they admit are listed; otherwise options follow their reported state and the server decides.
+   */
+  startControls?: StartControlsView;
   onRefresh: () => void; onStarted: (path: string) => void;
   /** A confirmed RESOURCE_GONE tombstone ends the job view (#512); any other failure stays with this form. */
   onDeleted?: (failure: unknown) => void;
@@ -155,7 +162,8 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   const { client } = usePrivateTransport(basePath);
   const options = useMemo(() => launchOptions(runtime), [runtime]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const selected = options.find(option => option.id === selectedId && launchStartable(option)) ?? null;
+  const offered = (option: LaunchOption) => launchStartable(option) && !startRefused(startControls, option.id);
+  const selected = options.find(option => option.id === selectedId && offered(option)) ?? null;
   const [limits, setLimits] = useState<Record<LimitKey, string> | null>(null);
   const [inputRevisionId, setInputRevisionId] = useState<string>('');
   const [pending, setPending] = useState(false);
@@ -164,7 +172,11 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   const [intent, setIntent] = useState<{ settings: string; key: string; body: WorkflowStart; version: string } | null>(null);
   const [startedPath, setStartedPath] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
-  const jobBusy = job.status === 'queued' || job.status === 'running';
+  // The server's ACTIVE_RUN guard when its checks were read; the job's reported status only without them.
+  const checks = startControls?.state === 'ready' && startControls.controls.options.length > 0 ? startControls.controls : null;
+  const jobBusy = checks ? checks.options.some(option => option.reasons.includes('ACTIVE_RUN'))
+    : job.status === 'queued' || job.status === 'running';
+  const admittedInputs = selected ? startOption(startControls, selected.id)?.inputRevisionIds : undefined;
   const { revisions, failed: revisionsFailed, retry: retryRevisions } = useRevisions(basePath, job, selected?.launch.input === 'recorded-required'
     || selected?.launch.input === 'accepted-optional', onDeleted);
   useEffect(() => () => { active.current?.abort(); active.current = null; }, []);
@@ -266,16 +278,18 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
         <legend>{copy.workflowOption}</legend>
         {options.map(option => {
           const id = `launch-${option.id}`;
-          const ready = launchStartable(option);
+          const reported = launchStartable(option);
+          const ready = offered(option);
           return <div class="launch-option" key={option.id}>
             <input type="radio" name="workflow-option" id={id} value={option.id} disabled={!ready}
               checked={selected?.id === option.id} aria-describedby={`${id}-facts`} onChange={() => { choose(option); }} />
             <label for={id}>{textMessage(copy.optionLabel, { workflow: workflowLabels[option.workflows[0]!], mode: modeLabels[option.launch.mode] })}</label>
             <div id={`${id}-facts`} class="launch-facts">
               <p>{message(copy.optionState, { state: <code>{option.state}</code> })}</p>
-              {ready && option.state !== 'supported' && <p>{copy.checkedAtStart}</p>}
-              {!ready && <p>{option.message ? textMessage(copy.optionUnavailable, { reason: option.message }) : copy.optionUnavailableWithoutReason}
+              {reported && option.state !== 'supported' && startControls?.state !== 'ready' && <p>{copy.checkedAtStart}</p>}
+              {!reported && <p>{option.message ? textMessage(copy.optionUnavailable, { reason: option.message }) : copy.optionUnavailableWithoutReason}
                 {option.reasonCode && <> <code>{option.reasonCode}</code></>}</p>}
+              {reported && startControls?.state === 'ready' && <StartCheck option={startOption(startControls, option.id)} />}
               <OptionFacts option={option} />
             </div>
           </div>;
@@ -299,7 +313,8 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
               aria-describedby={selected.launch.input === 'recorded-required' ? 'launch-input-help' : undefined}
               onChange={event => { setInputRevisionId(event.currentTarget.value); }}>
               {selected.launch.input === 'recorded-required' ? <option value="">{copy.chooseRevision}</option> : <option value="">{copy.inputUploaded}</option>}
-              {revisions.filter(revision => selected.launch.input === 'recorded-required' || revision.id === job.acceptedRevisionId)
+              {revisions.filter(revision => (selected.launch.input === 'recorded-required' || revision.id === job.acceptedRevisionId)
+                && (admittedInputs === undefined || admittedInputs.includes(revision.id)))
                 .map(revision => <option key={revision.id} value={revision.id}>{revision.label}</option>)}
             </select>
           </>}

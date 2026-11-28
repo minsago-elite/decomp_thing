@@ -130,6 +130,12 @@ bounded key/filename/size ticket in tab sessionStorage for explicit retries afte
 for actual request bytes received, independently of its durable retry key. Unknown
 Content-Length leaves the percentage indeterminate while preserving the byte count.
 
+The job overview reads `workflowStartControls` from `GET J/start-controls` once per applied job
+observation (#503). It is read-only and never probes. Controls naming another job version are stale and
+offer no facts. Ready controls withhold refused options and list only admitted input revisions, and each
+reason is explained from its copy catalog. When the read fails or is stale, the form falls back to reported
+capability states, and the start command re-checks every guard.
+
 Attempt controls read `attemptControls` from `GET R/controls` only on an explicit click. Cancel
 (`workflowCancelRequest`) and recovery (`recoverRequest`) send that read's run version as If-Match
 and a fresh request key. One bounded command (identities, version, key, expected input; no

@@ -1,10 +1,12 @@
 import { Fragment } from 'preact';
 import type { Capability, Job, Workflow } from '../api/generated';
-import { jobCopy as copy } from '../copy/job';
+import { jobCopy as copy, startEligibilityCopy } from '../copy/job';
 import type { RuntimeSnapshot } from '../session/session';
 import { message } from '../shared/messages';
 import { StateMark, capabilityTone } from '../shared/StateMark';
 import { launchStartable, reportedCapabilityFacts } from './capabilityFacts';
+import { StartCheck, StartControlsStatus, startOption } from './startControls';
+import type { StartControlsView } from './startControls';
 
 import { MetadataReceipt } from '../shared/MetadataReceipt';
 import type { ReceiptTime } from '../shared/receiptTime';
@@ -20,7 +22,9 @@ const labels = {
 
 type JobFacts = Pick<Job, 'acceptedRevisionId'>;
 
-function CapabilityReport({ capability, job, attemptHistory }: { capability: Capability; job?: JobFacts | undefined; attemptHistory?: string | undefined }) {
+function CapabilityReport({ capability, job, attemptHistory, startControls }: {
+  capability: Capability; job?: JobFacts | undefined; attemptHistory?: string | undefined; startControls?: StartControlsView | undefined;
+}) {
   return <li>
     <p class="capability-heading">{message(copy.capabilityReport, {
       identity: <code>{capability.id}</code>, state: <StateMark tone={capabilityTone(capability.state)}>{capability.state}</StateMark>,
@@ -42,6 +46,10 @@ function CapabilityReport({ capability, job, attemptHistory }: { capability: Cap
             history: attemptHistory ? <a href={attemptHistory}>{copy.launchInputAttemptHistory}</a> : copy.launchInputAttemptHistory,
           })} {copy.launchInputRetainedSource}</>}</dd>
       </>}
+      {job && capability.launch && startControls?.state === 'ready' && <>
+        <dt>{startEligibilityCopy.forThisJob}</dt>
+        <dd><StartCheck option={startOption(startControls, capability.id)} /></dd>
+      </>}
     </dl>
     {job && !capability.launch && <p>{copy.launchIntentNotReported}</p>}
   </li>;
@@ -60,8 +68,10 @@ function inputPrerequisite(input: NonNullable<Capability['launch']>['input'], jo
 }
 
 /** Display the last authenticated report. It neither admits work nor selects a harness; the start form does. */
-export function WorkflowAvailability({ runtime, receipt, job, attemptHistory }: {
+export function WorkflowAvailability({ runtime, receipt, job, attemptHistory, startControls }: {
   runtime: RuntimeSnapshot; receipt?: ReceiptTime; job?: JobFacts;
+  /** The server's start checks for this job (#503); without them only reported capability states are shown. */
+  startControls?: StartControlsView;
   /** Existing attempt-history route. Each listed attempt's page shows its Result revision. */
   attemptHistory?: string;
 }) {
@@ -73,6 +83,7 @@ export function WorkflowAvailability({ runtime, receipt, job, attemptHistory }: 
     <MetadataReceipt kind="runtime" receipt={receipt} />
     <p>{job ? copy.launchJobRecordAge : copy.jobPrerequisitesNotReported}</p>
     <p>{copy.capabilityLimitsBoundary}</p>
+    {job && startControls && <StartControlsStatus view={startControls} />}
     {generalCapabilities.length > 0 && <section aria-labelledby="job-general-capabilities-title">
       <h4 id="job-general-capabilities-title">{copy.generalCapabilityReports}</h4>
       <p>{copy.capabilitiesWithoutWorkflow}</p>
@@ -84,14 +95,20 @@ export function WorkflowAvailability({ runtime, receipt, job, attemptHistory }: 
       {workflows.map(workflow => {
         const capabilities = runtime.capabilities.filter(capability => capability.workflows.includes(workflow));
         const launchable = capabilities.filter(capability => capability.launch != null);
+        // Server start checks, when read for this job version, decide; a capability without one cannot start.
+        const checked = job && startControls?.state === 'ready'
+          ? launchable.some(capability => launchStartable(capability) && startOption(startControls, capability.id)?.available === true) : null;
         return <li key={workflow}>
           <h4>{labels[workflow]}</h4>
           <div>
             {launchable.length === 0 ? <p><StateMark tone="blocked">{copy.startUnavailable}</StateMark></p>
+              : checked === true ? <p><StateMark tone="settled">{startEligibilityCopy.workflowReady}</StateMark></p>
+              : checked === false ? <p><StateMark tone="blocked">{startEligibilityCopy.workflowBlocked}</StateMark></p>
               : launchable.some(launchStartable) ? <p><StateMark tone="settled">{copy.startReady}</StateMark></p>
               : <p><StateMark tone="blocked">{copy.startNotReady}</StateMark></p>}
             {capabilities.length === 0 ? <p>{copy.noCapabilityForThisWorkflow}</p> : <ul class="capability-reports">
-              {capabilities.map(capability => <CapabilityReport key={capability.id} capability={capability} job={job} attemptHistory={attemptHistory} />)}
+              {capabilities.map(capability => <CapabilityReport key={capability.id} capability={capability} job={job} attemptHistory={attemptHistory}
+                startControls={startControls} />)}
             </ul>}
           </div>
         </li>;

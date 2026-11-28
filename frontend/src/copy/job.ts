@@ -174,3 +174,33 @@ export const gitRepositoryCopy = {
   "initialize": "Initialize repository from the latest candidate",
   "noCandidate": "The latest attempt has no recorded candidate revision to initialize from."
 };
+
+/** Start checks for one job (#503): the server's admission guards, read before any start is sent. */
+export const startEligibilityCopy = {
+  reading: "Reading this job's start checks from the server…",
+  read: "The server checked this job's start guards when this page read them. They can change before you start, and the server checks them again then.",
+  stale: "This job changed while its start checks were read. Refresh the job to read them again.",
+  failed: "This job's start checks could not be read. Options are shown by their reported state only, and the server still checks this job when you start.",
+  retry: "Read start checks again",
+  forThisJob: "For this job",
+  canStart: "Can start now.",
+  checkedAtStart: "Can start now. The server checks the sandbox helpers when you start this option.",
+  cannotStart: "Cannot start now:",
+  notReported: "The server did not report start checks for this option on this job, so it cannot start.",
+  workflowReady: "At least one option for this workflow can start for this job now. Choose it in the start form below.",
+  workflowBlocked: "No option for this workflow can start for this job now. Each option below says what is missing.",
+  prerequisiteUnavailable: "A runtime prerequisite for this option is missing ({reason}).",
+  prerequisiteUnchecked: "A runtime prerequisite for this option has not been checked yet ({reason}).",
+  unknownReason: "The server reported a reason this page does not recognize ({reason}).",
+} as const;
+
+/** Closed server reason vocabulary; any other code is shown with startEligibilityCopy.unknownReason. */
+export const startReasonCopy: Readonly<Record<string, string>> = {
+  RECOVERY_REQUIRED: "Storage needs reconciliation after an uncertain write. Restart the server to reconcile it before new work starts.",
+  SERVICE_STOPPED: "The server is shutting down, so it starts no new work.",
+  UPLOAD_CAPACITY: "An upload is in progress. New work can start after it finishes.",
+  ACTIVE_RUN: "This job already has an active attempt. Wait for it to finish, or cancel it, before starting another.",
+  CAPACITY_UNAVAILABLE: "The server's workflow workers and queue are full. Try again after current work finishes.",
+  INPUT_REVISION_REQUIRED: "This option starts from a revision this job recorded, and the job has none yet. Complete a reconstruction first.",
+  INPUT_REVISION_UNAVAILABLE: "The revisions this job recorded no longer have retained source, so this option has nothing to start from.",
+};
