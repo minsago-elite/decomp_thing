@@ -2,16 +2,18 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/preact';
 import axe from 'axe-core';
+import { options } from 'preact';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type * as ClientModule from '../src/api/client';
 import type { Bootstrap, RevisionDirectory, RevisionDirectoryEntry } from '../src/api/generated';
 import { ApiClientError } from '../src/api/errors';
 import { decodeResponse } from '../src/api/decode';
 import { App } from '../src/app/App';
+import { pluralForm } from '../src/copy/format';
 import { sourceCopy } from '../src/copy/sources';
 import { textMessage } from '../src/shared/messages';
 import { createBrowserSession } from '../src/session/session';
-import { SOURCE_TREE_ROW_LIMIT } from '../src/sources/tree';
+import { SOURCE_TREE_INDENT_LEVELS, SOURCE_TREE_ROW_LIMIT } from '../src/sources/tree';
 
 // Route-level controls over an in-memory, contract-validated synthetic server: no listener, network, worker or browser.
 const transport = vi.hoisted(() => ({ get: vi.fn<(kind: string, path: string, options: { signal: AbortSignal }) => Promise<unknown>>() }));
@@ -41,12 +43,13 @@ async function settle() {
 }
 
 interface Recorded { directoryId: string; cursor: string | null; limit: string | null; bytes: number }
-type FileFacts = Partial<Pick<Extract<RevisionDirectoryEntry, { kind: 'file' }>, 'sizeBytes' | 'declaredViewable' | 'declaredUtf8Text'>>;
+type FileFacts = Partial<Pick<Extract<RevisionDirectoryEntry, { kind: 'file' }>, 'sizeBytes' | 'declaredViewable' | 'declaredUtf8Text' | 'commitment'>>;
 
 /**
  * Immediate-child pages over a recorded path list, following the server contract: directories first, UTF-16 label order,
  * opaque revision-bound identities, 50-row pages, root plus at most 31 trailing breadcrumbs. Every page is decoded by the
  * real contract decoder before the SPA sees it, so the fake cannot serve a shape the production client would refuse.
+ * Children are indexed by parent once, so a page costs only its own entries.
  */
 function syntheticServer(revisionId: string, paths: readonly string[], facts: Record<string, FileFacts> = {}, metadataVersion = 'c'.repeat(64)) {
   const sorted = [...paths].sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
@@ -54,38 +57,47 @@ function syntheticServer(revisionId: string, paths: readonly string[], facts: Re
   const hex = (value: number) => (salt * 1_000_000 + value).toString(16).padStart(64, '0');
   const directories = new Map<string, string>([['', 'root']]);
   const prefixes = new Map<string, string>([['root', '']]);
-  for (const path of sorted) {
+  const children = new Map<string, Map<string, RevisionDirectoryEntry>>([['', new Map()]]);
+  const files = new Map<string, number>([['', 0]]);
+  for (const [index, path] of sorted.entries()) {
     const parts = path.split('/');
-    for (let depth = 1; depth < parts.length; depth++) {
+    for (let depth = 0; depth < parts.length; depth++) {
       const prefix = parts.slice(0, depth).join('/');
-      if (!directories.has(prefix)) {
-        const id = `dir_${directories.size}_${depth}_${hex(directories.size)}`;
-        directories.set(prefix, id); prefixes.set(id, prefix);
+      files.set(prefix, (files.get(prefix) ?? 0) + 1);
+      const name = parts[depth]!;
+      const siblings = children.get(prefix)!;
+      if (depth === parts.length - 1) {
+        siblings.set(name, { kind: 'file', fileId: `file_${index}_${hex(index)}`, displayName: name, sizeBytes: '12', sha256: 'd'.repeat(64),
+          declaredUtf8Text: true, declaredViewable: true, commitment: 'source-input', ...facts[path] });
+        continue;
       }
+      const directory = parts.slice(0, depth + 1).join('/');
+      if (!directories.has(directory)) {
+        const id = `dir_${directories.size}_${depth + 1}_${hex(directories.size)}`;
+        directories.set(directory, id); prefixes.set(id, directory); children.set(directory, new Map());
+        siblings.set(name, { kind: 'directory', directoryId: id, displayName: name, sourceFileCount: 0 });
+      }
+      (siblings.get(name) as Extract<RevisionDirectoryEntry, { kind: 'directory' }>).sourceFileCount++;
     }
   }
-  const fileIds = new Map(sorted.map((path, index) => [path, `file_${index}_${hex(index)}`]));
+  const ordered = new Map<string, RevisionDirectoryEntry[]>();
+  const orderedChildren = (prefix: string) => {
+    let entries = ordered.get(prefix);
+    if (!entries) {
+      entries = [...children.get(prefix)!.values()].sort((left, right) => left.kind !== right.kind ? (left.kind === 'directory' ? -1 : 1)
+        : left.displayName < right.displayName ? -1 : 1);
+      ordered.set(prefix, entries);
+    }
+    return entries;
+  };
   const requests: Recorded[] = [];
   function page(directoryId: string, query: URLSearchParams, version: string): RevisionDirectory {
     const prefix = prefixes.get(directoryId);
     if (prefix === undefined) throw new ApiClientError('http_error', { status: 404, serverCode: 'SOURCE_DIRECTORY_NOT_FOUND' });
-    const below = prefix === '' ? sorted : sorted.filter(path => path.startsWith(`${prefix}/`));
-    const children = new Map<string, RevisionDirectoryEntry>();
-    for (const path of below) {
-      const relative = prefix === '' ? path : path.slice(prefix.length + 1);
-      const slash = relative.indexOf('/');
-      const name = slash < 0 ? relative : relative.slice(0, slash);
-      const existing = children.get(name);
-      if (slash < 0) children.set(name, { kind: 'file', fileId: fileIds.get(path)!, displayName: name, sizeBytes: '12', sha256: 'd'.repeat(64),
-        declaredUtf8Text: true, declaredViewable: true, commitment: 'source-input', ...facts[path] });
-      else if (existing?.kind === 'directory') existing.sourceFileCount++;
-      else children.set(name, { kind: 'directory', directoryId: directories.get(prefix === '' ? name : `${prefix}/${name}`)!, displayName: name, sourceFileCount: 1 });
-    }
-    const ordered = [...children.values()].sort((left, right) => left.kind !== right.kind ? (left.kind === 'directory' ? -1 : 1)
-      : left.displayName < right.displayName ? -1 : 1);
+    const entries = orderedChildren(prefix);
     const limit = Number(query.get('limit') ?? '50');
     const offset = query.get('cursor') === null ? 0 : Number(query.get('cursor')!.slice('page_'.length));
-    const items = ordered.slice(offset, offset + limit);
+    const items = entries.slice(offset, offset + limit);
     const parts = prefix === '' ? [] : prefix.split('/');
     const crumbs = [{ directoryId: 'root', displayName: null as string | null }];
     for (let depth = Math.max(1, parts.length - 30); depth <= parts.length; depth++) {
@@ -94,13 +106,12 @@ function syntheticServer(revisionId: string, paths: readonly string[], facts: Re
     return { binding: { jobId, runId: 'run_1', revisionId }, authority: 'source-input-commitments', sourceSha256: 'b'.repeat(64), metadataVersion: version,
       directoryId, parentDirectoryId: parts.length === 0 ? null : parts.length === 1 ? 'root' : directories.get(parts.slice(0, -1).join('/'))!,
       displayName: parts.at(-1) ?? null, depth: parts.length, breadcrumbs: crumbs, omittedAncestors: Math.max(0, parts.length - 31),
-      emptyDirectories: 'not-recorded', sourceFileCount: below.length, totalChildren: ordered.length, items,
-      page: { limit, snapshotVersion: version, nextCursor: offset + items.length < ordered.length ? `page_${offset + items.length}` : null } };
+      emptyDirectories: 'not-recorded', sourceFileCount: files.get(prefix)!, totalChildren: entries.length, items,
+      page: { limit, snapshotVersion: version, nextCursor: offset + items.length < entries.length ? `page_${offset + items.length}` : null } };
   }
   return {
     requests, directories,
-    /** A later metadata observation of the same revision, for snapshot-binding checks. */
-    version: metadataVersion,
+    route: (directory: string, cursor?: string) => `/jobs/${jobId}/runs/run_1/revisions/${revisionId}/source-directories/${directories.get(directory)}?limit=50${cursor ? `&cursor=${cursor}` : ''}`,
     serve(kind: string, path: string, version = metadataVersion): { data: RevisionDirectory } {
       const [route, search] = path.split('?');
       const match = new RegExp(`^/jobs/${jobId}/runs/run_1/revisions/([^/]+)/source-directories/([^/]+)$`).exec(route!);
@@ -129,13 +140,19 @@ function largeTree(): string[] {
 
 const tree = () => screen.getByRole('list', { name: sourceCopy.title });
 // Attribute lookups instead of role queries: computing every accessible name of a 500-row tree per query is slow in jsdom.
-function toggle(name: string): HTMLButtonElement {
+function toggle(name: string, scope: ParentNode = document): HTMLButtonElement {
   const label = textMessage(sourceCopy.treeContents, { name });
-  const found = [...document.querySelectorAll<HTMLButtonElement>('button.source-tree-toggle')].filter(button => button.getAttribute('aria-label') === label);
+  const found = [...scope.querySelectorAll<HTMLButtonElement>('button.source-tree-toggle')].filter(button => button.getAttribute('aria-label') === label);
   expect(found).toHaveLength(1);
   return found[0]!;
 }
 const mounted = () => tree().querySelectorAll('li').length;
+const region = (name: string, scope: ParentNode = document) => document.getElementById(toggle(name, scope).getAttribute('aria-controls')!)!;
+/** The tree's one persistent polite status region. */
+const status = () => { const found = document.querySelectorAll('[data-source-tree-status]'); expect(found).toHaveLength(1); return found[0]!; };
+const incomplete = (count: number, total: number) => textMessage(pluralForm(total - count, { one: sourceCopy.treeIncompleteOne, other: sourceCopy.treeIncomplete }),
+  { count, total, remaining: total - count });
+const modules = (count: number, first = 0) => Array.from({ length: count }, (_, index) => `module é ${String(first + index).padStart(2, '0')}`);
 const pinned = `sourceSha256=${'b'.repeat(64)}&metadataVersion=${'c'.repeat(64)}`;
 
 async function open(server: ReturnType<typeof syntheticServer>, path: string, maxSourceChunkBytes?: string) {
@@ -163,8 +180,12 @@ it('expands one directory per explicit action with a single first-page read and 
   expect(button.hasAttribute('aria-controls')).toBe(false);
   fireEvent.click(button);
   expect(button.getAttribute('aria-expanded')).toBe('true');
-  expect(within(document.getElementById(button.getAttribute('aria-controls')!)!).getByRole('status').textContent).toBe(sourceCopy.treeLoading);
+  expect(document.getElementById(button.getAttribute('aria-controls')!)!.textContent).toContain(sourceCopy.treeLoading);
+  // A-J2: one persistent polite region reports the start, then the complete outcome, of the read.
+  expect(status().getAttribute('aria-live')).toBe('polite');
+  expect(status().textContent).toBe(textMessage(sourceCopy.treeAnnounceLoading, { name: 'module é 00' }));
   await settle();
+  expect(status().textContent).toBe(textMessage(sourceCopy.treeAnnounceComplete, { name: 'module é 00', total: 25 }));
   const moduleId = server.directories.get('module é 00')!;
   expect(server.requests.slice(1)).toEqual([expect.objectContaining({ directoryId: moduleId, cursor: null, limit: '50' })]);
   const region = document.getElementById(button.getAttribute('aria-controls')!)!;
@@ -223,7 +244,7 @@ it('keeps a 24,623-file tree within the 500-row D0 budget with one bounded reque
   expect(within(limitedRegion).queryByRole('button')).toBeNull();
   // Collapsing one module frees its rows; the over-budget directory can then be read with one explicit action.
   fireEvent.click(toggle('module é 00'));
-  const retry = within(limitedRegion).getByRole('button', { name: sourceCopy.treeRetry });
+  const retry = within(limitedRegion).getByRole('button', { name: sourceCopy.treeLoadHere });
   fireEvent.click(retry);
   await settle();
   expect(server.requests).toHaveLength(19);
@@ -231,13 +252,14 @@ it('keeps a 24,623-file tree within the 500-row D0 budget with one bounded reque
   expect(mounted()).toBe(475);
 }, LARGE_TREE_MS);
 
-it('pages a wide branch on explicit requests with an explicit incomplete state and moves focus to the new entries', async () => {
+it('pages a wide branch on explicit requests, keeps focus on Load more between pages and moves it to the first new entry at the end', async () => {
   const server = syntheticServer('revision_1', largeTree());
   await open(server, `${revisionPath('revision_1')}/sources/root`);
   fireEvent.click(toggle('many files'));
   await settle();
   const region = document.getElementById(toggle('many files').getAttribute('aria-controls')!)!;
-  expect(region.textContent).toContain(textMessage(sourceCopy.treeIncomplete, { count: 50, total: 120, remaining: 70 }));
+  expect(region.textContent).toContain(incomplete(50, 120));
+  expect(status().textContent).toBe(textMessage(sourceCopy.treeAnnouncePartial, { name: 'many files', count: 50, total: 120, remaining: 70 }));
   const manyId = server.directories.get('many files')!;
   for (const [count, cursor] of [[100, 'page_50'], [120, 'page_100']] as const) {
     const more = within(region).getByRole('button', { name: sourceCopy.treeLoadMore });
@@ -251,12 +273,14 @@ it('pages a wide branch on explicit requests with an explicit incomplete state a
     // Order stays the server's deterministic order across pages, without duplicates.
     expect(names).toEqual([...names].sort());
     if (count < 120) {
-      expect(region.textContent).toContain(textMessage(sourceCopy.treeIncomplete, { count, total: 120, remaining: 120 - count }));
+      expect(region.textContent).toContain(incomplete(count, 120));
+      expect(status().textContent).toBe(textMessage(sourceCopy.treeAnnouncePartial, { name: 'many files', count, total: 120, remaining: 120 - count }));
       expect(document.activeElement).toBe(more);
     }
   }
   expect(within(region).queryByRole('button', { name: sourceCopy.treeLoadMore })).toBeNull();
-  expect(region.textContent).not.toContain('more are not loaded');
+  expect(region.textContent).not.toContain('not loaded');
+  expect(status().textContent).toBe(textMessage(sourceCopy.treeAnnounceComplete, { name: 'many files', total: 120 }));
   // The completing page removed the control, so focus lands on the first entry it loaded.
   expect(document.activeElement?.textContent).toBe('item 100.c');
   expect(server.requests.map(request => [request.directoryId === manyId ? 'many' : request.directoryId, request.cursor])).toEqual([
@@ -275,6 +299,16 @@ it('reloads a deep direct link to the same job, attempt, revision and directory 
   }
   expect(server.requests).toHaveLength(41);
   expect(mounted()).toBe(50 + 40);
+  // A-J1: only the first levels indent; deeper branches state their level instead of indenting further.
+  const branches = [...document.querySelectorAll<HTMLElement>('.source-tree-branch')];
+  expect(branches).toHaveLength(40);
+  for (const branch of branches) {
+    const depth = Number(branch.dataset.depth);
+    expect(branch.classList.contains('source-tree-branch-capped')).toBe(depth > SOURCE_TREE_INDENT_LEVELS);
+    expect(branch.querySelector(':scope > .source-tree-depth') !== null).toBe(depth > SOURCE_TREE_INDENT_LEVELS);
+  }
+  expect(document.querySelector('[data-depth="40"] > .source-tree-depth')!.textContent)
+    .toBe(textMessage(sourceCopy.treeDepth, { depth: 40, name: 'deep space é 39' }));
   const link = screen.getByRole('link', { name: 'deep space é 40' });
   const href = link.getAttribute('href')!;
   expect(href).not.toContain('deep');
@@ -294,9 +328,10 @@ it('reloads a deep direct link to the same job, attempt, revision and directory 
 }, LARGE_TREE_MS);
 
 it('explains files that cannot be previewed and a runtime without previews once', async () => {
-  const server = syntheticServer('revision_1', ['big.bin', 'note.txt', 'opaque.o', 'ok.c'], {
+  const server = syntheticServer('revision_1', ['big.bin', 'note.txt', 'opaque.o', 'ok.c', 'UNRESOLVED.md'], {
     'big.bin': { sizeBytes: '8388609', declaredUtf8Text: false },
     'opaque.o': { declaredViewable: false, declaredUtf8Text: false },
+    'UNRESOLVED.md': { sizeBytes: null, commitment: 'manifest-digest' },
   });
   await open(server, `${revisionPath('revision_1')}/sources/root`);
   const row = (file: string) => within(tree()).getByRole('link', { name: file }).closest('li')!.textContent;
@@ -304,6 +339,9 @@ it('explains files that cannot be previewed and a runtime without previews once'
   expect(row('big.bin')).toContain(sourceCopy.declaredBinary);
   expect(row('opaque.o')).toContain(sourceCopy.notViewable);
   expect(row('ok.c')).toContain(sourceCopy.declaredViewable);
+  // A manifest entry states once that its size is not recorded.
+  expect(row('UNRESOLVED.md')).toContain(sourceCopy.commitmentShort['manifest-digest']);
+  expect(row('UNRESOLVED.md').toLowerCase().split('size not recorded')).toHaveLength(2);
   expect(screen.queryByText(sourceCopy.treePreviewDisabled)).toBeNull();
   expect(screen.queryByText(sourceCopy.pageIncomplete)).toBeNull();
   cleanupSessions();
@@ -371,6 +409,91 @@ it.each([
   } else expect(screen.queryByRole('link', { name: sourceCopy.openRoot })).toBeNull();
 });
 
+it('drops over-limit marks inside a collapsed branch, so re-expanding shows them closed (O-J1)', async () => {
+  const server = syntheticServer('revision_1', largeTree());
+  await open(server, `${revisionPath('revision_1')}/sources/root`);
+  for (const name of modules(17)) { fireEvent.click(toggle(name)); await settle(); }
+  expect(mounted()).toBe(475);
+  const first = () => region('module é 00');
+  fireEvent.click(toggle('unit 00', first()));
+  await settle();
+  expect(mounted()).toBe(495);
+  const before = server.requests.length;
+  fireEvent.click(toggle('unit 01', first()));
+  await settle();
+  expect(server.requests).toHaveLength(before);
+  expect(region('unit 01', first()).textContent).toContain(textMessage(sourceCopy.treeRowLimit, { limit: SOURCE_TREE_ROW_LIMIT }));
+  fireEvent.click(toggle('module é 00'));
+  fireEvent.click(toggle('module é 00'));
+  await settle();
+  // Without the fix unit 01 came back expanded with the row-limit notice and no read.
+  expect(toggle('unit 01', first()).getAttribute('aria-expanded')).toBe('false');
+  expect(toggle('unit 01', first()).hasAttribute('aria-controls')).toBe(false);
+  expect(toggle('unit 00', first()).getAttribute('aria-expanded')).toBe('false');
+}, LARGE_TREE_MS);
+
+it('refuses a continuation retry that the row budget no longer allows and offers the own page instead (A-J3)', async () => {
+  const server = syntheticServer('revision_1', largeTree());
+  await open(server, `${revisionPath('revision_1')}/sources/root`);
+  fireEvent.click(toggle('many files'));
+  await settle();
+  transport.get.mockImplementation((kind, route) => route.includes('cursor=')
+    ? Promise.reject(new ApiClientError('timeout')) : Promise.resolve().then(() => server.serve(kind, route)));
+  fireEvent.click(within(region('many files')).getByRole('button', { name: sourceCopy.treeLoadMore }));
+  await settle();
+  expect(within(region('many files')).getByRole('alert')).toBeTruthy();
+  expect(within(region('many files')).getByRole('button', { name: sourceCopy.treeRetry })).toBeTruthy();
+  // Siblings then use the budget: 50 + 50 + 15 × 25 = 475 rows, so the next 50-row page no longer fits.
+  for (const name of modules(15)) { fireEvent.click(toggle(name)); await settle(); }
+  expect(mounted()).toBe(475);
+  const failed = region('many files');
+  expect(within(failed).queryByRole('button', { name: sourceCopy.treeRetry })).toBeNull();
+  expect(within(failed).queryByRole('button', { name: sourceCopy.treeLoadMore })).toBeNull();
+  expect(within(failed).getByRole('link', { name: textMessage(sourceCopy.treeOpenDirectory, { name: 'many files' }) })
+    .getAttribute('href')).toBe(`${revisionPath('revision_1')}/sources/${server.directories.get('many files')}?${pinned}`);
+}, LARGE_TREE_MS);
+
+it('keeps a read that settles before the next render when a sibling is expanded at once (G-J1)', async () => {
+  const server = syntheticServer('revision_1', ['first/a.c', 'first/b.c', 'second/c.c', 'Makefile']);
+  await open(server, `${revisionPath('revision_1')}/sources/root`);
+  const pending = new Map<string, () => void>();
+  transport.get.mockImplementation((kind, route) => new Promise(resolve => { pending.set(route, () => { resolve(server.serve(kind, route)); }); }));
+  const hooks = options as { debounceRendering?: ((callback: () => void) => void) | undefined };
+  const debounce = hooks.debounceRendering;
+  // Hold renders back so the settled read and the next click happen before the tree re-renders.
+  hooks.debounceRendering = callback => { setTimeout(callback, 40); };
+  try {
+    fireEvent.click(toggle('first'));
+    await new Promise(resolve => setTimeout(resolve, 60));
+    pending.get(server.route('first'))!();
+    for (let index = 0; index < 20; index++) await Promise.resolve();
+    fireEvent.click(toggle('second'));
+    await new Promise(resolve => setTimeout(resolve, 60));
+    pending.get(server.route('second'))!();
+    await new Promise(resolve => setTimeout(resolve, 120));
+  } finally { hooks.debounceRendering = debounce; }
+  await settle();
+  // Without the fix the sibling's transition wrote back a stale copy: "first" stayed loading with no read in flight.
+  expect(within(region('first')).getAllByRole('link').map(link => link.textContent)).toEqual(['a.c', 'b.c']);
+  expect(region('first').textContent).not.toContain(sourceCopy.treeLoading);
+  expect(within(region('second')).getAllByRole('link').map(link => link.textContent)).toEqual(['c.c']);
+});
+
+it('recovers an inline removed directory unpinned, from the revision root or a comparison (G-J3)', async () => {
+  const server = syntheticServer('revision_1', ['gone/a.c', 'Makefile']);
+  await open(server, `${revisionPath('revision_1')}/sources/root`);
+  expect(window.location.search).toBe(`?${pinned}`);
+  transport.get.mockImplementation(() => Promise.reject(new ApiClientError('http_error', { status: 404, serverCode: 'SOURCE_DIRECTORY_NOT_FOUND' })));
+  fireEvent.click(toggle('gone'));
+  await settle();
+  const gone = region('gone');
+  expect(within(gone).getByRole('alert').textContent).toContain(sourceCopy.removedDirectory);
+  // The stale pin would only reopen this page or expire; both recoveries are unpinned revision routes.
+  expect(within(gone).getByRole('link', { name: sourceCopy.openRoot }).getAttribute('href')).toBe(`${revisionPath('revision_1')}/sources/root`);
+  expect(within(gone).getByRole('link', { name: sourceCopy.compareRevisions }).getAttribute('href')).toBe(`${revisionPath('revision_1')}/source-diff`);
+  expect(within(gone).queryByRole('button', { name: sourceCopy.treeRetry })).toBeNull();
+});
+
 it('has no automated WCAG A/AA violations with nested, incomplete and over-budget branches open', async () => {
   const server = syntheticServer('revision_1', largeTree());
   await open(server, `${revisionPath('revision_1')}/sources/root`);
@@ -380,7 +503,7 @@ it('has no automated WCAG A/AA violations with nested, incomplete and over-budge
   fireEvent.click(toggle('deep space é 0'));
   await settle();
   expect(screen.getAllByText(textMessage(sourceCopy.treeRowLimit, { limit: SOURCE_TREE_ROW_LIMIT }), { exact: false }).length).toBeGreaterThan(0);
-  expect(screen.getByText(textMessage(sourceCopy.treeIncomplete, { count: 50, total: 120, remaining: 70 }))).toBeTruthy();
+  expect(screen.getByText(incomplete(50, 120))).toBeTruthy();
   const result = await axe.run(document.body, {
     runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'] },
     rules: { 'color-contrast': { enabled: false } }, resultTypes: ['violations'],
