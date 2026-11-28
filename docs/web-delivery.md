@@ -204,7 +204,7 @@ directory, and pages it with "Load more entries" until the 500-row budget stops 
 asserts the fallback link to the directory's own page, then collapses. There are 90 measured actions in all.
 Each action is one real click, timed in the page to local feedback (`aria-expanded` or a disabled
 control) and to settled rows. Each records its long tasks (≥50 ms, PerformanceObserver), its single
-bounded `limit=50` directory read and that response's bytes. The step asserts p95 feedback ≤100 ms,
+bounded `limit=50` directory read, that response's bytes and its server time to first byte. The step asserts p95 feedback ≤100 ms,
 p95 settled data ≤500 ms, p95 longest task ≤50 ms (the D0 append budget) and ≤500 mounted rows.
 It also asserts post-GC JS heap ≤128 MiB and ≤16 MiB retained growth between the first and third
 pass checkpoints, which are seconds apart rather than five minutes. A layout phase then fulfils
@@ -214,6 +214,12 @@ toggle, link, file and keyboard focus ring must stay inside the viewport and eve
 ancestor, directory and file links must align, and deep levels must state their depth. Forced
 colours must keep the chevron visible. These are DOM/CDP readiness timings on the reference
 profile only; they do not measure compositor presentation, other engines or the constrained profile.
+Settled data includes the JVM's per-request metadata capture of the whole 24,999-file manifest, because
+directory pages keep no snapshot cache. A local run on a shared 20-core host (load average about 34)
+recorded these values on 2026-11-29: settled-data p95 476 ms (server p95 437 ms, page p95 63 ms),
+feedback p95 16 ms, no long task, 457 mounted rows at most, 2.4 MB post-GC heap and 50 KB retained
+growth. An earlier run at load average about 45 recorded data p95 1151 ms and failed the gate. The data
+budget is therefore server-bound and has little headroom on a loaded host.
 
 Heavy browser work is bounded rather than deferred: source previews read at most one
 64 KiB chunk and mount at most 200 rows, and syntax highlighting is an explicit action that runs

@@ -186,7 +186,19 @@ export async function qualifySourceTree({ fixture, makeTarget, cdp, evaluate, re
         cursor: url.searchParams.get('cursor'), revisionId: url.pathname.split('/').at(-3) });
     }
   }, tab.sessionId);
-  cdp.on('Network.loadingFinished', (event) => { lengths.set(event.requestId, event.encodedDataLength); }, tab.sessionId);
+  // Body bytes as received, summed per request; loadingFinished's total is kept when it is larger (it includes headers).
+  cdp.on('Network.dataReceived', (event) => {
+    lengths.set(event.requestId, (lengths.get(event.requestId) ?? 0) + Math.max(event.encodedDataLength ?? 0, event.dataLength ?? 0));
+  }, tab.sessionId);
+  // Server time to first byte for each read, so settled-data time can be attributed to the JVM or the page.
+  const serverTimes = new Map();
+  cdp.on('Network.responseReceived', (event) => {
+    const timing = event.response.timing;
+    if (timing && timing.receiveHeadersEnd >= 0 && timing.sendEnd >= 0) serverTimes.set(event.requestId, timing.receiveHeadersEnd - timing.sendEnd);
+  }, tab.sessionId);
+  cdp.on('Network.loadingFinished', (event) => {
+    lengths.set(event.requestId, Math.max(lengths.get(event.requestId) ?? 0, event.encodedDataLength ?? 0));
+  }, tab.sessionId);
   const heap = async () => {
     await cdp.call('HeapProfiler.collectGarbage', {}, tab.sessionId);
     const metrics = (await cdp.call('Performance.getMetrics', {}, tab.sessionId)).metrics;
@@ -245,13 +257,20 @@ export async function qualifySourceTree({ fixture, makeTarget, cdp, evaluate, re
   const heapCheckpoints = [firstPassHeap];
   for (let cycle = 0; cycle < 2; cycle++) { await pass(); heapCheckpoints.push(await heap()); }
   // Response sizes are final once each request has finished loading; the page budget keeps each one bounded.
-  for (const action of actions) { action.responseBytes = lengths.get(action.requestId) ?? null; delete action.requestId; }
-  assert.ok(actions.every((action) => Number.isFinite(action.responseBytes) && action.responseBytes > 0), 'Every expansion response must be accounted');
+  for (const action of actions) {
+    action.responseBytes = lengths.get(action.requestId) ?? null;
+    const server = serverTimes.get(action.requestId);
+    action.serverMs = server === undefined ? null : Math.round(server);
+    action.pageMs = server === undefined ? null : Math.max(0, action.dataMs - Math.round(server));
+    delete action.requestId;
+  }
+  const unaccounted = actions.filter((action) => !(action.responseBytes > 0)).map((action) => action.label);
   const peakHeapBytes = Math.max(baselineHeap, ...heapCheckpoints);
   const retainedGrowthBytes = Math.max(0, heapCheckpoints.at(-1) - firstPassHeap);
   assert.ok(reads.every((read) => read.revisionId === fixture.revisionId));
   assert.ok(reads.every((read) => read.limit === '50'), 'Every directory read must request one bounded page');
   const failures = sourceTreeBudgetFailures({ actions, maximumMountedRows, peakHeapBytes, retainedGrowthBytes });
+  if (unaccounted.length > 0) failures.push(`response bytes were not reported for: ${unaccounted.join(', ')}`);
 
   const layout = await qualifyLayout({ fixture, tab, cdp, evaluate, ready, browserOrigin });
   assert.deepEqual(tab.exceptions, []);
@@ -260,10 +279,15 @@ export async function qualifySourceTree({ fixture, makeTarget, cdp, evaluate, re
     recordedFiles: fixture.files, modules: fixture.modules, measuredActions: actions.length, budgets: SOURCE_TREE_BUDGETS,
     feedbackP95Ms: percentile(actions.map(a => a.feedbackMs), 0.95), dataP95Ms: percentile(actions.map(a => a.dataMs), 0.95),
     appendTaskP95Ms: percentile(actions.map(a => a.longestTaskMs), 0.95), maximumResponseBytes: Math.max(...actions.map(a => a.responseBytes ?? 0)),
+    serverP95Ms: actions.every(a => a.serverMs !== null) ? percentile(actions.map(a => a.serverMs), 0.95) : null,
+    pageP95Ms: actions.every(a => a.pageMs !== null) ? percentile(actions.map(a => a.pageMs), 0.95) : null,
+    dataP50Ms: percentile(actions.map(a => a.dataMs), 0.5), serverP50Ms: actions.every(a => a.serverMs !== null) ? percentile(actions.map(a => a.serverMs), 0.5) : null,
     maximumMountedRows, baselineHeapBytes: baselineHeap, heapCheckpoints, peakHeapBytes, retainedGrowthBytes,
     directoryReads: reads.filter(read => read.revisionId === fixture.revisionId).length, actions, layout, failures,
   };
-  assert.deepEqual(failures, [], `Source-tree D0 budget failures:\n${failures.join('\n')}`);
+  // A failure carries its measurements, so the report keeps the evidence that failed.
+  const { actions: _samples, ...headline } = summary;
+  assert.deepEqual(failures, [], `Source-tree D0 budget failures:\n${failures.join('\n')}\n${JSON.stringify(headline).slice(0, 4000)}`);
   return summary;
 }
 
