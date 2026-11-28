@@ -1,0 +1,186 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { beforeEach, expect, it, vi } from 'vitest';
+import type * as ClientModule from '../src/api/client';
+import { ApiClientError } from '../src/api/client';
+import type { Bootstrap, Run } from '../src/api/generated';
+import { App } from '../src/app/App';
+import { runViewPath, type RunView } from '../src/app/paths';
+import { activityCategoryLocation, activityCategorySearch } from '../src/jobs/activityNavigation';
+import { createBrowserSession } from '../src/session/session';
+
+// Authored wire DTOs and a mocked transport only; jsdom history drives Back, Forward and a remount that stands in for reload.
+const transport = vi.hoisted(() => ({
+  get: vi.fn<(kind: string, path: string, options: { signal: AbortSignal }) => Promise<unknown>>(), stream: vi.fn(),
+}));
+vi.mock('../src/api/client', async load => ({ ...await load<typeof ClientModule>(), createApiClient: () => transport }));
+vi.mock('../src/api/eventStream', () => ({ createEventStream: () => transport.stream }));
+vi.mock('../src/jobs/ProgressPin', () => ({ ProgressPin: () => null }));
+vi.mock('../src/jobs/AttemptControls', () => ({ AttemptControls: () => null }));
+vi.mock('../src/jobs/LogViewer', () => ({ LogViewer: ({ runId }: { runId: string }) => <p>Log panel {runId}</p> }));
+vi.mock('../src/jobs/ExplorationEvidence', () => ({ ExplorationEvidence: ({ runId }: { runId: string }) => <p>Exploration panel {runId}</p> }));
+vi.mock('../src/jobs/ArtifactCatalog', () => ({ ArtifactCatalog: ({ runId }: { runId: string }) => <p>Artifact panel {runId}</p> }));
+vi.mock('../src/jobs/RecordedValidationEvidence', () => ({ RecordedValidationEvidence: ({ runId }: { runId: string }) => <p>Validation panel {runId}</p> }));
+const fixture = <T,>(name: string) => (JSON.parse(readFileSync(resolve(process.cwd(), `../contracts/web/v1/fixtures/${name}.json`), 'utf8')) as { data: T }).data;
+const run = fixture<Run>('run-completed-unaccepted');
+const bootstrap = fixture<Bootstrap>('bootstrap');
+const runRead = `/jobs/${run.jobId}/runs/${run.runId}`;
+beforeEach(() => {
+  transport.get.mockReset(); transport.stream.mockReset();
+  transport.get.mockImplementation((kind, path) => {
+    if (kind === 'run' && path === runRead) return Promise.resolve({ data: run });
+    if (kind === 'run') return Promise.reject(new ApiClientError('http_error', { status: 404, serverCode: 'RUN_NOT_FOUND' }));
+    return Promise.reject(new Error(`Unexpected read ${kind} ${path}`));
+  });
+});
+
+async function session() {
+  const value = createBrowserSession({
+    bootstrap: () => Promise.resolve({ ...bootstrap, basePath: '/nested/', sessionExpiresAt: new Date(Date.now() + 60000).toISOString() }),
+    exchange: vi.fn(), logout: () => Promise.resolve(),
+  }, '/nested');
+  await value.initialize({ kind: 'absent' });
+  return value;
+}
+
+const at = (view: RunView, runId = run.runId) => runViewPath('/nested', run.jobId, runId, view);
+const headings: Record<RunView, string> = { overview: 'Workflow attempt', activity: 'Attempt activity', evidence: 'Attempt evidence', logs: 'Attempt build log' };
+const links: Record<RunView, string> = { overview: 'Overview', activity: 'Activity', evidence: 'Evidence', logs: 'Build log' };
+const category = () => screen.getByRole<HTMLSelectElement>('combobox', { name: 'Observation category' });
+
+async function shows(view: RunView) {
+  await screen.findByRole('heading', { level: 1, name: headings[view] });
+  await waitFor(() => expect(screen.getByRole('link', { name: links[view] }).getAttribute('aria-current')).toBe('page'));
+  expect(location.pathname).toBe(at(view));
+}
+async function traverse(direction: 'back' | 'forward', url: string) {
+  await act(() => { if (direction === 'back') history.back(); else history.forward(); });
+  await waitFor(() => expect(`${location.pathname}${location.search}`).toBe(url));
+}
+
+it('keeps every attempt tab in the address through Back, Forward and reload', async () => {
+  const auth = await session();
+  history.replaceState(null, '', at('overview'));
+  try {
+    const view = render(<App basePath="/nested" session={auth} />);
+    await shows('overview');
+    const entries = history.length;
+    for (const next of ['activity', 'evidence', 'logs'] as const) {
+      fireEvent.click(screen.getByRole('link', { name: links[next] }));
+      await shows(next);
+    }
+    expect(screen.getByText(`Log panel ${run.runId}`)).toBeTruthy();
+    expect(history.length).toBe(entries + 3);
+    for (const previous of ['evidence', 'activity', 'overview'] as const) {
+      await traverse('back', at(previous));
+      await shows(previous);
+    }
+    for (const next of ['activity', 'evidence', 'logs'] as const) {
+      await traverse('forward', at(next));
+      await shows(next);
+    }
+    view.unmount();
+    render(<App basePath="/nested" session={auth} />);
+    await shows('logs');
+    expect(await screen.findByText(`Log panel ${run.runId}`)).toBeTruthy();
+    // Every read was the routed attempt itself; no tab substitutes another attempt.
+    expect(transport.get.mock.calls.every(([kind, path]) => kind === 'run' && path === runRead)).toBe(true);
+  } finally { auth.dispose(); cleanup(); }
+});
+
+it.each(['overview', 'activity', 'evidence', 'logs'] as const)('keeps a stale attempt id on the %s tab and explains it without substituting another attempt', async tab => {
+  const auth = await session();
+  history.replaceState(null, '', `${at(tab, 'run_missing')}?exploration=report&activityCategory=plans&artifacts=run`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByRole('heading', { level: 1, name: headings[tab] });
+    expect((await screen.findByRole('alert')).textContent).toContain('This attempt is unavailable for this job.');
+    expect(screen.queryByText(/ panel /u)).toBeNull();
+    expect(screen.queryByText(run.runId)).toBeNull();
+    expect(screen.getByRole('link', { name: links[tab] }).getAttribute('href')).toBe(at(tab, 'run_missing'));
+    expect(`${location.pathname}${location.search}`).toBe(`${at(tab, 'run_missing')}?exploration=report&activityCategory=plans&artifacts=run`);
+    expect(transport.get.mock.calls.map(([kind, path]) => [kind, path])).toEqual([['run', `/jobs/${run.jobId}/runs/run_missing`]]);
+  } finally { auth.dispose(); cleanup(); }
+});
+
+it('keeps the Activity tab category filter in the address in place while the task digest stays local', async () => {
+  const auth = await session();
+  history.replaceState(null, '', at('activity'));
+  try {
+    const view = render(<App basePath="/nested" session={auth} />);
+    await shows('activity');
+    await screen.findByRole('combobox', { name: 'Observation category' });
+    const entries = history.length;
+    fireEvent.change(category(), { target: { value: 'plans' } });
+    await waitFor(() => expect(location.search).toBe('?activityCategory=plans'));
+    expect(category().value).toBe('plans');
+    fireEvent.input(screen.getByRole('textbox', { name: 'Task digest contains' }), { target: { value: 'private-filter' } });
+    expect(location.search).toBe('?activityCategory=plans');
+    // Refining the filter replaces the entry; only leaving the tab adds one.
+    expect(history.length).toBe(entries);
+    fireEvent.click(screen.getByRole('link', { name: 'Evidence' }));
+    await shows('evidence');
+    expect(history.length).toBe(entries + 1);
+
+    await traverse('back', `${at('activity')}?activityCategory=plans`);
+    await shows('activity');
+    await waitFor(() => expect(category().value).toBe('plans'));
+    expect(screen.getByRole<HTMLInputElement>('textbox', { name: 'Task digest contains' }).value).toBe('');
+    await traverse('forward', at('evidence'));
+    await traverse('back', `${at('activity')}?activityCategory=plans`);
+
+    view.unmount();
+    render(<App basePath="/nested" session={auth} />);
+    await shows('activity');
+    await waitFor(() => expect(category().value).toBe('plans'));
+    fireEvent.change(category(), { target: { value: 'tools' } });
+    await waitFor(() => expect(location.search).toBe('?activityCategory=tools'));
+    fireEvent.click(screen.getByRole('button', { name: 'Clear activity filters' }));
+    await waitFor(() => expect(location.search).toBe(''));
+    expect(category().value).toBe('all');
+    expect(history.length).toBe(entries + 1);
+    // Following never started, so the filter itself performed no activity read.
+    expect(transport.get.mock.calls.every(([kind]) => kind === 'run')).toBe(true);
+    expect(transport.stream).not.toHaveBeenCalled();
+  } finally { auth.dispose(); cleanup(); }
+});
+
+it.each(['?activityCategory=bogus', '?activityCategory=plans&activityCategory=tools', '?activityCategory='])(
+  'reports the unrecognized saved category %s, shows all observations and replaces it on the next change', async search => {
+    const auth = await session();
+    history.replaceState(null, '', `${at('activity')}${search}`);
+    try {
+      render(<App basePath="/nested" session={auth} />);
+      await shows('activity');
+      expect(await screen.findByText('The observation category saved in this address is not recognized. All observations are shown.')).toBeTruthy();
+      expect(category().value).toBe('all');
+      const entries = history.length;
+      fireEvent.change(category(), { target: { value: 'tools' } });
+      await waitFor(() => expect(location.search).toBe('?activityCategory=tools'));
+      expect(screen.queryByText(/observation category saved in this address/u)).toBeNull();
+      expect(history.length).toBe(entries);
+    } finally { auth.dispose(); cleanup(); }
+  });
+
+it('keeps the combined overview activity filter local', async () => {
+  const auth = await session();
+  history.replaceState(null, '', `${at('overview')}?activityCategory=plans`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await shows('overview');
+    expect((await screen.findByRole<HTMLSelectElement>('combobox', { name: 'Observation category' })).value).toBe('all');
+    fireEvent.change(category(), { target: { value: 'usage' } });
+    await waitFor(() => expect(category().value).toBe('usage'));
+    expect(location.search).toBe('?activityCategory=plans');
+  } finally { auth.dispose(); cleanup(); }
+});
+
+it('parses only the closed category vocabulary and keeps other attempt query state', () => {
+  expect(activityCategoryLocation('')).toEqual({ group: 'all', invalid: false });
+  expect(activityCategoryLocation('?after=a&through=b&activityCategory=usage')).toEqual({ group: 'usage', invalid: false });
+  expect(activityCategoryLocation('?activityCategory=all')).toEqual({ group: 'all', invalid: true });
+  expect(activityCategoryLocation(`?x=${'y'.repeat(4096)}`)).toEqual({ group: 'all', invalid: true });
+  expect(activityCategorySearch('?after=a&through=b', 'stages')).toBe('?after=a&through=b&activityCategory=stages');
+  expect(activityCategorySearch('?after=a&activityCategory=stages&through=b', 'all')).toBe('?after=a&through=b');
+});

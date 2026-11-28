@@ -2,6 +2,7 @@ import { activityCopy as copy, activityHistoryCopy, runCopy } from '../copy/atte
 import { message as displayMessage } from '../shared/messages';
 import { PrivateSessionContext, usePrivateTransport } from '../session/PrivateTransport';
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useLocation } from 'preact-iso/router';
 import { ApiClientError, withApiFailureReference } from '../api/client';
 import type { Snapshot, WebEvent } from '../api/generated';
 import { ActivityReceiptAge } from './ActivityReceiptAge';
@@ -15,7 +16,8 @@ import { createUsageDisplay, isContextUsageUpdate } from './usageDisplay';
 import { ActivityHistory } from './ActivityHistory';
 import { ActivityStages } from './ActivityStages';
 import { useIdentityDigests } from './activityCorrelation';
-import { activityWindowLocation, activityWindowSearch, type ActivityNavigation } from './activityNavigation';
+import { activityCategoryLocation, activityCategorySearch, activityWindowLocation, activityWindowSearch,
+  type ActivityNavigation } from './activityNavigation';
 import { appPath, runViewPath } from '../app/paths';
 import { isDeletedJob } from '../shared/retainMetadata';
 import { jobCopy } from '../copy/job';
@@ -62,7 +64,20 @@ function LiveActivity({ jobId, runId, basePath, windowLinks, onDeleted }: { jobI
   const [rows, setRows] = useState<WebEvent[]>([]);
   const [error, setError] = useState('');
   const [deleted, setDeleted] = useState(false);
-  const [group, setGroup] = useState<'all' | ActivityGroup>('all');
+  // On the routed Activity view the category filter is attempt URL state, replaced in place as it is refined (#495).
+  // The task digest input stays in this view only, and the combined overview keeps both filters local.
+  const route = useLocation();
+  const routedAddress = windowLinks && route.url ? new URL(route.url, window.location.origin) : null;
+  const savedCategory = routedAddress ? activityCategoryLocation(routedAddress.search) : null;
+  const [localGroup, setLocalGroup] = useState<'all' | ActivityGroup>('all');
+  const group = savedCategory ? savedCategory.group : localGroup;
+  const setGroup = (next: 'all' | ActivityGroup) => {
+    if (!routedAddress) { setLocalGroup(next); return; }
+    // A late change from a view the user already left must not rewrite another address.
+    if (window.location.pathname !== routedAddress.pathname) return;
+    const search = activityCategorySearch(window.location.search, next);
+    if (search !== window.location.search) route.route(`${routedAddress.pathname}${search}`, true);
+  };
   const [taskDigest, setTaskDigest] = useState('');
   const [reset, setReset] = useState(0);
   const pageAfter = useRef<string | null>(null);
@@ -232,6 +247,7 @@ function LiveActivity({ jobId, runId, basePath, windowLinks, onDeleted }: { jobI
     </p>}
     <fieldset class="activity-filters">
       <legend>{copy.filterThisActivityPage}</legend>
+      {savedCategory?.invalid && <p role="alert">{copy.savedCategoryInvalid}</p>}
       <label>{copy.observationCategory}<select value={group} onChange={event => setGroup(event.currentTarget.value as 'all' | ActivityGroup)}>
           <option value="all">{copy.allObservations}</option><option value="stages">{copy.stages}</option>
           <option value="messages">{copy.messageMetadata}</option><option value="plans">{copy.planMetadata}</option>

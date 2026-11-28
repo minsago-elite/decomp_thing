@@ -1,4 +1,5 @@
 import type { Events, WebEvent } from '../api/generated';
+import type { ActivityGroup } from './ActivityRow';
 
 export type ActivityWindow = { after: string; through: string; event: string | null };
 export type ActivityNavigation = { search: string; currentSearch: () => string | null };
@@ -58,4 +59,30 @@ export function appendActivityWindowPage(previous: WebEvent[], page: Events, win
   if (!complete && (!page.hasMore || rows.length === activityWindowCapacity)) return invalidActivityWindow();
   if (complete && window.event !== null && !rows.some(row => row.cursor === window.event)) return invalidActivityWindow();
   return { rows, complete, next: page.nextCursor };
+}
+
+const CATEGORY_KEY = 'activityCategory';
+const categories: readonly ActivityGroup[] = ['stages', 'messages', 'plans', 'usage', 'tools', 'other'];
+
+/**
+ * The live Activity route's page-local category filter (#495). It is a closed public vocabulary; the task digest
+ * filter input never enters the address. All observations is the absent key. A malformed or unknown saved value
+ * shows all observations and is reported, never guessed.
+ */
+export function activityCategoryLocation(search: string): { group: 'all' | ActivityGroup; invalid: boolean } {
+  const values = search.length > 4096 ? [] : new URLSearchParams(search).getAll(CATEGORY_KEY);
+  if (search.length > 4096 || values.length > 1) return { group: 'all', invalid: true };
+  const [value] = values;
+  if (value === undefined) return { group: 'all', invalid: false };
+  const group = categories.find(category => category === value);
+  return group === undefined ? { group: 'all', invalid: true } : { group, invalid: false };
+}
+
+/** Replace only the category key, keeping saved windows and every other owner's attempt query state. */
+export function activityCategorySearch(current: string, group: 'all' | ActivityGroup): string {
+  const params = new URLSearchParams(current);
+  params.delete(CATEGORY_KEY);
+  if (group !== 'all') params.set(CATEGORY_KEY, group);
+  const encoded = params.toString();
+  return encoded ? `?${encoded}` : '';
 }

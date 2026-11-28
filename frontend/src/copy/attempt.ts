@@ -89,6 +89,7 @@ export const activityCopy = {
   "journalObservationsDoNotEstablishValidationOrAcceptanceMessageText": "Journal observations do not establish validation or acceptance. Message text is withheld because the journal does not certify public visibility.",
   "readFreshActivityHistory": "Read fresh activity history",
   "filterThisActivityPage": "Filter this activity page",
+  "savedCategoryInvalid": "The observation category saved in this address is not recognized. All observations are shown.",
   "observationCategory": "Observation category",
   "allObservations": "All observations",
   "stages": "Stages",
