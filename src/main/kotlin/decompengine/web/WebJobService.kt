@@ -1402,7 +1402,7 @@ class WebJobService(
             val reference = try {
                 val job = store.decodeJobRecord(jobId, decompengine.oracle.core.OracleJson.parse(checkNotNull(jobBytes)) as kotlinx.serialization.json.JsonObject)
                 publication.verify(DurableWebWorkflowPublicationContext(job, latest, store.runReportsDirectory(jobId, latest.runId),
-                    budget::checkpoint, budget::reserveEvidence))
+                    budget::checkpoint, budget::reserveEvidence, budget::reserveEvidenceEntry))
             } catch (_: Exception) { null }
             budget.checkpoint() // A diagnostic reader/adapter cannot swallow cancellation or exhaustion.
             if (reference == null) continue

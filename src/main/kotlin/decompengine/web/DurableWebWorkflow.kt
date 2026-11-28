@@ -145,11 +145,16 @@ fun interface DurableWebWorkflowPublication {
     fun verify(context: DurableWebWorkflowPublicationContext): WorkflowAcceptanceReference?
 }
 
-/** Verifiers must reserve each capture before reading and checkpoint between bounded read units. */
+/**
+ * Verifiers must reserve each file before opening it ([reserveEntry]) and each capture's size before
+ * reading it ([reserveCapture]), and checkpoint between bounded read units. During startup both
+ * reservations charge one startup-wide allowance shared by every attested attempt.
+ */
 data class DurableWebWorkflowPublicationContext(
     val job: Job, val attempt: WorkflowAttempt, val reportsDirectory: Path,
     val checkpoint: () -> Unit = { if (Thread.currentThread().isInterrupted) throw InterruptedException("Publication interrupted") },
     val reserveCapture: (Long) -> Unit = {},
+    val reserveEntry: () -> Unit = {},
 )
 
 /**

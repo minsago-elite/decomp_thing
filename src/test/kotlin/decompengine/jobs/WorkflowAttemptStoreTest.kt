@@ -273,6 +273,24 @@ class WorkflowAttemptStoreTest {
         assertFailsWith<WorkflowStoreException> { retained.checkpoint() }
     }
 
+    @Test fun `reconciliation evidence entries have their own aggregate allowance and latch refusal`() {
+        val budget = WorkflowStartupRecoveryBudget(WorkflowStartupRecoveryLimits(2, 8, 8, maximumEvidenceEntries = 3))
+        // The root-entry quota keeps its meaning: evidence files never consume it, nor it them.
+        budget.entry(); budget.entry()
+        assertEquals("STORE_LIMIT", assertFailsWith<WorkflowStoreException> {
+            WorkflowStartupRecoveryBudget(WorkflowStartupRecoveryLimits(2, 8, 8)).also { it.entry(); it.entry(); it.entry() }
+        }.code)
+        repeat(3) { budget.reserveEvidenceEntry() }
+        assertEquals(2, budget.entries); assertEquals(3, budget.evidenceEntries)
+        budget.beginChanges()
+        val failure = assertFailsWith<WorkflowStoreException> { budget.reserveEvidenceEntry() }
+        assertEquals("STORE_LIMIT", failure.code); assertTrue(failure.outcomeUnknown)
+        kotlin.test.assertSame(failure, assertFailsWith<WorkflowStoreException> { budget.checkpoint() })
+        assertEquals(3, budget.evidenceEntries, "a refused entry was admitted")
+        assertFailsWith<IllegalArgumentException> { WorkflowStartupRecoveryLimits(maximumEvidenceEntries = 0) }
+        assertFailsWith<IllegalArgumentException> { WorkflowStartupRecoveryLimits(maximumEvidenceEntries = 1_048_577) }
+    }
+
     @Test fun `reconciliation cancellation is latched between capture units`() {
         var cancelled = false
         val budget = WorkflowStartupRecoveryBudget(cancellation = { cancelled })

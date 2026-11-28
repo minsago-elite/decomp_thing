@@ -963,10 +963,13 @@ internal data class WorkflowStartupRecoveryLimits(
     val maximumEntries: Int = 4096, val maximumReadBytes: Long = 64L * 1024 * 1024,
     val maximumPlanBytes: Long = 64L * 1024 * 1024,
     val profile: WorkflowStartupRecoveryProfile = WorkflowStartupRecoveryProfile.LEGACY,
+    /** Files opened by all publication attestations together; separate from the root-entry quota. */
+    val maximumEvidenceEntries: Int = 65_536,
 ) {
     init {
         require(maximumEntries in 1..profile.maximumEntries)
         require(maximumReadBytes in 1..64L * 1024 * 1024 && maximumPlanBytes in 1..64L * 1024 * 1024)
+        require(maximumEvidenceEntries in 1..1_048_576)
     }
     companion object {
         fun webLibrary() = WorkflowStartupRecoveryLimits(
@@ -982,6 +985,7 @@ internal class WorkflowStartupRecoveryBudget(
     private val cancellation: () -> Boolean = { false },
 ) {
     var entries: Int = 0; private set
+    var evidenceEntries: Int = 0; private set
     var jobs: Int = 0; private set
     var readBytes: Long = 0; private set
     var planBytes: Long = 0; private set
@@ -1047,6 +1051,13 @@ internal class WorkflowStartupRecoveryBudget(
 
     /** Reserve BEFORE an evidence capture; conservatively retain its full size through this operation. */
     fun reserveEvidence(bytes: Long) { checkpoint(); chargeRead(bytes); retain(bytes) }
+    /** Reserve BEFORE opening each evidence file, across every attempt this startup attests. */
+    fun reserveEvidenceEntry() {
+        checkpoint()
+        if (evidenceEntries >= limits.maximumEvidenceEntries)
+            refuse("STORE_LIMIT", "Startup recovery exceeds its aggregate evidence-entry limit.")
+        evidenceEntries++
+    }
     fun beginChanges() { checkpoint(); changesStarted = true }
 }
 
