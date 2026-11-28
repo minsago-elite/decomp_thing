@@ -865,9 +865,7 @@ class WebJobService(
         requireInitializedRead()
         val segments = canonicalReportSegments(path)
         if (segments[1] == "runs") getAttempt(jobId, segments[2]) else presentation(jobId)
-        return store.streamArtifact(jobId, path, { size ->
-            if (size > maximumBytes) throw decompengine.repair.RepairBudgetExceededException("receipt exceeds read limit")
-        }, { _, _ -> }, {})
+        return store.digestArtifact(jobId, path, maximumBytes)
     }
 
     private inline fun sourceCatalogVerification(verify: () -> Unit) {

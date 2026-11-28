@@ -1,6 +1,7 @@
 package decompengine.web
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -29,6 +30,36 @@ class WebRedactionPolicyTest {
         sensitiveValues = listOf(canary, "development", "1", "en_US.UTF-8", "LongOpaqueValue0123456789XYZ"),
         privateRoots = listOf(Path.of("/srv/decomp-private-store")),
     )
+
+    @Test fun `identifier-only strings skip no rule that could apply to them (#536)`() {
+        val configured = WebRedactionPolicy.create(mapOf("API_TOKEN" to "synthetic_secret_42"), emptyList(), emptyList())
+        // Plain identifiers are returned as the same instance.
+        for (value in listOf("fn_0000000000400000", "synthetic_function_99999", "module_0001", "authorization", "cookie_jar", "a.b_c")) {
+            assertSame(value, configured.text(value))
+        }
+        // Token-shaped identifiers and configured literals are still found.
+        for (value in listOf("ghp_${"a".repeat(24)}", "github_pat_${"b".repeat(24)}", "AKIA${"A".repeat(16)}", "AIza${"c".repeat(35)}",
+            "fn_synthetic_secret_42_tail")) {
+            assertTrue(configured.text(value).contains(WebRedactionPolicy.SECRET_MARK), value)
+        }
+        // A separator, hyphen or whitespace leaves the full rule set in charge.
+        assertEquals("[private-path]", configured.text("/home/someone"))
+        assertTrue(configured.text("sk-${"d".repeat(20)}").contains(WebRedactionPolicy.SECRET_MARK))
+    }
+
+    @Test fun `unchanged JSON is returned as is and changed objects keep their key order (#536)`() {
+        val configured = WebRedactionPolicy.create(mapOf("API_TOKEN" to "synthetic_secret_42"), emptyList(), emptyList())
+        val clean = buildJsonObject {
+            put("id", "fn_0000000000400000"); put("name", "main")
+            put("items", buildJsonArray { add(buildJsonObject { put("z", 1); put("a", "module_0001") }) })
+        }
+        assertSame(clean, configured.json(clean))
+        val dirty = buildJsonObject { put("z", "keep"); put("message", "token synthetic_secret_42"); put("a", 2) }
+        val redacted = configured.json(dirty).jsonObject
+        assertEquals(listOf("z", "message", "a"), redacted.keys.toList())
+        assertTrue(redacted.getValue("message").jsonPrimitive.content.contains(WebRedactionPolicy.SECRET_MARK))
+        assertEquals("keep", redacted.getValue("z").jsonPrimitive.content)
+    }
 
     @Test fun `credential literals, syntax and private paths are replaced while public vocabulary is untouched`() {
         assertEquals("key [redacted] end", policy.text("key $canary end"))

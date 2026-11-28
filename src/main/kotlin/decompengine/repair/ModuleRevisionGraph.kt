@@ -7291,7 +7291,11 @@ internal fun hashStableRegularFile(
     verifyChunk: (ByteArray, Int, Long) -> Unit = { _, _, _ -> },
     // Receives each chunk before final revalidation; callers must not treat it as verified until this returns.
     consumeBytes: (ByteArray, Int) -> Unit = { _, _ -> },
+    // A digest-only receipt may skip UTF-8 classification; its result then reports validUtf8 = false.
+    classifyUtf8: Boolean = true,
+    chunkBytes: Int = 64 * 1024,
 ): StableFileDigest {
+    require(chunkBytes in 4096..256 * 1024) { "stable hash chunk size is out of range" }
     cancellationCheck()
     // Snapshot paths use Linux filename semantics, independently of repair manifest grammar.
     require(relative.isNotEmpty() && !relative.startsWith('/') && '\u0000' !in relative) {
@@ -7325,8 +7329,8 @@ internal fun hashStableRegularFile(
         requireUnchanged(before.isRegularFile) { "stable hash descriptor is not regular" }
         declaredSize(before.size())
         val digest = java.security.MessageDigest.getInstance("SHA-256")
-        val utf8 = StrictUtf8ByteValidator()
-        val buffer = ByteArray(64 * 1024)
+        val utf8 = if (classifyUtf8) StrictUtf8ByteValidator() else null
+        val buffer = ByteArray(chunkBytes)
         var size = 0L
         // This kernel-owned proc entry references our still-owned descriptor, not the workspace name.
         Files.newInputStream(descriptorPath).use { input ->
@@ -7339,7 +7343,7 @@ internal fun hashStableRegularFile(
                 verifyChunk(buffer, count, size - count)
                 digest.update(buffer, 0, count)
                 consumeBytes(buffer, count)
-                utf8.accept(buffer, count)
+                utf8?.accept(buffer, count)
             }
         }
         cancellationCheck()
@@ -7353,7 +7357,7 @@ internal fun hashStableRegularFile(
         }
         revalidateDescriptorPath(base, parts, directories.map { it.identity }, authorized.identity)
         cancellationCheck()
-        return StableFileDigest(digest.digest().joinToString("") { "%02x".format(it) }, size, authorized.identity, utf8.finish())
+        return StableFileDigest(digest.digest().joinToString("") { "%02x".format(it) }, size, authorized.identity, utf8?.finish() ?: false)
     } finally {
         readable?.close()
         authorized?.close()

@@ -484,6 +484,27 @@ class JobStore internal constructor(
         return streamContainedFile(jobId, relativePath, declaredSize, consume, cancellationCheck)
     }
 
+    /**
+     * A bounded streaming SHA-256 receipt of one canonical report artifact: the same pinned-descriptor, single-name
+     * and revalidation rules as [streamArtifact], without retaining or classifying the body.
+     */
+    internal fun digestArtifact(jobId: String, relativePath: String, maximumBytes: Long): decompengine.repair.StableFileDigest {
+        jobDirectory(jobId)
+        requireCanonicalReportPath(relativePath)
+        var authorized = -1L
+        return try {
+            decompengine.repair.hashStableRegularFile(root, "$jobId/$relativePath", { size ->
+                if (size > maximumBytes) throw decompengine.repair.RepairBudgetExceededException("receipt exceeds read limit")
+                authorized = size
+            }, { _, total -> require(total <= authorized) { "artifact grew while it was read" } }, {},
+                validateMetadata = { descriptor ->
+                    if (descriptor.identity.linkCount != 1) throw JobStoreException("artifact has more than one filesystem name")
+                }, classifyUtf8 = false, chunkBytes = 256 * 1024)
+        } catch (_: IOException) {
+            throw JobStoreException("artifact is unavailable or its path changed")
+        }
+    }
+
     /** Inventory input reads retain the store's private upload ceiling, with the same admission accounting. */
     internal fun readArtifactInventoryInput(jobId: String, reserveBytes: (Long) -> Unit,
         cancellationCheck: () -> Unit): StableRegularFile =

@@ -1810,6 +1810,12 @@ class WebProgramStructureTest {
         assertTrue("projection-refused" in switchable.phases)
     }
 
+    @Test fun `page byte accounting counts UTF-8 exactly as encoding would`() {
+        for (value in listOf("", "ascii", "é中😀", "\ud800", "x\udc00y", "\ud83d", "\ud83d\ude00\ud83d", "\u007f\u0080\u07ff\u0800\uffff")) {
+            assertEquals(value.toByteArray(Charsets.UTF_8).size, utf8ByteLength(value), value)
+        }
+    }
+
     @Test fun `projection decoding refuses every truncation without another failure type`() {
         val revision = standard()
         val good = checkNotNull(revision.evidence.encodeProjection(revision.reference))
