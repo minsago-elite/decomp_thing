@@ -246,6 +246,15 @@ requires schema 2, the expected offset/classifications/outcome, authored `main`,
 new project database, and no dot-name rejection. Compiler/probe sessions and observer
 threads must acknowledge bounded cleanup on every exit.
 
+On Linux the probe's direct child is the export supervisor (#2009), so the pre-permit
+sample is supervisor evidence: its image is the probe's pinned `/proc/<pid>/fd/<n>`
+descriptor, then a bounded grace and the exact worker command. The pre-permit observer
+receives only a read-only process view, never the `Process` or its launch/control pipe.
+After the permit, a bounded sampler waits past fork and exec and takes three coherent
+samples of the supervisor's single child, whose argv[0] is the pinned Java image and
+whose main class is one whole argument. The receipt is compared with that JVM, and the
+observation (schema 3) records both identities and their parent-child relationship.
+
 `build/orchestration/ghidra-invocation-qualification/` retains private bounded
 `retained-invocation.json`, `observed-worker.json`, `compiler.json`, and `provenance.json`.
 The provenance document binds report/observation/compiler digests and the source/build
