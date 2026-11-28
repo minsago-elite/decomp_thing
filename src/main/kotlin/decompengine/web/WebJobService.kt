@@ -1441,10 +1441,22 @@ class WebJobService(
         }
     }
 
-    /** The accepted revision first; otherwise the newest completed attempt that recorded this candidate. */
     private fun recordedInputRun(snapshot: decompengine.jobs.WorkflowJobSnapshot, revisionId: String): String? =
-        snapshot.acceptedRevision?.takeIf { it.revisionId == revisionId }?.runId
-            ?: snapshot.attempts.lastOrNull { it.state == WorkflowRunState.COMPLETED && it.candidate?.revisionId == revisionId }?.runId
+        recordedInputRuns(snapshot)[revisionId]
+
+    /**
+     * Each revision this job recorded and the run whose retained source it starts from, newest recorded first:
+     * the accepted revision's own run takes precedence, otherwise the newest completed attempt with that candidate.
+     */
+    private fun recordedInputRuns(snapshot: decompengine.jobs.WorkflowJobSnapshot): Map<String, String> {
+        val runs = LinkedHashMap<String, String>()
+        snapshot.acceptedRevision?.let { runs[it.revisionId] = it.runId }
+        for (attempt in snapshot.attempts.asReversed()) {
+            val candidate = attempt.candidate ?: continue
+            if (attempt.state == WorkflowRunState.COMPLETED) runs.putIfAbsent(candidate.revisionId, attempt.runId)
+        }
+        return runs
+    }
 
     private fun retainedSourceTree(jobId: String, runId: String): Path? {
         val tree = try { store.runReportsDirectory(jobId, runId).resolve("source-tree") } catch (_: Exception) { return null }
@@ -1460,9 +1472,8 @@ class WebJobService(
         DurableWebWorkflowInput.NONE -> emptyList<String>() to false
         DurableWebWorkflowInput.ACCEPTED_OPTIONAL -> listOfNotNull(snapshot.acceptedRevision?.revisionId).let { it to it.isNotEmpty() }
         DurableWebWorkflowInput.RECORDED_REQUIRED -> {
-            val recorded = (listOfNotNull(snapshot.acceptedRevision?.revisionId) + snapshot.attempts.asReversed()
-                .filter { it.state == WorkflowRunState.COMPLETED }.mapNotNull { it.candidate?.revisionId }).distinct()
-            recorded.filter { id -> recordedInputRun(snapshot, id)?.let { retainedSourceTree(jobId, it) } != null } to recorded.isNotEmpty()
+            val recorded = recordedInputRuns(snapshot)
+            recorded.filter { (_, runId) -> retainedSourceTree(jobId, runId) != null }.keys.toList() to recorded.isNotEmpty()
         }
     }
 
@@ -1489,17 +1500,24 @@ class WebJobService(
      * receive. It reserves nothing and never probes. [passive] is the last readiness snapshot; a sandbox
      * check that admission runs at start is reported as checked at start instead. Request-specific checks
      * (job version, key, limits, launch selection and the chosen revision) remain with the command.
+     * An uncertain publication refuses this read exactly as it refuses every start: storage must be reopened.
      */
     @Synchronized
     internal fun workflowStartControls(jobId: String, passive: WebWorkflowPrerequisites?): WebWorkflowStartControls {
         requireInitializedRead()
+        requirePublicationAvailable()
         if (!jobId.matches(Regex("[0-9a-f]{32}"))) throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
         val owner = attempts ?: throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
         val view = inspectStoredJob(owner, jobId) as? WorkflowJobInspection.Available
             ?: throw WebJobServiceException("JOB_RECORD_UNAVAILABLE", "The job record is unavailable; inspect its storage diagnostic.")
+        val stored = try { owner.admissionFacts(jobId) } catch (failure: WorkflowStoreException) {
+            throw WebJobServiceException(failure.code, "The job's start checks are unavailable. Refresh its state before retrying.", failure)
+        }
         val jobVersion = webJob(presentation(jobId)).getValue("version").jsonPrimitive.content
-        val service = listOfNotNull("RECOVERY_REQUIRED".takeIf { publicationFailures.isNotEmpty() }) + serviceStartRefusals()
+        // Job-local recovery is checked first, as the start's replay lookup does; the attempt limit last, as its publication does.
+        val service = listOfNotNull("RECOVERY_REQUIRED".takeIf { stored.recoveryRequired }) + serviceStartRefusals()
         val job = jobStartRefusals(jobId, view.snapshot)
+        val limit = listOfNotNull("STORE_LIMIT".takeIf { stored.attemptLimitReached })
         val options = registeredAdapters.filter { it.launch != null }.map { adapter ->
             var checkedAtStart = false
             val facts = webAdmissionPrerequisites(registeredAdapters, adapter.workflow, adapter.harnessCapabilityId, passive) {
@@ -1510,7 +1528,7 @@ class WebJobService(
             val input = if (adapter.input != DurableWebWorkflowInput.RECORDED_REQUIRED || inputs.isNotEmpty()) emptyList()
                 else listOf(if (recorded) "INPUT_REVISION_UNAVAILABLE" else "INPUT_REVISION_REQUIRED")
             WebWorkflowStartOption(webWorkflowCapabilityId(adapter), adapter.workflow, adapter.harnessCapabilityId,
-                service + listOfNotNull(unmet?.let { "WORKFLOW_PREREQUISITE_UNAVAILABLE" }) + job + input,
+                service + listOfNotNull(unmet?.let { "WORKFLOW_PREREQUISITE_UNAVAILABLE" }) + job + input + limit,
                 unmet, checkedAtStart && unmet == null, inputs)
         }
         return WebWorkflowStartControls(jobId, jobVersion, options)
@@ -2289,5 +2307,6 @@ class WebJobService(
     }
 }
 
+/** No readiness observation: the prerequisites are unknown, not established as missing. */
 private val PREREQUISITES_UNKNOWN = WebPrerequisite(false, "PREREQUISITES_UNKNOWN",
-    "Runtime prerequisites could not be determined. Refresh runtime readiness before retrying.")
+    "Runtime prerequisites could not be determined. Refresh runtime readiness before retrying.", unknown = true)

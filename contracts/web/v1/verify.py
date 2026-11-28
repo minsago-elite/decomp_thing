@@ -272,7 +272,7 @@ def check_attempt_controls(data: dict) -> None:
 
 
 WORKFLOW_START_REASONS = ("RECOVERY_REQUIRED", "SERVICE_STOPPED", "UPLOAD_CAPACITY", "WORKFLOW_PREREQUISITE_UNAVAILABLE",
-                          "ACTIVE_RUN", "CAPACITY_UNAVAILABLE", "INPUT_REVISION_REQUIRED", "INPUT_REVISION_UNAVAILABLE")
+                          "ACTIVE_RUN", "CAPACITY_UNAVAILABLE", "INPUT_REVISION_REQUIRED", "INPUT_REVISION_UNAVAILABLE", "STORE_LIMIT")
 
 
 def check_workflow_start_controls(data: dict) -> None:
@@ -290,6 +290,8 @@ def check_workflow_start_controls(data: dict) -> None:
             raise ValueError("a prerequisite reason requires exactly its prerequisite fact")
         if option["checkedAtStart"] and option["prerequisite"] is not None:
             raise ValueError("a prerequisite checked at start cannot also be unmet")
+        if "INPUT_REVISION_REQUIRED" in reasons and "INPUT_REVISION_UNAVAILABLE" in reasons:
+            raise ValueError("an input is either never recorded or not retained, not both")
         if any(reason.startswith("INPUT_REVISION_") for reason in reasons) and option["inputRevisionIds"]:
             raise ValueError("an input refusal cannot list admissible input revisions")
         if not option["capabilityId"].startswith(f"workflow-{option['workflow']}-"):

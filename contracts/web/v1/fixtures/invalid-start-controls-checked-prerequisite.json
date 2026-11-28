@@ -16,7 +16,8 @@
         ],
         "prerequisite": {
           "reasonCode": "HARNESS_NOT_CONFIGURED",
-          "unknown": false
+          "unknown": false,
+          "message": "No agent harness is configured."
         },
         "checkedAtStart": true,
         "inputRevisionIds": []

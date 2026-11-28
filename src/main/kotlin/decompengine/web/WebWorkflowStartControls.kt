@@ -25,6 +25,8 @@ internal data class WebWorkflowStartOption(
         require((prerequisite != null) == ("WORKFLOW_PREREQUISITE_UNAVAILABLE" in reasons)) { "prerequisite reason requires its fact" }
         require(prerequisite?.available != true && !(checkedAtStart && prerequisite != null))
         require(inputRevisionIds.distinct() == inputRevisionIds)
+        require(!("INPUT_REVISION_REQUIRED" in reasons && "INPUT_REVISION_UNAVAILABLE" in reasons))
+        require(prerequisite == null || prerequisite.message.length in 1..MAX_MESSAGE) { "unbounded prerequisite message" }
     }
 
     fun toJson(): JsonObject = buildJsonObject {
@@ -34,7 +36,7 @@ internal data class WebWorkflowStartOption(
         put("available", reasons.isEmpty())
         put("reasons", JsonArray(reasons.map(::JsonPrimitive)))
         put("prerequisite", prerequisite?.let { fact -> buildJsonObject {
-            put("reasonCode", checkNotNull(fact.reasonCode)); put("unknown", fact.unknown)
+            put("reasonCode", checkNotNull(fact.reasonCode)); put("unknown", fact.unknown); put("message", fact.message)
         } } ?: JsonNull)
         put("checkedAtStart", checkedAtStart)
         put("inputRevisionIds", JsonArray(inputRevisionIds.map(::JsonPrimitive)))
@@ -43,11 +45,16 @@ internal data class WebWorkflowStartOption(
     companion object {
         /** Same codes the start command refuses with; ordered as admission checks them. */
         val REASONS = listOf("RECOVERY_REQUIRED", "SERVICE_STOPPED", "UPLOAD_CAPACITY", "WORKFLOW_PREREQUISITE_UNAVAILABLE",
-            "ACTIVE_RUN", "CAPACITY_UNAVAILABLE", "INPUT_REVISION_REQUIRED", "INPUT_REVISION_UNAVAILABLE")
+            "ACTIVE_RUN", "CAPACITY_UNAVAILABLE", "INPUT_REVISION_REQUIRED", "INPUT_REVISION_UNAVAILABLE", "STORE_LIMIT")
+        /** Prerequisite messages are fixed server vocabulary, never probe or exception text. */
+        const val MAX_MESSAGE = 512
     }
 }
 
-/** Read-only `GET jobs/{id}/start-controls` projection, bound to the public job version it was computed for. */
+/**
+ * Read-only `GET jobs/{id}/start-controls` projection, naming the public job version it was computed for. Its reasons
+ * also depend on service-wide state (capacity, uploads, readiness), so that version is not a validator for it.
+ */
 internal data class WebWorkflowStartControls(val jobId: String, val jobVersion: String, val options: List<WebWorkflowStartOption>) {
     fun toJson(): JsonObject = buildJsonObject {
         put("jobId", jobId); put("jobVersion", jobVersion)

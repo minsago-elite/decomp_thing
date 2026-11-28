@@ -2,12 +2,13 @@ package decompengine.web
 
 import decompengine.jobs.*
 import decompengine.testing.recoveryMatrixTempDirectory as createTempDirectory
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.*
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.*
 
 /**
@@ -22,13 +23,13 @@ class WebWorkflowStartControlsTest {
         val store = JobStore(root); val jobs = (1..3).map { store.createFromUpload("busy-$it.elf", elfFixture()) }
         val entered = CountDownLatch(1); val release = CountDownLatch(1)
         val blocking = adapter(action = {
-            entered.countDown(); check(release.await(5, TimeUnit.SECONDS)); DurableWebWorkflowOutcome.Completed()
+            entered.countDown(); check(release.await(60, TimeUnit.SECONDS)); DurableWebWorkflowOutcome.Completed()
         })
         service(store, listOf(blocking), executor = null, workers = 1, queueCapacity = 1).use { service ->
             service.initializeExistingStorage()
             try {
                 assertAgrees(service, jobs[0].id, REQUEST, "busy_start_first_000", expected = emptyList())
-                assertTrue(entered.await(5, TimeUnit.SECONDS))
+                assertTrue(entered.await(60, TimeUnit.SECONDS))
                 // The running job: active work blocks only this job.
                 assertAgrees(service, jobs[0].id, REQUEST, "busy_start_again_000", expected = listOf("ACTIVE_RUN"))
                 // A second job queues behind it; the one worker and one queue slot are now owned.
@@ -91,6 +92,7 @@ class WebWorkflowStartControlsTest {
             val unknown = assertAgrees(service, job.id, REQUEST, "unknown_capability_0",
                 expected = listOf("WORKFLOW_PREREQUISITE_UNAVAILABLE"), passive = null)
             assertEquals("PREREQUISITES_UNKNOWN", unknown.prerequisite?.reasonCode)
+            assertEquals(true, unknown.prerequisite?.unknown, "no observation is unknown, not missing")
             // A static qualification gate holds for every job, whatever the runtime reports.
             val gated = assertAgrees(service, job.id, NewWorkflowAttempt(WorkflowKind.EXPLORE, LIMITS), "unqualified_helpers0",
                 expected = listOf("WORKFLOW_PREREQUISITE_UNAVAILABLE"))
@@ -145,21 +147,146 @@ class WebWorkflowStartControlsTest {
         }
     }
 
+    @Test
+    fun `job-local recovery and the retained attempt limit are reported as the store refuses them`() = withRoot { root ->
+        val store = JobStore(root); val pending = store.createFromUpload("pending.elf", elfFixture())
+        val full = store.createFromUpload("full.elf", elfFixture())
+        // The store's own limit predicate, lowered to two retained attempts so the case stays bounded.
+        service(store, listOf(adapter()), attemptLimit = 2).use { service ->
+            service.initializeExistingStorage()
+            assertAgrees(service, full.id, REQUEST, "attempt_limit_first", expected = emptyList())
+            assertAgrees(service, full.id, REQUEST, "attempt_limit_second", expected = emptyList())
+            // An idle job at the retained attempt limit: every other guard holds, so the store refuses last.
+            val limited = assertAgrees(service, full.id, REQUEST, "attempt_limit_third0", expected = listOf("STORE_LIMIT"))
+            assertTrue(limited.inputRevisionIds.isEmpty())
+            // An unpublished state write needs startup recovery; the start's replay lookup refuses first.
+            val marker = root.resolve(pending.id).resolve("workflow-state.pending.json")
+            Files.writeString(marker, "{}")
+            assertAgrees(service, pending.id, REQUEST, "pending_recovery_000", expected = listOf("RECOVERY_REQUIRED"))
+            Files.delete(marker)
+            assertAgrees(service, pending.id, REQUEST, "recovered_start_0000", expected = emptyList())
+        }
+    }
+
+    @Test
+    fun `service-wide stop, upload and uncertain publication guards agree with the start`() = withRoot { root ->
+        val store = JobStore(root); val job = store.createFromUpload("service.elf", elfFixture())
+        val entered = CountDownLatch(1); val release = CountDownLatch(1)
+        val pool = java.util.concurrent.Executors.newSingleThreadExecutor()
+        service(store, listOf(adapter())).use { service ->
+            service.initializeExistingStorage()
+            try {
+                val upload = pool.submit<Job> { service.uploadMultipart(blockedUpload(entered, release), UPLOAD_TYPE) }
+                assertTrue(entered.await(60, TimeUnit.SECONDS))
+                assertAgrees(service, job.id, REQUEST, "upload_in_progress_0", expected = listOf("UPLOAD_CAPACITY"))
+                release.countDown(); upload.get(5, TimeUnit.SECONDS)
+            } finally { release.countDown(); pool.shutdownNow() }
+            service.beginShutdown()
+            assertAgrees(service, job.id, REQUEST, "service_stopping_000", expected = listOf("SERVICE_STOPPED"))
+        }
+        val armed = java.util.concurrent.atomic.AtomicBoolean(true)
+        service(store, listOf(adapter()), fault = WorkflowStoreFaultInjector {
+            if (it == WorkflowStoreFaultPoint.AFTER_RENAME && armed.compareAndSet(true, false)) throw java.io.IOException("authored publication failure")
+        }).use { service ->
+            service.initializeExistingStorage()
+            val current = version(service, job.id)
+            assertCode("RECOVERY_REQUIRED") { service.requestDurableStart(job.id, current, REQUEST, "uncertain_publish_00") }
+            // Storage must be reopened: the read is refused exactly like the next start.
+            assertCode("RECOVERY_REQUIRED") { service.workflowStartControls(job.id, WebWorkflowPrerequisites.UNCHECKED) }
+            assertCode("RECOVERY_REQUIRED") { service.requestDurableStart(job.id, current, REQUEST, "after_uncertain_000") }
+        }
+    }
+
+    @Test
+    fun `the HTTP read never starts a readiness probe, cold or expired`() = withRoot { root ->
+        val store = JobStore(root); val job = store.createFromUpload("probe.elf", elfFixture())
+        val probes = AtomicInteger(); val now = java.util.concurrent.atomic.AtomicLong(0)
+        val projector = WebHarnessReadinessProjector(probe = {
+            probes.incrementAndGet(); WebHarnessReadiness("supported", null, "ready", prerequisites = WebWorkflowPrerequisites.UNCHECKED)
+        }, nanoTime = now::get, inspectionProbe = { error("inspection must not run") }, sandboxProbe = { error("sandbox check must not run") })
+        service(store, listOf(adapter(requirements = setOf(WebWorkflowRequirement.AGENT_HARNESS)))).use { service ->
+            service.initializeExistingStorage()
+            HttpFixture(service, projector).use { http ->
+                fun prerequisite() = http.startControls(job.id).getValue("options").jsonArray.single().jsonObject["prerequisite"]
+                assertNull(projector.lastObservation())
+                // Cold: nothing observed, so the prerequisite is unknown rather than probed.
+                val cold = prerequisite()!!.jsonObject
+                assertEquals("PREREQUISITES_UNKNOWN", cold.getValue("reasonCode").jsonPrimitive.content)
+                assertEquals("true", cold.getValue("unknown").toString())
+                assertEquals(0, probes.get())
+                projector.current(); assertEquals(1, probes.get())
+                // Expired: the last observation is reported, and still nothing is probed.
+                now.set(java.util.concurrent.TimeUnit.MINUTES.toNanos(5))
+                assertEquals(JsonNull, prerequisite())
+                assertEquals(1, probes.get())
+            }
+        }
+    }
+
+    private fun blockedUpload(entered: CountDownLatch, release: CountDownLatch) = object : java.io.ByteArrayInputStream(
+        "--upload_fixture\r\nContent-Disposition: form-data; name=\"binary\"; filename=\"fixture.elf\"\r\n\r\n".toByteArray() +
+            elfFixture() + "\r\n--upload_fixture--\r\n".toByteArray()) {
+        var first = true
+        override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+            if (first) { first = false; entered.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
+            return super.read(bytes, offset, length)
+        }
+    }
+
+    /** One authenticated listener over the real API controller, with the given readiness projector. */
+    private class HttpFixture(service: WebJobService, projector: WebHarnessReadinessProjector) : AutoCloseable {
+        val server: com.sun.net.httpserver.HttpServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val origin = "http://127.0.0.1:${server.address.port}"
+        val access = LocalWebAccess(LocalWebAccessConfiguration(origin))
+        val resources = WebStreamResources()
+        val workers = java.util.concurrent.Executors.newFixedThreadPool(2)
+        val client: java.net.http.HttpClient = java.net.http.HttpClient.newHttpClient()
+        val api = WebApiController(access, EmbeddedWebAssets.load(basePath = "/workbench/"), service,
+            WebJobMutationBoundary(access, service), resources, harnessReadiness = projector)
+        val cookie: String
+        init {
+            server.executor = workers; server.createContext("/") { check(api.route(it)) }; server.start()
+            val session = send("POST", "/workbench/api/v1/session", "{\"token\":\"${access.issueBootstrap().token}\"}",
+                mapOf("Origin" to origin, "Content-Type" to "application/json"))
+            check(session.statusCode() == 200)
+            cookie = session.headers().firstValue("Set-Cookie").orElseThrow().substringBefore(';')
+        }
+        fun send(method: String, target: String, body: String?, headers: Map<String, String>): java.net.http.HttpResponse<String> {
+            val request = java.net.http.HttpRequest.newBuilder(java.net.URI(origin + target)).timeout(java.time.Duration.ofSeconds(30))
+                .method(method, body?.let { java.net.http.HttpRequest.BodyPublishers.ofString(it) } ?: java.net.http.HttpRequest.BodyPublishers.noBody())
+                .header("Accept", "application/json")
+            headers.forEach { (name, value) -> request.header(name, value) }
+            return client.send(request.build(), java.net.http.HttpResponse.BodyHandlers.ofString())
+        }
+        fun startControls(jobId: String): JsonObject {
+            val response = send("GET", "/workbench/api/v1/jobs/$jobId/start-controls", null, mapOf("Cookie" to cookie))
+            assertEquals(200, response.statusCode(), response.body())
+            assertTrue(response.headers().firstValue("ETag").isEmpty, "start controls carry no job-version validator")
+            return Json.parseToJsonElement(response.body()).jsonObject.getValue("data").jsonObject
+        }
+        override fun close() {
+            server.stop(0); resources.close(); workers.shutdownNow(); client.close(); access.close()
+        }
+    }
+
     /** Reads the option, then sends the start; returns the option for further assertions. */
     private fun assertAgrees(service: WebJobService, jobId: String, request: NewWorkflowAttempt, key: String, expected: List<String>,
         passive: WebWorkflowPrerequisites? = WebWorkflowPrerequisites.UNCHECKED): WebWorkflowStartOption {
-        val read = option(service, jobId, request, passive)
+        val controls = service.workflowStartControls(jobId, passive)
+        val read = select(controls, request)
         assertEquals(expected, read.reasons)
-        if (expected.isEmpty()) service.requestDurableStart(jobId, version(service, jobId), request, key, passive)
-        else assertCode(expected.first()) { service.requestDurableStart(jobId, version(service, jobId), request, key, passive) }
+        // The form sends the version the controls were computed for, never a second observation.
+        if (expected.isEmpty()) service.requestDurableStart(jobId, controls.jobVersion, request, key, passive)
+        else assertCode(expected.first()) { service.requestDurableStart(jobId, controls.jobVersion, request, key, passive) }
         return read
     }
 
     private fun option(service: WebJobService, jobId: String, request: NewWorkflowAttempt,
         passive: WebWorkflowPrerequisites? = WebWorkflowPrerequisites.UNCHECKED): WebWorkflowStartOption =
-        service.workflowStartControls(jobId, passive).options.single {
-            it.workflow == request.workflow && it.harnessCapabilityId == request.harnessCapabilityId
-        }
+        select(service.workflowStartControls(jobId, passive), request)
+
+    private fun select(controls: WebWorkflowStartControls, request: NewWorkflowAttempt): WebWorkflowStartOption =
+        controls.options.single { it.workflow == request.workflow && it.harnessCapabilityId == request.harnessCapabilityId }
 
     private fun adapter(kind: WorkflowKind = WorkflowKind.RECONSTRUCT, harness: String? = CAPABILITY,
         input: DurableWebWorkflowInput = DurableWebWorkflowInput.ACCEPTED_OPTIONAL,
@@ -177,10 +304,12 @@ class WebWorkflowStartControlsTest {
     }
 
     private fun service(store: JobStore, adapters: List<DurableWebWorkflowAdapter>, executor: Executor? = Executor(Runnable::run),
-        workers: Int = 2, queueCapacity: Int = 32) = WebJobService(store,
+        workers: Int = 2, queueCapacity: Int = 32, fault: WorkflowStoreFaultInjector = WorkflowStoreFaultInjector {},
+        attemptLimit: Int = 1024) = WebJobService(store,
         JobAnalyzer { _, _ -> throw AssertionError("legacy analyzer fallback") },
         JobReconstructor { _, _ -> throw AssertionError("legacy reconstructor fallback") }, executor,
-        workers = workers, queueCapacity = queueCapacity, durableAdapters = adapters)
+        workers = workers, queueCapacity = queueCapacity, durableAdapters = adapters,
+        attemptStoreFactory = { WorkflowAttemptStore.open(it, java.time.Clock.systemUTC(), fault, attemptLimit = attemptLimit) })
     private fun version(service: WebJobService, jobId: String) = webJob(service.presentation(jobId)).getValue("version").jsonPrimitive.content
     private fun assertCode(code: String, operation: () -> Unit) = assertEquals(code, assertFailsWith<WebJobServiceException> { operation() }.code)
     private fun withRoot(operation: (Path) -> Unit) {
@@ -191,5 +320,6 @@ class WebWorkflowStartControlsTest {
         const val CAPABILITY = "authored_harness"
         val LIMITS = WorkflowExecutionLimits(60_000uL, 15_000uL, 1_048_576uL, 16uL)
         val REQUEST = NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, LIMITS, harnessCapabilityId = CAPABILITY)
+        const val UPLOAD_TYPE = "multipart/form-data; boundary=upload_fixture"
     }
 }

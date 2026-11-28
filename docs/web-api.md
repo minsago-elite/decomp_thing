@@ -160,7 +160,7 @@ internal storage optimization and must not merge identity, permissions or histor
 | `POST J/runs` | `202 run`, `Location: R` | `workflowStart` request, explicit option, server-approved limits, input policy and fresh readiness checks, job If-Match; #163/#478 |
 | `POST R/cancel` | `202 run` or `200 run` if already terminal | Closed `workflowCancel` request, idempotent recorded intent, run If-Match; #163 |
 | `POST R/recover` | `202 run`, `Location` of a new attempt | Closed `recover` request; explicit `retry` or capability-gated `resume`; run If-Match and idempotency; #486 |
-| `GET J/start-controls` | `200 workflowStartControls`, strong job ETag | Read-only per-option start eligibility for this job with closed reasons in admission order; passive readiness only, never probes; reserves nothing; #503 |
+| `GET J/start-controls` | `200 workflowStartControls`, no ETag | Read-only per-option start eligibility for this job with closed reasons in admission order; last readiness observation only, never probes; reserves nothing; #503 |
 | `GET R/controls` | `200 attemptControls`, strong run ETag | Read-only cancel/retry/resume eligibility with closed reasons; reserves nothing; #528/#529 |
 | `GET R/snapshot` | `200 snapshot`, ETag | Run state and consistent event watermark; #174 |
 | `GET R/queue-position` | `200 queuePosition` | Approximate sampled position of one queued attempt; no query, counts only; #530 |
@@ -371,15 +371,26 @@ shared `AgentSessionJournal` policy still needs a registered adapter (#68).
 `GET J/start-controls` returns `workflowStartControls`: the public job version it
 was computed for and, for each described workflow option, `available`, every
 unmet start guard as a closed `reasons` list in the order `POST J/runs` checks
-them (`RECOVERY_REQUIRED`, `SERVICE_STOPPED`, `UPLOAD_CAPACITY`,
-`WORKFLOW_PREREQUISITE_UNAVAILABLE`, `ACTIVE_RUN`, `CAPACITY_UNAVAILABLE`,
-`INPUT_REVISION_REQUIRED`, `INPUT_REVISION_UNAVAILABLE`), the first unmet
-prerequisite's reason code, whether the sandbox helper check runs at start, and
-the input revisions the start would accept now. It shares the service's
-admission predicates, so the first reason is the refusal a start with valid
-request fields would receive. It uses only the passive readiness snapshot, never
-starts a probe or agent and is not a reservation; job version, key, limits,
-launch selection and the chosen revision are still checked by the command.
+them (`RECOVERY_REQUIRED` for job-local startup recovery, `SERVICE_STOPPED`,
+`UPLOAD_CAPACITY`, `WORKFLOW_PREREQUISITE_UNAVAILABLE`, `ACTIVE_RUN`,
+`CAPACITY_UNAVAILABLE`, `INPUT_REVISION_REQUIRED` or `INPUT_REVISION_UNAVAILABLE`,
+`STORE_LIMIT`), the first unmet prerequisite's reason code with its fixed server
+message, whether the sandbox helper check runs at start, and the input revisions
+the start would accept now. It shares the service's and store's admission
+predicates, so the first reason is the refusal a start with valid request fields
+would receive. Reasons are service codes: `POST J/runs` maps some of them to a
+different public error (for example `CAPACITY_UNAVAILABLE` and `UPLOAD_CAPACITY`
+to `429 QUOTA_EXCEEDED`, `WORKFLOW_PREREQUISITE_UNAVAILABLE` to
+`503 CAPABILITY_UNAVAILABLE`). `checkedAtStart` means the start runs the bounded
+sandbox helper check itself, which can still refuse it.
+
+The read uses only the last readiness observation and never starts a probe or
+agent; with no observation yet, prerequisites are unknown. It is not a
+reservation, and job version, key, limits, launch selection and the chosen
+revision are still checked by the command. It has no ETag: its reasons also
+change with other jobs' work, uploads and readiness, which the job version does
+not track. An uncertain workflow publication refuses the read with
+`RECOVERY_REQUIRED`, as it refuses every start, until storage is reopened.
 
 `GET R/controls` returns `attemptControls`: the run version and state, the
 recorded input revision, `cancel`, `retry` and `resume` each with `available`

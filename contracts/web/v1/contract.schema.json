@@ -5237,7 +5237,8 @@
         "ACTIVE_RUN",
         "CAPACITY_UNAVAILABLE",
         "INPUT_REVISION_REQUIRED",
-        "INPUT_REVISION_UNAVAILABLE"
+        "INPUT_REVISION_UNAVAILABLE",
+        "STORE_LIMIT"
       ]
     },
     "workflowStartOption": {
@@ -5267,7 +5268,7 @@
           "items": {
             "$ref": "#/definitions/workflowStartReason"
           },
-          "maxItems": 8,
+          "maxItems": 9,
           "uniqueItems": true
         },
         "prerequisite": {
@@ -5280,11 +5281,17 @@
                 },
                 "unknown": {
                   "type": "boolean"
+                },
+                "message": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 512
                 }
               },
               "required": [
                 "reasonCode",
-                "unknown"
+                "unknown",
+                "message"
               ],
               "additionalProperties": false
             },

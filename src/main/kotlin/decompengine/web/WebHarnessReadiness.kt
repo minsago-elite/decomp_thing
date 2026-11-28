@@ -152,6 +152,14 @@ internal class WebHarnessReadinessProjector(
         return withObservation(result, nanoTime())
     }
 
+    /**
+     * The last passive observation, folded with a current operator inspection, without refreshing it. Reads that
+     * must never start a probe use this; null means nothing has been observed yet. An expired observation is
+     * still the last one: admission refreshes readiness itself.
+     */
+    @Synchronized
+    fun lastObservation(): WebHarnessReadiness? = cached?.let { withObservation(it, nanoTime()) }
+
     /** Only an explicit operator inspection may run the existing execution-capable helper check. */
     @Synchronized
     fun inspect(): WebHarnessReadiness {

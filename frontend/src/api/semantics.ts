@@ -189,7 +189,7 @@ function checkAttemptControls(value: AttemptControls): void {
 }
 
 const START_REASON_ORDER = ['RECOVERY_REQUIRED', 'SERVICE_STOPPED', 'UPLOAD_CAPACITY', 'WORKFLOW_PREREQUISITE_UNAVAILABLE',
-  'ACTIVE_RUN', 'CAPACITY_UNAVAILABLE', 'INPUT_REVISION_REQUIRED', 'INPUT_REVISION_UNAVAILABLE'] as const;
+  'ACTIVE_RUN', 'CAPACITY_UNAVAILABLE', 'INPUT_REVISION_REQUIRED', 'INPUT_REVISION_UNAVAILABLE', 'STORE_LIMIT'] as const;
 
 /** Start eligibility per option, in admission order; never a reservation or authorization. */
 function checkWorkflowStartControls(value: WorkflowStartControls): void {
@@ -200,6 +200,7 @@ function checkWorkflowStartControls(value: WorkflowStartControls): void {
     requireValue((option.prerequisite !== null) === option.reasons.includes('WORKFLOW_PREREQUISITE_UNAVAILABLE'));
     requireValue(!(option.checkedAtStart && option.prerequisite !== null));
     requireValue(new Set(option.inputRevisionIds).size === option.inputRevisionIds.length);
+    requireValue(!(option.reasons.includes('INPUT_REVISION_REQUIRED') && option.reasons.includes('INPUT_REVISION_UNAVAILABLE')));
     if (option.reasons.some(reason => reason.startsWith('INPUT_REVISION_'))) requireValue(option.inputRevisionIds.length === 0);
     requireValue(option.capabilityId.startsWith(`workflow-${option.workflow}-`));
   }

@@ -453,9 +453,10 @@ internal class WebApiController(
                 resource.matches(Regex("jobs/[^/]+/start-controls")) -> {
                     access.authorize(exchange, WebEndpointPolicy.privateRead())
                     requireNoWebApiQuery(exchange); requireJsonAccept(exchange)
-                    // The passive snapshot only: reading eligibility never starts a probe or an agent.
-                    val controls = jobs.workflowStartControls(resource.split('/')[1], readiness().prerequisites)
-                    exchange.responseHeaders.set("ETag", "\"${controls.jobVersion}\"")
+                    // The last observation only: reading eligibility never starts a probe or an agent. No ETag: the
+                    // reasons also change with other jobs' work and readiness, which the job version does not track.
+                    val passive = harnessReadiness.lastObservation()?.withAgentInspection(agentPreflight.snapshot())
+                    val controls = jobs.workflowStartControls(resource.split('/')[1], passive?.prerequisites)
                     sendWebApiResponse(exchange, 200, "workflowStartControls", controls.toJson())
                 }
                 resource.matches(Regex("jobs/[^/]+/runs")) && exchange.requestMethod == "POST" -> {

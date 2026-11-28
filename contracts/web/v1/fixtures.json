@@ -839,6 +839,14 @@
       "valid": false
     },
     {
+      "file": "fixtures/start-controls-recovery-limit.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/invalid-start-controls-both-input-reasons.json",
+      "valid": false
+    },
+    {
       "file": "fixtures/invalid-run-recovery-without-predecessor.json",
       "valid": false
     },

@@ -17,7 +17,8 @@
         ],
         "prerequisite": {
           "reasonCode": "EXPLORATION_HELPERS_UNQUALIFIED",
-          "unknown": false
+          "unknown": false,
+          "message": "Exploration helper ownership and cancellation are not yet qualified for production use, so exploration cannot run on this server."
         },
         "checkedAtStart": false,
         "inputRevisionIds": []
@@ -33,7 +34,8 @@
         ],
         "prerequisite": {
           "reasonCode": "HARNESS_NOT_CONFIGURED",
-          "unknown": false
+          "unknown": false,
+          "message": "No agent harness is configured."
         },
         "checkedAtStart": false,
         "inputRevisionIds": []
@@ -62,7 +64,8 @@
         ],
         "prerequisite": {
           "reasonCode": "HARNESS_NOT_CONFIGURED",
-          "unknown": false
+          "unknown": false,
+          "message": "No agent harness is configured."
         },
         "checkedAtStart": false,
         "inputRevisionIds": []
