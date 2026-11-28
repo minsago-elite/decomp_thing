@@ -6,7 +6,7 @@ import decompengine.agent.AgentSessionJournalFixtures.privateFile
 import decompengine.agent.AgentSessionJournalFixtures.sha
 import decompengine.agent.AgentSessionJournalFixtures.tree
 import decompengine.agent.AgentSessionJournalFixtures.write
-import decompengine.agent.AgentWorkflowProgress
+import decompengine.agent.AgentSessionInspectionDeadlineException
 import decompengine.jobs.Job
 import decompengine.jobs.WorkflowAttempt
 import decompengine.jobs.WorkflowKind
@@ -14,10 +14,12 @@ import decompengine.jobs.WorkflowResumeRestoration
 import decompengine.jobs.WorkflowRunState
 import decompengine.jobs.WorkflowTerminalReason
 import decompengine.jobs.elfFixture
-import decompengine.repair.RepairRunStatus
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
+import org.junit.jupiter.api.Assertions.assertTimeoutPreemptively
 import org.junit.jupiter.api.io.TempDir
+import java.lang.reflect.Proxy
+import java.time.Duration
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Instant
@@ -126,8 +128,89 @@ class AgentSessionCheckpointPolicyTest {
         assertEquals(DurableWebWorkflowCheckpoint.Refused(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH),
             inspect(AgentSessionCheckpointPolicy(maximumJournals = 1)))
         val ticks = AtomicInteger()
-        assertFailsWith<IllegalStateException> {
+        assertFailsWith<AgentSessionInspectionDeadlineException> {
             AgentSessionCheckpointPolicy(deadlineNanos = 1, clock = { ticks.getAndIncrement().toLong() }).inspect(request())
+        }
+    }
+
+    @Test
+    fun `journals are counted as they are discovered across modules`() {
+        // Each listing fits the cap on its own; together they exceed it.
+        for (task in listOf("module-a", "module-b")) {
+            module(task)
+            write(sessions.resolve(sha(task)).resolve(sha("second-workflow-$task")),
+                completedState(task, mapOf("$task.c" to sha("/* $task */\n")), workflowSha256 = sha("second-workflow-$task")))
+        }
+        assertIs<DurableWebWorkflowCheckpoint.Verified>(inspect(AgentSessionCheckpointPolicy(maximumJournals = 4)))
+        assertEquals(DurableWebWorkflowCheckpoint.Refused(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH),
+            inspect(AgentSessionCheckpointPolicy(maximumJournals = 3)))
+    }
+
+    @Test
+    fun `the deadline and cancellation propagate from traversal, record reads and workspace hashing`() {
+        module("module-a"); module("module-b")
+        // Expire at every poll position in turn: none may be mapped to a refusal.
+        var position = 1
+        while (true) {
+            var polls = 0
+            val limit = position
+            val outcome = runCatching {
+                AgentSessionCheckpointPolicy(deadlineNanos = 1_000, clock = { if (++polls > limit) 10_000L else 0L }).inspect(request())
+            }
+            val failure = outcome.exceptionOrNull()
+            if (failure == null) {
+                // Once the deadline falls after the last poll, the same journals verify.
+                assertIs<DurableWebWorkflowCheckpoint.Verified>(outcome.getOrThrow())
+                break
+            }
+            assertIs<AgentSessionInspectionDeadlineException>(failure, "poll $position")
+            position++
+        }
+        assertTrue(position > 10, "traversal, record reads and hashing should each poll the deadline")
+        Thread.currentThread().interrupt()
+        try {
+            assertFailsWith<InterruptedException> { inspect() }
+        } finally {
+            Thread.interrupted()
+        }
+    }
+
+    @Test
+    fun `a journal changed while its workspace is hashed refuses the checkpoint`() {
+        val changing = module("module-b")
+        module("module-a")
+        var changed = false
+        val outcome = AgentSessionCheckpointPolicy().inspect(request()) {
+            if (!changed) {
+                changed = true
+                privateFile(changing.resolve("session.json.pending"), "partial".toByteArray())
+            }
+        }
+        assertEquals(DurableWebWorkflowCheckpoint.Refused(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH), outcome)
+    }
+
+    @Test
+    fun `pending-only and misfiled quarantined journals are mismatches`() {
+        val pending = sessions.resolve(sha("module-a")).resolve(AgentSessionJournalFixtures.WORKFLOW_SHA256)
+        Files.createDirectories(pending)
+        privateFile(pending.resolve("session.json.pending"), "partial".toByteArray())
+        refused(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH)
+        temporary.resolve("reports").toFile().deleteRecursively()
+        // A quarantined journal filed under another module is a mismatch, which outranks quarantine.
+        val journal = module("module-a", mapOf("phase" to JsonPrimitive("QUARANTINED")))
+        refused(DurableWebWorkflowCheckpointRefusal.SESSION_QUARANTINED)
+        Files.move(journal.parent, sessions.resolve(sha("module-z")))
+        refused(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH)
+    }
+
+    @Test
+    fun `special files in the session tree are refused without blocking`() {
+        assertTimeoutPreemptively(Duration.ofSeconds(30)) {
+            module("module-a")
+            val fifo = sessions.resolve(sha("module-b"))
+            val process = ProcessBuilder("mkfifo", "-m", "600", fifo.toString()).start()
+            assertEquals(0, process.waitFor())
+            refused(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH)
         }
     }
 
@@ -144,16 +227,16 @@ class AgentSessionCheckpointPolicyTest {
 
     @Test
     fun `the agent reconstruction adapter wires the policy and production admission stays fenced`() {
-        val engines = object : WebWorkflowEngines {
-            val calls = AtomicInteger()
-            override fun explore(binary: Path, reportsDirectory: Path, activity: () -> Unit) { calls.incrementAndGet() }
-            override fun reconstruct(binary: Path, reportsDirectory: Path, mode: WebReconstructionMode, progress: AgentWorkflowProgress) {
-                calls.incrementAndGet()
+        // A dynamic proxy, so the double compiles against every WebWorkflowEngines shape (#1973 and #1974 change repair).
+        val calls = AtomicInteger()
+        val engines = Proxy.newProxyInstance(WebWorkflowEngines::class.java.classLoader, arrayOf(WebWorkflowEngines::class.java)) { proxy, method, arguments ->
+            when (method.name) {
+                "hashCode" -> System.identityHashCode(proxy)
+                "equals" -> proxy === arguments?.single()
+                "toString" -> "inert engines"
+                else -> { calls.incrementAndGet(); throw AssertionError("engine ${method.name} must not run") }
             }
-            override fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: String): RepairRunStatus {
-                calls.incrementAndGet(); return RepairRunStatus.NO_CHANGES
-            }
-        }
+        } as WebWorkflowEngines
         val adapters = productionDurableWebWorkflows(environment = emptyMap(), sensitiveValues = emptyList(), engines = engines)
         val reconstruct = adapters.filter { it.workflow == WorkflowKind.RECONSTRUCT }
         val agent = reconstruct.single { it.launch?.contactsAgent == true }
@@ -169,6 +252,6 @@ class AgentSessionCheckpointPolicyTest {
         val outcome = assertIs<DurableWebWorkflowOutcome.Failed>(agent.execute(
             DurableWebWorkflowContext(checkpoint.job, checkpoint.predecessor, temporary.resolve("direct"))))
         assertEquals(WorkflowTerminalReason.REFUSED, outcome.reason)
-        assertEquals(0, engines.calls.get(), "the uncontained agent route must not execute")
+        assertEquals(0, calls.get(), "the uncontained agent route must not execute")
     }
 }

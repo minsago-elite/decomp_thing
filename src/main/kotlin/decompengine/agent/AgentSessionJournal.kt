@@ -23,37 +23,6 @@ enum class AgentSessionResumePolicy {
     NEW_SESSION_FROM_PROJECT_EVIDENCE,
 }
 
-/** Read-only classification of a retained journal; see [AgentSessionJournal.inspect]. */
-sealed interface AgentSessionInspection {
-    /**
-     * A completed, cleanup-verified conversation whose durable workspace hashes still match. This is an
-     * upper bound: the peer must still advertise session/load and present the recorded identity.
-     */
-    data class Resumable(
-        val journalSha256: String,
-        val workflowSha256: String,
-        val taskId: String,
-        val completedTurns: Int,
-        val acceptedRevisionSha256: String?,
-    ) : AgentSessionInspection
-    data class Refused(val reason: AgentSessionInspectionRefusal) : AgentSessionInspection
-}
-
-enum class AgentSessionInspectionRefusal {
-    /** No journal record exists. */
-    MISSING,
-    /** The record, its commitment, permissions or publication state is not a complete trusted journal. */
-    TAMPERED,
-    /** The session is quarantined, failed to load, or retains a quarantine manifest. */
-    QUARANTINED,
-    /** The last process's cleanup was never verified, including a process that may still be running. */
-    CLEANUP_UNVERIFIED,
-    /** The workspace differs from, or cannot be hashed against, the journal's durable inventory. */
-    WORKSPACE_UNVERIFIED,
-    /** A clean journal with no completed conversation to load. */
-    NOT_RESUMABLE,
-}
-
 /** A recovery decision must not be converted into an unresolved candidate or overwritten source. */
 class AgentSessionRecoveryException(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
 
@@ -401,7 +370,7 @@ class AgentSessionJournal private constructor(
         }
 
         /** Verifies the commitment and structure of one journal record; the caller binds its identity. */
-        private fun decode(bytes: ByteArray): JsonObject {
+        internal fun decode(bytes: ByteArray): JsonObject {
             val parsed = OracleJson.parseCanonical(bytes, limits).jsonObject
             require(parsed.keys == keys + "sha256") { "session journal has unknown or missing fields" }
             val inner = JsonObject(parsed - "sha256")
@@ -415,91 +384,20 @@ class AgentSessionJournal private constructor(
         }
 
         /**
-         * Read-only recovery classification of one retained journal directory. It never creates, locks,
-         * renames or rewrites anything: no journal, lock, quarantine manifest or decision is recorded, so a
-         * refusal here leaves the evidence exactly as the owner left it for [open] and [reconcileWorkspace].
-         * It deliberately does not open `session.lock`, because closing any descriptor of a POSIX-locked file
-         * releases the owning process's lock. A live owner is instead visible as unverified cleanup, which
-         * [processStarting] records durably before a process starts.
-         *
-         * Reads are bounded: one journal of at most 1 MiB and the inventory limits of [captureWorkspaceFiles].
-         * [checkActive] is polled during workspace hashing and may throw to cancel; that is propagated.
+         * Read-only recovery classification of one retained journal directory; see [AgentSessionInspector].
+         * It never creates, locks, renames or rewrites anything, so no journal, lock, quarantine manifest or
+         * decision is recorded. [binding], when given, must match the record's workflow and task identity.
+         * [checkActive] is polled throughout; [InterruptedException] and [AgentSessionInspectionDeadlineException]
+         * always propagate and are never mapped to a refusal.
          */
         fun inspect(
             directory: Path,
             roots: List<AgentWorkspaceRoot>,
             checkActive: () -> Unit = {},
-        ): AgentSessionInspection {
-            fun refuse(reason: AgentSessionInspectionRefusal) = AgentSessionInspection.Refused(reason)
-            val record = directory.resolve("session.json")
-            val journal = try {
-                require(directory.isAbsolute && directory == directory.normalize()) { "session directory must be absolute and normalized" }
-                var ancestor = directory.root
-                for (part in directory) {
-                    ancestor = ancestor.resolve(part)
-                    require(!Files.isSymbolicLink(ancestor)) { "session directory has a linked ancestor" }
-                }
-                if (!Files.exists(record, NOFOLLOW_LINKS)) return refuse(AgentSessionInspectionRefusal.MISSING)
-                requirePrivate(directory, directory = true)
-                // An interrupted publication is unresolved evidence, even if the old record reads.
-                if (listOf("session.json.pending", "quarantine.json.pending").any { Files.exists(directory.resolve(it), NOFOLLOW_LINKS) }) {
-                    return refuse(AgentSessionInspectionRefusal.TAMPERED)
-                }
-                requirePrivate(directory.resolve("session.lock"), directory = false)
-                requirePrivate(record, directory = false)
-                // The commitment is a digest, not a signature: every field is still type-checked before it is trusted.
-                InspectedJournal(decode(readBounded(record)))
-            } catch (failure: InterruptedException) {
-                throw failure
-            } catch (_: Exception) {
-                return refuse(AgentSessionInspectionRefusal.TAMPERED)
-            }
-            if (journal.phase in setOf("QUARANTINED", "LOAD_FAILED") || Files.exists(directory.resolve("quarantine.json"), NOFOLLOW_LINKS)) {
-                return refuse(AgentSessionInspectionRefusal.QUARANTINED)
-            }
-            if (!journal.cleanupVerified) return refuse(AgentSessionInspectionRefusal.CLEANUP_UNVERIFIED)
-            val observed = try {
-                captureWorkspaceFiles(journal.workspaceFiles.keys, roots, checkActive)
-            } catch (failure: InterruptedException) {
-                throw failure
-            } catch (_: IllegalArgumentException) {
-                return refuse(AgentSessionInspectionRefusal.WORKSPACE_UNVERIFIED)
-            } catch (_: IllegalStateException) {
-                return refuse(AgentSessionInspectionRefusal.WORKSPACE_UNVERIFIED)
-            } catch (_: java.io.IOException) {
-                return refuse(AgentSessionInspectionRefusal.WORKSPACE_UNVERIFIED)
-            }
-            if (observed != journal.workspaceFiles) return refuse(AgentSessionInspectionRefusal.WORKSPACE_UNVERIFIED)
-            // The same completed, cleanup-verified phases chooseSession may load; anything else starts afresh.
-            if (journal.sessionId == null || journal.phase !in LOADABLE_PHASES) return refuse(AgentSessionInspectionRefusal.NOT_RESUMABLE)
-            return AgentSessionInspection.Resumable(journal.sha256, journal.workflowSha256, journal.taskId,
-                journal.completedTurns, journal.acceptedRevisionSha256)
-        }
+            binding: AgentSessionJournalBinding? = null,
+        ): AgentSessionInspection = AgentSessionInspector.inspect(directory, roots, checkActive, binding)
 
-        /** Every field inspection reads, extracted once so a mistyped committed value refuses as tampering. */
-        private class InspectedJournal(state: JsonObject) {
-            val sha256 = sessionDigest(OracleJson.canonicalBytes(state))
-            val phase = text(state, "phase")
-            val cleanupVerified = state.getValue("cleanupVerified").jsonPrimitive.also { require(!it.isString) }.boolean
-            val workspaceFiles = parseFiles(state.getValue("workspaceFiles").jsonArray)
-            val sessionId = if (state.getValue("sessionId") == JsonNull) null else text(state, "sessionId")
-            val workflowSha256 = text(state, "workflowSha256").also(::requireSessionDigest)
-            val taskId = text(state, "taskId").also { require(it.isNotBlank() && it.toByteArray().size <= 256) }
-            val completedTurns = state.getValue("turns").jsonArray.size
-            val acceptedRevisionSha256 = state.optionalText("acceptedRevisionSha256")?.also(::requireSessionDigest)
-
-            private fun text(state: JsonObject, key: String): String = state.getValue(key).jsonPrimitive.also { require(it.isString) }.content
-        }
-
-        private val LOADABLE_PHASES = setOf("TURN_FINISHED", "ACCEPTED", "REJECTED", "SESSION_READY")
-
-        private fun readBounded(path: Path): ByteArray = FileChannel.open(path, READ, NOFOLLOW_LINKS).use { input ->
-            require(input.size() <= MAXIMUM_BYTES) { "session journal exceeds its byte bound" }
-            val buffer = ByteBuffer.allocate(MAXIMUM_BYTES + 1)
-            while (buffer.hasRemaining() && input.read(buffer) >= 0) Unit
-            require(buffer.position() <= MAXIMUM_BYTES) { "session journal grew beyond its byte bound" }
-            buffer.array().copyOf(buffer.position())
-        }
+        internal const val MAXIMUM_RECORD_BYTES = MAXIMUM_BYTES
 
         private fun encoded(state: JsonObject): ByteArray = OracleJson.canonicalBytes(JsonObject(state + (
             "sha256" to JsonPrimitive(sessionDigest(OracleJson.canonicalBytes(state)))
@@ -601,7 +499,7 @@ private fun filesJson(files: Map<AgentWorkspacePath, String?>): JsonArray = Json
     },
 )
 
-private fun parseFiles(array: JsonArray): Map<AgentWorkspacePath, String?> {
+internal fun parseFiles(array: JsonArray): Map<AgentWorkspacePath, String?> {
     require(array.size in 1..4096)
     val result = linkedMapOf<AgentWorkspacePath, String?>()
     array.forEach { element ->
@@ -620,6 +518,6 @@ private fun parseFiles(array: JsonArray): Map<AgentWorkspacePath, String?> {
 private fun JsonObject.optionalText(key: String): String? = getValue(key).let {
     if (it == JsonNull) null else it.jsonPrimitive.content
 }
-private fun requireSessionDigest(value: String) = require(value.matches(Regex("[a-f0-9]{64}"))) { "invalid session digest" }
-private fun sessionDigest(bytes: ByteArray): String =
+internal fun requireSessionDigest(value: String) = require(value.matches(Regex("[a-f0-9]{64}"))) { "invalid session digest" }
+internal fun sessionDigest(bytes: ByteArray): String =
     MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }

@@ -1,8 +1,13 @@
 package decompengine.web
 
+import decompengine.acp.LinuxDescriptor
+import decompengine.acp.LinuxFilesystemSyscalls
+import decompengine.acp.LinuxSyscallException
 import decompengine.agent.AgentSessionInspection
+import decompengine.agent.AgentSessionInspectionDeadlineException
 import decompengine.agent.AgentSessionInspectionRefusal
-import decompengine.agent.AgentSessionJournal
+import decompengine.agent.AgentSessionInspector
+import decompengine.agent.AgentSessionJournalBinding
 import decompengine.agent.AgentWorkspaceRoot
 import decompengine.jobs.WorkflowResumeRestoration
 import decompengine.oracle.core.OracleJson
@@ -10,9 +15,7 @@ import decompengine.project.sha256
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import java.nio.file.Files
-import java.nio.file.LinkOption.NOFOLLOW_LINKS
-import java.nio.file.Path
+import java.io.IOException
 
 /**
  * Read-only checkpoint policy for agent reconstruction attempts (#2018). It reconciles every module journal the
@@ -20,8 +23,10 @@ import java.nio.file.Path
  * never locks, quarantines or records a decision; the owner's later [AgentSessionJournal.reconcileWorkspace]
  * remains the only path that quarantines.
  *
- * Verified means every retained journal holds a completed, cleanup-verified conversation over an unchanged
- * workspace. It is an upper bound, not a live resume: the agent adapter registers no continuation, so the service
+ * Traversal is descriptor-relative through [AgentSessionInspector], counts journals as it discovers them and polls
+ * the deadline and cancellation throughout; both propagate rather than becoming a refusal. Verified means every
+ * retained journal, filed under its own module and workflow identity, holds a cleanup-verified conversation with a
+ * completed turn of its current session over an unchanged workspace, and was unchanged when rechecked. It is an upper bound, not a live resume: the agent adapter registers no continuation, so the service
  * still refuses resume as `RESUME_UNSUPPORTED`, and agent execution stays fenced by module-compilation
  * containment. Live ACP session resume is tracked by #2020.
  */
@@ -32,50 +37,73 @@ internal class AgentSessionCheckpointPolicy(
 ) : DurableWebWorkflowCheckpointPolicy {
     init { require(maximumJournals in 1..MAXIMUM_JOURNALS && deadlineNanos > 0) }
 
-    override fun inspect(request: DurableWebWorkflowCheckpointRequest): DurableWebWorkflowCheckpoint {
+    override fun inspect(request: DurableWebWorkflowCheckpointRequest): DurableWebWorkflowCheckpoint = inspect(request) {}
+
+    /** [afterWorkspaceHashed] is the inspector's test seam, invoked once per journal. */
+    internal fun inspect(request: DurableWebWorkflowCheckpointRequest, afterWorkspaceHashed: () -> Unit): DurableWebWorkflowCheckpoint {
         val started = clock()
+        // Interruption and the deadline propagate from every poll; the service records them as unverified.
         val checkActive = {
             if (Thread.currentThread().isInterrupted) throw InterruptedException("checkpoint inspection interrupted")
-            check(clock() - started < deadlineNanos) { "checkpoint inspection exceeded its deadline" }
+            if (clock() - started >= deadlineNanos) throw AgentSessionInspectionDeadlineException("checkpoint inspection exceeded its deadline")
         }
         val reports = request.predecessorReportsDirectory.toAbsolutePath().normalize()
+        LinuxFilesystemSyscalls.requireSupported(reports)
         val sourceTree = reports.resolve("source-tree")
         val roots = listOf(AgentWorkspaceRoot("project", sourceTree))
         // The layout SourceTree's session continuation writes: <root sha>/<module sha>/<workflow sha>.
-        val sessions = reports.resolve(".decomp-agent-sessions").resolve(sha256(sourceTree.toString().toByteArray()))
-        val journals = try {
-            if (!Files.exists(sessions, NOFOLLOW_LINKS)) return refuse(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISSING)
-            val modules = listDigestDirectories(sessions)
-            modules.flatMap { listDigestDirectories(it) }.also {
-                require(it.size <= maximumJournals) { "too many retained session journals" }
+        val sessionsPath = reports.resolve(".decomp-agent-sessions").resolve(sha256(sourceTree.toString().toByteArray()))
+        val sessions = try {
+            AgentSessionInspector.pinDirectory(sessionsPath, checkActive)
+        } catch (failure: LinuxSyscallException) {
+            return refuse(if (failure.errno == LinuxFilesystemSyscalls.ENOENT) DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISSING
+                else DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH)
+        } catch (_: IOException) {
+            return refuse(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH)
+        }
+        val verified = mutableListOf<Pair<String, AgentSessionInspection.Resumable>>()
+        var worst: DurableWebWorkflowCheckpointRefusal? = null
+        var discovered = 0
+        try {
+            sessions.use {
+                for (module in digestNames(sessions, maximumJournals, checkActive)) {
+                    checkActive()
+                    sessions.whileOpen { LinuxFilesystemSyscalls.openDirectoryAt(it, module) }.use { moduleDirectory ->
+                        // Count journals as they are discovered: a listing never exceeds the remaining budget.
+                        val workflows = digestNames(moduleDirectory, maximumJournals - discovered, checkActive)
+                        discovered += workflows.size
+                        for (workflow in workflows) {
+                            checkActive()
+                            val inspection = moduleDirectory.whileOpen { LinuxFilesystemSyscalls.openDirectoryAt(it, workflow) }.use { journal ->
+                                AgentSessionInspector.inspect(journal, roots, checkActive,
+                                    AgentSessionJournalBinding(workflow, module), afterWorkspaceHashed)
+                            }
+                            val refusal = when (inspection) {
+                                is AgentSessionInspection.Refused -> refusalFor(inspection.reason)
+                                is AgentSessionInspection.Resumable -> { verified.add("$module/$workflow" to inspection); null }
+                            }
+                            if (refusal != null && (worst == null || PRECEDENCE.indexOf(refusal) < PRECEDENCE.indexOf(worst))) worst = refusal
+                        }
+                    }
+                }
             }
         } catch (failure: InterruptedException) {
             throw failure
-        } catch (_: Exception) {
+        } catch (failure: AgentSessionInspectionDeadlineException) {
+            throw failure
+        } catch (_: IOException) {
+            return refuse(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH)
+        } catch (_: IllegalArgumentException) {
             return refuse(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH)
         }
-        if (journals.isEmpty()) return refuse(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISSING)
-        val verified = mutableListOf<Pair<Path, AgentSessionInspection.Resumable>>()
-        var worst: DurableWebWorkflowCheckpointRefusal? = null
-        for (journal in journals) {
-            checkActive()
-            val refusal = when (val inspection = AgentSessionJournal.inspect(journal, roots, checkActive)) {
-                is AgentSessionInspection.Refused -> refusalFor(inspection.reason)
-                is AgentSessionInspection.Resumable ->
-                    // A journal filed under another module or workflow identity is not this journal.
-                    if (journal.fileName.toString() != inspection.workflowSha256 ||
-                        journal.parent.fileName.toString() != sha256(inspection.taskId.toByteArray())) {
-                        DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH
-                    } else { verified.add(journal to inspection); null }
-            }
-            if (refusal != null && (worst == null || PRECEDENCE.indexOf(refusal) < PRECEDENCE.indexOf(worst))) worst = refusal
-        }
         worst?.let { return refuse(it) }
+        if (verified.isEmpty()) return refuse(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISSING)
+        checkActive()
         val identity = OracleJson.canonicalBytes(buildJsonObject {
             put("schema", "agent-session-checkpoint-v1")
             put("journals", JsonArray(verified.map { (path, inspection) ->
                 buildJsonObject {
-                    put("path", sessions.relativize(path).toString())
+                    put("path", path)
                     put("journalSha256", inspection.journalSha256)
                 }
             }))
@@ -83,20 +111,12 @@ internal class AgentSessionCheckpointPolicy(
         return DurableWebWorkflowCheckpoint.Verified(sha256(identity), WorkflowResumeRestoration.AGENT_SESSION)
     }
 
-    /** Sorted, bounded and link-free: every entry must be a directory named by a SHA-256 digest. */
-    private fun listDigestDirectories(parent: Path): List<Path> {
-        require(Files.isDirectory(parent, NOFOLLOW_LINKS))
-        val children = mutableListOf<Path>()
-        Files.newDirectoryStream(parent).use { stream ->
-            for (child in stream) {
-                require(children.size < maximumJournals) { "too many retained session entries" }
-                require(child.fileName.toString().matches(DIGEST) && Files.isDirectory(child, NOFOLLOW_LINKS)) {
-                    "unexpected session journal entry"
-                }
-                children.add(child)
-            }
-        }
-        return children.sortedBy { it.fileName.toString() }
+    /** Sorted names of a pinned directory, refused above [budget] entries or when any is not a digest. */
+    private fun digestNames(directory: LinuxDescriptor, budget: Int, checkActive: () -> Unit): List<String> {
+        val names = LinuxFilesystemSyscalls.directoryEntryNames(directory, budget + 1, checkActive)
+        if (names.size > budget) throw IOException("too many retained session journals")
+        if (names.any { !it.matches(DIGEST) }) throw IOException("unexpected session journal entry")
+        return names.sorted()
     }
 
     private fun refuse(reason: DurableWebWorkflowCheckpointRefusal) = DurableWebWorkflowCheckpoint.Refused(reason)
