@@ -114,6 +114,8 @@ image=decomp-thing-archival-ci
 image_build_context=()
 if [[ -n ${DECOMP_ARCHIVAL_GRADLE_RO_CACHE:-} ]]; then
   case $DECOMP_ARCHIVAL_GRADLE_RO_CACHE in
+    */./* | */../* | */. | */.. | *//*)
+      echo "archival Gradle read-only cache path must be normalized" >&2; exit 2 ;;
     "$PWD"/build/*) ;;
     *) echo "archival Gradle read-only cache must be beneath $PWD/build" >&2; exit 2 ;;
   esac
