@@ -517,7 +517,7 @@ try {
   const { manifest, data } = installation;
   const legacyFixture = values.mode === 'legacy' ? await seedLegacy(data) : null;
   const logFixture = values.mode === 'logs' ? await seedLogs(data) : null;
-  const historyFixture = values.mode === 'history' ? await seedHistory(data, { includeAccepted: true }) : null;
+  const historyFixture = values.mode === 'history' ? await seedHistory(data, { includeAccepted: true, includeNavigation: true }) : null;
   const sourcesFixture = values.mode === 'sources' ? await seedSources(data) : null;
   const restartFixture = values.mode === 'restart' ? await seedHistory(data) : null;
   const scaleFixture = values.mode === 'scale' ? await seedScale(data) : null;
