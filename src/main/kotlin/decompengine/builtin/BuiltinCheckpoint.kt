@@ -123,6 +123,9 @@ internal class BuiltinCheckpointStore(
     }
 }
 
+/** Version of the persisted checkpoint resume state; restore and the transcript schema share it. */
+internal const val BUILTIN_CHECKPOINT_STATE_VERSION = 2
+
 internal inline fun <T> guarded(block: () -> T): T = try { block() } catch (_: Exception) { throw BuiltinJournalException() }
 internal fun checkpointHash(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 internal fun checkpointStateHash(value: JsonObject, maximumBytes: Int): String = checkpointHash(boundedProviderJson(maximumBytes) {

@@ -403,20 +403,29 @@ class BuiltinInvocationArchiveTest {
 }
 
 /**
- * Drift guard for [BuiltinTranscriptSchema]: every schema-owned key, and every fixed value at a key
- * that carries one, must be registered. Tool arguments, tool parameter schemas and hash-keyed
- * repetition counts are content, not schema, and are skipped.
+ * Drift guard for [BuiltinTranscriptSchema] over real output from built-in tools: every schema-owned
+ * key (built-in tool parameter schemas included) must be registered, every string at a key with fixed
+ * values must be one of them, every fixed number or boolean must be registered, and every other
+ * numeric key must be registered as variable. Tool arguments and hash-keyed counts are content.
  */
 internal fun assertBuiltinFixedVocabulary(value: JsonElement) {
     fun walk(element: JsonElement, key: String?) {
         when (element) {
             is JsonObject -> element.forEach { (child, nested) ->
                 assertTrue(child in BuiltinTranscriptSchema.keys, "unregistered schema key: $child")
-                if (child !in setOf("arguments", "parameters", "repeated")) walk(nested, child)
+                if (child !in setOf("arguments", "repeated")) walk(nested, child)
             }
             is JsonArray -> element.forEach { walk(it, key) }
-            is JsonPrimitive -> if (element.isString && key != null) BuiltinTranscriptSchema.values[key]?.let {
-                assertTrue(element.content in it, "unregistered fixed value for $key: ${element.content}")
+            is JsonPrimitive -> if (key != null && element !is JsonNull) {
+                val fixed = BuiltinTranscriptSchema.literals[key]
+                when {
+                    element.isString -> BuiltinTranscriptSchema.values[key]?.let {
+                        assertTrue(element.content in it, "unregistered fixed value for $key: ${element.content}")
+                    }
+                    element.booleanOrNull != null -> fixed?.let { assertTrue(element.toString() in it, "unregistered literal for $key: $element") }
+                    fixed != null -> assertTrue(element.toString() in fixed, "unregistered literal for $key: $element")
+                    else -> assertTrue(key in BuiltinTranscriptSchema.variableNumbers, "unclassified numeric key: $key")
+                }
             }
         }
     }

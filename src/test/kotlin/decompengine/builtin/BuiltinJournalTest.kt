@@ -62,7 +62,8 @@ class BuiltinJournalTest {
 
     @Test fun `inadmissible secrets are refused and schema-owned literals never change type`() {
         listOf("true", "false", "null", "12345678", "short-1", "REDACTED", "", "prefix[REDACTED]", "********",
-            "ACTED-call-12", "x[REDACTED-tool-3]y", "inputTokens", "CHECKPOINT", "\"kind\":\"TERMINAL\"", "\"schemaVersion\":1")
+            "ACTED-call-12", "x[REDACTED-tool-3]y", "inputTokens", "CHECKPOINT", "\"kind\":\"TERMINAL\"", "\"schemaVersion\":1",
+            "version\":2", "additionalProperties")
             .forEachIndexed { index, secret ->
                 val refused = configuration("refused-$index")
                 // The sanitized configuration reason survives; it never contains the refused value.
@@ -279,7 +280,9 @@ class BuiltinJournalTest {
     }
 
     @Test fun `fixed syntax is refused at admission and syntax spanning fields fails closed at write`() {
-        for (secret in listOf("inputTokens", "CHECKPOINT", "\"kind\":\"TERMINAL\"", "\"schemaVersion\":1")) {
+        // Includes the checkpoint state version and built-in tool schema vocabulary, both generated, not hand-listed.
+        for (secret in listOf("inputTokens", "CHECKPOINT", "\"kind\":\"TERMINAL\"", "\"schemaVersion\":1",
+            "version\":$BUILTIN_CHECKPOINT_STATE_VERSION", "additionalProperties")) {
             val refused = configuration("fixed-${secret.hashCode()}")
             val failure = assertFailsWith<IllegalArgumentException> { BuiltinJournal.open(refused, request(), listOf(secret)) }
             assertEquals("Declared built-in secrets must not occur in fixed journal or archive syntax", failure.message)

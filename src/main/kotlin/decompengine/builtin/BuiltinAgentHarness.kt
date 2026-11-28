@@ -467,7 +467,7 @@ class BuiltinAgentHarness(
             val context = contextBytes(definitions)
             val remainingNanos = control.remaining().toNanos()
             val value = buildJsonObject {
-                put("version", 2); put("state", "READY_FOR_MODEL")
+                put("version", BUILTIN_CHECKPOINT_STATE_VERSION); put("state", "READY_FOR_MODEL")
                 put("loopLimitsSha256", digest(limits.toString().toByteArray()))
                 put("context", journalContext(definitions, redact = false)); put("contextSha256", digest(context)); put("sourceSha256", snapshot.sha256)
                 val authority = tools.checkpointAuthoritySha256(control)
@@ -510,7 +510,7 @@ class BuiltinAgentHarness(
             val required = setOf("version", "state", "loopLimitsSha256", "context", "contextSha256", "sourceSha256", "toolAuthoritySha256", "usage",
                 "eventSequence", "remainingWallClockNanos", "deadlineEpochMillis", "elapsedWallClockNanos", "usedCallIds", "repeated", "records", "contextEntries")
             check(value.keys == required || value.keys == required + "toolAudit")
-            check(value["version"] == JsonPrimitive(2) && value["state"] == JsonPrimitive("READY_FOR_MODEL"))
+            check(value["version"] == JsonPrimitive(BUILTIN_CHECKPOINT_STATE_VERSION) && value["state"] == JsonPrimitive("READY_FOR_MODEL"))
             check(value["loopLimitsSha256"] == JsonPrimitive(digest(limits.toString().toByteArray())))
             fun number(key: String) = value.getValue(key).jsonPrimitive.long
             val remainingNanos = number("remainingWallClockNanos")

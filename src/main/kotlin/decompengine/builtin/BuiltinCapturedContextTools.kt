@@ -88,16 +88,7 @@ internal class BuiltinCapturedContextTools(
     /** Whole-body digests come from context assembly when available, else are computed once per input. */
     private val bodyHashes = mutableMapOf<String, String>()
     private val records = mutableListOf<BuiltinContextToolAudit>()
-    val definitions = listOf(
-        ModelToolDefinition("list_directory", "List readable captured directory entries; empty path means the virtual root", schema(mapOf(
-            "path" to buildJsonObject { put("type", "string") },
-            "offset" to offsetSchema(),
-        ))),
-        ModelToolDefinition("list_evidence", "List immutable request evidence IDs and hashes, with bounded pagination", schema(mapOf("offset" to offsetSchema()))),
-        ModelToolDefinition("read_evidence", "Read immutable evidence text; use nextOffset for the next Unicode-safe page", schema(mapOf(
-            "id" to buildJsonObject { put("type", "string") }, "offset" to offsetSchema(),
-        ))),
-    )
+    val definitions = DEFINITIONS
 
     fun execute(call: ModelToolCall, control: BuiltinExecutionControl): BuiltinToolResult {
         control.checkpoint()
@@ -247,12 +238,26 @@ internal class BuiltinCapturedContextTools(
     }
     private fun json(write: (com.fasterxml.jackson.core.JsonGenerator) -> Unit) =
         BuiltinToolResult(boundedProviderJson(maximumResultBytes, write).decodeToString())
-    private fun schema(properties: Map<String, JsonObject>) = buildJsonObject {
-        put("type", "object"); put("additionalProperties", false)
-        putJsonObject("properties") { properties.forEach { (name, value) -> put(name, value) } }
-        putJsonArray("required") { properties.keys.forEach { add(it) } }
-    }
-    private fun offsetSchema() = buildJsonObject { put("type", "integer"); put("minimum", 0); put("maximum", Int.MAX_VALUE) }
     private fun hash(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
-    private companion object { const val PAGE_ENTRIES = 64; const val PAGE_CHARACTERS = 4096 }
+    internal companion object {
+        private const val PAGE_ENTRIES = 64
+        private const val PAGE_CHARACTERS = 4096
+        private fun schema(properties: Map<String, JsonObject>) = buildJsonObject {
+            put("type", "object"); put("additionalProperties", false)
+            putJsonObject("properties") { properties.forEach { (name, value) -> put(name, value) } }
+            putJsonArray("required") { properties.keys.forEach { add(it) } }
+        }
+        private fun offsetSchema() = buildJsonObject { put("type", "integer"); put("minimum", 0); put("maximum", Int.MAX_VALUE) }
+        /** Stateless definitions; also the source of the transcript schema's tool vocabulary. */
+        val DEFINITIONS = listOf(
+            ModelToolDefinition("list_directory", "List readable captured directory entries; empty path means the virtual root", schema(mapOf(
+                "path" to buildJsonObject { put("type", "string") },
+                "offset" to offsetSchema(),
+            ))),
+            ModelToolDefinition("list_evidence", "List immutable request evidence IDs and hashes, with bounded pagination", schema(mapOf("offset" to offsetSchema()))),
+            ModelToolDefinition("read_evidence", "Read immutable evidence text; use nextOffset for the next Unicode-safe page", schema(mapOf(
+                "id" to buildJsonObject { put("type", "string") }, "offset" to offsetSchema(),
+            ))),
+        )
+    }
 }

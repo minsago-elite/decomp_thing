@@ -16,12 +16,7 @@ internal class BuiltinFilesystemDispatcher(
     private val filesystem: AcpFilesystemSession,
     private val maximumResultBytes: Int,
 ) {
-    val definitions = listOf(
-        definition("read_text", "Read a bounded authorized UTF-8 file", emptyMap()),
-        definition("write_text", "Replace authorized candidate text atomically", mapOf("content" to stringSchema())),
-        definition("search_text", "Find literal text in one authorized file, returning at most 100 lines",
-            mapOf("query" to buildJsonObject { put("type", "string"); put("minLength", 1); put("maxLength", 1024) })),
-    )
+    val definitions = DEFINITIONS
 
     fun execute(call: ModelToolCall, control: BuiltinExecutionControl): BuiltinToolResult {
         control.checkpoint()
@@ -77,13 +72,22 @@ internal class BuiltinFilesystemDispatcher(
         }.decodeToString()
     }
 
-    private fun definition(name: String, description: String, extra: Map<String, JsonObject>) = ModelToolDefinition(name, description,
-        buildJsonObject {
-            put("type", "object"); put("additionalProperties", false)
-            putJsonObject("properties") { put("root", stringSchema()); put("path", stringSchema()); extra.forEach { (key, value) -> put(key, value) } }
-            putJsonArray("required") { add("root"); add("path"); extra.keys.forEach { add(it) } }
-        })
-    private fun stringSchema() = buildJsonObject { put("type", "string") }
+    internal companion object {
+        private fun definition(name: String, description: String, extra: Map<String, JsonObject>) = ModelToolDefinition(name, description,
+            buildJsonObject {
+                put("type", "object"); put("additionalProperties", false)
+                putJsonObject("properties") { put("root", stringSchema()); put("path", stringSchema()); extra.forEach { (key, value) -> put(key, value) } }
+                putJsonArray("required") { add("root"); add("path"); extra.keys.forEach { add(it) } }
+            })
+        private fun stringSchema() = buildJsonObject { put("type", "string") }
+        /** Stateless definitions; also the source of the transcript schema's tool vocabulary. */
+        val DEFINITIONS = listOf(
+            definition("read_text", "Read a bounded authorized UTF-8 file", emptyMap()),
+            definition("write_text", "Replace authorized candidate text atomically", mapOf("content" to stringSchema())),
+            definition("search_text", "Find literal text in one authorized file, returning at most 100 lines",
+                mapOf("query" to buildJsonObject { put("type", "string"); put("minLength", 1); put("maxLength", 1024) })),
+        )
+    }
 }
 
 class BuiltinCapturedExecutionEvidence(

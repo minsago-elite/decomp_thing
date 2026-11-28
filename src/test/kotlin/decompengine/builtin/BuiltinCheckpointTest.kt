@@ -74,7 +74,6 @@ class BuiltinCheckpointTest {
         assertTrue(evidence.journal!!.complete); assertFalse(evidence.journal.indeterminate)
         val inspection = BuiltinJournal.inspect(fixture.journal, AgentExecutionRequestBinding.capture(request()), evidence.journal.commitment)
         assertEquals(1, inspection.records.count { it["kind"] == JsonPrimitive("RESUME") })
-        inspection.records.forEach(::assertBuiltinFixedVocabulary) // Checkpoint, resume and loop records use registered vocabulary.
         assertEquals(1, inspection.records.count { it["kind"] == JsonPrimitive("TOOL_REQUEST") })
     }
 
