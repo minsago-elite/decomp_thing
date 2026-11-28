@@ -437,9 +437,9 @@ it('restores the function filters, sort and page cursor through Back, Forward an
     await act(() => { if (direction === 'back') history.back(); else history.forward(); });
     await waitFor(() => expect(location.search).toBe(search));
   };
-  const form = () => ({ search: (screen.getByRole('searchbox', { name: copy.search }) as HTMLInputElement).value,
-    evidence: (screen.getByRole('combobox', { name: copy.evidenceFilter }) as HTMLSelectElement).value,
-    sort: (screen.getByRole('combobox', { name: copy.sort }) as HTMLSelectElement).value });
+  const form = () => ({ search: screen.getByRole<HTMLInputElement>('searchbox', { name: copy.search }).value,
+    evidence: screen.getByRole<HTMLSelectElement>('combobox', { name: copy.evidenceFilter }).value,
+    sort: screen.getByRole<HTMLSelectElement>('combobox', { name: copy.sort }).value });
   try {
     const view = render(<App basePath="/nested" session={auth} />);
     await screen.findByText('Showing 1–3 of 5 matching functions (5 recorded).');
