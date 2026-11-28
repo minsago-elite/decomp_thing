@@ -295,6 +295,30 @@ it('moves focus that Back or Forward removed to the case-list control leading ba
   } finally { focus.mockRestore(); auth.dispose(); cleanup(); }
 }, 15000);
 
+it('handles a control the browser unfocused before Back or Forward, as Chrome does for its toolbar traversal', async () => {
+  const auth = await session();
+  history.replaceState(null, '', overview);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Read exploration evidence' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Read retained case details' }));
+    await screen.findByText(pageText(20, 23, 1));
+    fireEvent.click(screen.getByRole('button', { name: 'Next cases' }));
+    const inspect = await screen.findByRole('button', { name: 'Inspect case "case_21"' });
+    inspect.focus(); fireEvent.click(inspect);
+    await waitFor(() => expect(location.search).toBe(`?${opened}&explorationPage=2&explorationCase=21`));
+    // Chrome unfocuses the control before popstate; the removed row still hands focus to Next cases.
+    inspect.blur(); expect(document.activeElement).toBe(document.body);
+    await traverse('back', `${overview}?${opened}`);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Next cases' })));
+    // A surviving control that the browser unfocused gets focus back.
+    const filter = sourceFilter();
+    filter.focus(); filter.blur(); expect(document.activeElement).toBe(document.body);
+    await traverse('forward', `${overview}?${opened}&explorationPage=2&explorationCase=21`);
+    await waitFor(() => expect(document.activeElement).toBe(sourceFilter()));
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
 it('treats an over-long address without exploration keys as absent, and explains one that carries them', async () => {
   const auth = await session();
   history.replaceState(null, '', `${overview}?x=${'y'.repeat(4100)}`);
