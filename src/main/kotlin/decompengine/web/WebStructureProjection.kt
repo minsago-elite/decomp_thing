@@ -294,6 +294,9 @@ internal object WebStructureProjectionCodec {
                 ProjectFileRole.entries.singleOrNull { it.wireName == wire } ?: refused("role")
             }.toSet()
             val contentKind = factSection.text().let { wire -> ProjectContentKind.entries.singleOrNull { it.wireName == wire } ?: refused("content kind") }
+            // GeneratedFileEvidence validates by sorting a copy (reference array, merge scratch and the result) and
+            // by a uniqueness set (nodes and table); charge both before constructing it.
+            charge(3L * (16L + 8L * entityCount) + 64L + 48L * entityCount + 8L * Integer.highestOneBit(maxOf(1, entityCount * 2)) * 2 + 256L)
             GeneratedFileEvidence(path, sha256, generator, prompt, entityIds, accepted, roles, contentKind)
         }
         val facts = WebStructureManifestFacts(confidence, factSection.boolean(),

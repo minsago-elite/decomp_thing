@@ -1823,6 +1823,45 @@ class WebProgramStructureTest {
         assertTrue("projection-refused" in phases && "parse-manifest-json" in phases, "$phases")
     }
 
+    @Test fun `a change observed while a receipt reads is a revision change without a canonical reread`() {
+        val modelPath = "reports/runs/$runId/source-tree/reports/program_model.json"
+        for (streaming in listOf(true, false)) {
+            val revision = standard()
+            val reference = revision.commit()
+            val original = revision.files.getValue(modelPath)
+            var receipts = 0
+            var canonicalModelReads = 0
+            // The bytes change while the receipt reads them, then come back before any later read could look.
+            fun observeChange(): Nothing {
+                receipts++
+                revision.files[modelPath] = captured(original.bytes.copyOf().also { it[0] = ' '.code.toByte() })
+                try {
+                    if (streaming) throw decompengine.repair.StableFileChangedException("stable hash file changed during reading")
+                    throw decompengine.jobs.ArtifactChangedException("artifact changed while it was read")
+                } finally { revision.files[modelPath] = original }
+            }
+            val evidence = WebSourceCatalogEvidence(listOf(profile), { captured(inputBytes).copy(identity = INPUT_IDENTITY) },
+                { _, path, maximum ->
+                    if (path == modelPath) { if (!streaming && receipts == 0) observeChange(); canonicalModelReads++ }
+                    val file = revision.files[path] ?: error("Unexpected read $path")
+                    if (file.bytes.size > maximum) throw RepairBudgetExceededException("fixture exceeds $maximum")
+                    file
+                }, null, null, null,
+                if (!streaming) null else { _, path, _ ->
+                    if (path == modelPath) observeChange()
+                    val file = revision.files.getValue(path)
+                    decompengine.repair.StableFileDigest(file.sha256, file.bytes.size.toLong(), file.identity, false)
+                })
+            val phases = mutableListOf<String>()
+            assertEquals("SOURCE_REVISION_CHANGED", assertFailsWith<WebAccessDenied>("streaming=$streaming") {
+                evidence.readStructureMeasured(reference, WebProgramStructureCache(), { phase, _ -> phases += phase }) { index, _ -> index }
+            }.code)
+            assertEquals(1, receipts, "streaming=$streaming")
+            assertEquals(0, canonicalModelReads, "streaming=$streaming")
+            assertFalse("projection-refused" in phases || "parse-manifest-json" in phases, "$phases")
+        }
+    }
+
     @Test fun `an identity without a lossless UTF-8 form is not published and stays distinct canonically`() {
         // The canonical reader admits an escaped unpaired surrogate; a lossy encoder would map it to "fn_?".
         val json = model(listOf(
@@ -1894,6 +1933,14 @@ class WebProgramStructureTest {
             }
         }
         assertFailsWith<WebStructureProjectionRefused> { WebStructureProjectionCodec.decode(good + 0, revision.reference, metadata) }
+        // The confidence record's validation copies (sorted copy and uniqueness set) are charged: 500,000 thirty-character
+        // IDs fit the decode budget without those copies (~66 MB) but not with them (~110 MB); 150,000 fit either way.
+        fun withConfidenceIds(count: Int) = WebStructureProjectionCodec.encode(decoded.index, WebStructureProjectionCodec.binding(good),
+            decoded.retention, WebStructureManifestFacts(GeneratedFileEvidence("reports/confidence.json", "e".repeat(64), "fixture", null,
+                List(count) { "e" + it.toString().padStart(29, '0') }, null, setOf(ProjectFileRole.EVIDENCE), ProjectContentKind.UTF8_TEXT), true, 0, 0))
+        assertFailsWith<WebStructureProjectionRefused> { WebStructureProjectionCodec.decode(withConfidenceIds(500_000), revision.reference, metadata) }
+        assertEquals(150_000, WebStructureProjectionCodec.decode(withConfidenceIds(150_000), revision.reference, metadata)
+            .facts.confidenceFile!!.entityIds.size)
         // Stored charges whose wrapped sum equals the retained total are refused by the bounded aggregate.
         val wrapped = LongArray(WebStructureCharge.entries.size).also {
             it[0] = Long.MAX_VALUE; it[1] = Long.MAX_VALUE; it[2] = decoded.index.retainedBytes + 2

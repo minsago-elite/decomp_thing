@@ -498,10 +498,17 @@ class JobStore internal constructor(
             decompengine.repair.hashStableRegularFile(root, "$jobId/$relativePath", { size ->
                 if (size > maximumBytes) throw decompengine.repair.RepairBudgetExceededException("receipt exceeds read limit")
                 authorized = size
-            }, { _, total -> require(total <= authorized) { "artifact grew while it was read" } }, {},
+            }, { _, total ->
+                if (total > authorized) throw decompengine.repair.StableFileChangedException("artifact grew while it was read")
+            }, {},
                 validateMetadata = { descriptor ->
                     if (descriptor.identity.linkCount != 1) throw JobStoreException("artifact has more than one filesystem name")
                 }, classifyUtf8 = false, chunkBytes = 256 * 1024)
+        } catch (_: decompengine.repair.StableFileChangedException) {
+            // The same three outcomes as a capture: a change observed while hashing is never "unavailable".
+            throw ArtifactChangedException("artifact changed while it was hashed")
+        } catch (_: decompengine.repair.StableFileUnavailableException) {
+            throw JobStoreException("artifact is unavailable")
         } catch (_: IOException) {
             throw JobStoreException("artifact is unavailable or its path changed")
         }

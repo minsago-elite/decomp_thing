@@ -267,9 +267,9 @@ internal class WebSourceCatalogEvidence(
      * validated manifest when the projection was published, and the manifest bytes are unchanged here.
      *
      * Only admission failures fall back to the canonical records. Once the commitment and binding match, a receipt
-     * that observes different model or plan bytes is a revision change (409): a canonical reread could otherwise
-     * see restored bytes and succeed despite the observed conflict. An absent or oversized record still falls
-     * back, so the canonical reader reports it as it always has.
+     * that observes different model or plan bytes, or observes them changing while it reads, is a revision change
+     * (409): a canonical reread could otherwise see restored bytes and succeed despite the observed conflict. An
+     * absent or oversized record still falls back, so the canonical reader reports it as it always has.
      */
     private fun projected(reference: WebRevisionSourceReference, committed: decompengine.jobs.WorkflowStructureProjection, root: String,
         input: StableRegularFile, captured: StableRegularFile, descriptor: StableRegularFile, timing: ((String, Long) -> Unit)?,
@@ -325,6 +325,10 @@ internal class WebSourceCatalogEvidence(
         } catch (failure: Exception) {
             if (failure is java.util.concurrent.CancellationException || failure is InterruptedException ||
                 failure is java.io.InterruptedIOException || Thread.currentThread().isInterrupted) throw failure
+            // A change the pinned reader observed while hashing or capturing is a mismatch, never "unavailable".
+            if (failure is decompengine.jobs.ArtifactChangedException || failure is decompengine.repair.StableFileChangedException) {
+                throw EvidenceReceiptMismatch()
+            }
             throw WebStructureProjectionRefused("record unavailable")
         }
         if (sha256 != expected.sha256 || size != expected.sizeBytes) throw EvidenceReceiptMismatch()
