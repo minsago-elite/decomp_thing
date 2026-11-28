@@ -63,6 +63,48 @@ class WebJobServiceTest {
         }
     }
 
+    @Test fun `a build log that grows past its limit after admission is still the oversized outcome (#536)`() {
+        val root = createTempDirectory(Path.of("build/test-tmp/build-log-growth").toAbsolutePath().also { Files.createDirectories(it) }, "case-")
+        try {
+            val store = JobStore(root)
+            val job = store.createFromUpload("fixture.elf", elfFixture()).id
+            val runId = WorkflowAttemptStore.open(root).use { attempts ->
+                val version = (attempts.inspect(job) as decompengine.jobs.WorkflowJobInspection.Available).snapshot.version
+                val queued = attempts.create(job, version, decompengine.jobs.NewWorkflowAttempt(decompengine.jobs.WorkflowKind.RECONSTRUCT,
+                    decompengine.jobs.WorkflowExecutionLimits(60000u, 15000u, 1048576u, 16u)))
+                val running = attempts.transition(job, queued.attempt.runId, queued.attempt.version, decompengine.jobs.WorkflowTransition.Start)
+                attempts.transition(job, running.attempt.runId, running.attempt.version, decompengine.jobs.WorkflowTransition.Finish(
+                    decompengine.jobs.WorkflowRunState.COMPLETED, decompengine.jobs.WorkflowTerminalReason.COMPLETED))
+                queued.attempt.runId
+            }
+            val relative = "reports/runs/$runId/source-tree/reports/build.log"
+            val log = root.resolve("$job/$relative")
+            Files.createDirectories(log.parent)
+            Files.write(log, ByteArray(10) { 'x'.code.toByte() })
+            WebJobService(store, JobAnalyzer { _, _ -> error("Unexpected execution") }, inertReconstructor).use { service ->
+                service.initializeExistingStorage()
+                // The real pinned reader: the size is admitted, then the log grows past the limit while it is read.
+                fun growAfterAdmission() {
+                    var armed = false
+                    store.artifactCaptureHooks = JobStore.ArtifactCaptureHooks({ armed = true }) {
+                        if (armed) { armed = false; Files.write(log, ByteArray(32), java.nio.file.StandardOpenOption.APPEND) }
+                    }
+                }
+                try {
+                    growAfterAdmission()
+                    // v1 log content: the oversized flag that the route reports as 413 LOG_TOO_LARGE.
+                    val (_, captured, oversized) = service.readRunBuildLog(job, runId, 16)
+                    assertTrue(oversized); kotlin.test.assertNull(captured)
+                    Files.write(log, ByteArray(10) { 'x'.code.toByte() })
+                    growAfterAdmission()
+                    // Legacy download: the budget refusal the route maps to 413 LOG_TOO_LARGE.
+                    assertIs<decompengine.repair.PostAdmissionGrowthException>(
+                        assertFailsWith<decompengine.repair.RepairBudgetExceededException> { service.readArtifact(job, relative, 16) })
+                } finally { store.artifactCaptureHooks = null }
+            }
+        } finally { root.toFile().deleteRecursively() }
+    }
+
     @Test fun `API library admits ten thousand sorted identities and counts unrelated entries independently`() {
         val ids = (1..10_000).map { it.toString(16).padStart(32, '0') }
         val unrelated = (1..512).map { "retained-$it" }

@@ -1902,6 +1902,48 @@ class UploadServerTest {
     }
 
     @Test
+    fun `reserved run sidecars are neither listed nor served by the legacy artifact route (#536)`() {
+        val parent = Path.of("build/test-tmp/run-sidecars").toAbsolutePath().createDirectories()
+        val dataDir = createTempDirectory(parent, "case-")
+        val job = decompengine.jobs.JobStore(dataDir).createFromUpload("fixture.elf", decompengine.jobs.elfFixture()).id
+        val runId = decompengine.jobs.WorkflowAttemptStore.open(dataDir).use { store ->
+            val version = (store.inspect(job) as decompengine.jobs.WorkflowJobInspection.Available).snapshot.version
+            val queued = store.create(job, version, decompengine.jobs.NewWorkflowAttempt(
+                decompengine.jobs.WorkflowKind.RECONSTRUCT, decompengine.jobs.WorkflowExecutionLimits(60000u, 15000u, 1048576u, 16u)))
+            val running = store.transition(job, queued.attempt.runId, queued.attempt.version, decompengine.jobs.WorkflowTransition.Start)
+            store.transition(job, running.attempt.runId, running.attempt.version, decompengine.jobs.WorkflowTransition.Finish(
+                decompengine.jobs.WorkflowRunState.COMPLETED, decompengine.jobs.WorkflowTerminalReason.COMPLETED,
+                decompengine.jobs.WorkflowCandidate("revision_candidate", "ab".repeat(32))))
+            queued.attempt.runId
+        }
+        val name = decompengine.jobs.RunSidecars.STRUCTURE_PROJECTION
+        val staged = ".$name.4242.staged"
+        val run = dataDir.resolve("$job/reports/runs/$runId").createDirectories()
+        run.resolve("notes.txt").writeText("public")
+        run.resolve(name).writeText("sidecar")
+        run.resolve(staged).writeText("staging")
+        assertEquals(listOf("reports/runs/$runId/notes.txt"),
+            listLegacyArtifactSummaries(WebReportContext(run, "reports/runs/$runId", runId)).map { it.relativePath })
+        val server = UploadServer("127.0.0.1", 0, dataDir,
+            JobAnalyzer { _, _ -> error("artifact reads must not analyze") },
+            JobReconstructor { _, _ -> error("artifact reads must not reconstruct") }, Executor(Runnable::run))
+        try {
+            server.start()
+            val base = "/jobs/$job/artifacts/reports/runs/$runId"
+            assertEquals(200, request(server, "GET", "$base/notes.txt").status)
+            for ((reserved, unknown) in listOf(name to "missing.bin", staged to ".missing.bin.4242.staged")) {
+                val refused = request(server, "GET", "$base/$reserved")
+                val absent = request(server, "GET", "$base/$unknown")
+                assertEquals(absent.status, refused.status, reserved)
+                assertEquals(404, refused.status, reserved)
+                val (left, right) = listOf(refused, absent).map { it.body.decodeToString().replace(Regex("[0-9a-f]{8}-[0-9a-f-]{27}"), "ID") }
+                assertEquals(right, left, reserved)
+                assertFalse("sidecar" in left || "staging" in left, left)
+            }
+        } finally { server.stop(0) }
+    }
+
+    @Test
     fun `older trace history and case pages retain authorized evidence across restart and reject stale or corrupt captures`() {
         val parent = Path.of("build/test-tmp/recorded-paged-http").toAbsolutePath().createDirectories()
         val dataDir = createTempDirectory(parent, "case-")

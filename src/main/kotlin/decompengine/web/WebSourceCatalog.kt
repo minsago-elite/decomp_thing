@@ -275,11 +275,14 @@ internal class WebSourceCatalogEvidence(
     }
 
     /**
-     * The committed projection sidecar, or null when any part of it cannot be admitted. The sidecar must have
-     * the committed SHA-256 and format; its binding must name this attempt and source revision, the captured
-     * input, manifest and descriptor, and a registered profile; and bounded streaming receipts of the model
-     * and plan records must match their bound path, size and SHA-256. Those records were bound from the
-     * validated manifest when the projection was published, and the manifest bytes are unchanged here.
+     * The committed projection sidecar, or null when it cannot be admitted. The sidecar must have the committed
+     * SHA-256 and format; its binding must name this attempt and source revision, the captured input, manifest and
+     * descriptor, and a registered profile; and bounded streaming receipts of the model and plan records must match
+     * their bound path, size and SHA-256. Those records were bound from the validated manifest when the projection
+     * was published, and the manifest bytes are unchanged here.
+     *
+     * Sidecar admission (reading, commitment, binding) and decoding fall back to the canonical records on any
+     * refusal. Receipts fail closed: see [ReceiptRead].
      */
     private fun projected(reference: WebRevisionSourceReference, committed: decompengine.jobs.WorkflowStructureProjection, root: String,
         input: StableRegularFile, captured: StableRegularFile, descriptor: StableRegularFile, timing: ((String, Long) -> Unit)?,
@@ -289,8 +292,15 @@ internal class WebSourceCatalogEvidence(
             val started = System.nanoTime()
             return try { action() } finally { timing(phase, System.nanoTime() - started) }
         }
+        /** Admission and decoding only: any refusal here falls back to the canonical records. */
+        fun <V : Any> admitted(action: () -> V): V? = try { action() } catch (failure: Exception) {
+            if (failure is java.util.concurrent.CancellationException || failure is InterruptedException ||
+                failure is java.io.InterruptedIOException || Thread.currentThread().isInterrupted) throw failure
+            timing?.invoke("projection-refused", 0)
+            null
+        }
         if (committed.formatVersion != WebStructureProjectionCodec.FORMAT_VERSION) return null
-        return try {
+        val (record, binding) = admitted {
             val record = measured("read-projection") {
                 readArtifact(reference.jobId, projectionPath(reference.runId), WebStructureProjectionCodec.MAXIMUM_BYTES.toLong())
             }
@@ -302,30 +312,80 @@ internal class WebSourceCatalogEvidence(
                 binding.sourceSha256 != reference.sourceSha256 || binding.inputSha256 != input.sha256 ||
                 binding.manifestSha256 != captured.sha256 || binding.descriptorSha256 != descriptor.sha256 ||
                 profiles[binding.profileId to binding.profileSha256] == null) throw WebStructureProjectionRefused("binding")
-            measured("verify-projection-evidence") {
-                receipt(reference.jobId, "$root/${binding.model.path}", binding.model, WebProgramStructureBuilder.MAXIMUM_MODEL_BYTES)
-                binding.plan?.let { receipt(reference.jobId, "$root/${it.path}", it, WebProgramStructureBuilder.MAXIMUM_PLAN_BYTES) }
-            }
-            val decoded = measured("decode-projection") {
+            record to binding
+        } ?: return null
+        val evidenceAdmitted = measured("verify-projection-evidence") {
+            receipt(reference.jobId, "$root/${binding.model.path}", binding.model, WebProgramStructureBuilder.MAXIMUM_MODEL_BYTES) &&
+                binding.plan?.let { receipt(reference.jobId, "$root/${it.path}", it, WebProgramStructureBuilder.MAXIMUM_PLAN_BYTES) } != false
+        }
+        if (!evidenceAdmitted) {
+            timing?.invoke("projection-refused", 0)
+            return null
+        }
+        val decoded = admitted {
+            measured("decode-projection") {
                 WebStructureProjectionCodec.decode(record.bytes, reference,
                     revisionSourceMetadataVersion(captured.sha256, descriptor.sha256, reference.sourceSha256))
             }
-            retention?.invoke(decoded.retention)
-            decoded.index
+        } ?: return null
+        retention?.invoke(decoded.retention)
+        return decoded.index
+    }
+
+    /**
+     * Every outcome of one receipt read, classified in one place. Only a matching [Observed] digest continues and
+     * only [CanonicalDecides] falls back; everything else fails closed, so a new failure type never reaches a
+     * canonical reread by default.
+     */
+    private sealed interface ReceiptRead {
+        class Observed(val sha256: String, val size: Long) : ReceiptRead
+        /** Confirmed absent before any byte was pinned, or over its limit on its initial size: the canonical reader reports it. */
+        data object CanonicalDecides : ReceiptRead
+        /** The reader observed a change, replacement, disappearance, growth or identity mismatch: 409. */
+        data object Changed : ReceiptRead
+        /** Any other failure, including generic I/O: propagated as the existing unavailable error, never a reread. */
+        class Failed(val failure: Exception) : ReceiptRead
+    }
+
+    /**
+     * Subtypes are tested before their parents: readers report a receipt's meaning as a subtype of the type existing
+     * callers always saw (a post-admission growth is still a budget refusal to them, a revalidation fault without
+     * evidence is still a change to them), so only this classifier distinguishes them.
+     */
+    private fun classifyReceiptFailure(failure: Exception): ReceiptRead = when (failure) {
+        is decompengine.repair.PostAdmissionGrowthException -> ReceiptRead.Changed
+        is decompengine.repair.StableRevalidationUnavailableException,
+        is decompengine.jobs.ArtifactRevalidationUnavailableException -> ReceiptRead.Failed(failure)
+        is decompengine.repair.AbsenceRevalidationChangedException, is decompengine.acp.LinuxPinnedBindingChangedException,
+        is decompengine.jobs.ArtifactObservedChangeException -> ReceiptRead.Changed
+        is RepairBudgetExceededException -> ReceiptRead.CanonicalDecides
+        is decompengine.repair.StableRegularFileAbsentException -> ReceiptRead.CanonicalDecides
+        is decompengine.jobs.ArtifactChangedException, is decompengine.repair.StableFileChangedException,
+        is decompengine.acp.LinuxRegularFileChangedException -> ReceiptRead.Changed
+        else -> ReceiptRead.Failed(failure)
+    }
+
+    /**
+     * One bounded receipt of a bound evidence record: true when it matches, false when the canonical reader must
+     * decide (confirmed absence or initial oversize). An observed mismatch or change is 409; any other failure
+     * propagates.
+     */
+    private fun receipt(jobId: String, path: String, expected: WebStructureRecord, maximum: Int): Boolean {
+        if (expected.sizeBytes > maximum) return false
+        val read = try {
+            (digestArtifact?.invoke(jobId, path, maximum.toLong())?.let { ReceiptRead.Observed(it.sha256, it.size) }
+                ?: readArtifact(jobId, path, maximum.toLong()).let { ReceiptRead.Observed(it.sha256, it.bytes.size.toLong()) })
         } catch (failure: Exception) {
             if (failure is java.util.concurrent.CancellationException || failure is InterruptedException ||
                 failure is java.io.InterruptedIOException || Thread.currentThread().isInterrupted) throw failure
-            timing?.invoke("projection-refused", 0)
-            null
+            classifyReceiptFailure(failure)
         }
-    }
-
-    /** One bounded streaming digest of a bound evidence record; a missing, oversized or different record refuses. */
-    private fun receipt(jobId: String, path: String, expected: WebStructureRecord, maximum: Int) {
-        if (expected.sizeBytes > maximum) throw WebStructureProjectionRefused("record size")
-        val (sha256, size) = digestArtifact?.invoke(jobId, path, maximum.toLong())?.let { it.sha256 to it.size }
-            ?: readArtifact(jobId, path, maximum.toLong()).let { it.sha256 to it.bytes.size.toLong() }
-        if (sha256 != expected.sha256 || size != expected.sizeBytes) throw WebStructureProjectionRefused("record changed")
+        return when (read) {
+            is ReceiptRead.Observed -> if (read.sha256 == expected.sha256 && read.size == expected.sizeBytes) true else revisionSourceChanged()
+            ReceiptRead.CanonicalDecides -> false
+            ReceiptRead.Changed -> revisionSourceChanged()
+            is ReceiptRead.Failed -> throw read.failure
+        }
     }
 
     /**
@@ -358,9 +418,10 @@ internal class WebSourceCatalogEvidence(
             verifyCapturedInput(reference.jobId, input)
             val index = built.index
             if (!WebStructureProjectionCodec.publishable(index)) return null
-            return WebStructureProjectionCodec.encode(index, WebStructureProjectionBinding(reference.jobId, reference.runId,
+            return try { WebStructureProjectionCodec.encode(index, WebStructureProjectionBinding(reference.jobId, reference.runId,
                 reference.revisionId, reference.sourceSha256, input.sha256, built.profile.id, built.profile.sha256, captured.sha256,
                 descriptor.sha256, checkNotNull(index.model), index.plan), built.retention, built.facts)
+            } catch (_: WebStructureProjectionUnencodable) { null }
         } finally { capturing.set(false) }
     }
 
