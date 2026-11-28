@@ -301,7 +301,7 @@ it('retains attempt panels and filter focus through a transient metadata refresh
     await act(async () => { rejectRefresh(new ApiClientError('http_error', { status: 503, serverCode: 'PRIVATE_DIAGNOSTIC', requestId })); await Promise.resolve(); });
     expect((await screen.findByRole('alert')).textContent).toContain(`Reference ID: ${requestId}.`);
     expect(document.body.textContent).not.toContain('PRIVATE_DIAGNOSTIC');
-    expect(screen.getByText('Previously loaded metadata may be outdated. Refresh to read current details.')).toBeTruthy();
+    expect(screen.getByText('Previously loaded attempt metadata may be outdated. Use Refresh attempt to read current details; independent evidence panels retain their own read state.')).toBeTruthy();
     expect(screen.getByText('9007199254740993')).toBeTruthy();
     expect(filter.value).toBe('abc123');
     expect(document.activeElement).toBe(filter);
@@ -397,7 +397,7 @@ it('retains only the verified history page through a transient refresh and expli
       await Promise.resolve();
     });
     expect((await screen.findByRole('alert')).textContent).toContain(`Reference ID: ${requestId}.`);
-    expect(screen.getByText('Previously loaded metadata may be outdated. Refresh to read current details.')).toBeTruthy();
+    expect(screen.getByText('Previously loaded attempts may be outdated. Use Refresh history to read current details.')).toBeTruthy();
     expect(document.activeElement).toBe(link);
     expect(window.getSelection()?.toString()).toContain('run_latest');
     expect(document.documentElement.scrollTop).toBe(314);
@@ -445,6 +445,33 @@ it('moves focus from a disappearing history retry control to the stable heading'
     expect(await screen.findByRole('link', { name: 'reconstruct: run_latest' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Retry this page' })).toBeNull();
     expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Recorded attempts' }));
+  } finally { auth.dispose(); }
+});
+
+it('keeps focus on an attempt the reader moved to while a delayed history retry was pending', async () => {
+  const auth = await session();
+  let rejectRefresh: (failure: unknown) => void = () => undefined;
+  let finishRetry: (response: unknown) => void = () => undefined;
+  transport.get.mockResolvedValueOnce(historyPage('run_latest', null))
+    .mockImplementationOnce(() => new Promise((_, reject) => { rejectRefresh = reject; }))
+    .mockImplementationOnce(() => new Promise(resolve => { finishRetry = resolve; }));
+  history.replaceState(null, '', `/nested/jobs/${sample.jobId}/runs`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const link = await screen.findByRole('link', { name: 'reconstruct: run_latest' });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh history' }));
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(2));
+    await act(async () => { rejectRefresh(new ApiClientError('network_error')); await Promise.resolve(); });
+    const retry = await screen.findByRole('button', { name: 'Retry this page' });
+    retry.focus();
+    fireEvent.click(retry);
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(3));
+    // A-J1: the reader moves to a retained attempt while the retry is still outstanding.
+    link.focus();
+    await act(async () => { finishRetry(historyPage('run_latest', null)); await Promise.resolve(); });
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Retry this page' })).toBeNull());
+    expect(screen.getByRole('link', { name: 'reconstruct: run_latest' })).toBe(link);
+    expect(document.activeElement).toBe(link);
   } finally { auth.dispose(); }
 });
 

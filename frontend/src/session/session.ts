@@ -39,6 +39,10 @@ export function createBrowserSession(gateway: SessionGateway, basePath: string) 
   let previousInstanceId: string | null | undefined;
   let controller: AbortController | null = null;
   let expiry: ReturnType<typeof setTimeout> | null = null;
+  // Runtime facts retained through a failed check stay bound to the session that read them (#527): `forget()` cancels the
+  // session timer, so this separate deadline drops them once that session would have expired.
+  let retainedDeadline: number | null = null;
+  let retainedExpiry: ReturnType<typeof setTimeout> | null = null;
   const listeners = new Set<(state: SessionState) => void>();
   const invalidatedListeners = new Set<(remote: boolean) => void>();
 
@@ -63,9 +67,30 @@ export function createBrowserSession(gateway: SessionGateway, basePath: string) 
     publish({ status: 'required', reason: 'session-changed' });
   });
 
+  function withoutRetainedRuntime(next: SessionState): SessionState {
+    if (next.status === 'authenticated' || next.status === 'required' || !next.runtime) return next;
+    const stripped = { ...next };
+    delete stripped.runtime;
+    delete stripped.runtimeReceipt;
+    return stripped;
+  }
+  function syncRetainedExpiry() {
+    const retains = state.status !== 'authenticated' && state.status !== 'required' && Boolean(state.runtime);
+    if (!retains || retainedDeadline === null) {
+      if (retainedExpiry !== null) clearTimeout(retainedExpiry);
+      retainedExpiry = null;
+      return;
+    }
+    if (retainedExpiry !== null) return;
+    retainedExpiry = setTimeout(() => {
+      retainedExpiry = null;
+      publish(state);
+    }, Math.min(Math.max(0, retainedDeadline - Date.now()), 2_147_483_647));
+  }
   function publish(next: SessionState) {
     if (disposed) return;
-    state = next;
+    state = retainedDeadline !== null && Date.now() >= retainedDeadline ? withoutRetainedRuntime(next) : next;
+    syncRetainedExpiry();
     for (const listener of listeners) listener(state);
   }
   function forget() {
@@ -125,6 +150,7 @@ export function createBrowserSession(gateway: SessionGateway, basePath: string) 
         limits: { ...bootstrap.limits }, runtime: { ...bootstrap.runtime },
       };
       const runtimeReceipt = captureReceiptTime();
+      retainedDeadline = Date.parse(bootstrap.sessionExpiresAt);
       // A new bootstrap generation replaces private views even when intermediate renders coalesce.
       publish({ status: 'authenticated', expiresAt: bootstrap.sessionExpiresAt, generation: viewGeneration, runtime, runtimeReceipt,
         ...(serverChanged ? { serverChanged: true as const } : {}) });
@@ -295,6 +321,8 @@ export function createBrowserSession(gateway: SessionGateway, basePath: string) 
       disposed = true;
       invalidation.close();
       forget();
+      if (retainedExpiry !== null) clearTimeout(retainedExpiry);
+      retainedExpiry = null;
       invalidatePending();
       listeners.clear();
       invalidatedListeners.clear();

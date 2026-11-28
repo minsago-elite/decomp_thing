@@ -14,17 +14,21 @@ function ReceiptText({ receipt, visible }: { receipt: ReceiptTime; visible: bool
   })}</>;
 }
 
+type ReceiptKind = keyof typeof copy.labels;
+const receiptId = (kind: ReceiptKind) => `metadata-receipt-${kind}`;
+
 /** A local display clock never refreshes data or announces repeated live-region updates. */
-export function MetadataReceipt({ kind, receipt }: { kind: keyof typeof copy.labels; receipt: ReceiptTime | undefined }) {
+export function MetadataReceipt({ kind, receipt }: { kind: ReceiptKind; receipt: ReceiptTime | undefined }) {
   const { visible } = useBrowserAvailability();
-  return <p class="metadata-receipt" aria-label={copy.labels[kind]}>{message(commonCopy.labeledValue, { label: copy.labels[kind], value: receipt
+  return <p class="metadata-receipt" id={receiptId(kind)} aria-label={copy.labels[kind]}>{message(commonCopy.labeledValue, { label: copy.labels[kind], value: receipt
     ? <ReceiptText receipt={receipt} visible={visible} /> : copy.unknown })}</p>;
 }
 
 /**
  * A consistent, non-live-region warning for a verified snapshot kept after a transient read failure.
- * A route may name its own resource; the markup and placement stay shared.
+ * Each view names its own resource and the control that reads it again; the warning is described by
+ * the same view's receipt age so both are announced together.
  */
-export function StaleMetadataNotice({ message: text = copy.retainedMetadataMayBeOutdated }: { message?: string }) {
-  return <p class="metadata-stale">{text}</p>;
+export function StaleMetadataNotice({ kind, message: text }: { kind: ReceiptKind; message: string }) {
+  return <p class="metadata-stale" aria-describedby={receiptId(kind)}>{text}</p>;
 }

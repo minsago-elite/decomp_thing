@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { assertRetainedObservation, countRequestsForPath, hasSuccessfulResponseAfter, requireVisibleTarget, staleNoticeExpression } from './packaged-browser-stale-context.mjs';
+import { assertRetainedObservation, countRequestsForPath, hasSuccessfulResponseAfter, requireVisibleTarget, staleNoticeExpression,
+  STALE_COPY, KEYBOARD_CASES, pressEnter, focusButtonExpression } from './packaged-browser-stale-context.mjs';
 import { seedHistory } from './packaged-browser-history.mjs';
 
 const retained = { identityMarker: 'fixture', focusedTarget: true, selectionLength: 12, scrollY: 160, targetTop: 240, targetVisible: true,
@@ -85,4 +86,23 @@ test('detects the stale notice by its shared markup and exact copy', () => {
   assert.equal(run([copy]), true);
   assert.equal(run([]), false);
   assert.equal(run([copy + ' extra']), false);
+});
+
+test('names each view\'s own recovery control in its stale notice', () => {
+  const controls = { dashboard: 'Refresh jobs', job: 'Refresh job', run: 'Refresh attempt', runHistory: 'Refresh history', runtime: 'Refresh runtime report' };
+  assert.deepEqual(Object.keys(STALE_COPY).sort(), Object.keys(controls).sort());
+  for (const [view, control] of Object.entries(controls)) assert.ok(STALE_COPY[view].includes(`Use ${control} to read current details`), view);
+  assert.ok(STALE_COPY.run.includes('independent evidence panels retain their own read state'));
+});
+
+test('activates keyboard cases with a real Enter key on controls the read disables', async () => {
+  assert.deepEqual(KEYBOARD_CASES.map(entry => entry.name), ['dashboard', 'runtime']);
+  for (const entry of KEYBOARD_CASES) assert.ok(STALE_COPY[entry.name] && entry.failedFocus && entry.recoveredFocus);
+  const calls = [];
+  await pressEnter({ call: async (method, params, sessionId) => { calls.push([method, params.type, params.key, params.text, sessionId]); } }, { sessionId: 'tab' });
+  assert.deepEqual(calls, [['Input.dispatchKeyEvent', 'keyDown', 'Enter', '\r', 'tab'], ['Input.dispatchKeyEvent', 'keyUp', 'Enter', undefined, 'tab']]);
+  const button = { textContent: ' Refresh jobs ', focus() { document.activeElement = button; } };
+  const document = { activeElement: null, querySelectorAll: () => [{ textContent: 'Other', focus() {} }, button] };
+  assert.equal(new Function('document', `return ${focusButtonExpression('Refresh jobs')};`)(document), true);
+  assert.equal(new Function('document', `return ${focusButtonExpression('Missing')};`)(document), false);
 });

@@ -8,6 +8,7 @@ import { ApiClientError } from '../src/api/errors';
 import { App } from '../src/app/App';
 import { createBrowserSession } from '../src/session/session';
 import { Dashboard } from '../src/jobs/Dashboard';
+import { notifyLibraryChanged } from '../src/jobs/libraryNotify';
 import { DEFAULT_FILTERS, jobFilters, filterSearch } from '../src/jobs/query';
 
 const transport = vi.hoisted(() => ({ get: vi.fn<(kind: string, path: string, settings: { signal: AbortSignal }) => Promise<unknown>>() }));
@@ -55,7 +56,7 @@ it('renders only a bounded page of a 10000-job library and navigates without bac
 it.each([
   [410, 'CURSOR_EXPIRED', 'This page snapshot expired.'],
   [503, 'LISTING_BUSY', 'Another job listing is in progress.'],
-])('keeps the displayed page truthful and avoids moving focus to a stale-data alert after a failed %s continuation', async (status, code, message) => {
+])('keeps the displayed page truthful and restores keyboard focus after a failed %s continuation', async (status, code, message) => {
   let rejectContinuation: (reason: unknown) => void = () => undefined;
   transport.get.mockResolvedValueOnce(page([job(1)], 'next_page'))
     .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectContinuation = reject; }))
@@ -71,22 +72,60 @@ it.each([
   await act(async () => { rejectContinuation(new ApiClientError('http_error', { status, serverCode: code })); await Promise.resolve(); });
   const alert = await screen.findByRole('alert');
   expect(alert.textContent).toContain(message);
-  expect(screen.getByText('Previously loaded metadata may be outdated. Refresh to read current details.')).toBeTruthy();
+  // #527: the retained rows' warning is the shared stale notice, described by the library receipt age.
+  expect(screen.getByText('Previously loaded jobs may be outdated. Use Refresh jobs to read current details.')
+    .getAttribute('aria-describedby')).toBe('metadata-receipt-library');
   expect(screen.getByText('Page 1')).toBeTruthy();
   expect(screen.queryByText('Page 2')).toBeNull();
   expect(screen.getByText('program-1.elf')).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Previous page' })).toHaveProperty('disabled', true);
   expect(screen.getByRole('button', { name: 'Next page' })).toHaveProperty('disabled', true);
-  expect(document.activeElement).not.toBe(alert);
+  await waitFor(() => expect(document.activeElement).toBe(alert));
   expect(transport.get).toHaveBeenCalledTimes(2);
-  const refreshButton = screen.getByRole('button', { name: 'Refresh jobs' });
-  refreshButton.focus();
-  fireEvent.click(refreshButton);
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh jobs' }));
   expect(await screen.findByText('program-3.elf')).toBeTruthy();
   expect(screen.queryByText('program-1.elf')).toBeNull();
   expect(screen.getByText('Page 1')).toBeTruthy();
-  expect(document.activeElement).toBe(refreshButton);
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Job results' })));
   expect(transport.get).toHaveBeenCalledTimes(3);
+});
+
+it.each(['Refresh jobs', 'another tab'] as const)('moves focus to the results heading when a refresh started from %s removes the focused row', async source => {
+  transport.get.mockResolvedValueOnce(page([job(1)])).mockResolvedValueOnce(page([job(2)]));
+  render(<Dashboard basePath="" />);
+  const row = await screen.findByRole('link', { name: 'program-1.elf' });
+  row.focus();
+  // O-J1: a reload must not leave focus on <body> after the reader's row disappears from the new snapshot.
+  if (source === 'Refresh jobs') fireEvent.click(screen.getByRole('button', { name: 'Refresh jobs' }));
+  else await act(async () => { notifyLibraryChanged(''); await Promise.resolve(); });
+  expect(await screen.findByText('program-2.elf')).toBeTruthy();
+  expect(row.isConnected).toBe(false);
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Job results' })));
+  // The persistent status region announces the newly loaded page.
+  expect(screen.getAllByRole('status').some(status => status.textContent === '1 jobs on this page. No total count is available.')).toBe(true);
+});
+
+it('moves focus to the alert when a keyboard-started refresh fails with retained rows', async () => {
+  transport.get.mockResolvedValueOnce(page([job(1)])).mockRejectedValueOnce(new ApiClientError('http_error', { status: 503, serverCode: 'LISTING_BUSY' }));
+  render(<Dashboard basePath="" />);
+  expect(await screen.findByText('program-1.elf')).toBeTruthy();
+  const refresh = screen.getByRole('button', { name: 'Refresh jobs' });
+  refresh.focus();
+  fireEvent.click(refresh);
+  // O-J1: the read disabled the focused control, so its failure hands focus to the alert.
+  const alert = await screen.findByRole('alert');
+  await waitFor(() => expect(document.activeElement).toBe(alert));
+  expect(screen.getByText('program-1.elf')).toBeTruthy();
+});
+
+it('shows the stale warning once for an empty retained snapshot', async () => {
+  transport.get.mockResolvedValueOnce(page([])).mockRejectedValueOnce(new ApiClientError('network_error'));
+  render(<Dashboard basePath="" />);
+  expect(await screen.findByText('No uploaded jobs yet.')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh jobs' }));
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain('The previous library snapshot was empty; current results are unknown until refresh succeeds.');
+  expect(document.querySelector('.metadata-stale')).toBeNull();
 });
 
 it('persists submitted filters in the URL and distinguishes no matches from an empty library', async () => {
@@ -148,7 +187,7 @@ it('retains stale rows after failed refresh and clears private rows on denied ac
   expect(await screen.findByText('program-1.elf')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Refresh jobs' }));
   expect(await screen.findByRole('alert')).toBeTruthy();
-  expect(screen.getByText('Previously loaded metadata may be outdated. Refresh to read current details.')).toBeTruthy();
+  expect(screen.getByText('Previously loaded jobs may be outdated. Use Refresh jobs to read current details.')).toBeTruthy();
   expect(screen.getByText('program-1.elf')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Refresh jobs' }));
   await waitFor(() => expect(screen.queryByText('program-1.elf')).toBeNull());
@@ -320,7 +359,7 @@ it.each(['unavailable', 'unsupported', 'unknown', 'missing', 'empty'] as const)(
           expect(selectedCapability?.textContent).toContain('The selected harness cannot start these workflows.');
         }
       }
-      expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual(['Display preferences', 'Sign out', 'Check session', 'Read storage and maintenance preview', 'Preview export']);
+      expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual(['Display preferences', 'Sign out', 'Refresh runtime report', 'Read storage and maintenance preview', 'Preview export']);
       expect(gateway.bootstrap).toHaveBeenCalledOnce();
       expect(gateway.exchange).not.toHaveBeenCalled();
       expect(gateway.logout).not.toHaveBeenCalled();
@@ -405,7 +444,7 @@ it.each([
   fireEvent.click(screen.getByRole('button', { name: 'Refresh jobs' }));
   const alert = await screen.findByRole('alert');
   expect(alert.textContent).toContain(message);
-  expect(screen.getByText('Previously loaded metadata may be outdated. Refresh to read current details.')).toBeTruthy();
+  expect(screen.getByText('Previously loaded jobs may be outdated. Use Refresh jobs to read current details.')).toBeTruthy();
   expect(screen.getByText('program-1.elf')).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Next page' })).toHaveProperty('disabled', true);
   expect(transport.get).toHaveBeenCalledTimes(2);
@@ -533,7 +572,7 @@ it('retains job navigation through a transient metadata refresh and explicit rec
     expect(screen.getByRole('link', { name: 'Browse attempt history' })).toBe(historyLink);
     await act(async () => { rejectRefresh(new ApiClientError('timeout')); await Promise.resolve(); });
     expect(await screen.findByRole('alert')).toBeTruthy();
-    expect(screen.getByText('Previously loaded job metadata may be outdated. Refresh the job to read current details.')).toBeTruthy();
+    expect(screen.getByText('Previously loaded job metadata may be outdated. Use Refresh job to read current details.')).toBeTruthy();
     expect(screen.getByRole('heading', { name: selected.displayFilename })).toBeTruthy();
     expect(document.activeElement).toBe(historyLink);
     expect(transport.get).toHaveBeenCalledTimes(2);

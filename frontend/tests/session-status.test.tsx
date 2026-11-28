@@ -554,3 +554,30 @@ it('does not move focus for a programmatic or peer-triggered check', async () =>
   expect(duringChecking).toBe(document.body);
   expect(after).toBe(document.body);
 });
+
+it('keeps focused page content in place when the page session notice expands above it', async () => {
+  const data = { ...structuredClone(sample.data), sessionExpiresAt: new Date(Date.now() + 60_000).toISOString() };
+  const gateway = { exchange: vi.fn(), logout: vi.fn(),
+    bootstrap: vi.fn().mockResolvedValueOnce(data).mockRejectedValueOnce(new ApiClientError('network_error')) };
+  const session = createBrowserSession(gateway, '/');
+  sessions.push(session);
+  await session.initialize({ kind: 'absent' });
+  render(<><SessionStatus session={session} placement="page" /><main><button type="button">Page control</button></main></>);
+  const control = screen.getByRole('button', { name: 'Page control' });
+  const scroller = document.scrollingElement ?? document.documentElement;
+  scroller.scrollTop = 150;
+  // G-J1: the page notice leaves its out-of-flow sr-only wrapper and pushes <main> down.
+  const rect = vi.spyOn(control, 'getBoundingClientRect').mockImplementation(() => {
+    const top = 500 + (document.querySelector('aside.session-notice') ? 120 : 0) - scroller.scrollTop;
+    return { x: 0, y: top, top, right: 200, bottom: top + 30, left: 0, width: 200, height: 30, toJSON: () => ({}) };
+  });
+  control.focus();
+  const top = control.getBoundingClientRect().top;
+  await act(async () => { await session.refresh(); });
+  expect(document.querySelector('aside.session-notice')).toBeTruthy();
+  expect(document.activeElement).toBe(control);
+  expect(control.getBoundingClientRect().top).toBe(top);
+  expect(scroller.scrollTop).toBe(270);
+  rect.mockRestore();
+  scroller.scrollTop = 0;
+});

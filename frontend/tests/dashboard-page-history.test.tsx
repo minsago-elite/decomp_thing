@@ -130,7 +130,7 @@ it('retains dashboard row, focus, selection, scroll and receipt through transien
   fireEvent.click(screen.getByRole('button', { name: 'Refresh jobs' }));
   await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(2));
   await act(async () => { rejectRead(new TypeError('offline')); await Promise.resolve(); });
-  expect(await screen.findByText('Previously loaded metadata may be outdated. Refresh to read current details.')).toBeTruthy();
+  expect(await screen.findByText('Previously loaded jobs may be outdated. Use Refresh jobs to read current details.')).toBeTruthy();
   expect(screen.getByRole('link', { name: 'snapshot-21.elf' })).toBe(link);
   expect(link.closest('li')).toBe(row);
   expect(document.activeElement).toBe(link);

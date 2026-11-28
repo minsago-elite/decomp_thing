@@ -100,7 +100,7 @@ function Details({ jobId, runId, basePath, session, view, navigation, onDeleted,
   return <>
     {loading && <p role="status">{run ? copy.refreshingAttempt : copy.loadingAttempt}</p>}
     {error && <p role="alert">{error}</p>}
-    {error && run && <StaleMetadataNotice />}
+    {error && run && <StaleMetadataNotice kind="run" message={copy.previousAttemptMetadataMayBeOutdated} />}
     <button type="button" ref={refreshControl} disabled={loading} onClick={() => setRefresh(value => value + 1)}>{copy.refreshAttempt}</button>
     {run && <>
       <MetadataReceipt kind="run" receipt={observation?.receipt} />

@@ -1,8 +1,39 @@
 import assert from 'node:assert/strict';
 
-const STALE_COPY = 'Previously loaded metadata may be outdated. Refresh to read current details.';
-// The Job route names its own resource in the shared notice markup.
-const JOB_STALE_COPY = 'Previously loaded job metadata may be outdated. Refresh the job to read current details.';
+// Each view names its own resource and the control that reads it again, in the shared notice markup.
+export const STALE_COPY = {
+  dashboard: 'Previously loaded jobs may be outdated. Use Refresh jobs to read current details.',
+  job: 'Previously loaded job metadata may be outdated. Use Refresh job to read current details.',
+  run: 'Previously loaded attempt metadata may be outdated. Use Refresh attempt to read current details; independent evidence panels retain their own read state.',
+  runHistory: 'Previously loaded attempts may be outdated. Use Refresh history to read current details.',
+  runtime: 'Previously reported runtime details may be outdated. Use Refresh runtime report to read current details.',
+};
+const ENTER = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+
+/** Real keyboard activation of the focused control: Chrome then blurs a control the read disables. */
+export async function pressEnter(cdp, tab) {
+  await cdp.call('Input.dispatchKeyEvent', { type: 'keyDown', ...ENTER, text: '\r' }, tab.sessionId);
+  await cdp.call('Input.dispatchKeyEvent', { type: 'keyUp', ...ENTER }, tab.sessionId);
+}
+
+/** Focuses the button named `label` and reports whether it now holds focus. */
+export function focusButtonExpression(label) {
+  return `(() => { const button = [...document.querySelectorAll('button')].find(candidate => candidate.textContent.trim() === ${JSON.stringify(label)});
+    button?.focus(); return Boolean(button) && document.activeElement === button; })()`;
+}
+
+/**
+ * Keyboard cases on controls a read disables (#527 O-J1, G-J3). A failed read must leave focus somewhere usable (the
+ * Dashboard alert; the Runtime control once re-enabled) and a successful one must not drop it to the document.
+ */
+export const KEYBOARD_CASES = [
+  { name: 'dashboard', route: '/nested/', control: 'Refresh jobs', apiPath: '/nested/api/v1/jobs',
+    failedFocus: `document.activeElement?.matches('p[role="alert"]') === true`,
+    recoveredFocus: `document.activeElement?.tagName === 'H3' && document.activeElement.textContent === 'Job results'` },
+  { name: 'runtime', route: '/nested/runtime', control: 'Refresh runtime report', apiPath: '/nested/api/v1/bootstrap',
+    failedFocus: `document.activeElement?.textContent.trim() === 'Refresh runtime report' && !document.activeElement.disabled`,
+    recoveredFocus: `document.activeElement?.textContent.trim() === 'Refresh runtime report' && !document.activeElement.disabled` },
+];
 // Every view renders its retained-snapshot warning through the shared StaleMetadataNotice markup.
 export function staleNoticeExpression(copy) {
   return `[...document.querySelectorAll('p.metadata-stale')].some(notice => notice.textContent === ${JSON.stringify(copy)})`;
@@ -67,17 +98,19 @@ export async function qualifyStaleContext({ fixture, tab, cdp, evaluate, ready, 
       apiPath: '/nested/api/v1/jobs', receipt: 'Displayed job library', target: 'ul[aria-label="Uploaded jobs"] li a[href="/nested/jobs/' + fixture.jobId + '"]',
       retry: 'Refresh jobs' },
     { name: 'job', route: `/nested/jobs/${fixture.jobId}`, ready: `document.querySelector('section[aria-labelledby="job-title"] h2')?.textContent === 'synthetic-history.elf'`,
-      apiPath: `/nested/api/v1/jobs/${fixture.jobId}`, receipt: 'Job metadata', target: 'section[aria-labelledby="job-title"] h2', retry: 'Refresh job', staleCopy: JOB_STALE_COPY },
+      apiPath: `/nested/api/v1/jobs/${fixture.jobId}`, receipt: 'Job metadata', target: 'section[aria-labelledby="job-title"] h2', retry: 'Refresh job' },
     { name: 'run', route: `/nested/jobs/${fixture.jobId}/runs/run_fixture_3`, ready: `document.body.innerText.includes('run_fixture_3')`,
       apiPath: `/nested/api/v1/jobs/${fixture.jobId}/runs/run_fixture_3`, receipt: 'Attempt metadata', target: 'dl.job-facts dd', retry: 'Refresh attempt' },
     { name: 'runHistory', route: `/nested/jobs/${fixture.jobId}/runs`, ready: `document.querySelector('ul[aria-label="Recorded attempts"] a[href$="/run_fixture_54"]')`,
       apiPath: `/nested/api/v1/jobs/${fixture.jobId}/runs`, receipt: 'Attempt history', target: 'ul[aria-label="Recorded attempts"] li a', retry: 'Refresh history' },
     { name: 'runtime', route: '/nested/runtime', ready: `document.querySelector('#server-runtime-title')`,
-      apiPath: '/nested/api/v1/bootstrap', receipt: 'Runtime report', target: '#server-runtime-title', retry: 'Check session' },
+      // The target sits below the stale notice, so the inserted notice must not move it.
+      apiPath: '/nested/api/v1/bootstrap', receipt: 'Runtime report', target: 'section[aria-labelledby="server-runtime-title"] dl dd',
+      retry: 'Refresh runtime report' },
   ];
   const records = {};
   for (const view of views) {
-    const staleNotice = staleNoticeExpression(view.staleCopy ?? STALE_COPY);
+    const staleNotice = staleNoticeExpression(STALE_COPY[view.name]);
     await cdp.call('Page.navigate', { url: browserOrigin + view.route }, tab.sessionId);
     await ready(tab, view.ready, `${view.name} stale-context fixture`);
     await requireVisibleTarget(tab, cdp, ready, `${view.name} visible receipt-age fixture`);
@@ -173,6 +206,31 @@ export async function qualifyStaleContext({ fixture, tab, cdp, evaluate, ready, 
       scrollY: recovered.scrollY, staleNoticeDuringFailure: true, staleNoticeClearedAfterRecovery: true,
       receiptAgeAdvanced: aged, receiptClockRequests: 0, recoveryRead: true };
   }
+  const keyboard = {};
+  for (const keyCase of KEYBOARD_CASES) {
+    const staleNotice = staleNoticeExpression(STALE_COPY[keyCase.name]);
+    await cdp.call('Page.navigate', { url: browserOrigin + keyCase.route }, tab.sessionId);
+    await requireVisibleTarget(tab, cdp, ready, `${keyCase.name} keyboard fixture`);
+    await ready(tab, focusButtonExpression(keyCase.control), `${keyCase.name}: ${keyCase.control} takes keyboard focus`);
+    armedPath = keyCase.apiPath;
+    failedPath = null;
+    const failureSeen = new Promise(resolve => { resolveFailure = resolve; });
+    await pressEnter(cdp, tab);
+    let failureTimer;
+    try {
+      assert.equal(await Promise.race([failureSeen, new Promise((_, reject) => { failureTimer = setTimeout(() => reject(new Error(`${keyCase.name}: keyboard read fault was not observed`)), 10000); })]), keyCase.apiPath);
+    } finally { clearTimeout(failureTimer); resolveFailure = null; }
+    await ready(tab, `${staleNotice} && ${keyCase.failedFocus}`, `${keyCase.name}: focus after a keyboard-started failed read`);
+    await ready(tab, focusButtonExpression(keyCase.control), `${keyCase.name}: ${keyCase.control} takes keyboard focus for recovery`);
+    const responsesBeforeRecovery = tab.responses.length;
+    await pressEnter(cdp, tab);
+    await waitFor(() => hasSuccessfulResponseAfter(tab.responses, responsesBeforeRecovery, keyCase.apiPath, browserOrigin),
+      `${keyCase.name}: keyboard recovery request did not receive HTTP 200`);
+    await ready(tab, `!(${staleNotice}) && ${keyCase.recoveredFocus}`, `${keyCase.name}: focus after a keyboard-started recovery`);
+    await capture(tab, `stale-context-keyboard-${keyCase.name}.png`);
+    keyboard[keyCase.name] = { control: keyCase.control, failedFocusUsable: true, recoveredFocusUsable: true };
+  }
+  records.keyboard = keyboard;
   await cdp.call('Fetch.disable', {}, tab.sessionId);
   return records;
 }

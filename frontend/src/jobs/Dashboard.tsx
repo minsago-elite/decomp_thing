@@ -14,6 +14,8 @@ import { JobSummary } from './JobSummary';
 import { receive } from '../shared/receiptTime';
 import type { Received } from '../shared/receiptTime';
 import { MetadataReceipt, StaleMetadataNotice } from '../shared/MetadataReceipt';
+import { useFocusedPositionAnchor } from '../shared/focusAnchor';
+import { useFocusHandoff } from '../shared/focusHandoff';
 import { RecoverySummary } from './RecoverySummary';
 import { onLibraryChange } from './libraryChannel';
 
@@ -41,8 +43,6 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
   const [refresh, setRefresh] = useState(0);
   const [observation, setData] = useState<Received<Jobs> | null>(null);
   const data = observation?.value;
-  const currentData = useRef(data);
-  currentData.current = data;
   const [phase, setPhase] = useState<'loading' | 'ready' | 'error'>('loading');
   const [error, setError] = useState('');
   const [validationError, setValidationError] = useState<JobFilterError | null>(retainedDraft?.validationError ?? null);
@@ -52,32 +52,26 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
   const [pageNotice, setPageNotice] = useState('');
   const [livePaused, setLivePaused] = useState(false);
   const [liveDeferred, setLiveDeferred] = useState(false);
+  // Read, stale-data and deferred-update notices above the reader's focus must not move it (#527).
+  useFocusedPositionAnchor(`${phase}/${error}/${liveDeferred}`);
   const form = useRef<HTMLFormElement>(null);
   const list = useRef<HTMLUListElement>(null);
   const results = useRef<HTMLHeadingElement>(null);
-  const moveFocus = useRef(false);
+  const focusHandoff = useFocusHandoff();
   const errorNotice = useRef<HTMLParagraphElement>(null);
-  const retainedFocusPosition = useRef<{ target: HTMLElement; top: number; stage: 'error' | 'retained' } | null>(null);
   // Transfer focus after the accepted page has committed, including cached pages
   // whose rows are replaced synchronously without a loading render.
   useLayoutEffect(() => {
-    if (phase === 'ready' && data && moveFocus.current && location.pathname === dashboardPath.current) {
-      moveFocus.current = false;
-      results.current?.focus();
+    if (phase === 'ready' && data && focusHandoff.isPending() && location.pathname === dashboardPath.current) {
+      focusHandoff.settle(results.current);
     }
   }, [phase, data, displayedPageIndex]);
   useEffect(() => {
     if (validationError) form.current?.querySelector<HTMLElement>(`[name="${validationError.field}"]`)?.focus();
   }, [validationError]);
   useEffect(() => {
-    if (error && data && moveFocus.current) {
-      moveFocus.current = false;
-      return;
-    }
-    if (error && !data && moveFocus.current) {
-      moveFocus.current = false;
-      errorNotice.current?.focus();
-    }
+    // A failed read hands focus to its alert unless the reader placed focus somewhere still usable (#527).
+    if (error && focusHandoff.isPending()) focusHandoff.settle(errorNotice.current);
   }, [error]);
   const { client } = usePrivateTransport(basePath);
   // Only one extra bounded page is retained; continuation pages stay server-backed.
@@ -123,10 +117,6 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
     return true;
   }, [binding, client, selection]);
   const failRead = useCallback((failure: unknown) => {
-    const active = document.activeElement;
-    retainedFocusPosition.current = currentData.current && active instanceof HTMLElement && list.current?.contains(active)
-      ? { target: active, top: active.getBoundingClientRect().top, stage: 'error' }
-      : null;
     setPhase('error');
     if (failure instanceof ApiClientError && (failure.status === 401 || failure.status === 403)) {
       firstPage.current = null;
@@ -142,23 +132,6 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
     } else setError(withApiFailureReference(copy.jobsCouldNotBeLoadedTheServerMayBeUnavailable, failure));
     pageTransition.current = null;
   }, []);
-  useLayoutEffect(() => {
-    const retained = retainedFocusPosition.current;
-    if (!retained || !data) return;
-    if (!retained.target.isConnected || document.activeElement !== retained.target) {
-      retainedFocusPosition.current = null;
-      return;
-    }
-    if (retained.stage === 'error' && (phase !== 'error' || !error)) return;
-    if (retained.stage === 'retained' && phase !== 'loading' && (phase !== 'ready' || error !== '')) return;
-    const delta = retained.target.getBoundingClientRect().top - retained.top;
-    if (Number.isFinite(delta) && Math.abs(delta) > 1) {
-      const scroller = document.scrollingElement ?? document.documentElement;
-      scroller.scrollTop += delta;
-    }
-    if (retained.stage === 'error') retained.stage = 'retained';
-    else if (phase === 'ready') retainedFocusPosition.current = null;
-  }, [error, phase, data]);
   const reloadLatest = useRef(reload);
   reloadLatest.current = reload;
   // Another tab deleted or reorganized a job: read a fresh first page instead of trusting this snapshot.
@@ -170,7 +143,7 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
       if (location.pathname !== dashboardPath.current) return;
       entryPin.current = null;
       const restored = currentFilters(); setSelection(restored); setDraft(restored.filters);
-      setCursors([null]); setPageIndex(0); setData(null); setDisplayedPageIndex(null); setError(''); setValidationError(null); setPageNotice(''); moveFocus.current = true;
+      setCursors([null]); setPageIndex(0); setData(null); setDisplayedPageIndex(null); setError(''); setValidationError(null); setPageNotice(''); focusHandoff.begin(document.activeElement);
     };
     window.addEventListener('popstate', restore);
     return () => { window.removeEventListener('popstate', restore); };
@@ -225,7 +198,7 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
         setPageNotice(copy.savedPageUnavailable);
         setSelection({ ...selection, cursor: null, invalidCursor: false });
         setCursors([null]); setPageIndex(0); setData(null); setDisplayedPageIndex(null);
-        moveFocus.current = true;
+        focusHandoff.begin(document.activeElement);
         return; // The new cursor-free selection permits one bounded read, never a retry loop.
       }
       failRead(failure);
@@ -312,7 +285,7 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
         history.pushState(null, '', next);
       }
       setSelection({ filters: checked, cursor: null, invalidCursor: false, valid: true }); setDraft(checked);
-      setPageIndex(0); setCursors([null]); setData(null); setDisplayedPageIndex(null); setError(''); setValidationError(null); setPageNotice(''); moveFocus.current = true;
+      setPageIndex(0); setCursors([null]); setData(null); setDisplayedPageIndex(null); setError(''); setValidationError(null); setPageNotice(''); focusHandoff.begin(document.activeElement);
     } catch (failure) {
       if (failure instanceof JobFilterError) setValidationError(failure);
       else setError(copy.useValidFilterValues);
@@ -325,16 +298,15 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
       (nextCursor !== data.page.nextCursor && nextCursor !== data.page.previousCursor)) return;
     pageTransition.current = { query, client, fromCursor: data.page.currentCursor, fromSearch: location.search, targetCursor: nextCursor };
     activeBinding.current = null;
-    moveFocus.current = true;
+    focusHandoff.begin(document.activeElement);
     setSelection({ ...selection, cursor: nextCursor, invalidCursor: false });
     setPageNotice(''); setError(''); setValidationError(null);
     setCursors([null]); setPageIndex(0);
   }
-  function reload() {
+  /** `trigger` is the control the reader used; a background reload passes none. */
+  function reload(trigger: Element | null = null) {
     if (location.pathname !== dashboardPath.current || pageTransition.current !== null) return;
-    const retained = retainedFocusPosition.current;
-    if (retained?.stage === 'retained' && retained.target.isConnected && document.activeElement === retained.target)
-      retained.top = retained.target.getBoundingClientRect().top;
+    if (trigger) focusHandoff.begin(trigger); else focusHandoff.beginBackground();
     activeBinding.current = null;
     const current = currentFilters(), query = filterSearch(selection.filters);
     if (data && snapshotPagination(data.page) && current.valid && !current.invalidCursor &&
@@ -348,7 +320,6 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
       history.pushState(null, '', `${location.pathname}${search ? `?${search}` : ''}`);
       setSelection({ ...selection, cursor: null, invalidCursor: false });
     }
-    // Refreshing retained rows must not move focus to the results heading.
     setPageNotice(''); setCursors([null]); setPageIndex(0); setRefresh(value => value + 1);
   }
   function field(key: keyof JobFilters, value: string) { setDraft(previous => ({ ...previous, [key]: value })); }
@@ -391,9 +362,11 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
     {!selection.valid && <p role="alert">{copy.theSavedFiltersAreInvalidResetFiltersToLoadJobs}</p>}
     {pageNotice && <p role="status">{pageNotice}</p>}
     {phase === 'ready' && data && !snapshotPage && <p>{copy.snapshotHistoryUnavailable}</p>}
-    {error && <p ref={errorNotice} role="alert" tabIndex={-1} class="notice notice-error">{error}{retainedNotice}</p>}
-    {error && data && <StaleMetadataNotice />}
-    <div class="job-actions"><button type="button" disabled={phase === 'loading' || !selection.valid} onClick={reload}>{copy.refreshJobs}</button>
+    {error ? <p ref={errorNotice} role="alert" tabIndex={-1} class="notice notice-error">{error}{retainedNotice}</p> : null}
+    {/* Absent notices render null, not '', so Preact keeps the following nodes (and focus) in place. An empty
+      retained snapshot already explains itself inside the alert. */}
+    {error && data && !retainedEmpty ? <StaleMetadataNotice kind="library" message={copy.previouslyLoadedJobsMayBeOutdated} /> : null}
+    <div class="job-actions"><button type="button" disabled={phase === 'loading' || !selection.valid} onClick={event => { reload(event.currentTarget); }}>{copy.refreshJobs}</button>
       <button type="button" aria-pressed={livePaused} disabled={phase !== 'ready' || pageIndex !== 0 || Boolean(cursor)}
         onClick={() => setLivePaused(value => !value)}>{livePaused ? copy.resumeLiveUpdates : copy.pauseLiveUpdates}</button>
       <p>{selection.filters.sort === 'oldest' ? copy.oldestExplanation : copy.newestExplanation}</p></div>
@@ -420,7 +393,7 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
       <button type="button" disabled={phase !== 'ready' || (snapshotPage ? !snapshotPage.previousCursor : pageIndex === 0)} onClick={() => {
         if (snapshotPage) { if (snapshotPage.previousCursor) goToPage(snapshotPage.previousCursor); return; }
         activeBinding.current = null;
-        moveFocus.current = true; setPageIndex(Math.max(0, pageIndex - 1));
+        focusHandoff.begin(document.activeElement); setPageIndex(Math.max(0, pageIndex - 1));
       }}>{copy.previousPage}</button>
       <span aria-live="polite">{data && displayedPageIndex !== null ? displayMessage(copy.page, { page: snapshotPage?.pageNumber ?? displayedPageIndex + 1 })
         : phase === 'loading' && selection.valid ? selection.cursor ? copy.loadingSavedPage : displayMessage(copy.loadingPage, { page: pageIndex + 1 }) : copy.noPageAvailable}</span>
@@ -428,7 +401,7 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
         if (!data?.page.nextCursor) return;
         if (snapshotPage) { goToPage(data.page.nextCursor); return; }
         activeBinding.current = null;
-        moveFocus.current = true; setCursors(previous => [...previous.slice(0, pageIndex + 1), data.page.nextCursor]); setPageIndex(pageIndex + 1);
+        focusHandoff.begin(document.activeElement); setCursors(previous => [...previous.slice(0, pageIndex + 1), data.page.nextCursor]); setPageIndex(pageIndex + 1);
       }}>{copy.nextPage}</button>
     </nav>
   </section>;

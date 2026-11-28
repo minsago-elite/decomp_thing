@@ -76,5 +76,5 @@ it('clears results in place and aborts pending reads when the session invalidate
   expect(screen.queryByText('Maintenance preview (dry run)')).toBeNull();
   expect(screen.getByRole('button', { name: 'Read storage and maintenance preview' })).toBe(read);
   expect(document.activeElement).toBe(read);
-  expect(screen.getByRole('status').textContent).toContain('Storage results were cleared because the local session changed.');
+  expect(screen.getByRole('status').textContent).toContain('Storage results were cleared because the session or server identity changed or could not be confirmed.');
 });

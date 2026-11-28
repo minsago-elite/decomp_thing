@@ -217,7 +217,7 @@ function JobDetails({ jobId, basePath, runtime, runtimeReceipt, session, generat
   return <>
     {loading && <p role="status">{job ? copy.refreshingJob : copy.loadingJob}</p>}
     {error && <p role="alert" ref={readNotice} tabIndex={-1}>{error}</p>}
-    {error && job && <StaleMetadataNotice message={copy.previousJobMetadataMayBeOutdated} />}
+    {error && job && <StaleMetadataNotice kind="job" message={copy.previousJobMetadataMayBeOutdated} />}
     <button type="button" disabled={loading} onClick={() => setRefresh(value => value + 1)}>{copy.refreshJob}</button>
     {job && <>
       <MetadataReceipt kind="job" receipt={observation?.receipt} />
