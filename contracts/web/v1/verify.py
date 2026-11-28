@@ -555,6 +555,56 @@ def check_structure(kind: str, data: dict) -> None:
             raise ValueError("text previews exist exactly for recorded fields")
 
 
+CORRELATION_KEYS = ("sessionIdSha256", "baselineRevisionIdSha256", "provisionalParentRevisionIdSha256")
+
+
+def check_observation_correlation(event: dict) -> None:
+    """One display row's task/session/revision correlation must be internally coherent."""
+    if event["type"] != "workflow.observation":
+        return
+    payload = event["payload"]
+    fields = payload["fields"]
+    finished = payload["observationKind"] == "agent_finished"
+    if "provisionalParentRevisionIdSha256" in fields and "baselineRevisionIdSha256" not in fields:
+        raise ValueError("a provisional parent revision requires its canonical baseline")
+    if "revisionCorrelationMismatch" in fields and not (finished and "baselineRevisionIdSha256" in fields):
+        raise ValueError("revision correlation is verified only by a completion row naming its revisions")
+    if "sessionCorrelationMismatch" in fields and not finished:
+        if fields["sessionCorrelationMismatch"] is not True or "sessionIdSha256" not in fields:
+            raise ValueError("a live row reports only a conflicting bound session")
+    correlated = any(key in fields for key in CORRELATION_KEYS)
+    if correlated and ("turnId" not in fields or "taskIdSha256" not in fields):
+        raise ValueError("session and revision correlation requires task and turn identity")
+
+
+def check_page_correlation(items: list) -> None:
+    """Rows of one turn agree with its completion row unless that row surfaces the mismatch."""
+    completions = {}
+    for event in items:
+        payload = event["payload"]
+        if event["type"] == "workflow.observation" and payload["observationKind"] == "agent_finished":
+            fields = payload["fields"]
+            if "turnId" in fields:
+                completions[(payload["writerId"], fields["turnId"])] = fields
+    for event in items:
+        payload = event["payload"]
+        if event["type"] != "workflow.observation" or payload["observationKind"] == "agent_finished":
+            continue
+        fields = payload["fields"]
+        completion = completions.get((payload["writerId"], fields.get("turnId")))
+        if completion is None:
+            continue
+        if fields.get("taskIdSha256") != completion.get("taskIdSha256"):
+            raise ValueError("a turn's rows must name one task")
+        if "sessionIdSha256" in fields and fields["sessionIdSha256"] != completion.get("sessionIdSha256"):
+            if completion.get("sessionCorrelationMismatch") is not True:
+                raise ValueError("a row's bound session disagrees with an unflagged completion row")
+        revisions = [key for key in CORRELATION_KEYS[1:] if key in fields or key in completion]
+        if "baselineRevisionIdSha256" in fields and any(fields.get(key) != completion.get(key) for key in revisions):
+            if completion.get("revisionCorrelationMismatch") is not True:
+                raise ValueError("a row's revisions disagree with an unflagged completion row")
+
+
 def check_semantics(document: dict) -> None:
     """Check relationships JSON Schema cannot express with portable draft-07."""
     kind = document["kind"]
@@ -584,6 +634,8 @@ def check_semantics(document: dict) -> None:
                 raise ValueError("normal operation discovery cannot borrow a failure binding")
             if any((item[key] is not None) != item["canInspect"] for key in ("candidateId", "sourceSha256", "corpusSha256")):
                 raise ValueError("validation owner commitments must follow inspection availability")
+    elif kind == "event":
+        check_observation_correlation(document)
     elif kind == "error":
         error = document["error"]
         recovery = error.get("recovery")
@@ -775,6 +827,8 @@ def check_semantics(document: dict) -> None:
                 raise ValueError("persisted poll page must be unique and ordered")
             seen.add(event["cursor"])
             previous = sequence
+            check_observation_correlation(event)
+        check_page_correlation(data["items"])
         if data["items"] and data["nextCursor"] != data["items"][-1]["cursor"]:
             raise ValueError("poll continuation must follow the last returned event")
     elif kind == "gitStatus":

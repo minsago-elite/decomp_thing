@@ -27,6 +27,17 @@ rejected, exhausted, resource-exhausted, cancelled and interrupted phases do not
 source commitment. An accepted run-state observation requires that commitment. These shape checks
 keep display meanings distinct; they do not validate a graph or confer acceptance authority.
 
+Task rows carry the session and revision correlation that is available when they are recorded.
+`AgentExecutionRequest.sessionBinding` is a request-scoped, display-only signal: the ACP translator
+binds the provider session as soon as session creation or load returns, before any prompt update,
+and the journal then stamps `sessionIdSha256` on every later row of that task. A repair task begins
+with an `AgentTaskRevisionCorrelation` naming the same canonical baseline and provisional parent as
+the request's attempt authority; every row carries their commitments. On completion the journal
+compares the bound session with the receipt's and the starting revisions with those observed at
+completion, and the `agent_finished` row reports `sessionCorrelationMismatch` and
+`revisionCorrelationMismatch`. The receipt stays the session record of evidence; neither signal
+grants authority, and observer failures are contained so a display projection cannot fail a run.
+
 One journal writer owns a filesystem lock. Producers normalize and enqueue without disk I/O;
 the writer forces a temporary file, atomically replaces the snapshot, and forces its directory.
 Defaults bound the ordinary queue to 128 events with one reserved overflow terminal record,

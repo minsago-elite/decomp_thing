@@ -1736,6 +1736,36 @@
                 },
                 "completed": {
                   "type": "boolean"
+                },
+                "taskIdSha256": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/sha256"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "sessionIdSha256": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/sha256"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "revisionIdSha256": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/sha256"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
@@ -1744,7 +1774,8 @@
                 "textDelta",
                 "completed"
               ],
-              "additionalProperties": false
+              "additionalProperties": false,
+              "description": "Optional correlation commitments are additive v1 fields: null or absent means not yet known. workflow.observation carries the live journal's correlation."
             },
             "agentInvocationId": {
               "$ref": "#/definitions/id"
@@ -1776,6 +1807,36 @@
                 },
                 "acceptance": {
                   "$ref": "#/definitions/acceptance"
+                },
+                "taskIdSha256": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/sha256"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "sessionIdSha256": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/sha256"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "revisionIdSha256": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/sha256"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
@@ -1783,7 +1844,8 @@
                 "version",
                 "acceptance"
               ],
-              "additionalProperties": false
+              "additionalProperties": false,
+              "description": "Optional correlation commitments are additive v1 fields: null or absent means not yet known. workflow.observation carries the live journal's correlation."
             },
             "agentInvocationId": {
               "type": "null"
@@ -1819,13 +1881,34 @@
                       "type": "null"
                     }
                   ]
+                },
+                "taskIdSha256": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/sha256"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "sessionIdSha256": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/definitions/sha256"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 }
               },
               "required": [
                 "artifactId",
                 "revisionId"
               ],
-              "additionalProperties": false
+              "additionalProperties": false,
+              "description": "Optional correlation commitments are additive v1 fields: null or absent means not yet known. workflow.observation carries the live journal's correlation."
             },
             "agentInvocationId": {
               "type": "null"
@@ -1898,7 +1981,8 @@
             "sequence": {
               "type": "null"
             }
-          }
+          },
+          "description": "Non-advancing transport control frame, not a journal entry: cursor and sequence are null, it has no SSE id and it never advances a client's durable position. It belongs to no task, session or revision, so it carries none of their correlation; requestedCursor, oldestCursor, latestCursor and snapshotHref identify recovery."
         },
         {
           "properties": {
@@ -2923,6 +3007,14 @@
               "type": "string",
               "pattern": "^[a-f0-9]{64}$"
             },
+            "baselineRevisionIdSha256": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "provisionalParentRevisionIdSha256": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$"
+            },
             "requestSha256": {
               "type": "string",
               "pattern": "^[a-f0-9]{64}$"
@@ -2998,6 +3090,12 @@
               "type": "boolean"
             },
             "messageTrackingExhausted": {
+              "type": "boolean"
+            },
+            "sessionCorrelationMismatch": {
+              "type": "boolean"
+            },
+            "revisionCorrelationMismatch": {
               "type": "boolean"
             }
           },

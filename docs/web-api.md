@@ -659,6 +659,15 @@ state transition together (or reconcile from a transactional outbox) before deli
 
 The representative `agent.message`, `run.state`, `evidence.available` and `retention.gap` schemas
 exercise the wrapper. Other event variants require exact payload schemas before #174 enables them.
+This server produces only `workflow.observation` and `retention.gap`; live agent activity, task,
+session and revision correlation travel in `workflow.observation`. The other three variants stay in
+the v1 union because removing a variant requires a new major namespace and the client still
+decodes them. Each carries optional, nullable `taskIdSha256` and `sessionIdSha256`;
+`agent.message` and `run.state` also carry `revisionIdSha256` (`evidence.available` keeps its
+`revisionId`). Null or absent means not yet known; a future producer fills what it knows.
+`retention.gap` is a non-advancing transport control frame, not a journal entry: its `cursor` and
+`sequence` are null by design, it has no SSE `id`, belongs to no task, session or revision and so
+carries none of their correlation. Its recovery cursors and snapshot URL identify what to re-read.
 Tool messages and model output are plain untrusted text, not executable markup or actions.
 `#69` owns acquisition and faithful mapping of ACP plans/messages/tools/progress;
 `#79` owns shared harness selection/evidence parity. D4 owns the durable web journal, cursors,
@@ -2180,6 +2189,25 @@ commitment the journal uses, and links only exact matches: a result revision to 
 browser and a workflow-run digest to the previous attempt. Every other reference states why
 it is not linked (not recorded, not compared yet, no published task or session evidence page,
 or no matching revision). A task digest can narrow the page filter instead.
+
+**Turn correlation (#513).** Every row of a task carries stable `taskIdSha256`, `turnId` and
+`requestSha256`, its journal `sequence`, `occurredAt` and signed `cursor`. As soon as a harness
+binds its provider session (ACP binds it before the prompt runs), every later row of that task
+carries `sessionIdSha256`; rows recorded before binding carry none and read **not yet known**.
+A repair task's rows also carry `baselineRevisionIdSha256` (the canonical baseline its request
+named) and, when it edits on top of an unaccepted candidate, `provisionalParentRevisionIdSha256`.
+The `agent_finished` completion row states the receipt's session and the completion-time revisions,
+and reports `sessionCorrelationMismatch` / `revisionCorrelationMismatch` after comparing them with
+the values its earlier rows carried. A second, different session binding never replaces the first;
+later rows keep the first and set `sessionCorrelationMismatch: true`. Live and replayed rows are the
+same records, so a page replayed without its completion row keeps its correlation.
+
+Each Activity row resolves these commitments through its writer and `turnId` against a completion
+row loaded on the same page: **matches the completion row**, **not yet confirmed** (no completion
+row loaded), **not yet known** (no commitment on the row), **recorded at completion**, or
+**Mismatch** (the row disagrees with the completion row, or the completion row reports a mismatch).
+A mismatch marks the turn's correlation as unverified; it never changes run state or acceptance.
+The contract verifier rejects a page whose rows disagree with an unflagged completion row.
 
 Provider reasoning (`agent_thought_chunk`, role `thought`) is private. The journal records only
 its position, role, completion and `textOmitted: true`; it never buffers, stores, measures or

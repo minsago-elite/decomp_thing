@@ -259,7 +259,10 @@ retained pages have not been searched. Filter choices are local to the mounted
 attempt view; they are not saved across reloads.
 
 Each row links to its exact attempt under the configured deployment prefix.
-Expandable correlation details expose recorded task/session/revision digests,
+Task rows always show a session line and a revisions line resolved through their turn's completion
+row (see "Turn correlation" in [web-api.md](web-api.md)), including an explicit **not yet known**.
+Expandable correlation details expose recorded task/session/revision digests, the canonical
+baseline and provisional parent revision digests,
 turn and request references, and a tool-call digest. Missing references are
 labeled; unavailable evidence pages are not invented. Observed status and plan
 entry counts remain observation metadata. Missing plan counts or entry metadata

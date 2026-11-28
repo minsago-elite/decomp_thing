@@ -1558,6 +1558,60 @@
     {
       "file": "fixtures/git-status.json",
       "valid": true
+    },
+    {
+      "file": "fixtures/events-observation-correlated-poll.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/events-observation-correlated-replay-without-completion.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/events-observation-session-mismatch.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/events-observation-revision-mismatch.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/invalid-events-observation-unflagged-session-mismatch.json",
+      "valid": false,
+      "reason": "A row's bound session cannot disagree with a completion row that does not surface the mismatch."
+    },
+    {
+      "file": "fixtures/invalid-events-observation-unflagged-revision-mismatch.json",
+      "valid": false,
+      "reason": "A row's revisions cannot disagree with a completion row that does not surface the mismatch."
+    },
+    {
+      "file": "fixtures/invalid-observation-orphan-provisional-parent.json",
+      "valid": false,
+      "reason": "A provisional parent revision requires its canonical baseline."
+    },
+    {
+      "file": "fixtures/invalid-observation-live-revision-verdict.json",
+      "valid": false,
+      "reason": "Only a completion row naming its revisions verifies revision correlation."
+    },
+    {
+      "file": "fixtures/invalid-observation-correlation-without-turn.json",
+      "valid": false,
+      "reason": "Session and revision correlation require task and turn identity."
+    },
+    {
+      "file": "fixtures/event-message-correlated.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/event-evidence-correlation-unknown.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/invalid-event-message-raw-session.json",
+      "valid": false,
+      "reason": "Event correlation carries session commitments, never raw session identifiers."
     }
   ]
 }
