@@ -433,3 +433,19 @@ main a + button, main button + button, main button + a { margin-inline-start: 0.
 .structure-flag { display: inline-block; font-size: 0.8rem; color: var(--muted); }
 .structure-preview { max-width: 100%; max-height: 24rem; overflow: auto; padding: 0.75rem; border: 1px solid var(--line); background: var(--surface); white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: isolate; }
 ul.job-actions { list-style: none; padding: 0; }
+
+/* Source tree (#188): a disclosure list. Each expanded directory holds only its own explicitly loaded pages. */
+.source-tree > li { padding-block: 0.6rem; }
+.source-tree-row { display: flex; align-items: center; gap: 0.35rem; min-width: 0; }
+.source-tree-row a { min-width: 0; overflow-wrap: anywhere; }
+.source-tree-toggle, .source-tree-spacer { flex: none; width: 2.75rem; min-width: 2.75rem; }
+.source-tree-toggle { padding: 0; }
+.source-tree-chevron { display: block; width: 0; height: 0; border-block: 0.35rem solid transparent; border-inline-start: 0.5rem solid currentColor; transition: transform 120ms ease; }
+.source-tree-toggle[aria-expanded="true"] .source-tree-chevron { transform: rotate(90deg); }
+.source-tree-facts { margin: 0.2rem 0 0; padding-inline-start: 3.1rem; color: var(--muted); font-size: 0.875rem; }
+.source-tree-facts > span + span::before { content: "·"; margin-inline-end: 0.35rem; }
+.source-tree-branch { margin: 0.5rem 0 0 1.35rem; padding-inline-start: 0.75rem; border-inline-start: 1px solid var(--line); }
+.source-tree-branch > p { margin: 0.5rem 0; }
+.source-tree-children { list-style: none; margin: 0; padding: 0; }
+.source-tree-children > li { padding-block: 0.4rem; }
+@media (prefers-reduced-motion: reduce) { .source-tree-chevron { transition: none; } }

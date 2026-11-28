@@ -4,15 +4,16 @@ import { sourceCopy as copy } from '../copy/sources';
 import { message } from '../shared/messages';
 import { ApiClientError, withApiFailureReference } from '../api/errors';
 import type { RevisionDirectory, RevisionFile } from '../api/generated';
-import { apiPath, appPath, runPath, sourceDirectoryPath, sourceDownloadRoute, sourceFilePath, sourceReadRoute } from '../app/paths';
+import { apiPath, appPath, runPath, sourceDirectoryPath, sourceDownloadRoute, sourceReadRoute } from '../app/paths';
 import type { SourceSelection, SourceSnapshotPin } from '../app/paths';
 import { usePrivateTransport } from '../session/PrivateTransport';
 import { useSession } from '../session/useSession';
 import type { BrowserSession, RuntimeSnapshot } from '../session/session';
 import { formatExactBytes } from '../copy/format';
-import { beginSourceRead, bindDirectory, bindFile, currentSourceRead, directoryReadRoute, pinSourceEntry, sourceCursor, sourceDownloadName, sourceEntryCurrent, sourceFilePolicy, sourceReadMessage, sourceSnapshotSelection } from '../sources/navigation';
+import { beginSourceRead, bindDirectory, bindFile, currentSourceRead, directoryReadRoute, pinSourceEntry, removedDirectory, sourceCursor, sourceDownloadName, sourceEntryCurrent, sourceFilePolicy, sourceReadMessage, sourceSnapshotSelection } from '../sources/navigation';
 import type { DirectorySelection, FileSelection, SourceHistoryEntry, SourceReadState, SourceSnapshot } from '../sources/navigation';
 import { SourcePreview } from '../sources/SourcePreview';
+import { SourceTree } from '../sources/SourceTree';
 import { SourceDigestCheck } from '../sources/SourceDigestCheck';
 import { sourcePosition } from '../sources/viewer';
 import { SourceSearch } from '../sources/SourceSearch';
@@ -46,7 +47,7 @@ function Context({ selected, sourceSha256 }: { selected: SourceSelection; source
   </dl>;
 }
 
-function Directory({ selected, basePath, pin, search, historyEntry, session, onDeleted }: { selected: DirectorySelection; basePath: string; pin: SourceSnapshotPin | null; search: string; historyEntry: SourceHistoryEntry; session: Pick<BrowserSession, 'csrf'>; onDeleted: OnDeleted }) {
+function Directory({ selected, basePath, runtime, pin, search, historyEntry, session, onDeleted }: { selected: DirectorySelection; basePath: string; runtime: RuntimeSnapshot; pin: SourceSnapshotPin | null; search: string; historyEntry: SourceHistoryEntry; session: Pick<BrowserSession, 'csrf'>; onDeleted: OnDeleted }) {
   const location = useLocation();
   const { client } = usePrivateTransport(basePath);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -99,6 +100,8 @@ function Directory({ selected, basePath, pin, search, historyEntry, session, onD
     <button type="button" disabled={loading} onClick={first}>{copy.refresh}</button>
     {loading && <p role="status">{copy.loading}</p>}
     {current.state === 'failed' && <p role="alert">{sourceReadMessage(current.failure)}</p>}
+    {current.state === 'failed' && removedDirectory(current.failure) && <p>
+      <a href={sourceDirectoryPath(basePath, selected)}>{copy.openRoot}</a> <a href={sourceDiffPath(basePath, selected)}>{copy.compareRevisions}</a></p>}
     {data && <>
       <MetadataReceipt kind="directory" receipt={receiptOf(data)} />
       <nav aria-label={copy.breadcrumbs}><ol class="breadcrumbs">
@@ -111,17 +114,10 @@ function Directory({ selected, basePath, pin, search, historyEntry, session, onD
       {data.parentDirectoryId !== null && <p><a href={sourceDirectoryPath(basePath, selected, data.parentDirectoryId, undefined, effectivePin ?? undefined)}>{copy.returnDirectory}</a></p>}
       <h2 ref={heading} tabIndex={-1}><bdi>{data.displayName ?? copy.root}</bdi></h2>
       <p role="status">{message(copy.page, { count: data.items.length, total: data.totalChildren })}</p>
-      <ul class="job-list" aria-label={copy.title}>
-        {data.items.map(item => <li key={item.kind === 'directory' ? item.directoryId : item.fileId}>
-          <a href={item.kind === 'directory' ? sourceDirectoryPath(basePath, selected, item.directoryId, undefined, effectivePin ?? undefined)
-            : sourceFilePath(basePath, selected, item.fileId, effectivePin ?? undefined)}><bdi>{item.displayName}</bdi></a>
-          <p>{item.kind === 'directory' ? copy.directory : copy.file}</p>
-          {item.kind === 'directory' ? <p>{message(copy.descendants, { count: item.sourceFileCount })}</p>
-            : <><p>{item.sizeBytes === null ? copy.sizeNotRecorded : formatExactBytes(item.sizeBytes)}</p>
-              <p>{copy.commitmentShort[item.commitment ?? 'source-input']}</p><p>{item.declaredUtf8Text ? copy.declaredText : copy.declaredBinary}</p>
-              <p>{item.declaredViewable ? copy.declaredViewable : copy.notViewable}</p></>}
-        </li>)}
-      </ul>
+      {cursor !== undefined && <p>{copy.pageContinued}</p>}
+      {data.page.nextCursor !== null && <p>{copy.pageIncomplete}</p>}
+      <SourceTree key={current.key} selected={selected} page={data} basePath={basePath} pin={effectivePin}
+        maximumChunkBytes={runtime.limits.maxSourceChunkBytes} onDeleted={onDeleted} />
     </>}
     <nav aria-label={copy.title}>
       <button type="button" disabled={loading || cursor === undefined} onClick={first}>{copy.first}</button>
@@ -333,7 +329,7 @@ export default function Sources({ jobId, runId, revisionId, directoryId, fileId,
           ? <SourceSearch key={`${state.generation}/${jobId}/${runId}/${revisionId}`} selected={selected} basePath={basePath} search={rawSearch} historyEntry={historyEntry} onDeleted={markDeleted} />
           : resource === 'directory'
           ? <Directory key={`${state.generation}/${jobId}/${runId}/${revisionId}/${directoryId ?? ''}/${pin?.sourceSha256}/${pin?.metadataVersion}`}
-              selected={{ ...selected, directoryId: directoryId ?? '' }} basePath={basePath} pin={pin} search={search} historyEntry={historyEntry} session={session} onDeleted={markDeleted} />
+              selected={{ ...selected, directoryId: directoryId ?? '' }} basePath={basePath} runtime={state.runtime} pin={pin} search={search} historyEntry={historyEntry} session={session} onDeleted={markDeleted} />
           : <File key={`${state.generation}/${jobId}/${runId}/${revisionId}/${fileId ?? ''}`}
               selected={{ ...selected, fileId: fileId ?? '' }} basePath={basePath} runtime={state.runtime} search={search} pin={pin} historyEntry={historyEntry} onDeleted={markDeleted} />
         : <p>{copy.connect}</p>}
