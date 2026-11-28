@@ -72,17 +72,17 @@ function useCatalogSelection(revisionId: string | null): {
   /** Set by an explicit control so the next completed read moves focus with scrolling; restores keep the browser's scroll. */
   activated: { current: boolean };
   /**
-   * The address was reached by a push navigation, such as attempt history's Artifacts link (#502), rather than a Back,
-   * Forward or reload restore, so the opened list scrolls into view instead of keeping a restored scroll position.
+   * The address, when it was reached by a push navigation such as attempt history's Artifacts link (#502) rather than a
+   * Back, Forward or reload restore: its first read scrolls the opened list into view instead of keeping a restored scroll.
    */
-  pushed: boolean;
+  pushedUrl: string | null;
 } {
   const route = useLocation();
   const [local, setLocal] = useState<Selection>({ request: 0, revisionOnly: false, cursor: null });
   const [refresh, setRefresh] = useState(0);
   const [overflow, setOverflow] = useState<string | null>(null);
   const activated = useRef(false);
-  if (!route.url) return { selection: local, invalid: false, tooLong: false, activated, pushed: false, select: next => { activated.current = true; setLocal(next); } };
+  if (!route.url) return { selection: local, invalid: false, tooLong: false, activated, pushedUrl: null, select: next => { activated.current = true; setLocal(next); } };
   const address = new URL(route.url, window.location.origin);
   let saved: ArtifactLocation = null, invalid = false;
   try {
@@ -92,8 +92,8 @@ function useCatalogSelection(revisionId: string | null): {
   const selection = saved === null ? { request: 0, revisionOnly: false, cursor: null }
     : { request: 1 + refresh, revisionOnly: saved.scope === 'revision', cursor: saved.cursor };
   // preact-iso 2.12.2 (pinned) sets `wasPush` on each location: true after a link click or route(), false after popstate.
-  const pushed = (route as { wasPush?: boolean }).wasPush === true;
-  return { selection, invalid, tooLong: overflow === address.search, activated, pushed, select: (next, replace = false) => {
+  const pushedUrl = (route as { wasPush?: boolean }).wasPush === true ? route.url : null;
+  return { selection, invalid, tooLong: overflow === address.search, activated, pushedUrl, select: (next, replace = false) => {
     // A late click from a view the user already left must not rewrite another address.
     if (window.location.pathname !== address.pathname) return;
     const current = window.location.search;
@@ -132,15 +132,17 @@ export function ArtifactCatalog({ jobId, runId, revisionId, basePath, onDeleted 
   const { client } = usePrivateTransport(basePath);
   const deletedHandler = useRef(onDeleted); deletedHandler.current = onDeleted;
   const heading = useRef<HTMLHeadingElement>(null);
-  const { selection, invalid, tooLong, select, activated, pushed } = useCatalogSelection(revisionId);
-  const arrivedByPush = useRef(pushed); arrivedByPush.current = pushed;
+  const { selection, invalid, tooLong, select, activated, pushedUrl } = useCatalogSelection(revisionId);
+  // Only the first read at a pushed address scrolls; a later non-user re-read there keeps the browser's scroll.
+  const pushArrival = useRef<{ url: string | null; pending: boolean }>({ url: null, pending: false });
+  if (pushArrival.current.url !== pushedUrl) pushArrival.current = { url: pushedUrl, pending: pushedUrl !== null };
   const [state, setState] = useState<{ key: string; loading: boolean; data: Artifacts | null; error: string }>({ key: '', loading: false, data: null, error: '' });
   const filter = selection.revisionOnly ? revisionId : null;
   const key = [jobId, runId, filter, selection.cursor, selection.request].join('/');
   useEffect(() => {
     if (!selection.request) return undefined;
-    const controller = new AbortController(), explicit = activated.current || arrivedByPush.current;
-    activated.current = false;
+    const controller = new AbortController(), explicit = activated.current || pushArrival.current.pending;
+    activated.current = false; pushArrival.current.pending = false;
     setState({ key, loading: true, data: null, error: '' });
     void client.get('artifacts', artifactCatalogRoute(jobId, runId, filter, selection.cursor), { signal: controller.signal }).then(response => {
       if (controller.signal.aborted) return;

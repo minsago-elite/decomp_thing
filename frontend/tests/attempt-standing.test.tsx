@@ -144,7 +144,7 @@ it('O-J1: a later attempt sharing the accepted content-addressed revision gets a
     expect(facts.textContent).toContain(attemptStandingCopy.latest);
     expect(standing().queryByRole('link', { name: /^Open the latest attempt/ })).toBeNull();
     expect(facts.textContent).toContain(`This attempt’s result revision ${sharedRevision} has the same sources as the job’s accepted revision, `
-      + 'but this attempt record does not show that acceptance. The job overview names the attempt that recorded it.');
+      + 'but this attempt record does not show that acceptance. Open the job overview to look for the attempt that recorded acceptance.');
     // Refreshing can never change a shared revision identity, so nothing asks for one.
     expect(standing().getByRole('heading', { name: attemptStandingCopy.title }).closest('section')!.textContent).not.toMatch(/refresh the attempt/i);
     expect(standing().queryByRole('alert')).toBeNull();
@@ -164,7 +164,7 @@ it('O-J1: an earlier attempt that recorded the shared revision is not named as t
     const facts = await compare();
     expect(facts.textContent).toContain('Earlier attempt. The latest recorded attempt is run_later.');
     expect(facts.textContent).toContain(`This attempt recorded acceptance of revision ${sharedRevision}, the revision the job names as accepted. `
-      + 'The job record does not say which attempt its acceptance refers to; the job overview locates that attempt.');
+      + 'The job record does not say which attempt its acceptance refers to. Open the job overview to look for the attempt that recorded acceptance.');
     expect(facts.textContent).not.toContain('This attempt recorded the job’s accepted revision');
     // The accepted attempt's own page reads its boundary without "does not replace" wording.
     expect(standing().getByText(attemptStandingCopy.boundaryAcceptedRevision)).toBeTruthy();
@@ -276,8 +276,10 @@ it('renders the unrecorded and unbound outcomes in the attempt page', async () =
     answer = { ...job, latestRunId: null };
     fireEvent.click(standing().getByRole('button', { name: attemptStandingCopy.refresh }));
     await waitFor(() => expect(standing().queryByLabelText(attemptStandingCopy.facts)).toBeNull());
-    expect(standing().getAllByText(attemptStandingCopy.unbound).length).toBeGreaterThan(0);
+    // Shown once, by the visible status region, not repeated in a second paragraph.
+    expect(standing().getAllByText(attemptStandingCopy.unbound)).toHaveLength(1);
     expect(standing().getByRole('status').textContent).toBe(attemptStandingCopy.unbound);
+    expect(standing().getByRole('status').className).toBe('');
   } finally { auth.dispose(); }
 });
 
@@ -319,6 +321,102 @@ it('G-J3: returns focus to the Compare button that the browser blurred while it 
     expect(button.textContent).toBe(attemptStandingCopy.refresh);
     expect(standing().getByRole('heading', { name: attemptStandingCopy.title }).closest('section')!.getAttribute('aria-busy')).toBe('false');
   } finally { Reflect.deleteProperty(document, 'activeElement'); auth.dispose(); }
+});
+
+it('ends a first comparison on an attempt version change with generic copy, the first-comparison label and focus returned', async () => {
+  const auth = await session();
+  const before = run('run_moving', { version: v('moving-1') });
+  let shown = before;
+  serve({ job: () => new Promise(() => undefined), run: id => id === before.runId ? Promise.resolve({ data: shown }) : undefined });
+  history.replaceState(null, '', runPath('/nested', jobId, before.runId));
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const button = await screen.findByRole('button', { name: attemptStandingCopy.read });
+    button.focus(); fireEvent.click(button);
+    await waitFor(() => expect(button.matches(':disabled')).toBe(true));
+    chromeBlurIfDisabled(button);
+    expect(document.activeElement).toBe(document.body);
+    // Another tab or command refreshes the attempt to a new version without the reader moving focus.
+    shown = run('run_moving', { version: v('moving-2') });
+    fireEvent.click(screen.getByRole('button', { name: runCopy.refreshAttempt }));
+    await waitFor(() => expect(standing().getByRole('status').textContent).toBe(attemptStandingCopy.changed));
+    expect(attemptStandingCopy.changed).not.toContain('Compare again');
+    expect(button.textContent).toBe(attemptStandingCopy.read);
+    await waitFor(() => expect(button.matches(':disabled')).toBe(false));
+    expect(document.activeElement).toBe(button);
+    expect(transport.get.mock.calls.filter(([kind]) => kind === 'job').at(-1)![2].signal.aborted).toBe(true);
+  } finally { Reflect.deleteProperty(document, 'activeElement'); auth.dispose(); }
+});
+
+it('never revives a discarded comparison when an earlier attempt version recurs', async () => {
+  const auth = await session();
+  const first = run('run_recur', { version: v('recur-1') });
+  let shown = first;
+  serve({ run: id => id === first.runId ? Promise.resolve({ data: shown }) : undefined });
+  history.replaceState(null, '', runPath('/nested', jobId, first.runId));
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await compare();
+    shown = run('run_recur', { version: v('recur-2') });
+    fireEvent.click(screen.getByRole('button', { name: runCopy.refreshAttempt }));
+    await waitFor(() => expect(standing().getByRole('status').textContent).toBe(attemptStandingCopy.changed));
+    // A later observation reports the first version again; the comparison read for it stays discarded.
+    shown = first;
+    fireEvent.click(screen.getByRole('button', { name: runCopy.refreshAttempt }));
+    await waitFor(() => expect(transport.get.mock.calls.filter(([kind]) => kind === 'run')).toHaveLength(3));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(standing().queryByLabelText(attemptStandingCopy.facts)).toBeNull();
+    expect(standing().getByRole('status').textContent).toBe(attemptStandingCopy.changed);
+    expect(reads('job')).toHaveLength(1);
+    // Only a new comparison, which reads the job record again, shows standing for the recurring version.
+    fireEvent.click(standing().getByRole('button', { name: attemptStandingCopy.refresh }));
+    expect((await waitFor(() => standing().getByLabelText(attemptStandingCopy.facts))).textContent)
+      .toContain('Earlier attempt. The latest recorded attempt is run_latest.');
+    expect(reads('job')).toHaveLength(2);
+  } finally { auth.dispose(); }
+});
+
+it('announces through one persistent status region that exists before it is filled', async () => {
+  const auth = await session();
+  serve();
+  history.replaceState(null, '', runPath('/nested', jobId, earlier.runId));
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await waitFor(() => standing());
+    const region = standing().getByRole('status');
+    expect(region.textContent).toBe('');
+    expect(region.className).toBe('sr-only');
+    await compare();
+    expect(standing().getByRole('status')).toBe(region);
+    expect(region.textContent).toBe('Compared with the job record. This is an earlier attempt. Its recorded acceptance was superseded by another accepted revision.');
+    expect(region.className).toBe('sr-only');
+  } finally { auth.dispose(); }
+});
+
+it('scrolls only the first catalog read at a pushed address, not a later re-read there', async () => {
+  const auth = await session();
+  let shown = earlier;
+  serve({ run: id => id === earlier.runId ? Promise.resolve({ data: shown }) : undefined,
+    artifacts: path => path === `/jobs/${jobId}/artifacts?runId=${earlier.runId}&revisionId=${shown.resultRevisionId!}&limit=50`
+      ? Promise.resolve({ data: catalogFor(shown, { revisionId: shown.resultRevisionId }) }) : Promise.reject(new Error(`Unexpected artifacts ${path}`)) });
+  history.replaceState(null, '', runPath('/nested', jobId, earlier.runId));
+  const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+  const headingFocus = () => focus.mock.contexts.flatMap((element, index) =>
+    (element as HTMLElement).id === 'artifact-catalog-title' ? [focus.mock.calls[index]![0]] : []);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await waitFor(() => standing());
+    const link = document.createElement('a');
+    link.href = `${runViewPath('/nested', jobId, earlier.runId, 'evidence')}?artifacts=revision`;
+    document.body.append(link); fireEvent.click(link); link.remove();
+    await waitFor(() => expect(headingFocus()).toEqual([undefined]));
+    // A later non-user re-read at the same pushed address (the attempt's result revision changed) keeps the scroll.
+    shown = { ...earlier, version: v('earlier-2'), resultRevisionId: 'revision_second' };
+    fireEvent.click(screen.getByRole('button', { name: runCopy.refreshAttempt }));
+    await waitFor(() => expect(headingFocus()).toEqual([undefined, { preventScroll: true }]));
+    expect(reads('artifacts')).toEqual([`/jobs/${jobId}/artifacts?runId=${earlier.runId}&revisionId=revision_of_run_earlier&limit=50`,
+      `/jobs/${jobId}/artifacts?runId=${earlier.runId}&revisionId=revision_second&limit=50`]);
+  } finally { focus.mockRestore(); auth.dispose(); }
 });
 
 it('shows recorded acceptance as readable copy beside its recorded value', async () => {

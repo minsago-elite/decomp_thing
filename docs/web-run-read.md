@@ -222,8 +222,10 @@ attempt's own `resultRevisionId` and its recorded acceptance.
   not the same attempt.
 - The job record does not name the attempt its acceptance refers to, so no outcome
   attributes the job's acceptance to the viewed attempt:
-  - recorded acceptance of the same revision says that the job overview locates the
-    accepting attempt;
+  - recorded acceptance of the same revision, and the same revision without recorded
+    acceptance, both point to the job overview to look for the attempt that recorded
+    acceptance. They make no promise that it will be named: the overview's lookup reads
+    at most two history pages.
   - the same revision without recorded acceptance is a neutral outcome with no refresh
     prompt, since refreshing cannot change a shared revision.
 - A different recorded acceptance is reported as superseded, but only for an earlier
@@ -239,7 +241,7 @@ attempt's own `resultRevisionId` and its recorded acceptance.
 
 Each comparison is bound to the attempt version shown when it was requested. Refreshing the
 attempt to another version discards the comparison, settled or in flight, and asks for a
-new one. The settled result is also announced through a polite status summary, and the
+new one. An attempt version that recurs later does not revive a discarded comparison. The settled result is also announced through a polite status summary, and the
 section is `aria-busy` while it reads. The read settles in one state update, so a Compare
 button that the browser blurred while disabled gets focus back. The control offers
 **Compare again** only after a job record has been compared. A job
