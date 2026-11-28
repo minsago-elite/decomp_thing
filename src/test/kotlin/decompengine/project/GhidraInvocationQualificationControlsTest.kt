@@ -51,10 +51,59 @@ class GhidraInvocationQualificationControlsTest {
     private fun sampler(source: ScriptProc, records: MutableList<JsonObject> = mutableListOf()) =
         InvocationQualification.ProcSampler(source, 1, "WORKER", "INPUT", "run-authored", sink = records::add)
 
-    private class HeldProcess : Synthetic() {
+    private class HeldProcess : ExportProcessView {
         var live = true
         override fun pid() = 101L
         override fun isAlive() = live
+        override fun info(): ProcessHandle.Info = error("authored view has no host metadata")
+        override fun childPids(): List<Long> = emptyList()
+    }
+
+    /** A supervisor (pid 201, parent 1) whose children and their vectors follow an authored script per poll. */
+    private class SupervisedProc(val polls: List<List<Pair<Long, List<String>>>>) : InvocationQualification.ProcSource {
+        var poll = -1
+        var supervisorStart = 9L
+        val current get() = polls[minOf(poll, polls.lastIndex)]
+        override fun children() = listOf(201L)
+        override fun workerChildren(pid: Long): List<Long> { poll++; return current.map { it.first } }
+        override fun stat(pid: Long) = if (pid == 201L) ScriptProc.statBytes(201, start = supervisorStart, ppid = 1)
+            else ScriptProc.statBytes(pid, start = 11, ppid = 201)
+        override fun alive(pid: Long) = true
+        override fun cmdline(pid: Long): ByteArray = current.single { it.first == pid }.second
+            .let { if (it.isEmpty()) byteArrayOf() else (it.joinToString("\u0000") + "\u0000").toByteArray() }
+        override fun cwd(pid: Long) = Path.of("/authored/cwd")
+        override fun project(pid: Long): Path? = Path.of("/authored/cwd/ghidra_project")
+        override fun projectKey(path: Path) = "1:2"
+    }
+
+    @Test fun `supervised worker sampling waits past fork and exec and refuses every other vector`() {
+        val worker = listOf("/java", "-cp", "bridge", "WORKER", "bundle", "INPUT")
+        val supervisorCommand = listOf("/proc/1/fd/39", "1000") + worker
+        val snapshot = InvocationQualification.WorkerSnapshot(InvocationQualification.Identity(201, "9"), supervisorCommand,
+            Path.of("/authored/cwd"), Path.of("/authored/cwd/ghidra_project"), "1:2")
+        val launch = q.supervisorLaunch(snapshot, 1, "WORKER")
+        assertEquals(InvocationQualification.SupervisorLaunch("/proc/1/fd/39", 1000, worker), launch)
+        fun sample(vararg polls: List<Pair<Long, List<String>>>, start: Long = 9) =
+            InvocationQualification.SupervisedWorkerSampler(SupervisedProc(polls.toList()).apply { supervisorStart = start },
+                snapshot.identity, launch, supervisorCommand, "WORKER", pollNanos = 1).await(TimeUnit.SECONDS.toNanos(2))
+        // Not yet forked, forked but not exec'd, mid-exec (empty vector), then the worker for three samples.
+        val accepted = sample(emptyList(), listOf(301L to supervisorCommand), listOf(301L to emptyList()), listOf(301L to worker))
+        assertEquals(InvocationQualification.Identity(301, "11"), accepted.identity)
+        assertEquals(worker, accepted.command)
+        for (refused in listOf(
+            listOf(301L to listOf("/other-java") + worker.drop(1)),
+            listOf(301L to worker + "extra"),
+            listOf(301L to listOf("/bin/sh", "-c", "WORKER")),
+            listOf(301L to worker, 302L to worker),
+        )) assertFails { sample(refused) }
+        // A worker that disappears after acceptance, or a replaced supervisor, cannot complete the samples.
+        assertFails { sample(listOf(301L to worker), emptyList()) }
+        assertFails { sample(listOf(301L to worker), start = 10) }
+        // The pre-permit supervisor vector must name the probe's own descriptor and a bounded grace.
+        for (command in listOf(listOf("/proc/2/fd/39", "1000") + worker, listOf("/proc/1/fd/39", "1001") + worker,
+            worker, listOf("/proc/1/fd/39", "1000", "/java", "WORKER", "WORKER"))) {
+            assertFails { q.supervisorLaunch(snapshot.copy(command = command), 1, "WORKER") }
+        }
     }
 
     @Test fun `owned samples refuse every second or missing child even between coherent snapshots`() {

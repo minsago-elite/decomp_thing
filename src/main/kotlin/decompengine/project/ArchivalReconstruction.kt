@@ -91,10 +91,10 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
     private val processStarterKind: GhidraProcessStarterKind,
     private val requiresLaunchPermit: Boolean,
     private val processLaunch: BoundedAnalysisProcessLaunch,
-    private val processTreeFactory: ((Process, Duration) -> ExportProcessTree)?,
+    private val processTreeFactory: ((ExportProcessTreeSeed) -> ExportProcessTree)?,
     private val streamCloseSubmitter: (Runnable) -> CompletableFuture<*> = { task -> CompletableFuture.runAsync(task) },
     private val analysisTaskExecutor: Executor = ForkJoinPool.commonPool(),
-    private val prePermitObserver: ((Process) -> Unit)? = null,
+    private val prePermitObserver: ((ExportProcessView) -> Unit)? = null,
 ) : ExportBudgetedProgramModelAnalyzer {
     internal constructor(
         commandFactory: (GhidraInvocation) -> List<String>,
@@ -148,7 +148,7 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
             prePermitObserver = prePermitObserver,
         )
 
-    internal fun withPrePermitObserverForTests(observer: (Process) -> Unit) =
+    internal fun withPrePermitObserverForTests(observer: (ExportProcessView) -> Unit) =
         GhidraHeadlessProgramModelAnalyzer(
             commandFactory, limits, analysisToolSha256, recoveryMode, processStarter, processStarterKind,
             requiresLaunchPermit, processLaunch, processTreeFactory, streamCloseSubmitter, analysisTaskExecutor, observer,
@@ -156,7 +156,7 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
 
     internal fun withProcessLifecycleForTests(
         controller: BoundedAnalysisProcessLaunch,
-        treeFactory: (Process, Duration) -> ExportProcessTree,
+        treeFactory: (ExportProcessTreeSeed) -> ExportProcessTree,
     ): GhidraHeadlessProgramModelAnalyzer = GhidraHeadlessProgramModelAnalyzer(
         commandFactory = commandFactory,
         limits = limits,
@@ -419,12 +419,17 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
         }
         try {
             deadline.checkpoint("after worker launch")
+            // Callbacks never see the Process: its standard input is the launch channel, and a supervisor's
+            // is also its control pipe, so only this owner may write the permit or close it.
+            val view = LaunchedExportProcessView(process)
             processTreeFactory?.let { factory ->
                 // The caller alone can replace the fallback owner, after a timely, settled return.
-                processTree = awaitLifecycleCallback("tree-factory") { factory(process, limits.terminationGrace) }
+                processTree = awaitLifecycleCallback("tree-factory") {
+                    factory(ExportProcessTreeSeed(process, limits.terminationGrace, view))
+                }
             }
             prePermitObserver?.let { observe ->
-                awaitLifecycleCallback("observer") { observe(process) }
+                awaitLifecycleCallback("observer") { observe(view) }
             }
             val supervised = process is SupervisedExportProcess
             if (requiresLaunchPermit || supervised) {
@@ -829,6 +834,51 @@ internal class SupervisedExportProcess(private val supervisor: Process) : Proces
     override fun onExit(): CompletableFuture<Process> = supervisor.onExit().thenApply { this }
     override fun children(): java.util.stream.Stream<ProcessHandle> = supervisor.children()
     override fun descendants(): java.util.stream.Stream<ProcessHandle> = supervisor.descendants()
+}
+
+/**
+ * What a pre-permit lifecycle callback may see of a launched export process: identity and liveness only.
+ * It offers no stream, no Process and no ProcessHandle, so a callback can neither write the launch permit,
+ * close or write a supervisor's control pipe, nor signal any process.
+ */
+internal interface ExportProcessView {
+    fun pid(): Long
+    fun isAlive(): Boolean
+    fun info(): ProcessHandle.Info
+    /** The PIDs of the process's current direct children, at most [MAXIMUM_CHILD_PIDS]. */
+    fun childPids(): List<Long>
+
+    companion object {
+        const val MAXIMUM_CHILD_PIDS = 256L
+    }
+}
+
+private class LaunchedExportProcessView(private val process: Process) : ExportProcessView {
+    override fun pid(): Long = process.pid()
+    override fun isAlive(): Boolean = process.isAlive
+    override fun info(): ProcessHandle.Info = process.info()
+    override fun childPids(): List<Long> = process.children().use { children ->
+        children.limit(ExportProcessView.MAXIMUM_CHILD_PIDS).map { it.pid() }.toList()
+    }
+    override fun toString(): String = "ExportProcessView(pid=${process.pid()})"
+}
+
+/**
+ * A pre-permit tree factory's only hold on a launch: the read-only [view] and construction of the
+ * cleanup owner over the launched process. The process itself and its streams stay with the launch.
+ */
+internal class ExportProcessTreeSeed internal constructor(
+    private val process: Process,
+    val gracefulTermination: Duration,
+    val view: ExportProcessView,
+) {
+    fun tree(
+        nanoTime: () -> Long = System::nanoTime,
+        sleepNanos: (Long) -> Unit = { TimeUnit.NANOSECONDS.sleep(it) },
+        descendantObservation: (ProcessHandle, (ProcessHandle) -> Unit) -> Unit = { root, retain ->
+            root.descendants().use { stream -> stream.forEach { retain(it) } }
+        },
+    ): ExportProcessTree = ExportProcessTree(process, gracefulTermination, nanoTime, sleepNanos, descendantObservation)
 }
 
 /** References retained after unresolved cleanup prevent another launch from assuming capacity. */

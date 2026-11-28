@@ -330,10 +330,10 @@ internal object InvocationQualification {
                 }
             }
         }
-        private val owner = AtomicReference<Process?>()
+        private val owner = AtomicReference<ExportProcessView?>()
 
         /** Three coherent samples bracket the qualification predicate while the worker is held. */
-        fun observeOwned(process: Process, validate: (WorkerSnapshot) -> Unit) = guard {
+        fun observeOwned(process: ExportProcessView, validate: (WorkerSnapshot) -> Unit) = guard {
             step(SampleOperation.BIND, SampleOutcome.AMBIGUOUS) {
                 requireProof(owner.compareAndSet(null, process))
             }
@@ -351,14 +351,15 @@ internal object InvocationQualification {
                     validate(checkNotNull(observed))
                 }
             }
-            requireProof(process.isAlive)
+            requireProof(process.isAlive())
         }
 
         fun confirmReaped() = guard {
             val process = checkNotNull(owner.get())
             val identity = checkNotNull(observed).identity
             step(SampleOperation.FINAL_ABSENCE, SampleOutcome.UNRESOLVED) {
-                requireProof(process.pid() == identity.pid && !process.isAlive && process.exitValue() == 0)
+                // The view carries no exit status; the retained receipt binds exit code 0 separately.
+                requireProof(process.pid() == identity.pid && !process.isAlive())
                 try {
                     requireProof(procStat(identity.pid, source.stat(identity.pid)).identity != identity)
                 } catch (_: java.nio.file.NoSuchFileException) {
@@ -466,6 +467,104 @@ internal object InvocationQualification {
             }
         }
         fun waitFault(problem: Throwable) { operation = SampleOperation.WAIT; outcome = SampleOutcome.INTERRUPTED; latch(problem) }
+    }
+
+    /** The supervisor's own launch vector: its pinned image, leftover grace, then the exact worker command. */
+    data class SupervisorLaunch(val image: String, val leftoverGraceMillis: Long, val workerCommand: List<String>)
+    private val SUPERVISOR_IMAGE = Regex("/proc/([0-9]+)/fd/[0-9]+")
+
+    /**
+     * Splits a pre-permit [ProcSampler] snapshot of the export supervisor, using the same rules as
+     * scripts/qualify-ghidra-install-overlap.py: argv[0] is the probe's pinned /proc descriptor, argv[1]
+     * an unsigned grace, and the rest the worker command, whose argv[0] is an absolute Java image and
+     * whose main class is exactly one whole argument after it.
+     */
+    fun supervisorLaunch(supervisor: WorkerSnapshot, probePid: Long, workerClass: String): SupervisorLaunch {
+        val command = supervisor.command
+        requireProof(command.size > 3)
+        val image = SUPERVISOR_IMAGE.matchEntire(command[0])
+        requireProof(image != null && image.groupValues[1].toLong() == probePid)
+        requireProof(command[1].matches(Regex("[0-9]{1,4}")) && command[1].toLong() <= 1000)
+        val worker = command.drop(2)
+        requireProof(Path.of(worker[0]).isAbsolute && worker[0] != command[0])
+        requireProof(worker.count { it == workerClass } == 1 && worker.indexOf(workerClass) > 0)
+        return SupervisorLaunch(command[0], command[1].toLong(), worker)
+    }
+
+    /**
+     * Bounded post-permit sampling of the worker JVM an export supervisor starts. The supervisor starts
+     * no worker before its permit, so the pre-permit [ProcSampler] snapshot is supervisor evidence only.
+     * Between fork and exec the child still carries the supervisor's image and argv, and during exec its
+     * vector can read empty; neither is accepted as the worker. Any other child vector refuses.
+     */
+    class SupervisedWorkerSampler(
+        private val source: ProcSource,
+        private val supervisor: Identity,
+        private val launch: SupervisorLaunch,
+        private val supervisorCommand: List<String>,
+        private val workerClass: String,
+        private val samples: Int = 3,
+        private val pollNanos: Long = TimeUnit.MILLISECONDS.toNanos(10),
+    ) {
+        init { requireProof(samples in 1..16) }
+        var polls = 0L; private set
+        var accepted = 0; private set
+
+        private fun vector(pid: Long): List<String>? {
+            val bytes = try { source.cmdline(pid) } catch (_: java.nio.file.NoSuchFileException) { return null }
+            requireProof(bytes.size <= ARTIFACT_LIMIT)
+            if (bytes.isEmpty() || bytes.last() != 0.toByte()) return null
+            val text = Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString()
+            requireProof(text.count { it == '\u0000' } <= CHILD_LIMIT)
+            return text.dropLast(1).split('\u0000')
+        }
+
+        /** Returns three coherent samples' worker snapshot, or fails within [timeoutNanos]. */
+        fun await(timeoutNanos: Long): WorkerSnapshot {
+            val end = System.nanoTime() + timeoutNanos
+            var worker: WorkerSnapshot? = null
+            while (true) {
+                if (Thread.interrupted()) throw InterruptedException("supervised worker sampling interrupted")
+                requireProof(System.nanoTime() - end < 0)
+                requireProof(polls < Long.MAX_VALUE); polls++
+                val supervisorNow = procStat(supervisor.pid, source.stat(supervisor.pid))
+                requireProof(supervisorNow.identity == supervisor && supervisorNow.state !in setOf("Z", "X", "x"))
+                val children = source.workerChildren(supervisor.pid)
+                requireProof(children.size <= CHILD_LIMIT && children.distinct().size == children.size)
+                // The supervisor starts exactly one worker; a second child is never a worker of this launch.
+                requireProof(children.size <= 1 && (worker == null || children.size == 1))
+                children.singleOrNull()?.let { child -> sample(child, worker)?.let { snapshot ->
+                    worker = snapshot
+                    accepted++
+                    if (accepted == samples) return snapshot
+                } }
+                TimeUnit.NANOSECONDS.sleep(pollNanos)
+            }
+        }
+
+        private fun sample(child: Long, prior: WorkerSnapshot?): WorkerSnapshot? {
+            val first = try { procStat(child, source.stat(child)) } catch (_: java.nio.file.NoSuchFileException) {
+                requireProof(prior == null); return null
+            }
+            requireProof(first.ppid == supervisor.pid)
+            requireProof(prior == null || prior.identity == first.identity)
+            val command = vector(child) ?: run { requireProof(prior == null); return null }
+            if (command == supervisorCommand) { requireProof(prior == null); return null }
+            // The real worker: the pinned Java image with the main class as one whole later argument.
+            requireProof(command.firstOrNull() == launch.workerCommand.first() && workerClass in command.drop(1))
+            requireProof(command == launch.workerCommand)
+            val cwd = source.cwd(child)
+            val project = checkNotNull(source.project(child)) { "Invocation qualification proof is missing or inconsistent" }
+            val key = source.projectKey(project)
+            requireProof(source.cmdline(child).contentEquals((command.joinToString("\u0000") + "\u0000").toByteArray()))
+            requireProof(source.cwd(child) == cwd && source.project(child) == project && source.projectKey(project) == key)
+            val last = procStat(child, source.stat(child))
+            requireProof(last.identity == first.identity && last.ppid == supervisor.pid &&
+                last.state !in setOf("Z", "X", "x") && source.alive(child))
+            val snapshot = WorkerSnapshot(first.identity, command, cwd, project, key)
+            requireProof(prior == null || prior == snapshot)
+            return snapshot
+        }
     }
 
     enum class AnalysisBody { UNKNOWN, RETURNED, THREW }
