@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 // Observe each view while it is mounted, not just whichever route survives at journey end.
 export const WORKFLOW_CANARY_VIEWS = [
   'disk-full upload', 'selected upload', 'uploaded job', 'live activity',
-  'interrupted attempt', 'completed retry', 'recorded source', 'failed attempt',
+  'interrupted attempt', 'completed retry', 'recorded source', 'verified source archive', 'failed attempt',
 ];
 
 function validStorage(value) {

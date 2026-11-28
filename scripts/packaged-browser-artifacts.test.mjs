@@ -59,3 +59,12 @@ test('screenshot guard fails closed on uncleared fragment, unavailable DOM and r
   Object.defineProperty(unreadable.document.documentElement, 'outerHTML', { get() { throw new Error('unavailable'); } });
   assert.throws(() => runInNewContext(guard, unreadable), /unavailable/);
 });
+
+test('ordinary journey captures preserve the keyboard skip anchor and visible controls', () => {
+  const guard = screenshotGuardExpression([canary], { allowMainAnchor: true, hideFields: false });
+  const field = { value: 'safe', style: {} };
+  assert.equal(runInNewContext(guard, page({ hash: '#main', fields: [field] })), true);
+  assert.equal(field.style.visibility, undefined);
+  assert.equal(runInNewContext(guard, page({ hash: '#bootstrap=unconsumed' })), false);
+  assert.equal(runInNewContext(guard, page({ hash: '#main', text: canary })), false);
+});

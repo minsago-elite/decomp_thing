@@ -15,6 +15,9 @@ import decompengine.project.RecoveredProgramModel
 import decompengine.project.SourceTreeGenerator
 import decompengine.web.DurableWebWorkflowAdapter
 import decompengine.web.DurableWebWorkflowContext
+import decompengine.web.DurableWebWorkflowInput
+import decompengine.web.DurableWebWorkflowLaunch
+import decompengine.web.DurableWebWorkflowMode
 import decompengine.web.DurableWebWorkflowOutcome
 import decompengine.web.UploadServer
 import decompengine.web.WebUiMode
@@ -36,6 +39,11 @@ internal class PackagedFakeReconstruction(private val control: Path, private val
     DurableWebWorkflowAdapter {
     override val workflow = WorkflowKind.RECONSTRUCT
     override val limits = LIMITS
+    override val input = DurableWebWorkflowInput.NONE
+    override val launch = DurableWebWorkflowLaunch(
+        DurableWebWorkflowMode.EVIDENCE_ONLY,
+        executesBinary = false, contactsAgent = false, requiredTools = listOf("c-toolchain"),
+    )
 
     override fun execute(context: DurableWebWorkflowContext): DurableWebWorkflowOutcome = try { run(context) }
     catch (failure: Exception) {

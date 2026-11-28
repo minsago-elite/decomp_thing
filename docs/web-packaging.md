@@ -3,12 +3,14 @@
 For one clean-checkout tool and cache setup, use
 [repository-local frontend setup](#repository-local-frontend-setup-and-rebuilds).
 
-The D1 frontend is an opt-in packaged preview. It currently provides the public
-shell and runtime view, local browser sessions, and authenticated v1 bootstrap
-and single-job metadata reads. Persistent job management and workflow actions
-remain on the default legacy UI until the D-series parity and access-control gates
-permit migration. The preview can upload ELF binaries and list and inspect jobs, but it cannot start a workflow;
-see the [workbench user guide](workbench-user-guide.md) for what it does today.
+The embedded frontend (`--ui spa`) is an opt-in packaged preview; the legacy UI
+remains the default. The preview provides the public shell and Runtime view, local
+browser sessions, ELF upload, the job library, job and attempt reads and read-only
+views of recorded results. Workflow actions remain on the default legacy UI until
+the D-series parity and access-control gates permit migration: the preview cannot
+start a workflow. See the [workbench user guide](workbench-user-guide.md) for what
+it does today and the [HTTP route matrix](web-api.md#http-route-matrix) for the
+implemented routes.
 
 Build with the pinned Node/npm versions in [.node-version](../.node-version) and
 [the frontend workspace](../frontend/README.md). Node is a build dependency only.
@@ -71,17 +73,20 @@ path. CSRF stays in memory and is restored by an authenticated no-store bootstra
 read after reload. Logout is an explicit CSRF-protected request. No job or
 workflow action follows session creation, navigation or refresh.
 
-`POST /api/v1/session`, `DELETE /api/v1/session`, `GET /api/v1/bootstrap` and
-`GET /api/v1/jobs/{jobId}` are implemented relative to the base path. Job DTOs
+The session routes (`POST`/`DELETE /api/v1/session`), `GET /api/v1/bootstrap` and
+the job/attempt reads in the [route matrix](web-api.md#http-route-matrix) are
+implemented relative to the base path. Job DTOs
 omit internal paths and raw status diagnostics, preserve unsigned ELF addresses,
 and leave unknown run/acceptance identity null. Their ETag binds the current
 metadata; it does not prove a reconstruction revision or acceptance. Bootstrap
 identifies the actual application JAR by SHA-256, or reports `development` for
-exploded classes. Workflow capabilities remain unavailable in this preview.
+exploded classes. Workflow capabilities report each production option with its
+prerequisite state; see [the API contract](web-api.md#bootstrap-and-capability-truth).
 
 Host/Origin checks precede API dispatch, including namespace misses; private
-responses require the same cookie boundary. The legacy UI has not yet migrated
-to this session boundary and remains separate pending #161/#230. Explicit Vite
+responses require the same cookie boundary. The legacy UI uses the same local
+session boundary through its `/login#bootstrap=…` handoff; see
+[legacy session migration](web-api.md#legacy-session-migration). Explicit Vite
 development uses `--dev-frontend-origin http://127.0.0.1:5173`, documented in
 [frontend development](../frontend/README.md); normal SPA serving accepts only
 its configured origin. A non-loopback proxy profile is not enabled by this flag.
@@ -114,6 +119,8 @@ replace browser-rendered checks.
 For deterministic fixture generation, choosing a test layer, investigating a
 packaged-browser failure and retrieving its exact Actions artifacts, use the
 [fixture and failure investigation guide](web-workflow-fixtures.md#generating-and-selecting-development-fixtures).
+The [clean-checkout contributor replay](web-contributor-replay.md) records one
+literal execution of these instructions, with its results and deviations.
 
 The dependency-free [browser driver](../scripts/check-packaged-web-browser.mjs)
 uses the pinned Node as a test process, Python 3.11+ for ZIP inspection, a JDK and
@@ -193,10 +200,9 @@ Every journey that renders the public home also fetches each manifest path from
 the packaged server. Public assets must return the manifest media type, size and
 SHA-256. The archived JAR entry must have the same digest, and private manifest
 entries must return 404. A UI file in the JAR that is not in the manifest fails
-the run. The packaged runtime disables source text previews, so the driver
-starts the archived highlight worker directly. It runs as a module worker under
-the document's real CSP and must answer one highlighting request. Every run
-writes these files next to `report.json`:
+the run. The existing `sources` journey activates the archived highlight worker
+through the source preview under the document's real CSP. Every run writes
+these files next to `report.json`:
 
 - `console.json`: per-page console calls, browser log entries and exceptions.
 - `server.log`: stdout and stderr of every application launch, with bootstrap
@@ -219,7 +225,7 @@ processes are all proven.
 
 `--mode workflow --fixture-jar build/packaged-web-fixture/packaged-web-fixture.jar`
 runs the unmodified application JAR from the extracted archive. The JAR comes
-from `./gradlew packagedWebFixtureJar` and holds the test-owned launcher
+from `./gradlew --no-daemon packagedWebFixtureJar` and holds the test-owned launcher
 [`PackagedFakeEngine.kt`](../src/test/kotlin/decompengine/web/packaged/PackagedFakeEngine.kt),
 which is never part of a distribution. The launcher registers one reconstruction
 adapter. It hashes the uploaded file but never analyzes or executes it. Each
@@ -234,31 +240,29 @@ The journey covers:
   free bytes to the real upload reservation);
 - an upload whose filename contains markup and a bidirectional override, which
   must render as inert text;
-- an explicit keyed start, where a repeated identical request is a replay and a
+- an explicit keyed start through the job form, where a repeated identical request is a replay and a
   second key is refused with `ACTIVE_RUN`;
 - live activity over a throttled stream, a browser-reported offline state, and
   reconnection with no duplicate observations;
 - a JVM restart mid-attempt, after which the attempt reads as interrupted and
   offers no sources;
-- a retry through the accessible attempt controls, its completed sources, the
-  server digest check, and an exact download digest;
+- a retry through the accessible attempt controls, its completed sources and
+  highlighted preview, the server digest check, and an exact download digest;
 - a genuine `ENOSPC` (from `/dev/full`) that fails the next attempt without a
   candidate.
 
 The retained `source-tree.zip` is checked by the independent stdlib
-[verifier](../scripts/verify-source-archive.py), and the downloaded file must be
-one of its manifest-covered payloads. A random server secret is placed in the
+[verifier](../scripts/verify-source-archive.py). The downloaded source file must be
+one of its manifest-covered payloads. The browser then verifies the ZIP via the archive
+panel, downloads it by keyboard, and checks that its bytes match the independently verified ZIP.
+A random server secret is placed in the
 JVM environment and in the private failure text. It must be absent from every
 page's HTML, storage and console, from the server log, and from every retained
 job file.
 
 Limits of this lane:
 
-- Master has no launch form yet, so the first start uses the authenticated page's
-  own CSRF token against `POST J/runs`.
-- No verified-archive download exists in the SPA yet (#1712).
-- The packaged runtime reports `maxSourceChunkBytes=0`, so the source text
-  preview and its highlight worker cannot be reached.
+- The fake-engine lane does not qualify a native analysis fixture.
 
 ### Named scale budgets (#648)
 
@@ -286,6 +290,11 @@ The driver prints an ignored `build/packaged-browser-*` evidence directory with
 `report.json` and screenshots. Requests in the report omit fragments and query
 strings; no bootstrap token, cookie value or CSRF credential is recorded. Browser
 profiles stay on the repository filesystem, with short `build/ct-*` socket paths.
+Chrome's singleton socket is created at
+`<checkout>/build/ct-XXXXXX/org.chromium.Chromium.XXXXXX/SingletonSocket`, and Linux
+limits socket paths to 107 bytes. Run the driver from a checkout whose absolute path
+has at most about 46 characters; a deeper checkout fails at browser start with
+`Socket path too long`. The archive and tools may live elsewhere.
 The separate unique installation directory uses `--work-parent` (default
 `build/`). Before extraction the [stdlib helper](../scripts/packaged-browser-install.py)
 requires the ZIP's expanded bytes plus 64 MiB and its distinct paths/implicit
@@ -499,6 +508,17 @@ tasks to regenerate them from the final build outputs, then verify the installat
   verifyLlvmBehaviorHelperDistribution \
   verifyKotlinBootClasspathDistribution verifyPackagedWeb
 ```
+
+Every Gradle invocation that reaches `jar`, including a focused `test` run, currently
+rebuilds the native helpers and changes the application JAR digest even when the
+source is unchanged ([#1789](https://github.com/minsago-elite/decomp_thing/issues/1789);
+[#1790](https://github.com/minsago-elite/decomp_thing/issues/1790) was closed as its
+duplicate). A focused `test` run refreshes `installDist`, but does not by itself
+rebuild `distZip` or `distTar`: an existing archive can still contain the earlier
+JAR. After the last focused test, run the distribution verification command above
+(which depends on both archive tasks), then record the resulting JAR/ZIP identities
+and run browser checks against that exact archive. Do not infer that an older ZIP
+matches the current installed JAR merely because both came from unchanged source.
 
 These checks cover their distribution/HTTP contracts. The
 [fixture investigation guide](web-workflow-fixtures.md#investigating-a-packaged-browser-failure)

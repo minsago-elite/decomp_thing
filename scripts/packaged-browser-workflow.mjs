@@ -4,9 +4,11 @@ import { execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { createCanaryTracker, WORKFLOW_CANARY_VIEWS } from './packaged-browser-canary.mjs';
+import { nativeDownloadByClick } from './packaged-browser-native-download.mjs';
 
 // Kept identical to PackagedFakeReconstruction.LIMITS.
 const LIMITS = { wallClockMs: '180000', idleMs: '180000', maxOutputBytes: '16777216', maxToolCalls: '0' };
+const launchSelection = { capabilityId: 'workflow-reconstruct-evidence-only', mode: 'evidence-only' };
 // Untrusted user-controlled name: markup and a bidi override must stay inert text.
 const UPLOAD_NAME = '<img src=x onerror=globalThis.__decompInjected=3>\u202Efdl.elf';
 
@@ -48,6 +50,24 @@ export async function qualifyWorkflow(context) {
 
   // 1. Disk-full upload admission is refused truthfully, and nothing is published.
   const main = await tab();
+  // The client binds fetch while the document initializes. Record the first launch request
+  // for an exact replay, with its headers and body staying in the isolated browser.
+  await cdp.call('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+    const original = window.fetch;
+    window.fetch = async function(input, options) {
+      if (window.__replayFixtureStart || options?.method !== 'POST' ||
+          !/^\\/nested\\/api\\/v1\\/jobs\\/[0-9a-f]{32}\\/runs$/.test(new URL(String(input), location.href).pathname)) {
+        return original.apply(this, arguments);
+      }
+      const { method, headers, body, referrerPolicy } = options;
+      window.__replayFixtureStart = () => original.call(window, input, { method, headers, body, referrerPolicy })
+        .then(async response => ({ status: response.status, replayed: response.headers.get('Idempotency-Replayed'),
+          runId: (await response.json()).data?.runId ?? null }));
+      const response = await original.apply(this, arguments);
+      window.__fixtureStartStatus = response.status;
+      return response;
+    };
+  })()` }, main.sessionId);
   await signIn(main);
   await fs.writeFile(join(control, 'disk-full'), '');
   await cdp.call('Page.navigate', { url: `${origin}/nested/upload` }, main.sessionId);
@@ -88,26 +108,32 @@ export async function qualifyWorkflow(context) {
   // A duplicate submission repeats the exact request: the same key and the same displayed job version.
   const start = (key, etag) => evaluate(main, `(async () => {
     const bootstrap = await (await fetch('/nested/api/v1/bootstrap', { headers: { Accept: 'application/json' } })).json();
-    const response = await fetch('/nested/api/v1/jobs/${jobId}/runs', { method: 'POST', headers: {
+    const response = await fetch('/nested/api/v1/jobs/${jobId}/runs', { method: 'POST', referrerPolicy: 'origin', headers: {
       Accept: 'application/json', 'Content-Type': 'application/json', 'X-CSRF-Token': bootstrap.data.csrfToken,
       'If-Match': ${JSON.stringify(etag)}, 'Idempotency-Key': ${JSON.stringify(key)} },
-      body: JSON.stringify({ workflow: 'reconstruct', inputRevisionId: null, harnessCapabilityId: null, limits: ${JSON.stringify(LIMITS)} }) });
+      body: JSON.stringify(${JSON.stringify({ workflow: 'reconstruct', inputRevisionId: null, harnessCapabilityId: null, launchSelection, limits: LIMITS })}) });
     const body = await response.json();
     return { status: response.status, replayed: response.headers.get('Idempotency-Replayed'), runId: body.data?.runId ?? null, code: body.error?.code ?? null };
   })()`);
-  const key = `packaged-${randomUUID()}`;
-  const displayed = await version();
-  const first = await start(key, displayed);
-  assert.equal(first.status, 202, `Explicit start was not admitted: ${JSON.stringify(first)}`);
-  const runId = first.runId;
+  const option = `document.getElementById('launch-${launchSelection.capabilityId}')`;
+  await ready(main, `${option}?.disabled === false`, 'packaged reconstruction option available');
+  await evaluate(main, `${option}.click()`);
+  await ready(main, `document.querySelector('.workflow-launch button[type="submit"]')?.disabled === false`, 'packaged workflow launch form ready');
+  await evaluate(main, `document.querySelector('.workflow-launch button[type="submit"]').click()`);
+  const launchStatus = await ready(main, 'window.__fixtureStartStatus', 'explicit workflow launch response');
+  assert.equal(launchStatus, 202, 'Explicit start through the job form was not admitted');
+  const runId = await ready(main, `(() => {
+    const path = location.pathname.split('/');
+    return path[3] === '${jobId}' && path[4] === 'runs' && path[5];
+  })()`, 'workflow form opens the recorded attempt');
   await marker(runId, 'started');
   // A duplicated submission with the same key replays the same attempt; it never starts another.
-  const duplicate = await start(key, displayed);
+  const duplicate = await evaluate(main, 'window.__replayFixtureStart()');
   assert.deepEqual([duplicate.status, duplicate.replayed, duplicate.runId], [202, 'true', runId], 'Duplicate start was not a replay');
   const second = await start(`packaged-${randomUUID()}`, await version());
-  assert.equal(second.status, 409, 'A second key started concurrent work');
+  assert.deepEqual([second.status, second.code], [409, 'ACTIVE_RUN'], 'A second key did not receive the active attempt refusal');
   await context.sample('explicit start');
-  result.start = { explicit: true, duplicateKeyReplayed: true, concurrentStartRefused: second.code };
+  result.start = { explicit: true, throughJobLaunchForm: true, duplicateKeyReplayed: true, concurrentStartRefused: second.code };
 
   // 3. Live activity under a slow stream, then a browser-reported disconnect and reconnect.
   // The journal writer publishes asynchronously; before its first file exists the server truthfully reports
@@ -180,11 +206,15 @@ export async function qualifyWorkflow(context) {
   // 6. Sources: directory, highlighted file through the worker, and an exact download digest.
   await evaluate(main, `[...document.querySelectorAll('a')].find(a => a.textContent === ${JSON.stringify(sourceBrowse)}).click()`);
   await ready(main, `[...document.querySelectorAll('main a')].some(a => a.textContent.endsWith('.c') || a.textContent === 'src')`, 'source directory');
+  const sourceRoot = await evaluate(main, 'location.href');
   result.sources = await inspectSources(context, main, jobId, retryRun);
   assert.deepEqual(await injected(main), { flag: 'undefined', images: 0 }, 'Generated source markup became active');
   await observeCanary(main, 'recorded source');
   await context.sample('source inspection');
   await capture(main, 'workflow-source.png');
+  await cdp.call('Page.navigate', { url: sourceRoot }, main.sessionId);
+  result.sources.archive.browserDownload = await verifyAndDownloadArchive(context, main, jobId, retryRun, result.sources.archive.sha256);
+  await observeCanary(main, 'verified source archive');
 
   // 7. A genuine ENOSPC inside the engine fails the next attempt without a candidate.
   await cdp.call('Page.navigate', { url: `${origin}/nested/jobs/${jobId}/runs/${retryRun}` }, main.sessionId);
@@ -222,6 +252,24 @@ export async function qualifyWorkflow(context) {
 
 const sourceBrowse = 'Browse recorded source inputs';
 
+async function verifyAndDownloadArchive(context, target, jobId, runId, expectedSha256) {
+  const { cdp, evaluate, ready, waitFor } = context;
+  const button = name => `[...document.querySelectorAll('.source-archive button')].find(button => button.textContent === ${JSON.stringify(name)})`;
+  await ready(target, `!!${button('Show source archive status')}`, 'source archive status control');
+  await evaluate(target, `${button('Show source archive status')}.click()`);
+  await ready(target, `!!${button('Verify archive integrity')}`, 'source archive verification control');
+  await evaluate(target, `${button('Verify archive integrity')}.click()`);
+  const text = 'Download the verified source archive (ZIP)';
+  await ready(target, `document.querySelector('[data-archive-state="verified"]') &&
+    [...document.querySelectorAll('.source-archive a[download]')].some(link => link.textContent === ${JSON.stringify(text)})`,
+  'verified source archive download link');
+  const expected = await fs.readFile(join(context.installation.data, jobId, 'reports', 'runs', runId, 'source-tree.zip'));
+  const result = await nativeDownloadByClick({ cdp, tab: target, evaluate, waitFor, directory: join(context.installation.work, 'workflow-download'),
+    text, expected, expectedFilename: 'source-tree.zip', activation: 'keyboard' });
+  assert.equal(result.sha256, expectedSha256, 'The browser archive differs from the independently verified ZIP');
+  return result;
+}
+
 async function listFiles(directory) {
   const output = [];
   for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
@@ -234,20 +282,25 @@ async function listFiles(directory) {
 
 async function inspectSources(context, target, jobId, runId) {
   const { evaluate, ready } = context;
-  // Descend until a C file is listed, then open it.
-  for (let depth = 0; depth < 4; depth++) {
-    const fileLink = await evaluate(target, `[...document.querySelectorAll('main a')].find(a => /\\.c$/.test(a.textContent))?.getAttribute('href') ?? null`);
-    if (fileLink) {
-      await evaluate(target, `document.querySelector('main a[href=${JSON.stringify(fileLink)}]').click()`);
-      break;
-    }
-    await evaluate(target, `[...document.querySelectorAll('main a')].find(a => a.textContent === 'src').click()`);
-    await ready(target, `[...document.querySelectorAll('main a')].some(a => /\\.c$/.test(a.textContent))`, 'nested source directory');
+  const entries = `[...document.querySelectorAll('ul[aria-label="Recorded source inputs"] a')]`;
+  // The generator may put its C sources directly in src or in the modules subdirectory.
+  for (const name of ['src', 'modules']) {
+    const href = await evaluate(target, `${entries}.find(a => a.textContent === '${name}')?.getAttribute('href') ?? null`);
+    if (!href) break;
+    await evaluate(target, `${entries}.find(a => a.getAttribute('href') === ${JSON.stringify(href)}).click()`);
+    await ready(target, `document.querySelector('main h2')?.textContent === '${name}' && ${entries}.length > 0`, `recorded ${name} directory`);
   }
+  const file = `${entries}.find(a => /\\.c$/.test(a.textContent))`;
+  await ready(target, `!!${file}`, 'generated C file link');
+  await evaluate(target, `${file}.click()`);
   const committedDigest = `[...document.querySelectorAll('dt')].find(dt => dt.textContent === 'Committed SHA-256')?.nextElementSibling?.textContent.trim()`;
   await ready(target, `document.querySelector('h1')?.textContent === 'Recorded source file' && /^[a-f0-9]{64}$/.test(${committedDigest} ?? '')`, 'source file metadata');
-  // The packaged runtime reports maxSourceChunkBytes=0, so text previews (and the highlight worker) stay off.
-  assert.ok(await evaluate(target, `document.body.innerText.includes('The reported runtime does not enable source text previews.')`));
+  const button = name => `[...document.querySelectorAll('button')].find(button => button.textContent === ${JSON.stringify(name)})`;
+  await ready(target, `!!${button('Open source preview')}`, 'generated source preview control');
+  await evaluate(target, `${button('Open source preview')}.click()`);
+  await ready(target, `!!document.querySelector('[aria-label="Source range content"]')`, 'bounded generated source preview');
+  await evaluate(target, `${button('Highlight displayed rows locally')}.click()`);
+  await ready(target, `document.body.innerText.includes('Local colors applied.')`, 'bundled highlight worker output');
   const committed = await evaluate(target, committedDigest);
   await evaluate(target, `[...document.querySelectorAll('button')].find(button => button.textContent === 'Check file digest').click()`);
   await ready(target, `document.body.innerText.includes('The server reported matching bytes, size and recorded digest')`, 'server digest check');
@@ -266,7 +319,7 @@ async function inspectSources(context, target, jobId, runId) {
   const verified = JSON.parse(execFileSync(context.python, [join(context.repo, 'scripts/verify-source-archive.py'), archive],
     { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }));
   assert.ok(Object.values(verified.files).includes(download.digest), 'Downloaded source bytes are not an archived payload file');
-  return { textPreview: 'runtime-disabled', committedDigestShown: true, serverDigestCheck: 'matched', downloadSha256: download.digest,
+  return { textPreview: 'highlighted', committedDigestShown: true, serverDigestCheck: 'matched', downloadSha256: download.digest,
     archive: { sha256: verified.archiveSha256, files: Object.keys(verified.files).length, manifestComplete: true,
       downloadedFileInArchive: true, verifier: 'scripts/verify-source-archive.py' } };
 }
