@@ -28,35 +28,56 @@ import kotlinx.serialization.json.intOrNull
 
 /**
  * One allowance for every capture an acceptance attestation makes: the graph and its recovery
- * binding, each installed source and its retained blob, and the validation receipt body. Defaults
- * cover the largest source tree a repair attempt may copy, twice, plus its canonical evidence.
+ * binding, each installed source and its retained blob, the validation receipt body, and the final
+ * recapture of the sources, graph and binding. Defaults cover the largest source tree a repair
+ * attempt may copy, three times, plus its canonical evidence twice.
  */
 internal data class RepairAcceptanceReadLimits(
-    val maximumBytes: Long = 2 * MAXIMUM_ATTESTED_SOURCE_BYTES + 3 * MAXIMUM_ATTESTED_EVIDENCE_BYTES,
-    val maximumEntries: Int = 2 * MAXIMUM_ATTESTED_SOURCE_ENTRIES + 3,
+    val maximumBytes: Long = 3 * MAXIMUM_ATTESTED_SOURCE_BYTES + 5 * MAXIMUM_ATTESTED_EVIDENCE_BYTES,
+    val maximumEntries: Int = 3 * MAXIMUM_ATTESTED_SOURCE_ENTRIES + 5,
 ) {
     init { require(maximumBytes >= 0 && maximumEntries >= 0) }
 }
 
-/** Charges each capture before its body is read, and forwards it to the caller's own reservation. */
+/** What one capture observed: enough to prove a later capture is the same file with the same bytes. */
+internal data class RepairAcceptanceCapture(val relativePath: String, val bytes: Long, val sha256: String,
+    val identity: decompengine.acp.LinuxFileIdentity)
+
+/**
+ * Reserves each file with the caller before opening it and each size before reading its body, then
+ * charges both to this attestation's own allowance. Startup passes its aggregate reservations here.
+ */
 internal class RepairAcceptanceReadBudget(
     private val limits: RepairAcceptanceReadLimits,
     private val checkpoint: () -> Unit,
     private val reserve: (Long) -> Unit,
+    private val reserveEntry: () -> Unit = {},
 ) {
     var admittedBytes = 0L; private set
     var entries = 0; private set
 
     /** Pinned, nofollow descriptor read of exactly one regular file; no directory is listed or created. */
-    fun read(root: Path, relative: String, maximumFileBytes: Long): ByteArray {
+    fun read(root: Path, relative: String, maximumFileBytes: Long): decompengine.repair.StableRegularFile {
         checkpoint()
         require(entries < limits.maximumEntries) { "repair acceptance entry budget exhausted" }
+        reserveEntry()
         entries++
         return readBudgetedStableRegularFile(root, relative, maximumFileBytes, checkpoint, { size ->
             require(size <= limits.maximumBytes - admittedBytes) { "repair acceptance byte budget exhausted" }
             admittedBytes += size
             reserve(size)
-        }, { _ -> }).bytes
+        }, { _ -> })
+    }
+
+    fun capture(root: Path, relative: String, maximumFileBytes: Long): Pair<ByteArray, RepairAcceptanceCapture> {
+        val file = read(root, relative, maximumFileBytes)
+        return file.bytes to RepairAcceptanceCapture(relative, file.bytes.size.toLong(), file.sha256, file.identity)
+    }
+
+    /** Recapture at exactly the first size; the same descriptor identity and digest, or a refusal. */
+    fun same(root: Path, first: RepairAcceptanceCapture): Boolean {
+        val again = read(root, first.relativePath, first.bytes)
+        return again.identity == first.identity && again.bytes.size.toLong() == first.bytes && again.sha256 == first.sha256
     }
 }
 
@@ -65,11 +86,20 @@ internal class RepairAcceptanceReadBudget(
  *
  * It never opens [decompengine.repair.ModuleRevisionGraph], takes its lock or calls a recovery path:
  * the graph is decoded purely from captured bytes. Every capture shares one [RepairAcceptanceReadLimits]
- * allowance and the caller's reservation. The graph, installed sources and receipt body must each
+ * allowance and the caller's reservations. The graph, installed sources and receipt body must each
  * hash to the [WorkflowRepairBinding] the owning dispatch persisted with completion, and each
- * source's retained blob must hold the same bytes. Only an accepted, release-mode head validated
- * under strict containment is published. Any refusal, exhausted allowance or interruption leaves
- * the attempt completed but unpublished.
+ * source's retained blob must hold the same bytes. The receipt must pass the shared bounded case
+ * checker: a successful build scope, complete reference/candidate pairs that all match, nested
+ * runtime/sandbox/quota records, and agreement with the run's expected-observations digest. Only an
+ * accepted, release-mode head validated under strict containment is published.
+ *
+ * At the publication boundary the installed sources, graph and recovery binding are captured again
+ * and must be the same files (identity, size and digest), following the recorded-history reader's
+ * final continuity checks. That proves the tree was unchanged throughout this attestation, not
+ * afterwards: a later consumer of the accepted revision must verify the installed tree against the
+ * accepted `sourceSha256` itself before trusting it.
+ *
+ * Any refusal, exhausted allowance or interruption leaves the attempt completed but unpublished.
  */
 internal fun verifyRepairAcceptance(
     context: DurableWebWorkflowPublicationContext,
@@ -102,35 +132,58 @@ private fun attestRepairAcceptance(
     if (attempt.candidate != candidate) return null
 
     val project = context.reportsDirectory.resolve("source-tree")
-    val budget = RepairAcceptanceReadBudget(limits, context.checkpoint, context.reserveCapture)
-    val graphBytes = budget.read(project, ATTESTED_GRAPH, MAXIMUM_ATTESTED_EVIDENCE_BYTES)
-    if (sha256(graphBytes) != binding.graphSha256) return null
-    val recoveryBinding = budget.read(project, ATTESTED_RECOVERY_BINDING, MAXIMUM_ATTESTED_EVIDENCE_BYTES)
+    val budget = RepairAcceptanceReadBudget(limits, context.checkpoint, context.reserveCapture, context.reserveEntry)
+    val (graphBytes, graph) = budget.capture(project, ATTESTED_GRAPH, MAXIMUM_ATTESTED_EVIDENCE_BYTES)
+    if (graph.sha256 != binding.graphSha256) return null
+    val (recoveryBytes, recovery) = budget.capture(project, ATTESTED_RECOVERY_BINDING, MAXIMUM_ATTESTED_EVIDENCE_BYTES)
     context.checkpoint()
-    val facts = recordedRepairAcceptanceFacts(graphBytes, recoveryBinding)
+    val facts = recordedRepairAcceptanceFacts(graphBytes, recoveryBytes)
     if (facts.graphSha256 != binding.graphSha256 || !acceptedRelease(facts, binding)) return null
 
     // Installed bytes, not graph metadata: each indexed path is read and hashed at its exact size.
-    val installed = facts.sources.map { source ->
-        val bytes = budget.read(project, source.path, source.bytes)
-        IndexedSource(source.path, bytes.size.toLong(), sha256(bytes))
-    }
-    if (installed != facts.sources || installedRepairSourceRevisionSha256(installed) != binding.sourceSha256) return null
+    val installed = facts.sources.map { source -> budget.capture(project, source.path, source.bytes).second }
+    if (installed.map { IndexedSource(it.relativePath, it.bytes, it.sha256) } != facts.sources ||
+        installedRepairSourceRevisionSha256(facts.sources) != binding.sourceSha256) return null
     // The graph's retained copy of each accepted source, which rollback and history rely on.
     val sources = facts.sources.associateBy { it.path }
     for (blob in facts.sourceBlobs.distinctBy { it.blobSha256 }) {
-        val bytes = budget.read(project, blob.relativePath, blob.bytes)
+        val retained = budget.read(project, blob.relativePath, blob.bytes)
         val source = sources.getValue(blob.path)
-        if (bytes.size.toLong() != source.bytes || sha256(bytes) != blob.blobSha256 || blob.blobSha256 != source.sha256) return null
+        if (retained.bytes.size.toLong() != source.bytes || retained.sha256 != blob.blobSha256 ||
+            blob.blobSha256 != source.sha256) return null
     }
 
     val primary = requireNotNull(facts.observation).primary
     val receipt = budget.read(project, primary.path, primary.bytes)
-    if (receipt.size.toLong() != primary.bytes || sha256(receipt) != binding.receiptSha256) return null
-    if (!releaseReceiptMatches(receipt, binding, facts)) return null
+    if (receipt.bytes.size.toLong() != primary.bytes || receipt.sha256 != binding.receiptSha256) return null
+    if (!releaseReceiptMatches(receipt.bytes, binding, facts)) return null
+    if (!everyCaseMatched(receipt.bytes, facts)) return null
+
+    // Publication boundary: nothing this attestation relied on was replaced or rewritten meanwhile.
+    context.checkpoint()
+    if (!installed.all { budget.same(project, it) } || !budget.same(project, graph) || !budget.same(project, recovery)) return null
     context.checkpoint()
     return WorkflowAcceptanceReference(attempt.jobId, attempt.runId, candidate.revisionId, binding.sourceSha256,
         binding.graphNodeId, "repair-graph", binding.graphSha256)
+}
+
+/**
+ * The shared bounded receipt checker (also behind the recorded-history case view) over the captured
+ * bytes: every scope is present and well-formed, the build succeeded, and each retained input has a
+ * reference and a candidate scope whose exit code and complete outputs are equal. The checker refuses
+ * unless the reference outputs reproduce the run's expected-observations digest.
+ */
+private fun everyCaseMatched(bytes: ByteArray, facts: RepairRecordedAcceptanceFacts): Boolean {
+    val recorded = facts.recordedObservation ?: return false
+    if (recorded.diff != null || recorded.context == null || recorded.expectedObservationsSha256 == null) return false
+    val view = checkedRecordedRepairValidationObservation(recorded, bytes, null)
+    val page = view.casePage ?: return false
+    val inputs = page.inputCount
+    return view.primaryState == RepairEvidenceArtifactState.AVAILABLE && view.diffState == null &&
+        view.outcome == RepairValidationObservedOutcome.BEHAVIOR_CHECKED &&
+        page.state == RecordedRepairValidationCaseState.AVAILABLE && inputs > 0 &&
+        view.inputCount == inputs && view.completedCasePairs == inputs && page.matchedCount == inputs &&
+        page.firstMismatchPage == null
 }
 
 /** Only an accepted release-mode node of this run, validated under strict containment, is eligible. */

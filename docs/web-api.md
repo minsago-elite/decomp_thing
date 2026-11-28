@@ -481,12 +481,22 @@ dispatch persisted with completion. Under one read allowance, the verifier check
 that the graph bytes, every installed source, each source's retained blob and the
 validation receipt body hash to that binding. The receipt's source, profile,
 index and corpus, and the graph observation's invocation and candidate, must also
-match it. Only an accepted head in release mode, validated under strict
-containment, is published. A ROOT baseline or a test-only node is never
-published. The verifier decodes captured bytes and never opens the graph, takes
-its lock or runs recovery. A refusal, an exhausted allowance or an interruption
-leaves the attempt completed but unpublished, and startup reconciliation retries
-it. The recorded repair-history reader is diagnostic metadata only and must never
+match it. The receipt must pass the same bounded case checker as the recorded
+history view. That requires a successful build scope and a reference/candidate
+pair for every retained input with equal exit codes and outputs. The nested
+runtime, sandbox and quota records must be valid, and the reference outputs must
+reproduce the run's expected-observations digest. Only an accepted head in
+release mode, validated under strict containment, is published. A ROOT baseline
+or a test-only node is never published. The verifier decodes captured bytes and
+never opens the graph, takes its lock or runs recovery. Just before it returns,
+it captures the installed sources, graph and recovery binding again, and each
+must be the same file with the same bytes. That proves the tree did not change
+during attestation, not afterwards. A consumer of an accepted revision must
+verify the installed tree against the accepted `sourceSha256` before trusting it.
+During startup every attestation also charges one startup-wide evidence-entry
+allowance before opening each file. That allowance is separate from the root
+entry quota. A refusal, an exhausted allowance or an interruption leaves the
+attempt completed but unpublished, and startup reconciliation retries it. The recorded repair-history reader is diagnostic metadata only and must never
 authorize acceptance. The service publication infrastructure rechecks the
 persisted candidate, versions and that the attempt is still the latest before
 recording any trusted reference, so acceptance is recorded at most once. This

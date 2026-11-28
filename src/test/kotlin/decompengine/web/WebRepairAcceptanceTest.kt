@@ -3,6 +3,7 @@ package decompengine.web
 import decompengine.jobs.Job
 import decompengine.jobs.JobStore
 import decompengine.jobs.NewWorkflowAttempt
+import decompengine.jobs.WorkflowAcceptanceReference
 import decompengine.jobs.WorkflowAttempt
 import decompengine.jobs.WorkflowAttemptStore
 import decompengine.jobs.WorkflowCandidate
@@ -15,6 +16,7 @@ import decompengine.jobs.WorkflowTransition
 import decompengine.jobs.elfFixture
 import decompengine.jobs.recoveryDisposition
 import decompengine.oracle.core.OracleJson
+import decompengine.project.GeneratedCValidationBudgetPolicy
 import decompengine.project.sha256
 import decompengine.repair.DeclarativeRepairIndexProfile
 import decompengine.repair.ModuleRevisionGraph
@@ -26,6 +28,7 @@ import decompengine.repair.RepairModuleEvidence
 import decompengine.repair.RepairPublicationCommitment
 import decompengine.repair.RepairPublicationMode
 import decompengine.repair.RepairPublicationOwner
+import decompengine.repair.RepairResourceBudget
 import decompengine.repair.RepairValidationAssurance
 import decompengine.repair.RepairValidationInvocation
 import decompengine.repair.RepairValidationObservedOutcome
@@ -69,35 +72,53 @@ import org.junit.jupiter.api.extension.ExtendWith
  * body is authored provider-shaped data, so these controls prove the attestation, not the validator.
  */
 internal object ReleaseAcceptanceFixture {
-    val PROFILE = DeclarativeRepairIndexProfile("web-workflow-fixture", RepairIndexLayout(listOf("code.c"), listOf("code.c"),
-        modules = listOf(RepairModuleEvidence("fixture-module", listOf("code.c")))))
+    // The receipt checker resolves the graph's profile as a built-in reconstruction profile.
+    val PROFILE = DeclarativeRepairIndexProfile(AuthoredValidationReceiptMetadata.profileId, RepairIndexLayout(listOf("code.c"),
+        listOf("code.c"), modules = listOf(RepairModuleEvidence("fixture-module", listOf("code.c")))))
     val INPUTS = listOf(ProcessInput("fixture-case"))
     val REPAIRED: ByteArray = "repaired release".toByteArray()
     private val ORIGINAL = sha256("reference".toByteArray())
     private val REBUILT = sha256("rebuilt".toByteArray())
-    private val RUNTIME = sha256("runtime".toByteArray())
+    private val RUNTIME = AuthoredValidationReceiptMetadata.runtimeSha256
+
+    /** The run's reference digest for the authored scopes' default outputs. */
+    fun expectedObservations(inputs: List<ProcessInput>): String = sha256(buildString {
+        append(ORIGINAL).append('\n')
+        inputs.forEach { input ->
+            append(input.id.length).append(':').append(input.id).append(":0:").append(sha256(byteArrayOf(0, -1)))
+                .append(':').append(sha256(byteArrayOf(10))).append('\n')
+        }
+    }.toByteArray(Charsets.UTF_8))
 
     /** What one fixture repair committed, for a test that must author a binding the writer would not issue. */
     class Committed(val publication: RepairPublicationCommitment?, val graphSha256: String, val runId: String,
         val headId: String, val invocation: RepairValidationInvocation, val receiptSha256: String)
 
-    /** Provider-shaped receipt body. [edit] changes fields before the graph commits its digest. */
-    fun receipt(invocation: RepairValidationInvocation, inputs: List<ProcessInput>,
+    /**
+     * Complete provider-shaped receipt: a successful build scope and a matching reference/candidate
+     * pair for every input, with sandbox, quota, runtime and snapshot records for [sources]. [edit]
+     * changes fields before the graph commits the receipt digest.
+     */
+    fun receipt(invocation: RepairValidationInvocation, inputs: List<ProcessInput>, sources: Map<String, ByteArray>,
         edit: (Map<String, JsonElement>) -> Map<String, JsonElement> = { it }): ByteArray {
-        fun executable(digest: String) = JsonObject(mapOf("sha256" to JsonPrimitive(digest)))
+        val authored = AuthoredValidationReceiptMetadata
+        val scopes = listOf(authored.scope("build", null)) +
+            inputs.flatMap { listOf(authored.scope("reference", it.id), authored.scope("candidate", it.id)) }
         val fields = mapOf(
             "schemaVersion" to JsonPrimitive(2), "provider" to JsonPrimitive("generated-c-linux-bubblewrap-cgroup-v1"),
             "profileId" to JsonPrimitive(PROFILE.profileId()), "profileSha256" to JsonPrimitive(invocation.profileSha256),
             "indexSha256" to JsonPrimitive(invocation.indexSha256),
             "sourceRevisionSha256" to JsonPrimitive(invocation.sourceRevisionSha256),
             "regressionCorpusSha256" to JsonPrimitive(invocation.regressionCorpusSha256),
-            "runtimeSha256" to JsonPrimitive(RUNTIME), "runtimeConfiguration" to JsonObject(emptyMap()),
-            "behaviorBudgetEvidence" to JsonObject(emptyMap()), "sourceSnapshot" to JsonNull, "buildOutputLink" to JsonNull,
-            "originalExecutable" to executable(ORIGINAL), "rebuiltExecutable" to executable(REBUILT),
+            "runtimeSha256" to JsonPrimitive(RUNTIME), "runtimeConfiguration" to authored.runtime,
+            "behaviorBudgetEvidence" to GeneratedCValidationBudgetPolicy.DEFAULT.admit(RepairResourceBudget()),
+            "sourceSnapshot" to authored.snapshot(sources), "buildOutputLink" to authored.buildOutputLink(),
+            "originalExecutable" to authored.executable(ORIGINAL, "reference"),
+            "rebuiltExecutable" to authored.executable(REBUILT, "candidate"),
             "inputs" to JsonArray(inputs.map { input -> JsonObject(mapOf("id" to JsonPrimitive(input.id),
                 "args" to JsonArray(input.args.map(::JsonPrimitive)),
                 "stdinBase64" to JsonPrimitive(Base64.getEncoder().encodeToString(input.stdin)))) }),
-            "scopes" to JsonArray(emptyList()), "outcome" to JsonPrimitive("behavior-checked"),
+            "scopes" to JsonArray(scopes), "outcome" to JsonPrimitive("behavior-checked"),
             "caseCount" to JsonPrimitive(inputs.size), "matches" to JsonPrimitive(true),
             "cleanupVerified" to JsonPrimitive(true), "assurance" to JsonPrimitive("strict-contained"),
         )
@@ -110,14 +131,15 @@ internal object ReleaseAcceptanceFixture {
      * to a dispatch; the writer then issues its publication commitment.
      */
     fun commit(project: Path, owner: RepairPublicationOwner?, mode: RepairPublicationMode = RepairPublicationMode.ACP_RELEASE,
-        editReceipt: (Map<String, JsonElement>) -> Map<String, JsonElement> = { it }): Committed =
+        editReceipt: (Map<String, JsonElement>) -> Map<String, JsonElement> = { it },
+        expectedObservations: String = expectedObservations(INPUTS)): Committed =
         ModuleRevisionGraph.open(project, PROFILE).use { graph ->
             val original = project.resolve("code.c").readBytes()
             graph.enableRunContract()
             graph.retainRegressionInputs(INPUTS)
             val run = graph.beginRun(2, 60_000, owner)
             graph.bindOriginalBinary(ORIGINAL)
-            graph.bindExpectedObservations(sha256("expected".toByteArray()))
+            graph.bindExpectedObservations(expectedObservations)
             val corpus = graph.retainedRegressionCorpus()
             val release = mode == RepairPublicationMode.ACP_RELEASE
             val attempt = graph.beginAttempt(listOf("code.c"), RevisionRepairMetadata(1, "compile",
@@ -128,7 +150,7 @@ internal object ReleaseAcceptanceFixture {
                 ModuleRevisionGraphTest().completeAcpReceiptDocument(project, attempt, "code.c", original, REPAIRED))
             val invocation = graph.validationInvocation(attempt)
             assertEquals(repairCandidateSourceSha256(mapOf("code.c" to REPAIRED)), invocation.sourceRevisionSha256)
-            val receipt = receipt(invocation, corpus.inputs, editReceipt)
+            val receipt = receipt(invocation, corpus.inputs, mapOf("code.c" to REPAIRED), editReceipt)
             val path = project.resolve("reports/fixture.validation.json")
             path.writeBytes(receipt)
             val artifact = repairValidationPublishedTextArtifact(path, receipt.toString(Charsets.UTF_8))
@@ -175,15 +197,20 @@ class WebRepairAcceptanceTest {
     private class Fixture(val store: JobStore, val job: Job, val attempt: WorkflowAttempt, val committed: ReleaseAcceptanceFixture.Committed) {
         val reports: Path get() = store.runReportsDirectory(job.id, attempt.runId)
         val project: Path get() = reports.resolve("source-tree")
-        fun context(attempt: WorkflowAttempt = this.attempt, checkpoint: (() -> Unit)? = null, reserve: (Long) -> Unit = {}) =
-            if (checkpoint == null) DurableWebWorkflowPublicationContext(job, attempt, reports, reserveCapture = reserve)
-            else DurableWebWorkflowPublicationContext(job, attempt, reports, checkpoint, reserve)
+        fun context(attempt: WorkflowAttempt = this.attempt, checkpoint: (() -> Unit)? = null, reserve: (Long) -> Unit = {},
+            entry: () -> Unit = {}) =
+            if (checkpoint == null) DurableWebWorkflowPublicationContext(job, attempt, reports, reserveCapture = reserve, reserveEntry = entry)
+            else DurableWebWorkflowPublicationContext(job, attempt, reports, checkpoint, reserve, entry)
+        val receipt: Path get() = attempt.repairBinding!!.let {
+            project.resolve("reports/repair-revisions/validation-receipts/${it.invocationId}_${it.receiptSha256}.json")
+        }
     }
 
     /** A completed repair attempt whose binding was persisted with completion, as the live dispatch does. */
     private fun completed(root: Path, mode: RepairPublicationMode = RepairPublicationMode.ACP_RELEASE,
         editReceipt: (Map<String, JsonElement>) -> Map<String, JsonElement> = { it },
-        editBinding: ((JsonObject) -> JsonObject)? = null): Fixture {
+        editBinding: ((JsonObject) -> JsonObject)? = null,
+        expectedObservations: String = ReleaseAcceptanceFixture.expectedObservations(ReleaseAcceptanceFixture.INPUTS)): Fixture {
         val store = JobStore(root)
         val job = store.createFromUpload("release.elf", elfFixture())
         return WorkflowAttemptStore.open(store.storageRoot).use { owner ->
@@ -195,7 +222,7 @@ class WebRepairAcceptanceTest {
             ReleaseAcceptanceFixture.writeSourceTree(project, "base")
             val dispatch = RepairPublicationOwner(job.id, started.runId, assertNotNull(started.repairPublicationNonce))
             val committed = ReleaseAcceptanceFixture.commit(project, dispatch.takeIf { mode == RepairPublicationMode.ACP_RELEASE },
-                mode, editReceipt)
+                mode, editReceipt, expectedObservations)
             val binding = ReleaseAcceptanceFixture.binding(started, committed, editBinding)
             val finished = owner.transition(job.id, started.runId, started.version, WorkflowTransition.Finish(
                 WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
@@ -223,17 +250,27 @@ class WebRepairAcceptanceTest {
         val f = completed(root)
         var reserved = 0L
         var captures = 0
-        val reference = assertNotNull(verifyRepairAcceptance(f.context(reserve = { reserved += it; captures++ })))
+        var entries = 0
+        val reference = assertNotNull(verifyRepairAcceptance(f.context(reserve = { reserved += it; captures++ },
+            entry = { assertEquals(captures, entries++, "an entry was reserved after its file was opened") })))
         val binding = assertNotNull(f.attempt.repairBinding)
         assertEquals(f.attempt.candidate, WorkflowCandidate(reference.revisionId, reference.sourceSha256))
         assertEquals(binding.graphNodeId, reference.graphNodeId)
         assertEquals("repair-graph", reference.artifactId)
         assertEquals(binding.graphSha256, reference.artifactSha256)
-        val evidence = listOf("reports/repair-revisions/graph.json", "reports/repair-revisions/recovery-binding.json", "code.c",
-            "reports/repair-revisions/blobs/${sha256(ReleaseAcceptanceFixture.REPAIRED)}",
-            "reports/repair-revisions/validation-receipts/${binding.invocationId}_${binding.receiptSha256}.json")
-        assertEquals(evidence.size, captures, "graph, recovery binding, the installed source, its blob and the receipt body")
+        val graph = "reports/repair-revisions/graph.json"
+        val recovery = "reports/repair-revisions/recovery-binding.json"
+        // First captures, then the publication-boundary recapture of the sources, graph and binding.
+        val evidence = listOf(graph, recovery, "code.c", "reports/repair-revisions/blobs/${sha256(ReleaseAcceptanceFixture.REPAIRED)}",
+            "reports/repair-revisions/validation-receipts/${binding.invocationId}_${binding.receiptSha256}.json",
+            "code.c", graph, recovery)
+        assertEquals(evidence.size, captures)
+        assertEquals(evidence.size, entries)
         assertEquals(evidence.sumOf { Files.size(f.project.resolve(it)) }, reserved)
+        // The positive fixture carries a build scope and one complete reference/candidate pair per input.
+        val scopes = Json.parseToJsonElement(Files.readString(f.receipt)).jsonObject.getValue("scopes").jsonArray
+        assertEquals(1 + 2 * ReleaseAcceptanceFixture.INPUTS.size, scopes.size)
+        assertEquals(listOf("build", "reference", "candidate"), scopes.map { it.jsonObject.getValue("role").jsonPrimitive.content })
         // The same allowance admits exactly those bytes and refuses one fewer.
         assertNotNull(verifyRepairAcceptance(f.context(), RepairAcceptanceReadLimits(reserved, evidence.size)))
         assertNull(verifyRepairAcceptance(f.context(), RepairAcceptanceReadLimits(reserved - 1, evidence.size)))
@@ -271,14 +308,15 @@ class WebRepairAcceptanceTest {
                 graph.retainRegressionInputs(ReleaseAcceptanceFixture.INPUTS)
                 val run = graph.beginRun(1, 60_000, RepairPublicationOwner(job.id, started.runId, started.repairPublicationNonce!!))
                 graph.bindOriginalBinary(sha256("reference".toByteArray()))
-                graph.bindExpectedObservations(sha256("expected".toByteArray()))
+                graph.bindExpectedObservations(ReleaseAcceptanceFixture.expectedObservations(ReleaseAcceptanceFixture.INPUTS))
                 val invocation = graph.validationInvocation(null)
-                val receipt = ReleaseAcceptanceFixture.receipt(invocation, ReleaseAcceptanceFixture.INPUTS)
+                val receipt = ReleaseAcceptanceFixture.receipt(invocation, ReleaseAcceptanceFixture.INPUTS,
+                    mapOf("code.c" to "base".toByteArray()))
                 val path = project.resolve("reports/fixture.validation.json").also { it.writeBytes(receipt) }
                 val artifact = repairValidationPublishedTextArtifact(path, receipt.toString(Charsets.UTF_8))
                 val proof = RepairValidationProof(invocation.sourceRevisionSha256, invocation.profileSha256,
                     invocation.indexSha256, invocation.regressionCorpusSha256, sha256("reference".toByteArray()),
-                    sha256("rebuilt".toByteArray()), sha256("runtime".toByteArray()), artifact.sha256, true,
+                    sha256("rebuilt".toByteArray()), AuthoredValidationReceiptMetadata.runtimeSha256, artifact.sha256, true,
                     RepairValidationAssurance.STRICT_CONTAINED)
                 graph.recordValidationObservation(invocation, proof, RepairValidationObservedOutcome.BEHAVIOR_CHECKED, artifact, null)
                 graph.acceptAssessedBaseline(proof, RepairEvidence("valid", "fixture baseline"))
@@ -339,9 +377,12 @@ class WebRepairAcceptanceTest {
         val original = receipt.readBytes()
         // Same size and still a well-formed receipt: only the binding's receipt digest can refuse it.
         val parsed = Json.parseToJsonElement(original.toString(Charsets.UTF_8)).jsonObject
-        assertEquals(JsonNull, parsed.getValue("sourceSnapshot"))
         assertContentEquals(original, OracleJson.canonicalBytes(parsed))
-        receipt.writeBytes(OracleJson.canonicalBytes(JsonObject(parsed + ("sourceSnapshot" to JsonPrimitive(true)))))
+        // The output target's name is not otherwise bound, so the edited receipt is still well-formed.
+        val link = parsed.getValue("buildOutputLink").jsonObject
+        assertEquals("/PRIVATE-output/program", link.getValue("target").jsonPrimitive.content)
+        receipt.writeBytes(OracleJson.canonicalBytes(JsonObject(parsed + ("buildOutputLink" to
+            JsonObject(link + ("target" to JsonPrimitive("/PRIVATE-output/progrbm")))))))
         assertEquals(original.size.toLong(), Files.size(receipt))
         assertNull(verifyRepairAcceptance(f.context()))
         receipt.writeBytes(original)
@@ -361,6 +402,67 @@ class WebRepairAcceptanceTest {
             val edited = completed(root.resolve("edited-${System.nanoTime()}"), editReceipt = edit)
             assertNull(verifyRepairAcceptance(edited.context()))
         }
+    }
+
+    @Test
+    fun `a receipt is refused unless its scopes prove a successful build and every matching pair`() = withRoot { root ->
+        val authored = AuthoredValidationReceiptMetadata
+        val case = ReleaseAcceptanceFixture.INPUTS.single().id
+        fun scopes(transform: (List<JsonElement>) -> List<JsonElement>): (Map<String, JsonElement>) -> Map<String, JsonElement> =
+            { it + ("scopes" to JsonArray(transform(it.getValue("scopes").jsonArray))) }
+        // Each receipt is committed by the graph, so its digest matches the binding; only the scopes disagree.
+        val refused = linkedMapOf(
+            "empty-scopes" to scopes { emptyList() },
+            "failed-build" to scopes { listOf(authored.scope("build", null, exit = 2)) + it.drop(1) },
+            "missing-pair" to scopes { it.dropLast(1) },
+            "contradictory-stdout" to scopes { it.dropLast(1) + authored.scope("candidate", case, stdout = byteArrayOf(0, 1)) },
+            "contradictory-exit" to scopes { it.dropLast(1) + authored.scope("candidate", case, exit = 1) },
+            "swapped-roles" to scopes { listOf(it[0], it[2], it[1]) },
+        )
+        for ((name, edit) in refused) {
+            val f = completed(root.resolve(name), editReceipt = edit)
+            assertEquals(f.committed.receiptSha256, f.attempt.repairBinding!!.receiptSha256, name)
+            assertNull(verifyRepairAcceptance(f.context()), name)
+        }
+        // The reference outputs must reproduce the run's own expected-observations digest.
+        val expected = completed(root.resolve("expected"), expectedObservations = sha256("other observations".toByteArray()))
+        assertNull(verifyRepairAcceptance(expected.context()))
+        assertNotNull(verifyRepairAcceptance(completed(root.resolve("control")).context()), "the unedited control was refused")
+    }
+
+    @Test
+    fun `a source changed after its capture but before publication withholds acceptance`() = withRoot { root ->
+        val f = completed(root)
+        val source = f.project.resolve("code.c")
+        // Captures: graph, binding, source, blob, receipt, then the publication-boundary recapture.
+        fun duringLaterCapture(capture: Int, change: () -> Unit): WorkflowAcceptanceReference? {
+            var captures = 0
+            return verifyRepairAcceptance(f.context(reserve = { if (++captures == capture) change() }))
+        }
+        for (capture in listOf(4, 5)) {
+            // A same-size rewrite in place: the recaptured digest differs.
+            assertNull(duringLaterCapture(capture) {
+                source.writeBytes(ReleaseAcceptanceFixture.REPAIRED.copyOf().also { it[0] = (it[0] + 1).toByte() })
+            }, "in-place change during capture $capture")
+            source.writeBytes(ReleaseAcceptanceFixture.REPAIRED)
+            assertNotNull(verifyRepairAcceptance(f.context()))
+            // Identical bytes in a replacement file: the recaptured descriptor identity differs.
+            assertNull(duringLaterCapture(capture) {
+                val replacement = f.project.resolve("code.c.replacement")
+                replacement.writeBytes(ReleaseAcceptanceFixture.REPAIRED)
+                Files.move(replacement, source, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            }, "replacement during capture $capture")
+            assertNotNull(verifyRepairAcceptance(f.context()), "the replaced but identical tree no longer verifies afresh")
+        }
+        // A replaced graph with the same bytes is refused by the same continuity check.
+        val graph = f.project.resolve("reports/repair-revisions/graph.json")
+        assertNull(duringLaterCapture(5) {
+            val replacement = f.project.resolve("reports/repair-revisions/graph.replacement")
+            replacement.writeBytes(graph.readBytes())
+            Files.move(replacement, graph, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+        })
     }
 
     @Test
@@ -444,7 +546,7 @@ class WebRepairAcceptanceTest {
         val reportsBefore = tree(f.reports)
         val bytes = listOf(0L, 1L, Files.size(f.project.resolve("reports/repair-revisions/graph.json")))
         for (limit in bytes) assertNull(verifyRepairAcceptance(f.context(), RepairAcceptanceReadLimits(limit, 100)))
-        for (entries in 0..4) assertNull(verifyRepairAcceptance(f.context(), RepairAcceptanceReadLimits(maximumEntries = entries)))
+        for (entries in 0..7) assertNull(verifyRepairAcceptance(f.context(), RepairAcceptanceReadLimits(maximumEntries = entries)))
         // Interrupt at every checkpoint the verifier reaches: it never returns a reference.
         var total = 0
         assertNotNull(verifyRepairAcceptance(f.context(checkpoint = { total++ })))

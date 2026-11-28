@@ -906,6 +906,40 @@ class WebProductionWorkflowsTest {
     }
 
     @Test
+    fun `startup refuses once the aggregate evidence-entry allowance is exhausted across attempts`() = withRoot { root ->
+        val store = JobStore(root)
+        val jobs = List(3) { store.createFromUpload("entries.elf", elfFixture()) }.sortedBy { it.id }
+        val attempts = jobs.associate { it.id to completedRepairFixture(store, it) }
+        var perAttempt = 0
+        val first = jobs.first()
+        assertNotNull(verifyRepairAcceptance(DurableWebWorkflowPublicationContext(first, attempts.getValue(first.id),
+            store.runReportsDirectory(first.id, attempts.getValue(first.id).runId), reserveEntry = { perAttempt++ })))
+        assertTrue(perAttempt > 2)
+        val engines = FakeEngines()
+        // Two complete attestations fit; the third runs out part-way although it alone would fit.
+        service(store, adapters(engines)).use { service ->
+            val failure = assertFailsWith<WorkflowStoreException> {
+                service.initializeExistingStorage(WorkflowStartupRecoveryLimits(
+                    maximumEvidenceEntries = 2 * perAttempt + perAttempt / 2)) { false }
+            }
+            assertEquals("STORE_LIMIT", failure.code); assertTrue(failure.outcomeUnknown)
+        }
+        WorkflowAttemptStore.open(root).use { owner ->
+            fun latest(job: Job) = (owner.inspect(job.id) as WorkflowJobInspection.Available).snapshot.latestRun!!
+            assertNotNull(latest(jobs[0]).acceptedRevision)
+            assertNotNull(latest(jobs[1]).acceptedRevision)
+            assertNull(latest(jobs[2]).acceptedRevision)
+            assertTrue(latest(jobs[2]).publicationPending)
+        }
+        // A later startup with room for the remaining attestation publishes only that one.
+        service(store, adapters(engines)).use { service ->
+            service.initializeExistingStorage(WorkflowStartupRecoveryLimits(maximumEvidenceEntries = perAttempt)) { false }
+            assertEquals(1, assertNotNull(service.startupReconciliation()).publishedAcceptances)
+        }
+        assertEquals(0, engines.calls.get())
+    }
+
+    @Test
     fun `startup cancellation reaches graph capture units even when the reader withholds its failure`() = withRoot { root ->
         val store = JobStore(root)
         val job = store.createFromUpload("pending.elf", elfFixture())

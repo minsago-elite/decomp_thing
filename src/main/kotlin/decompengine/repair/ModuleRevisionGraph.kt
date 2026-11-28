@@ -5305,6 +5305,8 @@ internal class RepairRecordedAcceptanceFacts internal constructor(
     val acceptedProof: RepairValidationProof,
     /** The run's observation for [head], when one was recorded. */
     val observation: RepairValidationObservation?,
+    /** [observation] exactly as the recorded-history reader projects it, for the shared receipt checker. */
+    val recordedObservation: RepairRecordedValidationObservation?,
     sources: Collection<IndexedSource>,
     sourceBlobs: Collection<RepairRecordedSourceBlob>,
 ) {
@@ -5369,8 +5371,18 @@ internal fun recordedRepairAcceptanceFacts(
             delta.afterBlobSha256.matches(REPAIR_BLOB_DIGEST))
         RepairRecordedSourceBlob(source.path, delta.afterBlobSha256, delta.afterBytes)
     }
+    // Same projection as recordedHistoryCapture: profile and budget context plus the run's reference digest.
+    val identities = RepairHistoryIdentityReferences(state.regressionCorpusSha256)
+    fun recordedArtifact(value: RepairValidationObservedArtifact) =
+        RepairRecordedValidationObservedArtifact(identities.artifact(value.path), value.sha256, value.bytes)
+    val recorded = observation?.let { value ->
+        RepairRecordedValidationObservation(value.invocation.commitmentSha256(),
+            identities.revision(value.invocation.candidateRevisionId), value.proof, value.outcome,
+            recordedArtifact(value.primary), value.diff?.let(::recordedArtifact),
+            RepairRecordedValidationContext(state.profileId, state.budget), run.expectedObservationsSha256)
+    }
     RepairRecordedAcceptanceFacts(sha256(graphBytes), state.profileId, state.profileSha256, state.indexSha256, run, head,
-        requireNotNull(state.acceptedProof), observation, sources, blobs)
+        requireNotNull(state.acceptedProof), observation, recorded, sources, blobs)
 } catch (_: Exception) {
     // Never retain a private parser message, source path, cause or suppressed exception.
     throw RepairHistorySnapshotRefusal()
