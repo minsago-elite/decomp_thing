@@ -37,6 +37,9 @@ internal class AcpTerminalLaunchFailureContext private constructor(val text: Str
             IllegalStateException::class.java, InterruptedIOException::class.java, AccessDeniedException::class.java,
             NoSuchFileException::class.java, FileSystemLoopException::class.java, LinuxSyscallException::class.java,
             LinuxResourceLimitException::class.java, LinuxNamedRegularFileReplacedException::class.java,
+            // The base change type now carries what were plain IOExceptions (vanished name, reopen mismatch); its
+            // label stays "io" because only the narrow replacement subtype has its own label.
+            LinuxRegularFileChangedException::class.java, LinuxPinnedBindingChangedException::class.java,
             AcpCleanupProofFailure::class.java)
 
         private fun trustedCauseNode(failure: Throwable): Boolean = failure.javaClass in causeTypes ||

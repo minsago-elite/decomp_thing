@@ -35,7 +35,17 @@ import kotlin.io.path.isRegularFile
 open class JobStoreException(message: String) : RuntimeException(message)
 
 /** A contained read saw its file or a path binding change (concurrent publication or deletion). */
-class ArtifactChangedException(message: String) : JobStoreException(message)
+open class ArtifactChangedException(message: String) : JobStoreException(message)
+
+/**
+ * What existing capture callers always saw for an unavailable artifact, carrying evidence that it changed
+ * (replaced, vanished or a different object during authentication, or a pinned directory gone). Only a
+ * fail-closed projection receipt treats it as a change.
+ */
+internal class ArtifactObservedChangeException(message: String) : JobStoreException(message)
+
+/** What existing capture callers always saw for a failed path revalidation, without evidence of a change. */
+internal class ArtifactRevalidationUnavailableException(message: String) : ArtifactChangedException(message)
 
 /**
  * A passive, verification-scoped metadata receipt for one contained regular file. [sha256] is the
@@ -331,10 +341,16 @@ class JobStore internal constructor(
                 parts.size <= 32 && parts.none { it.isBlank() || it == "." || it == ".." }
             }
         ) { "artifact path must be a canonical report path" }
+        val hooks = artifactCaptureHooks
         return contained("artifact", preserveInitialAbsence = distinguishInitialAbsence) {
-            readStableRegularFile(root, "$jobId/$relativePath", maximumBytes).requireSingleName("artifact")
+            readStableRegularFile(root, "$jobId/$relativePath", maximumBytes, afterAuthorization = hooks?.afterAuthorization,
+                cancellationCheck = hooks?.cancellationCheck ?: {}).requireSingleName("artifact")
         }
     }
+
+    /** Test seam only (null in production): drives the real pinned reader of this store's artifact captures. */
+    internal class ArtifactCaptureHooks(val afterAuthorization: (() -> Unit)?, val cancellationCheck: () -> Unit)
+    @Volatile internal var artifactCaptureHooks: ArtifactCaptureHooks? = null
 
     /**
      * The one containment boundary for job storage reads: every report, input, source and archive
@@ -349,12 +365,16 @@ class JobStore internal constructor(
     } catch (missing: decompengine.repair.StableRegularFileAbsentException) {
         if (preserveInitialAbsence) throw missing
         throw JobStoreException("$subject is unavailable or its path changed")
+    } catch (_: decompengine.repair.StableRevalidationUnavailableException) {
+        throw ArtifactRevalidationUnavailableException("$subject changed while it was read")
     } catch (_: decompengine.repair.StableFileChangedException) {
         throw ArtifactChangedException("$subject changed while it was read")
-    } catch (_: decompengine.acp.LinuxRegularFileChangedException) {
-        throw ArtifactChangedException("$subject changed while it was authenticated")
     } catch (_: decompengine.repair.StableFileUnavailableException) {
         throw JobStoreException("$subject is unavailable")
+    } catch (_: decompengine.acp.LinuxRegularFileChangedException) {
+        throw ArtifactObservedChangeException("$subject is unavailable or its path changed")
+    } catch (_: decompengine.acp.LinuxPinnedBindingChangedException) {
+        throw ArtifactObservedChangeException("$subject is unavailable or its path changed")
     } catch (_: IOException) {
         throw JobStoreException("$subject is unavailable or its path changed")
     }
@@ -492,7 +512,8 @@ class JobStore internal constructor(
      * A bounded streaming SHA-256 receipt of one canonical report artifact: the same pinned-descriptor, single-name
      * and revalidation rules as [streamArtifact], without retaining or classifying the body.
      */
-    internal fun digestArtifact(jobId: String, relativePath: String, maximumBytes: Long): decompengine.repair.StableFileDigest {
+    internal fun digestArtifact(jobId: String, relativePath: String, maximumBytes: Long,
+        namedOpenProbe: ((String) -> Unit)? = null): decompengine.repair.StableFileDigest {
         jobDirectory(jobId)
         requireCanonicalReportPath(relativePath)
         var authorized = -1L
@@ -505,9 +526,12 @@ class JobStore internal constructor(
             }, {},
                 validateMetadata = { descriptor ->
                     if (descriptor.identity.linkCount != 1) throw JobStoreException("artifact has more than one filesystem name")
-                }, classifyUtf8 = false, chunkBytes = 256 * 1024)
+                }, classifyUtf8 = false, chunkBytes = 256 * 1024, namedOpenProbe = namedOpenProbe)
+        } catch (_: decompengine.repair.StableRevalidationUnavailableException) {
+            // Revalidation failed without evidence of a change (descriptor exhaustion, an I/O fault): unavailable.
+            throw JobStoreException("artifact is unavailable or its path changed")
         } catch (_: decompengine.repair.StableFileChangedException) {
-            // The same three outcomes as a capture: a change observed while hashing is never "unavailable".
+            // A change observed while hashing is never "unavailable".
             throw ArtifactChangedException("artifact changed while it was hashed")
         } catch (_: decompengine.acp.LinuxRegularFileChangedException) {
             // Substitution or disappearance during named authentication, or a different object on reopen.

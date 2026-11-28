@@ -1881,7 +1881,9 @@ class WebProgramStructureTest {
         val parent = Files.createDirectories(Path.of("build/test-tmp/projection-receipts").toAbsolutePath())
         val modelPath = "reports/runs/$runId/source-tree/reports/program_model.json"
         val planPath = "reports/runs/$runId/source-tree/reports/module_plan.json"
-        for (case in listOf("replaced", "removed")) {
+        // "unreadable" makes the final path revalidation fail with EACCES: no evidence of a change, so it is neither
+        // a 409 nor a fallback; the receipt's unavailable error propagates.
+        for (case in listOf("replaced", "removed", "symlink", "directory", "unreadable")) {
             val root = Files.createTempDirectory(parent, "case-")
             try {
                 // The real store's streaming receipt over real files; every other read stays on the fixture.
@@ -1898,6 +1900,34 @@ class WebProgramStructureTest {
                     Files.createDirectories(target.parent)
                     Files.write(target, revision.files.getValue(path).bytes)
                 }
+                val model = root.resolve("$job/$modelPath")
+                // A pinned prefix above the model's directory: the open and read go on through pinned descriptors,
+                // and only the final path revalidation reopens it (EACCES).
+                val prefix = model.parent.parent
+                var armed = true
+                // Inside the real named-open window (a per-call seam): replace the name with identical bytes, remove
+                // it, put a symlink or a directory in its place, or make a pinned prefix unreadable.
+                val probe: (String) -> Unit = { name ->
+                    if (armed && name == "program_model.json") {
+                        armed = false
+                        when (case) {
+                            "replaced" -> {
+                                val replacement = model.resolveSibling("replacement.json")
+                                Files.write(replacement, Files.readAllBytes(model))
+                                Files.move(replacement, model, java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                            }
+                            "removed" -> Files.delete(model)
+                            "symlink" -> {
+                                val other = model.resolveSibling("other.json")
+                                Files.write(other, Files.readAllBytes(model))
+                                Files.delete(model)
+                                Files.createSymbolicLink(model, other.fileName)
+                            }
+                            "directory" -> { Files.delete(model); Files.createDirectory(model) }
+                            else -> Files.setPosixFilePermissions(prefix, emptySet())
+                        }
+                    }
+                }
                 var canonicalModelReads = 0
                 val evidence = WebSourceCatalogEvidence(listOf(profile), { captured(inputBytes).copy(identity = INPUT_IDENTITY) },
                     { _, path, maximum ->
@@ -1905,27 +1935,17 @@ class WebProgramStructureTest {
                         val file = revision.files[path] ?: error("Unexpected read $path")
                         if (file.bytes.size > maximum) throw RepairBudgetExceededException("fixture exceeds $maximum")
                         file
-                    }, null, null, null, { jobId, path, maximum -> store.digestArtifact(jobId, path, maximum) })
-                val model = root.resolve("$job/$modelPath")
-                var armed = true
-                // Inside the real named-open window: the name is replaced by identical bytes, or removed.
-                decompengine.acp.LinuxFilesystemSyscalls.namedOpenProbe = { name ->
-                    if (armed && name == "program_model.json") {
-                        armed = false
-                        if (case == "replaced") {
-                            val replacement = model.resolveSibling("replacement.json")
-                            Files.write(replacement, Files.readAllBytes(model))
-                            Files.move(replacement, model, java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-                        } else Files.delete(model)
-                    }
-                }
-                try {
-                    assertEquals("SOURCE_REVISION_CHANGED", assertFailsWith<WebAccessDenied>(case) {
-                        evidence.readStructure(committed, WebProgramStructureCache()) { index, _ -> index }
-                    }.code)
-                } finally { decompengine.acp.LinuxFilesystemSyscalls.namedOpenProbe = null }
+                    }, null, null, null, { jobId, path, maximum -> store.digestArtifact(jobId, path, maximum, probe) })
+                val failure = try {
+                    assertFails(case) { evidence.readStructure(committed, WebProgramStructureCache()) { index, _ -> index } }
+                } finally { Files.setPosixFilePermissions(prefix, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")) }
                 assertFalse(armed, case)
                 assertEquals(0, canonicalModelReads, case)
+                if (case == "unreadable") {
+                    assertTrue(failure is decompengine.jobs.JobStoreException && failure !is decompengine.jobs.ArtifactChangedException, "$failure")
+                } else {
+                    assertEquals("SOURCE_REVISION_CHANGED", (failure as WebAccessDenied).code, case)
+                }
                 // Without a change, the same real receipt admits the sidecar.
                 if (case == "replaced") {
                     val projected = evidence.readStructure(committed, WebProgramStructureCache()) { index, _ -> index }

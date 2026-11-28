@@ -38,12 +38,9 @@ class LinuxFilesystemSyscallsTest {
                             }
                         })
                 }
-                // Growth past the limit after the size was admitted ("budget") is a concurrent change too (#536):
-                // only a target already over the limit at admission is a budget refusal.
-                assertFailsWith<decompengine.repair.StableFileChangedException>(scenario) { action() }
+                if (scenario == "budget") assertFailsWith<decompengine.repair.RepairBudgetExceededException> { action() }
+                else assertFailsWith<decompengine.repair.StableFileChangedException> { action() }
             }
-            Files.write(path, byteArrayOf(1, 2, 3, 4))
-            assertFailsWith<decompengine.repair.RepairBudgetExceededException> { decompengine.repair.readStableRegularFile(root, "state", 3) }
         }
     }
 

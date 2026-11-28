@@ -332,9 +332,19 @@ internal class WebSourceCatalogEvidence(
         class Failed(val failure: Exception) : ReceiptRead
     }
 
+    /**
+     * Subtypes are tested before their parents: readers report a receipt's meaning as a subtype of the type existing
+     * callers always saw (a post-admission growth is still a budget refusal to them, a revalidation fault without
+     * evidence is still a change to them), so only this classifier distinguishes them.
+     */
     private fun classifyReceiptFailure(failure: Exception): ReceiptRead = when (failure) {
-        is decompengine.repair.StableRegularFileAbsentException -> ReceiptRead.CanonicalDecides
+        is decompengine.repair.PostAdmissionGrowthException -> ReceiptRead.Changed
+        is decompengine.repair.StableRevalidationUnavailableException,
+        is decompengine.jobs.ArtifactRevalidationUnavailableException -> ReceiptRead.Failed(failure)
+        is decompengine.repair.AbsenceRevalidationChangedException, is decompengine.acp.LinuxPinnedBindingChangedException,
+        is decompengine.jobs.ArtifactObservedChangeException -> ReceiptRead.Changed
         is RepairBudgetExceededException -> ReceiptRead.CanonicalDecides
+        is decompengine.repair.StableRegularFileAbsentException -> ReceiptRead.CanonicalDecides
         is decompengine.jobs.ArtifactChangedException, is decompengine.repair.StableFileChangedException,
         is decompengine.acp.LinuxRegularFileChangedException -> ReceiptRead.Changed
         else -> ReceiptRead.Failed(failure)

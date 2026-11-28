@@ -255,6 +255,20 @@ class WorkflowAttemptStoreTest {
         assertEquals("STORE_LIMIT", assertFailsWith<WorkflowStoreException> { startup.readAllowance(64) }.code)
     }
 
+    @Test fun `startup evidence that grows past its allowance after admission is still STORE_LIMIT (#536)`() = withRoot { root ->
+        val file = Files.createDirectories(root.resolve("job")).resolve("state.json")
+        Files.write(file, ByteArray(10))
+        var checks = 0
+        // Checkpoints: the allowance (1), the read's entry (2), the job directory (3, 4), then the admitted read (5).
+        val budget = WorkflowStartupRecoveryBudget(WorkflowStartupRecoveryLimits(maximumReadBytes = 16), cancellation = {
+            if (++checks == 5) Files.write(file, ByteArray(32), java.nio.file.StandardOpenOption.APPEND)
+            false
+        })
+        val failure = assertFailsWith<WorkflowStoreException> { budget.read(root, "job/state.json", 16) }
+        assertEquals("STORE_LIMIT", failure.code)
+        assertIs<decompengine.repair.PostAdmissionGrowthException>(failure.cause)
+    }
+
     @Test fun `reconciliation evidence reservations share prior reads and latch partial outcome limits`() {
         val budget = WorkflowStartupRecoveryBudget(WorkflowStartupRecoveryLimits(2, 8, 8))
         budget.chargeRead(4) // Metadata admission consumed half the operation's allowance.

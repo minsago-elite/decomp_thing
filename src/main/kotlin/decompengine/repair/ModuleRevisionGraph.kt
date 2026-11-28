@@ -153,13 +153,36 @@ data class RepairResourceBudget(
     }
 }
 
-class RepairBudgetExceededException(message: String) : IllegalArgumentException(message)
+open class RepairBudgetExceededException(message: String) : IllegalArgumentException(message)
+
+/**
+ * A stable read admitted the target's size, then the target grew past the limit while it was read. Existing
+ * callers see the budget refusal they always saw; a fail-closed receipt tests this subtype first: it is a change.
+ */
+internal class PostAdmissionGrowthException(message: String) : RepairBudgetExceededException(message)
 
 /** A contained stable read found no admissible regular file (missing, linked, special or escaping). */
 internal class StableFileUnavailableException(message: String) : IllegalArgumentException(message)
 
 /** A contained stable read observed its file or a path binding change; nothing read may be used. */
-internal class StableFileChangedException(message: String) : IllegalArgumentException(message)
+internal open class StableFileChangedException(message: String) : IllegalArgumentException(message)
+
+/**
+ * Revalidating an already pinned path failed without evidence that its binding changed (for example descriptor
+ * exhaustion or an I/O fault). Existing callers see the change they always saw; a receipt treats it as unavailable.
+ */
+internal class StableRevalidationUnavailableException(message: String) : StableFileChangedException(message)
+
+/**
+ * Revalidating an observed absence found the pinned binding different: the target appeared or a pinned directory
+ * was replaced. It is the plain argument refusal existing callers saw; a receipt tests this subtype first.
+ */
+internal class AbsenceRevalidationChangedException(message: String) : IllegalArgumentException(message)
+
+/** Only these errno values on reopening an already pinned component prove its binding changed. */
+private fun bindingChanged(failure: java.io.IOException): Boolean =
+    failure is decompengine.acp.LinuxSyscallException && failure.errno in setOf(
+        LinuxFilesystemSyscalls.ENOENT, LinuxFilesystemSyscalls.ENOTDIR, LinuxFilesystemSyscalls.ELOOP)
 
 private inline fun requireUnchanged(condition: Boolean, message: () -> String) {
     if (!condition) throw StableFileChangedException(message())
@@ -7294,6 +7317,8 @@ internal fun hashStableRegularFile(
     // A digest-only receipt may skip UTF-8 classification; its result then reports validUtf8 = false.
     classifyUtf8: Boolean = true,
     chunkBytes: Int = 64 * 1024,
+    // Test seam only: runs inside the target's named-open authentication window.
+    namedOpenProbe: ((String) -> Unit)? = null,
 ): StableFileDigest {
     require(chunkBytes in 4096..256 * 1024) { "stable hash chunk size is out of range" }
     cancellationCheck()
@@ -7319,7 +7344,7 @@ internal fun hashStableRegularFile(
             parent = LinuxFilesystemSyscalls.openDirectoryAt(parent.fd, segment)
             directories += parent
         }
-        authorized = LinuxFilesystemSyscalls.openRegularFileAtOrNull(parent.fd, parts.last())
+        authorized = LinuxFilesystemSyscalls.openRegularFileAtOrNull(parent.fd, parts.last(), namedOpenProbe)
             ?: throw StableFileUnavailableException("stable hash target is unavailable")
         readable = LinuxFilesystemSyscalls.openReadableFrom(authorized)
         requireUnchanged(readable.identity == authorized.identity) { "stable hash descriptor identity changed" }
@@ -7577,24 +7602,28 @@ private fun readStableRegularFileInternal(
         val opened = mutableListOf<LinuxDescriptor>()
         var target: LinuxDescriptor? = null
         try {
-            // Every prefix was pinned before the absence was observed: a different, missing or newly present
-            // binding now is a concurrent change, never an absence.
-            val confirmed = try {
+            // Every prefix was pinned before the absence was observed. A different or newly present binding is a
+            // change; a pinned directory that is gone or no longer a directory is a change; any other I/O failure
+            // (descriptor exhaustion, an I/O fault) is not evidence and propagates as before.
+            fun requireSame(condition: Boolean, message: () -> String) {
+                if (!condition) throw AbsenceRevalidationChangedException(message())
+            }
+            try {
                 var parent = openRepairRootDirectory(base)
                 opened += parent
-                requireUnchanged(parent.identity == pinnedDirectories.first().identity) { "stable absent-read root binding changed" }
+                requireSame(parent.identity == pinnedDirectories.first().identity) { "stable absent-read root binding changed" }
                 parts.take(pinnedDirectories.size - 1).forEachIndexed { index, segment ->
                     parent = LinuxFilesystemSyscalls.openDirectoryAt(parent.fd, segment)
                     opened += parent
-                    requireUnchanged(parent.identity == pinnedDirectories[index + 1].identity) { "stable absent-read directory binding changed" }
+                    requireSame(parent.identity == pinnedDirectories[index + 1].identity) { "stable absent-read directory binding changed" }
                 }
                 target = LinuxFilesystemSyscalls.openPathAtOrNull(parent.fd, parts[pinnedDirectories.size - 1])
-                requireUnchanged(target == null) { "stable absent-read target appeared during revalidation" }
-                true
+                requireSame(target == null) { "stable absent-read target appeared during revalidation" }
             } catch (failure: java.io.IOException) {
-                throw StableFileChangedException("stable absent-read path binding changed").apply { initCause(failure) }
+                // The same syscall failure existing callers saw, as a subtype when it proves the binding changed.
+                if (bindingChanged(failure)) throw decompengine.acp.LinuxPinnedBindingChangedException(failure as decompengine.acp.LinuxSyscallException)
+                throw failure
             }
-            check(confirmed)
             cancellationCheck()
             throw StableRegularFileAbsentException()
         } finally {
@@ -7641,8 +7670,8 @@ private fun readStableRegularFileInternal(
                     readable, before.size().toInt(), maximumBytes.toInt(), cancellationCheck,
                 )
             } catch (_: LinuxResourceLimitException) {
-                // The size was admitted above; more bytes now is a concurrent change, not an oversized target.
-                throw StableFileChangedException("stable file-read target $relative grew after admission")
+                // The size was admitted above: existing callers keep their budget refusal; a receipt sees the subtype.
+                throw PostAdmissionGrowthException("stable file-read target $relative grew beyond $maximumBytes bytes")
             }
             requireUnchanged(observed.observedCount == before.size()) {
                 "stable file-read descriptor changed while it was read: $relative"
@@ -7703,8 +7732,10 @@ private fun revalidateDescriptorPath(
             ?: throw StableFileChangedException("stable file-read target disappeared during revalidation")
         requireUnchanged(target.identity == expectedFile) { "stable file-read target binding changed" }
     } catch (failure: java.io.IOException) {
-        // The path was admitted at open; failing to reopen it now is a concurrent change, not absence.
-        throw StableFileChangedException("stable file-read path binding changed").apply { initCause(failure) }
+        // The path was admitted at open: a component that is gone or no longer a directory is a concurrent change.
+        // Any other failure keeps the outcome existing callers saw, as a subtype a receipt treats as unavailable.
+        if (bindingChanged(failure)) throw StableFileChangedException("stable file-read path binding changed").apply { initCause(failure) }
+        throw StableRevalidationUnavailableException("stable file-read path binding changed").apply { initCause(failure) }
     } finally {
         target?.close()
         opened.asReversed().forEach { it.close() }

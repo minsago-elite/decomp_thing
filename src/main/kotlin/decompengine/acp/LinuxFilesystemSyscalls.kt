@@ -590,7 +590,7 @@ internal object LinuxFilesystemSyscalls {
     }
 
     /** Opens one existing regular file below an already-pinned directory without following links. */
-    fun openRegularFileAtOrNull(parentFd: Int, name: String): LinuxDescriptor? {
+    fun openRegularFileAtOrNull(parentFd: Int, name: String, namedOpenProbe: ((String) -> Unit)? = null): LinuxDescriptor? {
         requireDescriptorRelativeName(name)
         val opened = try {
             openDescriptor(
@@ -604,17 +604,12 @@ internal object LinuxFilesystemSyscalls {
             if (failure.errno == ENOENT) return null
             throw failure
         }
+        // Test seam only (callers pass null): runs between the named open and its authentication.
         namedOpenProbe?.let { probe ->
             try { probe(name) } catch (failure: Throwable) { opened.close(); throw failure }
         }
         return authenticateNamedRegularFile(parentFd, name, opened, "descriptor-relative regular file")
     }
-
-    /**
-     * Test seam only (null in production): runs between a descriptor-relative named open and its authentication,
-     * so a regression can replace or remove the named file inside that window with the real reader.
-     */
-    @Volatile internal var namedOpenProbe: ((String) -> Unit)? = null
 
     /** Opens the regular file pinned by [authorized] rather than resolving its workspace pathname again. */
     fun openReadableFrom(authorized: LinuxDescriptor): LinuxDescriptor = reopenRegularFile(
@@ -1311,11 +1306,17 @@ internal object LinuxFilesystemSyscalls {
         named.use {
             val namedIdentity = identity(named.fd)
             val openedAfter = identity(opened.fd)
+            // Object identity first: the opened object is a regular file, so a different named object is a
+            // replacement. A regular replacement keeps the narrow subtype callers retry on; any other type is the
+            // base change.
+            if (!sameDescriptorObject(openedBefore, namedIdentity)) {
+                if (namedIdentity.isRegularFile && !namedIdentity.isDirectory && !namedIdentity.isSymbolicLink) {
+                    throw LinuxNamedRegularFileReplacedException()
+                }
+                throw LinuxRegularFileChangedException("authenticate $description found a non-regular replacement")
+            }
             if (!namedIdentity.isRegularFile || namedIdentity.isDirectory || namedIdentity.isSymbolicLink) {
                 throw IOException("authenticate $description requires an authenticated regular file")
-            }
-            if (!sameDescriptorObject(openedBefore, namedIdentity)) {
-                throw LinuxNamedRegularFileReplacedException()
             }
             if (!sameDescriptorObject(namedIdentity, openedAfter)) {
                 throw LinuxNamedRegularFileReplacedException()
@@ -1674,10 +1675,20 @@ private object NativeClose {
     }
 }
 
-internal class LinuxSyscallException(
-    operation: String,
+internal open class LinuxSyscallException(
+    val operation: String,
     val errno: Int,
 ) : IOException("$operation failed with errno $errno")
+
+/**
+ * Reopening an already pinned path component failed in a way that proves its binding changed (ENOENT, ENOTDIR or
+ * ELOOP). Callers see the same syscall failure, operation and errno they always saw; a fail-closed projection
+ * receipt tests this subtype first.
+ */
+internal class LinuxPinnedBindingChangedException(original: LinuxSyscallException) :
+    LinuxSyscallException(original.operation, original.errno) {
+    init { initCause(original) }
+}
 
 internal class LinuxResourceLimitException : IOException("filesystem read exceeds configured size limit")
 
