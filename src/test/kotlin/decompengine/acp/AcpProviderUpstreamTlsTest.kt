@@ -1,5 +1,7 @@
 package decompengine.acp
 
+import decompengine.testing.ChildJvm
+import decompengine.testing.ChildJvm.withRepositoryTemporary
 import java.net.InetAddress
 import java.nio.file.Files
 import java.nio.file.Path
@@ -129,11 +131,11 @@ class AcpProviderUpstreamTlsTest {
         val password = randomPassword()
         val log = root.resolve("keytool.log")
         val process = ProcessBuilder(
-            Path.of(System.getProperty("java.home"), "bin", "keytool").toString(), "-genkeypair", "-alias", "server",
-            "-keyalg", "EC", "-groupname", "secp256r1", "-sigalg", "SHA256withECDSA", "-dname", "CN=$host",
-            "-ext", "SAN=dns:$host", "-validity", "2", "-storetype", "PKCS12", "-keystore", store.toString(),
-            "-storepass", password, "-keypass", password, "-noprompt",
-        ).redirectErrorStream(true).redirectOutput(log.toFile()).also { it.environment().clear() }.start()
+            ChildJvm.toolCommand("keytool", "-genkeypair", "-alias", "server",
+                "-keyalg", "EC", "-groupname", "secp256r1", "-sigalg", "SHA256withECDSA", "-dname", "CN=$host",
+                "-ext", "SAN=dns:$host", "-validity", "2", "-storetype", "PKCS12", "-keystore", store.toString(),
+                "-storepass", password, "-keypass", password, "-noprompt"),
+        ).redirectErrorStream(true).redirectOutput(log.toFile()).also { it.environment().clear() }.withRepositoryTemporary().start()
         assertTrue(process.waitFor(60, TimeUnit.SECONDS), "keytool did not finish")
         assertEquals(0, process.exitValue(), Files.readString(log))
         val keyStore = KeyStore.getInstance("PKCS12").apply { Files.newInputStream(store).use { load(it, password.toCharArray()) } }
@@ -163,9 +165,9 @@ class AcpProviderUpstreamTlsTest {
             )
         }.orEmpty()
         val process = ProcessBuilder(
-            listOf(Path.of(System.getProperty("java.home"), "bin", "java").toString()) + trustProperties +
+            ChildJvm.command() + trustProperties +
                 listOf("-cp", System.getProperty("java.class.path"), AcpProviderUpstreamTlsProbe::class.java.name, port.toString()),
-        ).redirectErrorStream(true).redirectOutput(log.toFile()).also { it.environment().clear() }.start()
+        ).redirectErrorStream(true).redirectOutput(log.toFile()).also { it.environment().clear() }.withRepositoryTemporary().start()
         assertTrue(process.waitFor(60, TimeUnit.SECONDS), "TLS probe JVM did not finish")
         val output = Files.readAllLines(log)
         assertEquals(0, process.exitValue(), output.joinToString("\n"))
