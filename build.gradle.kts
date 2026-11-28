@@ -66,6 +66,27 @@ application {
     applicationName = "llm_bin_patch"
 }
 
+tasks.named<CreateStartScripts>("startScripts") {
+    // HotSpot's perf-data setup saves the working directory with a read-only open and changes into
+    // /tmp/hsperfdata_<user>; from an unreadable directory it cannot change back. Only that launch disables
+    // perf data, so ordinary launches keep jps, jcmd and jstat monitoring. The physical launch directory is
+    // captured before Java starts and exported for the GCC CLI's working-directory binding.
+    doLast {
+        val script = unixScript
+        // The leading newline anchors the marker to a complete assignment line, never a commented-out copy.
+        val defaults = "\nDEFAULT_JVM_OPTS=\"\"\n"
+        val text = script.readText()
+        check(text.split(defaults).size == 2) { "generated start script no longer has one empty DEFAULT_JVM_OPTS line" }
+        script.writeText(text.replace(defaults, defaults + """
+            |[ -r . ] || DEFAULT_JVM_OPTS='"-XX:-UsePerfData"'
+            |LLM_BIN_PATCH_LAUNCH_DIRECTORY=${'$'}( pwd -P && printf x ) || die "cannot determine the physical launch working directory"
+            |LLM_BIN_PATCH_LAUNCH_DIRECTORY=${'$'}{LLM_BIN_PATCH_LAUNCH_DIRECTORY%x}
+            |LLM_BIN_PATCH_LAUNCH_DIRECTORY=${'$'}{LLM_BIN_PATCH_LAUNCH_DIRECTORY%?}
+            |export LLM_BIN_PATCH_LAUNCH_DIRECTORY
+            |""".trimMargin()))
+    }
+}
+
 val frontendDirectory = layout.projectDirectory.dir("frontend")
 val frontendOutput = layout.buildDirectory.dir("frontend/dist")
 val frontendAssetManifest = layout.buildDirectory.file("frontend/asset-manifest.json")
