@@ -34,6 +34,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import select
 import shutil
 import struct
@@ -57,6 +58,35 @@ def libc():
     return ctypes.CDLL(None, use_errno=True)
 
 
+def holders(device, inode):
+    """Processes with a descriptor on (device, inode), each with its ancestry, for attribution."""
+    found = []
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            for descriptor in os.listdir(f"/proc/{pid}/fd"):
+                status = os.stat(f"/proc/{pid}/fd/{descriptor}")
+                if (status.st_dev, status.st_ino) == (device, inode):
+                    found.append(describe(int(pid)))
+                    break
+        except OSError:
+            continue
+    return found
+
+
+def describe(pid):
+    """`pid cmdline` for the process and each ancestor up to PID 1, joined by ' <- '."""
+    chain = []
+    while pid > 1 and pid != os.getpid() and len(chain) < 12:  # Stop at the check itself.
+        try:
+            command = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+            parent = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        chain.append(f"{pid} {command[:300]}")
+        pid = parent
+    return " <- ".join(chain)
+
+
 def list_tree(root):
     """Every path under root, relative, without following symbolic links; unreadable parts skipped."""
     entries = []
@@ -73,7 +103,9 @@ class Watcher(threading.Thread):
         super().__init__(daemon=True)
         self.root = root
         self.events = []
+        self.details = []  # Timestamped events, with the holders of unnamed (O_TMPFILE) inodes.
         self.seen = set()
+        self.device = os.stat(root).st_dev
         self.overflow = False
         self.stopping = threading.Event()
         self.lib = libc()
@@ -87,6 +119,15 @@ class Watcher(threading.Thread):
         if event not in self.seen:
             self.seen.add(event)
             self.events.append(event)
+            stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            self.details.append(f"{stamp} {event}")
+            # O_TMPFILE inodes have no name; the kernel reports them as "#<inode>" and only a
+            # descriptor reaches them, so name the processes holding one (glibc tmpfile() opens
+            # these in /tmp whatever TMPDIR says).
+            unnamed = re.fullmatch(r"modify #(\d+)", event)
+            if unnamed:
+                for holder in holders(self.device, int(unnamed.group(1))) or ["holder exited before attribution"]:
+                    self.details.append(f"{stamp}   {holder}")
 
     def watch(self, directory):
         wd = self.lib.inotify_add_watch(self.fd, os.fsencode(directory), WATCH_MASK)
@@ -233,6 +274,7 @@ def main():
     host_after = list_tree(SYSTEM_TEMP)
     host_new = sorted(set(host_after) - set(host_before))
     (report / "events.txt").write_text("".join(f"{event}\n" for event in watcher.events))
+    (report / "events-detail.txt").write_text("".join(f"{line}\n" for line in watcher.details))
     (report / "remaining.txt").write_text("".join(f"{entry}\n" for entry in remaining))
     (report / "host-after.txt").write_text("".join(f"{entry}\n" for entry in host_after))
     (report / "host-new.txt").write_text("".join(f"{entry}\n" for entry in host_new))
