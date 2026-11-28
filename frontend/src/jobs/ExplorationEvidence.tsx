@@ -1,13 +1,15 @@
 import { explorationEvidenceCopy as copy } from '../copy/attempt';
 import { message as displayMessage } from '../shared/messages';
 import { usePrivateTransport } from '../session/PrivateTransport';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { isDeletedJob } from '../shared/retainMetadata';
 import type { Report } from '../api/generated';
 import { withApiFailureReference } from '../api/errors';
 import { ExplorationCases } from './ExplorationCases';
 import { OutputSignatureBreadth } from './OutputSignatureBreadth';
 import { useExplorationSelection } from './explorationNavigation';
+import { useTraversalFocus } from '../shared/traversalFocus';
+import { restoreSettledFocus, useDepartingFocus } from '../shared/departingFocus';
 
 import { receive } from '../shared/receiptTime';
 import type { Received } from '../shared/receiptTime';
@@ -33,12 +35,27 @@ export function ExplorationEvidence({ jobId, runId, basePath, onDeleted }: { job
   // In the routed workbench the read report and its case selection are attempt URL state (#495).
   const selection = useExplorationSelection();
   const requested = selection.saved !== null;
+  // Back or Forward that closes the report, or the case list inside it, hands removed focus to this panel's read control.
+  const panel = useRef<HTMLElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const readControl = useRef<HTMLButtonElement>(null);
+  // The read control is disabled while its read runs, which blurs it in Chrome; it gets focus back once the read settles.
+  const departingFocus = useDepartingFocus(panel);
+  const settledFrom = useRef<Element | null>(null);
+  useLayoutEffect(() => {
+    const from = settledFrom.current; settledFrom.current = null;
+    restoreSettledFocus(from, readControl.current);
+  });
+  const settle = () => { const from = departingFocus(); settledFrom.current = from === readControl.current ? from : null; };
   const [stored, setReport] = useState<Received<Report> | null>(null);
   const [storedLoading, setLoading] = useState(false);
   const [storedError, setError] = useState('');
   // Render from the address, so an entry without a read report never shows the previous entry's report.
   const observation = requested ? stored : null, loading = requested && storedLoading, error = requested ? storedError : '';
   const report = observation?.value;
+  // The check waits for a restored report read, which disables the read control while it runs.
+  useTraversalFocus(panel, selection.search, () => readControl.current?.disabled ? heading.current : readControl.current,
+    !requested || (!loading && (report !== undefined || error !== '')));
   useEffect(() => {
     // An entry without a read report shows the unread panel; Back to it discards the report, as before it was read.
     if (!requested) { setReport(null); setError(''); setLoading(false); return; }
@@ -46,26 +63,29 @@ export function ExplorationEvidence({ jobId, runId, basePath, onDeleted }: { job
     void client.get('report', `/jobs/${jobId}/runs/${runId}/reports/exploration`, { signal: controller.signal }).then(response => {
       if (controller.signal.aborted) return;
       const value = response.data;
+      settle();
       if (value.binding.jobId !== jobId || value.binding.runId !== runId || value.reportType !== 'exploration') {
-        setError(copy.theReportDoesNotBelongToTheRequestedAttempt); return;
+        setError(copy.theReportDoesNotBelongToTheRequestedAttempt); setLoading(false); return;
       }
-      setReport(receive(value));
+      setReport(receive(value)); setLoading(false);
     }).catch((failure: unknown) => {
       if (controller.signal.aborted) return;
       if (isDeletedJob(failure) && deletedHandler.current) { deletedHandler.current(failure); return; }
-      setError(withApiFailureReference(copy.explorationEvidenceCouldNotBeReadCheckTheSessionAnd, failure));
+      settle();
+      setError(withApiFailureReference(copy.explorationEvidenceCouldNotBeReadCheckTheSessionAnd, failure)); setLoading(false);
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => { controller.abort(); };
   }, [client, jobId, runId, requested, selection.refresh]);
   const summary = report?.summary && 'confidence' in report.summary ? report.summary : null;
   const savedCases = selection.saved?.cases ?? null;
   const caseSchema = caseSchemaVersion(report);
-  return <section aria-labelledby="exploration-evidence-title">
-    <h2 id="exploration-evidence-title">{copy.explorationEvidence}</h2>
+  return <section aria-labelledby="exploration-evidence-title" ref={panel}>
+    <h2 id="exploration-evidence-title" ref={heading} tabIndex={-1}>{copy.explorationEvidence}</h2>
     {selection.invalid && <p role="alert">{copy.invalidSaved}</p>}
+    {selection.savedTooLong && <p role="alert">{copy.savedAddressTooLong}</p>}
     {selection.tooLong && <p role="alert">{copy.addressTooLong}</p>}
     {/* Refreshing reads the report again and closes its case list, in place. */}
-    <button type="button" disabled={loading} onClick={() => selection.select({ cases: null }, { replace: requested, reread: true })}>
+    <button type="button" ref={readControl} disabled={loading} onClick={() => selection.select({ cases: null }, { replace: requested, reread: true })}>
       {requested ? copy.refreshExplorationEvidence : copy.readExplorationEvidence}</button>
     {loading && <p role="status">{copy.readingExplorationEvidence}</p>}
     {error && <p role="alert">{error}</p>}

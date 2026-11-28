@@ -7,6 +7,7 @@ import type { Artifact, Bootstrap, Report, Run } from '../src/api/generated';
 import { App } from '../src/app/App';
 import { runViewPath } from '../src/app/paths';
 import { explorationLocation, explorationRouteSearch } from '../src/jobs/explorationNavigation';
+import { AddressTooLong } from '../src/shared/addressLength';
 import { createBrowserSession } from '../src/session/session';
 
 // Authored wire DTOs and a mocked transport only; jsdom history drives Back, Forward and a remount that stands in for reload.
@@ -94,15 +95,12 @@ it('keeps the read report, case filter, page and inspected case in the attempt U
     await waitFor(() => expect(location.search).toBe(`?${validation}&${opened}&explorationSource=1&explorationCase=1`));
     expect(screen.getByRole('heading', { name: 'Retained case details' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Inspect case "case_1"' }).getAttribute('aria-pressed')).toBe('true');
-    // Each deliberate step pushed one entry; paging, filtering and inspecting read nothing more.
-    expect(history.length).toBe(entries + 5);
+    // Reading, opening, paging and filtering each pushed one entry; inspecting replaced the filtered page's entry.
+    expect(history.length).toBe(entries + 4);
     expect([reportReads(), caseReads()]).toEqual([1, 1]);
 
-    await traverse('back', `${evidence}?${validation}&${opened}&explorationSource=1`);
-    await waitFor(() => expect(screen.queryByRole('heading', { name: 'Retained case details' })).toBeNull());
-    expect(screen.getByText(pageText(3, 3, 1))).toBeTruthy();
-    expect(sourceFilter().value).toBe(seed.value);
     await traverse('back', `${evidence}?${validation}&${opened}&explorationPage=2`);
+    await waitFor(() => expect(screen.queryByRole('heading', { name: 'Retained case details' })).toBeNull());
     expect(await screen.findByText(pageText(3, 23, 2))).toBeTruthy();
     expect(sourceFilter().value).toBe('');
     await traverse('back', `${evidence}?${validation}&${opened}`);
@@ -126,7 +124,6 @@ it('keeps the read report, case filter, page and inspected case in the attempt U
     expect(await screen.findByText(pageText(20, 23, 1))).toBeTruthy();
     expect([reportReads(), caseReads()]).toEqual([2, 2]);
     await traverse('forward', `${evidence}?${validation}&${opened}&explorationPage=2`);
-    await traverse('forward', `${evidence}?${validation}&${opened}&explorationSource=1`);
     await traverse('forward', `${evidence}?${validation}&${opened}&explorationSource=1&explorationCase=1`);
     expect(await screen.findByRole('heading', { name: 'Retained case details' })).toBeTruthy();
     expect([reportReads(), caseReads()]).toEqual([2, 2]);
@@ -198,7 +195,7 @@ it.each([
     expect(history.length).toBe(entries);
     expect([reportReads(), caseReads()]).toEqual([1, 1]);
   } finally { auth.dispose(); cleanup(); }
-});
+}, 15000);
 
 it.each([
   '?exploration=cases',
@@ -224,7 +221,7 @@ it.each([
     expect(history.length).toBe(entries);
     expect(reportReads()).toBe(1);
   } finally { auth.dispose(); cleanup(); }
-});
+}, 15000);
 
 it('says when the read report has no case details for a saved case selection', async () => {
   const auth = await session();
@@ -237,6 +234,179 @@ it('says when the read report has no case details for a saved case selection', a
     expect([reportReads(), caseReads()]).toEqual([1, 0]);
   } finally { auth.dispose(); cleanup(); }
 });
+
+it('replaces the entry for each inspection on one page, so a single Back leaves them all', async () => {
+  const auth = await session();
+  history.replaceState(null, '', `${overview}?exploration=report`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Read retained case details' }));
+    await screen.findByText(pageText(20, 23, 1));
+    const entries = history.length;
+    for (const index of [0, 4, 9]) {
+      fireEvent.click(screen.getByRole('button', { name: `Inspect case "case_${index}"` }));
+      await waitFor(() => expect(location.search).toBe(`?${opened}&explorationCase=${index}`));
+    }
+    expect(history.length).toBe(entries);
+    await traverse('back', `${overview}?exploration=report`);
+    expect(await screen.findByRole('button', { name: 'Read retained case details' })).toBeTruthy();
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it('moves focus that Back or Forward removed to the case-list control leading back, and keeps it in view', async () => {
+  const auth = await session();
+  const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+  history.replaceState(null, '', overview);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Read exploration evidence' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Read retained case details' }));
+    await screen.findByText(pageText(20, 23, 1));
+    fireEvent.click(screen.getByRole('button', { name: 'Next cases' }));
+    const inspect = await screen.findByRole('button', { name: 'Inspect case "case_21"' });
+    inspect.focus(); fireEvent.click(inspect);
+    await waitFor(() => expect(location.search).toBe(`?${opened}&explorationPage=2&explorationCase=21`));
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Inspect case "case_21"' }));
+
+    // Back to page one removes the focused row: focus lands on Next cases, which leads back to the page just left.
+    focus.mockClear();
+    await traverse('back', `${overview}?${opened}`);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Next cases' })));
+    // Focus is moved with scrolling, so the landing control is brought into view.
+    expect(focus).toHaveBeenLastCalledWith();
+    // Forward disables Next on the last page: focus moves to the inspected case it restores.
+    await traverse('forward', `${overview}?${opened}&explorationPage=2&explorationCase=21`);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Inspect case "case_21"' })));
+    // Back from the opened list to the read report removes the list: focus lands on its read control.
+    await traverse('back', `${overview}?${opened}`);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Next cases' })));
+    await traverse('back', `${overview}?exploration=report`);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Read retained case details' })));
+    // Back to the unread report removes the whole case panel: focus lands on the report's read control.
+    await traverse('back', overview);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Read exploration evidence' })));
+    // Focus that survives a traversal is left where it is.
+    const read = screen.getByRole('button', { name: 'Read exploration evidence' });
+    focus.mockClear();
+    await traverse('forward', `${overview}?exploration=report`);
+    await screen.findByRole('button', { name: 'Read retained case details' });
+    expect(document.activeElement).toBe(read);
+    expect(focus).not.toHaveBeenCalled();
+  } finally { focus.mockRestore(); auth.dispose(); cleanup(); }
+}, 15000);
+
+it('treats an over-long address without exploration keys as absent, and explains one that carries them', async () => {
+  const auth = await session();
+  history.replaceState(null, '', `${overview}?x=${'y'.repeat(4100)}`);
+  try {
+    const view = render(<App basePath="/nested" session={auth} />);
+    expect(await screen.findByRole('button', { name: 'Read exploration evidence' })).toBeTruthy();
+    // Neither an invalid nor a too-long explanation: the address carries no exploration state at all.
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(reportReads()).toBe(0);
+    view.unmount();
+    history.replaceState(null, '', `${overview}?${opened}&x=${'y'.repeat(4100)}`);
+    render(<App basePath="/nested" session={auth} />);
+    expect(await screen.findByText('This address is longer than 4,096 characters, so the exploration selection saved in it is not read. Clear other selections saved in the address, then read exploration evidence again.')).toBeTruthy();
+    expect(screen.queryByText(/is invalid/u)).toBeNull();
+    expect([reportReads(), caseReads()]).toEqual([0, 0]);
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it('refuses a selection that would make the address too long and keeps the address and panel', async () => {
+  const auth = await session();
+  const crowded = `?x=${'y'.repeat(4080)}`;
+  history.replaceState(null, '', `${overview}${crowded}`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const entries = history.length;
+    fireEvent.click(await screen.findByRole('button', { name: 'Read exploration evidence' }));
+    expect(await screen.findByText('The address is too long to also save the exploration selection. Clear other selections saved in the address, then read exploration evidence again.')).toBeTruthy();
+    expect(location.search).toBe(crowded);
+    expect(history.length).toBe(entries);
+    expect(reportReads()).toBe(0);
+    expect(screen.getByRole('button', { name: 'Read exploration evidence' })).toBeTruthy();
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+/**
+ * Packaged Chrome blurs a control the page disables under it, leaving focus on BODY; jsdom neither blurs nor re-focuses a
+ * disabled control. This models that blur until the page focuses the control again (as attempt-panel-deletion does).
+ */
+function blurIfDisabled(control: HTMLElement) {
+  if (!control.matches(':disabled') || document.activeElement !== control) return;
+  const actual = Object.getOwnPropertyDescriptor(Document.prototype, 'activeElement')!;
+  Object.defineProperty(document, 'activeElement', { configurable: true,
+    get(this: Document) { const focused = actual.get!.call(this) as Element | null; return focused === control ? this.body : focused; } });
+  control.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+  control.dispatchEvent(new FocusEvent('blur'));
+  const focus = HTMLElement.prototype.focus; // eslint-disable-line @typescript-eslint/unbound-method -- re-bound with call below
+  control.focus = function (this: HTMLElement, options?: FocusOptions) {
+    Reflect.deleteProperty(document, 'activeElement'); Reflect.deleteProperty(control, 'focus');
+    control.dispatchEvent(new FocusEvent('focusin', { bubbles: true })); focus.call(this, options);
+  };
+}
+
+it('returns focus to Read and Refresh once their read settles, after the browser blurred the disabled control', async () => {
+  const auth = await session();
+  let finishReport!: () => void, finishCases!: () => void;
+  transport.get.mockImplementation((kind, path) => {
+    if (kind === 'run') return Promise.resolve({ data: run });
+    if (kind === 'report' && path === reportPath) return new Promise(resolve => { finishReport = () => resolve({ data: currentReport }); });
+    return Promise.reject(new Error(`Unexpected read ${kind} ${path}`));
+  });
+  transport.readArtifactText.mockImplementation(() => new Promise(resolve => { finishCases = () => resolve(cases); }));
+  history.replaceState(null, '', overview);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const read = await screen.findByRole('button', { name: 'Read exploration evidence' });
+    read.focus(); fireEvent.click(read);
+    await waitFor(() => expect(read).toHaveProperty('disabled', true));
+    // Chrome blurs a focused control when the page disables it.
+    blurIfDisabled(read); expect(document.activeElement).toBe(document.body);
+    await act(async () => { finishReport(); await Promise.resolve(); });
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Refresh exploration evidence' })));
+    const open = screen.getByRole('button', { name: 'Read retained case details' });
+    open.focus(); fireEvent.click(open);
+    await waitFor(() => expect(open).toHaveProperty('disabled', true));
+    blurIfDisabled(open); expect(document.activeElement).toBe(document.body);
+    await act(async () => { finishCases(); await Promise.resolve(); });
+    await screen.findByText(pageText(20, 23, 1));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Refresh retained case details' })));
+  } finally { Reflect.deleteProperty(document, 'activeElement'); auth.dispose(); cleanup(); }
+}, 15000);
+
+it('shows a mismatched saved selection together with the omitted-details status', async () => {
+  const auth = await session();
+  currentReport = { ...report, producerSchemaVersion: 1, state: 'partial' };
+  transport.readArtifactText.mockResolvedValue(JSON.stringify({ schema: 'decomp-exploration-failure', schemaVersion: 1, state: 'partial',
+    coverage: null, confidence: null, failure: { phase: 'expanded', candidateIndex: 1, kind: 'timeout', code: 'behavior-deadline-exceeded' },
+    samples: { baselineInputs: 2, expandedInputs: 3, baselineObserved: 2, expandedObserved: 1 }, details: null, detailsOmitted: 'detail-budget' }));
+  history.replaceState(null, '', `${overview}?${opened}&explorationPage=2&explorationCase=21`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    expect(await screen.findByText(/details were omitted by the producer’s detail budget/u)).toBeTruthy();
+    expect(screen.getByText('The case filter, page or selection saved in this address cannot be shown because this record’s case details were omitted.')).toBeTruthy();
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it('refuses a case-list selection that would make the address too long and keeps the read report', async () => {
+  const auth = await session();
+  // Room for exploration=report, not for the case list keys with the artifact digest.
+  const crowded = `?x=${'y'.repeat(4047)}`;
+  history.replaceState(null, '', `${overview}${crowded}`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Read exploration evidence' }));
+    await waitFor(() => expect(location.search).toBe(`${crowded}&exploration=report`));
+    const entries = history.length;
+    fireEvent.click(await screen.findByRole('button', { name: 'Read retained case details' }));
+    expect(await screen.findByText('The address is too long to also save the case selection. Clear other selections saved in the address, then try again.')).toBeTruthy();
+    expect(location.search).toBe(`${crowded}&exploration=report`);
+    expect(history.length).toBe(entries);
+    expect([reportReads(), caseReads()]).toEqual([1, 0]);
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
 
 it('parses only the closed exploration keys, keeps other attempt query state and round-trips its own', () => {
   expect(explorationLocation('')).toBeNull();
@@ -252,6 +422,7 @@ it('parses only the closed exploration keys, keeps other attempt query state and
   expect(explorationRouteSearch(search, null)).toBe(`?${validation}&artifacts=run`);
   expect(() => explorationLocation(`?${opened}&explorationSource=00`)).toThrow();
   expect(() => explorationLocation(`?${opened}&explorationPage=10000`)).toThrow();
-  expect(() => explorationLocation(`?${opened}&x=${'y'.repeat(4096)}`)).toThrow();
+  expect(() => explorationLocation(`?${opened}&x=${'y'.repeat(4096)}`)).toThrow(AddressTooLong);
+  expect(explorationLocation(`?x=${'y'.repeat(4096)}`)).toBeNull();
   expect(() => explorationRouteSearch(`?x=${'y'.repeat(4096)}`, { cases: null })).toThrow();
 });

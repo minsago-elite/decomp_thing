@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { Artifact } from '../api/generated';
 import { withApiFailureReference } from '../api/errors';
 import { isDeletedJob } from '../shared/retainMetadata';
@@ -10,8 +10,10 @@ import type { RetainedCase, RetainedCases } from './explorationCases';
 import type { FailureRetainedCase, FailureRetainedCases } from './explorationFailureCases';
 import { parsePartialCases } from './explorationPreparationCases';
 import type { PreparationCase, PreparationCases } from './explorationPreparationCases';
-import { useExplorationSelection } from './explorationNavigation';
+import { explorationLocation, useExplorationSelection } from './explorationNavigation';
 import type { ExplorationCaseLocation } from './explorationNavigation';
+import { useTraversalFocus } from '../shared/traversalFocus';
+import { restoreSettledFocus, useDepartingFocus } from '../shared/departingFocus';
 
 import { receive } from '../shared/receiptTime';
 import type { Received } from '../shared/receiptTime';
@@ -125,17 +127,30 @@ function CaseReader({ artifact, jobId, runId, basePath, producerSchemaVersion = 
   const data = observation?.value;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const section = useRef<HTMLElement>(null);
+  const readControl = useRef<HTMLButtonElement>(null);
+  // Read and Refresh are disabled while their read runs, which blurs them in Chrome; focus returns once it settles.
+  const departingFocus = useDepartingFocus(section);
+  const settledFrom = useRef<Element | null>(null);
+  useLayoutEffect(() => {
+    const from = settledFrom.current; settledFrom.current = null;
+    restoreSettledFocus(from, readControl.current);
+  });
+  const settle = () => { const from = departingFocus(); settledFrom.current = from === readControl.current ? from : null; };
   useEffect(() => {
     if (!active) { setData(null); setError(''); setLoading(false); return; }
     const controller = new AbortController();
     setLoading(true); setError(''); setData(null);
     void client.readArtifactText(artifact, { jobId, runId }, { signal: controller.signal }).then(text => {
-      if (!controller.signal.aborted) setData(receive(producerSchemaVersion === 1 ? parsePartialCases(text)
-        : parseRetainedCases(text, producerSchemaVersion === 2 ? 2 : null)));
+      if (controller.signal.aborted) return;
+      settle();
+      setData(receive(producerSchemaVersion === 1 ? parsePartialCases(text)
+        : parseRetainedCases(text, producerSchemaVersion === 2 ? 2 : null))); setLoading(false);
     }).catch((failure: unknown) => {
       if (controller.signal.aborted) return;
       if (isDeletedJob(failure) && deletedHandler.current) { deletedHandler.current(failure); return; }
-      setError(withApiFailureReference(copy.unavailable, failure));
+      settle();
+      setError(withApiFailureReference(copy.unavailable, failure)); setLoading(false);
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => { controller.abort(); };
   }, [artifact, jobId, runId, client, active, selection.refresh, producerSchemaVersion]);
@@ -146,18 +161,41 @@ function CaseReader({ artifact, jobId, runId, basePath, producerSchemaVersion = 
   const detail = selected === null ? undefined : data?.cases[selected];
   const partial = data && 'failure' in data ? data : null;
   const preparation = data && 'preparation' in data ? data : null;
-  /** Filtering, paging and inspecting push history; a mismatched saved selection is replaced instead. */
-  const choose = (next: Omit<ExplorationCaseLocation, 'artifactSha256'>) => {
-    selection.select({ cases: { artifactSha256: artifact.sha256, ...next } }, { replace: view.mismatch });
+  /**
+   * Filtering and paging push history. Inspecting another case on the same page and filter replaces the entry, so a
+   * run of inspections takes one Back. A mismatched saved selection is replaced instead of kept as a Back destination.
+   */
+  const choose = (next: Omit<ExplorationCaseLocation, 'artifactSha256'>, inspect = false) => {
+    selection.select({ cases: { artifactSha256: artifact.sha256, ...next } }, { replace: view.mismatch || inspect });
   };
-  return <section aria-labelledby="retained-cases-title" class="retained-cases">
-    <h3 id="retained-cases-title">{copy.title}</h3>
+  const heading = useRef<HTMLHeadingElement>(null);
+  const sourceControl = useRef<HTMLSelectElement>(null);
+  const previousControl = useRef<HTMLButtonElement>(null);
+  const nextControl = useRef<HTMLButtonElement>(null);
+  // Back or Forward that removes the focused control lands on the control that leads back to the entry just left.
+  useTraversalFocus(section, selection.search, (from, to) => {
+    const enabled = (control: HTMLButtonElement | HTMLSelectElement | null) => control && !control.disabled ? control : null;
+    if (!active) return readControl.current;
+    const pressed = section.current?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]');
+    if (pressed) return pressed;
+    const position = (search: string) => { try { return explorationLocation(search)?.cases ?? null; } catch { return null; } };
+    const before = position(from), after = position(to);
+    if (before && after && before.page !== after.page) {
+      const toward = before.page > after.page ? nextControl.current : previousControl.current;
+      const away = before.page > after.page ? previousControl.current : nextControl.current;
+      return enabled(toward) ?? enabled(away) ?? heading.current;
+    }
+    if (before && after && before.source !== after.source) return sourceControl.current;
+    return heading.current;
+  }, !active || (!loading && (data !== undefined || error !== '')));
+  return <section aria-labelledby="retained-cases-title" class="retained-cases" ref={section}>
+    <h3 id="retained-cases-title" ref={heading} tabIndex={-1}>{copy.title}</h3>
     <p>{copy.scope}</p>
     {producerSchemaVersion === 1 ? <p>{copy.partialFormat}</p> : producerSchemaVersion === 2 ? <p>{copy.versionedOutcomes}</p> : <p>{copy.outcomesUnreported}</p>}
     {stale && <p role="alert">{message(copy.staleSaved, { digest: <code>{saved.artifactSha256}</code> })}</p>}
     {selection.tooLong && <p role="alert">{copy.addressTooLong}</p>}
     {/* Reading or refreshing opens all cases from the first page; refreshing, or replacing a stale selection, keeps the entry. */}
-    <button type="button" disabled={active && loading} onClick={() => {
+    <button type="button" ref={readControl} disabled={active && loading} onClick={() => {
       setReadClient(client);
       selection.select({ cases: { artifactSha256: artifact.sha256, source: null, page: 1, selected: null } },
         { replace: active || stale, reread: true });
@@ -187,12 +225,13 @@ function CaseReader({ artifact, jobId, runId, basePath, producerSchemaVersion = 
         <p role="status">{message(copy.retainedInputsOmitted, { count: data.retainedInputsOmitted })}</p>}
       {partial?.detailsOmitted || preparation?.detailsOmitted ? <>
         <p role="status">{preparation ? copy.preparationDetailsOmitted : copy.detailsOmitted}</p>
+        {view.mismatch && <p role="alert">{copy.mismatchedOmitted}</p>}
         <a href={artifact.contentHref} download="exploration.json">{preparation ? copy.downloadPreparation : copy.downloadPartial}</a>
       </> : <>
       <p>{preparation ? message(copy.preparationInputCount, { total: data.cases.length })
         : message(copy.observationCount, { count: data.observationCount, total: data.cases.length })}</p>
       {view.mismatch && <p role="alert">{copy.mismatchedSaved}</p>}
-      <label>{copy.filter} <select value={view.sourceIndex === null ? '' : String(view.sourceIndex)} onChange={event => {
+      <label>{copy.filter} <select ref={sourceControl} value={view.sourceIndex === null ? '' : String(view.sourceIndex)} onChange={event => {
         const value = event.currentTarget.value, index = Number(value);
         choose({ source: value === '' || data.sources[index] === undefined ? null : index, page: 1, selected: null });
       }}>
@@ -208,12 +247,12 @@ function CaseReader({ artifact, jobId, runId, basePath, producerSchemaVersion = 
               <td>{value.observation ? message(copy.exitCode, { value: value.observation.exitCode })
                 : failureCase(value)?.outcome === 'failed' && partial ? copy.failureReasons[partial.failure.code]
                   : preparation ? copy.preparationUnobserved : partial ? copy.unobserved : copy.notRecorded}</td>
-              <td><button type="button" aria-pressed={selected === index} onClick={() => { choose({ source: view.sourceIndex, page: page + 1, selected: index }); }}>{message(copy.inspectCase, { id: caseName(value) })}</button></td>
+              <td><button type="button" aria-pressed={selected === index} onClick={() => { choose({ source: view.sourceIndex, page: page + 1, selected: index }, true); }}>{message(copy.inspectCase, { id: caseName(value) })}</button></td>
             </tr>)}</tbody></table>
         </div>
         <nav aria-label={copy.pagination}>
-          <button type="button" disabled={page === 0} onClick={() => { choose({ source: view.sourceIndex, page, selected: null }); }}>{copy.previous}</button>
-          <button type="button" disabled={(page + 1) * CASE_PAGE_SIZE >= filtered.length} onClick={() => { choose({ source: view.sourceIndex, page: page + 2, selected: null }); }}>{copy.next}</button>
+          <button type="button" ref={previousControl} disabled={page === 0} onClick={() => { choose({ source: view.sourceIndex, page, selected: null }); }}>{copy.previous}</button>
+          <button type="button" ref={nextControl} disabled={(page + 1) * CASE_PAGE_SIZE >= filtered.length} onClick={() => { choose({ source: view.sourceIndex, page: page + 2, selected: null }); }}>{copy.next}</button>
         </nav>
       </>}
       {detail && <CaseDetail value={detail} artifact={artifact} jobId={jobId} runId={runId} partial={partial} />}

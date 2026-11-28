@@ -315,6 +315,7 @@ export const explorationCasesCopy = {
   read: 'Read retained case details', refresh: 'Refresh retained case details', loading: 'Reading retained case details…',
   staleSaved: 'The case selection saved in this address belongs to another exploration artifact, SHA-256 {digest}. The current report names different bytes, so those cases are not shown. Read the retained case details to inspect the current artifact.',
   mismatchedSaved: 'The case filter, page or selection saved in this address does not exist in this artifact. All retained cases are shown from the first page.',
+  mismatchedOmitted: 'The case filter, page or selection saved in this address cannot be shown because this record’s case details were omitted.',
   addressTooLong: 'The address is too long to also save the case selection. Clear other selections saved in the address, then try again.',
   unavailable: 'Case details are unavailable or exceed this viewer’s format or limits. Refresh the report or download its observed JSON.',
   filter: 'Filter reported source', allSources: 'All reported sources',
