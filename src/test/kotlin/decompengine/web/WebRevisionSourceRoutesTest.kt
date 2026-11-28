@@ -191,6 +191,53 @@ class WebRevisionSourceRoutesTest {
         assertTrue(String(foreign.body()).contains("SOURCE_FILE_NOT_FOUND"))
     }
 
+    @Test fun `directory pages are ordered paged and bound to one revision and its recorded snapshot`() = withFixture { fixture ->
+        fun page(path: String) = data(get(fixture, path, includeManifest = true), "revisionDirectory")
+        fun entries(page: JsonObject) = page.getValue("items").jsonArray.map { it.jsonObject }
+        fun label(entry: JsonObject) = entry.getValue("displayName").jsonPrimitive.content
+        fun directoryId(entry: JsonObject) = entry.getValue("directoryId").jsonPrimitive.content
+        val first = fixture.revision(fixture.first)
+        val root = page("$first/source-directories/root?limit=200")
+        val children = entries(root)
+        val kinds = children.map { it.getValue("kind").jsonPrimitive.content }
+        assertTrue("directory" in kinds && "file" in kinds, kinds.toString())
+        assertEquals(kinds.sortedBy { if (it == "directory") 0 else 1 }, kinds)
+        for (kind in listOf("directory", "file")) {
+            val labels = children.filter { it.getValue("kind").jsonPrimitive.content == kind }.map(::label)
+            assertEquals(labels.sorted(), labels) // Kotlin String order is UTF-16 code-unit order, as the client checks.
+        }
+        assertEquals(children.size, root.getValue("totalChildren").jsonPrimitive.int)
+        // One-entry pages concatenate to exactly the same ordered children, each carrying the remaining continuation.
+        val paged = mutableListOf<JsonObject>(); var cursor: String? = null
+        do {
+            val next = page("$first/source-directories/root?limit=1" + (cursor?.let { "&cursor=$it" } ?: ""))
+            assertEquals(children.size, next.getValue("totalChildren").jsonPrimitive.int)
+            paged += entries(next)
+            cursor = next.getValue("page").jsonObject.getValue("nextCursor").jsonPrimitive.contentOrNull
+        } while (cursor != null)
+        assertEquals(children, paged)
+        // A directory selector names one revision: the later candidate records the same path under another identity.
+        val directory = children.first { it.getValue("kind").jsonPrimitive.content == "directory" }
+        val second = fixture.revision(fixture.second)
+        val counterpart = entries(page("$second/source-directories/root?limit=200")).single { label(it) == label(directory) }
+        assertNotEquals(directoryId(directory), directoryId(counterpart))
+        val foreign = get(fixture, "$second/source-directories/${directoryId(directory)}", includeManifest = true)
+        assertEquals(404, foreign.statusCode())
+        assertTrue(String(foreign.body()).contains("SOURCE_DIRECTORY_NOT_FOUND"))
+        val own = page("$first/source-directories/${directoryId(directory)}")
+        assertEquals("root", own.getValue("parentDirectoryId").jsonPrimitive.content)
+        assertEquals(fixture.first.revisionId, own.getValue("binding").jsonObject.getValue("revisionId").jsonPrimitive.content)
+        // An unregistered revision and a missing recorded snapshot are explicit refusals, never an empty tree.
+        val unknown = get(fixture, "${fixture.api}/runs/${fixture.first.runId}/revisions/revision_unknown/source-directories/root")
+        assertEquals(404, unknown.statusCode())
+        assertTrue(String(unknown.body()).contains("REVISION_NOT_FOUND"))
+        Files.delete(fixture.first.tree.resolve("source_tree_manifest.json"))
+        val missing = get(fixture, "$first/source-directories/root", includeManifest = true)
+        assertEquals(503, missing.statusCode(), String(missing.body()))
+        assertTrue(String(missing.body()).contains("SOURCE_REVISION_UNAVAILABLE"))
+        assertEquals(200, get(fixture, "$second/source-directories/root", includeManifest = true).statusCode())
+    }
+
     @Test fun `manifest-only reports and notes are browsable through the real reader with digest checks`() = withFixture { fixture ->
         val files = flat(fixture, fixture.first)
         val recorded = files.filter { it.getValue("commitment").jsonPrimitive.content == "manifest-digest" }
