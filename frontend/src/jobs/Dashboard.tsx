@@ -361,7 +361,7 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
     </form>
     {validationError && <p id="job-filter-error" role="alert" class="notice notice-error">{validationError.message}</p>}
     {!selection.valid && <p role="alert">{copy.theSavedFiltersAreInvalidResetFiltersToLoadJobs}</p>}
-    {pageNotice && <p role="status">{pageNotice}</p>}
+    {pageNotice ? <p role="status">{pageNotice}</p> : null}
     {phase === 'ready' && data && !snapshotPage && <p>{copy.snapshotHistoryUnavailable}</p>}
     {error ? <p ref={errorNotice} role="alert" tabIndex={-1} class="notice notice-error">{error}{retainedNotice}</p> : null}
     {/* Absent notices render null, not '', so Preact keeps the following nodes (and focus) in place. An empty

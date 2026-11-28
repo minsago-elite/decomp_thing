@@ -10,6 +10,7 @@ import { ApiClientError } from '../src/api/errors';
 import { App } from '../src/app/App';
 import { createBrowserSession } from '../src/session/session';
 import { notifyLibraryChanged } from '../src/jobs/libraryNotify';
+import { blurBeforeRemoval } from './blur-before-removal';
 
 const transport = vi.hoisted(() => ({ get: vi.fn<(kind: string, path: string, options: { signal: AbortSignal }) => Promise<unknown>>() }));
 vi.mock('../src/api/client', async load => ({ ...await load<typeof ClientModule>(), createApiClient: () => transport }));
@@ -480,6 +481,8 @@ it.each([
   ['Retry this page', 'run_latest', true], ['Retry this page', 'run_other', false],
   ['Refresh history', 'run_latest', true], ['Refresh history', 'run_other', false],
 ] as const)('settles a delayed %s after its page commits (returned %s; focused attempt survives: %s)', async (control, returned, survives) => {
+  // R3-J1: Chromium blurs a focused node while removing it, before it disconnects.
+  const restoreRemoval = blurBeforeRemoval();
   const auth = await session();
   let finish: (response: unknown) => void = () => undefined;
   transport.get.mockResolvedValueOnce(historyPage('run_latest', null));
@@ -504,13 +507,15 @@ it.each([
     await screen.findByRole('link', { name: `reconstruct: ${returned}` });
     expect(link.isConnected).toBe(survives);
     expect(document.activeElement).toBe(survives ? link : screen.getByRole('heading', { name: 'Recorded attempts' }));
-  } finally { auth.dispose(); }
+  } finally { restoreRemoval(); auth.dispose(); }
 });
 
 it.each([
   ['an expired cursor', new ApiClientError('http_error', { status: 410, serverCode: 'CURSOR_EXPIRED' })],
   ['denied access', new ApiClientError('http_error', { status: 403 })],
 ])('hands focus to the heading when a refresh failure with %s removes the focused attempt', async (_label, failure) => {
+  // R3-J1: Chromium blurs a focused node while removing it, before it disconnects.
+  const restoreRemoval = blurBeforeRemoval();
   const auth = await session();
   let fail: (reason: unknown) => void = () => undefined;
   transport.get.mockResolvedValueOnce(historyPage('run_latest', null)).mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
@@ -526,7 +531,7 @@ it.each([
     await screen.findByRole('alert');
     expect(link.isConnected).toBe(false);
     expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Recorded attempts' }));
-  } finally { auth.dispose(); }
+  } finally { restoreRemoval(); auth.dispose(); }
 });
 
 it('keeps the focused history heading node through a failed refresh that retains the page', async () => {
@@ -550,6 +555,8 @@ it('keeps the focused history heading node through a failed refresh that retains
 });
 
 it('hands focus to the heading when another tab\'s change removes the focused attempt', async () => {
+  // R3-J1: Chromium blurs a focused node while removing it, before it disconnects.
+  const restoreRemoval = blurBeforeRemoval();
   const auth = await session();
   transport.get.mockResolvedValueOnce(historyPage('run_latest', null)).mockResolvedValueOnce(historyPage('run_other', null));
   history.replaceState(null, '', `/nested/jobs/${sample.jobId}/runs`);
@@ -561,7 +568,7 @@ it('hands focus to the heading when another tab\'s change removes the focused at
     await screen.findByRole('link', { name: 'reconstruct: run_other' });
     expect(link.isConnected).toBe(false);
     expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Recorded attempts' }));
-  } finally { auth.dispose(); }
+  } finally { restoreRemoval(); auth.dispose(); }
 });
 
 it('retries a failed history continuation without resetting its cursor or showing another page', async () => {

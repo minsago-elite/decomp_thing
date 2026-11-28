@@ -11,17 +11,31 @@ const PAGE = Symbol('page');
 type Pending = {
   trigger: Element | null;
   background: boolean;
-  // What the reader holds while the read is outstanding: the last element they focused, kept when the page itself
-  // disabled or removed it, and null once they deliberately moved focus to the document.
+  // What the reader holds while the read is outstanding: the last element they focused (PAGE when the read began
+  // without one, null when a background read began on the document).
   held: Element | typeof PAGE | null;
+  // How `held` lost focus, if it did. 'page' when the page disabled it (Chromium then blurs it). 'blurred' is only a
+  // candidate: Chromium also fires focusout while removing a focused node that is still connected, so whether the reader
+  // left or the update displaced them is decided after the commit, from whether the element is still in the document.
+  blur: 'none' | 'page' | 'blurred';
 };
+
+/** Who holds focus once the settling update has committed: the page, the reader's displaced element, or the reader. */
+function holder(state: Pending): 'page' | 'displaced' | 'reader' {
+  const { held } = state;
+  if (held === PAGE) return 'page';
+  if (!(held instanceof Element)) return 'reader';
+  if (!held.isConnected) return 'displaced';
+  return state.blur === 'blurred' ? 'reader' : 'page';
+}
 
 /**
  * A pending focus move for a read that replaces or refuses the displayed content (#527).
  *
  * `settle` runs after the settling render has committed and decides from what that update displaced:
- * - focus that is lost moves to the destination unless the reader deliberately left it on the document;
- *   that covers a focused row the new page removed and a control the read disabled (Chrome blurs it);
+ * - focus that is lost moves to the destination unless the reader deliberately left it on the document (their element
+ *   lost focus yet is still connected); that covers a focused row the new page removed, even though Chromium reports
+ *   that removal as an ordinary focusout first, and a control the read disabled (Chromium blurs it);
  * - focus on a usable element stays, except on the control that started the read (jsdom keeps focus on a
  *   disabled control) or where an earlier handoff put it; a background read never takes usable focus.
  */
@@ -30,13 +44,13 @@ export function useFocusHandoff() {
   const placed = useRef<Element | null>(null);
   const handoff = useMemo(() => {
     const focusIn = (event: FocusEvent) => {
-      if (pending.current && event.target instanceof Element) pending.current.held = event.target;
+      if (pending.current && event.target instanceof Element) { pending.current.held = event.target; pending.current.blur = 'none'; }
     };
     const focusOut = (event: FocusEvent) => {
       const target = event.target;
       if (!pending.current || !(target instanceof Element) || target !== pending.current.held) return;
-      // The page disabling or removing the focused element is not the reader leaving it.
-      if (target.isConnected && !target.matches(':disabled')) pending.current.held = null;
+      // Keep the element: disabling it is the page's doing; anything else is resolved after the commit.
+      pending.current.blur = target.matches(':disabled') ? 'page' : 'blurred';
     };
     const watch = (next: Pending | null) => {
       if (pending.current === null && next !== null) {
@@ -53,9 +67,10 @@ export function useFocusHandoff() {
       return element && element !== document.body ? element : null;
     };
     return {
-      begin(trigger: Element | null) { watch({ trigger, background: false, held: active() ?? PAGE }); },
-      // A background read never downgrades a pending read the reader started (Chromium may already have blurred its trigger).
-      beginBackground() { if (!pending.current || pending.current.background) watch({ trigger: null, background: true, held: active() }); },
+      begin(trigger: Element | null) { watch({ trigger, background: false, held: active() ?? PAGE, blur: 'none' }); },
+      // A background read joins any pending handoff instead of replacing it: the reader's read keeps its trigger, and an
+      // earlier read keeps the element it made Chromium disable and blur.
+      beginBackground() { if (!pending.current) watch({ trigger: null, background: true, held: active(), blur: 'none' }); },
       cancel() { watch(null); },
       isPending() { return pending.current !== null; },
       /**
@@ -67,9 +82,9 @@ export function useFocusHandoff() {
         watch(null);
         if (!state || !destination) return false;
         const focused = document.activeElement;
-        const displaced = state.held instanceof Element && !state.held.isConnected;
-        const move = onlyDisplaced ? displaced && focusIsLost(focused)
-          : focusIsLost(focused) ? state.held !== null
+        const owner = holder(state);
+        const move = onlyDisplaced ? owner === 'displaced' && focusIsLost(focused)
+          : focusIsLost(focused) ? owner !== 'reader'
           : !state.background && focused !== null
             && (focused === state.trigger || focused === placed.current);
         if (move) { destination.focus(); placed.current = destination; }

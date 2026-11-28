@@ -4,7 +4,8 @@ import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertRetainedObservation, countRequestsForPath, hasSuccessfulResponseAfter, requireVisibleTarget, staleNoticeExpression,
-  STALE_COPY, KEYBOARD_CASES, pressEnter, focusButtonExpression } from './packaged-browser-stale-context.mjs';
+  STALE_COPY, KEYBOARD_CASES, pressEnter, focusButtonExpression, dropAttemptFromHistory, fulfilledHeaders, blankPointExpression }
+  from './packaged-browser-stale-context.mjs';
 import { seedHistory } from './packaged-browser-history.mjs';
 
 const retained = { identityMarker: 'fixture', focusedTarget: true, selectionLength: 12, scrollY: 160, targetTop: 240, targetVisible: true,
@@ -105,4 +106,25 @@ test('activates keyboard cases with a real Enter key on controls the read disabl
   const document = { activeElement: null, querySelectorAll: () => [{ textContent: 'Other', focus() {} }, button] };
   assert.equal(new Function('document', `return ${focusButtonExpression('Refresh jobs')};`)(document), true);
   assert.equal(new Function('document', `return ${focusButtonExpression('Missing')};`)(document), false);
+});
+
+test('drops exactly the focused attempt from a held history response', () => {
+  const body = JSON.stringify({ apiVersion: 1, requestId: 'r', data: { jobId: 'j', items: [{ runId: 'run_a' }, { runId: 'run_b' }], page: { limit: 50 } } });
+  const next = JSON.parse(dropAttemptFromHistory(body, 'run_a'));
+  assert.deepEqual(next.data.items, [{ runId: 'run_b' }]);
+  assert.deepEqual(next.data.page, { limit: 50 });
+  assert.equal(next.requestId, 'r');
+  assert.throws(() => dropAttemptFromHistory(body, 'run_missing'), /did not contain run_missing/);
+});
+
+test('fulfils a modified body without the original length or encoding headers', () => {
+  assert.deepEqual(fulfilledHeaders([{ name: 'Content-Type', value: 'application/json' }, { name: 'Content-Length', value: '9' },
+    { name: 'content-encoding', value: 'gzip' }, { name: 'X-Request-ID', value: 'r' }]),
+  [{ name: 'Content-Type', value: 'application/json' }, { name: 'X-Request-ID', value: 'r' }]);
+});
+
+test('finds a blank click point on a visible non-focusable heading', () => {
+  const document = { querySelector: () => ({ getBoundingClientRect: () => ({ left: 10, top: 20, width: 200, height: 30 }) }) };
+  assert.deepEqual(new Function('document', `return ${blankPointExpression('h1')};`)(document), { x: 50, y: 35 });
+  assert.equal(new Function('document', `return ${blankPointExpression('h1')};`)({ querySelector: () => null }), null);
 });

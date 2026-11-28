@@ -10,6 +10,7 @@ import { createBrowserSession } from '../src/session/session';
 import { Dashboard } from '../src/jobs/Dashboard';
 import { notifyLibraryChanged } from '../src/jobs/libraryNotify';
 import { DEFAULT_FILTERS, jobFilters, filterSearch } from '../src/jobs/query';
+import { blurBeforeRemoval } from './blur-before-removal';
 
 const transport = vi.hoisted(() => ({ get: vi.fn<(kind: string, path: string, settings: { signal: AbortSignal }) => Promise<unknown>>() }));
 vi.mock('../src/api/client', async importOriginal => ({ ...await importOriginal<typeof ClientModule>(), createApiClient: () => transport }));
@@ -93,35 +94,43 @@ it.each([
 });
 
 it.each(['Refresh jobs', 'another tab'] as const)('moves focus to the results heading when a refresh started from %s removes the focused row', async source => {
-  transport.get.mockResolvedValueOnce(page([job(1)])).mockResolvedValueOnce(page([job(2)]));
-  render(<Dashboard basePath="" />);
-  const row = await screen.findByRole('link', { name: 'program-1.elf' });
-  row.focus();
-  // O-J1: a reload must not leave focus on <body> after the reader's row disappears from the new snapshot.
-  if (source === 'Refresh jobs') fireEvent.click(screen.getByRole('button', { name: 'Refresh jobs' }));
-  else await act(async () => { notifyLibraryChanged(''); await Promise.resolve(); });
-  expect(await screen.findByText('program-2.elf')).toBeTruthy();
-  expect(row.isConnected).toBe(false);
-  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Job results' })));
-  // The persistent status region announces the newly loaded page.
-  expect(screen.getAllByRole('status').some(status => status.textContent === '1 jobs on this page. No total count is available.')).toBe(true);
+  // R3-J1: Chromium blurs a focused node while removing it, before it disconnects.
+  const restoreRemoval = blurBeforeRemoval();
+  try {
+    transport.get.mockResolvedValueOnce(page([job(1)])).mockResolvedValueOnce(page([job(2)]));
+    render(<Dashboard basePath="" />);
+    const row = await screen.findByRole('link', { name: 'program-1.elf' });
+    row.focus();
+    // O-J1: a reload must not leave focus on <body> after the reader's row disappears from the new snapshot.
+    if (source === 'Refresh jobs') fireEvent.click(screen.getByRole('button', { name: 'Refresh jobs' }));
+    else await act(async () => { notifyLibraryChanged(''); await Promise.resolve(); });
+    expect(await screen.findByText('program-2.elf')).toBeTruthy();
+    expect(row.isConnected).toBe(false);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Job results' })));
+    // The persistent status region announces the newly loaded page.
+    expect(screen.getAllByRole('status').some(status => status.textContent === '1 jobs on this page. No total count is available.')).toBe(true);
+  } finally { restoreRemoval(); }
 });
 
 it('hands focus to the heading when a peer reload removes a row the reader focused only while it was pending', async () => {
-  let finish: (response: unknown) => void = () => undefined;
-  transport.get.mockResolvedValueOnce(page([job(1)])).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
-  render(<Dashboard basePath="" />);
-  const row = await screen.findByRole('link', { name: 'program-1.elf' });
-  (document.activeElement as HTMLElement | null)?.blur();
-  expect(document.activeElement).toBe(document.body);
-  await act(async () => { notifyLibraryChanged(''); await Promise.resolve(); });
-  await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(2));
-  // A2-J2 case 1: the reload began with focus on the document; the reader then tabs to a job the new page drops.
-  row.focus();
-  await act(async () => { finish(page([job(2)])); await Promise.resolve(); });
-  expect(await screen.findByText('program-2.elf')).toBeTruthy();
-  expect(row.isConnected).toBe(false);
-  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Job results' })));
+  // R3-J1: Chromium blurs a focused node while removing it, before it disconnects.
+  const restoreRemoval = blurBeforeRemoval();
+  try {
+    let finish: (response: unknown) => void = () => undefined;
+    transport.get.mockResolvedValueOnce(page([job(1)])).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    render(<Dashboard basePath="" />);
+    const row = await screen.findByRole('link', { name: 'program-1.elf' });
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { notifyLibraryChanged(''); await Promise.resolve(); });
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(2));
+    // A2-J2 case 1: the reload began with focus on the document; the reader then tabs to a job the new page drops.
+    row.focus();
+    await act(async () => { finish(page([job(2)])); await Promise.resolve(); });
+    expect(await screen.findByText('program-2.elf')).toBeTruthy();
+    expect(row.isConnected).toBe(false);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Job results' })));
+  } finally { restoreRemoval(); }
 });
 
 it('leaves focus on the document when the reader clicked away during a peer reload whose rows all survive', async () => {
@@ -161,6 +170,30 @@ it('keeps a pending Refresh jobs handoff when another tab\'s change arrives afte
     // The peer change restarts the outstanding read.
     await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(3));
     await act(async () => { finish(page([job(2)])); await Promise.resolve(); });
+    expect(await screen.findByText('program-2.elf')).toBeTruthy();
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Job results' })));
+  } finally { Reflect.deleteProperty(document, 'activeElement'); }
+});
+
+it('keeps the control an earlier peer reload disabled when a second peer reload overlaps it', async () => {
+  const pending: ((response: unknown) => void)[] = [];
+  transport.get.mockResolvedValueOnce(page([job(1)])).mockImplementation(() => new Promise(resolve => { pending.push(resolve); }));
+  render(<Dashboard basePath="" />);
+  await screen.findByText('program-1.elf');
+  const pause = screen.getByRole<HTMLButtonElement>('button', { name: 'Pause live updates' });
+  pause.focus();
+  await act(async () => { notifyLibraryChanged(''); await Promise.resolve(); });
+  await waitFor(() => expect(pause.disabled).toBe(true));
+  const actual = Object.getOwnPropertyDescriptor(Document.prototype, 'activeElement')!;
+  // Chromium blurs the control the first read disabled; jsdom does not, so reproduce that state.
+  Object.defineProperty(document, 'activeElement', { configurable: true,
+    get(this: Document) { const focused = actual.get!.call(this) as Element | null; return focused === pause ? this.body : focused; } });
+  try {
+    pause.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+    // Gemini round 3: the overlapping background reload must not replace the displaced control with the document.
+    await act(async () => { notifyLibraryChanged(''); await Promise.resolve(); });
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(3));
+    await act(async () => { pending.at(-1)!(page([job(2)])); await Promise.resolve(); });
     expect(await screen.findByText('program-2.elf')).toBeTruthy();
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Job results' })));
   } finally { Reflect.deleteProperty(document, 'activeElement'); }

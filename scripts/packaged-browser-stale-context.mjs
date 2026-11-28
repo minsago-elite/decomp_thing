@@ -76,12 +76,49 @@ export async function requireVisibleTarget(tab, cdp, ready, label) {
   await ready(tab, `document.visibilityState === 'visible'`, label);
 }
 
+/** The history response with one attempt removed, as the next page of a delayed refresh would return it. */
+export function dropAttemptFromHistory(bodyText, runId) {
+  const envelope = JSON.parse(bodyText);
+  const items = envelope?.data?.items;
+  assert.ok(Array.isArray(items), 'history response has no attempt list');
+  const kept = items.filter(item => item.runId !== runId);
+  assert.equal(kept.length, items.length - 1, `history response did not contain ${runId}`);
+  return JSON.stringify({ ...envelope, data: { ...envelope.data, items: kept } });
+}
+
+/** Response headers for a fulfilled body: length and encoding describe the original bytes, so they are dropped. */
+export function fulfilledHeaders(headers = []) {
+  return headers.filter(({ name }) => !['content-length', 'content-encoding'].includes(name.toLowerCase()));
+}
+
+/** A point on a non-focusable heading: a real click there moves focus to the document. */
+export function blankPointExpression(selector) {
+  return `(() => { const rect = document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect();
+    return rect && rect.width > 0 ? { x: Math.round(rect.left + Math.min(rect.width / 2, 40)), y: Math.round(rect.top + rect.height / 2) } : null; })()`;
+}
+
 export async function qualifyStaleContext({ fixture, tab, cdp, evaluate, ready, waitFor, browserOrigin, capture }) {
   let armedPath = null;
   let failedPath = null;
   let resolveFailure = null;
+  // A held history response (R3-J1): paused at the Response stage until the reader has moved focus, then fulfilled
+  // unchanged or with one attempt removed.
+  let heldPath = null;
+  let resolveHeld = null;
+  async function release(event, dropRunId) {
+    const { body, base64Encoded } = await cdp.call('Fetch.getResponseBody', { requestId: event.requestId }, tab.sessionId);
+    const text = base64Encoded ? Buffer.from(body, 'base64').toString('utf8') : body;
+    const next = dropRunId ? dropAttemptFromHistory(text, dropRunId) : text;
+    await cdp.call('Fetch.fulfillRequest', { requestId: event.requestId, responseCode: event.responseStatusCode,
+      responseHeaders: fulfilledHeaders(event.responseHeaders), body: Buffer.from(next, 'utf8').toString('base64') }, tab.sessionId);
+  }
   cdp.on('Fetch.requestPaused', async event => {
     const path = new URL(event.request.url).pathname;
+    if (event.responseStatusCode !== undefined || event.responseErrorReason !== undefined) {
+      if (heldPath && path === heldPath && event.request.method === 'GET') { heldPath = null; resolveHeld?.(event); return; }
+      await release(event, null);
+      return;
+    }
     if (armedPath && path === armedPath && event.request.method === 'GET') {
       armedPath = null;
       failedPath = path;
@@ -231,6 +268,70 @@ export async function qualifyStaleContext({ fixture, tab, cdp, evaluate, ready, 
     keyboard[keyCase.name] = { control: keyCase.control, failedFocusUsable: true, recoveredFocusUsable: true };
   }
   records.keyboard = keyboard;
+
+  // R3-J1: Chromium reports a focused row's removal as a focusout while the row is still connected. A delayed refresh
+  // that drops the focused attempt must hand focus to the history heading; a reader who clicked away must keep the document.
+  const historyPath = `/nested/api/v1/jobs/${fixture.jobId}/runs`;
+  const historyRoute = `/nested/jobs/${fixture.jobId}/runs`;
+  const firstAttempt = 'ul[aria-label="Recorded attempts"] li a';
+  await cdp.call('Fetch.enable', { patterns: [{ urlPattern: `${browserOrigin}/nested/api/v1/*`, requestStage: 'Request' },
+    { urlPattern: `${browserOrigin}${historyPath}*`, requestStage: 'Response' }] }, tab.sessionId);
+  const holdHistory = () => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { heldPath = null; reject(new Error('held history response was not observed')); }, 10000);
+    heldPath = historyPath;
+    resolveHeld = event => { clearTimeout(timer); resolveHeld = null; resolve(event); };
+  });
+  const historyFocus = {};
+
+  // Removal: real Enter on Refresh history, the reader moves to the newest attempt while the response is held, and
+  // the returned page no longer contains it.
+  await cdp.call('Page.navigate', { url: browserOrigin + historyRoute }, tab.sessionId);
+  await requireVisibleTarget(tab, cdp, ready, 'history removal fixture');
+  await ready(tab, `document.querySelector(${JSON.stringify(firstAttempt)})`, 'history removal rows');
+  const removedHref = await evaluate(tab, `document.querySelector(${JSON.stringify(firstAttempt)}).getAttribute('href')`);
+  const removedRunId = removedHref.split('/').pop();
+  await ready(tab, focusButtonExpression('Refresh history'), 'history removal: Refresh history takes keyboard focus');
+  let held = holdHistory();
+  await pressEnter(cdp, tab);
+  let event = await held;
+  await ready(tab, `(() => { const link = document.querySelector(${JSON.stringify(`a[href="${removedHref}"]`)}); link?.focus();
+    return document.activeElement === link; })()`, 'history removal: the reader focuses the attempt during the read');
+  await release(event, removedRunId);
+  await ready(tab, `!document.querySelector(${JSON.stringify(`a[href="${removedHref}"]`)})
+    && document.activeElement?.tagName === 'H2' && document.activeElement.textContent === 'Recorded attempts'`,
+  'history removal: focus lands on Recorded attempts');
+  await capture(tab, 'stale-context-history-removed-attempt.png');
+  historyFocus.removedAttempt = { runId: removedRunId, focus: 'Recorded attempts' };
+
+  // Click-away: the reader holds an attempt, starts a refresh, then clicks blank space with the real mouse; every row
+  // survives, so focus stays on the document.
+  await cdp.call('Page.navigate', { url: browserOrigin + historyRoute }, tab.sessionId);
+  await requireVisibleTarget(tab, cdp, ready, 'history click-away fixture');
+  await ready(tab, `(() => { const link = document.querySelector(${JSON.stringify(firstAttempt)}); link?.focus();
+    return Boolean(link) && document.activeElement === link; })()`, 'history click-away: the reader focuses an attempt');
+  const keptHref = await evaluate(tab, `document.activeElement.getAttribute('href')`);
+  held = holdHistory();
+  await evaluate(tab, `(() => [...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Refresh history')?.click())()`);
+  event = await held;
+  const point = await evaluate(tab, blankPointExpression('section[aria-labelledby="history-title"] h1'));
+  assert.ok(point, 'history click-away: no blank point to click');
+  await cdp.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y }, tab.sessionId);
+  await cdp.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', clickCount: 1 }, tab.sessionId);
+  await cdp.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', clickCount: 1 }, tab.sessionId);
+  await ready(tab, 'document.activeElement === document.body', 'history click-away: the click leaves focus on the document');
+  const responsesBeforeRelease = tab.responses.length;
+  await release(event, null);
+  await waitFor(() => hasSuccessfulResponseAfter(tab.responses, responsesBeforeRelease, historyPath, browserOrigin),
+    'history click-away: the held refresh did not complete');
+  await ready(tab, `document.querySelector(${JSON.stringify(`a[href="${keptHref}"]`)}) && document.querySelector('ul[aria-label="Recorded attempts"] li')
+    && !document.body.innerText.includes('Refreshing attempt history')`, 'history click-away: rows rendered');
+  // Give a late handoff time to act before asserting it did not.
+  await new Promise(resolve => setTimeout(resolve, 500));
+  assert.equal(await evaluate(tab, 'document.activeElement === document.body'), true, 'history click-away: focus was taken from the document');
+  await capture(tab, 'stale-context-history-click-away.png');
+  historyFocus.clickAway = { focus: 'document' };
+  records.historyFocus = historyFocus;
+
   await cdp.call('Fetch.disable', {}, tab.sessionId);
   return records;
 }

@@ -505,3 +505,22 @@ it('returns focus to the Runtime check control after Chromium blurred it while d
     expect(document.activeElement).toBe(check);
   } finally { Reflect.deleteProperty(document, 'activeElement'); session.dispose(); }
 });
+
+it('leaves focus outside Runtime alone when a session check settles', async () => {
+  const data = runtimeFixture();
+  const gateway = { bootstrap: vi.fn().mockResolvedValueOnce(data).mockRejectedValueOnce(new ApiClientError('network_error')), exchange: vi.fn(), logout: vi.fn() };
+  const session = createBrowserSession(gateway, '/');
+  try {
+    await session.initialize({ kind: 'absent' });
+    render(<><header><button type="button">Header control</button></header>
+      <Runtime identity={{ applicationVersion: '0.1.0', uiBuildId: data.uiBuildId }} session={session} /></>);
+    const outside = screen.getByRole('button', { name: 'Header control' });
+    outside.focus();
+    // Gemini round 3: a check started while header focus is held, which the reader then leaves for the document.
+    const check = session.refresh();
+    outside.blur();
+    await act(async () => { await check; await Promise.resolve(); });
+    expect(screen.getByText('Previously reported runtime details may be outdated. Use Refresh runtime report to read current details.')).toBeTruthy();
+    expect(document.activeElement).toBe(document.body);
+  } finally { session.dispose(); }
+});
