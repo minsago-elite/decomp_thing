@@ -531,11 +531,12 @@ export function checkSemantics(document: ContractDocument, basePath = '/'): void
       if (summary && reportType === 'revision-validation') requireValue('result' in summary);
       if (acceptance === 'accepted') requireValue(summary !== null && 'result' in summary && summary.result === 'passed');
       // Unknown producer bytes may have an explicit unsupported adapter result, never an available summary.
+      // A version-two report that omits its `state` is incomplete: `partial` with no summary.
       const recognizedProducer = (reportType === 'exploration' && (producerSchemaVersion === null
         || (producerSchemaVersion === 1 && state === 'partial' && summary === null
           && document.data.authority === 'observations' && acceptance === 'not-evaluated'
           && document.data.acceptanceArtifactId === null)
-        || (producerSchemaVersion === 2 && state === 'available' && summary !== null
+        || (producerSchemaVersion === 2 && (state === 'available' ? summary !== null : state === 'partial' && summary === null)
           && document.data.authority === 'observations' && acceptance === 'not-evaluated'
           && document.data.acceptanceArtifactId === null)))
         || (reportType === 'revision-validation' && producerSchemaVersion === 2);
@@ -599,6 +600,19 @@ export function checkSemantics(document: ContractDocument, basePath = '/'): void
         seen.add(event.cursor); previous = sequence;
       }
       if (items.length) requireValue(nextCursor === items.at(-1)?.cursor);
+      break;
+    }
+    case 'gitStatus': {
+      const { headState, headRefName, headObjectId, entries } = document.data;
+      const expected = { attached: [true, true], unborn: [true, false], detached: [false, true] }[headState];
+      requireValue(expected[0] === (headRefName !== null) && expected[1] === (headObjectId !== null));
+      requireValue(new Set(entries.map((entry) => entry.fileId)).size === entries.length);
+      break;
+    }
+    case 'gitDiff': {
+      const { scope, commitObjectId, patch, files } = document.data;
+      requireValue((scope === 'commit') === (commitObjectId !== null));
+      if (patch) requireValue(files.some((file) => file.fileId === patch.fileId));
       break;
     }
     case 'gitWorkspace': {
