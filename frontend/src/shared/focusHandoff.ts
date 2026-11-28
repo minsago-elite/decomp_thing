@@ -1,40 +1,82 @@
-import { useMemo, useRef } from 'preact/hooks';
+import { useEffect, useMemo, useRef } from 'preact/hooks';
 
 /** Focus the reader can no longer use: nothing, the document, a removed node or a disabled control. */
 export function focusIsLost(active: Element | null = document.activeElement) {
   return !(active instanceof HTMLElement) || active === document.body || !active.isConnected || active.matches(':disabled');
 }
 
-type Pending = { trigger: Element | null; background: boolean; hadFocus: boolean };
+/** Focus the page owned when a read began without any focused element (a programmatic activation). */
+const PAGE = Symbol('page');
+
+type Pending = {
+  trigger: Element | null;
+  background: boolean;
+  // What the reader holds while the read is outstanding: the last element they focused, kept when the page itself
+  // disabled or removed it, and null once they deliberately moved focus to the document.
+  held: Element | typeof PAGE | null;
+};
 
 /**
  * A pending focus move for a read that replaces or refuses the displayed content (#527).
  *
- * When the read settles, focus moves to the destination only if the reader has not placed it elsewhere:
- * - a read the reader started moves focus when it is lost or still on the control that started the read
- *   (Chrome drops focus from a control the read disabled; jsdom keeps it there);
- * - a background read moves focus only when it took away focus the reader had.
- * Focus still where an earlier handoff put it counts as the page's, not the reader's.
- * Focus the reader moved to any other enabled, connected element stays where it is.
+ * `settle` runs after the settling render has committed and decides from what that update displaced:
+ * - focus that is lost moves to the destination unless the reader deliberately left it on the document;
+ *   that covers a focused row the new page removed and a control the read disabled (Chrome blurs it);
+ * - focus on a usable element stays, except on the control that started the read (jsdom keeps focus on a
+ *   disabled control) or where an earlier handoff put it; a background read never takes usable focus.
  */
 export function useFocusHandoff() {
   const pending = useRef<Pending | null>(null);
   const placed = useRef<Element | null>(null);
-  return useMemo(() => ({
-    begin(trigger: Element | null) { pending.current = { trigger, background: false, hadFocus: true }; },
-    beginBackground() { pending.current = { trigger: null, background: true, hadFocus: !focusIsLost() }; },
-    cancel() { pending.current = null; },
-    isPending() { return pending.current !== null; },
-    /** Ends the pending handoff; returns whether focus moved to `destination`. */
-    settle(destination: HTMLElement | null) {
-      const handoff = pending.current;
-      pending.current = null;
-      if (!handoff || !destination) return false;
-      const active = document.activeElement;
-      const move = focusIsLost(active) ? !handoff.background || handoff.hadFocus
-        : !handoff.background && active !== null && (active === handoff.trigger || active === placed.current);
-      if (move) { destination.focus(); placed.current = destination; }
-      return move;
-    },
-  }), []);
+  const handoff = useMemo(() => {
+    const focusIn = (event: FocusEvent) => {
+      if (pending.current && event.target instanceof Element) pending.current.held = event.target;
+    };
+    const focusOut = (event: FocusEvent) => {
+      const target = event.target;
+      if (!pending.current || !(target instanceof Element) || target !== pending.current.held) return;
+      // The page disabling or removing the focused element is not the reader leaving it.
+      if (target.isConnected && !target.matches(':disabled')) pending.current.held = null;
+    };
+    const watch = (next: Pending | null) => {
+      if (pending.current === null && next !== null) {
+        document.addEventListener('focusin', focusIn, true);
+        document.addEventListener('focusout', focusOut, true);
+      } else if (pending.current !== null && next === null) {
+        document.removeEventListener('focusin', focusIn, true);
+        document.removeEventListener('focusout', focusOut, true);
+      }
+      pending.current = next;
+    };
+    const active = () => {
+      const element = document.activeElement;
+      return element && element !== document.body ? element : null;
+    };
+    return {
+      begin(trigger: Element | null) { watch({ trigger, background: false, held: active() ?? PAGE }); },
+      // A background read never downgrades a pending read the reader started (Chromium may already have blurred its trigger).
+      beginBackground() { if (!pending.current || pending.current.background) watch({ trigger: null, background: true, held: active() }); },
+      cancel() { watch(null); },
+      isPending() { return pending.current !== null; },
+      /**
+       * Ends the pending handoff after the settling commit; returns whether focus moved to `destination`.
+       * `onlyDisplaced` moves focus only when the update removed the element the reader held.
+       */
+      settle(destination: HTMLElement | null, { onlyDisplaced = false }: { onlyDisplaced?: boolean } = {}) {
+        const state = pending.current;
+        watch(null);
+        if (!state || !destination) return false;
+        const focused = document.activeElement;
+        const displaced = state.held instanceof Element && !state.held.isConnected;
+        const move = onlyDisplaced ? displaced && focusIsLost(focused)
+          : focusIsLost(focused) ? state.held !== null
+          : !state.background && focused !== null
+            && (focused === state.trigger || focused === placed.current);
+        if (move) { destination.focus(); placed.current = destination; }
+        return move;
+      },
+    };
+  }, []);
+  useEffect(() => () => { handoff.cancel(); }, [handoff]);
+  return handoff;
 }

@@ -24,7 +24,12 @@ export default function Runtime({ identity, session = null, basePath = '/' }: { 
   const settledFrom = useRef<Element | null>(null);
   useLayoutEffect(() => {
     setState(session?.snapshot());
-    return session?.subscribe(next => { settledFrom.current = departingFocus(); setState(next); });
+    return session?.subscribe(next => {
+      // Only Runtime's own controls are restored; header or notice focus elsewhere belongs to those components.
+      const from = departingFocus();
+      settledFrom.current = from && route.current?.contains(from) ? from : null;
+      setState(next);
+    });
   }, [session, departingFocus]);
   useLayoutEffect(() => {
     const from = settledFrom.current; settledFrom.current = null;

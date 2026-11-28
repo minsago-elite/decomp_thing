@@ -9,6 +9,7 @@ import { stopOutcomeCopy } from '../src/copy/attemptOutcome';
 import { ApiClientError } from '../src/api/errors';
 import { App } from '../src/app/App';
 import { createBrowserSession } from '../src/session/session';
+import { notifyLibraryChanged } from '../src/jobs/libraryNotify';
 
 const transport = vi.hoisted(() => ({ get: vi.fn<(kind: string, path: string, options: { signal: AbortSignal }) => Promise<unknown>>() }));
 vi.mock('../src/api/client', async load => ({ ...await load<typeof ClientModule>(), createApiClient: () => transport }));
@@ -472,6 +473,94 @@ it('keeps focus on an attempt the reader moved to while a delayed history retry 
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Retry this page' })).toBeNull());
     expect(screen.getByRole('link', { name: 'reconstruct: run_latest' })).toBe(link);
     expect(document.activeElement).toBe(link);
+  } finally { auth.dispose(); }
+});
+
+it.each([
+  ['Retry this page', 'run_latest', true], ['Retry this page', 'run_other', false],
+  ['Refresh history', 'run_latest', true], ['Refresh history', 'run_other', false],
+] as const)('settles a delayed %s after its page commits (returned %s; focused attempt survives: %s)', async (control, returned, survives) => {
+  const auth = await session();
+  let finish: (response: unknown) => void = () => undefined;
+  transport.get.mockResolvedValueOnce(historyPage('run_latest', null));
+  if (control === 'Retry this page') transport.get.mockRejectedValueOnce(new ApiClientError('network_error'));
+  transport.get.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  history.replaceState(null, '', `/nested/jobs/${sample.jobId}/runs`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const link = await screen.findByRole('link', { name: 'reconstruct: run_latest' });
+    if (control === 'Retry this page') {
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh history' }));
+      await screen.findByRole('button', { name: 'Retry this page' });
+    }
+    const reads = transport.get.mock.calls.length;
+    const button = screen.getByRole('button', { name: control });
+    button.focus();
+    fireEvent.click(button);
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(reads + 1));
+    // A2-J1: the reader moves to an attempt while the read is outstanding.
+    link.focus();
+    await act(async () => { finish(historyPage(returned, null)); await Promise.resolve(); });
+    await screen.findByRole('link', { name: `reconstruct: ${returned}` });
+    expect(link.isConnected).toBe(survives);
+    expect(document.activeElement).toBe(survives ? link : screen.getByRole('heading', { name: 'Recorded attempts' }));
+  } finally { auth.dispose(); }
+});
+
+it.each([
+  ['an expired cursor', new ApiClientError('http_error', { status: 410, serverCode: 'CURSOR_EXPIRED' })],
+  ['denied access', new ApiClientError('http_error', { status: 403 })],
+])('hands focus to the heading when a refresh failure with %s removes the focused attempt', async (_label, failure) => {
+  const auth = await session();
+  let fail: (reason: unknown) => void = () => undefined;
+  transport.get.mockResolvedValueOnce(historyPage('run_latest', null)).mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+  history.replaceState(null, '', `/nested/jobs/${sample.jobId}/runs`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const link = await screen.findByRole('link', { name: 'reconstruct: run_latest' });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh history' }));
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(2));
+    link.focus();
+    // Gemini round 2: a failure that discards the retained page displaces the reader's attempt.
+    await act(async () => { fail(failure); await Promise.resolve(); });
+    await screen.findByRole('alert');
+    expect(link.isConnected).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Recorded attempts' }));
+  } finally { auth.dispose(); }
+});
+
+it('keeps the focused history heading node through a failed refresh that retains the page', async () => {
+  const auth = await session();
+  let fail: (reason: unknown) => void = () => undefined;
+  transport.get.mockResolvedValueOnce(historyPage('run_latest', null)).mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+  history.replaceState(null, '', `/nested/jobs/${sample.jobId}/runs`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByRole('link', { name: 'reconstruct: run_latest' });
+    const heading = screen.getByRole('heading', { name: 'Recorded attempts' });
+    heading.focus();
+    screen.getByRole<HTMLButtonElement>('button', { name: 'Refresh history' }).click();
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(2));
+    // G2-J2: the alert and stale notice must not make Preact remount the heading below them.
+    await act(async () => { fail(new ApiClientError('network_error')); await Promise.resolve(); });
+    expect(await screen.findByText('Previously loaded attempts may be outdated. Use Refresh history to read current details.')).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Recorded attempts' })).toBe(heading);
+    expect(document.activeElement).toBe(heading);
+  } finally { auth.dispose(); }
+});
+
+it('hands focus to the heading when another tab\'s change removes the focused attempt', async () => {
+  const auth = await session();
+  transport.get.mockResolvedValueOnce(historyPage('run_latest', null)).mockResolvedValueOnce(historyPage('run_other', null));
+  history.replaceState(null, '', `/nested/jobs/${sample.jobId}/runs`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const link = await screen.findByRole('link', { name: 'reconstruct: run_latest' });
+    link.focus();
+    await act(async () => { notifyLibraryChanged('/nested/'); await Promise.resolve(); });
+    await screen.findByRole('link', { name: 'reconstruct: run_other' });
+    expect(link.isConnected).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Recorded attempts' }));
   } finally { auth.dispose(); }
 });
 

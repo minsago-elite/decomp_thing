@@ -15,7 +15,7 @@ import { receive } from '../shared/receiptTime';
 import type { Received } from '../shared/receiptTime';
 import { MetadataReceipt, StaleMetadataNotice } from '../shared/MetadataReceipt';
 import { useFocusedPositionAnchor } from '../shared/focusAnchor';
-import { focusIsLost, useFocusHandoff } from '../shared/focusHandoff';
+import { useFocusHandoff } from '../shared/focusHandoff';
 import { canRetainMetadata, isDeletedJob, metadataFailureKind } from '../shared/retainMetadata';
 import { onLibraryChange } from '../jobs/libraryChannel';
 import { forgetAttemptCommandForDeletedJob } from '../jobs/attemptCommandRecovery';
@@ -48,7 +48,7 @@ function History({ jobId, basePath, session, onDeleted }: { jobId: string; baseP
   const focusHandoff = useFocusHandoff();
   const path = `${jobPath(basePath, jobId)}/runs`;
   // A deletion in another tab must clear this history instead of leaving its attempts on screen.
-  useEffect(() => onLibraryChange(basePath, () => setRefresh(value => value + 1)), [basePath]);
+  useEffect(() => onLibraryChange(basePath, () => { focusHandoff.beginBackground(); setRefresh(value => value + 1); }), [basePath, focusHandoff]);
   useEffect(() => {
     const controller = new AbortController();
     const current = () => !controller.signal.aborted && window.location.pathname === binding.pathname && window.location.search === binding.search;
@@ -66,14 +66,10 @@ function History({ jobId, basePath, session, onDeleted }: { jobId: string; baseP
         throw new ApiClientError('invalid_response');
       }
       setStored({ binding, data: receive(response.data), loading: false, error: '', retryable: false });
-      focusHandoff.settle(heading.current);
     }).catch((failure: unknown) => {
       if (!current()) return;
       // A confirmed deletion tombstone ends this routed history; the route shows only recovery (#512).
       if (isDeletedJob(failure)) { focusHandoff.cancel(); deletedHandler.current(failure); return; }
-      // A failed read leaves no pending move that a later success could use to take the reader's place; focus the read
-      // took away (a control it disabled) lands on the stable heading.
-      if (focusIsLost()) focusHandoff.settle(heading.current); else focusHandoff.cancel();
       const expired = failure instanceof ApiClientError && ['CURSOR_EXPIRED', 'INVALID_CURSOR'].includes(failure.serverCode ?? '');
       const kind = metadataFailureKind(failure);
       const message = expired ? copy.attemptHistoryChangedOrThisPageExpiredRefreshHistoryTo : {
@@ -89,12 +85,20 @@ function History({ jobId, basePath, session, onDeleted }: { jobId: string; baseP
     });
     return () => { controller.abort(); };
   }, [binding, client, jobId, cursor, validQuery, refresh]);
+  // Settle after the read's page or failure has committed, so a row it removed counts as displaced (#527). A failure
+  // hands focus to the heading only when it removed the reader's element; a control it merely disabled keeps focus
+  // where the browser left it (#1978).
+  useLayoutEffect(() => {
+    if (stored.binding !== binding || stored.loading || !focusHandoff.isPending()) return;
+    focusHandoff.settle(heading.current, { onlyDisplaced: Boolean(stored.error) });
+  }, [stored, binding, focusHandoff]);
   function first(trigger: Element) { focusHandoff.begin(trigger); location.route(path); setRefresh(value => value + 1); }
   return <>
     <p>{copy.newestRecordedAttemptsFirstThisListIsNotACount}</p>
     <button type="button" disabled={loading} onClick={event => { first(event.currentTarget); }}>{copy.refreshHistory}</button>
-    {error && <p role="alert">{error}</p>}
-    {error && data && <StaleMetadataNotice kind="history" message={copy.previouslyLoadedAttemptsMayBeOutdated} />}
+    {/* Absent notices render null, not '', so Preact keeps the heading below (and its focus) in place. */}
+    {error ? <p role="alert">{error}</p> : null}
+    {error && data ? <StaleMetadataNotice kind="history" message={copy.previouslyLoadedAttemptsMayBeOutdated} /> : null}
     {retryable && <button type="button" disabled={loading} onClick={event => {
       // Focus left on this control, or lost when the read disabled it, moves to the heading once the retry succeeds;
       // a row the reader focused meanwhile stays focused.

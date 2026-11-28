@@ -334,7 +334,8 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
     ? filtered
       ? copy.thePreviousFilteredResultHadNoMatchesCurrentResultsAre
       : copy.thePreviousLibrarySnapshotWasEmptyCurrentResultsAreUnknown
-    : '';
+    // The alert is the live announcement, so a reader whose focus stays on a row still hears the rows may be stale.
+    : copy.previouslyLoadedRowsAreShownBelowTheirStateMayBe;
   const loadingStatus = retainedEmpty ? copy.loadingJobsThePreviousEmptyResultMayBeOutdated
     : data ? copy.loadingJobsPreviouslyLoadedRowsRemainBelow : copy.loadingJobs;
   return <section aria-labelledby="job-library-title">

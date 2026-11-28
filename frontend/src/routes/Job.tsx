@@ -216,8 +216,8 @@ function JobDetails({ jobId, basePath, runtime, runtimeReceipt, session, generat
     <a href={appPath(basePath, '/')}>{copy.returnToJobs}</a></div>;
   return <>
     {loading && <p role="status">{job ? copy.refreshingJob : copy.loadingJob}</p>}
-    {error && <p role="alert" ref={readNotice} tabIndex={-1}>{error}</p>}
-    {error && job && <StaleMetadataNotice kind="job" message={copy.previousJobMetadataMayBeOutdated} />}
+    {error ? <p role="alert" ref={readNotice} tabIndex={-1}>{error}</p> : null}
+    {error && job ? <StaleMetadataNotice kind="job" message={copy.previousJobMetadataMayBeOutdated} /> : null}
     <button type="button" disabled={loading} onClick={() => setRefresh(value => value + 1)}>{copy.refreshJob}</button>
     {job && <>
       <MetadataReceipt kind="job" receipt={observation?.receipt} />

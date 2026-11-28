@@ -22,12 +22,15 @@ it('keeps the attempt notice clause about independently read evidence panels', (
   expect(attemptCopy.previousAttemptMetadataMayBeOutdated).toContain('independent evidence panels retain their own read state');
 });
 
-it('has no generic stale notice or superseded retained-row copy', () => {
+it('has no generic stale notice', () => {
   expect(Object.keys(receiptCopy)).not.toContain('retainedMetadataMayBeOutdated');
-  expect(Object.keys(dashboardCopy)).not.toContain('previouslyLoadedRowsAreShownBelowTheirStateMayBe');
   expect(Object.values(receiptCopy)).not.toContain('Previously loaded metadata may be outdated. Refresh to read current details.');
 });
 
 it('names Runtime\'s check control distinctly from the session notice\'s Check session', () => {
   expect(runtimeCopy.refreshRuntimeReport).not.toBe('Check session');
+});
+
+it('keeps the retained-rows sentence for the Dashboard alert', () => {
+  expect(dashboardCopy.previouslyLoadedRowsAreShownBelowTheirStateMayBe).toBe(' Previously loaded rows are shown below; their state may be outdated.');
 });
