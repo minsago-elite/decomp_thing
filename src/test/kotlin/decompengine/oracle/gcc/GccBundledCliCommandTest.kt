@@ -328,11 +328,13 @@ class GccBundledCliCommandTest {
         val record = root.resolve("recorded-launch.txt")
         // Stands in for java so the test observes the exact JVM argv and environment the real script builds.
         Files.writeString(javaHome.resolve("bin/java"), "#!/bin/sh\n{ printf 'launch=%s\\n' \"${'$'}{LLM_BIN_PATCH_LAUNCH_DIRECTORY-unset}\"; " +
-            "for argument in \"${'$'}@\"; do printf 'arg=%s\\n' \"${'$'}argument\"; done; } > \"${'$'}RECORDED_LAUNCH\"\n")
+            "for argument in \"${'$'}@\"; do printf 'arg=%s\\n' \"${'$'}argument\"; done; } > \"${'$'}RECORDED_LAUNCH\"\n" +
+            "printf '%s' \"${'$'}{LLM_BIN_PATCH_LAUNCH_DIRECTORY-unset}\" > \"${'$'}RECORDED_LAUNCH.directory\"\n")
         Files.setPosixFilePermissions(javaHome.resolve("bin/java"), PosixFilePermissions.fromString("rwx------"))
         val readable = privateDirectory(root.resolve("readable"))
         val link = Files.createSymbolicLink(root.resolve("readable-link"), readable)
         val unreadable = privateDirectory(root.resolve("searchable-only"))
+        fun exported(): String = Files.readString(Path.of("$record.directory"))
         fun launch(directory: Path): List<String> {
             Files.deleteIfExists(record)
             val builder = ProcessBuilder(launcher.toString(), "gcc-engine-plan", "--help").directory(directory.toFile())
@@ -348,6 +350,12 @@ class GccBundledCliCommandTest {
         assertFalse(ordinary.contains("arg=-XX:-UsePerfData"), ordinary.toString())
         assertEquals("launch=${readable.toRealPath()}", ordinary.first())
         assertTrue(ordinary.contains("arg=decompengine.MainKt"), ordinary.toString())
+        // Command substitution strips trailing newlines; the sentinel keeps a name that ends in one exact.
+        for (name in listOf("ends-with-newline\n", "ends-with-two-newlines\n\n")) {
+            val newlineNamed = privateDirectory(root.resolve(name))
+            launch(newlineNamed)
+            assertEquals(newlineNamed.toRealPath().toString(), exported(), name)
+        }
         Files.setPosixFilePermissions(unreadable, PosixFilePermissions.fromString("-wx------"))
         try {
             val searchableOnly = launch(unreadable)
@@ -384,6 +392,28 @@ class GccBundledCliCommandTest {
         assertEquals(workingDirectory.toString(), recorded.getValue("path").jsonPrimitive.content)
         assertEquals(LinuxFilesystemSyscalls.openRoot(workingDirectory).use { it.identity.key.inode },
             recorded.getValue("inode").jsonPrimitive.content.toLong())
+    }
+
+    @Test
+    fun `the installed GCC CLI admits a launch directory whose name ends in a newline`() = fixture { root ->
+        val launcher = installedLauncher()
+        val profile = Path.of(System.getProperty("user.dir"), "oracle/gcc/16.2.0/compiler-engines-exporter17.json").toRealPath()
+        val args = arguments(root).map { if (it == root.resolve("profile").toString()) profile.toString() else it } +
+            listOf("--resume-after-checkpoint", "512")
+        val workingDirectory = privateDirectory(root.resolve("launch-ends-with-newline\n"))
+        val log = root.resolve("newline-launch.log")
+        val builder = ProcessBuilder(listOf(launcher.toString(), "gcc-engine-plan") + args)
+            .directory(workingDirectory.toFile()).redirectErrorStream(true).redirectOutput(log.toFile())
+        cleanLauncherEnvironment(builder)["JAVA_HOME"] = Path.of(System.getProperty("java.home")).toRealPath().toString()
+        val process = builder.start()
+        try { assertTrue(process.waitFor(60, TimeUnit.SECONDS)) } finally { if (process.isAlive) process.destroyForcibly() }
+        val output = Files.readString(log).take(8192)
+        assertTrue(process.exitValue() != 0, output)
+        // Admission accepted the exported directory and the bound output; only the fixture binary is refused.
+        assertTrue(output.contains("binary differs from selected profile engine"), output)
+        val recorded = OracleJson.parseCanonical(Files.readAllBytes(root.resolve("output/invocation.json"))).jsonObject
+            .getValue("workingDirectory").jsonObject
+        assertEquals(workingDirectory.toRealPath().toString(), recorded.getValue("path").jsonPrimitive.content)
     }
 
     @Test

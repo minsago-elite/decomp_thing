@@ -73,12 +73,15 @@ tasks.named<CreateStartScripts>("startScripts") {
     // captured before Java starts and exported for the GCC CLI's working-directory binding.
     doLast {
         val script = unixScript
-        val defaults = "DEFAULT_JVM_OPTS=\"\"\n"
+        // The leading newline anchors the marker to a complete assignment line, never a commented-out copy.
+        val defaults = "\nDEFAULT_JVM_OPTS=\"\"\n"
         val text = script.readText()
         check(text.split(defaults).size == 2) { "generated start script no longer has one empty DEFAULT_JVM_OPTS line" }
         script.writeText(text.replace(defaults, defaults + """
             |[ -r . ] || DEFAULT_JVM_OPTS='"-XX:-UsePerfData"'
-            |LLM_BIN_PATCH_LAUNCH_DIRECTORY=${'$'}( pwd -P ) || die "cannot determine the physical launch working directory"
+            |LLM_BIN_PATCH_LAUNCH_DIRECTORY=${'$'}( pwd -P && printf x ) || die "cannot determine the physical launch working directory"
+            |LLM_BIN_PATCH_LAUNCH_DIRECTORY=${'$'}{LLM_BIN_PATCH_LAUNCH_DIRECTORY%x}
+            |LLM_BIN_PATCH_LAUNCH_DIRECTORY=${'$'}{LLM_BIN_PATCH_LAUNCH_DIRECTORY%?}
             |export LLM_BIN_PATCH_LAUNCH_DIRECTORY
             |""".trimMargin()))
     }
