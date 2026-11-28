@@ -100,7 +100,15 @@ if (values.mode === 'proxy') await fs.access(join(repo, 'frontend/node_modules/v
 const artifactCanary = ['workflow', 'failure'].includes(values.mode) ? `decomp-canary-${randomUUID()}` : null;
 const sensitiveValues = artifactCanary ? [artifactCanary] : [];
 const { safeDiagnostic, safeEvidence, safeText } = createArtifactSanitizer(sensitiveValues);
-const credentials = createCredentialObserver(sensitiveValues);
+const credentials = createCredentialObserver(sensitiveValues, async ({ name, value, url }) => {
+  // A canceled response may issue a cookie before Chromium exposes its body.
+  // Recover the same immutable CSRF token with one authenticated loopback read.
+  const path = new URL(url).pathname.startsWith('/nested/') ? '/nested/api/v1/bootstrap' : '/api/v1/session/csrf';
+  const response = await fetch(new URL(path, url), {
+    headers: { Accept: 'application/json', Cookie: `${name}=${value}` }, redirect: 'error', signal: AbortSignal.timeout(5_000),
+  });
+  if (response.ok) return (await response.json()).data.csrfToken;
+});
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function fileHash(path) {
   const digest = createHash('sha256');
@@ -279,7 +287,7 @@ async function makeTarget({ cspProbe = false, cacheEnabled = false, newWindow = 
 
 async function setupTarget({ targetId, sessionId, step, initialization, cspProbe, cacheEnabled }) {
   const state = { targetId, sessionId, cspProbe, cacheEnabled, requests: [], responses: [], exceptions: [], requestUrls: new Map(),
-    requestMethods: new Map(),
+    requestMethods: new Map(), listingRequestCursors: new Map(),
     initializationComplete: false,
     cacheRequests: [], cacheResponses: [], cacheRequestIds: new Set(),
     documentRequests: [], pendingDocumentRequests: new Map(), orphanDocumentResponses: [],
@@ -310,6 +318,9 @@ async function setupTarget({ targetId, sessionId, step, initialization, cspProbe
     const url = event.request.url.split('#')[0].split('?')[0];
     state.requestUrls.set(event.requestId, url);
     state.requestMethods.set(event.requestId, event.request.method);
+    if (url.endsWith('/api/v1/jobs')) {
+      state.listingRequestCursors.set(event.requestId, new URL(event.request.url).searchParams.get('cursor'));
+    }
     credentials.headers(event.request.headers, url, exchange(event.requestId));
     for (const early of extraHeaders.get(event.requestId) ?? []) credentials.headers(early.headers, url, early.key);
     extraHeaders.delete(event.requestId);
@@ -337,10 +348,10 @@ async function setupTarget({ targetId, sessionId, step, initialization, cspProbe
     }
     state.responses.push(response);
   }, sessionId);
-  // Encoded transfer sizes give payload budgets the bytes actually received by this page, including
-  // streams that fail, are cancelled or remain open when budgets are evaluated.
+  // Chromium reports delivered data even when encoded sizes are unavailable for an open stream.
   cdp.on('Network.dataReceived', (event) => {
-    state.transfers.received(event.requestId, state.requestUrls.get(event.requestId), event.encodedDataLength);
+    const url = state.requestUrls.get(event.requestId);
+    state.transfers.received(event.requestId, url, event.encodedDataLength, url?.endsWith('/events') ? event.dataLength : 0);
   }, sessionId);
   cdp.on('Network.loadingFinished', (event) => {
     state.transfers.finished(event.requestId, state.requestUrls.get(event.requestId), event.encodedDataLength);

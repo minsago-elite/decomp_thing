@@ -69,8 +69,11 @@ export async function qualifyScale({ fixture, makeTarget, cdp, evaluate, ready, 
     await ready(tab, `(${rows})[0] === ${JSON.stringify(expected[0])} && (${rows}).length === 200`, `scale dashboard page ${page + 1}`);
     timings.push(performance.now() - start);
     assert.deepEqual(await evaluate(tab, rows), expected);
+    const cursor = page === 0 ? null : await evaluate(tab, `new URLSearchParams(location.search).get('cursor')`);
+    if (page > 0) assert.match(cursor, /^[A-Za-z0-9_-]{1,128}$/, 'Expected the displayed dashboard continuation cursor');
     const pageId = await waitFor(() => tab.responses.slice(responseFrom).find(response => response.status === 200 &&
-      response.url.endsWith('/api/v1/jobs') && !pageIds.includes(response.requestId))?.requestId, `payload response for dashboard page ${page + 1}`);
+      response.url.endsWith('/api/v1/jobs') && tab.listingRequestCursors.get(response.requestId) === cursor &&
+      !pageIds.includes(response.requestId))?.requestId, `payload response for dashboard page ${page + 1}`);
     pageIds.push(pageId);
     if (page) assert.equal(await evaluate(tab, 'document.activeElement.textContent'), 'Job results');
     const metrics = (await cdp.call('Performance.getMetrics', {}, tab.sessionId)).metrics;

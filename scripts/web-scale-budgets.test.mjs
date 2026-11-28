@@ -82,7 +82,7 @@ test('the transfer ledger keeps interrupted and open streams without double-coun
   ledger.finished('done', '/nested/api/v1/jobs', 500);
   // A stream disconnected or failed after delivering bytes, and one still open at evaluation.
   ledger.received('failed', '/nested/api/v1/jobs/a/runs/r/events', 700);
-  ledger.received('open', '/nested/api/v1/jobs/a/runs/r/events', 900);
+  ledger.received('open', '/nested/api/v1/jobs/a/runs/r/events', 0, 900);
   // A finished request whose chunks were not reported still counts its total; assets are filtered out.
   ledger.finished('header-only', '/nested/api/v1/bootstrap', 120);
   ledger.received('asset', '/nested/assets/ui/index.js', 5000);

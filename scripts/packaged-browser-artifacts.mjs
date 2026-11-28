@@ -5,7 +5,7 @@ const token = /^[A-Za-z0-9_-]{32,128}$/;
 const credentialRoute = /^(?:\/nested)?\/api\/v1\/(?:session(?:\/csrf)?|bootstrap)$/;
 
 /** Collect credentials from the owned HTTP exchanges before any artifact can be retained. */
-export function createCredentialObserver(sensitiveValues) {
+export function createCredentialObserver(sensitiveValues, recoverCsrf) {
   const cookieNames = new Set();
   const origins = new Set();
   const pending = new Map();
@@ -14,11 +14,12 @@ export function createCredentialObserver(sensitiveValues) {
   const requestCookies = new Map();
   const observedBodies = new Set();
   const observedBindings = new Set();
+  const recoveries = new Map();
   let terminalError;
   const cookieFor = key => issuedCookies.get(key) ?? requestCookies.get(key);
   const recordBinding = key => {
     const cookie = cookieFor(key);
-    if (cookie && observedBodies.has(key)) observedBindings.add(cookie);
+    if (cookie && observedBodies.has(key)) observedBindings.add(cookie.value);
   };
   const register = value => {
     if (typeof value !== 'string' || !token.test(value)) return false;
@@ -27,6 +28,15 @@ export function createCredentialObserver(sensitiveValues) {
   };
   const owns = url => {
     try { return origins.has(new URL(url).origin); } catch { return false; }
+  };
+  const recover = (key, item) => {
+    const cookie = cookieFor(key);
+    if (!recoverCsrf || !item?.outcome || !cookie ||
+        observedBindings.has(cookie.value) || recoveries.has(cookie.value)) return;
+    const recovery = Promise.resolve().then(() => recoverCsrf(cookie)).then(value => {
+      if (register(value)) observedBindings.add(cookie.value);
+    }).catch(() => {}); // A failed recovery leaves the observation incomplete.
+    recoveries.set(cookie.value, recovery);
   };
   const headers = (values, url, key) => {
     if (!owns(url)) return;
@@ -39,8 +49,9 @@ export function createCredentialObserver(sensitiveValues) {
             const [cookieName, credential] = field.trim().split('=');
             if (cookieNames.has(cookieName) && register(credential) && key) {
               const cookies = name.toLowerCase() === 'set-cookie' ? issuedCookies : requestCookies;
-              cookies.set(key, credential);
+              cookies.set(key, { name: cookieName, value: credential, url });
               recordBinding(key);
+              recover(key, pending.get(key));
             }
           }
           break;
@@ -57,7 +68,8 @@ export function createCredentialObserver(sensitiveValues) {
       // CSRF is stable for one cookie. A canceled or unobservable revalidation can
       // only be covered by a successful credential body bound to that exact cookie.
       for (const [key, item] of pending) {
-        if ((item.outcome || expired) && observedBindings.has(cookieFor(key))) pending.delete(key);
+        if ((item.outcome || expired) && observedBindings.has(cookieFor(key)?.value)) pending.delete(key);
+        else recover(key, item);
       }
       const unreadable = [...pending.values()].filter(item => item.outcome === 'unreadable').length;
       const missingCookies = [...expectedCookies].filter(key => !issuedCookies.has(key)).length;
@@ -88,6 +100,7 @@ export function createCredentialObserver(sensitiveValues) {
     failed(key, canceled) {
       const item = pending.get(key);
       if (item) item.outcome = canceled ? 'canceled' : 'failed';
+      recover(key, item);
     },
     finished(key, read) {
       const item = pending.get(key);

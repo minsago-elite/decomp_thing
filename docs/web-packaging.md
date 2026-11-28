@@ -215,11 +215,12 @@ shutdown it requires every owned process to be gone. It then scans `/proc` for
 any process still referencing an owned extraction, profile or evidence
 directory.
 
-`--mode failure` is the negative control. It launches the archive, puts a
-console probe and a live bootstrap credential in play, then fails on purpose.
-It passes only if the screenshot, console capture, sanitized server log, final
-trace step, removal of the extraction and profile, and absence of residual
-processes are all proven.
+`--mode failure` signs in and injects the owned session cookie, CSRF token, and
+a fixture canary into diagnostics and separate pages before failing on purpose.
+It requires a screenshot of the clean page at `#main`, excludes the three
+credential-bearing pages, checks every retained artifact for credential
+fragments, and confirms removal of the extraction, profile, and owned
+processes. Diagnostic text is redacted before truncation.
 
 ### Fake-engine workflow lane (#645, #649, #650)
 

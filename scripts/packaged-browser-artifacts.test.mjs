@@ -135,3 +135,21 @@ test('canceled bootstrap can only reuse the observed CSRF binding of the same co
   observer.failed('different', true);
   await assert.rejects(observer.flush(0), /GET \/nested\/api\/v1\/bootstrap canceled/);
 });
+
+test('a canceled newly issued cookie gets one credential read scoped to its owned exchange', async () => {
+  const origin = 'http://127.0.0.1:12345';
+  const url = origin + '/nested/api/v1/session';
+  const name = 'decomp_session_' + createHash('sha256').update(origin + '\n/nested/').digest('hex').slice(0, 16);
+  const value = 'x'.repeat(43);
+  const csrf = 'y'.repeat(43);
+  const recovered = [];
+  const values = [];
+  const observer = createCredentialObserver(values, async receipt => { recovered.push(receipt); return csrf; });
+  observer.addOrigin(origin, '/nested/');
+  observer.response('exchange', { status: 200, url, headers: { 'Set-Cookie': `${name}=${value}; HttpOnly` } }, 'POST');
+  observer.failed('exchange', true);
+  observer.failed('exchange', true);
+  await observer.flush();
+  assert.deepEqual(recovered, [{ name, value, url }]);
+  assert.deepEqual(values, [value, csrf]);
+});

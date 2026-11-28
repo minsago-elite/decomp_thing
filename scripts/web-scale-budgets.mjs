@@ -144,8 +144,11 @@ export function createTransferLedger(maximumRequests = 20000) {
     return [...requests].map(([requestId, item]) => ({ requestId, ...item }));
   };
   return {
-    received(requestId, url, bytes) {
+    received(requestId, url, encodedBytes, deliveredBytes = 0) {
       const item = entry(requestId, url);
+      // Chromium may report zero encoded bytes for delivered chunks of an
+      // open or canceled event stream. Count the delivered bytes in that case.
+      const bytes = encodedBytes > 0 ? encodedBytes : deliveredBytes;
       if (item && Number.isFinite(bytes) && bytes > 0) item.bytes += bytes;
     },
     finished(requestId, url, totalBytes) {
