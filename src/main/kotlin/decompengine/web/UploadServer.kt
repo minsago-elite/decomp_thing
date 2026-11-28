@@ -1293,7 +1293,8 @@ class UploadServer(
             return
         }
         val progress = isProgressJournalArtifact(relativePath)
-        val artifact = jobs.readArtifact(jobId, relativePath, WebReportProjection.limit(progress))
+        // Reserved run sidecars are refused exactly as a missing artifact is, after the same authorization.
+        val artifact = jobs.readLegacyArtifact(jobId, relativePath, WebReportProjection.limit(progress))
         val name = Path.of(relativePath).fileName
         // Server-produced reports pass through the shared report projection; committed source-tree files are job content.
         // The build contract is a committed artifact identity; other generated diagnostics

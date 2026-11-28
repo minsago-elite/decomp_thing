@@ -33,6 +33,9 @@ internal class WebStructureProjectionDecoded(val index: WebProgramStructureIndex
 
 internal class WebStructureProjectionRefused(reason: String) : Exception(reason)
 
+/** A projection string has no lossless UTF-8 form; publication is refused and the canonical reader serves it. */
+internal class WebStructureProjectionUnencodable : Exception("structure projection text is not lossless UTF-8")
+
 /**
  * Versioned binary form of an available [WebProgramStructureIndex], published beside (not inside) the candidate's
  * exported source tree. Layout, all integers big-endian:
@@ -48,7 +51,7 @@ internal class WebStructureProjectionRefused(reason: String) : Exception(reason)
  */
 internal object WebStructureProjectionCodec {
     const val FORMAT_VERSION = 1
-    const val FILE_NAME = "structure-projection-v1.bin"
+    const val FILE_NAME = decompengine.jobs.RunSidecars.STRUCTURE_PROJECTION
     const val MAXIMUM_BYTES = 64 * 1024 * 1024
     private val MAGIC = "DCSTPRJ1".toByteArray(Charsets.US_ASCII)
     private const val MAXIMUM_STRINGS = 4_000_000
@@ -103,7 +106,7 @@ internal object WebStructureProjectionCodec {
                 WebStructureCharge.entries.forEach { header.writeLong(retention[it]) }
             }
             section(out, 2) { table ->
-                val encoded = strings.keys.map { it.toByteArray(Charsets.UTF_8) }
+                val encoded = strings.keys.map(::strictUtf8)
                 table.writeInt(encoded.size)
                 encoded.forEach { table.writeInt(it.size) }
                 encoded.forEach { table.write(it) }
@@ -178,8 +181,15 @@ internal object WebStructureProjectionCodec {
         val unknown = header.int().also { if (it < 0) refused("unknown references") }
         val retainedBytes = header.long()
         if (header.int() != WebStructureCharge.entries.size) refused("charges")
-        val charges = LongArray(WebStructureCharge.entries.size) { header.long().also { value -> if (value < 0) refused("charge") } }
-        if (retainedBytes !in 0..WebProgramStructureBuilder.MAXIMUM_RETAINED_BYTES || charges.sum() != retainedBytes) refused("retained bytes")
+        var chargedTotal = 0L
+        val charges = LongArray(WebStructureCharge.entries.size) {
+            header.long().also { value ->
+                // Bounded aggregate: no stored charge or partial sum may exceed the retained ceiling, so it cannot overflow.
+                if (value < 0 || value > WebProgramStructureBuilder.MAXIMUM_RETAINED_BYTES - chargedTotal) refused("charge")
+                chargedTotal += value
+            }
+        }
+        if (retainedBytes !in 0..WebProgramStructureBuilder.MAXIMUM_RETAINED_BYTES || chargedTotal != retainedBytes) refused("retained bytes")
         if (outcome.state != "available" || outcome.reason != null) refused("outcome")
         if ((binding.plan == null) != (planOutcome.state == "not-recorded")) refused("plan outcome")
         header.end()
@@ -207,6 +217,8 @@ internal object WebStructureProjectionCodec {
         val fileCount = fileSection.count(WebSourceCatalogSnapshot.MAXIMUM_FILES, 4)
         charge(16L + 4L * fileCount)
         val paths = List(fileCount) { string(fileSection.int()) }
+        // The duplicate check's set and the file-ID map (one node and one 64-hex identity string per path).
+        charge(fileCount * (48L + 48L + 64L + 2L * 96L) + 64L)
         if (paths.toSet().size != paths.size) refused("duplicate source path")
         fileSection.end()
         if (shared != null && shared !in paths) refused("shared interface")
@@ -249,6 +261,7 @@ internal object WebStructureProjectionCodec {
             if (orderSize != 0 && orderSize != rows) refused("order")
             charge(16L + 4L * orderSize)
             val order = IntArray(orderSize) { tableSection.int().also { if (it !in 0 until rows) refused("order index") } }
+            charge(16L + rows * 48L + 4L * Integer.highestOneBit(maxOf(1, rows * 2)) * 2) // The table's identity map.
             WebStructureTable(kind, ids, names, addresses, hasAddress, status, offsets, owners, implementation, recovery, calls, globals,
                 stringCounts, order.takeIf { orderSize == rows })
         }
@@ -274,8 +287,8 @@ internal object WebStructureProjectionCodec {
             val path = factSection.text(); val sha256 = factSection.text(); val generator = factSection.text()
             val prompt = factSection.optionalText()
             val entityCount = factSection.count(WebProgramStructureBuilder.MAXIMUM_MODEL_REFERENCES, 4)
-            charge(16L + 72L * entityCount)
-            val entityIds = List(entityCount) { factSection.text() }
+            charge(16L + 8L * entityCount)
+            val entityIds = List(entityCount) { factSection.text { length -> charge(64L + 2L * length) } }
             val accepted = when (factSection.byte()) { NONE -> null; 0 -> false; 1 -> true; else -> refused("acceptance") }
             val roles = List(factSection.count(ProjectFileRole.entries.size, 4)) { factSection.text() }.map { wire ->
                 ProjectFileRole.entries.singleOrNull { it.wireName == wire } ?: refused("role")
@@ -306,8 +319,21 @@ internal object WebStructureProjectionCodec {
     }
 
     private fun DataOutputStream.text(value: String) {
-        val bytes = value.toByteArray(Charsets.UTF_8)
+        val bytes = strictUtf8(value)
         writeInt(bytes.size); write(bytes)
+    }
+
+    /**
+     * The exact UTF-8 bytes of [value], or a refusal. The canonical model reader admits escaped unpaired
+     * surrogates; a lossy encoding would turn `fn_\uD800` into `fn_?` and merge identities that the canonical
+     * reader keeps distinct, so such a revision is not published and stays on the canonical reader.
+     */
+    private fun strictUtf8(value: String): ByteArray {
+        val encoder = Charsets.UTF_8.newEncoder()
+            .onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
+        val buffer = try { encoder.encode(java.nio.CharBuffer.wrap(value)) }
+            catch (_: CharacterCodingException) { throw WebStructureProjectionUnencodable() }
+        return ByteArray(buffer.remaining()).also { buffer.get(it) }
     }
     private fun DataOutputStream.optionalText(value: String?) { if (value == null) writeInt(NONE) else text(value) }
     private fun DataOutputStream.record(record: WebStructureRecord) { text(record.path); text(record.sha256); writeLong(record.sizeBytes) }
@@ -355,9 +381,11 @@ internal object WebStructureProjectionCodec {
             buffer.position(start + length)
             return value
         }
-        fun text(): String {
+        /** One inline string; [charge] sees its byte length before the string is allocated. */
+        fun text(charge: (Int) -> Unit = {}): String {
             val length = buffer.getInt()
             if (length !in 0..MAXIMUM_HEADER_STRING_BYTES) refused("text")
+            charge(length)
             return utf8(length)
         }
         fun optionalText(): String? {

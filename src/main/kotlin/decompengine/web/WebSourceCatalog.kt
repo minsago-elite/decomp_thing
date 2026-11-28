@@ -265,6 +265,11 @@ internal class WebSourceCatalogEvidence(
      * input, manifest and descriptor, and a registered profile; and bounded streaming receipts of the model
      * and plan records must match their bound path, size and SHA-256. Those records were bound from the
      * validated manifest when the projection was published, and the manifest bytes are unchanged here.
+     *
+     * Only admission failures fall back to the canonical records. Once the commitment and binding match, a receipt
+     * that observes different model or plan bytes is a revision change (409): a canonical reread could otherwise
+     * see restored bytes and succeed despite the observed conflict. An absent or oversized record still falls
+     * back, so the canonical reader reports it as it always has.
      */
     private fun projected(reference: WebRevisionSourceReference, committed: decompengine.jobs.WorkflowStructureProjection, root: String,
         input: StableRegularFile, captured: StableRegularFile, descriptor: StableRegularFile, timing: ((String, Long) -> Unit)?,
@@ -300,17 +305,29 @@ internal class WebSourceCatalogEvidence(
         } catch (failure: Exception) {
             if (failure is java.util.concurrent.CancellationException || failure is InterruptedException ||
                 failure is java.io.InterruptedIOException || Thread.currentThread().isInterrupted) throw failure
+            if (failure is EvidenceReceiptMismatch) revisionSourceChanged()
             timing?.invoke("projection-refused", 0)
             null
         }
     }
 
-    /** One bounded streaming digest of a bound evidence record; a missing, oversized or different record refuses. */
+    private class EvidenceReceiptMismatch : Exception("bound evidence record changed")
+
+    /**
+     * One bounded streaming digest of a bound evidence record. A record that cannot be captured (absent, oversized,
+     * unreadable) refuses the sidecar; a captured record with a different size or digest is a mismatch.
+     */
     private fun receipt(jobId: String, path: String, expected: WebStructureRecord, maximum: Int) {
         if (expected.sizeBytes > maximum) throw WebStructureProjectionRefused("record size")
-        val (sha256, size) = digestArtifact?.invoke(jobId, path, maximum.toLong())?.let { it.sha256 to it.size }
-            ?: readArtifact(jobId, path, maximum.toLong()).let { it.sha256 to it.bytes.size.toLong() }
-        if (sha256 != expected.sha256 || size != expected.sizeBytes) throw WebStructureProjectionRefused("record changed")
+        val (sha256, size) = try {
+            digestArtifact?.invoke(jobId, path, maximum.toLong())?.let { it.sha256 to it.size }
+                ?: readArtifact(jobId, path, maximum.toLong()).let { it.sha256 to it.bytes.size.toLong() }
+        } catch (failure: Exception) {
+            if (failure is java.util.concurrent.CancellationException || failure is InterruptedException ||
+                failure is java.io.InterruptedIOException || Thread.currentThread().isInterrupted) throw failure
+            throw WebStructureProjectionRefused("record unavailable")
+        }
+        if (sha256 != expected.sha256 || size != expected.sizeBytes) throw EvidenceReceiptMismatch()
     }
 
     /**
@@ -343,9 +360,10 @@ internal class WebSourceCatalogEvidence(
             verifyCapturedInput(reference.jobId, input)
             val index = built.index
             if (!WebStructureProjectionCodec.publishable(index)) return null
-            return WebStructureProjectionCodec.encode(index, WebStructureProjectionBinding(reference.jobId, reference.runId,
+            return try { WebStructureProjectionCodec.encode(index, WebStructureProjectionBinding(reference.jobId, reference.runId,
                 reference.revisionId, reference.sourceSha256, input.sha256, built.profile.id, built.profile.sha256, captured.sha256,
                 descriptor.sha256, checkNotNull(index.model), index.plan), built.retention, built.facts)
+            } catch (_: WebStructureProjectionUnencodable) { null }
         } finally { capturing.set(false) }
     }
 

@@ -1180,6 +1180,21 @@ class WebJobService(
         }
     }
 
+    /**
+     * The legacy path-based attachment read: the same namespace and ownership checks as [readArtifact], then a
+     * reserved run sidecar or staging file is refused with the store's own missing-artifact outcome.
+     */
+    @Synchronized
+    internal fun readLegacyArtifact(jobId: String, relativePath: String, maximumBytes: Long): decompengine.repair.StableRegularFile {
+        requireInitializedRead()
+        val segments = canonicalReportSegments(relativePath)
+        if (segments[1] == "runs") getAttempt(jobId, segments[2]) else presentation(jobId)
+        if (decompengine.jobs.RunSidecars.isReserved(relativePath)) {
+            throw decompengine.jobs.JobStoreException("artifact is unavailable or its path changed")
+        }
+        return store.readArtifact(jobId, relativePath, maximumBytes)
+    }
+
     /** Validate the report namespace and attempt ownership before a bounded retained-descriptor read. */
     @Synchronized
     internal fun readArtifact(jobId: String, relativePath: String, maximumBytes: Long,
@@ -1416,13 +1431,21 @@ class WebJobService(
             if (reference.attemptVersion != attempt.version) return null
             val bytes = sourceCatalogEvidence.encodeProjection(reference) ?: return null
             val sha256 = WebExplorationArtifact.sha256(bytes)
-            synchronized(this) {
-                if (closed || stopping) return null
-                getAttempt(jobId, runId)
-                store.publishRunSidecar(jobId, runId, WebStructureProjectionCodec.FILE_NAME, bytes)
-                checkNotNull(attempts).recordStructureProjection(jobId, runId, jobVersion, attempt.version,
-                    decompengine.jobs.WorkflowStructureProjection(WebStructureProjectionCodec.FORMAT_VERSION, sha256)).attempt
-            }
+            val staged = store.stageRunSidecar(jobId, runId, WebStructureProjectionCodec.FILE_NAME, bytes)
+            try {
+                synchronized(this) {
+                    if (closed || stopping) return null
+                    getAttempt(jobId, runId)
+                    // Recheck immediately before the move: a stale build never replaces a committed sidecar or
+                    // leaves a sidecar for a different attempt version.
+                    val current = (attempts?.inspect(jobId) as? WorkflowJobInspection.Available)?.snapshot ?: return null
+                    val now = current.attempts.singleOrNull { it.runId == runId } ?: return null
+                    if (current.version != jobVersion || now.version != attempt.version || now.structureProjection != null) return null
+                    staged.publish()
+                    checkNotNull(attempts).recordStructureProjection(jobId, runId, jobVersion, attempt.version,
+                        decompengine.jobs.WorkflowStructureProjection(WebStructureProjectionCodec.FORMAT_VERSION, sha256)).attempt
+                }
+            } finally { staged.discard() }
         } catch (failure: Exception) {
             if (failure is InterruptedException) Thread.currentThread().interrupt()
             null

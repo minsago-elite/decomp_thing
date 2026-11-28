@@ -1786,11 +1786,59 @@ class WebProgramStructureTest {
         val original = revision.files.getValue(modelPath)
         revision.files[modelPath] = captured(original.bytes.copyOf().also { it[it.size - 2] = ' '.code.toByte() })
         assertEquals("SOURCE_REVISION_CHANGED", assertFailsWith<WebAccessDenied> { switchable.read() }.code)
-        assertTrue("projection-refused" in switchable.phases && "verify-projection-evidence" in switchable.phases, "${switchable.phases}")
+        // An observed receipt mismatch is the answer; it is never handed to the canonical reader.
+        assertTrue("verify-projection-evidence" in switchable.phases, "${switchable.phases}")
+        assertFalse("projection-refused" in switchable.phases || "parse-model" in switchable.phases, "${switchable.phases}")
         revision.files[modelPath] = original
         switchable.phases.clear()
         switchable.read()
         assertFalse("projection-refused" in switchable.phases, "${switchable.phases}")
+    }
+
+    @Test fun `an observed receipt mismatch stays a revision change when the original bytes come back`() {
+        val revision = standard()
+        val reference = revision.commit()
+        val modelPath = "reports/runs/$runId/source-tree/reports/program_model.json"
+        val original = revision.files.getValue(modelPath)
+        val changed = captured(original.bytes.copyOf().also { it[it.size - 2] = ' '.code.toByte() })
+        var modelReads = 0
+        val evidence = WebSourceCatalogEvidence(listOf(profile), { captured(inputBytes).copy(identity = INPUT_IDENTITY) }) { _, path, maximum ->
+            // The receipt observes changed bytes; any later read would see the original again.
+            val file = if (path == modelPath && modelReads++ == 0) changed else revision.files[path] ?: error("Unexpected read $path")
+            if (file.bytes.size > maximum) throw RepairBudgetExceededException("fixture exceeds $maximum")
+            file
+        }
+        assertEquals("SOURCE_REVISION_CHANGED", assertFailsWith<WebAccessDenied> {
+            evidence.readStructure(reference, WebProgramStructureCache()) { index, _ -> index }
+        }.code)
+        assertEquals(1, modelReads)
+        // An absent record is not an observed mismatch: it still falls back to the canonical reader's own outcome.
+        val absent = standard()
+        val absentReference = absent.commit()
+        absent.files.remove(modelPath)
+        val phases = mutableListOf<String>()
+        assertFailsWith<IllegalStateException> {
+            absent.evidence.readStructureMeasured(absentReference, WebProgramStructureCache(), { phase, _ -> phases += phase }) { index, _ -> index }
+        }
+        assertTrue("projection-refused" in phases && "parse-manifest-json" in phases, "$phases")
+    }
+
+    @Test fun `an identity without a lossless UTF-8 form is not published and stays distinct canonically`() {
+        // The canonical reader admits an escaped unpaired surrogate; a lossy encoder would map it to "fn_?".
+        val json = model(listOf(
+            RecoveredFunction("fn_0000000000401000", "main", 0x401000u, "int main(void)", null, calls = setOf("fn_00000000000000aa")),
+            RecoveredFunction("fn_00000000000000bb", "odd", 0x401100u, "void odd(void)", null),
+        )).decodeToString().replace("\"fn_00000000000000bb\"", "\"fn_\\ud800\"").replace("\"fn_00000000000000aa\"", "\"fn_?\"")
+        assertTrue("fn_\\ud800" in json)
+        val revision = Revision(json.toByteArray(), null, listOf("core"))
+        assertNull(revision.evidence.encodeProjection(revision.reference))
+        val index = Switchable(revision).read()
+        val functions = index.table(WebStructureKind.FUNCTION)
+        assertTrue("fn_\ud800" in functions.index)
+        assertFalse("fn_?" in functions.index)
+        assertEquals(listOf("fn_?"), functions.calls[functions.index.getValue("fn_0000000000401000")].toList())
+        val detail = revision.pages.entity(WebStructureKind.FUNCTION, jobId, runId, revisionId, "fn_0000000000401000", null)
+        assertTrue("\"recorded\":false" in detail.toString() && "fn_?" in detail.toString(), detail.toString())
     }
 
     @Test fun `an uncommitted or missing sidecar leaves the canonical reader in charge`() {
@@ -1846,6 +1894,14 @@ class WebProgramStructureTest {
             }
         }
         assertFailsWith<WebStructureProjectionRefused> { WebStructureProjectionCodec.decode(good + 0, revision.reference, metadata) }
+        // Stored charges whose wrapped sum equals the retained total are refused by the bounded aggregate.
+        val wrapped = LongArray(WebStructureCharge.entries.size).also {
+            it[0] = Long.MAX_VALUE; it[1] = Long.MAX_VALUE; it[2] = decoded.index.retainedBytes + 2
+        }
+        assertEquals(decoded.index.retainedBytes, wrapped.sum())
+        val overflowing = WebStructureProjectionCodec.encode(decoded.index, WebStructureProjectionCodec.binding(good),
+            WebStructureRetention(wrapped), decoded.facts)
+        assertFailsWith<WebStructureProjectionRefused> { WebStructureProjectionCodec.decode(overflowing, revision.reference, metadata) }
         assertFailsWith<WebStructureProjectionRefused> {
             WebStructureProjectionCodec.decode(good, revision.reference.copy(revisionId = "revision_other"), metadata)
         }

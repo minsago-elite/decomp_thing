@@ -270,18 +270,20 @@ class JobStore internal constructor(
     }
 
     /**
-     * Stages one run-level sidecar beside the run's reports and atomically publishes it under [name]; the
-     * caller commits its digest only afterwards. A crash leaves at most an uncommitted file or a temporary.
+     * Stages one reserved run-level sidecar beside the run's reports (written and forced, not yet visible under
+     * its name). The caller rechecks its authority, then [StagedRunSidecar.publish]es it atomically and commits
+     * its digest; a crash leaves at most an uncommitted file or a staging file, both reserved names.
      */
-    internal fun publishRunSidecar(jobId: String, runId: String, name: String, bytes: ByteArray) {
-        require(name.matches(Regex("[a-z0-9][a-z0-9.-]{0,63}"))) { "invalid run sidecar name" }
+    internal fun stageRunSidecar(jobId: String, runId: String, name: String, bytes: ByteArray): StagedRunSidecar {
+        require(name in RunSidecars.NAMES) { "unreserved run sidecar name" }
         val directory = runReportsDirectory(jobId, runId)
-        val temporary = Files.createTempFile(directory, ".$name.", ".staged")
-        try {
-            AtomicJobMetadataPublisher.writeAndForce(temporary, bytes)
-            AtomicJobMetadataPublisher.replace(temporary, directory.resolve(name))
-            AtomicJobMetadataPublisher.confirmDirectory(directory)
-        } finally { Files.deleteIfExists(temporary) }
+        val temporary = Files.createTempFile(directory, RunSidecars.stagingPrefix(name), RunSidecars.STAGING_SUFFIX)
+        try { AtomicJobMetadataPublisher.writeAndForce(temporary, bytes) }
+        catch (failure: Throwable) {
+            try { Files.deleteIfExists(temporary) } catch (cleanup: Exception) { failure.addSuppressed(cleanup) }
+            throw failure
+        }
+        return StagedRunSidecar(temporary, directory.resolve(name), directory)
     }
 
     internal fun resolveRunArtifact(jobId: String, runId: String, relativePath: String): Path {
@@ -830,3 +832,31 @@ private fun JsonObject.long(name: String): Long = getValue(name).jsonPrimitive.l
     requireNotNull(it.longOrNull) { "job metadata requires a JSON integer" }
 }
 private fun JsonObject.jsonObject(name: String): JsonObject = getValue(name).jsonObject
+
+/** A staged run sidecar: [publish] atomically replaces its final name; [discard] removes whatever is still staged. */
+internal class StagedRunSidecar internal constructor(private val temporary: Path, private val destination: Path, private val directory: Path) {
+    fun publish() {
+        AtomicJobMetadataPublisher.replace(temporary, destination)
+        AtomicJobMetadataPublisher.confirmDirectory(directory)
+    }
+    fun discard() { Files.deleteIfExists(temporary) }
+}
+
+/**
+ * Reserved run-level sidecar names: the final names under `reports/runs/<run>/` and their staging files. They are
+ * server-owned accelerators, never legacy report artifacts: listings and the path-based attachment route refuse them.
+ */
+internal object RunSidecars {
+    const val STRUCTURE_PROJECTION = "structure-projection-v1.bin"
+    val NAMES = setOf(STRUCTURE_PROJECTION)
+    const val STAGING_SUFFIX = ".staged"
+    fun stagingPrefix(name: String) = ".$name."
+
+    /** Whether [relativePath] (store-relative, e.g. `reports/runs/<run>/<name>`) names a reserved sidecar or its staging file. */
+    fun isReserved(relativePath: String): Boolean {
+        val segments = relativePath.split('/')
+        if (segments.size != 4 || segments[0] != "reports" || segments[1] != "runs" || segments[2].isEmpty()) return false
+        val name = segments[3]
+        return name in NAMES || NAMES.any { name.startsWith(stagingPrefix(it)) && name.endsWith(STAGING_SUFFIX) }
+    }
+}
