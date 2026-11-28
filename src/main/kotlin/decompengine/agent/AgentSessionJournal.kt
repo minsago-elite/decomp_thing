@@ -432,7 +432,7 @@ class AgentSessionJournal private constructor(
         ): AgentSessionInspection {
             fun refuse(reason: AgentSessionInspectionRefusal) = AgentSessionInspection.Refused(reason)
             val record = directory.resolve("session.json")
-            val state = try {
+            val journal = try {
                 require(directory.isAbsolute && directory == directory.normalize()) { "session directory must be absolute and normalized" }
                 var ancestor = directory.root
                 for (part in directory) {
@@ -447,20 +447,19 @@ class AgentSessionJournal private constructor(
                 }
                 requirePrivate(directory.resolve("session.lock"), directory = false)
                 requirePrivate(record, directory = false)
-                decode(readBounded(record))
+                // The commitment is a digest, not a signature: every field is still type-checked before it is trusted.
+                InspectedJournal(decode(readBounded(record)))
             } catch (failure: InterruptedException) {
                 throw failure
             } catch (_: Exception) {
                 return refuse(AgentSessionInspectionRefusal.TAMPERED)
             }
-            val phase = state.optionalText("phase")
-            if (phase in setOf("QUARANTINED", "LOAD_FAILED") || Files.exists(directory.resolve("quarantine.json"), NOFOLLOW_LINKS)) {
+            if (journal.phase in setOf("QUARANTINED", "LOAD_FAILED") || Files.exists(directory.resolve("quarantine.json"), NOFOLLOW_LINKS)) {
                 return refuse(AgentSessionInspectionRefusal.QUARANTINED)
             }
-            if (!state.getValue("cleanupVerified").jsonPrimitive.boolean) return refuse(AgentSessionInspectionRefusal.CLEANUP_UNVERIFIED)
-            val expected = parseFiles(state.getValue("workspaceFiles").jsonArray)
+            if (!journal.cleanupVerified) return refuse(AgentSessionInspectionRefusal.CLEANUP_UNVERIFIED)
             val observed = try {
-                captureWorkspaceFiles(expected.keys, roots, checkActive)
+                captureWorkspaceFiles(journal.workspaceFiles.keys, roots, checkActive)
             } catch (failure: InterruptedException) {
                 throw failure
             } catch (_: IllegalArgumentException) {
@@ -470,17 +469,26 @@ class AgentSessionJournal private constructor(
             } catch (_: java.io.IOException) {
                 return refuse(AgentSessionInspectionRefusal.WORKSPACE_UNVERIFIED)
             }
-            if (observed != expected) return refuse(AgentSessionInspectionRefusal.WORKSPACE_UNVERIFIED)
+            if (observed != journal.workspaceFiles) return refuse(AgentSessionInspectionRefusal.WORKSPACE_UNVERIFIED)
             // The same completed, cleanup-verified phases chooseSession may load; anything else starts afresh.
-            val sessionId = state.optionalText("sessionId")
-            if (sessionId == null || phase !in LOADABLE_PHASES) return refuse(AgentSessionInspectionRefusal.NOT_RESUMABLE)
-            return AgentSessionInspection.Resumable(
-                journalSha256 = sessionDigest(OracleJson.canonicalBytes(state)),
-                workflowSha256 = state.getValue("workflowSha256").jsonPrimitive.content,
-                taskId = state.getValue("taskId").jsonPrimitive.content,
-                completedTurns = state.getValue("turns").jsonArray.size,
-                acceptedRevisionSha256 = state.optionalText("acceptedRevisionSha256"),
-            )
+            if (journal.sessionId == null || journal.phase !in LOADABLE_PHASES) return refuse(AgentSessionInspectionRefusal.NOT_RESUMABLE)
+            return AgentSessionInspection.Resumable(journal.sha256, journal.workflowSha256, journal.taskId,
+                journal.completedTurns, journal.acceptedRevisionSha256)
+        }
+
+        /** Every field inspection reads, extracted once so a mistyped committed value refuses as tampering. */
+        private class InspectedJournal(state: JsonObject) {
+            val sha256 = sessionDigest(OracleJson.canonicalBytes(state))
+            val phase = text(state, "phase")
+            val cleanupVerified = state.getValue("cleanupVerified").jsonPrimitive.also { require(!it.isString) }.boolean
+            val workspaceFiles = parseFiles(state.getValue("workspaceFiles").jsonArray)
+            val sessionId = if (state.getValue("sessionId") == JsonNull) null else text(state, "sessionId")
+            val workflowSha256 = text(state, "workflowSha256").also(::requireSessionDigest)
+            val taskId = text(state, "taskId").also { require(it.isNotBlank() && it.toByteArray().size <= 256) }
+            val completedTurns = state.getValue("turns").jsonArray.size
+            val acceptedRevisionSha256 = state.optionalText("acceptedRevisionSha256")?.also(::requireSessionDigest)
+
+            private fun text(state: JsonObject, key: String): String = state.getValue(key).jsonPrimitive.also { require(it.isString) }.content
         }
 
         private val LOADABLE_PHASES = setOf("TURN_FINISHED", "ACCEPTED", "REJECTED", "SESSION_READY")

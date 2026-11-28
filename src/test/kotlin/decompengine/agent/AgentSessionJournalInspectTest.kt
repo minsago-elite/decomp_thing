@@ -120,6 +120,12 @@ class AgentSessionJournalInspectTest {
             overrides = mapOf("injected" to JsonPrimitive("value")))
         privateFile(record, encode(extra))
         refused(AgentSessionInspectionRefusal.TAMPERED)
+        // A recomputed commitment is only a digest: mistyped fields are still refused, never coerced.
+        for ((key, value) in listOf("cleanupVerified" to JsonPrimitive("true"), "phase" to JsonNull, "sessionId" to JsonPrimitive(7))) {
+            privateFile(record, encode(completedState("module-a", mapOf("module.c" to sha("int f(void) { return 1; }\n")),
+                overrides = mapOf(key to value))))
+            refused(AgentSessionInspectionRefusal.TAMPERED)
+        }
         // Non-canonical bytes, truncation and an oversized record.
         privateFile(record, String(honest).replace(",", ", ").toByteArray())
         refused(AgentSessionInspectionRefusal.TAMPERED)
