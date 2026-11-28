@@ -18,6 +18,7 @@ import { receive } from '../shared/receiptTime';
 import type { ReceiptTime } from '../shared/receiptTime';
 import type { Received } from '../shared/receiptTime';
 import { MetadataReceipt, StaleMetadataNotice } from '../shared/MetadataReceipt';
+import { useFocusedPositionAnchor } from '../shared/focusAnchor';
 import { canRetainMetadata, isDeletedJob, metadataFailureKind } from '../shared/retainMetadata';
 import { JobDeletion, JobOrganization } from '../jobs/JobLifecycle';
 import { pendingDeletion } from '../jobs/deletionAcknowledgement';
@@ -35,6 +36,8 @@ function JobDetails({ jobId, basePath, runtime, runtimeReceipt, session, generat
   const [stored, setStored] = useState<{ binding: typeof binding; data: Received<JobData> | null; observed: number; error: string; loading: boolean }>(
     { binding, data: null, observed: 0, error: '', loading: true });
   const { data: observation, observed, error, loading } = stored.binding === binding ? stored : { data: null, observed: 0, error: '', loading: true };
+  // Read and stale-data notices above the reader's focus must not move it (#527).
+  useFocusedPositionAnchor(`${loading}/${error}`);
   const job = observation?.value;
   const [refresh, setRefresh] = useState(0);
   /**

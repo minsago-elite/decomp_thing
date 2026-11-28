@@ -143,6 +143,47 @@ it('preserves job metadata node, selection, focus, scroll and receipt through tr
   } finally { auth.dispose(); }
 });
 
+it('keeps the focused job heading in place while read and stale-data notices appear above it', async () => {
+  const auth = await session();
+  let rejectRead: (failure: unknown) => void = () => undefined;
+  let finishRead: (response: unknown) => void = () => undefined;
+  transport.get.mockResolvedValueOnce({ data: jobA })
+    .mockImplementationOnce(() => new Promise((_, reject) => { rejectRead = reject; }))
+    .mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+  history.replaceState(null, '', '/nested/jobs/' + jobA.jobId);
+  const scroller = document.scrollingElement ?? document.documentElement;
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const heading = await screen.findByRole('heading', { name: jobA.displayFilename });
+    const details = heading.closest('section')!;
+    // jsdom has no layout: each read notice rendered above the heading pushes it 50px down the page.
+    const rect = vi.spyOn(heading, 'getBoundingClientRect').mockImplementation(() => {
+      const notices = details.querySelectorAll('p[role="status"], p[role="alert"], p.metadata-stale').length;
+      const top = 900 + notices * 50 - scroller.scrollTop;
+      return { x: 0, y: top, top, right: 300, bottom: top + 30, left: 0, width: 300, height: 30, toJSON: () => ({}) };
+    });
+    heading.tabIndex = -1; heading.focus();
+    scroller.scrollTop = 600;
+    const top = heading.getBoundingClientRect().top;
+    screen.getByRole('button', { name: jobCopy.refreshJob }).click();
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(2));
+    expect(heading.getBoundingClientRect().top).toBe(top);
+    await act(async () => { rejectRead(new ApiClientError('network_error')); await Promise.resolve(); });
+    await screen.findByText(jobCopy.previousJobMetadataMayBeOutdated);
+    expect(document.activeElement).toBe(heading);
+    expect(heading.getBoundingClientRect().top).toBe(top);
+    expect(scroller.scrollTop).toBeGreaterThan(600);
+    screen.getByRole('button', { name: jobCopy.refreshJob }).click();
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(3));
+    await act(async () => { finishRead({ data: jobA }); await Promise.resolve(); });
+    await waitFor(() => expect(screen.queryByText(jobCopy.previousJobMetadataMayBeOutdated)).toBeNull());
+    await waitFor(() => expect(screen.queryByText(jobCopy.refreshingJob)).toBeNull());
+    expect(document.activeElement).toBe(heading);
+    expect(heading.getBoundingClientRect().top).toBe(top);
+    rect.mockRestore();
+  } finally { scroller.scrollTop = 0; auth.dispose(); }
+});
+
 it('keeps asking for a refresh when a refused change\'s readback lands after a newer Refresh failed', async () => {
   Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
   Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });

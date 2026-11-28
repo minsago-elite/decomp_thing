@@ -14,6 +14,7 @@ import { useSession } from '../session/useSession';
 import { receive } from '../shared/receiptTime';
 import type { Received } from '../shared/receiptTime';
 import { MetadataReceipt, StaleMetadataNotice } from '../shared/MetadataReceipt';
+import { useFocusedPositionAnchor } from '../shared/focusAnchor';
 import { canRetainMetadata, isDeletedJob, metadataFailureKind } from '../shared/retainMetadata';
 import { onLibraryChange } from '../jobs/libraryChannel';
 import { forgetAttemptCommandForDeletedJob } from '../jobs/attemptCommandRecovery';
@@ -38,6 +39,8 @@ function History({ jobId, basePath, session, onDeleted }: { jobId: string; baseP
     { binding, data: null, loading: true, error: '', retryable: false });
   const { data: observation, loading, error, retryable } = stored.binding === binding ? stored
     : { data: null, loading: true, error: '', retryable: false };
+  // Read and stale-data notices above the reader's focus must not move it (#527).
+  useFocusedPositionAnchor(`${loading}/${error}`);
   const data = observation?.value;
   const [refresh, setRefresh] = useState(0);
   const heading = useRef<HTMLHeadingElement>(null);
