@@ -383,8 +383,10 @@ it('shows measured bytes separately from publication and stops progress polling 
   expect(screen.getByText(/Received bytes do not confirm job publication/)).toBeTruthy();
   expect(transport.route).not.toHaveBeenCalled();
   const signal = transport.get.mock.calls[0]?.[2].signal;
-  await act(async () => { finish(fixture<ResponseOf<'job'>>('job-lossless')); await Promise.resolve(); });
-  expect(signal?.aborted).toBe(true);
+  if (!signal) throw new Error('The progress read did not receive an abort signal');
+  const pollingStopped = new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+  await act(async () => { finish(fixture<ResponseOf<'job'>>('job-lossless')); await pollingStopped; });
+  expect(signal.aborted).toBe(true);
   const pollsAtAdmission = transport.get.mock.calls.length;
   expect(pollsAtAdmission).toBeGreaterThan(0);
   await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
@@ -392,6 +394,23 @@ it('shows measured bytes separately from publication and stops progress polling 
   expect(transport.route).toHaveBeenCalledOnce();
 });
 
+it.each(['unmount', 'sign-out', 'stop'])('does not enter a queued progress read after %s when the upload ignores abort', async cause => {
+  vi.useFakeTimers();
+  transport.upload.mockImplementation(() => new Promise(() => undefined));
+  const { session, view } = await mount();
+  select(); fireEvent.click(screen.getByRole('button', { name: 'Upload binary' }));
+  expect(transport.get).not.toHaveBeenCalled();
+  await act(async () => {
+    if (cause === 'unmount') view.unmount();
+    else if (cause === 'sign-out') await session.logout();
+    else fireEvent.click(screen.getByRole('button', { name: 'Stop transfer' }));
+  });
+  expect(transport.upload.mock.calls[0]![1].signal?.aborted).toBe(true);
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(transport.get).not.toHaveBeenCalled();
+  expect(transport.upload).toHaveBeenCalledOnce();
+  expect(transport.route).not.toHaveBeenCalled();
+});
 
 it('suspends progress sampling in a background tab without stopping the transfer', async () => {
   vi.useFakeTimers();

@@ -138,10 +138,12 @@ export function Upload({ basePath, session, inLibrary = false }: { basePath: str
     setPhase('pending'); setFeedback({ message: '', kind: 'status' }); setProgress(null);
     const uploadId = crypto.randomUUID().replaceAll('-', '');
     let pollTimer: ReturnType<typeof setTimeout>;
+    controller.signal.addEventListener('abort', () => { clearTimeout(pollTimer); }, { once: true });
     const poll = async () => {
+      if (!live.current || controller.signal.aborted) return;
       // A background tab keeps transferring, but stops sampling progress until it is visible again.
       if (document.visibilityState === 'hidden') {
-        if (live.current && !controller.signal.aborted) pollTimer = setTimeout(() => { void poll(); }, 1000);
+        pollTimer = setTimeout(() => { void poll(); }, 1000);
         return;
       }
       try {
@@ -174,7 +176,7 @@ export function Upload({ basePath, session, inLibrary = false }: { basePath: str
       const invalidInput = error instanceof ApiClientError && ['INVALID_ELF', 'UPLOAD_TOO_LARGE'].includes(error.serverCode ?? '');
       if (invalidInput) setRejectedFileMessage(message);
       setPhase('retry'); setFeedback({ message, kind: invalidInput ? 'input-error' : 'error' });
-    } finally { clearTimeout(pollTimer); controller.abort(); if (active.current === controller) active.current = null; }
+    } finally { controller.abort(); if (active.current === controller) active.current = null; }
   }
   function clearRefused() {
     if (active.current) return;
