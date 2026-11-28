@@ -1637,6 +1637,196 @@ class WebProgramStructureTest {
         assertTrue(retained < 256L * 1024 * 1024, "retained projection bytes $retained")
     }
 
+    // Published structure projection sidecar (#536).
+
+    private val projectionPath = WebSourceCatalogEvidence.projectionPath(runId)
+
+    /** Encodes this revision's projection with the publication path and returns a reference committing [stored]. */
+    private fun Revision.commit(stored: ByteArray = checkNotNull(evidence.encodeProjection(reference))): WebRevisionSourceReference {
+        files[projectionPath] = captured(stored)
+        return reference.copy(structureProjection = decompengine.jobs.WorkflowStructureProjection(
+            WebStructureProjectionCodec.FORMAT_VERSION, sha(stored)))
+    }
+
+    /** One pages instance (so cursors share a key) whose reads use the current [selected] reference and a fresh cache. */
+    private inner class Switchable(val revision: Revision) {
+        var selected = revision.reference
+        val phases = mutableListOf<String>()
+        var retention: WebStructureRetention? = null
+        val pages = WebProgramStructurePages { _, _, _, project ->
+            revision.evidence.readStructureDiagnosed(selected, WebProgramStructureCache(), { phase, _ -> phases += phase },
+                { retention = it }, project)
+        }
+        fun read() = revision.evidence.readStructureDiagnosed(selected, WebProgramStructureCache(), { phase, _ -> phases += phase },
+            { retention = it }) { index, _ -> index }
+        fun all(): List<String> {
+            val reads = mutableListOf<JsonObject>()
+            for (query in listOf("limit=2", "sort=name&order=desc&limit=3", "search=help", "search=0x40", "status=partial",
+                "evidence=unresolved", "ownership=ambiguous", "module=core", "module=extra&sort=id")) {
+                var page = pages.functions("owner", jobId, runId, revisionId, query)
+                reads += page
+                while (next(page) != null) { page = pages.functions("owner", jobId, runId, revisionId, "$query&cursor=${next(page)}"); reads += page }
+            }
+            reads += pages.modules("owner", jobId, runId, revisionId, "limit=1")
+            reads += pages.modules("owner", jobId, runId, revisionId, null)
+            for (kind in listOf("functions", "globals", "types")) reads += pages.module("owner", jobId, runId, revisionId, "core", "kind=$kind")
+            reads += pages.module("owner", jobId, runId, revisionId, "extra", "kind=functions&limit=1")
+            reads += pages.entity(WebStructureKind.FUNCTION, jobId, runId, revisionId, "fn_0000000000401000", null)
+            reads += pages.entity(WebStructureKind.FUNCTION, jobId, runId, revisionId, "fn_0000000000401100", null)
+            reads += pages.entity(WebStructureKind.GLOBAL, jobId, runId, revisionId, "global_0000000000404000", null)
+            reads += pages.entity(WebStructureKind.TYPE, jobId, runId, revisionId, "type_${"c".repeat(64)}", null)
+            return reads.map { it.toString() }
+        }
+    }
+
+    private fun assertSameIndex(expected: WebProgramStructureIndex, actual: WebProgramStructureIndex) {
+        assertEquals(expected.structureVersion, actual.structureVersion)
+        assertEquals(expected.metadataVersion, actual.metadataVersion)
+        assertEquals(listOf(expected.manifestSha256, expected.descriptorSha256, expected.inputSha256),
+            listOf(actual.manifestSha256, actual.descriptorSha256, actual.inputSha256))
+        assertEquals(expected.sourceFileIds.entries.toList(), actual.sourceFileIds.entries.toList())
+        assertEquals(expected.sharedInterfacePath, actual.sharedInterfacePath)
+        assertEquals(expected.unknownPlanReferences, actual.unknownPlanReferences)
+        assertEquals(expected.retainedBytes, actual.retainedBytes)
+        assertEquals(listOf(expected.model?.path, expected.model?.sha256, expected.model?.sizeBytes), listOf(actual.model?.path, actual.model?.sha256, actual.model?.sizeBytes))
+        assertEquals(listOf(expected.plan?.path, expected.plan?.sha256, expected.plan?.sizeBytes), listOf(actual.plan?.path, actual.plan?.sha256, actual.plan?.sizeBytes))
+        assertEquals(listOf(expected.planOutcome.state, expected.planOutcome.reason), listOf(actual.planOutcome.state, actual.planOutcome.reason))
+        for ((left, right) in expected.tables.zip(actual.tables)) {
+            assertContentEquals(left.ids, right.ids); assertContentEquals(left.names, right.names)
+            assertContentEquals(left.addresses, right.addresses); assertContentEquals(left.hasAddress, right.hasAddress)
+            assertContentEquals(left.status, right.status); assertContentEquals(left.offsets, right.offsets)
+            assertContentEquals(left.owners, right.owners); assertContentEquals(left.implementationUnresolved, right.implementationUnresolved)
+            assertContentEquals(left.recoveryUnresolved, right.recoveryUnresolved); assertContentEquals(left.stringCounts, right.stringCounts)
+            assertEquals(left.calls.map { it.toList() }, right.calls.map { it.toList() })
+            assertEquals(left.referencedGlobals.map { it.toList() }, right.referencedGlobals.map { it.toList() })
+            assertContentEquals(left.byAddress, right.byAddress); assertContentEquals(left.byName, right.byName)
+        }
+        assertEquals(expected.modules.map { listOf(it.id, it.sourcePath, it.headerPath, it.functionIds, it.globalIds, it.typeIds,
+            it.boundaryEvidence, it.implementationDeclaration, it.cycle) }, actual.modules.map { listOf(it.id, it.sourcePath, it.headerPath,
+            it.functionIds, it.globalIds, it.typeIds, it.boundaryEvidence, it.implementationDeclaration, it.cycle) })
+        assertEquals(expected.collisions, actual.collisions)
+    }
+
+    @Test fun `a committed projection reads exactly like the canonical records without parsing them`() {
+        for (revision in listOf(standard(), standard(acceptedModules = emptySet()),
+            Revision(model(functions, globals, types), null, listOf("core")))) {
+            val switchable = Switchable(revision)
+            val canonicalIndex = switchable.read()
+            val canonicalRetention = checkNotNull(switchable.retention)
+            val canonicalPages = switchable.all()
+            switchable.selected = revision.commit()
+            switchable.phases.clear(); switchable.retention = null
+            val projectedIndex = switchable.read()
+            assertSameIndex(canonicalIndex, projectedIndex)
+            assertEquals(WebStructureCharge.entries.map { canonicalRetention[it] }, WebStructureCharge.entries.map { checkNotNull(switchable.retention)[it] })
+            assertTrue("decode-projection" in switchable.phases && "verify-projection-evidence" in switchable.phases, "${switchable.phases}")
+            assertFalse(switchable.phases.any { it == "parse-model" || it == "parse-manifest-json" || it == "projection-refused" }, "${switchable.phases}")
+            assertEquals(canonicalPages, switchable.all())
+            // Detail reads still use the committed model at its canonical offsets.
+            assertTrue(revision.reads.count { it.endsWith("/program_model.json") } > 0)
+            // Cache charges are those of the canonical build.
+            val cache = WebProgramStructureCache()
+            revision.evidence.readStructure(switchable.selected, cache) { index, _ -> index }
+            val charged = cache.candidates(WebProgramStructureCache.Prefix(jobId, runId, revisionId, revision.sourceSha, inputSha)).single()
+            val canonicalCache = WebProgramStructureCache()
+            revision.evidence.readStructure(revision.reference, canonicalCache) { index, _ -> index }
+            assertEquals(canonicalCache.candidates(WebProgramStructureCache.Prefix(jobId, runId, revisionId, revision.sourceSha, inputSha))
+                .single().retainedBytes, charged.retainedBytes)
+        }
+    }
+
+    @Test fun `only an available model with a captured or absent plan is published`() {
+        // A malformed plan is bound by its captured digest, so its refusal is published with the model.
+        val malformedPlan = Revision(model(functions), plan(planned("core", listOf("fn_unrecorded"))).copyOf(10), listOf("core"))
+        val published = Switchable(malformedPlan).also { it.selected = malformedPlan.commit() }.read()
+        assertEquals("invalid", published.planOutcome.state)
+        assertTrue(published.modules.isEmpty())
+        assertNull(Revision(null, null, listOf("core")).let { it.evidence.encodeProjection(it.reference) })
+        assertNull(Revision("{".toByteArray(), null, listOf("core")).let { it.evidence.encodeProjection(it.reference) })
+        assertNotNull(standard().let { it.evidence.encodeProjection(it.reference) })
+    }
+
+    @Test fun `swapped stale corrupt or oversized projections fall back to the canonical records`() {
+        val other = Revision(model(functions.take(2)), plan(planned("core", listOf("fn_0000000000401000"))), listOf("core"))
+        val stale = checkNotNull(other.evidence.encodeProjection(other.reference))
+        for (case in listOf("swapped", "stale", "corrupt", "truncated", "oversized-count", "format")) {
+            val revision = standard()
+            val switchable = Switchable(revision)
+            val canonical = switchable.all()
+            val good = checkNotNull(revision.evidence.encodeProjection(revision.reference))
+            val reference = when (case) {
+                // The file no longer has the committed digest.
+                "swapped" -> revision.commit(good).also { revision.files[projectionPath] = captured(stale) }
+                // A digest-consistent sidecar of another revision: its binding refuses it.
+                "stale" -> revision.commit(stale)
+                // Structurally broken bytes under their own digest.
+                "corrupt" -> revision.commit(good.copyOf().also { it[it.size / 2] = (it[it.size / 2].toInt() xor 0x7f).toByte(); it[12] = 9 })
+                "truncated" -> revision.commit(good.copyOf(good.size - 3))
+                // A declared count far beyond the remaining bytes is refused before allocation.
+                "oversized-count" -> revision.commit(good.copyOf().also { bytes ->
+                    val header = java.nio.ByteBuffer.wrap(bytes, 13, 4).int
+                    val strings = 17 + header + 5
+                    java.nio.ByteBuffer.wrap(bytes).putInt(strings, 3_999_999)
+                })
+                else -> revision.commit(good).let { it.copy(structureProjection = it.structureProjection!!.copy(formatVersion = 2)) }
+            }
+            switchable.selected = reference
+            switchable.phases.clear()
+            assertEquals(canonical, switchable.all(), case)
+            if (case != "format") assertTrue("projection-refused" in switchable.phases, "$case ${switchable.phases}")
+            assertTrue("parse-model" in switchable.phases, case)
+        }
+    }
+
+    @Test fun `changed evidence refuses the projection and the canonical records report the change`() {
+        val revision = standard()
+        val switchable = Switchable(revision)
+        switchable.selected = revision.commit()
+        val modelPath = "reports/runs/$runId/source-tree/reports/program_model.json"
+        val original = revision.files.getValue(modelPath)
+        revision.files[modelPath] = captured(original.bytes.copyOf().also { it[it.size - 2] = ' '.code.toByte() })
+        assertEquals("SOURCE_REVISION_CHANGED", assertFailsWith<WebAccessDenied> { switchable.read() }.code)
+        assertTrue("projection-refused" in switchable.phases && "verify-projection-evidence" in switchable.phases, "${switchable.phases}")
+        revision.files[modelPath] = original
+        switchable.phases.clear()
+        switchable.read()
+        assertFalse("projection-refused" in switchable.phases, "${switchable.phases}")
+    }
+
+    @Test fun `an uncommitted or missing sidecar leaves the canonical reader in charge`() {
+        val revision = standard()
+        val switchable = Switchable(revision)
+        val canonical = switchable.all()
+        // Interrupted publication: the sidecar was published but its digest was never committed.
+        revision.commit()
+        revision.reads.clear()
+        assertEquals(canonical, switchable.all())
+        assertFalse(revision.reads.any { it == projectionPath })
+        // A committed digest whose file is gone.
+        switchable.selected = revision.commit()
+        revision.files.remove(projectionPath)
+        switchable.phases.clear()
+        assertEquals(canonical, switchable.all())
+        assertTrue("projection-refused" in switchable.phases)
+    }
+
+    @Test fun `projection decoding refuses every truncation without another failure type`() {
+        val revision = standard()
+        val good = checkNotNull(revision.evidence.encodeProjection(revision.reference))
+        val metadata = revisionSourceMetadataVersion(revision.files.getValue("reports/runs/$runId/source-tree/source_tree_manifest.json").sha256,
+            revision.files.getValue("reports/runs/$runId/source-tree/reports/build_contract.json").sha256, revision.sourceSha)
+        WebStructureProjectionCodec.decode(good, revision.reference, metadata)
+        for (length in (0 until good.size step maxOf(1, good.size / 97)) + (good.size - 1)) {
+            assertFailsWith<WebStructureProjectionRefused>("length $length") {
+                WebStructureProjectionCodec.decode(good.copyOf(length), revision.reference, metadata)
+            }
+        }
+        assertFailsWith<WebStructureProjectionRefused> { WebStructureProjectionCodec.decode(good + 0, revision.reference, metadata) }
+        assertFailsWith<WebStructureProjectionRefused> {
+            WebStructureProjectionCodec.decode(good, revision.reference.copy(revisionId = "revision_other"), metadata)
+        }
+    }
+
     /** The packaged-browser structure seed writes manifests directly; its pinned profile facts must stay current. */
     @Test fun `packaged browser structure seed pins the current generated-C profile declarations`() {
         val pinned = Json.parseToJsonElement(Files.readString(Path.of("scripts/packaged-browser-structure-profile.json"))).jsonObject

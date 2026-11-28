@@ -527,6 +527,53 @@ class WorkflowAttemptStoreTest {
     }
 
     @Test
+    fun `a structure projection commitment binds one ended candidate once and survives restart`() = withRoot { root ->
+        val job = upload(root)
+        val projection = WorkflowStructureProjection(1, "d".repeat(64))
+        lateinit var recorded: WorkflowMutation
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val initial = store.available(job).snapshot
+            val queued = store.create(job, initial.version, NewWorkflowAttempt(WorkflowKind.EXPLORE, LIMITS))
+            assertCode("PROJECTION_BINDING_CONFLICT") {
+                store.recordStructureProjection(job, queued.attempt.runId, queued.snapshot.version, queued.attempt.version, projection)
+            }
+        }
+        val other = upload(root)
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val completed = completeCandidate(store, other)
+            assertCode("VERSION_CONFLICT") {
+                store.recordStructureProjection(other, completed.attempt.runId, completed.snapshot.version, "version_stale", projection)
+            }
+            recorded = store.recordStructureProjection(other, completed.attempt.runId, completed.snapshot.version, completed.attempt.version, projection)
+            assertEquals(projection, recorded.attempt.structureProjection)
+            assertEquals(completed.attempt.candidate, recorded.attempt.candidate)
+            assertCode("PROJECTION_BINDING_CONFLICT") {
+                store.recordStructureProjection(other, completed.attempt.runId, recorded.snapshot.version, recorded.attempt.version,
+                    WorkflowStructureProjection(1, "e".repeat(64)))
+            }
+            // Acceptance still binds the candidate itself, not the projection.
+            val accepted = store.recordAcceptedRevision(other, completed.attempt.runId, recorded.snapshot.version, recorded.attempt.version,
+                acceptance(other, recorded.attempt))
+            assertEquals(projection, accepted.attempt.structureProjection)
+            recorded = accepted
+        }
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            assertEquals(recorded.snapshot, (store.recoverAfterRestart(other) as WorkflowJobInspection.Available).snapshot)
+        }
+        val persisted = stateJson(root, other).readText()
+        assertTrue(Regex("\"structureProjection\": \\{\\s*\"formatVersion\": 1,\\s*\"sha256\": \"d{64}\"\\s*\\}").containsMatchIn(persisted), persisted)
+        // A record without the field (every earlier record) still reads.
+        val legacy = persisted.replace(Regex("\n\\s*\"structureProjection\": \\{[^}]*\\},"), "")
+        assertFalse(legacy.contains("structureProjection"))
+        stateJson(root, other).writeText(legacy)
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val restored = (store.inspect(other) as WorkflowJobInspection.Available).snapshot.attempts.single()
+            assertNull(restored.structureProjection)
+            assertEquals(recorded.attempt.candidate, restored.candidate)
+        }
+    }
+
+    @Test
     fun `CAS prevents competing starts and state changes without losing the winner`() = withRoot { root ->
         val job = upload(root)
         WorkflowAttemptStore.open(root, CLOCK).use { store ->

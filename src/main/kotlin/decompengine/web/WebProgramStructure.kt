@@ -58,6 +58,8 @@ internal class WebStructureTable(
     val calls: Array<Array<String>>,
     val referencedGlobals: Array<Array<String>>,
     val stringCounts: IntArray,
+    /** A stored default order, adopted only when it is exactly this table's address order. */
+    private val presetAddressOrder: IntArray? = null,
 ) {
     val size: Int get() = ids.size
     val index: Map<String, Int> = HashMap<String, Int>(ids.size * 2).also { map ->
@@ -74,7 +76,19 @@ internal class WebStructureTable(
     private val addressOrder = Comparator<Int> { a, b -> compareAddress(a, b) }
     // Total orders with an identity tie-break, built on first use; canonical models are already address-ordered.
     val byAddress: IntArray by lazy {
-        if ((1 until ids.size).all { compareAddress(it - 1, it) < 0 }) IntArray(ids.size) { it } else order(addressOrder)
+        presetAddressOrder?.takeIf(::isAddressOrder)
+            ?: if ((1 until ids.size).all { compareAddress(it - 1, it) < 0 }) IntArray(ids.size) { it } else order(addressOrder)
+    }
+    private fun isAddressOrder(order: IntArray): Boolean {
+        if (order.size != ids.size) return false
+        val seen = BooleanArray(ids.size)
+        for (position in order.indices) {
+            val row = order[position]
+            if (row !in ids.indices || seen[row]) return false
+            seen[row] = true
+            if (position > 0 && compareAddress(order[position - 1], row) >= 0) return false
+        }
+        return true
     }
     val byName: IntArray by lazy {
         order(Comparator { a, b ->

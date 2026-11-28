@@ -269,6 +269,21 @@ class JobStore internal constructor(
         return current
     }
 
+    /**
+     * Stages one run-level sidecar beside the run's reports and atomically publishes it under [name]; the
+     * caller commits its digest only afterwards. A crash leaves at most an uncommitted file or a temporary.
+     */
+    internal fun publishRunSidecar(jobId: String, runId: String, name: String, bytes: ByteArray) {
+        require(name.matches(Regex("[a-z0-9][a-z0-9.-]{0,63}"))) { "invalid run sidecar name" }
+        val directory = runReportsDirectory(jobId, runId)
+        val temporary = Files.createTempFile(directory, ".$name.", ".staged")
+        try {
+            AtomicJobMetadataPublisher.writeAndForce(temporary, bytes)
+            AtomicJobMetadataPublisher.replace(temporary, directory.resolve(name))
+            AtomicJobMetadataPublisher.confirmDirectory(directory)
+        } finally { Files.deleteIfExists(temporary) }
+    }
+
     internal fun resolveRunArtifact(jobId: String, runId: String, relativePath: String): Path {
         require(relativePath.isNotBlank() && !relativePath.contains('\\')) { "invalid workflow artifact path" }
         val segments = relativePath.split('/')
