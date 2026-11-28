@@ -92,6 +92,8 @@ internal class WebRevisionSourceSnapshot(
 
     fun identityIndex(file: WebRevisionSourceFile): Int = identityIndices.getValue(file.evidence.path)
     fun fileId(file: WebRevisionSourceFile): String = revisionSourceFileId(reference, identityIndex(file), file.evidence.path)
+    /** Every file's [fileId], keyed by path in identity order, with one digest prefix for the whole batch. */
+    fun fileIds(): Map<String, String> = revisionSourceFileIds(reference, identityFiles.map { it.evidence.path })
 
     private companion object { val SHA256 = Regex("[a-f0-9]{64}") }
 }
