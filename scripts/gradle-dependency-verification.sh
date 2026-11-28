@@ -1,24 +1,29 @@
 #!/usr/bin/env bash
-# Regenerate or check gradle/verification-metadata.xml from scratch (#2044).
+# Regenerate or check gradle/verification-metadata.xml (#2044).
 #
 #   scripts/gradle-dependency-verification.sh update [gradle args...]
 #   scripts/gradle-dependency-verification.sh check  [gradle args...]
 #
-# Both modes start from the same configuration-only seed, then let Gradle resolve
-# every resolvable configuration of every project (the plugin classpath included)
-# in two passes:
-#   1. sha256,pgp: records signatures and trusted keys where keys are available;
-#   2. sha256: adds a SHA-256 pin for every artifact, including signed ones.
-# scripts/pin-gradle-trusted-keys.py then narrows each trusted key from Gradle's
-# group-wide or regular-expression rule to the exact pinned components.
-# Starting from scratch drops entries no longer resolved, so the result depends
-# only on the build's dependency graph and the committed keyring.
+# update regenerates the file from scratch in two passes, each resolving every
+# resolvable configuration of every project, plugin classpath included:
+#   1. sha256,pgp --export-keys: records signature trust, fetches signing keys
+#      the committed keyring lacks from Gradle's default key servers, and
+#      re-exports gradle/verification-keyring.keys;
+#   2. sha256: adds a SHA-256 pin for every artifact, signed ones included.
+# scripts/gradle-verification-metadata.py finalize then adds the independently
+# verified pins in gradle/verification-supplement.tsv, scopes every trusted key
+# to exact pinned files and disables key servers. Key discovery happens only here.
 #
-# update fetches keys missing from gradle/verification-keyring.keys from Gradle's
-# default key servers and exports the keyring, then disables key servers so
-# verification never contacts them. check never contacts key servers and fails
-# when the committed metadata differs from the regenerated file. Extra arguments,
-# such as resolver retry properties, are passed to both Gradle invocations.
+# check is hermetic with respect to keys and fails on any of:
+#   1. strict resolution of every configuration, plus the plugin classpath,
+#      through scripts/gradle-resolve-all.init.gradle.kts. Gradle's generator uses
+#      lenient artifact views, so this pass makes resolution failures fatal. CI
+#      runs it with an empty Gradle home.
+#   2. a SHA-256-only regeneration whose artifact names and checksums, plus the
+#      supplement, differ from the committed pins. Signature metadata isn't
+#      compared, because it depends on key-server availability.
+#   3. committed verification settings or trust rules that aren't exact.
+# Extra arguments go to every Gradle invocation.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -31,12 +36,14 @@ esac
 
 metadata=gradle/verification-metadata.xml
 keyring=gradle/verification-keyring.keys
-gradlew=${DECOMP_VERIFICATION_GRADLEW:-./gradlew}
+supplement=gradle/verification-supplement.tsv
+tool=(python3 -I -B scripts/gradle-verification-metadata.py)
+gradle=("${DECOMP_VERIFICATION_GRADLEW:-./gradlew}" --no-daemon --console=plain "$@")
 
 mkdir -p build
 work=$(mktemp -d "$PWD/build/gradle-dependency-verification.XXXXXX")
 cp -- "$metadata" "$work/committed.xml"
-if [[ -e $keyring ]]; then cp -- "$keyring" "$work/committed.keys"; fi
+cp -- "$keyring" "$work/committed.keys"
 restore=1
 
 finish() {
@@ -44,9 +51,9 @@ finish() {
   trap - EXIT
   if ((restore)); then
     cp -- "$work/committed.xml" "$metadata"
-    if [[ -e $work/committed.keys ]]; then cp -- "$work/committed.keys" "$keyring"; else rm -f -- "$keyring"; fi
-    rm -f -- gradle/verification-keyring.gpg
+    cp -- "$work/committed.keys" "$keyring"
   fi
+  rm -f -- gradle/verification-keyring.gpg
   rm -rf -- "$work"
   exit "$status"
 }
@@ -58,50 +65,37 @@ seed() {
 <verification-metadata xmlns="https://schema.gradle.org/dependency-verification" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="https://schema.gradle.org/dependency-verification https://schema.gradle.org/dependency-verification/dependency-verification-1.3.xsd">
    <configuration>
       <verify-metadata>true</verify-metadata>
-      <verify-signatures>true</verify-signatures>
+      <verify-signatures>$1</verify-signatures>
       <keyring-format>armored</keyring-format>
-      <key-servers enabled="$1"/>
    </configuration>
 </verification-metadata>
 EOF
 }
 
-generate() {
-  local export_keys=()
-  if [[ $mode == update ]]; then export_keys=(--export-keys); fi
-  "$gradlew" --no-daemon --console=plain "$@" \
-    --write-verification-metadata sha256,pgp "${export_keys[@]}" help
-  "$gradlew" --no-daemon --console=plain "$@" \
-    --write-verification-metadata sha256 help
-  python3 -I -B scripts/pin-gradle-trusted-keys.py "$metadata"
-}
-
 if [[ $mode == update ]]; then
   seed true
-  generate "$@"
-  # Verification uses only the committed armored keyring. Gradle omits the
-  # key-server element when it has its default (enabled) value.
-  sed -i -e '/<key-servers enabled="true"\/>/d' \
-    -e 's|^\( *\)<keyring-format>armored</keyring-format>$|&\n\1<key-servers enabled="false"/>|' "$metadata"
-  if [[ $(grep -c '^ *<keyring-format>armored</keyring-format>$' "$metadata") != 1 ||
-        $(grep -c '^ *<key-servers enabled="false"/>$' "$metadata") != 1 ]]; then
-    echo "regenerated metadata lost the keyring or key-server setting" >&2; exit 1
-  fi
-  rm -f -- gradle/verification-keyring.gpg
+  "${gradle[@]}" --write-verification-metadata sha256,pgp --export-keys help
+  "${gradle[@]}" --write-verification-metadata sha256 help
+  "${tool[@]}" finalize "$metadata" "$supplement"
   restore=0
-  echo "Updated $metadata and $keyring; review the diff, then run: $0 check"
-  exit 0
+  rm -f -- gradle/verification-keyring.gpg
+  echo "Updated $metadata and $keyring; checking the result"
+  "$0" check "$@"
+  exit
 fi
 
+# 1. Strict resolution against the committed metadata.
+"${gradle[@]}" --dependency-verification=strict \
+  --init-script scripts/gradle-resolve-all.init.gradle.kts help resolveAllConfigurations
+# 2. SHA-256-only regeneration, without signature or key lookups.
 seed false
-generate "$@"
+"${gradle[@]}" --write-verification-metadata sha256 help
 cp -- "$metadata" "$work/regenerated.xml"
-if ! cmp -s "$work/committed.xml" "$work/regenerated.xml"; then
-  diff -u --label "committed $metadata" --label "regenerated $metadata" \
-    "$work/committed.xml" "$work/regenerated.xml" >&2 || true
-  echo "Gradle dependency verification metadata is stale." >&2
+cp -- "$work/committed.xml" "$metadata"
+# 3. Compare artifact pins and validate the committed trust rules.
+if ! "${tool[@]}" check "$metadata" "$work/regenerated.xml" "$supplement" "$keyring"; then
+  echo "Gradle dependency verification metadata is stale or invalid." >&2
   echo "Run scripts/gradle-dependency-verification.sh update, review the diff and commit it." >&2
   echo "See docs/gradle-dependency-verification.md." >&2
   exit 1
 fi
-echo "Gradle dependency verification metadata matches the resolved build."
