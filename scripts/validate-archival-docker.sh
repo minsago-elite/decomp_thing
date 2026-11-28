@@ -109,11 +109,24 @@ chmod -R a+rwX "$validation_root"
 
 image=decomp-thing-archival-ci
 # archival-image-build: begin
+# CI passes a read-only Gradle dependency cache beneath build/ (#2044); the
+# image build verifies every artifact it takes from it.
+image_build_context=()
+if [[ -n ${DECOMP_ARCHIVAL_GRADLE_RO_CACHE:-} ]]; then
+  case $DECOMP_ARCHIVAL_GRADLE_RO_CACHE in
+    "$PWD"/build/*) ;;
+    *) echo "archival Gradle read-only cache must be beneath $PWD/build" >&2; exit 2 ;;
+  esac
+  if [[ ! -d $DECOMP_ARCHIVAL_GRADLE_RO_CACHE/modules-2 || -L $DECOMP_ARCHIVAL_GRADLE_RO_CACHE ]]; then
+    echo "archival Gradle read-only cache has no modules-2 directory" >&2; exit 2
+  fi
+  image_build_context=(--build-context "archival-gradle-ro-cache=$DECOMP_ARCHIVAL_GRADLE_RO_CACHE")
+fi
 image_build_started=1
 set +e
 timeout --signal=TERM --kill-after=5s 2740s python3 -I -B scripts/capture-archival-image-build.py \
   "$validation_root" "$validation_device" "$validation_inode" --deadline-seconds 2700 \
-  -- docker build --tag "$image" . \
+  -- docker build --tag "$image" "${image_build_context[@]}" . \
   | timeout --signal=TERM --kill-after=1s 2750s python3 -I -B scripts/capture-archival-image-build.py \
   --parse-receipt --deadline-seconds 2700
 image_build_status=("${PIPESTATUS[@]}")

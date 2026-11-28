@@ -820,6 +820,11 @@ jobs:
     needs: frontend
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      # Repository-local Gradle home for the runner-side resolution, and the
+      # read-only dependency cache handed to the image build (#2044).
+      ARCHIVAL_GRADLE_HOME: ${{ github.workspace }}/build/archival-gradle-home
+      DECOMP_ARCHIVAL_GRADLE_RO_CACHE: ${{ github.workspace }}/build/archival-gradle-ro-cache
     steps:
       - uses: actions/checkout@v7
         with:
@@ -828,7 +833,48 @@ jobs:
       - name: Verify bounded Gradle plugin resolution for archival builds
         timeout-minutes: 12
         run: JAVA_HOME="$JAVA_HOME_21_X64" python3 -B scripts/test-archival-gradle-resolution.py
+      # Restore-only on every event. Only the default-branch push below saves,
+      # so a pull request never publishes an entry another run can restore.
+      - name: Restore the default-branch archival Gradle dependency cache
+        id: archival-gradle-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ github.workspace }}/build/archival-gradle-ro-cache
+          key: archival-gradle-ro-cache-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('gradle/verification-metadata.xml', 'gradle/wrapper/gradle-wrapper.properties', 'settings.gradle.kts') }}
+      - name: Fail on stale Gradle dependency verification metadata
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          if [[ '${{ steps.archival-gradle-cache.outputs.cache-hit }}' == 'true' ]]; then
+            # Serve every pinned artifact from the restored cache, read-only.
+            export GRADLE_RO_DEP_CACHE="$DECOMP_ARCHIVAL_GRADLE_RO_CACHE"
+          fi
+          # Regenerates the metadata from scratch, resolving every configuration
+          # the build and the image build use, and fails on any difference.
+          GRADLE_USER_HOME="$ARCHIVAL_GRADLE_HOME" JAVA_HOME="$JAVA_HOME_21_X64" \
+            scripts/gradle-dependency-verification.sh check \
+            -Dorg.gradle.internal.repository.max.tentatives=8 \
+            -Dorg.gradle.internal.repository.initial.backoff=4000 \
+            -Dorg.gradle.internal.http.connectionTimeout=30000 \
+            -Dorg.gradle.internal.http.socketTimeout=60000
+      - name: Seed the image build from the dependencies resolved in this job
+        if: steps.archival-gradle-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          rm -rf -- "$DECOMP_ARCHIVAL_GRADLE_RO_CACHE"
+          mkdir -p -- "$DECOMP_ARCHIVAL_GRADLE_RO_CACHE"
+          cp -a -- "$ARCHIVAL_GRADLE_HOME/caches/modules-2" "$DECOMP_ARCHIVAL_GRADLE_RO_CACHE/"
+          # Gradle's read-only cache layout excludes lock files and GC state.
+          find "$DECOMP_ARCHIVAL_GRADLE_RO_CACHE" \( -name '*.lock' -o -name gc.properties \) -type f -delete
+          du -sh -- "$DECOMP_ARCHIVAL_GRADLE_RO_CACHE"
       - run: scripts/validate-archival-docker.sh
+      # Saved only after the image build verified every artifact it used.
+      - name: Save the archival Gradle dependency cache from the default branch
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.archival-gradle-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ github.workspace }}/build/archival-gradle-ro-cache
+          key: ${{ steps.archival-gradle-cache.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@v7
         if: always()
         with:

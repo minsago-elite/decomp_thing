@@ -30,8 +30,29 @@ esac
 echo "archival Gradle retry: $MAX_TENTATIVES tentatives, initial backoff $initial_backoff_ms ms," \
   "at most $((initial_backoff_ms * ((1 << (MAX_TENTATIVES - 1)) - 1) / 1000)) s of backoff per resource"
 
+# Optional read-only dependency cache that the archival CI job seeds (#2044).
+# Gradle never writes to it, and strict dependency verification checks every
+# artifact it serves against gradle/verification-metadata.xml, so the seed can
+# only supply pinned artifacts. Without it, Gradle resolves from the declared
+# repositories.
+unset GRADLE_RO_DEP_CACHE
+if [ -n "${ARCHIVAL_GRADLE_RO_DEP_CACHE:-}" ] && [ -d "$ARCHIVAL_GRADLE_RO_DEP_CACHE/modules-2" ]; then
+  if [ ! -s gradle/verification-metadata.xml ]; then
+    echo "archival Gradle dependencies: refusing a read-only cache without verification metadata" >&2
+    exit 2
+  fi
+  seed_digest=$(cd "$ARCHIVAL_GRADLE_RO_DEP_CACHE" && find modules-2 -type f -print0 | LC_ALL=C sort -z |
+    xargs -0r sha256sum | sha256sum | cut -d' ' -f1)
+  echo "archival Gradle dependencies: read-only cache $(cd "$ARCHIVAL_GRADLE_RO_DEP_CACHE" &&
+    find modules-2 -type f | wc -l) files, content digest $seed_digest"
+  export GRADLE_RO_DEP_CACHE="$ARCHIVAL_GRADLE_RO_DEP_CACHE"
+else
+  echo "archival Gradle dependencies: no read-only cache; resolving from the declared repositories"
+fi
+
 exec timeout --signal=TERM --kill-after=30s 45m \
   "${ARCHIVAL_GRADLEW:-./gradlew}" --no-daemon \
+  --dependency-verification=strict \
   -Dorg.gradle.internal.repository.max.tentatives="$MAX_TENTATIVES" \
   -Dorg.gradle.internal.repository.initial.backoff="$initial_backoff_ms" \
   -Dorg.gradle.internal.http.connectionTimeout=30000 \
