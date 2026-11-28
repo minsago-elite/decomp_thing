@@ -363,9 +363,11 @@ returns the same new attempt with `Idempotency-Replayed: true` before any
 eligibility, capacity or capability check, and never schedules again. Without
 registered workflows or retained keyed receipts the route answers 503
 `CAPABILITY_UNAVAILABLE` without reading the body. Production adapters remain
-unregistered and none declares a checkpoint policy yet, so packaged builds
-report retry and resume unavailable; ACP session continuation through the
-shared `AgentSessionJournal` policy still needs a registered adapter (#68).
+unregistered, so packaged builds report retry and resume unavailable. The agent
+reconstruction option declares the read-only `AgentSessionJournal` checkpoint
+policy (#2018) but registers no continuation, so its resume is still
+`RESUME_UNSUPPORTED`; live agent-session resume is pending B2 in
+[#2020](https://github.com/minsago-elite/decomp_thing/issues/2020) (#68).
 
 `GET R/controls` returns `attemptControls`: the run version and state, the
 recorded input revision, `cancel`, `retry` and `resume` each with `available`
@@ -485,8 +487,20 @@ integration with inert graphs; it is not production acceptance evidence. The
 service publication infrastructure rechecks the persisted candidate, versions and
 that the attempt is still the latest before recording any trusted reference.
 
-Production options declare no checkpoint policy yet, so `POST R/recover` and
-`GET R/controls` report resume as `RESUME_UNSUPPORTED`; an explicit retry starts a
+No production option registers a checkpoint continuation, so `POST R/recover` and
+`GET R/controls` report resume as `RESUME_UNSUPPORTED`. Only agent reconstruction
+declares a checkpoint policy: `AgentSessionCheckpointPolicy` reconciles each module
+journal under the predecessor's `.decomp-agent-sessions` through
+`AgentSessionJournal.inspect`. Inspection is bounded and read-only: it never locks,
+quarantines or records a decision. A quarantined or failed-load session maps to
+`SESSION_QUARANTINED`, unverified process cleanup to `CLEANUP_UNVERIFIED`, a
+workspace that differs from the durable hashes to `WORKSPACE_UNVERIFIED`, a tampered
+or misfiled journal to `CHECKPOINT_MISMATCH`, no completed conversation to
+`CHECKPOINT_MISSING`, and completed, cleanup-verified journals to a verified
+`agent-session` checkpoint. That checkpoint is an upper bound and is covered only by
+fixture journals. Agent execution also stays fenced by module-compilation
+containment. Live agent-session resume is pending B2 in
+[#2020](https://github.com/minsago-elite/decomp_thing/issues/2020). An explicit retry starts a
 fresh linked attempt with the predecessor's own option and recorded (possibly
 lowered) limits; recovery never raises them. A new recovery command passes the same
 runtime-prerequisite admission as a fresh start, including the bounded sandbox check
