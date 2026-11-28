@@ -472,10 +472,13 @@ async function loadSessionSemanticsGate(captureFn, gateOrigin) {
 report.captures = [];
 let captureImpl;
 async function capture(target, name, phase, expectedSize) {
-  captureImpl ??= createCapture({ cdp: { call: (...args) => cdp.call(...args) }, directory: root, ledger: report.captures, targetIndex: (candidate) => targets.indexOf(candidate) });
-  assert.equal(await evaluate(target, screenshotGuardExpression(sensitiveValues, {
-    hideFields: false, allowMainAnchor: phase !== 'failure-diagnostic',
-  })), true, 'Screenshot excluded: uncleared fragment, unavailable page or sensitive content');
+  captureImpl ??= createCapture({
+    cdp: { call: (...args) => cdp.call(...args) }, directory: root, ledger: report.captures,
+    targetIndex: (candidate) => targets.indexOf(candidate),
+    guard: (candidate, checkpoint) => evaluate(candidate, screenshotGuardExpression(sensitiveValues, {
+      hideFields: checkpoint.phase === 'failure-diagnostic', allowMainAnchor: checkpoint.phase !== 'failure-diagnostic',
+    }), checkpoint.name),
+  });
   // Chart evidence passes a page clip object and needs the PNG bytes back.
   if (phase !== null && typeof phase === 'object') return captureImpl.clipped(target, name, phase);
   return captureImpl(target, name, phase, expectedSize);
@@ -498,6 +501,8 @@ async function prepareArchive(archivePath) {
   const working = join(work, 'unrelated working directory');
   await fs.mkdir(bins);
   await fs.mkdir(working);
+  const tmp = join(working, 'tmp');
+  await fs.mkdir(tmp);
   // Git scale is the one packaged mode that exercises the server's real Git
   // import capability. Keep it unavailable to every other mode, but expose
   // the host executable through the same owned, Node-free launcher PATH.
@@ -508,7 +513,8 @@ async function prepareArchive(archivePath) {
   }
   // Gradle uses xargs with its default external echo command while parsing JVM options.
   await fs.symlink('/usr/bin/echo', join(bins, 'echo'));
-  const environment = { PATH: bins, JAVA_HOME: javaHome, LANG: 'C.UTF-8' };
+  const environment = { PATH: bins, JAVA_HOME: javaHome, LANG: 'C.UTF-8', TMPDIR: tmp,
+    JDK_JAVA_OPTIONS: '-XX:-UsePerfData -Djava.io.tmpdir=tmp' };
   let fixture = null;
   if (values.mode === 'workflow') {
     // The fake engine's production build step compiles a fixed generated C tree; Node remains absent.
@@ -553,7 +559,7 @@ async function launchApplication(installation, port = '0', frontendOrigin, gitIm
   serverLog = (serverLog + `--- application launch ${launches} ---\n`).slice(-2097152);
   // The fake-engine lane runs the same extracted application JAR beside the test-owned fixture JAR.
   const [command, args] = installation.fixture
-    ? [join(javaHome, 'bin/java'), ['-XX:-UsePerfData', BUDGET_HEAP, '-cp', `${join(installation.app, 'lib')}/*:${installation.fixture.jar}`,
+    ? [join(javaHome, 'bin/java'), [BUDGET_HEAP, '-cp', `${join(installation.app, 'lib')}/*:${installation.fixture.jar}`,
       'decompengine.web.packaged.PackagedFakeEngineKt', '--port', port, '--base-path', '/nested/', '--data-dir', installation.data,
       '--control-dir', installation.fixture.control]]
     : [join(installation.app, 'bin/llm_bin_patch'), ['web', '--ui', values.mode === 'legacy' ? 'legacy' : 'spa', '--host', '127.0.0.1', '--port', port,

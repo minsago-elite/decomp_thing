@@ -286,7 +286,7 @@ class WebJobService(
     retentionHolds: List<JobRetentionHold> = emptyList(),
     private val listingRefusalDiagnosticOutput: (String) -> Unit = {},
     /** Test seam for disposable disk-full fixtures; null measures the actual storage filesystem. */
-    uploadAvailableBytes: (() -> Long)? = null,
+    private val uploadAvailableBytes: (() -> Long)? = null,
 ) : AutoCloseable {
     private data class Registration(val adapter: DurableWebWorkflowAdapter, val limits: decompengine.jobs.WorkflowExecutionLimits,
         val harnessCapabilityId: String?) {
