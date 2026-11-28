@@ -144,6 +144,7 @@ export const sourceCopy = {
   treeRowLimit: 'This view already shows its limit of {limit} rows. Collapse another directory, or open this one on its own page.',
   treeOpenDirectory: 'Open {name} on its own page',
   treeBoundary: 'Expand a directory to load its first page of entries here. Nothing below it is read until you expand it.',
+  treePreviewDisabled: 'The reported runtime does not enable source text previews, so no listed file can be previewed. Listed files can still be opened for their metadata and download.',
   searchDirectory: 'Search these recorded inputs',
   searchForm: 'Source search',
   searchText: 'Search text',

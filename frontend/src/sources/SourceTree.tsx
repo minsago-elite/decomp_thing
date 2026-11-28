@@ -12,6 +12,9 @@ import { beginSourceRead, bindDirectory, directoryReadRoute, removedDirectory, s
 import { SOURCE_TREE_ROW_LIMIT, acceptBranchPage, collapseBranch, continuationCost, entryIdentity, expansionCost, failBranch, startBranch, withinRowLimit } from './tree';
 import type { SourceBranch, SourceBranches } from './tree';
 
+/** Opaque identities use only [A-Za-z0-9_-], so they form valid, unique element IDs. */
+const regionId = (directoryId: string) => `source-tree-${directoryId}`;
+
 type Props = {
   selected: SourceSelection; page: RevisionDirectory; basePath: string; pin: SourceSnapshotPin | null;
   maximumChunkBytes: string; onDeleted: (failure: unknown) => void;
@@ -40,8 +43,10 @@ export function SourceTree({ selected, page, basePath, pin, maximumChunkBytes, o
     const branch = branches.get(pending.directoryId);
     if (branch?.status === 'loading') return;
     settled.current = null;
+    // A completed read hands focus to its first new entry; a failed or refused one to the recovery in its region.
     const entry = branch?.items[pending.index];
-    const fallback = entry ? root.current?.querySelector<HTMLElement>(`[data-source-entry="${entryIdentity(entry)}"]`) ?? null : null;
+    const fallback = (entry ? root.current?.querySelector<HTMLElement>(`[data-source-entry="${entryIdentity(entry)}"]`) : null)
+      ?? document.getElementById(regionId(pending.directoryId))?.querySelector<HTMLElement>('button:not(:disabled), a[href]') ?? null;
     restoreSettledFocus(pending.from, fallback);
   }, [branches]);
 
@@ -101,10 +106,11 @@ export function SourceTree({ selected, page, basePath, pin, maximumChunkBytes, o
     read(branch.directoryId, branch.nextCursor);
   }
 
-  function retry(branch: SourceBranch) {
+  function retry(branch: SourceBranch, control: Element | null) {
     const child: RevisionDirectoryChild = { kind: 'directory', directoryId: branch.directoryId, displayName: branch.displayName, sourceFileCount: branch.sourceFileCount };
-    if (branch.total === null) { collapse(branch.directoryId); expand(child, branch.parentId); }
-    else if (branch.nextCursor !== null) more(branch, null);
+    if (branch.total !== null) { if (branch.nextCursor !== null) more(branch, control); return; }
+    collapse(branch.directoryId); expand(child, branch.parentId);
+    settled.current = { from: control, directoryId: branch.directoryId, index: 0 };
   }
 
   const directoryLink = (directoryId: string) => sourceDirectoryPath(basePath, selected, directoryId, undefined, pin ?? undefined);
@@ -122,7 +128,7 @@ export function SourceTree({ selected, page, basePath, pin, maximumChunkBytes, o
       {branch.status === 'failed' && <div class="notice notice-error">
         <p role="alert">{sourceReadMessage(branch.failure)}</p>
         {removedDirectory(branch.failure) ? <p><a href={directoryLink('root')}>{copy.openRoot}</a></p>
-          : branch.total === null || branch.nextCursor !== null ? <button type="button" onClick={() => retry(branch)}>{copy.treeRetry}</button> : null}
+          : branch.total === null || branch.nextCursor !== null ? <button type="button" onClick={event => retry(branch, event.currentTarget)}>{copy.treeRetry}</button> : null}
       </div>}
       {branch.items.length > 0 && entries(branch.items, branch.directoryId, textMessage(copy.treeContents, { name: branch.displayName }))}
       {incomplete && <p>{message(copy.treeIncomplete, { count: branch.items.length, total: branch.total!,
@@ -150,7 +156,7 @@ export function SourceTree({ selected, page, basePath, pin, maximumChunkBytes, o
     const branch = branches.get(item.directoryId);
     const over = limited.has(item.directoryId);
     const open = branch !== undefined || over;
-    const region = `source-tree-${item.directoryId}`;
+    const region = regionId(item.directoryId);
     return <li key={item.directoryId} class="source-tree-entry">
       <div class="source-tree-row">
         <button type="button" class="source-tree-toggle" aria-expanded={open} {...(open ? { 'aria-controls': region } : {})}
@@ -164,7 +170,11 @@ export function SourceTree({ selected, page, basePath, pin, maximumChunkBytes, o
       {open && <div id={region} class="source-tree-branch">
         {branch ? renderBranch(branch) : <>
           {ownPage(item.directoryId, item.displayName)}
-          {withinRowLimit(pageRows, branches, expansionCost(item)) && <button type="button" onClick={() => expand(item, parentId)}>{copy.treeRetry}</button>}
+          {withinRowLimit(pageRows, branches, expansionCost(item)) && <button type="button" onClick={event => {
+            const control = event.currentTarget;
+            expand(item, parentId);
+            settled.current = { from: control, directoryId: item.directoryId, index: 0 };
+          }}>{copy.treeRetry}</button>}
         </>}
       </div>}
     </li>;
@@ -178,7 +188,7 @@ export function SourceTree({ selected, page, basePath, pin, maximumChunkBytes, o
 
   return <>
     <p>{copy.treeBoundary}</p>
-    {BigInt(maximumChunkBytes) < 4n && <p>{copy.previewDisabled}</p>}
+    {BigInt(maximumChunkBytes) < 4n && <p>{copy.treePreviewDisabled}</p>}
     {entries(page.items, page.directoryId, copy.title, root)}
   </>;
 }

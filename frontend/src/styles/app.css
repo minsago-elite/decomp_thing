@@ -439,7 +439,7 @@ ul.job-actions { list-style: none; padding: 0; }
 .source-tree-row { display: flex; align-items: center; gap: 0.35rem; min-width: 0; }
 .source-tree-row a { min-width: 0; overflow-wrap: anywhere; }
 .source-tree-toggle, .source-tree-spacer { flex: none; width: 2.75rem; min-width: 2.75rem; }
-.source-tree-toggle { padding: 0; }
+.source-tree-toggle { padding: 0; border-color: transparent; }
 .source-tree-chevron { display: block; width: 0; height: 0; border-block: 0.35rem solid transparent; border-inline-start: 0.5rem solid currentColor; transition: transform 120ms ease; }
 .source-tree-toggle[aria-expanded="true"] .source-tree-chevron { transform: rotate(90deg); }
 .source-tree-facts { margin: 0.2rem 0 0; padding-inline-start: 3.1rem; color: var(--muted); font-size: 0.875rem; }
