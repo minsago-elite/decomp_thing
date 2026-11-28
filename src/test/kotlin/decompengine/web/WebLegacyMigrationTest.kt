@@ -269,7 +269,9 @@ class WebLegacyMigrationTest {
             start(mode).use { server ->
                 val upgraded = storageDigest()
                 sweep(server, mode, fixture)
-                assertStorageKept(upgraded, storageDigest(), "opening legacy links changed stored bytes in $mode")
+                // Snapshot under the audit-append barrier: an in-flight session audit append holds the loss marker at "1".
+                assertStorageKept(upgraded, server.server.withAuditAppendsQuiesced { storageDigest() },
+                    "opening legacy links changed stored bytes in $mode")
             }
         }
     }

@@ -599,15 +599,12 @@ class WebApiControllerTest {
         finally { server.stop(); root.toFile().deleteRecursively() }
     }
 
-    /** Client body completion can precede the route finally; await only this test server's admitted handlers. */
+    /**
+     * Client body completion can precede the route's finally, which publishes the phase record. Wait on the
+     * server's admitted-request monitor (not stop(), whose summary freezes the record before its drain).
+     */
     private fun awaitPhaseRequestFinished(server: UploadServer) {
-        val lock = UploadServer::class.java.getDeclaredField("lifecycleLock").apply { isAccessible = true }.get(server)
-        val active = UploadServer::class.java.getDeclaredField("activeRequests").apply { isAccessible = true }
-        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2)
-        while (!synchronized(lock) { active.getInt(server) == 0 }) {
-            check(System.nanoTime() < deadline) { "phase fixture handler did not finish" }
-            Thread.sleep(1)
-        }
+        assertTrue(server.awaitNoAdmittedRequests(30_000), "the phase fixture handler did not finish")
     }
 
     /** Envelope for oneOf documents whose field set depends on their state. */
