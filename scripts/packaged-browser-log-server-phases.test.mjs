@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { recordCleanupTruth } from './packaged-browser-capture.mjs';
 import {
   createServerPhaseCollector, serverPhaseReport, UNAVAILABLE_NO_RECORD, COLLECTOR_ERROR_RESULT,
   MAX_LINE_BYTES, MAX_SCANNED_BYTES,
@@ -295,7 +296,7 @@ function once(text, anchor) {
   return index;
 }
 const IMPORT = "import { createServerPhaseCollector, serverPhaseReport } from './packaged-browser-log-server-phases.mjs';\n";
-const LAUNCH = "async function launchApplication(installation, port = '0', frontendOrigin) {";
+const LAUNCH = "async function launchApplication(installation, port = '0', frontendOrigin, gitImportRoot) {";
 const RING_CALLBACK = "  application.stderr.on('data', (chunk) => { applicationError = (applicationError + chunk).slice(-1048576); phases?.push(chunk); });\n";
 const ALL_SETTLED = '  const cleanup = await Promise.allSettled([stop(browser), stop(application), stop(vite)]);\n';
 const FIELD = "  if (values.mode === 'logs') report.serverDownloadPhases = serverPhaseReport(applicationPhases);\n";
@@ -428,7 +429,8 @@ async function runFinalizer(body, { mode = 'logs', collector = null, rejectAppli
   const processFake = { exitCode: 1 };
   const application = { name: 'application' };
   const context = vm.createContext({
-    cdp: { call: async (method) => { log.push(`cdp:${method}`); } },
+    cdp: { call: async (method) => { log.push(`cdp:${method}`); }, lateEvidence: () => ({ settlements: [], dropped: 0 }) },
+    recordCleanupTruth,
     stop: async (child) => {
       log.push(`stop:${child?.name}`);
       if (child === application && recordDuringStop) collector.push(Buffer.from(recordDuringStop));
