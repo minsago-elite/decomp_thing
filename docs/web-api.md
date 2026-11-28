@@ -1568,18 +1568,26 @@ reads only that directory's first page; each further page is one explicit reques
 with its continuation. Nothing below an expanded directory is read until it is
 expanded too, and collapsing discards its loaded entries. Every expansion page must
 match the snapshot pin and the expanded row's parent, label and file count, and must
-continue the server's order without duplicates. Otherwise the branch shows a fixed
-refusal with a retry. One view mounts at most 500 rows, the D0 DOM/list budget.
-An expansion or page that could exceed it opens nothing and links to that directory's
-own page instead. Expanded state is not part of the URL, but every link names the exact
-job/run/revision, an opaque ID and the pin. File rows state why they cannot be
-previewed: not declared viewable, or over the 8 MiB reader limit. A runtime without
-previews is stated once. A directory selector from another revision
-(`SOURCE_DIRECTORY_NOT_FOUND`), an unregistered revision (`REVISION_NOT_FOUND`) and
-an unavailable snapshot (`503 SOURCE_REVISION_UNAVAILABLE`) each have fixed copy.
+continue the server's order. A page advertises a continuation exactly while entries
+remain, and a continuation adds at least one entry. Otherwise the branch shows a fixed
+refusal, with a retry only when the row budget still allows the read. One view mounts at
+most 500 rows, the D0 DOM/list budget. An expansion or page that could exceed it reads
+nothing and links to that directory's own page instead. Collapsing a directory also
+drops every over-limit mark inside it. All branch transitions update one immutable tree
+state synchronously, so a read that settles before the next render is never overwritten.
+One persistent polite status region reports each read's start and its complete or
+partial outcome. Indentation stops after six levels; deeper branches state their level.
+Expanded state is not part of the URL, but every link names the exact job/run/revision,
+an opaque ID and the pin. File rows state why they cannot be previewed: not declared
+viewable, or over the 8 MiB reader limit. A runtime without previews is stated once.
+A directory selector from another revision (`SOURCE_DIRECTORY_NOT_FOUND`), inline or as
+the page, recovers through the unpinned revision root and a comparison. An unregistered
+revision (`REVISION_NOT_FOUND`) and an unavailable snapshot
+(`503 SOURCE_REVISION_UNAVAILABLE`) each have fixed copy.
 Vitest route controls (`frontend/tests/source-tree.test.tsx`) run a contract-decoded
-24,623-file synthetic tree and count requests and bytes per expansion. They are jsdom
-controls, not packaged-browser timing or heap qualification.
+24,623-file synthetic tree and count requests and bytes per expansion. The packaged
+`--mode source-tree` browser check measures the same tree shape against the real JVM;
+[delivery](web-delivery.md) describes its budgets and evidence.
 
 ### Bounded canonical input source reads
 
