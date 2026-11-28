@@ -212,6 +212,31 @@ it('moves focus from a control that Back or Forward disabled to the restored log
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
+it('clears the previous window when Back restores another position, so a failed read shows its error and Retry', async () => {
+  const auth = await session();
+  history.replaceState(null, '', logs);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(showing(801, 1000));
+    fireEvent.click(screen.getByRole('button', { name: 'Load earlier lines' }));
+    await screen.findByText(showing(301, 1000));
+    fireEvent.click(await searchFor('needle'));
+    await screen.findByText(showing(32, 531));
+    const serve = transport.get.getMockImplementation()!;
+    transport.get.mockImplementation((kind, path, options) => kind === 'logRange'
+      ? Promise.reject(new Error('unavailable range')) : serve(kind, path, options));
+    await traverse('back', at(301));
+    expect(await screen.findByText('The build log could not be read.')).toBeTruthy();
+    // No line of the entry just left stands under the restored address, and the saved position can be retried.
+    expect(document.querySelectorAll('.log-row')).toHaveLength(0);
+    expect(screen.queryByText(/^Showing lines /u)).toBeNull();
+    transport.get.mockImplementation(serve);
+    fireEvent.click(screen.getByRole('button', { name: 'Try reading the log again' }));
+    expect(await screen.findByText(showing(291, 790))).toBeTruthy();
+    expect(`${location.pathname}${location.search}`).toBe(at(301));
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
 it('parses only the closed log keys and refuses a position with no room in the address', () => {
   expect(logLocation('')).toBeNull();
   expect(logLocation(`?x=${'y'.repeat(4096)}`)).toBeNull();

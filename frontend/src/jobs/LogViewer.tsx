@@ -209,8 +209,14 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     if (installed.current?.key === savedKey && installed.current.read === read) return;
     const first = installed.current === null;
     installed.current = { key: savedKey, read };
+    if (!first) {
+      // The previous entry's lines never stand under the restored address: a failed restoration shows its error and
+      // Retry, not unrelated lines. Recovery reads keep their own controls and do not pass through here.
+      cancelReads(); bufferRef.current = null; setBuffer(null); setNotice(''); setError(''); setSavedIssue(null);
+      setStatus({ state: 'loading' });
+    }
     if (saved) restore(saved);
-    else void newest(first ? 'end' : 'replace');
+    else void newest('end');
   }, [savedKey, read]);
   /** Record a deliberate position in the address; Back then returns to the position it replaced. */
   const publish = (next: LogPosition | null, replace = false) => {
