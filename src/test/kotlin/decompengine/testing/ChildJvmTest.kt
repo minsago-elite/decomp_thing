@@ -205,6 +205,7 @@ class ChildJvmTest {
             "oracle/gcc/GccBundledGhidraDeploymentReferenceTest.kt :: runInstalledProbe :: command" to (1 to PRIVATE_ROOT),
             "oracle/gcc/GccInstalledCliInvocation.kt :: invokeInstalledGccCli :: selectedCommand" to (1 to START_SCRIPT),
             "oracle/machinecalls/IndependentMachineCallWorkerV1Test.kt :: `pinned bundled runtime initializes and decodes bytes in a fresh worker JVM` :: Path.of(System.getProperty(\"java.home\"),\"bin/java\").toString()" to (1 to PRIVATE_ROOT),
+            "oracle/reference/ReferenceCorpusWorkerPinnedImageTest.kt :: `real worker reproduces every frozen metadata case in the pinned native image` :: command" to (1 to PRIVATE_ROOT),
             "project/GhidraReferencedBytesExporterTest.kt :: run :: arguments" to (1 to PRIVATE_ROOT),
             "project/NativeCallCollectorRealTest.kt :: run :: arguments" to (1 to PRIVATE_ROOT),
             "project/NativeInferredInterfaceCollectorRealTest.kt :: run :: arguments" to (1 to PRIVATE_ROOT),
