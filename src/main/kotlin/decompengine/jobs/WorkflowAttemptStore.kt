@@ -1,5 +1,6 @@
 package decompengine.jobs
 
+import decompengine.acp.LinuxFilesystemSyscalls
 import decompengine.oracle.core.OracleJson
 import decompengine.oracle.core.StrictJsonLimits
 import decompengine.repair.RepairBudgetExceededException
@@ -247,7 +248,7 @@ internal fun interface WorkflowStoreFaultInjector { fun hit(point: WorkflowStore
  * The configured root and reserved state/lock filenames are application-owned, not upload paths.
  */
 class WorkflowAttemptStore private constructor(
-    private val root: Path, private val ownerChannel: FileChannel, private val ownerLock: FileLock,
+    private val root: Path, private val rootFileKey: Any?, private val ownerChannel: FileChannel, private val ownerLock: FileLock,
     private val clock: Clock, private val faultInjector: WorkflowStoreFaultInjector, private val ownerToken: Any,
     private val newId: (String) -> String,
     private val beforeRecordOpen: (Path) -> Unit,
@@ -813,17 +814,20 @@ class WorkflowAttemptStore private constructor(
 
     private fun requireJobDirectory(directory: Path) {
         val attributes = recordAttributes(directory)
-        if (attributes != null) {
-            if (!attributes.isDirectory) throw InadmissibleJobDirectoryException()
-            return
-        }
-        // ENOENT on the full path could also mean that the configured storage root disappeared.
-        // Confirm the missing job name under the owned root before reporting a missing resource.
+        if (attributes?.isDirectory == true) return
+        // A negative pathname probe is authoritative only under the directory the store opened.
         try {
-            decompengine.acp.LinuxFilesystemSyscalls.openRoot(root).use { parent ->
-                val entry = decompengine.acp.LinuxFilesystemSyscalls.openPathAtOrNull(parent.fd, directory.fileName.toString())
-                    ?: fail("JOB_NOT_FOUND", "The job storage directory is missing.")
-                entry.close()
+            LinuxFilesystemSyscalls.openRoot(root).use { parent ->
+                val pinnedRoot = Files.readAttributes(LinuxFilesystemSyscalls.descriptorPath(parent), BasicFileAttributes::class.java)
+                if (rootFileKey == null || pinnedRoot.fileKey() != rootFileKey) {
+                    fail("INVALID_STORAGE_ENTRY", "The workflow storage directory changed during inspection.")
+                }
+                val entry = LinuxFilesystemSyscalls.openPathAtOrNull(parent.fd, directory.fileName.toString())?.use { it.identity }
+                if (recordAttributes(root)?.fileKey() != rootFileKey) {
+                    fail("INVALID_STORAGE_ENTRY", "The workflow storage directory changed during inspection.")
+                }
+                if (entry == null && attributes == null) fail("JOB_NOT_FOUND", "The job storage directory is missing.")
+                if (entry != null && !entry.isDirectory && attributes != null) throw InadmissibleJobDirectoryException()
                 fail("INVALID_STORAGE_ENTRY", "The job storage entry changed during inspection.")
             }
         } catch (failure: java.io.IOException) {
@@ -879,6 +883,7 @@ class WorkflowAttemptStore private constructor(
             Files.createDirectories(normalized)
             if (!Files.isDirectory(normalized, NOFOLLOW_LINKS)) fail("INVALID_STORAGE_ROOT", "Workflow storage must be an owned directory.")
             val canonical = normalized.toRealPath()
+            val rootFileKey = Files.readAttributes(canonical, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey()
             val token = Any()
             if (JVM_OWNERS.putIfAbsent(canonical, token) != null) fail("OWNERSHIP_CONFLICT", "Another server owns this job storage; stop it before opening workflow storage.")
             var channel: FileChannel? = null
@@ -886,7 +891,10 @@ class WorkflowAttemptStore private constructor(
                 channel = FileChannel.open(canonical.resolve(".workflow-owner.lock"), CREATE, WRITE, NOFOLLOW_LINKS)
                 val lock = try { channel.tryLock() } catch (_: OverlappingFileLockException) { null }
                 if (lock == null) fail("OWNERSHIP_CONFLICT", "Another server owns this job storage; stop it before opening workflow storage.")
-                return WorkflowAttemptStore(canonical, channel, lock, clock, faultInjector, token, newId, beforeRecordOpen)
+                if (Files.readAttributes(canonical, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey() != rootFileKey) {
+                    fail("INVALID_STORAGE_ROOT", "Workflow storage changed while ownership was acquired.")
+                }
+                return WorkflowAttemptStore(canonical, rootFileKey, channel, lock, clock, faultInjector, token, newId, beforeRecordOpen)
             } catch (failure: Throwable) {
                 try { channel?.close() } finally { JVM_OWNERS.remove(canonical, token) }
                 throw failure

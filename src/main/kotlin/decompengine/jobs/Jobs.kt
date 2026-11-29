@@ -441,6 +441,8 @@ class JobStore internal constructor(
                 .takeIf { it.identity.linkCount == 1 }
         } catch (changed: ArtifactChangedException) {
             throw changed
+        } catch (denied: ArtifactAccessUnavailableException) {
+            throw denied
         } catch (_: JobStoreException) {
             null
         }

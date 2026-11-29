@@ -2915,6 +2915,7 @@ class ModuleRevisionGraphTest {
             val attempt = try {
                 graph.beginAttempt(listOf("src/modules/alpha.c"))
             } catch (changed: StableFileChangedException) {
+                assertEquals("stable file-read descriptor changed while it was read: src/modules/alpha.c", changed.message)
                 assertNotEquals(readCtime, restoredCtime)
                 assertNull(graph.snapshot.pendingAttemptId)
                 assertContentEquals(initialGraph, graphPath.readBytes())

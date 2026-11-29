@@ -111,6 +111,32 @@ class WebSourceArchiveRoutesTest {
         fail("archive verification did not finish")
     }
 
+    @Test fun `archive status distinguishes a missing archive from denied metadata and recovers`() = withFixture { fixture ->
+        val archive = fixture.archive
+        val retained = archive.resolveSibling("held-archive.zip")
+        Files.move(archive, retained)
+        try {
+            assertEquals("missing", status(fixture).getValue("archive").jsonObject.getValue("state").jsonPrimitive.content)
+        } finally {
+            Files.move(retained, archive)
+        }
+        val permissions = Files.getPosixFilePermissions(archive)
+        try {
+            Files.setPosixFilePermissions(archive, emptySet())
+            org.junit.jupiter.api.Assumptions.assumeFalse(Files.isReadable(archive), "process can read mode-000 files")
+            val response = get(fixture, "${fixture.revision}/source-archive")
+            assertEquals(503, response.statusCode())
+            val body = response.body().decodeToString()
+            assertEquals("ARTIFACT_UNAVAILABLE", Json.parseToJsonElement(body).jsonObject.getValue("error").jsonObject.getValue("code").jsonPrimitive.content)
+            assertFalse(body.contains(fixture.root.toString()))
+        } finally {
+            Files.setPosixFilePermissions(archive, permissions)
+        }
+        val restored = status(fixture).getValue("archive").jsonObject
+        assertEquals("present", restored.getValue("state").jsonPrimitive.content)
+        assertEquals(sha256(Files.readAllBytes(archive)), restored.getValue("sha256").jsonPrimitive.content)
+    }
+
     @Test fun `archive status identifies revision build and digest and only an explicit verification labels it verified`() = withFixture { fixture ->
         val bytes = Files.readAllBytes(fixture.archive)
         val before = status(fixture)

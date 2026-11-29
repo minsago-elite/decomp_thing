@@ -1,6 +1,7 @@
 package decompengine.web
 
 import com.sun.net.httpserver.HttpExchange
+import decompengine.jobs.ArtifactAccessUnavailableException
 import decompengine.jobs.WorkflowJobInspection
 import java.security.MessageDigest
 import decompengine.repair.StableFileMetadata
@@ -13,8 +14,11 @@ internal class WebJobArtifactStore(private val jobs: WebJobService) : WebArtifac
         is WorkflowJobInspection.Available -> inspection.snapshot.attempts
         is WorkflowJobInspection.Unavailable -> throw WebJobServiceException(inspection.diagnostic.code, inspection.diagnostic.message)
     }
-    override fun metadata(jobId: String, runId: String, path: String, cancellationCheck: () -> Unit) =
+    override fun metadata(jobId: String, runId: String, path: String, cancellationCheck: () -> Unit) = try {
         jobs.runArtifactMetadata(jobId, runId, path, cancellationCheck)
+    } catch (_: ArtifactAccessUnavailableException) {
+        throw WebAccessDenied(503, "ARTIFACT_UNAVAILABLE", "The artifact metadata could not be read.")
+    }
     override fun stream(jobId: String, runId: String, path: String, expected: StableFileMetadata, declaredSize: (Long) -> Unit,
         consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit) =
         jobs.streamRunArtifact(jobId, runId, path, expected, declaredSize, consume, cancellationCheck)
