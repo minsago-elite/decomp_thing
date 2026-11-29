@@ -1,5 +1,7 @@
 package decompengine.web
 
+import decompengine.testing.ChildJvm.withRepositoryTemporary
+import decompengine.testing.ChildJvm
 import decompengine.jobs.JobStore
 import decompengine.jobs.elfFixture
 import decompengine.project.GeneratedCMakeReconstructionProfile
@@ -187,7 +189,7 @@ class WebLegacyMigrationTest {
 
     private class Server(val server: UploadServer, val executions: AtomicInteger) : AutoCloseable {
         val origin get() = "http://127.0.0.1:${server.serverPort}"
-        override fun close() = server.stop()
+        override fun close() = server.stopWhenIdle()
     }
 
     private fun start(mode: WebUiMode, data: Path = root): Server {
@@ -269,6 +271,7 @@ class WebLegacyMigrationTest {
             start(mode).use { server ->
                 val upgraded = storageDigest()
                 sweep(server, mode, fixture)
+                server.server.awaitRequestsIdle() // An in-flight session audit append holds the loss marker at "1".
                 assertStorageKept(upgraded, storageDigest(), "opening legacy links changed stored bytes in $mode")
             }
         }
@@ -369,12 +372,11 @@ class WebLegacyMigrationTest {
                 // A second JVM cannot see the local owners map: this exercises the actual file lock and
                 // Main's refusal boundary, including the fixed stderr message and exit status.
                 val process = ProcessBuilder(
-                    Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                    "-XX:-UsePerfData", "-Djava.io.tmpdir=${System.getProperty("java.io.tmpdir")}",
+                    *ChildJvm.command().toTypedArray(),
                     "-cp", System.getProperty("java.class.path"), "decompengine.MainKt", "web",
                     "--host", "127.0.0.1", "--port", "0", "--ui", mode.name.lowercase(),
                     "--data-dir", root.toAbsolutePath().toString(),
-                ).apply { environment().clear() }.start()
+                ).apply { environment().clear() }.withRepositoryTemporary().start()
                 try {
                     assertTrue(process.waitFor(60, TimeUnit.SECONDS), "$mode contender did not exit")
                     val stdout = process.inputStream.readNBytes(16 * 1024).decodeToString()

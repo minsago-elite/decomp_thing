@@ -80,7 +80,11 @@ internal class WebApiController(
     private val eventStream = WebEventStream(access, streamResources, progressPages, read = { jobId, runId ->
         readWebProgress(jobs, jobId, runId).second
     }, clock = clock, deleted = { jobId -> jobs.deletedJob(jobId) != null })
-    private val jobPages = WebJobPages(jobs::collectionRecords, checkpointedSource = jobs::collectionRecordsWithProgress)
+    private val jobPages = WebJobPages(jobs::collectionRecords,
+        checkpointedSource = jobs::collectionRecordsWithProgress,
+        collectionVersion = jobs::dashboardCollectionVersion,
+        collectionStamp = jobs::dashboardStorageStamp,
+        collectionSeed = jobs::takeDashboardCollectionSeed)
     private val lifecycle = WebJobLifecycleController(access, jobs, jobMutations, assets.basePath, jobPages::invalidate)
 
     // One private resource pattern per line, so independent route additions merge cleanly.
@@ -105,6 +109,7 @@ internal class WebApiController(
         "jobs/[^/]+/artifacts/[^/]+/content",
         "jobs/[^/]+/runs/[^/]+/queue-position",
         "jobs/[^/]+/repositories(?:/[^/]+(?:/operations/[^/]+)?)?",
+        "jobs/[^/]+/repositories/[^/]+/(?:status|history|diff|refs)",
         "jobs/[^/]+/(?:deletion-preview|operations/[^/]+)",
         "jobs/[^/]+/runs/[^/]+/revisions/[^/]+/source-search",
         "jobs/[^/]+/runs/[^/]+/revisions/[^/]+/source-diff(?:/(?:file|patch))?",
@@ -218,7 +223,7 @@ internal class WebApiController(
                     }
                 }
                 resource == "agent/preflight" -> agentPreflights.handle(exchange)
-                resource.matches(Regex("jobs/[^/]+/repositories(?:/[^/]+(?:/operations/[^/]+)?)?")) -> gitRoutes.handle(exchange, resource.split('/'))
+                resource.matches(Regex("jobs/[^/]+/repositories(?:/[^/]+(?:/operations/[^/]+|/(?:status|history|diff|refs))?)?")) -> gitRoutes.handle(exchange, resource.split('/'))
                 resource == "storage" || resource == "storage/maintenance-preview" -> lifecycle.storage(exchange, resource != "storage")
                 resource.matches(Regex("jobs/[^/]+/deletion-preview")) -> lifecycle.deletionPreview(exchange, resource.split('/')[1])
                 resource.matches(Regex("jobs/[^/]+/operations/[^/]+")) -> {
@@ -573,7 +578,7 @@ internal class WebApiController(
             } else if (failure.code in setOf("JOB_NOT_FOUND", "RUN_NOT_FOUND") && deletedJobResource(resource)) {
                 access.sendDenied(exchange, WebAccessDenied(410, "RESOURCE_GONE", "This job was deleted. Only its deletion record is retained."))
             } else {
-                val status = if (failure.code in setOf("JOB_NOT_FOUND", "RUN_NOT_FOUND")) 404 else if (failure.code == "ARTIFACT_CHANGED") 409 else 503
+                val status = if (failure.code in setOf("JOB_NOT_FOUND", "RUN_NOT_FOUND")) 404 else if (failure.code in setOf("ARTIFACT_CHANGED", "JOB_LIBRARY_FULL")) 409 else 503
                 access.sendDenied(exchange, WebAccessDenied(status, if (status == 404) "NOT_FOUND" else publicWebDiagnosticCode(failure.code),
                     publicWebDiagnosticMessage(failure.code)))
             }
