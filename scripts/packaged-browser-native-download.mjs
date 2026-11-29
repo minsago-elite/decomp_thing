@@ -6,13 +6,18 @@ import { join } from 'node:path';
 /** Click an attachment and check what the browser saved against independent fixture bytes. */
 export async function nativeDownloadByClick({ cdp, tab, evaluate, waitFor, directory, text, expected, expectedDigest, expectedFilename, activation = 'pointer', timeout = 20_000 }) {
   assert.ok(activation === 'pointer' || activation === 'keyboard');
-  const before = await evaluate(tab, `(() => {
+  await cdp.call('Page.bringToFront', {}, tab.sessionId);
+  const before = await evaluate(tab, `(async () => {
     const links = [...document.querySelectorAll('a[download]')].filter(a => a.textContent === ${JSON.stringify(text)});
     if (links.length !== 1) return { count: links.length };
     const link = links[0];
-    link.scrollIntoView({ block: 'center' });
+    link.scrollIntoView({ block: 'center', behavior: 'instant' });
     if (${activation === 'keyboard'}) link.focus();
+    await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
     const rect = link.getBoundingClientRect();
+    if (${activation === 'pointer'} && !link.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))) {
+      throw new Error('Download link is outside the pointer hit target');
+    }
     return { count: 1, href: link.href, focused: document.activeElement === link, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2,
       url: location.href, history: history.length };
   })()`);
