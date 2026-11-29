@@ -28,6 +28,7 @@ internal class WebApiController(
     private val capacity: (() -> JsonObject)? = null,
     private val readExplorationArtifact: (String, String, Long) -> decompengine.repair.StableRegularFile = jobs::readArtifact,
     private val logDownloadPhases: WebLogDownloadPhases = WebLogDownloadPhases(),
+    internal val artifactDownloads: WebArtifactDownloads = WebArtifactDownloads(),
 ) : AutoCloseable {
     private val auditRecorder = WebAuditRecorder(access, audit)
     private val supportExport = WebSupportExport(jobs, audit, ::runtimeJson, ::limitsJson, ::capabilitiesJson, clock)
@@ -65,7 +66,6 @@ internal class WebApiController(
     })
     private val artifactStore = WebJobArtifactStore(jobs)
     private val artifactCatalog = WebArtifactCatalog(artifactStore)
-    internal val artifactDownloads = WebArtifactDownloads()
     private val sourceArchives = archiveEvidence?.let { evidence ->
         WebSourceArchives(jobs::readRevisionSources, jobs::getAttempt, artifactStore, { job, run ->
             try { jobs.readArtifact(job, "reports/runs/$run/source-tree/reports/build_contract.json", 1_048_576).bytes }

@@ -307,6 +307,7 @@ class JobStore internal constructor(
         relativePath: String,
         maximumBytes: Long,
         distinguishInitialAbsence: Boolean = false,
+        cancellationCheck: () -> Unit = {},
     ): StableRegularFile {
         jobDirectory(jobId)
         require(relativePath.startsWith("reports/") && relativePath.length <= 4096 &&
@@ -316,7 +317,7 @@ class JobStore internal constructor(
             }
         ) { "artifact path must be a canonical report path" }
         return contained("artifact", preserveInitialAbsence = distinguishInitialAbsence) {
-            readStableRegularFile(root, "$jobId/$relativePath", maximumBytes).requireSingleName("artifact")
+            readStableRegularFile(root, "$jobId/$relativePath", maximumBytes, cancellationCheck = cancellationCheck).requireSingleName("artifact")
         }
     }
 
