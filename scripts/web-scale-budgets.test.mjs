@@ -142,6 +142,18 @@ test('an aborted response needs its own complete body and the real HTTP headers,
   }
 });
 
+test('a HEAD response can prove exact headers without counting its declared representation length', () => {
+  const ledger = createTransferLedger();
+  const url = 'http://127.0.0.1:1234/nested/api/v1/source/content';
+  const head = 'HTTP/1.1 200 OK\r\nContent-Length: 12345\r\n\r\n';
+  ledger.markHeadRequest('head', url);
+  assert.equal(ledger.get('head').finished, false);
+  ledger.headers('head', url, head);
+  assert.deepEqual(ledger.get('head'), { requestId: 'head', url, bytes: Buffer.byteLength(head), finished: true });
+  ledger.headers('get', url, head);
+  assert.equal(ledger.get('get').finished, false);
+});
+
 test('each workflow sign-in and upload needs its own response and transfer', () => {
   const transfers = createTransferLedger();
   const target = { transfers, requests: [], responses: [] };

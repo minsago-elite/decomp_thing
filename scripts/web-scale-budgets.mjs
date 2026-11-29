@@ -154,14 +154,15 @@ export function createPeakTracker() {
 }
 
 /** Only a plain HTTP/1 fixed-length response can be reconstructed from exact wire headers and body. */
-function fixedLengthWireHead(headersText) {
+function parseWireHead(headersText) {
   if (typeof headersText !== 'string' || !/^HTTP\/1\.[01] [1-5][0-9]{2} /.test(headersText) ||
-      !headersText.endsWith('\r\n\r\n') || /\r\n(?:transfer-encoding|content-encoding):/i.test(headersText)) return null;
+      !headersText.endsWith('\r\n\r\n') || /[^\x09\x0a\x0d\x20-\x7e]/.test(headersText)) return null;
+  const headBytes = Buffer.byteLength(headersText);
+  if (/\r\n(?:transfer-encoding|content-encoding):/i.test(headersText)) return { headBytes, bodyBytes: null };
   const lengths = headersText.split('\r\n').filter(line => /^content-length:/i.test(line));
   const match = lengths.length === 1 && /^content-length:[ \t]*([0-9]+)[ \t]*$/i.exec(lengths[0]);
   const bodyBytes = match && Number(match[1]);
-  if (!Number.isSafeInteger(bodyBytes) || bodyBytes <= 0) return null;
-  return { bodyBytes, headBytes: Buffer.byteLength(headersText, 'latin1') };
+  return { headBytes, bodyBytes: Number.isSafeInteger(bodyBytes) && bodyBytes > 0 ? bodyBytes : null };
 }
 
 /** Exact response totals keyed by the CDP request ID on one browser target. */
@@ -180,9 +181,10 @@ export function createTransferLedger(maximumRequests = 20000) {
   const measurement = (requestId, item) => {
     if (!item) return undefined;
     const head = item.head;
-    const recovered = item.aborted && head &&
+    const recovered = item.aborted && head?.bodyBytes &&
       (item.delivered === head.bodyBytes || item.captured === head.bodyBytes) ? head.headBytes + head.bodyBytes : 0;
-    const exact = item.redirected ? 0 : item.totalBytes || recovered;
+    const headOnly = item.headRequest && item.delivered === 0 ? head?.headBytes : 0;
+    const exact = item.redirected ? 0 : item.totalBytes || headOnly || recovered;
     return { requestId, url: item.url, bytes: Math.max(exact, item.bytes), finished: exact > 0 };
   };
   const entries = () => {
@@ -197,9 +199,13 @@ export function createTransferLedger(maximumRequests = 20000) {
       if (Number.isSafeInteger(bytes) && bytes > 0) item.bytes += bytes;
       if (Number.isSafeInteger(deliveredBytes) && deliveredBytes > 0) item.delivered += deliveredBytes;
     },
+    markHeadRequest(requestId, url) {
+      const item = entry(requestId, url);
+      if (item) item.headRequest = true;
+    },
     headers(requestId, url, headersText) {
       const item = entry(requestId, url);
-      if (item) item.head = item.head === undefined ? fixedLengthWireHead(headersText) : null;
+      if (item) item.head = item.head === undefined ? parseWireHead(headersText) : null;
     },
     redirected(requestId, url) {
       const item = entry(requestId, url);

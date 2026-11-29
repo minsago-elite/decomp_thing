@@ -399,6 +399,7 @@ async function setupTarget({ targetId, sessionId, step, initialization, cspProbe
     const type = event.type ?? (priorDocument ? 'Document' : undefined);
     const url = event.request.url.split('#')[0].split('?')[0];
     if (event.redirectResponse) state.transfers.redirected(event.requestId, url);
+    if (event.request.method === 'HEAD') state.transfers.markHeadRequest(event.requestId, url);
     state.requestUrls.set(event.requestId, url);
     state.requestMethods.set(event.requestId, event.request.method);
     if (event.request.method === 'GET' && url.endsWith('/api/v1/jobs')) {
