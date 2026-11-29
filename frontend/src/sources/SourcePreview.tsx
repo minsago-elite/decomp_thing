@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { useLocation } from 'preact-iso/router';
 import type { RevisionFile, SourceChunk } from '../api/generated';
 import type { SourceSnapshotPin } from '../app/paths';
@@ -50,7 +50,8 @@ export function SourcePreview({ selected, metadata, basePath, maximumChunkBytes,
       if (stopHighlight.current?.key === copyKey) { stopHighlight.current.stop(); stopHighlight.current = null; }
     };
   }, [copyKey]);
-  useEffect(() => () => { stopCopy.current?.(); stopCopy.current = null; }, [copyKey]);
+  // Retire the old copy before the newly rendered page can start another one.
+  useLayoutEffect(() => () => { stopCopy.current?.(); stopCopy.current = null; }, [copyKey]);
   useEffect(() => beginSourceRead(key, async signal => receive(bindSourceChunk(
     (await client.get('sourceChunk', sourceChunkRoute(selected, metadata, position, maximum), { signal })).data,
     selected, metadata, position, maximum)), setRead, onDeleted), [client, key, historyEntry]);

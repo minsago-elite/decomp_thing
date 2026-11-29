@@ -113,9 +113,8 @@ describe('feature detection (#631)', () => {
     expect(urls.filter(url => url.includes('/events?') && url.includes('transport=poll')).length).toBeGreaterThanOrEqual(3);
   });
 
-  function sourceFixtures() {
+  function sourceFixtures(text = 'int main(void) { return 0; }\n') {
     const metadata = fixture<{ data: RevisionFile }>('revision-file-root').data;
-    const text = 'int main(void) { return 0; }\n';
     const sha256 = createHash('sha256').update(text).digest('hex');
     const binding = { jobId: '1234567890abcdef1234567890abcdef', runId: 'run_example_1', revisionId: 'revision_1' };
     const sizeBytes = String(Buffer.byteLength(text));
@@ -145,6 +144,28 @@ describe('feature detection (#631)', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Copy displayed text range' }));
     await act(async () => { await Promise.resolve(); });
     expect(writeText).toHaveBeenCalledWith('int main(void) { return 0; }\n');
+  });
+
+  it('copies immediately after the next row window renders', async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    preview(sourceFixtures('earlier\n'.repeat(200) + 'last row\n'));
+    const copy = await screen.findByText('Copy displayed text range');
+    const next = screen.getByText('Next rows');
+    const observer = new MutationObserver(() => {
+      if (next.getAttribute('aria-disabled') === 'true') {
+        observer.disconnect();
+        copy.click();
+      }
+    });
+    try {
+      observer.observe(next, { attributes: true, attributeFilter: ['aria-disabled'] });
+      next.click();
+      await vi.waitFor(() => expect(writeText.mock.calls).toEqual([['last row\n']]));
+      await vi.waitFor(() => expect(document.body.textContent).toContain('Copied only the displayed text range.'));
+    } finally {
+      observer.disconnect();
+    }
   });
 });
 
