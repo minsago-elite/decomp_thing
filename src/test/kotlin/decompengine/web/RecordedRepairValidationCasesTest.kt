@@ -885,6 +885,30 @@ class RecordedRepairValidationCasesTest {
         assertEquals(JsonPrimitive(true), same.getValue("originalStdoutPreview").jsonObject.getValue("withheld"))
         assertEquals(JsonPrimitive(true), same.getValue("stdoutMatches"))
     }
+    @Test fun `UTF-16 private output is withheld from both report representations and the legacy page`() {
+        val policy = WebRedactionPolicy.create(emptyMap(), emptyList(), emptyList())
+        val original = "token=fixture-value".toByteArray(Charsets.UTF_16LE)
+        val rebuilt = "/home/fixture/output".toByteArray(Charsets.UTF_16BE)
+        val fixture = stdoutPair(original, rebuilt)
+        val report = apiReport(fixture)
+        val negotiated = publicRecordedValidationReport(report, policy, withheldAccepted = true)
+        val row = negotiated.getValue("validationCases").jsonObject.getValue("items").jsonArray.first().jsonObject
+        for (field in listOf("originalStdoutPreview", "rebuiltStdoutPreview")) {
+            val preview = row.getValue(field).jsonObject
+            assertEquals(JsonPrimitive(true), preview.getValue("withheld"))
+            assertEquals(JsonPrimitive(""), preview.getValue("hex"))
+            assertEquals(JsonNull, preview.getValue("text"))
+        }
+        assertEquals(JsonPrimitive(false), row.getValue("stdoutMatches"))
+        val historical = publicRecordedValidationReport(report, policy, withheldAccepted = false)
+        assertEquals(JsonPrimitive("partial"), historical.getValue("state"))
+        assertEquals(JsonNull, historical.getValue("validationCases"))
+        val rendered = html(fixture, redaction = policy)
+        for ((label, bytes) in listOf("Original" to original, "Rebuilt" to rebuilt)) {
+            assertTrue("$label: Preview withheld by the server’s privacy policy (${bytes.size} observed bytes, ${bytes.size} recorded prefix bytes, 0 visible bytes)" in rendered)
+        }
+    }
+
     /** One request to the versioned route's own response function, with the listener policy installed. */
     private class ServedReport(val status: Int, val body: String)
     private fun serveValidationReport(policy: WebRedactionPolicy, report: JsonObject, method: String = "GET",

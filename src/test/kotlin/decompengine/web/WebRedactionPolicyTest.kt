@@ -327,6 +327,24 @@ class WebRedactionPolicyTest {
         }
     }
 
+    @Test fun `unconfigured credential syntax and private paths are withheld in UTF-16 previews`() {
+        val active = WebRedactionPolicy.create(emptyMap(), emptyList(), emptyList())
+        for (encoding in listOf(Charsets.UTF_16LE, Charsets.UTF_16BE)) {
+            for (offset in 0..1) {
+                for (sensitive in listOf("token=fixture-value", "/home/fixture/output")) {
+                    val bytes = ByteArray(offset) + sensitive.toByteArray(encoding)
+                    val complete = bytePreview(bytes)
+                    assertWithheld(complete, active.json(complete), active)
+
+                    val cut = bytePreview(bytes.copyOf(128), total = 140)
+                    assertWithheld(cut, active.json(cut), active)
+                }
+                val clean = bytePreview(ByteArray(offset) + "ordinary output".toByteArray(encoding))
+                assertSame(clean, active.json(clean))
+            }
+        }
+    }
+
     @Test fun `configured roots and credentials are withheld across byte encodings and cut positions`() {
         val root = Path.of("/設備", "unused", "..", "store")
         val credential = "仮想🔑example-value"

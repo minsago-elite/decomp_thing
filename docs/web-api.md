@@ -2732,9 +2732,9 @@ and one line feed after every sixteenth byte, a byte count equal to `prefixBytes
 not decode). An object with the preview's field names that differs in any of these is withheld, whatever it shows.
 
 A canonical prefix is withheld when its decoded bytes carry a configured credential, credential syntax or a private
-host path. The bytes are read both as ISO-8859-1, which keeps every byte of output that is not UTF-8 text, and as
-UTF-8. For configured credentials and private roots, the policy also matches their exact UTF-8, UTF-16LE and
-UTF-16BE byte sequences at any byte offset. Roots use the normalized absolute path and, when available, its
+host path. The policy checks ISO-8859-1 and UTF-8 readings and applies the same credential-syntax and
+private-path checks to complete UTF-16LE and UTF-16BE code units at either byte alignment. It also checks
+the exact UTF-8, UTF-16LE and UTF-16BE byte sequences of configured credentials and private roots. Roots use the normalized absolute path and, when available, its
 resolved real path. A complete configured root matches even when its encoding is shorter than four bytes.
 Even a literal embedded in binary data or another word withholds the whole preview.
 When the stream is truncated, a suffix of four or more bytes matching the beginning of one of those sequences

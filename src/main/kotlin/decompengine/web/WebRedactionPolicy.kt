@@ -104,9 +104,17 @@ internal class WebRedactionPolicy private constructor(
             canonicalRecordedValidationPreview(bytes, preview.totalBytes) != preview) return true
         if (leaks(hex) || (preview.text != null && leaks(preview.text))) return true
         if (bytes.isEmpty()) return false
-        // ISO-8859-1 keeps every byte, so ASCII spans survive around malformed UTF-8; the UTF-8 reading finds
-        // non-ASCII literals. Compare truncated prefixes in bytes, including a partial UTF-8 character.
+        // The single-byte reading preserves ASCII syntax around malformed UTF-8.
         if (leaks(String(bytes, Charsets.ISO_8859_1)) || leaks(String(bytes, Charsets.UTF_8))) return true
+        // UTF-16 credential syntax and path separators contain a zero byte. A binary prefix can
+        // place the first code unit at either alignment. Read only complete units from each.
+        if (0.toByte() in bytes) {
+            for (offset in 0..1) {
+                val length = (bytes.size - offset) / 2 * 2
+                if (leaks(String(bytes, offset, length, Charsets.UTF_16LE)) ||
+                    leaks(String(bytes, offset, length, Charsets.UTF_16BE))) return true
+            }
+        }
         // Match configured bytes at any offset, even in mixed binary output or halfway through a code unit.
         for (start in bytes.indices) {
             val candidates = previewLiterals[bytes[start]] ?: continue
