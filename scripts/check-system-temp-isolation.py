@@ -2,7 +2,7 @@
 """Fail when a command's process tree writes to the system temporary directory (#2008).
 
 The command runs in a private mount namespace whose /tmp is an empty observed directory
-under build/. An inotify watcher on that directory records every entry the process tree
+under .ci-observations/. An inotify watcher on that directory records every entry the process tree
 creates, including entries it deletes again, and the directory is listed after the command.
 Any recorded creation or remaining entry fails the check. Because only this process tree can
 see the observed directory, concurrent work on the host is not attributed to it.
@@ -23,8 +23,10 @@ subdirectory can be missed, but creating the subdirectory is itself recorded and
 
 Usage: scripts/check-system-temp-isolation.py [--label NAME] [--] [command [argument...]]
 Default command: ./gradlew --no-daemon test -PciTestShard=core
-Each invocation writes build/system-temp-isolation/<label>-<time>-<pid>/ with summary.json,
-events.txt, remaining.txt, host-before.txt, host-after.txt and host-new.txt.
+Each invocation writes .ci-observations/system-temp-isolation/<label>-<time>-<pid>/ with summary.json,
+events.txt, events-detail.txt, remaining.txt, host-before.txt, host-after.txt and host-new.txt. That
+ignored top-level directory is outside build/, so a `clean` in the observed command cannot delete
+the observed /tmp or the reports while the check runs.
 """
 
 import argparse
@@ -45,6 +47,7 @@ import time
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 SYSTEM_TEMP = "/tmp"  # Fixed: HotSpot and most tools hard-code it; there is no override.
+OBSERVATIONS = ".ci-observations/system-temp-isolation"  # Ignored, and not under build/ (`clean`).
 DEFAULT_COMMAND = ["./gradlew", "--no-daemon", "test", "-PciTestShard=core"]
 
 IN_MODIFY, IN_ATTRIB, IN_MOVED_TO, IN_CREATE = 0x2, 0x4, 0x80, 0x100
@@ -249,7 +252,7 @@ def main():
         sys.exit("--label may contain only letters, digits, '-', '_' and '.'")
 
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    report = REPOSITORY / "build/system-temp-isolation" / f"{arguments.label}-{stamp}-{os.getpid()}"
+    report = REPOSITORY / OBSERVATIONS / f"{arguments.label}-{stamp}-{os.getpid()}"
     observed = report / "observed-tmp"
     observed.mkdir(parents=True)
     observed.chmod(0o1777)  # Like /tmp, so tools that check its mode behave as they would there.

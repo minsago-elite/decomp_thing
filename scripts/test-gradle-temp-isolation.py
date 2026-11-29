@@ -83,12 +83,12 @@ def scratch(test, prefix):
     return Path(temporary.name)
 
 
-def checked(label, command, environment=None, cwd=REPOSITORY, timeout=900):
+def checked(label, command, environment=None, cwd=REPOSITORY, timeout=900, check=CHECK):
     """Runs command through the system temporary directory check and returns (result, report)."""
-    result = subprocess.run([str(CHECK), "--label", label, "--", *command], cwd=cwd, timeout=timeout,
+    result = subprocess.run([str(check), "--label", label, "--", *command], cwd=cwd, timeout=timeout,
                             env={**os.environ, **(environment or {})}, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True)
-    reports = sorted((REPOSITORY / "build/system-temp-isolation").glob(f"{label}-*"))
+    reports = sorted((Path(check).resolve().parent.parent / ".ci-observations/system-temp-isolation").glob(f"{label}-*"))
     return result, reports[-1] if reports else None
 
 
@@ -261,6 +261,23 @@ class GradleBuildTemporaryDirectoryTest(unittest.TestCase):
         self.assertIn("-XX:-UsePerfData", compile_report["daemonArguments"])
         self.assertEqual(repository_temporary, Path(compile_report["temporaryDirectory"]).resolve())
         self.assertEqual(repository_temporary, Path(compile_report["environmentTmpdir"]).resolve())
+        self.assertEqual("clean", json.loads((report / "summary.json").read_text())["result"])
+
+    def test_a_real_clean_of_the_default_build_directory_keeps_the_check_and_its_reports(self):
+        # A scratch repository: the checker copy places its observations there, and a real Gradle `clean`
+        # deletes that project's default build/ directory. This checkout's own build/ holds CI's Gradle home.
+        root = scratch(self, "gradle-temp-clean-repository-")
+        (root / "scripts").mkdir()
+        check = shutil.copy2(CHECK, root / "scripts")
+        shutil.copy2(REPOSITORY / "gradle.properties", root)
+        (root / "settings.gradle").write_text('rootProject.name = "clean-probe"\n')
+        (root / "build.gradle").write_text("plugins { id 'base' }\n")
+        (root / "build/leftover").mkdir(parents=True)
+        result, report = checked("selftest-real-clean", [str(REPOSITORY / "gradlew"), "--no-daemon", "-p", str(root), "clean"],
+                                 cwd=root, check=check)
+        self.assertEqual(0, result.returncode, result.stdout[-6000:])
+        self.assertFalse((root / "build").exists(), "clean must have deleted the default build directory")
+        self.assertTrue(report.is_relative_to(root / ".ci-observations"), report)
         self.assertEqual("clean", json.loads((report / "summary.json").read_text())["result"])
 
     def test_clean_then_native_helper_build_gives_the_compiler_an_existing_repository_tmpdir(self):

@@ -584,8 +584,8 @@ jobs:
           if-no-files-found: ignore
           # Reports only; observed-tmp holds whatever a failing build leaked.
           path: |
-            build/system-temp-isolation/*/summary.json
-            build/system-temp-isolation/*/*.txt
+            .ci-observations/system-temp-isolation/*/summary.json
+            .ci-observations/system-temp-isolation/*/*.txt
       - name: Require every source-declared recovery scenario in core reports
         if: always() && matrix.shard == 'core'
         run: >-

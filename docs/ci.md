@@ -223,7 +223,7 @@ command's process tree writes to `/tmp`. Its default command is
 `./gradlew --no-daemon test -PciTestShard=core`. It works as follows:
 
 1. The command runs in a private mount namespace. That namespace's `/tmp` is an empty
-   directory under `build/system-temp-isolation/<label>-<time>-<pid>/observed-tmp`,
+   directory under `.ci-observations/system-temp-isolation/<label>-<time>-<pid>/observed-tmp`,
    and the scan target is always `/tmp`.
 2. inotify records every entry created there, including entries deleted again, and
    the directory is listed after the command.
