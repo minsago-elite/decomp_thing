@@ -186,7 +186,7 @@ class WebArtifactStreamingTest {
             val initial = ByteArray(256 * 1024) { it.toByte() }
             Files.write(file, initial)
             var declared = -1L; var consumed = 0L; var grown = false
-            val failure = assertFailsWith<IllegalArgumentException> {
+            val failure = assertFailsWith<ArtifactChangedException> {
                 store.streamArtifact(job.id, "reports/runs/run_1/source-tree.zip", { declared = it }, { _, count ->
                     consumed += count
                     if (!grown) { grown = true; Files.write(file, ByteArray(4 * 1024 * 1024), java.nio.file.StandardOpenOption.APPEND) }
@@ -217,9 +217,19 @@ class WebArtifactStreamingTest {
         assertEquals(archive.size.toString(), response.headers().firstValue("Content-Length").orElseThrow())
         val received = response.body().readNBytes(1024 * 1024)
         assertContentEquals(archive.copyOf(received.size), received)
-        RandomAccessFile(file.toFile(), "rw").use { it.seek(archive.size - 10L); it.write(byteArrayOf(1, 2, 3)) }
-        val rest = try { response.body().readAllBytes() } catch (_: java.io.IOException) { ByteArray(0) }
-        assertTrue(received.size + rest.size < archive.size, "a changed artifact completed its declared length")
+        RandomAccessFile(file.toFile(), "rw").use { it.seek(archive.size / 2L); it.write("owned updated bytes".toByteArray()) }
+        var offset = received.size
+        val buffer = ByteArray(64 * 1024)
+        response.body().use { input ->
+            while (true) {
+                val count = try { input.read(buffer) } catch (_: java.io.IOException) { break }
+                if (count < 0) break
+                assertTrue(java.util.Arrays.equals(archive, offset, offset + count, buffer, 0, count),
+                    "response contains bytes from a later publication at offset $offset")
+                offset += count
+            }
+        }
+        assertTrue(offset < archive.size, "a changed artifact completed its declared length")
         waitFor { fixture.server.activeArtifactDownloads() == 0 }
         waitFor { openDescriptorsTo(file) == 0 }
     }

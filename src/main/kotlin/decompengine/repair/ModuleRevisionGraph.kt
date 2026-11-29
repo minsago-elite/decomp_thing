@@ -7300,29 +7300,8 @@ internal fun hashStableRegularFile(
     require(normalized.split('/').none { it.isEmpty() || it == "." || it == ".." }) {
         "stable hash path contains an invalid segment"
     }
-    val base = root.toAbsolutePath().normalize()
-    RepairDescriptorReadSupport.requireSupported(base)
-    val parts = normalized.split('/')
-    val directories = mutableListOf<decompengine.acp.LinuxDescriptor>()
-    var authorized: decompengine.acp.LinuxDescriptor? = null
-    var readable: decompengine.acp.LinuxDescriptor? = null
-    try {
-        var parent = openRepairRootDirectory(base)
-        directories += parent
-        parts.dropLast(1).forEach { segment ->
-            cancellationCheck()
-            parent = LinuxFilesystemSyscalls.openDirectoryAt(parent.fd, segment)
-            directories += parent
-        }
-        authorized = LinuxFilesystemSyscalls.openRegularFileAtOrNull(parent.fd, parts.last())
-            ?: throw StableFileUnavailableException("stable hash target is unavailable")
-        readable = LinuxFilesystemSyscalls.openReadableFrom(authorized)
-        requireUnchanged(readable.identity == authorized.identity) { "stable hash descriptor identity changed" }
-        validateMetadata(readable)
-        val descriptorPath = Path.of("/proc/self/fd/${readable.fd}")
-        val before = Files.readAttributes(descriptorPath, BasicFileAttributes::class.java)
-        requireUnchanged(before.isRegularFile) { "stable hash descriptor is not regular" }
-        declaredSize(before.size())
+    return withPinnedRegularFile(root, normalized, cancellationCheck, validateMetadata = validateMetadata) { descriptorPath, metadata, _ ->
+        declaredSize(metadata.size)
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         val utf8 = StrictUtf8ByteValidator()
         val buffer = ByteArray(64 * 1024)
@@ -7340,24 +7319,22 @@ internal fun hashStableRegularFile(
                 utf8.accept(buffer, count)
             }
         }
-        cancellationCheck()
-        val after = Files.readAttributes(descriptorPath, BasicFileAttributes::class.java)
-        validateMetadata(readable)
-        requireUnchanged(after.isRegularFile && before.fileKey() == after.fileKey() &&
-            before.size() == after.size() && after.size() == size &&
-            before.lastModifiedTime() == after.lastModifiedTime() &&
-            LinuxFilesystemSyscalls.identity(readable.fd) == readable.identity) {
-            "stable hash file changed during reading"
-        }
-        revalidateDescriptorPath(base, parts, directories.map { it.identity }, authorized.identity)
-        cancellationCheck()
-        return StableFileDigest(digest.digest().joinToString("") { "%02x".format(it) }, size, authorized.identity, utf8.finish())
-    } finally {
-        readable?.close()
-        authorized?.close()
-        directories.asReversed().forEach { it.close() }
+        requireUnchanged(size == metadata.size) { "stable hash file changed during reading" }
+        StableFileDigest(digest.digest().joinToString("") { "%02x".format(it) }, size, metadata.identity, utf8.finish())
     }
 }
+
+/** A passive descriptor observation. It carries no evidence about the contents of the file. */
+internal data class StableFileMetadata(
+    val size: Long,
+    val identity: LinuxFileIdentity,
+    val modified: java.nio.file.attribute.FileTime,
+    val directories: List<LinuxFileIdentity>,
+    val changed: java.nio.file.attribute.FileTime,
+)
+
+internal fun inspectStableRegularFile(root: Path, relative: String, cancellationCheck: () -> Unit): StableFileMetadata =
+    withPinnedRegularFile(root, normalizedRelative(relative), cancellationCheck) { _, metadata, _ -> metadata }
 
 /** Proven ENOENT during initial traversal only; never used for failed revalidation after a read. */
 internal class StableRegularFileAbsentException : java.io.IOException("stable file-read target is absent")
@@ -7470,7 +7447,34 @@ private fun readStableRegularFileInternal(
     cancellationCheck()
     val minimumLimit = if (admittedRead == null) 1L else 0L
     require(maximumBytes in minimumLimit until Int.MAX_VALUE.toLong()) { "stable file-read limit is invalid" }
-    val normalized = normalizedRelative(relative)
+    return withPinnedRegularFile(root, normalizedRelative(relative), cancellationCheck, afterAuthorization,
+        allowFinalDirectoryLinkCountChange) { descriptorPath, metadata, descriptor ->
+        if (metadata.size > maximumBytes) {
+            throw RepairBudgetExceededException(
+                "stable file-read target $relative has ${metadata.size} bytes; limit=$maximumBytes",
+            )
+        }
+        val bytes = admittedRead?.invoke(descriptorPath, metadata.size.toInt()) ?: try {
+            LinuxFilesystemSyscalls.read(descriptor, maximumBytes.toInt(), cancellationCheck)
+        } catch (_: LinuxResourceLimitException) {
+            throw RepairBudgetExceededException("stable file-read target $relative grew beyond $maximumBytes bytes")
+        }
+        afterRead?.invoke()
+        requireUnchanged(bytes.size.toLong() == metadata.size) { "stable file-read target size changed" }
+        StableRegularFile(bytes, sha256(bytes), metadata.identity)
+    }
+}
+
+/** Hold the authorized entry, readable descriptor and directory chain until both metadata and names revalidate. */
+private fun <T> withPinnedRegularFile(
+    root: Path,
+    normalized: String,
+    cancellationCheck: () -> Unit,
+    afterAuthorization: (() -> Unit)? = null,
+    allowFinalDirectoryLinkCountChange: Boolean = false,
+    validateMetadata: (LinuxDescriptor) -> Unit = {},
+    inspect: (Path, StableFileMetadata, LinuxDescriptor) -> T,
+): T {
     val base = root.toAbsolutePath().normalize()
     RepairDescriptorReadSupport.requireSupported(base)
     val parts = normalized.split('/')
@@ -7486,16 +7490,20 @@ private fun readStableRegularFileInternal(
         try {
             var parent = openRepairRootDirectory(base)
             opened += parent
-            require(parent.identity == pinnedDirectories.first().identity) { "stable absent-read root binding changed" }
+            requireUnchanged(parent.identity == pinnedDirectories.first().identity) { "stable absent-read root binding changed" }
             parts.take(pinnedDirectories.size - 1).forEachIndexed { index, segment ->
                 parent = LinuxFilesystemSyscalls.openDirectoryAt(parent.fd, segment)
                 opened += parent
-                require(parent.identity == pinnedDirectories[index + 1].identity) { "stable absent-read directory binding changed" }
+                requireUnchanged(parent.identity == pinnedDirectories[index + 1].identity) { "stable absent-read directory binding changed" }
             }
             target = LinuxFilesystemSyscalls.openPathAtOrNull(parent.fd, parts[pinnedDirectories.size - 1])
-            require(target == null) { "stable absent-read target appeared during revalidation" }
+            requireUnchanged(target == null) { "stable absent-read target appeared during revalidation" }
             cancellationCheck()
             throw StableRegularFileAbsentException()
+        } catch (absent: StableRegularFileAbsentException) {
+            throw absent
+        } catch (_: java.io.IOException) {
+            throw StableFileChangedException("stable absent-read directory binding changed")
         } finally {
             target?.close()
             opened.asReversed().forEach { it.close() }
@@ -7517,41 +7525,35 @@ private fun readStableRegularFileInternal(
         authorized = LinuxFilesystemSyscalls.openPathAtOrNull(parent.fd, parts.last())
             ?: initiallyAbsent()
         if (!authorized.identity.isRegularFile || authorized.identity.isSymbolicLink) {
-            throw StableFileUnavailableException("stable file-read target is not a regular non-symbolic-link file: $relative")
+            throw StableFileUnavailableException("stable file-read target is not a regular non-symbolic-link file: $normalized")
         }
         afterAuthorization?.invoke()
         readable = LinuxFilesystemSyscalls.openReadableFrom(authorized)
         requireUnchanged(readable.identity == authorized.identity) {
-            "stable file-read descriptor identity differs from its authorized path: $relative"
+            "stable file-read descriptor identity differs from its authorized path: $normalized"
         }
         val descriptorPath = Path.of("/proc/self/fd/${readable.fd}")
+        val changed = Files.getAttribute(descriptorPath, "unix:ctime") as java.nio.file.attribute.FileTime
         val before = Files.readAttributes(descriptorPath, BasicFileAttributes::class.java)
-        requireUnchanged(before.isRegularFile) { "stable file-read descriptor is not regular: $relative" }
-        if (before.size() > maximumBytes) {
-            throw RepairBudgetExceededException(
-                "stable file-read target $relative has ${before.size()} bytes; limit=$maximumBytes",
-            )
-        }
-        val bytes = admittedRead?.invoke(descriptorPath, before.size().toInt()) ?: try {
-            LinuxFilesystemSyscalls.read(readable, maximumBytes.toInt(), cancellationCheck)
-        } catch (_: LinuxResourceLimitException) {
-            throw RepairBudgetExceededException("stable file-read target $relative grew beyond $maximumBytes bytes")
-        }
-        afterRead?.invoke()
+        requireUnchanged(before.isRegularFile) { "stable file-read descriptor is not regular: $normalized" }
+        validateMetadata(readable)
+        val metadata = StableFileMetadata(before.size(), readable.identity, before.lastModifiedTime(), pinnedDirectories.map { it.identity }, changed)
+        val result = inspect(descriptorPath, metadata, readable)
         cancellationCheck()
+        validateMetadata(readable)
         val after = Files.readAttributes(descriptorPath, BasicFileAttributes::class.java)
         requireUnchanged(
             after.isRegularFile && before.fileKey() == after.fileKey() &&
-                before.size() == after.size() && after.size() == bytes.size.toLong() &&
-                before.lastModifiedTime() == after.lastModifiedTime() &&
+                before.size() == after.size() &&
+                before.lastModifiedTime() == after.lastModifiedTime() && changed == Files.getAttribute(descriptorPath, "unix:ctime") &&
                 LinuxFilesystemSyscalls.identity(readable.fd) == readable.identity,
-        ) { "stable file-read descriptor changed while it was read: $relative" }
+        ) { "stable file-read descriptor changed while it was read: $normalized" }
         revalidateDescriptorPath(
-            base, parts, pinnedDirectories.map { it.identity }, authorized.identity,
+            base, parts, metadata.directories, authorized.identity,
             allowFinalDirectoryLinkCountChange,
         )
         cancellationCheck()
-        return StableRegularFile(bytes, sha256(bytes), authorized.identity)
+        return result
     } finally {
         readable?.close()
         authorized?.close()

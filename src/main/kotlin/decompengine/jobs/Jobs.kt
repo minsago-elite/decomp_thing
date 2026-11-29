@@ -269,20 +269,6 @@ class JobStore internal constructor(
         return current
     }
 
-    internal fun resolveRunArtifact(jobId: String, runId: String, relativePath: String): Path {
-        require(relativePath.isNotBlank() && !relativePath.contains('\\')) { "invalid workflow artifact path" }
-        val segments = relativePath.split('/')
-        require(segments.none { it.isBlank() || it == "." || it == ".." }) { "invalid workflow artifact path" }
-        var current = runReportsDirectory(jobId, runId)
-        for ((index, segment) in segments.withIndex()) {
-            current = current.resolve(segment)
-            val valid = if (index == segments.lastIndex) Files.isRegularFile(current, java.nio.file.LinkOption.NOFOLLOW_LINKS)
-                else Files.isDirectory(current, java.nio.file.LinkOption.NOFOLLOW_LINKS)
-            if (!valid) throw JobStoreException("workflow artifact is unavailable")
-        }
-        return current
-    }
-
     fun resolveArtifact(jobId: String, relativePath: String): Path {
         require(relativePath.isNotBlank()) { "artifact path must not be blank" }
         require(relativePath.replace('\\', '/').startsWith("reports/")) { "only report artifacts may be downloaded" }
@@ -308,12 +294,7 @@ class JobStore internal constructor(
         distinguishInitialAbsence: Boolean = false,
     ): StableRegularFile {
         jobDirectory(jobId)
-        require(relativePath.startsWith("reports/") && relativePath.length <= 4096 &&
-            relativePath.none { it == '\\' || it.code < 32 || it.code == 127 } &&
-            relativePath.split('/').let { parts ->
-                parts.size <= 32 && parts.none { it.isBlank() || it == "." || it == ".." }
-            }
-        ) { "artifact path must be a canonical report path" }
+        requireCanonicalReportPath(relativePath)
         return contained("artifact", preserveInitialAbsence = distinguishInitialAbsence) {
             readStableRegularFile(root, "$jobId/$relativePath", maximumBytes).requireSingleName("artifact")
         }
@@ -354,7 +335,9 @@ class JobStore internal constructor(
             decompengine.repair.hashStableRegularFile(root, "$jobId/$relativePath",
                 declaredSize = { size -> if (size > maximumBytes) throw decompengine.repair.RepairBudgetExceededException("artifact exceeds its receipt limit") },
                 readBytes = { _, total -> if (total > maximumBytes) throw decompengine.repair.RepairBudgetExceededException("artifact grew beyond its receipt limit") },
-                cancellationCheck = cancellationCheck)
+                cancellationCheck = cancellationCheck, validateMetadata = { descriptor ->
+                    if (descriptor.identity.linkCount != 1) throw JobStoreException("artifact is unavailable")
+                })
         }
         return ContainedFileReceipt(relativePath, digest.size, digest.sha256, digest.identity)
     }
@@ -424,6 +407,20 @@ class JobStore internal constructor(
         ) { "artifact path must be a canonical report path" }
     }
 
+    /** A bounded, body-free observation of the same single-name file eligible for streaming. */
+    internal fun artifactMetadata(jobId: String, relativePath: String, cancellationCheck: () -> Unit): decompengine.repair.StableFileMetadata? {
+        jobDirectory(jobId)
+        requireCanonicalReportPath(relativePath)
+        return try {
+            contained("artifact") { decompengine.repair.inspectStableRegularFile(root, "$jobId/$relativePath", cancellationCheck) }
+                .takeIf { it.identity.linkCount == 1 }
+        } catch (changed: ArtifactChangedException) {
+            throw changed
+        } catch (_: JobStoreException) {
+            null
+        }
+    }
+
     /**
      * Hash or stream one canonical report artifact through pinned descriptors without retaining its body.
      * [consume] sees bytes before the final identity/metadata revalidation; only a normal return confirms them.
@@ -436,10 +433,7 @@ class JobStore internal constructor(
         cancellationCheck: () -> Unit,
     ): decompengine.repair.StableFileDigest {
         jobDirectory(jobId)
-        require(relativePath.startsWith("reports/") && relativePath.length <= 4096 &&
-            relativePath.none { it == '\\' || it.code < 32 || it.code == 127 } &&
-            relativePath.split('/').let { parts -> parts.size <= 32 && parts.none { it.isBlank() || it == "." || it == ".." } }
-        ) { "artifact path must be a canonical report path" }
+        requireCanonicalReportPath(relativePath)
         return streamContainedFile(jobId, relativePath, declaredSize, consume, cancellationCheck)
     }
 
@@ -468,11 +462,11 @@ class JobStore internal constructor(
     private fun streamContainedFile(jobId: String, relativePath: String, declaredSize: (Long) -> Unit,
         consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit): decompengine.repair.StableFileDigest {
         var authorized = -1L
-        return try {
+        return contained("artifact") {
             // Refuse growth before a chunk past the initially authorized size is hashed or consumed, so byte ceilings
             // and page budgets cannot be exceeded while waiting for the final size revalidation.
             decompengine.repair.hashStableRegularFile(root, "$jobId/$relativePath", { size -> authorized = size; declaredSize(size) },
-                { _, total -> require(total <= authorized) { "artifact grew while it was read" } },
+                { _, total -> if (total > authorized) throw ArtifactChangedException("artifact grew while it was read") },
                 cancellationCheck,
                 // Descriptor pinning contains the path, not the inode: refuse a second name (hard link to bytes
                 // owned elsewhere) before any byte is declared or consumed, as the bounded readers do.
@@ -480,14 +474,12 @@ class JobStore internal constructor(
                     if (descriptor.identity.linkCount != 1) throw JobStoreException("artifact has more than one filesystem name")
                 },
                 consumeBytes = consume)
-        } catch (_: IOException) {
-            throw JobStoreException("artifact is unavailable or its path changed")
         }
     }
 
     internal fun readInput(jobId: String): StableRegularFile {
         jobDirectory(jobId)
-        return contained("job input") { readStableRegularFile(root, "$jobId/input.elf", MAX_INPUT_BYTES.toLong()) }
+        return contained("job input") { readStableRegularFile(root, "$jobId/input.elf", MAX_INPUT_BYTES.toLong()).requireSingleName("job input") }
     }
 
     /** Exact selected source namespace, using the same pinned-descriptor containment primitive. */

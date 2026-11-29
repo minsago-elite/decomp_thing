@@ -44,7 +44,7 @@ class WebSourceSearchReadBudgetTest {
                 } }))
             }.toString())
             val evidence = WebSourceCatalogEvidence(listOf(profile), store::readInput, store::readArtifact)
-            for (mode in listOf("valid", "oversized", "growth", "replacement", "valid")) {
+            for (mode in listOf("valid", "oversized", "growth", "replacement", "store-conflict", "valid")) {
                 var authorizedWork = 0L
                 var completedReads = 0
                 val engine = WebRevisionSourceSearch({ _, _, _, scan ->
@@ -56,6 +56,7 @@ class WebSourceSearchReadBudgetTest {
                         Files.createDirectories(target.parent)
                         Files.write(target, expected)
                         when (mode) {
+                            "store-conflict" -> throw decompengine.jobs.ArtifactChangedException("owned fixture changed")
                             "oversized" -> {
                                 java.io.RandomAccessFile(target.toFile(), "rw").use { it.setLength(8L * 1024 * 1024) }
                                 store.readSourceInput(jobId, runId, path, maximum)
@@ -76,6 +77,13 @@ class WebSourceSearchReadBudgetTest {
                         }
                     }, scan)
                 }, deadlineNanos = 60_000_000_000)
+                if (mode == "store-conflict") {
+                    val conflict = assertFailsWith<WebAccessDenied> { engine.search("owner", job.id, run, "revision_1", "q=absent") }
+                    assertEquals(409, conflict.status)
+                    assertEquals("SOURCE_REVISION_CHANGED", conflict.code)
+                    evidence.readRevision(reference)
+                    continue
+                }
                 val page = engine.search("owner", job.id, run, "revision_1", "q=absent")
                 val progress = page.getValue("progress").jsonObject
                 assertEquals("complete", page.getValue("status").jsonPrimitive.content)

@@ -3,6 +3,8 @@ package decompengine.web
 import decompengine.acp.LinuxFileIdentity
 import decompengine.acp.LinuxFileKey
 import decompengine.jobs.*
+import decompengine.repair.StableFileMetadata
+import java.nio.file.attribute.FileTime
 import decompengine.repair.StableFileDigest
 import kotlinx.serialization.json.*
 import java.time.Instant
@@ -26,6 +28,7 @@ class WebArtifactCatalogTest {
         revision?.let { WorkflowCandidate(it, "d".repeat(64)) }, null)
 
     private class Store(var attempts: List<WorkflowAttempt>, val files: MutableMap<Pair<String, String>, ByteArray>) : WebArtifactStore {
+        private val identity = LinuxFileIdentity(LinuxFileKey(1, 1), 0x8180, 1000, 1000, 1, 1, true, false, false)
         var hashedBytes = 0L
         val failing = mutableSetOf<Pair<String, String>>()
         val lateFailing = mutableSetOf<Pair<String, String>>()
@@ -34,7 +37,8 @@ class WebArtifactCatalogTest {
         var inventoryBytes = 0L
         var beforeStream: () -> Unit = {}
         override fun attempts(jobId: String) = attempts
-        override fun present(jobId: String, runId: String, path: String) = (runId to path) in files
+        override fun metadata(jobId: String, runId: String, path: String, cancellationCheck: () -> Unit) =
+            files[runId to path]?.let { StableFileMetadata(it.size.toLong(), identity, FileTime.fromMillis(0), emptyList(), FileTime.fromMillis(0)) }
         override fun stream(jobId: String, runId: String, path: String, declaredSize: (Long) -> Unit,
             consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit): StableFileDigest {
             beforeStream()
@@ -45,7 +49,7 @@ class WebArtifactCatalogTest {
             // Final revalidation failure after the whole body was hashed.
             if ((runId to path) in lateFailing) throw IllegalArgumentException("stable hash file changed during reading")
             return StableFileDigest(WebExplorationArtifact.sha256(bytes), bytes.size.toLong(),
-                LinuxFileIdentity(LinuxFileKey(1, 1), 0x8180, 1000, 1000, 1, 1, true, false, false), isValidUtf8(bytes))
+                identity, isValidUtf8(bytes))
         }
         override fun revisionCommitments(jobId: String, runId: String, revisionId: String, budget: WebArtifactReadBudget): Pair<String, String>? {
             inventoryReads++
@@ -84,6 +88,22 @@ class WebArtifactCatalogTest {
         assertFalse(page.toString().contains("source-tree/") || page.toString().contains("escape"))
         // The exploration family keeps the identity used by the existing report descriptor.
         assertEquals(WebExplorationArtifact.descriptor(jobId, "run_a", "{\"x\":1}".toByteArray(), "/nested/").getValue("artifactId"), listed.first().getValue("artifactId"))
+    }
+
+    @Test fun `deletion after catalog admission conflicts and releases the reader`() {
+        val key = "run_a" to "exploration.json"
+        val store = Store(listOf(attempt("run_a", 1)), mutableMapOf(key to "owned first".toByteArray()))
+        val catalog = WebArtifactCatalog(store)
+        val reads = WebArtifactDownloads(1, 1)
+        store.beforeStream = { store.files.remove(key) }
+        val failure = assertFailsWith<WebAccessDenied> {
+            reads.admit("session") { catalog.page("session", jobId, null, "/") }
+        }
+        assertEquals(409, failure.status)
+        assertEquals("ARTIFACT_CHANGED", failure.code)
+        assertEquals(0, reads.activeCount())
+        store.beforeStream = {}
+        assertTrue(items(reads.admit("session") { catalog.page("session", jobId, null, "/") }).isEmpty())
     }
 
     @Test fun `run and revision filters are validated together and restrict the families`() {

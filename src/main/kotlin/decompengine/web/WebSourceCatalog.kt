@@ -1,5 +1,7 @@
 package decompengine.web
 
+import decompengine.jobs.ArtifactChangedException
+import decompengine.jobs.JobStoreException
 import decompengine.oracle.core.OracleJson
 import decompengine.oracle.core.StrictJsonLimits
 import decompengine.project.GeneratedFileEvidence
@@ -29,6 +31,18 @@ internal class WebSourceCatalogSnapshot(val manifestSha256: String, files: List<
     }
 
     companion object { const val MAXIMUM_FILES = 25_000 }
+}
+
+/** This object was admitted earlier in the request. Losing it during a second pass is a conflict. */
+private inline fun <T> revalidateSource(read: () -> T): T = try {
+    read()
+} catch (_: JobStoreException) {
+    revisionSourceChanged()
+} catch (_: IllegalArgumentException) {
+    revisionSourceChanged()
+} catch (failure: WebJobServiceException) {
+    if (failure.code in setOf("JOB_NOT_FOUND", "RUN_NOT_FOUND")) revisionSourceChanged()
+    throw failure
 }
 
 /** Shared bounded capture; file bodies are read only for an explicitly selected committed input. */
@@ -73,8 +87,8 @@ internal class WebSourceCatalogEvidence(
                     val plan = read(declarations.plan)
                     val generation = read(declarations.generation)
                     val result = WebRecordedModuleProvenance.project(profile, manifest, selected, plan.bytes, generation.bytes)
-                    requireSame(plan, read(declarations.plan))
-                    requireSame(generation, read(declarations.generation))
+                    requireSame(plan, revalidateSource { read(declarations.plan) })
+                    requireSame(generation, revalidateSource { read(declarations.generation) })
                     result
                 } } catch (_: RepairBudgetExceededException) { null }
                 WebRevisionFileMetadataSnapshot(snapshot, recorded)
@@ -88,11 +102,12 @@ internal class WebSourceCatalogEvidence(
             revision(reference, manifest, captured) { snapshot ->
                 if (expectedMetadataVersion != null && expectedMetadataVersion != snapshot.metadataVersion) expiredSourceMetadata()
                 val file = selectRevisionSourceFile(snapshot, fileId, purpose)
-                fun capture() = try {
+                fun capture() =
                     readSource(reference.jobId, reference.runId, file.evidence.path, WebRevisionSourceContent.MAXIMUM_FILE_BYTES)
-                } catch (_: RepairBudgetExceededException) { sourceFileTooLarge() } // Only manifest-only sizes are unrecorded.
-                val content = WebRevisionSourceContent(snapshot, fileId, file, capture())
-                content.requireSame(capture())
+
+                val initial = try { capture() } catch (_: RepairBudgetExceededException) { sourceFileTooLarge() }
+                val content = WebRevisionSourceContent(snapshot, fileId, file, initial)
+                content.requireSame(revalidateSource { capture() })
                 content
             }
         }
@@ -115,6 +130,8 @@ internal class WebSourceCatalogEvidence(
                 val captured = try {
                     // The scan reserves this limit plus the pinned reader's one-byte overflow probe, even on failure.
                     readSource(reference.jobId, reference.runId, file.evidence.path, sourceSearchReadReservation(file) - 1)
+                } catch (_: ArtifactChangedException) {
+                    revisionSourceChanged()
                 } catch (failure: Exception) {
                     if (failure is WebAccessDenied || failure is java.util.concurrent.CancellationException || failure is InterruptedException) throw failure
                     null
@@ -124,7 +141,7 @@ internal class WebSourceCatalogEvidence(
                         WebExplorationArtifact.sha256(bytes) != file.evidence.sha256) revisionSourceChanged()
                 }
             }
-            if (readRevision(reference).metadataVersion != before.metadataVersion) revisionSourceChanged()
+            if (revalidateSource { readRevision(reference) }.metadataVersion != before.metadataVersion) revisionSourceChanged()
             return result
         } finally { searching.set(false) }
     }
@@ -180,9 +197,9 @@ internal class WebSourceCatalogEvidence(
                 if (record.sha256 != model.sha256 || WebExplorationArtifact.sha256(record.bytes) != model.sha256) revisionSourceChanged()
                 record.bytes
             }
-            requireSame(descriptor, readArtifact(reference.jobId, descriptorPath, MAXIMUM_MANIFEST_BYTES))
-            requireSame(captured, readArtifact(reference.jobId, manifestPath, MAXIMUM_MANIFEST_BYTES))
-            requireSame(input, readInput(reference.jobId))
+            requireSame(descriptor, revalidateSource { readArtifact(reference.jobId, descriptorPath, MAXIMUM_MANIFEST_BYTES) })
+            requireSame(captured, revalidateSource { readArtifact(reference.jobId, manifestPath, MAXIMUM_MANIFEST_BYTES) })
+            requireSame(input, revalidateSource { readInput(reference.jobId) })
             return result
         } finally { capturing.set(false) }
     }
@@ -196,7 +213,7 @@ internal class WebSourceCatalogEvidence(
             ?: throw IllegalArgumentException("Source input descriptor is invalid.")
         val snapshot = parseWebRevisionSourceInputs(reference, manifest, captured.sha256, document, descriptor.sha256)
         val result = project(snapshot)
-        requireSame(descriptor, readArtifact(reference.jobId, path, MAXIMUM_MANIFEST_BYTES))
+        requireSame(descriptor, revalidateSource { readArtifact(reference.jobId, path, MAXIMUM_MANIFEST_BYTES) })
         return result
     }
 
@@ -228,8 +245,8 @@ internal class WebSourceCatalogEvidence(
         val manifest = SourceTreeManifestReader.parse(document.toString(), profile)
         require(manifest.inputSha256 == input.sha256)
         val result = project(manifest, captured)
-        requireSame(captured, readArtifact(jobId, path, MAXIMUM_MANIFEST_BYTES))
-        requireSame(input, readInput(jobId))
+        requireSame(captured, revalidateSource { readArtifact(jobId, path, MAXIMUM_MANIFEST_BYTES) })
+        requireSame(input, revalidateSource { readInput(jobId) })
         return result
     }
 

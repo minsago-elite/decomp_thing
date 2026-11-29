@@ -1,5 +1,7 @@
 package decompengine.web
 
+import decompengine.jobs.JobStoreException
+import decompengine.repair.StableFileMetadata
 import decompengine.jobs.WorkflowAttempt
 import decompengine.repair.StableFileDigest
 import java.security.MessageDigest
@@ -30,11 +32,29 @@ internal enum class WebArtifactFamily(
 /** Store access used by the catalog and content reader; implementations authorize the job/attempt first. */
 internal interface WebArtifactStore {
     fun attempts(jobId: String): List<WorkflowAttempt>
-    fun present(jobId: String, runId: String, path: String): Boolean
+    fun metadata(jobId: String, runId: String, path: String, cancellationCheck: () -> Unit): StableFileMetadata?
     fun stream(jobId: String, runId: String, path: String, declaredSize: (Long) -> Unit,
         consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit): StableFileDigest
     /** Manifest and build-contract digests that were cross-checked against the persisted candidate, or null. */
     fun revisionCommitments(jobId: String, runId: String, revisionId: String, budget: WebArtifactReadBudget): Pair<String, String>?
+}
+
+/** Bind a subsequent digest or content pass to the admitted descriptor observation. */
+internal fun WebArtifactStore.streamAdmitted(jobId: String, runId: String, path: String, expected: StableFileMetadata,
+    declaredSize: (Long) -> Unit, consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit): StableFileDigest {
+    val digest = try {
+        stream(jobId, runId, path, { size ->
+            if (size != expected.size) webArtifactChanged()
+            declaredSize(size)
+        }, consume, cancellationCheck)
+    } catch (_: JobStoreException) {
+        webArtifactChanged()
+    } catch (failure: WebJobServiceException) {
+        if (failure.code in setOf("JOB_NOT_FOUND", "RUN_NOT_FOUND")) webArtifactChanged()
+        throw failure
+    }
+    if (digest.size != expected.size || digest.identity != expected.identity) webArtifactChanged()
+    return digest
 }
 
 /** Shared conservative byte reservations include failed reads and optional inventory captures. */
@@ -137,17 +157,24 @@ internal class WebArtifactCatalog(
         val items = ArrayList<JsonObject>(filter.limit)
         val commitments = HashMap<String, Pair<String, String>?>()
         val budget = WebArtifactReadBudget(maximumPageHashBytes, cancellationCheck)
+        val observations = linkedMapOf<Pair<String, String>, StableFileMetadata?>()
         var position = offset; var unavailable = 0
         // Each page inspects at most 200 candidates, so unavailable counts and work stay bounded too.
         while (position < candidates.size && items.size < filter.limit && position - offset < MAXIMUM_PAGE_CANDIDATES) {
             cancellationCheck()
             val (attempt, family) = candidates[position]
-            if (!store.present(jobId, attempt.runId, family.path)) { position++; continue }
+            val metadata = store.metadata(jobId, attempt.runId, family.path, cancellationCheck)
+            observations[attempt.runId to family.path] = metadata
+            if (metadata == null) { position++; continue }
+            // A passive observation can reject oversized files without opening a content stream.
+            if (metadata.size > minOf(maximumArtifactBytes, maximumPageHashBytes)) {
+                unavailable++
+                position++
+                continue
+            }
             var size = -1L
             val digest = try {
-                store.stream(jobId, attempt.runId, family.path, { declared ->
-                    // An entry larger than a whole page is explicitly unavailable, not an endless continuation.
-                    if (declared > minOf(maximumArtifactBytes, maximumPageHashBytes)) throw WebArtifactTooLarge()
+                store.streamAdmitted(jobId, attempt.runId, family.path, metadata, { declared ->
                     budget.reserve(declared)
                     size = declared
                 }, { _, _ -> }, cancellationCheck)
@@ -174,6 +201,11 @@ internal class WebArtifactCatalog(
             } ?: false
             items += webArtifactDescriptor(selection, digest.size, verified, basePath)
         }
+        // Recheck all inspected bindings, including initially absent families, before publishing a page.
+        for ((key, expected) in observations) {
+            cancellationCheck()
+            if (store.metadata(jobId, key.first, key.second, cancellationCheck) != expected) webArtifactChanged()
+        }
         val next = if (position < candidates.size) "${version}_${position}_" +
             signature(owner, jobId, filter.runId.orEmpty(), filter.revisionId.orEmpty(), filter.limit, version, position) else null
         return buildJsonObject {
@@ -194,10 +226,10 @@ internal class WebArtifactCatalog(
     /** Detail re-hashes current bytes; the ID's digest must still describe them. */
     fun detail(jobId: String, artifactId: String, basePath: String, cancellationCheck: () -> Unit = {}): JsonObject {
         val selection = resolveWebArtifact(store, jobId, artifactId)
-        if (!store.present(jobId, selection.attempt.runId, selection.family.path)) webArtifactUnavailable()
+        val metadata = store.metadata(jobId, selection.attempt.runId, selection.family.path, cancellationCheck) ?: webArtifactUnavailable()
         val budget = WebArtifactReadBudget(maximumArtifactBytes, cancellationCheck)
         val digest = try {
-            store.stream(jobId, selection.attempt.runId, selection.family.path,
+            store.streamAdmitted(jobId, selection.attempt.runId, selection.family.path, metadata,
                 { if (it > maximumArtifactBytes) throw WebArtifactTooLarge(); budget.reserve(it) }, { _, _ -> }, cancellationCheck)
         } catch (failure: Exception) {
             if (failure is WebAccessDenied || failure is java.util.concurrent.CancellationException || failure is InterruptedException) throw failure
@@ -211,6 +243,7 @@ internal class WebArtifactCatalog(
             (selection.family == WebArtifactFamily.MANIFEST && recorded?.first == digest.sha256) ||
                 (selection.family == WebArtifactFamily.CONTRACT && recorded?.second == digest.sha256)
         } ?: false
+        if (store.metadata(jobId, selection.attempt.runId, selection.family.path, cancellationCheck) != metadata) webArtifactChanged()
         return webArtifactDescriptor(selection, digest.size, verified, basePath)
     }
 

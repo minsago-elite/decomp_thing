@@ -6,6 +6,8 @@ import decompengine.jobs.*
 import decompengine.project.GeneratedFileEvidence
 import decompengine.project.ProjectContentKind
 import decompengine.project.ProjectFileRole
+import decompengine.repair.StableFileMetadata
+import java.nio.file.attribute.FileTime
 import decompengine.repair.StableFileDigest
 import java.time.Instant
 import java.util.concurrent.CountDownLatch
@@ -36,7 +38,8 @@ class WebSourceArchivesTest {
             WorkflowExecutionLimits(1u, 1u, 1u, 0u), WorkflowTerminalReason.COMPLETED, null, WorkflowCandidate("revision_1", "c".repeat(64)), null)
         val store = object : WebArtifactStore {
             override fun attempts(jobId: String) = listOf(attempt)
-            override fun present(jobId: String, runId: String, path: String) = true
+            override fun metadata(jobId: String, runId: String, path: String, cancellationCheck: () -> Unit) =
+                StableFileMetadata(10, identity, FileTime.fromMillis(0), emptyList(), FileTime.fromMillis(0))
             override fun stream(jobId: String, runId: String, path: String, declaredSize: (Long) -> Unit,
                 consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit): StableFileDigest {
                 observe(); read(cancellationCheck); return StableFileDigest(digest, 10, identity, validUtf8 = false)
@@ -324,7 +327,8 @@ class WebSourceArchivesConsistencyTest {
             WorkflowExecutionLimits(1u, 1u, 1u, 0u), WorkflowTerminalReason.COMPLETED, null, WorkflowCandidate("revision_1", "c".repeat(64)), null)
         val store = object : WebArtifactStore {
             override fun attempts(jobId: String) = listOf(attempt)
-            override fun present(jobId: String, runId: String, path: String) = true
+            override fun metadata(jobId: String, runId: String, path: String, cancellationCheck: () -> Unit) =
+                StableFileMetadata(10, identity, FileTime.fromMillis(0), emptyList(), FileTime.fromMillis(0))
             override fun stream(jobId: String, runId: String, path: String, declaredSize: (Long) -> Unit,
                 consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit) = StableFileDigest(digest, 10, identity, validUtf8 = false)
             override fun revisionCommitments(jobId: String, runId: String, revisionId: String, budget: WebArtifactReadBudget) = null

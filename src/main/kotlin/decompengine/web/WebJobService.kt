@@ -1210,6 +1210,7 @@ class WebJobService(
         val attempt = getAttempt(jobId, runId)
         val snapshot = try { sourceCatalogEvidence.read(jobId, attempt.runId) }
             catch (changed: WebAccessDenied) { throw changed }
+            catch (_: decompengine.jobs.ArtifactChangedException) { revisionSourceChanged() }
             catch (_: Exception) {
                 throw WebAccessDenied(503, "SOURCE_CATALOG_UNAVAILABLE", "The source catalog is unavailable or exceeds its metadata limits.")
             }
@@ -1231,6 +1232,7 @@ class WebJobService(
         val reference = revisionSourceReference(jobId, runId, revisionId)
         val snapshot = try { sourceCatalogEvidence.readRevision(reference) }
             catch (changed: WebAccessDenied) { throw changed }
+            catch (_: decompengine.jobs.ArtifactChangedException) { revisionSourceChanged() }
             catch (_: Exception) {
                 throw WebAccessDenied(503, "SOURCE_REVISION_UNAVAILABLE", "The revision source input metadata is unavailable or exceeds its limits.")
             }
@@ -1269,6 +1271,7 @@ class WebJobService(
         val reference = revisionSourceReference(jobId, runId, revisionId)
         val result = try { sourceCatalogEvidence.readStructure(reference, programStructureCache, project) }
             catch (changed: WebAccessDenied) { throw changed }
+            catch (_: decompengine.jobs.ArtifactChangedException) { revisionSourceChanged() }
             catch (failure: Exception) {
                 if (failure is java.util.concurrent.CancellationException || failure is InterruptedException) throw failure
                 throw WebAccessDenied(503, "PROGRAM_STRUCTURE_UNAVAILABLE", "The revision structure records are unavailable or exceed their limits.")
@@ -1284,6 +1287,7 @@ class WebJobService(
         val reference = revisionSourceReference(jobId, runId, revisionId)
         val captured = try { sourceCatalogEvidence.readFileMetadata(reference, fileId) }
             catch (changed: WebAccessDenied) { throw changed }
+            catch (_: decompengine.jobs.ArtifactChangedException) { revisionSourceChanged() }
             catch (failure: Exception) {
                 if (failure is java.util.concurrent.CancellationException || failure is InterruptedException) throw failure
                 throw WebAccessDenied(503, "SOURCE_REVISION_UNAVAILABLE", "The revision metadata is unavailable or exceeds its limits.")
@@ -1299,6 +1303,7 @@ class WebJobService(
         val reference = revisionSourceReference(jobId, runId, revisionId)
         val content = try { sourceCatalogEvidence.readFile(reference, fileId, purpose, expectedMetadataVersion, ::readSourceInput) }
             catch (changed: WebAccessDenied) { throw changed }
+            catch (_: decompengine.jobs.ArtifactChangedException) { revisionSourceChanged() }
             catch (_: Exception) {
                 throw WebAccessDenied(503, "SOURCE_FILE_UNAVAILABLE", "The selected source file is unavailable or cannot be captured within its limits.")
             }
@@ -1313,6 +1318,7 @@ class WebJobService(
         val reference = revisionSourceReference(jobId, runId, revisionId)
         val result = try { sourceCatalogEvidence.search(reference, ::readSourceInput, scan) }
             catch (changed: WebAccessDenied) { throw changed }
+            catch (_: decompengine.jobs.ArtifactChangedException) { revisionSourceChanged() }
             catch (failure: Exception) {
                 if (failure is java.util.concurrent.CancellationException || failure is InterruptedException) throw failure
                 throw WebAccessDenied(503, "SOURCE_SEARCH_UNAVAILABLE", "The revision sources could not be searched within their limits.")
@@ -1445,17 +1451,12 @@ class WebJobService(
         return store.streamArtifact(jobId, relative, declaredSize, consume, cancellationCheck)
     }
 
-    /** Presence only: a regular file at the fixed attempt path. It is never opened or trusted for content. */
-    @Synchronized
-    internal fun runArtifactPresent(jobId: String, runId: String, artifactPath: String): Boolean {
-        requireInitializedRead()
-        getAttempt(jobId, runId)
-        return try {
-            val path = store.resolveRunArtifact(jobId, runId, artifactPath)
-            // A second name (hard link to bytes owned elsewhere) is never a cataloged artifact; streaming refuses it too.
-            (java.nio.file.Files.getAttribute(path, "unix:nlink", java.nio.file.LinkOption.NOFOLLOW_LINKS) as? Number)?.toLong() == 1L
-        } catch (_: decompengine.jobs.JobStoreException) { false } catch (_: java.io.IOException) { false }
-        catch (_: UnsupportedOperationException) { false } catch (_: IllegalArgumentException) { false }
+    internal fun runArtifactMetadata(jobId: String, runId: String, artifactPath: String,
+        cancellationCheck: () -> Unit): decompengine.repair.StableFileMetadata? {
+        val relative = "reports/runs/$runId/$artifactPath"
+        canonicalReportSegments(relative)
+        synchronized(this) { requireInitializedRead(); getAttempt(jobId, runId) }
+        return store.artifactMetadata(jobId, relative, cancellationCheck)
     }
 
     /** Host root used only to redact display text; it never enters a DTO. */
