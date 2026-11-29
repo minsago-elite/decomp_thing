@@ -73,11 +73,24 @@ it('lists artifacts explicitly and distinguishes checked inventories from unvali
   expect(fetcher.mock.calls[2]![0] as string).toBe(`/api/v1/jobs/${jobId}/artifacts?runId=${runId}&revisionId=${revisionId}&limit=50`);
   expect(await screen.findByText('Build contract')).toBeTruthy();
   expect(screen.getByText('Validation receipt')).toBeTruthy();
+  expect(screen.getByText(/It omits process inputs, outputs, commands and host details/u)).toBeTruthy();
   expect(screen.getByText(/^Digest matches the attempt record/u)).toBeTruthy();
   expect(screen.getByRole('link', { name: 'Download validation_receipt.json' }).getAttribute('href'))
     .toBe(fixture('artifacts-revision').data.items[1]!.contentHref);
   // Only catalog JSON was requested: no download or blob read happens in the page.
   expect(fetcher.mock.calls.every(([url]) => !(url as string).includes('/content'))).toBe(true);
+});
+
+it('withholds the receipt link when a committed receipt cannot be summarized', async () => {
+  const page = fixture('artifacts-revision');
+  page.data.binding.revisionId = null;
+  const receipt = page.data.items.find(item => item.family === 'validation-receipt')!;
+  receipt.content = { projection: 'unavailable' };
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValueOnce(response(page)));
+  render(<ArtifactCatalog jobId={jobId} runId={runId} revisionId={revisionId} basePath="/" />);
+  fireEvent.click(screen.getByRole('button', { name: 'List retained artifacts' }));
+  expect(await screen.findByText(/^Receipt summary unavailable/u)).toBeTruthy();
+  expect(screen.queryByRole('link', { name: 'Download validation_receipt.json' })).toBeNull();
 });
 
 it('reports expired continuations and empty catalogs explicitly', async () => {

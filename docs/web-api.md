@@ -1946,7 +1946,14 @@ the response is 409. `ETag` is the strong `"<sha256>"` of the bytes actually ser
 repeats the served representation's digest, `X-Decomp-Artifact-SHA256` the stored artifact's
 digest (the ID's commitment) and `X-Decomp-Content-Projection` is `verbatim` or `redacted`.
 
-The exploration report, progress journal and validation receipt use the redacted report projection.
+For a validation receipt, `redacted` means a typed JSON summary containing the receipt schema
+version, recorded outcome, case count, match result and cleanup status. The server omits process
+inputs, outputs, commands, paths and opaque fields. Catalog, detail and content use the same
+bounded parser on digest-checked bytes. Unsupported or malformed summaries are marked
+`unavailable`. A replacement larger than the producer's 64 MiB receipt ceiling is immediately
+reported as changed. The content ETag and byte ranges apply to the summary.
+
+The exploration report and progress journal use the shared redacted report projection.
 Their first pass buffers the stored bytes within the redacted-report limit (64 MiB, the legacy
 report ceiling; progress journals keep their 2 MiB journal read limit) under the shared download
 admission and request cancellation, confirms the stored digest (`409 ARTIFACT_CHANGED` otherwise,

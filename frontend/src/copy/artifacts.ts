@@ -34,8 +34,10 @@ export const artifactCopy = {
   commitmentChecked: 'Digest matches the attempt record: the repair attempt recorded this receipt\'s SHA-256 when it finished, and the current bytes match it. This does not validate what the receipt says or mean the revision was accepted.',
   available: 'Available file, digest not validated: the server computed this SHA-256 from the current bytes. No producer or revision commitment has validated it.',
   downloadCheck: 'Downloads are checked against this SHA-256. If the file changes, the download stops before completion instead of saving different bytes.',
-  projectionRedacted: 'This server-produced report or receipt downloads as a redacted copy: credentials, configured secrets and private host paths are replaced, so the file can differ from the SHA-256 and size above, which describe the stored file. The download is checked against the stored file first and stops if it changed.',
-  projectionUnavailable: 'Download withheld: this file is larger than the redacted-report limit (64 MiB for exploration reports and validation receipts, 2 MiB for progress journals), and the stored copy is never served unredacted. The numeric report summary remains available when recorded; retained case details are withheld too.',
+  receiptSummary: 'The download contains the recorded outcome, case count, match result and cleanup status. It omits process inputs, outputs, commands and host details. The SHA-256 and size above describe the stored receipt.',
+  receiptUnavailable: 'Receipt summary unavailable. The stored bytes match the attempt record, but the server could not read a supported summary within its limits.',
+  projectionRedacted: 'This server-produced report downloads as a redacted copy: credentials, configured secrets and private host paths are replaced, so the file can differ from the SHA-256 and size above, which describe the stored file. The download is checked against the stored file first and stops if it changed.',
+  projectionUnavailable: 'Download withheld: this file is larger than the redacted-report limit (64 MiB for exploration reports, 2 MiB for progress journals), and the stored copy is never served unredacted. The numeric report summary remains available when recorded; retained case details are withheld too.',
   download: 'Download {name}',
   acceptance: 'A matching digest identifies bytes. It does not verify compilation, behavior, archive or receipt contents, or accepted reconstruction.',
 } as const;

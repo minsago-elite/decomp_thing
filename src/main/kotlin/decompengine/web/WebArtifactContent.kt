@@ -1,6 +1,7 @@
 package decompengine.web
 
 import com.sun.net.httpserver.HttpExchange
+import decompengine.repair.StableFileChangedException
 import decompengine.jobs.WorkflowJobInspection
 import java.util.UUID
 import java.util.concurrent.CancellationException
@@ -104,10 +105,11 @@ internal class WebArtifactContent(private val store: WebArtifactStore,
         // Report families are buffered within their projection limit, against this request's read budget, so the
         // projection is computed from exactly the bytes whose digest pass 1 reproduces.
         var stored: java.io.ByteArrayOutputStream? = null
-        val observed = try {
-            store.stream(jobId, selection.attempt.runId, selection.path, {
+        val receipt = family == WebArtifactFamily.RECEIPT
+        val read = try {
+            store.readForProjection(jobId, selection.attempt.runId, selection.path, selection.sha256.takeIf { receipt }, {
                 if (it > maximumBytes) throw WebArtifactTooLarge()
-                if (family.redactedContent) {
+                if (family.redactedContent && !receipt) {
                     if (it > WebReportProjection.limit(progress)) throw WebArtifactProjectionTooLarge()
                     WebArtifactReadBudget(WebReportProjection.limit(progress), cancellation).reserve(it)
                     stored = java.io.ByteArrayOutputStream(it.toInt())
@@ -119,13 +121,15 @@ internal class WebArtifactContent(private val store: WebArtifactStore,
             }, cancellation)
         } catch (failure: Exception) {
             if (failure is WebAccessDenied || failure is CancellationException || failure is InterruptedException) throw failure
+            if (failure is StableFileChangedException && selection.family == WebArtifactFamily.RECEIPT) webArtifactChanged()
             if (failure is WebArtifactTooLarge) throw WebAccessDenied(413, "ARTIFACT_TOO_LARGE", "The artifact exceeds the download byte ceiling.")
             if (failure is WebArtifactProjectionTooLarge) webArtifactProjectionUnavailable()
             throw WebAccessDenied(503, "ARTIFACT_UNAVAILABLE", "The artifact could not be read consistently. Refresh the artifact catalog.")
         }
         // The stored commitment is confirmed before any projection, header or body byte.
+        val observed = read.digest
         if (observed.sha256 != selection.sha256 || observed.size != size) webArtifactChanged()
-        val projected = stored?.let { buffer ->
+        val projected = if (receipt) read.receiptSummary ?: webArtifactProjectionUnavailable() else stored?.let { buffer ->
             val bytes = buffer.toByteArray()
             if (bytes.size.toLong() != size) webArtifactChanged()
             try { WebReportProjection.project(progress, bytes, WebRedactionPolicy.of(exchange)) } catch (failure: Exception) {

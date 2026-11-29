@@ -955,7 +955,7 @@
         },
         "content": {
           "type": "object",
-          "description": "Representation served by contentHref. sha256 and sizeBytes remain the stored-artifact commitment; for redacted report content the content route's ETag, Content-Length and X-Decomp-Content-SHA256 describe the served projection and X-Decomp-Artifact-SHA256 repeats the stored digest. unavailable: the report exceeds its projection limit and content is refused with ARTIFACT_PROJECTION_UNAVAILABLE.",
+          "description": "Representation served by contentHref. sha256 and sizeBytes remain the stored-artifact commitment; for redacted report content the content route's ETag, Content-Length and X-Decomp-Content-SHA256 describe the served projection and X-Decomp-Artifact-SHA256 repeats the stored digest. unavailable: the report exceeds its projection limit and content is refused with ARTIFACT_PROJECTION_UNAVAILABLE. A validation receipt download contains only recorded summary fields. An unsupported receipt or a receipt exceeding the summary parser limits is unavailable.",
           "properties": {
             "projection": {
               "enum": [
@@ -1086,6 +1086,16 @@
             "properties": {
               "verification": {
                 "const": "attempt-commitment-checked"
+              },
+              "binding": {
+                "properties": {
+                  "runId": {
+                    "$ref": "#/definitions/id"
+                  },
+                  "revisionId": {
+                    "$ref": "#/definitions/id"
+                  }
+                }
               }
             }
           },

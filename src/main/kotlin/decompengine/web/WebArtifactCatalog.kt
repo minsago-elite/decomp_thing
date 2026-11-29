@@ -1,5 +1,6 @@
 package decompengine.web
 
+import decompengine.repair.StableFileChangedException
 import decompengine.jobs.WorkflowAcceptanceReference
 import decompengine.jobs.WorkflowAttempt
 import decompengine.jobs.WorkflowCandidate
@@ -198,8 +199,9 @@ internal class WebArtifactCatalog(
             val path = webArtifactPath(jobId, attempt, family)
             if (path == null || !store.present(jobId, attempt.runId, path)) { position++; continue }
             var size = -1L
-            val digest = try {
-                store.stream(jobId, attempt.runId, path, { declared ->
+            val commitment = webCommittedSha256(jobId, attempt, family)
+            val read = try {
+                store.readForProjection(jobId, attempt.runId, path, commitment, { declared ->
                     // An entry larger than a whole page is explicitly unavailable, not an endless continuation.
                     if (declared > minOf(maximumArtifactBytes, maximumPageHashBytes)) throw WebArtifactTooLarge()
                     budget.reserve(declared)
@@ -211,10 +213,11 @@ internal class WebArtifactCatalog(
                 // The complete declared size remains reserved even when the read fails late.
                 unavailable++; position++; continue
             }
+            val digest = read.digest
             check(digest.size == size)
             position++
             // Bytes that differ from the attempt's own commitment are never listed under another identity.
-            if (webCommittedSha256(jobId, attempt, family)?.let { it != digest.sha256 } == true) { unavailable++; continue }
+            if (commitment != null && commitment != digest.sha256) { unavailable++; continue }
             val selection = WebArtifactSelection(jobId, attempt, family, digest.sha256)
             val verified = selection.revisionId?.takeIf { family == WebArtifactFamily.MANIFEST || family == WebArtifactFamily.CONTRACT }?.let { revision ->
                 // containsKey deliberately caches null: an unavailable capture must not be retried for the next family.
@@ -228,7 +231,7 @@ internal class WebArtifactCatalog(
                     else -> false
                 }
             } ?: false
-            items += webArtifactDescriptor(selection, digest.size, verified, basePath)
+            items += webArtifactDescriptor(selection, digest.size, verified, basePath, read.receiptSummary)
         }
         val next = if (position < candidates.size) "${version}_${position}_" +
             signature(owner, jobId, filter.runId.orEmpty(), filter.revisionId.orEmpty(), filter.limit, version, position) else null
@@ -252,13 +255,16 @@ internal class WebArtifactCatalog(
         val selection = resolveWebArtifact(store, jobId, artifactId)
         if (!store.present(jobId, selection.attempt.runId, selection.path)) webArtifactUnavailable()
         val budget = WebArtifactReadBudget(maximumArtifactBytes, cancellationCheck)
-        val digest = try {
-            store.stream(jobId, selection.attempt.runId, selection.path,
+        val read = try {
+            store.readForProjection(jobId, selection.attempt.runId, selection.path,
+                webCommittedSha256(jobId, selection.attempt, selection.family),
                 { if (it > maximumArtifactBytes) throw WebArtifactTooLarge(); budget.reserve(it) }, { _, _ -> }, cancellationCheck)
         } catch (failure: Exception) {
             if (failure is WebAccessDenied || failure is java.util.concurrent.CancellationException || failure is InterruptedException) throw failure
+            if (failure is StableFileChangedException && selection.family == WebArtifactFamily.RECEIPT) webArtifactChanged()
             throw WebAccessDenied(503, "ARTIFACT_UNAVAILABLE", "The artifact could not be read within its limits.")
         }
+        val digest = read.digest
         if (digest.sha256 != selection.sha256) webArtifactChanged()
         val verified = selection.revisionId?.takeIf {
             selection.family == WebArtifactFamily.MANIFEST || selection.family == WebArtifactFamily.CONTRACT
@@ -267,7 +273,7 @@ internal class WebArtifactCatalog(
             (selection.family == WebArtifactFamily.MANIFEST && recorded?.first == digest.sha256) ||
                 (selection.family == WebArtifactFamily.CONTRACT && recorded?.second == digest.sha256)
         } ?: false
-        return webArtifactDescriptor(selection, digest.size, verified, basePath)
+        return webArtifactDescriptor(selection, digest.size, verified, basePath, read.receiptSummary)
     }
 
     private fun signature(vararg fields: Any): String {
@@ -289,7 +295,8 @@ internal class WebArtifactCatalog(
     }
 }
 
-internal fun webArtifactDescriptor(selection: WebArtifactSelection, size: Long, revisionVerified: Boolean, basePath: String): JsonObject = buildJsonObject {
+internal fun webArtifactDescriptor(selection: WebArtifactSelection, size: Long, revisionVerified: Boolean, basePath: String,
+    receiptSummary: ByteArray?): JsonObject = buildJsonObject {
     val family = selection.family
     put("artifactId", selection.artifactId)
     put("binding", buildJsonObject {
@@ -311,7 +318,9 @@ internal fun webArtifactDescriptor(selection: WebArtifactSelection, size: Long, 
         else -> "not-verified"
     })
     // sha256/sizeBytes describe the stored artifact; this names the representation the content route serves.
-    put("content", webArtifactContentState(family, size))
+    put("content", if (family == WebArtifactFamily.RECEIPT) buildJsonObject {
+        put("projection", if (receiptSummary == null) WebReportProjection.UNAVAILABLE else WebReportProjection.REDACTED)
+    } else webArtifactContentState(family, size))
 }
 
 internal fun webArtifactContentState(family: WebArtifactFamily, size: Long): JsonObject =
