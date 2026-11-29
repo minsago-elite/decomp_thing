@@ -62,7 +62,16 @@ kotlin {
     jvmToolchain(21)
 }
 
+// The JDK reads transport limits once at provider initialization. Its timers also
+// cover queued exchanges and cleanup after ownership transfers to a stream worker.
+val webTransportDefaults = listOf(
+    "-Djdk.httpserver.maxConnections=128",
+    "-Dsun.net.httpserver.maxReqTime=600",
+    "-Dsun.net.httpserver.maxRspTime=3600",
+)
+
 application {
+    applicationDefaultJvmArgs = webTransportDefaults
     mainClass.set("decompengine.MainKt")
     applicationName = "llm_bin_patch"
 }
@@ -74,12 +83,11 @@ tasks.named<CreateStartScripts>("startScripts") {
     // captured before Java starts and exported for the GCC CLI's working-directory binding.
     doLast {
         val script = unixScript
-        // The leading newline anchors the marker to a complete assignment line, never a commented-out copy.
-        val defaults = "\nDEFAULT_JVM_OPTS=\"\"\n"
         val text = script.readText()
-        check(text.split(defaults).size == 2) { "generated start script no longer has one empty DEFAULT_JVM_OPTS line" }
-        script.writeText(text.replace(defaults, defaults + """
-            |[ -r . ] || DEFAULT_JVM_OPTS='"-XX:-UsePerfData"'
+        val defaults = text.lineSequence().single { it.startsWith("DEFAULT_JVM_OPTS=") }
+        check(webTransportDefaults.all { it in defaults })
+        script.writeText(text.replace(defaults, defaults + "\n" + """
+            |[ -r . ] || DEFAULT_JVM_OPTS="${'$'}DEFAULT_JVM_OPTS -XX:-UsePerfData"
             |LLM_BIN_PATCH_LAUNCH_DIRECTORY=${'$'}( pwd -P && printf x ) || die "cannot determine the physical launch working directory"
             |LLM_BIN_PATCH_LAUNCH_DIRECTORY=${'$'}{LLM_BIN_PATCH_LAUNCH_DIRECTORY%x}
             |LLM_BIN_PATCH_LAUNCH_DIRECTORY=${'$'}{LLM_BIN_PATCH_LAUNCH_DIRECTORY%?}
@@ -2094,6 +2102,7 @@ fun createTestTemporaryRoot(parent: Path): Path {
 }
 tasks.withType<Test>().configureEach {
     dependsOn(verifyCompiledJunitSignatures)
+    jvmArgs(webTransportDefaults)
     // HotSpot otherwise writes /tmp/hsperfdata_<user>/<pid> for every worker regardless of java.io.tmpdir.
     jvmArgs("-XX:-UsePerfData")
     // Keep @TempDir, Files.createTempDirectory and native temp files inside the repository.

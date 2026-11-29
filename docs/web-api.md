@@ -509,10 +509,13 @@ Reconciliation never executes a binary, model or adapter body.
 
 ### Admission and overload
 
-The following request-admission bounds are reported by `GET /api/v1/capacity` (`WebAdmissionLimits`).
-They do **not** cap all accepted TCP connections: the JDK can accept silent sockets before submitting an executor
-task, so neither the executor watchdog nor the listen backlog bounds those sockets. No accepted-connection count
-cap is configured here; that part of #589 remains open, and capacity occupancy is not a socket count.
+The installed launcher and Gradle `run` configure the JDK 21 HTTP provider to retain at most **128 TCP
+connections per listener**, including silent, queued, active and keep-alive connections. At that limit the
+provider closes additional connections before HTTP routing. It also applies transport timeouts of 600 seconds
+for the request and 3,600 seconds for the response, checked on the JDK timer tick. Direct JVM embeddings
+should pass `-Djdk.httpserver.maxConnections=128 -Dsun.net.httpserver.maxReqTime=600
+-Dsun.net.httpserver.maxRspTime=3600` at JVM startup. The JDK caches these settings on provider initialization.
+The capacity endpoint reports the application bounds below and samples executor occupancy.
 
 | Bound | Default | Enforcement |
 | --- | --- | --- |
