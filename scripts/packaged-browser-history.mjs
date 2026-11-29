@@ -227,6 +227,22 @@ async function qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, bro
   // Activity category on the combined Overview, kept in its own address.
   await cdp.call('Page.navigate', { url: browserOrigin + attempt }, tab.sessionId);
   await ready(tab, `${at(attempt)} && !!document.querySelector('.activity-filters select')`, 'navigation attempt overview');
+  const catalogLink = `document.querySelector('.artifact-catalog a[download="exploration.json"]')`;
+  const activityCategory = `document.querySelector('.activity-filters select')`;
+  await activate(button('List retained artifacts'));
+  await ready(tab, `${at(attempt, '?artifacts=run')} && !!(${catalogLink})`, 'open the retained artifact list');
+  await evaluate(tab, `(${catalogLink}).focus()`);
+  await expectFocus(catalogLink, 'catalog download has focus before Back');
+  await traverse(-1);
+  await ready(tab, `${at(attempt)} && !(${catalogLink})`, 'Back closes the retained list');
+  await expectFocus(button('List retained artifacts'), 'Back returns focus to the list opener');
+  await evaluate(tab, `(${activityCategory}).focus()`);
+  await traverse(1);
+  await ready(tab, `${at(attempt, '?artifacts=run')} && !!(${catalogLink})`, 'Forward restores the retained list');
+  await expectFocus(activityCategory, 'Forward preserves focus on Activity through catalog readback');
+  await traverse(-1);
+  await ready(tab, `${at(attempt)} && !(${catalogLink})`, 'Back restores the unopened list');
+  await expectFocus(activityCategory, 'Back keeps Activity focus outside the catalog');
   const beforeCategory = await entries();
   await activate(`document.querySelector('.activity-filters select')`, 'p');
   await ready(tab, `${at(attempt, '?activityCategory=plans')} && document.querySelector('.activity-filters select').value === 'plans'`, 'keyboard Activity category');
@@ -355,7 +371,7 @@ async function qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, bro
   assert.deepEqual(tab.exceptions, []);
   return { keyboardOnly: true, browserHistoryEntries: true, caseListPageFilterInspect: true, inspectReplaces: true,
     pagingFocusHeading: true, removedFocusToSurvivingControl: true, focusedControlInView: true, settledReadFocus: true,
-    overviewCategoryBackForwardReload: true, logRangeAndSearchLineBackForwardReload: true, logLineInViewport: true,
+    artifactListBackForwardFocus: true, overviewCategoryBackForwardReload: true, logRangeAndSearchLineBackForwardReload: true, logLineInViewport: true,
     searchTextNotInAddress: true, savedAndLiveActivityFocus: true, focusCheckedAfterEveryTraversal: true,
     scrolledPathnameEntryHeadingRevealed: true, duplicateLogFocusInView: true, readOnly: true };
 }

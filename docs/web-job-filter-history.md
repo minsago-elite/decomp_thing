@@ -25,7 +25,7 @@ in the attempt query: `artifacts=run|revision` records that the list was opened 
 the result revision, and `artifactCursor` carries the server's opaque page cursor. Opening the list, changing
 the revision filter and paging push history; Refresh returns to the first page with replace. Back, Forward and
 reload restore the selection and perform only its bounded catalog read; an entry without these keys shows the
-unopened catalog and reads nothing. An invalid saved selection, or a revision scope for an attempt without a
+unopened catalog and reads nothing. If Back closes the list while a row or page control has focus, the List retained artifacts button takes focus. Focus in another panel stays there when a catalog read settles. An invalid saved selection, or a revision scope for an attempt without a
 result revision, is explained in place without a read and replaced when the list is opened again. Other attempt
 query keys, including the validation selection, are preserved. The router-less embedding keeps the selection in
 component state. The attempt tab (Overview, Activity, Evidence, Logs), run and revision are path segments.

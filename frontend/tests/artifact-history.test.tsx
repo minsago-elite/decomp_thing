@@ -216,23 +216,24 @@ it('restores the applied artifact checkbox after each refused filter change', as
   } finally { auth.dispose(); cleanup(); }
 });
 
-it('keeps the browser scroll position when a restored list takes focus, but not after an explicit read', async () => {
+it('restores the list opener when Back removes the focused page control and preserves unrelated focus on Forward', async () => {
   const auth = await session();
-  const focus = vi.spyOn(HTMLElement.prototype, 'focus');
-  const headingFocus = () => focus.mock.contexts.flatMap((element, index) =>
-    (element as HTMLElement).id === 'artifact-catalog-title' ? [focus.mock.calls[index]![0]] : []);
-  history.replaceState(null, '', `${overview}?${validation}&artifacts=run`);
+  history.replaceState(null, '', overview);
   try {
     render(<App basePath="/nested" session={auth} />);
-    expect(await screen.findByText('Showing 3 artifacts on this page.')).toBeTruthy();
-    await waitFor(() => expect(headingFocus()).toEqual([{ preventScroll: true }]));
-    fireEvent.click(screen.getByRole('button', { name: 'Next artifact page' }));
-    expect(await screen.findByText('Showing 1 artifacts on this page.')).toBeTruthy();
-    await waitFor(() => expect(headingFocus()).toEqual([{ preventScroll: true }, undefined]));
-    await traverse('back', `${overview}?${validation}&artifacts=run`);
-    expect(await screen.findByText('Showing 3 artifacts on this page.')).toBeTruthy();
-    await waitFor(() => expect(headingFocus()).toEqual([{ preventScroll: true }, undefined, { preventScroll: true }]));
-  } finally { focus.mockRestore(); auth.dispose(); cleanup(); }
+    fireEvent.click(await screen.findByRole('button', { name: 'List retained artifacts' }));
+    await screen.findByText('Showing 3 artifacts on this page.');
+    const heading = screen.getByRole('heading', { name: 'Retained artifacts' });
+    expect(document.activeElement).toBe(heading);
+    screen.getByRole('button', { name: 'Next artifact page' }).focus();
+    await traverse('back', overview);
+    expect(document.activeElement).toBe(await screen.findByRole('button', { name: 'List retained artifacts' }));
+    const otherPanel = screen.getByRole('link', { name: 'Evidence' });
+    otherPanel.focus();
+    await traverse('forward', overview + '?artifacts=run');
+    await screen.findByText('Showing 3 artifacts on this page.');
+    expect(document.activeElement).toBe(otherPanel);
+  } finally { auth.dispose(); cleanup(); }
 });
 
 it('parses only the closed catalog keys and preserves other attempt query state', () => {
