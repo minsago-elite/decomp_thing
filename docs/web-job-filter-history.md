@@ -94,9 +94,10 @@ artifact catalog and validation keys.
 
 A pathname change moves focus to the route heading, as the [navigation contract](web-navigation.md#history-traversal-and-heading-focus)
 describes. Back and Forward between entries of one route re-render it in place instead. When such a traversal
-removes or disables the focused control, focus moves to a surviving control and scrolls it into view. Focus that
-survives, or that the reader already moved, is left alone. The check waits until the restored entry's own read
-settles. In the exploration case list, focus lands on the inspected case, the page control leading back to the
+removes or disables the focused control, focus moves to a surviving control and scrolls it into view. A control that
+survives keeps focus. Chrome unfocuses the focused control before its toolbar Back or Forward, so a surviving
+control gets focus back. Focus that the reader already moved elsewhere is left alone. The check waits until the
+restored entry's own read settles. In the exploration case list, focus lands on the inspected case, the page control leading back to the
 entry just left, the source filter, or Read retained case details once the list closes. In the evidence panel it
 lands on Read exploration evidence. In the build log it lands on the log lines. Read and Refresh controls that a
 browser blurred while they were disabled for their read get focus back once it settles.
