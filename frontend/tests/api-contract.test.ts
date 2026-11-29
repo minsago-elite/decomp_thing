@@ -265,6 +265,36 @@ describe('generated v1 contract pipeline', () => {
       validationCases: { ...large.data.validationCases, matchedInputs: '0', items: [{ ...large.data.validationCases.items[0], outcome: 'mismatch', stdoutMatches: false }] } } };
     expect(decodeResponse(JSON.stringify(mismatch), 'report').data.validationCases?.items[0]?.stdoutMatches).toBe(false);
   });
+  it('accepts a redacted validation preview only when both spellings are withheld and equal streams agree', () => {
+    const document = decodeResponse(fixture('report-normal-cases'), 'report');
+    const detail = document.data.validationCases, item = detail?.items[0], preview = item?.originalStdoutPreview;
+    if (!detail || !item || !preview) throw new Error('authored case fixture is absent');
+    const withheld = { ...preview, hex: '', text: null, textBytes: null, withheld: true };
+    const wire = (row: object, data: object = {}, cases: object = {}) => JSON.stringify({ ...document,
+      data: { ...document.data, ...data, validationCases: { ...detail, ...cases, items: [row] } } });
+    const both = wire({ ...item, originalStdoutPreview: withheld, rebuiltStdoutPreview: withheld });
+    for (const mode of ['producer', 'response'] as const) expect(() => decodeContract(both, { mode })).not.toThrow();
+    const decoded = decodeResponse(both, 'report').data.validationCases?.items[0];
+    expect(decoded?.originalStdoutPreview).toEqual(withheld);
+    expect(decoded?.rebuiltStdoutPreview).toEqual(withheld);
+    expect(decoded?.stdoutMatches).toBe(true);
+    // Differing streams may be withheld on one side only; the recorded full-byte comparison stays the authority.
+    const failed = [{ summary: { result: 'failed', casesCompared: '1', sourceSha256: detail.sourceSha256 } }, { matchedInputs: '0' }] as const;
+    const oneSided = { ...item, outcome: 'mismatch', stdoutMatches: false, originalStdoutPreview: withheld };
+    expect(decodeResponse(wire(oneSided, ...failed), 'report').data.validationCases?.items[0]?.rebuiltStdoutPreview).toEqual(preview);
+    expect(() => decodeResponse(wire({ ...oneSided, rebuiltStdoutPreview: withheld }, ...failed), 'report')).not.toThrow();
+    const empty = { totalBytes: '0', prefixBytes: 0, hex: '', text: null, textBytes: null, truncated: false, withheld: true };
+    const invalid = [
+      ...[{ ...withheld, hex: preview.hex }, { ...withheld, text: '' }, { ...withheld, textBytes: 0 }, { ...withheld, text: '', textBytes: 0 },
+        { ...withheld, withheld: false }, { ...withheld, withheld: 'true' }, { ...withheld, prefixBytes: 0 }, { ...withheld, totalBytes: '4' },
+        { ...withheld, truncated: true }].map(value => wire({ ...item, originalStdoutPreview: value, rebuiltStdoutPreview: value })),
+      // Equal streams hold equal bytes: one side cannot be withheld while the other is shown.
+      wire({ ...item, originalStdoutPreview: withheld }), wire({ ...item, rebuiltStdoutPreview: withheld }),
+      wire({ ...item, originalStdoutBytes: '0', rebuiltStdoutBytes: '0', originalStdoutPreview: empty, rebuiltStdoutPreview: empty }),
+    ];
+    for (const value of invalid) for (const mode of ['producer', 'response'] as const)
+      expect(() => decodeContract(value, { mode }), value).toThrow(ApiClientError);
+  });
   it('refuses contradictory validation case populations ordinals previews flags and authority', () => {
     const document = decodeResponse(fixture('report-normal-cases'), 'report');
     const detail = document.data.validationCases, item = detail?.items[0], preview = item?.originalStdoutPreview;

@@ -36,6 +36,11 @@ def check_validation_preview(value: dict | None, byte_count: str | None) -> None
     prefix = min(total, 128)
     if value["totalBytes"] != byte_count or value["prefixBytes"] != prefix or value["truncated"] != (total > prefix):
         raise ValueError("validation preview byte counts or truncation disagree")
+    if value.get("withheld"):
+        # The redaction policy withholds both spellings together; an empty stream has nothing to withhold.
+        if prefix == 0 or value["hex"] != "" or value["text"] is not None or value["textBytes"] is not None:
+            raise ValueError("a withheld validation preview still carries recorded bytes")
+        return
     tokens = value["hex"].split() if value["hex"] else []
     canonical = "".join(("" if index == 0 else "\n" if index % 16 == 0 else " ") + token
                         for index, token in enumerate(tokens))
@@ -113,9 +118,12 @@ def check_validation_cases(data: dict) -> None:
         for flag, first, second in [(item["stdoutMatches"], previews[0], previews[1]),
                                     (item["stderrMatches"], previews[2], previews[3])]:
             same_prefix = first["totalBytes"] == second["totalBytes"] and first["hex"] == second["hex"]
-            if flag and (not same_prefix or first["text"] != second["text"] or first["textBytes"] != second["textBytes"]):
+            withheld = [bool(first.get("withheld")), bool(second.get("withheld"))]
+            if flag and (not same_prefix or first["text"] != second["text"] or first["textBytes"] != second["textBytes"]
+                         or withheld[0] != withheld[1]):
                 raise ValueError("equal validation streams have different prefixes")
-            if not first["truncated"] and not second["truncated"] and flag != same_prefix:
+            # A withheld prefix shows no bytes and cannot confirm or contradict the full-byte comparison.
+            if not any(withheld) and not first["truncated"] and not second["truncated"] and flag != same_prefix:
                 raise ValueError("complete validation previews contradict their comparison flag")
         same = all(flags)
         if item["outcome"] != ("matched" if same else "mismatch"):
@@ -907,6 +915,31 @@ def check_validation_display_controls(validate) -> int:
         if text is not None:
             item["originalStdoutPreview"] = item["rebuiltStdoutPreview"] = {**preview, "text": None, "textBytes": None}
             check(document, False)
+    # Redaction withholds both spellings of a prefix together and keeps its size facts.
+    def withheld_case(count, **changes):
+        document = copy.deepcopy(original)
+        item = document["data"]["validationCases"]["items"][0]
+        prefix = min(int(count), 128)
+        preview = {"totalBytes": count, "prefixBytes": prefix, "hex": "", "text": None, "textBytes": None,
+                   "truncated": int(count) > prefix, "withheld": True, **changes}
+        item.update(originalStdoutBytes=count, rebuiltStdoutBytes=count,
+                    originalStdoutPreview=preview, rebuiltStdoutPreview=copy.deepcopy(preview))
+        return document, item
+    for count in ("1", "128", "129", "18446744073709551615"):
+        check(withheld_case(count)[0], True)
+    for changes in ({"hex": "41"}, {"text": "", "textBytes": 0}, {"text": ""}, {"textBytes": 0},
+                    {"withheld": False}, {"withheld": "true"}, {"prefixBytes": 0}, {"truncated": True}):
+        check(withheld_case("1", **changes)[0], False)
+    check(withheld_case("0")[0], False)
+    # Equal streams are withheld on both sides or neither; a mismatch may withhold only one side.
+    document, item = withheld_case("3")
+    item["rebuiltStdoutPreview"] = {"totalBytes": "3", "prefixBytes": 3, "hex": "41 42 43", "text": "ABC",
+                                    "textBytes": 3, "truncated": False}
+    check(document, False)
+    item.update(outcome="mismatch", stdoutMatches=False)
+    document["data"]["summary"]["result"] = "failed"
+    document["data"]["validationCases"]["matchedInputs"] = str(int(document["data"]["validationCases"]["matchedInputs"]) - 1)
+    check(document, True)
     document = copy.deepcopy(original)
     document["data"].update(state="partial", validationCases=None, validationFailure=None)
     check(document, False)

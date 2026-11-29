@@ -62,6 +62,7 @@ export const recordedValidationCopy = {
   ownerAction: '{action}: {kind} {owner}', ordinalAction: '{action}: {ordinal}',
   comparisonFacts: '{population}: {total}. {policy}: {value}.', comparisonWindowText: '{window} {page} / {pages}. {ordinals}',
   noText: 'No UTF-8 text preview is available; inspect the hexadecimal prefix.',
+  previewWithheld: 'Prefix withheld: these recorded bytes contain a credential or private host path. Byte counts and comparison results are unaffected.',
   inspectFailure: 'Inspect failure', failureTitle: 'Recorded failed operation',
   failureScope: 'These producer diagnostics identify an enclosing operation. They do not establish an individual child-process outcome, successful case comparisons, process absence or independent cleanup verification.',
   failureReason: 'Producer failure reason', failurePhase: 'Enclosing operation', failurePosition: 'Recorded input position',

@@ -522,6 +522,31 @@ it('renders output prefixes as text and retains large exact byte counts with exp
   expect(screen.getAllByText(/Prefix truncated/)).toHaveLength(2);
 });
 
+it('shows a redacted output prefix without bytes and keeps it withheld in the JSON download', async () => {
+  const report = reportFixture(), item = report.data.validationCases!.items[0]!, recorded = item.originalStdoutPreview!;
+  const withheld = { ...recorded, hex: '', text: null, textBytes: null, withheld: true as const };
+  item.originalStdoutPreview = withheld; item.rebuiltStdoutPreview = { ...withheld };
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValueOnce(response(historyFixture())).mockResolvedValueOnce(response(report)));
+  const view = mount(); await discover(); await inspect();
+  expect(screen.getAllByText(/^Prefix withheld: these recorded bytes contain a credential or private host path\./)).toHaveLength(2);
+  for (const stream of ['Original standard output', 'Rebuilt standard output']) {
+    expect(screen.queryByLabelText(`${stream}: Hexadecimal prefix`)).toBeNull();
+    expect(screen.queryByLabelText(`${stream}: Escaped UTF-8 prefix`)).toBeNull();
+  }
+  // Size facts and the recorded full-byte comparison are still shown; clean streams keep both spellings.
+  expect(screen.getAllByText(/Observed bytes: 3\. Prefix bytes: 3\. Complete output prefix\./)).toHaveLength(2);
+  expect(screen.getByLabelText('Original standard error: Hexadecimal prefix')).toBeTruthy();
+  expect(view.container.textContent).not.toContain(recorded.hex);
+  // The export is the already-redacted observation: it cannot restore a prefix the server withheld.
+  const href = screen.getByRole('link', { name: 'Download this validation page JSON' }).getAttribute('href')!;
+  const saved = savedValidation(href).validationCases!.items[0]!;
+  expect(saved.originalStdoutPreview).toEqual(withheld); expect(saved.rebuiltStdoutPreview).toEqual(withheld);
+  expect(saved.stdoutMatches).toBe(true); expect(saved.originalStdoutBytes).toBe('3');
+  expect(decodeURIComponent(href)).not.toContain(recorded.hex);
+  expect(validationPageDownload({ ...report.data, validationCases: { ...report.data.validationCases!,
+    items: [{ ...item, originalStdoutPreview: { ...withheld, hex: recorded.hex } }] } }, exportSelection())).toBeNull();
+});
+
 it('selects a failed operation explicitly without borrowing its normal baseline or comparison result', async () => {
   const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(response(failureHistoryFixture())).mockResolvedValueOnce(response(failureReportFixture()));
   vi.stubGlobal('fetch', fetcher); mount(); await discover();

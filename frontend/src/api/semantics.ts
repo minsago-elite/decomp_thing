@@ -45,6 +45,11 @@ function checkValidationPreview(value: ValidationBytePreview | null, bytes: stri
   if (value === null || bytes === null) throw new ApiClientError('invalid_response');
   const total = BigInt(bytes), prefix = total > 128n ? 128 : Number(total);
   requireValue(value.totalBytes === bytes && value.prefixBytes === prefix && value.truncated === (total > BigInt(prefix)));
+  if (value.withheld) {
+    // The redaction policy withholds both spellings of a prefix together; an empty stream has nothing to withhold.
+    requireValue(prefix > 0 && value.hex === '' && value.text === null && value.textBytes === null);
+    return;
+  }
   const tokens = value.hex === '' ? [] : value.hex.split(/[ \n]/u);
   requireValue(tokens.length === prefix && tokens.every(token => /^[0-9a-f]{2}$/u.test(token)));
   requireValue(value.hex === tokens.map((token, index) => `${index === 0 ? '' : index % 16 === 0 ? '\n' : ' '}${token}`).join(''));
@@ -106,8 +111,11 @@ function checkValidationCases(value: ValidationCases, summary: ValidationSummary
       [item.stderrMatches, item.originalStderrPreview, item.rebuiltStderrPreview]] as const) {
       if (first === null || second === null) throw new ApiClientError('invalid_response');
       const samePrefix = first.totalBytes === second.totalBytes && first.hex === second.hex;
-      if (flag) requireValue(samePrefix && first.text === second.text && first.textBytes === second.textBytes);
-      if (!first.truncated && !second.truncated) requireValue(flag === samePrefix);
+      // Equal streams hold equal bytes, so the redaction policy withholds both prefixes or neither.
+      if (flag) requireValue(samePrefix && first.text === second.text && first.textBytes === second.textBytes &&
+        first.withheld === second.withheld);
+      // A withheld prefix shows no bytes and cannot confirm or contradict the recorded full-byte comparison.
+      if (!first.withheld && !second.withheld && !first.truncated && !second.truncated) requireValue(flag === samePrefix);
     }
     const same = flags.every(flag => flag === true);
     requireValue(item.outcome === (same ? 'matched' : 'mismatch'));
