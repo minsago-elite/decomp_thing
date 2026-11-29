@@ -705,6 +705,7 @@ class WebJobService(
         if (!jobId.matches(Regex("[0-9a-f]{32}"))) throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
         val result = try { owner.inspect(jobId) } catch (failure: WorkflowStoreException) {
             if (failure.code == "JOB_NOT_FOUND") throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
+            if (failure.code == "INVALID_STORAGE_ENTRY") return WorkflowJobInspection.Unavailable(jobId, publicWorkflowDiagnostic(failure.code))
             throw failure
         }
         if (result is WorkflowJobInspection.Unavailable && result.diagnostic.code == "JOB_NOT_FOUND") {

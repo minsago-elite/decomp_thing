@@ -125,8 +125,13 @@ class WebRevisionSourceRoutesTest {
                 RecoveredFunction("fn_1000", "core", 0x1000uL, "int core(void)"))) {
                 running = Files.readAllBytes(state)
             }
+            var beforeOpen: (Path) -> Unit = {}
             WebJobService(store, JobAnalyzer { _, _ -> error("unexpected analysis") },
-                JobReconstructor { _, _ -> error("unexpected reconstruction") }).use { service ->
+                JobReconstructor { _, _ -> error("unexpected reconstruction") },
+                attemptStoreFactory = { storage ->
+                    WorkflowAttemptStore.open(storage, java.time.Clock.systemUTC(), WorkflowStoreFaultInjector {},
+                        beforeRecordOpen = { path -> beforeOpen(path) })
+                }).use { service ->
                 service.initializeExistingStorage()
                 val completed = Files.readAllBytes(state)
                 fun search(scan: (WebRevisionSourceSnapshot, (WebRevisionSourceFile) -> ByteArray?) -> JsonObject) =
@@ -149,14 +154,83 @@ class WebRevisionSourceRoutesTest {
                         assertEquals(404, assertFailsWith<WebAccessDenied> { search { _, _ -> error("unexpected scan") } }.status)
                     } finally { Files.write(state, completed) }
                 }
-                assertEquals(503, assertFailsWith<WebAccessDenied> { search { _, _ -> throw java.io.IOException("fixture") } }.status)
-                for (code in listOf("JOB_NOT_FOUND", "RUN_NOT_FOUND")) {
-                    val refusal = assertFailsWith<WebAccessDenied> { search { _, _ -> throw WebJobServiceException(code, "fixture") } }
-                    assertEquals(409, refusal.status)
-                    assertEquals("SOURCE_REVISION_CHANGED", refusal.code)
+                val legacy = state.resolveSibling("job.json")
+                for (record in listOf(legacy, state)) {
+                    // Count actual record opens in a completed scan to target the final selection lookup.
+                    var remainingOpens = 0
+                    search { _, _ ->
+                        beforeOpen = { if (it == record) remainingOpens++ }
+                        JsonObject(emptyMap())
+                    }
+                    assertTrue(remainingOpens > 0)
+                    val saved = Files.readAllBytes(record)
+                    for (phase in listOf("initial", "per-file", "final")) {
+                        for (remove in listOf(true, false)) {
+                            var count = if (phase == "final") remainingOpens else 1
+                            var triggered = false
+                            val fault: (Path) -> Unit = { path ->
+                                if (path == record && --count == 0) {
+                                    triggered = true
+                                    if (remove) Files.delete(path) else throw java.io.IOException("fixture storage failure")
+                                }
+                            }
+                            try {
+                                beforeOpen = if (phase == "initial") fault else { _ -> }
+                                val failure = assertFails {
+                                    search { snapshot, read ->
+                                        beforeOpen = fault
+                                        if (phase == "per-file") read(snapshot.files.first { it.committedInput })
+                                        JsonObject(emptyMap())
+                                    }
+                                }
+                                assertTrue(triggered, "$phase lookup did not open ${record.fileName}")
+                                if (phase == "initial") {
+                                    if (remove && record == state) {
+                                        assertEquals(404, assertIs<WebAccessDenied>(failure).status)
+                                    } else {
+                                        assertEquals(if (remove) "JOB_NOT_FOUND" else "INVALID_STORAGE_ENTRY",
+                                            assertIs<WebJobServiceException>(failure).code)
+                                    }
+                                } else {
+                                    val refusal = assertIs<WebAccessDenied>(failure)
+                                    assertEquals(if (remove) 409 else 503, refusal.status)
+                                    assertEquals(if (remove) "SOURCE_REVISION_CHANGED" else "SOURCE_SEARCH_UNAVAILABLE", refusal.code)
+                                }
+                            } finally {
+                                beforeOpen = {}
+                                if (triggered && remove) Files.write(record, saved)
+                            }
+                        }
+                    }
                 }
             }
         } finally { root.toFile().deleteRecursively() }
+    }
+
+    @Test fun `initial search distinguishes missing and unreadable workflow records over HTTP`() = withFixture { fixture ->
+        val url = "${fixture.revision(fixture.first)}/source-search?q=core"
+        val directory = fixture.root.resolve(fixture.jobId)
+        val saved = Files.move(directory, fixture.root.resolve("saved-fixture-job"))
+        try {
+            assertEquals(404, get(fixture, url).statusCode())
+            // The name exists but has an invalid storage type. Its contents prove no absence.
+            Files.writeString(directory, "ordinary fixture")
+            assertEquals(503, get(fixture, url).statusCode())
+        } finally {
+            Files.deleteIfExists(directory)
+            Files.move(saved, directory)
+        }
+        val record = directory.resolve("job.json")
+        val savedRecord = Files.move(record, directory.resolve("saved-job.json"))
+        try {
+            assertEquals(404, get(fixture, url).statusCode())
+            Files.createDirectory(record)
+            assertEquals(503, get(fixture, url).statusCode())
+        } finally {
+            Files.deleteIfExists(record)
+            Files.move(savedRecord, record)
+        }
+        assertEquals(200, get(fixture, url).statusCode())
     }
 
     @Test fun `diffs of two retained candidates match their manifests and expose bounded hunks and an exact patch`() = withFixture { fixture ->

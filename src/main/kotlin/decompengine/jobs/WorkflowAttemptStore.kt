@@ -2,6 +2,12 @@ package decompengine.jobs
 
 import decompengine.oracle.core.OracleJson
 import decompengine.oracle.core.StrictJsonLimits
+import decompengine.repair.RepairBudgetExceededException
+import decompengine.repair.StableFileChangedException
+import decompengine.repair.StableRegularFileAbsentException
+import decompengine.repair.StableRevalidationUnavailableException
+import decompengine.repair.inspectStableRegularFile
+import decompengine.repair.readStableSingleNameRegularFile
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -18,7 +24,9 @@ import java.nio.channels.FileLock
 import java.nio.channels.OverlappingFileLockException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption.CREATE
@@ -241,6 +249,7 @@ class WorkflowAttemptStore private constructor(
     private val root: Path, private val ownerChannel: FileChannel, private val ownerLock: FileLock,
     private val clock: Clock, private val faultInjector: WorkflowStoreFaultInjector, private val ownerToken: Any,
     private val newId: (String) -> String,
+    private val beforeRecordOpen: (Path) -> Unit,
 ) : AutoCloseable {
     private val lifetime = ReentrantReadWriteLock(true)
     private val stripes = Array(64) { ReentrantLock() }
@@ -261,8 +270,8 @@ class WorkflowAttemptStore private constructor(
         onEpochRefusal: () -> Unit = {}, present: (WorkflowJobInspection.Available) -> T): T {
         val epoch = listingEpoch(jobId)
         val directory = root.resolve(jobId)
-        if (!Files.isDirectory(directory, NOFOLLOW_LINKS)) fail("JOB_NOT_FOUND", "The job storage directory is missing or invalid.")
-        val result = present(inspectRecord(jobId, directory) { path, maximum -> read("$jobId/${path.fileName}", maximum) })
+        requireJobDirectory(directory)
+        val result = present(inspectExistingRecords(jobId, directory) { path, maximum -> read("$jobId/${path.fileName}", maximum) })
         if (epoch !== listingEpoch(jobId)) {
             try { onEpochRefusal() } catch (_: Exception) { }
             fail("JOB_RECORD_UNAVAILABLE", "The job changed during listing capture; refresh its state.")
@@ -494,7 +503,7 @@ class WorkflowAttemptStore private constructor(
     internal fun recordAcceptedRevision(jobId: String, runId: String, expectedJobVersion: String, expectedRunVersion: String,
         reference: WorkflowAcceptanceReference, startup: WorkflowStartupRecoveryBudget?): WorkflowMutation = withJob(jobId) { directory ->
         val current = if (startup == null) available(jobId, directory).snapshot else
-            inspectRecord(jobId, directory) { path, maximum -> startup.read(root, root.relativize(path).toString(), maximum) }.snapshot
+            inspectExistingRecords(jobId, directory) { path, maximum -> startup.read(root, root.relativize(path).toString(), maximum) }.snapshot
         checkVersion(current.version, expectedJobVersion)
         requireRecovered(current, directory)
         val old = current.attempts.singleOrNull { it.runId == runId } ?: fail("RUN_NOT_FOUND", "The requested workflow attempt does not belong to this job.")
@@ -538,7 +547,7 @@ class WorkflowAttemptStore private constructor(
                         val directory = root.resolve(jobId)
                         if (!Files.isDirectory(directory, NOFOLLOW_LINKS)) fail("INVALID_STORAGE_ENTRY", "A startup job directory is invalid.")
                         var legacyBytes: ByteArray? = null
-                        val inspected = inspectRecord(jobId, directory) { path, maximum ->
+                        val inspected = inspectExistingRecords(jobId, directory) { path, maximum ->
                             budget.checkpoint()
                             val perFile = if (path.fileName.toString() == "job.json") minOf(maximum, 256 * 1024) else maximum
                             val bytes = try {
@@ -619,17 +628,44 @@ class WorkflowAttemptStore private constructor(
     private fun replace(current: WorkflowJobSnapshot, attempt: WorkflowAttempt): WorkflowJobSnapshot =
         current.copy(version = newId("version"), attempts = immutable(current.attempts.map { if (it.runId == attempt.runId) attempt else it }))
 
+    /** Only authenticated absence can turn a required record into a missing job or an optional state into a legacy job. */
+    private fun readRegular(path: Path, maximum: Int): ByteArray? = try {
+        val relative = root.relativize(path).joinToString("/")
+        beforeRecordOpen(path)
+        try {
+            readStableSingleNameRegularFile(root, relative, maximum.toLong()).bytes
+        } catch (changed: StableFileChangedException) {
+            // A lost binding during authentication can mean deletion or replacement. Confirm absence
+            // without a second body read. A failed I/O operation alone supplies no evidence of deletion.
+            if (changed !is StableRevalidationUnavailableException) inspectStableRegularFile(root, relative) {}
+            throw changed
+        }
+    } catch (_: StableRegularFileAbsentException) {
+        null
+    } catch (_: RepairBudgetExceededException) {
+        fail("STORE_LIMIT", "A persisted job record exceeds its byte limit.")
+    } catch (failure: Exception) {
+        throw WorkflowStoreException("INVALID_STORAGE_ENTRY", "A persisted job record could not be read; preserve storage and inspect its permissions or restore a verified backup.", cause = failure)
+    }
+
+    /** Keep caller-owned listing and recovery readers and their per-file reservations intact. */
+    private fun inspectExistingRecords(jobId: String, directory: Path, read: (Path, Int) -> ByteArray): WorkflowJobInspection.Available =
+        inspectRecord(jobId, directory) { path, maximum ->
+            if (recordAttributes(path) == null) null else read(path, maximum)
+        }
+
     private fun inspectLocked(jobId: String, directory: Path): WorkflowJobInspection = try {
         inspectRecord(jobId, directory, ::readRegular)
     } catch (failure: WorkflowStoreException) {
         WorkflowJobInspection.Unavailable(jobId, WorkflowStoreDiagnostic(failure.code, failure.message ?: "The job record is unavailable."))
     }
 
-    private fun inspectRecord(jobId: String, directory: Path, read: (Path, Int) -> ByteArray): WorkflowJobInspection.Available {
-        val (legacy, bytes) = readLegacy(jobId, directory, read)
-        val statePath = directory.resolve(STATE_FILE)
-        val snapshot = if (Files.exists(statePath, NOFOLLOW_LINKS)) {
-            val stateBytes = read(statePath, STATE_BYTES)
+    private fun inspectRecord(jobId: String, directory: Path, read: (Path, Int) -> ByteArray?): WorkflowJobInspection.Available {
+        val bytes = read(directory.resolve("job.json"), LEGACY_BYTES)
+            ?: fail("JOB_NOT_FOUND", "The job has no persisted upload record.")
+        val legacy = parseLegacy(jobId, bytes)
+        val stateBytes = read(directory.resolve(STATE_FILE), STATE_BYTES)
+        val snapshot = if (stateBytes != null) {
             val persisted = parseState(stateBytes, jobId)
             // Before durable migration, legacy adapters can still change job.json. Bind the read/CAS
             // version to both files so a retained recovery sidecar cannot hide a legacy status change.
@@ -651,7 +687,7 @@ class WorkflowAttemptStore private constructor(
                 "The legacy status has no workflow identity. Its historical operation is unverified; an explicit new attempt is required.",
             ))
             if (snapshot.attempts.any(WorkflowAttempt::publicationPending)) add(WorkflowStoreDiagnostic("PUBLICATION_PENDING", "Completed candidate output awaits canonical publication review; it is not accepted evidence."))
-            if (Files.exists(directory.resolve(PENDING_FILE), NOFOLLOW_LINKS)) add(WorkflowStoreDiagnostic("RECOVERY_REQUIRED", "An unpublished state write remains; run startup recovery before admitting work."))
+            if (recordAttributes(directory.resolve(PENDING_FILE)) != null) add(WorkflowStoreDiagnostic("RECOVERY_REQUIRED", "An unpublished state write remains; run startup recovery before admitting work."))
         }
         return WorkflowJobInspection.Available(legacy, snapshot, immutable(diagnostics))
     }
@@ -727,10 +763,7 @@ class WorkflowAttemptStore private constructor(
         }
     }
 
-    private fun readLegacy(jobId: String, directory: Path, read: (Path, Int) -> ByteArray): Pair<LegacyJobRecord, ByteArray> {
-        val path = directory.resolve("job.json")
-        if (!Files.exists(path, NOFOLLOW_LINKS)) fail("JOB_NOT_FOUND", "The job has no persisted upload record.")
-        val bytes = read(path, LEGACY_BYTES)
+    private fun parseLegacy(jobId: String, bytes: ByteArray): LegacyJobRecord {
         try {
             val root = OracleJson.parse(bytes, JSON_LIMITS.copy(maximumInputBytes = LEGACY_BYTES)).asObject()
             require(root.string("id") == jobId)
@@ -744,7 +777,7 @@ class WorkflowAttemptStore private constructor(
             listOf("format", "endianness", "os_abi", "object_type", "machine").forEach { key -> require(metadata.string(key).length in 1..128) }
             listOf("elf_version", "entry_point", "elf_header_size", "program_header_count", "section_header_count", "section_name_table_index").forEach { key -> require(metadata.number(key).longOrNull != null) }
             // binary_path and arbitrary metadata content never determine a path used by this store.
-            return LegacyJobRecord(jobId, filename, created, updated, status, size) to bytes
+            return LegacyJobRecord(jobId, filename, created, updated, status, size)
         } catch (failure: Exception) {
             throw WorkflowStoreException("CORRUPT_LEGACY_JOB", "The legacy upload record is invalid; preserve job.json and restore a verified backup before retrying.", cause = failure)
         }
@@ -769,6 +802,34 @@ class WorkflowAttemptStore private constructor(
         throw WorkflowStoreException("CORRUPT_WORKFLOW_STATE", "The workflow state is invalid; preserve workflow-state.json and restore a verified backup before retrying.", cause = failure)
     }
 
+    private fun recordAttributes(path: Path): BasicFileAttributes? = try {
+        Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+    } catch (_: NoSuchFileException) {
+        null
+    } catch (failure: java.io.IOException) {
+        throw WorkflowStoreException("INVALID_STORAGE_ENTRY", "The persisted job storage could not be inspected.", cause = failure)
+    }
+
+    private fun requireJobDirectory(directory: Path) {
+        val attributes = recordAttributes(directory)
+        if (attributes != null) {
+            if (!attributes.isDirectory) fail("INVALID_STORAGE_ENTRY", "The job storage entry is not a directory.")
+            return
+        }
+        // ENOENT on the full path could also mean that the configured storage root disappeared.
+        // Confirm the missing job name under the owned root before reporting a missing resource.
+        try {
+            decompengine.acp.LinuxFilesystemSyscalls.openRoot(root).use { parent ->
+                val entry = decompengine.acp.LinuxFilesystemSyscalls.openPathAtOrNull(parent.fd, directory.fileName.toString())
+                    ?: fail("JOB_NOT_FOUND", "The job storage directory is missing.")
+                entry.close()
+                fail("INVALID_STORAGE_ENTRY", "The job storage entry changed during inspection.")
+            }
+        } catch (failure: java.io.IOException) {
+            throw WorkflowStoreException("INVALID_STORAGE_ENTRY", "The job storage directory could not be inspected.", cause = failure)
+        }
+    }
+
     private fun <T> withJob(jobId: String, readOnly: Boolean = false, invalidateOnSuccess: () -> Boolean = { true }, operation: (Path) -> T): T = lifetime.read {
         ensureOpen()
         requireJobId(jobId)
@@ -776,7 +837,7 @@ class WorkflowAttemptStore private constructor(
         stripes[stripe].withLock {
             ensureOpen()
             val directory = root.resolve(jobId)
-            if (!Files.isDirectory(directory, NOFOLLOW_LINKS)) fail("JOB_NOT_FOUND", "The job storage directory is missing or invalid.")
+            requireJobDirectory(directory)
             var invalidate = true
             try {
                 val result = operation(directory)
@@ -810,6 +871,7 @@ class WorkflowAttemptStore private constructor(
         fun open(root: Path, clock: Clock = Clock.systemUTC()): WorkflowAttemptStore = open(root, clock, WorkflowStoreFaultInjector {})
         internal fun open(
             root: Path, clock: Clock, faultInjector: WorkflowStoreFaultInjector,
+            beforeRecordOpen: (Path) -> Unit = {},
             newId: (String) -> String = ::newId,
         ): WorkflowAttemptStore {
             val normalized = root.toAbsolutePath().normalize()
@@ -823,26 +885,13 @@ class WorkflowAttemptStore private constructor(
                 channel = FileChannel.open(canonical.resolve(".workflow-owner.lock"), CREATE, WRITE, NOFOLLOW_LINKS)
                 val lock = try { channel.tryLock() } catch (_: OverlappingFileLockException) { null }
                 if (lock == null) fail("OWNERSHIP_CONFLICT", "Another server owns this job storage; stop it before opening workflow storage.")
-                return WorkflowAttemptStore(canonical, channel, lock, clock, faultInjector, token, newId)
+                return WorkflowAttemptStore(canonical, channel, lock, clock, faultInjector, token, newId, beforeRecordOpen)
             } catch (failure: Throwable) {
                 try { channel?.close() } finally { JVM_OWNERS.remove(canonical, token) }
                 throw failure
             }
         }
 
-        private fun readRegular(path: Path, maximum: Int): ByteArray = try {
-            if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) fail("INVALID_STORAGE_ENTRY", "A persisted job record is not an owned regular file.")
-            FileChannel.open(path, READ, NOFOLLOW_LINKS).use { channel ->
-                val size = channel.size()
-                if (size > maximum) fail("STORE_LIMIT", "A persisted job record exceeds its byte limit.")
-                val buffer = ByteBuffer.allocate(size.toInt())
-                while (buffer.hasRemaining()) if (channel.read(buffer) < 0) fail("INVALID_STORAGE_ENTRY", "A persisted job record changed while reading.")
-                if (channel.read(ByteBuffer.allocate(1)) != -1) fail("INVALID_STORAGE_ENTRY", "A persisted job record changed while reading.")
-                buffer.array()
-            }
-        } catch (failure: WorkflowStoreException) { throw failure } catch (failure: Exception) {
-            throw WorkflowStoreException("INVALID_STORAGE_ENTRY", "A persisted job record could not be read; preserve storage and inspect its permissions or restore a verified backup.", cause = failure)
-        }
         private fun forceDirectory(directory: Path) { FileChannel.open(directory, READ).use { it.force(true) } }
         private fun checkVersion(actual: String, expected: String) { if (actual != expected) fail("VERSION_CONFLICT", "The persisted workflow version changed; refresh before applying another transition.") }
         private fun validateTerminal(state: WorkflowRunState, reason: WorkflowTerminalReason) {
