@@ -592,7 +592,8 @@ class UploadServer(
     /**
      * Stops the server. [WebStopOutcome.AUDIT_PENDING] means every response was sent but an audit append
      * outlived its bounded wait: that entry is unconfirmed and the store stays owned until the append
-     * finishes ([awaitStoreRelease]). Throws when other work still holds the store.
+     * finishes ([awaitStoreRelease]). Outstanding HTTP deadline delivery also fails the stop, including
+     * when it overlaps an overdue audit append.
      */
     fun stop(delaySeconds: Int = 0): WebStopOutcome {
         require(delaySeconds >= 0) { "shutdown delay must be nonnegative" }
@@ -662,7 +663,10 @@ class UploadServer(
                     check(requestInterrupts.isTerminated) { "HTTP deadline delivery remains active after server stop" }
                     WebStopOutcome.STOPPED
                 }
-                drain == WebRequestDrain.Outcome.AUDIT_PENDING && release == OwnershipRelease.REQUESTS_ACTIVE -> WebStopOutcome.AUDIT_PENDING
+                drain == WebRequestDrain.Outcome.AUDIT_PENDING && release == OwnershipRelease.REQUESTS_ACTIVE -> {
+                    if (!requestInterrupts.isTerminated) throw WebShutdownAuditPending(deliveryPending = true)
+                    WebStopOutcome.AUDIT_PENDING
+                }
                 else -> throw IllegalStateException("HTTP requests remain active after server stop")
             }
         } finally {
@@ -1544,9 +1548,10 @@ enum class WebStopOutcome {
 }
 
 /** A CLI stop whose audit append outlived its bound: at process exit that entry's durability is unknown. */
-internal class WebShutdownAuditPending : IllegalStateException(
+internal class WebShutdownAuditPending(deliveryPending: Boolean = false) : IllegalStateException(
     "Web shutdown ended while an audit append was still running after its bounded wait; " +
-        "that audit entry's durability is unknown and it may be missing after exit.")
+        "that audit entry's durability is unknown and it may be missing after exit." +
+        if (deliveryPending) " HTTP deadline delivery remains active after server stop." else "")
 
 /** CLI stop: storage is released only on [WebStopOutcome.STOPPED]; a pending audit append is reported, not hidden. */
 internal fun stopWebServerForCli(server: UploadServer) {

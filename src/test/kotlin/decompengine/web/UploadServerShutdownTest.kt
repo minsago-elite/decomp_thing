@@ -259,16 +259,10 @@ class UploadServerShutdownTest {
     @Test fun `stop reports outstanding deadline delivery and finishes after it drains`() {
         val root = createTempDirectory("web-interrupt-drain-")
         val server = UploadServer("127.0.0.1", 0, root, requestShutdownTimeoutMs = 100)
-        val timer = UploadServer::class.java.getDeclaredField("requestDeadlines").apply { isAccessible = true }
-            .get(server) as java.util.concurrent.ScheduledThreadPoolExecutor
-        val deliveries = UploadServer::class.java.getDeclaredField("requestInterrupts").apply { isAccessible = true }
-            .get(server) as java.util.concurrent.ExecutorService
+        val deliveries = requestDeliveries(server)
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
-        val deadline = WebRequestDeadline(timer, deliveries, AutoCloseable {
-            entered.countDown()
-            check(release.await(10, TimeUnit.SECONDS))
-        }, 0)
+        val deadline = holdDeadlineDelivery(server, entered, release)
         try {
             assertTrue(entered.await(5, TimeUnit.SECONDS))
             val failure = assertFailsWith<IllegalStateException> { server.stop() }
@@ -279,6 +273,59 @@ class UploadServerShutdownTest {
             release.countDown()
             deadline.cancel()
             assertTrue(deliveries.awaitTermination(5, TimeUnit.SECONDS))
+            server.stop()
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    private fun requestDeliveries(server: UploadServer) =
+        UploadServer::class.java.getDeclaredField("requestInterrupts").apply { isAccessible = true }
+            .get(server) as java.util.concurrent.ExecutorService
+
+    private fun holdDeadlineDelivery(server: UploadServer, entered: CountDownLatch, release: CountDownLatch): WebRequestDeadline {
+        val timer = UploadServer::class.java.getDeclaredField("requestDeadlines").apply { isAccessible = true }
+            .get(server) as java.util.concurrent.ScheduledThreadPoolExecutor
+        return WebRequestDeadline(timer, requestDeliveries(server), AutoCloseable {
+            entered.countDown()
+            check(release.await(30, TimeUnit.SECONDS))
+        }, 0)
+    }
+
+    @Test fun `stop reports both an overdue post-response audit append and an independent deadline delivery`() {
+        val root = createTempDirectory("web-audit-and-delivery-")
+        val server = UploadServer("127.0.0.1", 0, root, requestShutdownTimeoutMs = 0, auditShutdownTimeoutMs = 0)
+        val auditEntered = CountDownLatch(1)
+        val releaseAudit = CountDownLatch(1)
+        val deliveryEntered = CountDownLatch(1)
+        val releaseDelivery = CountDownLatch(1)
+        server.start()
+        val deadline = holdDeadlineDelivery(server, deliveryEntered, releaseDelivery)
+        try {
+            holdAuditAppends(server, auditEntered, releaseAudit)
+            assertTrue(auditedRequest(server) >= 400)
+            assertTrue(auditEntered.await(10, TimeUnit.SECONDS))
+            assertTrue(deliveryEntered.await(10, TimeUnit.SECONDS))
+
+            val failure = assertFailsWith<WebShutdownAuditPending> { server.stop() }
+            assertContains(failure.message.orEmpty(), "audit entry's durability is unknown")
+            assertContains(failure.message.orEmpty(), "HTTP deadline delivery remains active")
+            assertFalse(server.awaitStoreRelease(0))
+
+            releaseDelivery.countDown()
+            deadline.cancel()
+            assertTrue(requestDeliveries(server).awaitTermination(5, TimeUnit.SECONDS))
+            assertEquals(WebStopOutcome.AUDIT_PENDING, server.stop())
+            assertFalse(server.awaitStoreRelease(0))
+
+            releaseAudit.countDown()
+            assertTrue(server.awaitStoreRelease(10_000))
+            assertEquals(WebStopOutcome.STOPPED, server.stop())
+            assertWholeAuditEntry(root)
+        } finally {
+            releaseDelivery.countDown()
+            releaseAudit.countDown()
+            deadline.cancel()
+            server.awaitStoreRelease(10_000)
             server.stop()
             root.toFile().deleteRecursively()
         }
