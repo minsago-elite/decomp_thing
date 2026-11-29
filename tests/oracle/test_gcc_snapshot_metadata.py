@@ -31,6 +31,36 @@ def _overlong_gpg_socket_names(home: Path) -> list[str]:
 
 
 class RecipeAndSanitizerTest(unittest.TestCase):
+    def test_workflow_probes_only_after_a_pinned_metadata_error(self):
+        steps = diagnostic.WORKFLOW.read_text().split("\n      - name: ")
+        capture_step = next(step for step in steps if "scripts/diagnose-gcc-snapshot-metadata.py" in step)
+        self.assertIn("failure() && steps.toolchain-build.outcome == 'failure'", capture_step)
+        build_step = next(step for step in steps if "id: toolchain-build\n" in step)
+        self.assertIn("docker buildx build", build_step)
+        self.assertNotIn("scripts/capture-gcc-reproduction-inspect.py", build_step)
+        script = capture_step.split("        run: |\n", 1)[1]
+        url = "https://snapshot.debian.org/archive/debian/20260824T000000Z"
+        cases = {
+            f"#10 0.473 E: The repository '{url} trixie Release' is not signed.": True,
+            f"#10 63.12 Err:1 {url} trixie InRelease": True,
+            f"#10 63.18 W: Failed to fetch {url}/dists/trixie/InRelease  503 No healthy backends": True,
+            f"#10 0.254 Get:1 {url} trixie InRelease [140 kB]": False,
+            f"#10 1.234 Err:1 {url} trixie/main amd64 libmpc-dev": False,
+            "#10 0.473 E: The repository 'https://example.com trixie Release' is not signed.": False,
+            "#10 2.123 sha256sum: WARNING: 1 computed checksum did NOT match": False,
+        }
+        (ROOT / "build").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as scratch:
+            log = Path(scratch) / "build/gcc-toolchain-reproduction-diagnostics/build.log"
+            log.parent.mkdir(parents=True)
+            for line, expected in cases.items():
+                with self.subTest(line=line):
+                    log.write_text(line + "\n")
+                    # Exercise the workflow guard without starting the network diagnostic.
+                    result = subprocess.run(["bash", "-eu", "-c", 'python3() { echo PROBE; }\n' + script],
+                                            cwd=scratch, capture_output=True, text=True, check=True)
+                    self.assertEqual(expected, "PROBE" in result.stdout.splitlines())
+
     def test_gpg_socket_path_bound_covers_browser_socket(self):
         for width in range(1, GPG_SOCKET_PATH_BYTES):
             home = Path("/" + "x" * width)

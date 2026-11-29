@@ -126,6 +126,41 @@ The discarded download stage verifies exact Debian package hashes; the final
 layer copies only the required headers, libraries, and notices and normalizes
 all changed timestamps to `SOURCE_DATE_EPOCH`.
 
+### Pinned snapshot signature incident (#1917)
+
+The original failure ran merge `6f8abd7153a3442ef6f70fe94e91791122f1061e`
+for head `e1ee2c339734f8f1b582aeb3518e448b581d3de2`. Within the dependency
+extractor, the trixie metadata directory was
+`https://snapshot.debian.org/archive/debian/20260824T000000Z/dists/trixie/`.
+APT ignored `InRelease`, fetched 139 kB for `Release`, ignored `Release.gpg`,
+and refused the unsigned repository with exit 100. The updates and security
+suites both returned InRelease files. The log gives no HTTP status, signature
+bytes, or failing key for either ignored request. The cause of the original
+refusal remains open. [Original build](https://github.com/minsago-elite/decomp_thing/actions/runs/42097290614/job/127490559675)
+
+A second acquisition failure on merge `6273306d5852682377b09af2f6ec16970e520902`
+reported 504 Gateway Timeout and 503 No healthy backends for trixie InRelease.
+APT continued with partial indexes and the pinned package download failed.
+Those HTTP responses belong to this second run. [Build log](https://github.com/minsago-elite/decomp_thing/actions/runs/42137058574/job/127628048267)
+
+On merge `7c8c7ea5f840a15d6ecd49f284eb7756155e406e`, the production build
+fetched all three InRelease files and strict image verification later rejected
+the resulting image ID. Its separate diagnostic observed three successful
+signature verifications. The selected Signed-By keyring was
+`/usr/share/keyrings/debian-archive-keyring.pgp` from package version `2025.1`,
+SHA-256 `506b815cbb32d9b6066b4a2aa524071e071761e7e7f68c3ac74f3061ba852017`.
+It contained the trixie archive, security and stable primary keys
+`04B54C3CDCA79751B16BC6B5225629DF75B188BD`,
+`5E04A1E3223A19A20706E20F9904613D4CCE68C6` and
+`41587F7DB8C774BCCF131416762F67A0B2C39DE4`, respectively. The retained
+receipt has SHA-256 `3bacdc1afdaa5d3a391e02cfd5161fdb4a581203ceb7da6ce5becebc2ad6f10e`.
+[Image-verification failure](https://github.com/minsago-elite/decomp_thing/actions/runs/45944010560/job/140324462138) · [Diagnostic artifact](https://github.com/minsago-elite/decomp_thing/actions/runs/45944010560/artifacts/15175073369)
+
+The ordinary job on merge `1c1ef3290db210cd00afc9671e3f91ce95e533c6`
+subsequently reproduced the locked image and passed downstream provenance
+verification. The original build still lacks the response evidence needed to
+justify changing metadata acquisition. [Recovery build](https://github.com/minsago-elite/decomp_thing/actions/runs/45960432957/job/140376716697)
+
 ## Produce and verify the pair
 
 The build must start from the already verified GCC 16.2.0 source archive and

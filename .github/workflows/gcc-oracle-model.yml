@@ -334,12 +334,11 @@ jobs:
           } >"$diagnostics/builder.txt" 2>&1
           cat "$diagnostics/builder.txt"
           docker --host "$DOCKER_HOST" info --format '{{json .}}' >"$diagnostics/docker-info.json" 2>"$diagnostics/docker-info.stderr" || true
-      - name: Reproduce and verify the recorded toolchain image
-        id: toolchain-reproduction
+      - name: Build the recorded toolchain image
+        id: toolchain-build
         env:
           DOCKER_HOST: ${{ steps.gcc-reproduction-docker.outputs.sock }}
           DOCKER_CONTEXT: ''
-          GCC_REPRODUCTION_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           TMPDIR: ${{ github.workspace }}/build/gcc-reproduction-adapter/tmp
         run: |
           set -euo pipefail
@@ -356,6 +355,16 @@ jobs:
             --file oracle/gcc/16.2.0/build-toolchain.Dockerfile \
             --progress=plain \
             oracle/gcc/16.2.0 2>&1 | tee "$diagnostics/build.log"
+      - name: Verify the reproduced toolchain image
+        env:
+          DOCKER_HOST: ${{ steps.gcc-reproduction-docker.outputs.sock }}
+          DOCKER_CONTEXT: ''
+          GCC_REPRODUCTION_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          TMPDIR: ${{ github.workspace }}/build/gcc-reproduction-adapter/tmp
+        run: |
+          set -euo pipefail
+          test -n "$DOCKER_HOST"
+          diagnostics=build/gcc-toolchain-reproduction-diagnostics
           # Diagnostic only. The strict adapter below independently inspects the image.
           if timeout --kill-after=5s 300s bash -o pipefail -c '
             docker --host "$DOCKER_HOST" image save decomp-gcc-oracle-toolchain:16.2.0 2>/dev/null |
@@ -393,8 +402,8 @@ jobs:
             --container-digest "$observed" \
             --reproduction-lock oracle/gcc/16.2.0/toolchain-reproduction.json
           echo "GCC_TOOLCHAIN_IMAGE_ID=$observed" >> "$GITHUB_ENV"
-      - name: Capture bounded snapshot metadata diagnostics after reproduction failure
-        if: failure() && steps.toolchain-reproduction.outcome == 'failure'
+      - name: Capture bounded diagnostics for snapshot metadata errors
+        if: failure() && steps.toolchain-build.outcome == 'failure'
         continue-on-error: true
         env:
           DOCKER_HOST: ${{ steps.gcc-reproduction-docker.outputs.sock }}
@@ -403,6 +412,17 @@ jobs:
           GITHUB_RUN_ATTEMPT: ${{ github.run_attempt }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
+          log=build/gcc-toolchain-reproduction-diagnostics/build.log
+          snapshot='https://snapshot[.]debian[.]org/archive/(debian|debian-security)/20260824T000000Z'
+          suite='trixie(-updates|-security)?'
+          metadata='(InRelease|Release([.]gpg)?)'
+          match_status=0
+          LC_ALL=C grep -Eq "^#[0-9]+ [0-9.]+ (Err:[0-9]+|E:|W:) .*${snapshot}( |/dists/)${suite}[ /]${metadata}([[:space:]']|$)" "$log" || match_status=$?
+          if (( match_status > 1 )); then exit "$match_status"; fi
+          if (( match_status == 1 )); then
+            echo 'Build log has no pinned snapshot metadata error.'
+            exit 0
+          fi
           python3 -B scripts/diagnose-gcc-snapshot-metadata.py \
             --output build/gcc-toolchain-reproduction-diagnostics/snapshot-metadata
       - name: Retain GCC toolchain reproduction diagnostics
