@@ -192,6 +192,26 @@ internal object ReleaseAcceptanceFixture {
         tree.resolve("reports/build_contract.json").writeText(
             """{"schemaVersion":3,"sourceRevisionSha256":"${sha256(content.toByteArray())}"}""")
     }
+
+    fun completedRepairFixture(store: JobStore, job: Job, harness: String = "agent-acp"): WorkflowAttempt =
+        WorkflowAttemptStore.open(store.storageRoot).use { owner ->
+            val snapshot = (owner.inspect(job.id) as WorkflowJobInspection.Available).snapshot
+            val queued = owner.create(job.id, snapshot.version, NewWorkflowAttempt(WorkflowKind.REPAIR,
+                WebWorkflowDefaults.REPAIR, "source_input", harness)).attempt
+            val started = owner.transition(job.id, queued.runId, queued.version, WorkflowTransition.Start).attempt
+            val project = store.runReportsDirectory(job.id, started.runId, create = true).resolve("source-tree")
+            finishReleaseRepair(owner, job.id, started, project)
+        }
+
+    /** Commits release evidence through the started attempt's own dispatch and persists its binding with completion. */
+    fun finishReleaseRepair(owner: WorkflowAttemptStore, jobId: String, started: WorkflowAttempt, project: Path): WorkflowAttempt {
+        writeSourceTree(project, "base")
+        val dispatch = RepairPublicationOwner(jobId, started.runId, assertNotNull(started.repairPublicationNonce))
+        val binding = assertNotNull(WorkflowRepairBinding.from(started, assertNotNull(commit(project, dispatch).publication)))
+        return owner.transition(jobId, started.runId, started.version, WorkflowTransition.Finish(WorkflowRunState.COMPLETED,
+            WorkflowTerminalReason.COMPLETED, WorkflowCandidate(webSourceRevisionId(binding.sourceSha256), binding.sourceSha256),
+            repairBinding = binding)).attempt
+    }
 }
 
 @ExtendWith(RecoveryMatrixEvidence::class)
@@ -260,8 +280,8 @@ class WebRepairAcceptanceTest {
         val binding = assertNotNull(f.attempt.repairBinding)
         assertEquals(f.attempt.candidate, WorkflowCandidate(reference.revisionId, reference.sourceSha256))
         assertEquals(binding.graphNodeId, reference.graphNodeId)
-        assertEquals("repair-graph", reference.artifactId)
-        assertEquals(binding.graphSha256, reference.artifactSha256)
+        assertEquals(webArtifactId(f.job.id, f.attempt.runId, WebArtifactFamily.RECEIPT, binding.receiptSha256), reference.artifactId)
+        assertEquals(binding.receiptSha256, reference.artifactSha256)
         val graph = "reports/repair-revisions/graph.json"
         val recovery = "reports/repair-revisions/recovery-binding.json"
         // First captures, then the publication-boundary recapture of the sources, graph and binding.

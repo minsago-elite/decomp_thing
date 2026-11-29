@@ -29,6 +29,8 @@ import decompengine.repair.repairCandidateSourceSha256
 import decompengine.testing.RecoveryMatrixEvidence
 import decompengine.testing.recoveryMatrixTempDirectory as createTempDirectory
 import decompengine.validation.ProcessInput
+import decompengine.web.ReleaseAcceptanceFixture.completedRepairFixture
+import decompengine.web.ReleaseAcceptanceFixture.finishReleaseRepair
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
@@ -168,7 +170,7 @@ class WebProductionWorkflowsTest {
                 val accepted = assertNotNull(latest.acceptedRevision)
                 assertEquals(repair.candidate, WorkflowCandidate(accepted.revisionId, accepted.sourceSha256))
                 assertEquals(repair.repairBinding!!.graphNodeId, accepted.graphNodeId)
-                assertEquals(repair.repairBinding!!.graphSha256, accepted.artifactSha256)
+                assertEquals(repair.repairBinding.receiptSha256, accepted.artifactSha256)
                 accepted
             }
             val after = metadata.readBytes()
@@ -608,7 +610,7 @@ class WebProductionWorkflowsTest {
             assertEquals(repaired.candidate, WorkflowCandidate(accepted.revisionId, accepted.sourceSha256))
             assertNotEquals(baseCandidate(), repaired.candidate, "the repaired revision is a new source identity")
             assertEquals(accepted, service.presentation(job.id).snapshot!!.acceptedRevision)
-            assertEquals("repair-graph", accepted.artifactId)
+            assertEquals(webValidationReceiptArtifactId(assertNotNull(repaired.repairBinding)), accepted.artifactId)
             // The selected input revision's retained evidence was copied, never modified in place.
             val input = store.runReportsDirectory(job.id, reconstructed.runId).resolve("source-tree")
             assertEquals("base", input.resolve("code.c").readText())
@@ -1201,25 +1203,6 @@ class WebProductionWorkflowsTest {
             assertNull((owner.inspect(job.id) as WorkflowJobInspection.Available).snapshot.attempts.single { it.runId == completed.runId }.acceptedRevision)
         }
         assertEquals(0, engines.calls.get())
-    }
-
-    private fun completedRepairFixture(store: JobStore, job: Job): WorkflowAttempt = WorkflowAttemptStore.open(store.storageRoot).use { owner ->
-        val snapshot = (owner.inspect(job.id) as WorkflowJobInspection.Available).snapshot
-        val queued = owner.create(job.id, snapshot.version, NewWorkflowAttempt(WorkflowKind.REPAIR,
-            WebWorkflowDefaults.REPAIR, "source_input", "agent-acp")).attempt
-        val started = owner.transition(job.id, queued.runId, queued.version, WorkflowTransition.Start).attempt
-        val project = store.runReportsDirectory(job.id, started.runId, create = true).resolve("source-tree")
-        finishReleaseRepair(owner, job.id, started, project)
-    }
-
-    /** Commits release evidence through the started attempt's own dispatch and persists its binding with completion. */
-    private fun finishReleaseRepair(owner: WorkflowAttemptStore, jobId: String, started: WorkflowAttempt, project: Path): WorkflowAttempt {
-        writeSourceTree(project, "base")
-        val dispatch = RepairPublicationOwner(jobId, started.runId, assertNotNull(started.repairPublicationNonce))
-        val binding = assertNotNull(WorkflowRepairBinding.from(started, commitReleaseObservation(project, dispatch)))
-        return owner.transition(jobId, started.runId, started.version, WorkflowTransition.Finish(WorkflowRunState.COMPLETED,
-            WorkflowTerminalReason.COMPLETED, WorkflowCandidate(webSourceRevisionId(binding.sourceSha256), binding.sourceSha256),
-            repairBinding = binding)).attempt
     }
 
     /** An accepted ACP-release head validated under strict containment; see [ReleaseAcceptanceFixture]. */

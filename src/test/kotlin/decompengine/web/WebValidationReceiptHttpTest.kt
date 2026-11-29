@@ -14,7 +14,8 @@ import kotlin.test.*
 class WebValidationReceiptHttpTest {
     private val root = Files.createTempDirectory(Files.createDirectories(Path.of("build/test-tmp")), "receipt-http-")
     private val jobs = JobStore(root)
-    private val job = jobs.createFromUpload("receipt.elf", elfFixture()).id
+    private val upload = jobs.createFromUpload("receipt.elf", elfFixture())
+    private val job = upload.id
     private val source = "a".repeat(64)
     private val revision = "source_$source"
     private val invocation = RepairValidationInvocation("validation_" + "b".repeat(32), "run_00000001",
@@ -68,6 +69,66 @@ class WebValidationReceiptHttpTest {
         for (response in listOf(get(detail), get("$detail/content", octets))) {
             assertEquals(status, response.statusCode(), response.text())
             assertEquals(code, response.errorCode())
+        }
+    }
+
+    @Test fun `startup verifier persists the receipt served by catalog detail and content after restart`() {
+        val pending = ReleaseAcceptanceFixture.completedRepairFixture(jobs, upload, WebHarnessReadinessProjector.agentHarnessCapabilityId())
+        assertTrue(pending.publicationPending)
+        val binding = assertNotNull(pending.repairBinding)
+        withBrowser { browser ->
+            val run = browser.get("/w/api/v1/jobs/$job/runs/${pending.runId}").ok()
+            assertEquals("accepted", run.getValue("acceptance").jsonPrimitive.content)
+        }
+        // Read the actual persisted reference after the publishing server releases the store.
+        val accepted = WorkflowAttemptStore.open(root).use { owner ->
+            val snapshot = (owner.inspect(job) as WorkflowJobInspection.Available).snapshot
+            assertEquals(pending.runId, snapshot.latestRun?.runId)
+            assertNotNull(snapshot.latestRun?.acceptedRevision).also { assertEquals(it, snapshot.acceptedRevision) }
+        }
+        assertEquals(binding.receiptSha256, accepted.artifactSha256)
+        assertEquals(webArtifactId(job, pending.runId, WebArtifactFamily.RECEIPT, binding.receiptSha256), accepted.artifactId)
+        withBrowser { browser ->
+            val catalog = browser.get("${artifacts(job)}?runId=${pending.runId}&revisionId=${accepted.revisionId}").ok()
+            val entry = catalog.getValue("items").jsonArray.map { it.jsonObject }.single {
+                it.getValue("artifactId").jsonPrimitive.content == accepted.artifactId
+            }
+            assertEquals("validation-receipt", entry.getValue("family").jsonPrimitive.content)
+            assertEquals("attempt-commitment-checked", entry.getValue("verification").jsonPrimitive.content)
+            assertEquals(accepted.artifactSha256, entry.getValue("sha256").jsonPrimitive.content)
+            assertEquals(buildJsonObject {
+                put("jobId", job); put("runId", pending.runId); put("revisionId", accepted.revisionId)
+            }, entry["binding"])
+            val detail = "${artifacts(job)}/${accepted.artifactId}"
+            assertEquals(entry, browser.get(detail).ok())
+            val href = entry.getValue("contentHref").jsonPrimitive.content
+            assertEquals("$detail/content", href)
+            val content = browser.get(href, octets)
+            assertEquals(200, content.statusCode(), content.text())
+            assertEquals(accepted.artifactId, content.headers().firstValue("X-Decomp-Artifact-ID").orElseThrow())
+            assertEquals(accepted.artifactSha256, content.headers().firstValue("X-Decomp-Artifact-SHA256").orElseThrow())
+            assertEquals("redacted", content.headers().firstValue("X-Decomp-Content-Projection").orElseThrow())
+            assertEquals("behavior-checked", content.json().getValue("outcome").jsonPrimitive.content)
+        }
+    }
+
+    @Test fun `startup preserves a bound repair already accepted with a historical graph reference`() {
+        val run = ReleaseAcceptanceFixture.completedRepairFixture(jobs, upload, WebHarnessReadinessProjector.agentHarnessCapabilityId())
+        val binding = assertNotNull(run.repairBinding)
+        val historical = WorkflowAcceptanceReference(job, run.runId, assertNotNull(run.candidate).revisionId,
+            binding.sourceSha256, binding.graphNodeId, "repair-graph", binding.graphSha256)
+        WorkflowAttemptStore.open(root).use { owner ->
+            val snapshot = (owner.inspect(job) as WorkflowJobInspection.Available).snapshot
+            owner.recordAcceptedRevision(job, run.runId, snapshot.version, run.version, historical)
+        }
+        withBrowser { browser ->
+            val status = browser.get("/w/api/v1/jobs/$job/runs/${run.runId}").ok()
+            assertEquals("accepted", status.getValue("acceptance").jsonPrimitive.content)
+        }
+        WorkflowAttemptStore.open(root).use { owner ->
+            val snapshot = (owner.inspect(job) as WorkflowJobInspection.Available).snapshot
+            assertEquals(historical, snapshot.acceptedRevision)
+            assertEquals(historical, snapshot.latestRun?.acceptedRevision)
         }
     }
 

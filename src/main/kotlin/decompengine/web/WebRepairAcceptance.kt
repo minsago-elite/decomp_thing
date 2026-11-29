@@ -165,8 +165,7 @@ private fun attestRepairAcceptance(
     context.checkpoint()
     if (!installed.all { budget.same(project, it) } || !budget.same(project, graph) || !budget.same(project, recovery)) return null
     context.checkpoint()
-    return WorkflowAcceptanceReference(attempt.jobId, attempt.runId, candidate.revisionId, binding.sourceSha256,
-        binding.graphNodeId, "repair-graph", binding.graphSha256)
+    return webRepairAcceptanceReference(binding)
 }
 
 /**

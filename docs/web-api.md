@@ -507,7 +507,10 @@ entry quota. A refusal, an exhausted allowance or an interruption leaves the
 attempt completed but unpublished, and startup reconciliation retries it. The recorded repair-history reader is diagnostic metadata only and must never
 authorize acceptance. The service publication infrastructure rechecks the
 persisted candidate, versions and that the attempt is still the latest before
-recording any trusted reference, so acceptance is recorded at most once. This
+recording any trusted reference, so acceptance is recorded at most once. New
+repair acceptances store the public validation receipt artifact ID and the bound
+receipt SHA-256. The ID resolves through the job's artifact catalog, detail and
+content routes. Previously recorded `repair-graph` references remain readable. This
 attests retained evidence only. Live production qualification of the contained
 validator is tracked separately (#2019).
 
