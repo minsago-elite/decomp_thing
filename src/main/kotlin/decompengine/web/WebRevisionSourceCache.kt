@@ -16,7 +16,10 @@ internal fun StableRegularFile.sourceBinding() = WebSourceFileBinding(identity, 
 internal class WebRevisionSourceCache(private val capacity: Int = 2, private val byteBudget: Long = 64L * 1024 * 1024) {
     init { require(capacity >= 0 && byteBudget >= 0) }
 
-    // The three digests that define metadataVersion are carried by reference, manifest and descriptor.
+    // The snapshot contains the revision reference and facts derived from the authenticated metadata
+    // bytes. Filesystem identities are lookup receipts only. Even if an inode is reused with identical
+    // bytes, the projection is identical and the post-read checks use the current captures. The full
+    // reference keys all attempt-specific state, including attemptVersion and the sidecar commitment.
     data class Key(val reference: WebRevisionSourceReference, val input: WebSourceFileBinding,
         val manifest: WebSourceFileBinding, val descriptor: WebSourceFileBinding)
 
