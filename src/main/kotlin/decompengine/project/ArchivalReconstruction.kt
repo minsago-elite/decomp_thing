@@ -1088,25 +1088,40 @@ class ArchivalReconstructionService(
     private val hostSafetyLimits: ReconstructionHostSafetyLimits = ReconstructionHostSafetyLimits.DEFAULT,
     private val progress: AgentWorkflowProgress = AgentWorkflowProgress.NONE,
 ) {
+    private val generation = ArchivalModelGeneration(reconstructor, profile, hostSafetyLimits, progress)
+
+    fun reconstruct(binaryPath: Path, outputDir: Path): ArchivalReconstructionResult =
+        generation.reconstruct(outputDir) {
+            val selectedAnalyzer = (analyzer as? ExportBudgetedProgramModelAnalyzer)
+                ?.withExportBudgets(profile.budgets)
+                ?: analyzer
+            progress.phase(AgentWorkflowPhase.ANALYZING)
+            selectedAnalyzer.analyze(binaryPath, outputDir.resolve("analysis"))
+        }
+}
+
+/** The generation and archive stages can consume an already verified model without opening an analyzer. */
+internal class ArchivalModelGeneration(
+    private val reconstructor: ModuleReconstructor?,
+    private val profile: ReconstructionProfile,
+    private val hostSafetyLimits: ReconstructionHostSafetyLimits = ReconstructionHostSafetyLimits.DEFAULT,
+    private val progress: AgentWorkflowProgress = AgentWorkflowProgress.NONE,
+) {
     init {
         hostSafetyLimits.requireAllows(profile.budgets)
     }
 
     private val adapter = ReconstructionAdapters.resolve(profile)
 
-    fun reconstruct(binaryPath: Path, outputDir: Path): ArchivalReconstructionResult {
+    fun reconstruct(outputDir: Path, recoverModel: () -> RecoveredProgramModel): ArchivalReconstructionResult {
         if (Thread.interrupted()) throw InterruptedException("archival reconstruction cancelled")
         adapter.admitGeneration(outputDir.resolve("source-tree"), profile, reconstructor ?: adapter.defaultReconstructor())
         outputDir.createDirectories()
         val observedBehavior = ReconstructionExplorationInput.read(
             outputDir, profile.budgets.reconstructionMaximumContextCharacters,
         )
-        val selectedAnalyzer = (analyzer as? ExportBudgetedProgramModelAnalyzer)
-            ?.withExportBudgets(profile.budgets)
-            ?: analyzer
         adapter.diagnostics.prepare(profile)
-        progress.phase(AgentWorkflowPhase.ANALYZING)
-        val model = selectedAnalyzer.analyze(binaryPath, outputDir.resolve("analysis"))
+        val model = recoverModel()
         progress.runContext(model.inputSha256, profile.sha256)
         val project = outputDir.resolve("source-tree")
         val compilerFeedback = ModuleCompilerFeedbackStore(outputDir, model.inputSha256, profile.sha256)

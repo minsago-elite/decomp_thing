@@ -362,10 +362,8 @@ the predecessor, its version, the mode and the expected input, so a keyed replay
 returns the same new attempt with `Idempotency-Replayed: true` before any
 eligibility, capacity or capability check, and never schedules again. Without
 registered workflows or retained keyed receipts the route answers 503
-`CAPABILITY_UNAVAILABLE` without reading the body. Production adapters remain
-unregistered and none declares a checkpoint policy yet, so packaged builds
-report retry and resume unavailable; ACP session continuation through the
-shared `AgentSessionJournal` policy still needs a registered adapter (#68).
+`CAPABILITY_UNAVAILABLE` without reading the body. Production evidence-only reconstruction supports project-evidence resume. Exploration, agent
+reconstruction and repair have no continuation and report `RESUME_UNSUPPORTED` for resume.
 
 `GET R/controls` returns `attemptControls`: the run version and state, the
 recorded input revision, `cancel`, `retry` and `resume` each with `available`
@@ -485,8 +483,10 @@ integration with inert graphs; it is not production acceptance evidence. The
 service publication infrastructure rechecks the persisted candidate, versions and
 that the attempt is still the latest before recording any trusted reference.
 
-Production options declare no checkpoint policy yet, so `POST R/recover` and
-`GET R/controls` report resume as `RESUME_UNSUPPORTED`; an explicit retry starts a
+For evidence-only reconstruction, `GET R/controls` and `POST R/recover` verify the recorded
+job, run, upload SHA-256, reconstruction profile SHA-256, and the exact length and SHA-256
+of `analysis/reports/program_model.json` (at most 1 MiB). At dispatch, the successor captures
+the verified model and rebuilds its own output without launching Ghidra. An explicit retry starts a
 fresh linked attempt with the predecessor's own option and recorded (possibly
 lowered) limits; recovery never raises them. A new recovery command passes the same
 runtime-prerequisite admission as a fresh start, including the bounded sandbox check
