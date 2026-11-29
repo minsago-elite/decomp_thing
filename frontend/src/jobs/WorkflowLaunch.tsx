@@ -7,7 +7,7 @@ import { launchCopy as copy } from '../copy/launch';
 import { jobCopy, startEligibilityCopy } from '../copy/job';
 import { usePrivateTransport } from '../session/PrivateTransport';
 import type { BrowserSession, RuntimeSnapshot } from '../session/session';
-import { restoreSettledFocus, useDepartingFocus } from '../shared/departingFocus';
+import { holdFocusThroughTransition, restoreSettledFocus, useDepartingFocus } from '../shared/departingFocus';
 import { isDeletedJob } from '../shared/retainMetadata';
 import { message, textMessage } from '../shared/messages';
 import { launchStartable } from './capabilityFacts';
@@ -165,8 +165,9 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   const options = useMemo(() => launchOptions(runtime), [runtime]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const decide = (option: LaunchOption) => startDecision(option, startControls);
-  // A choice stays visible while checks are read again or unavailable, but only a settled admitting read can start it.
-  const selected = options.find(option => option.id === selectedId && ['ready', 'unchecked', 'rereading'].includes(decide(option).kind)) ?? null;
+  // A choice stays mounted whatever the checks say, so a refusal can move focus before its controls go; only a settled
+  // admitting read can start it, and a settled refusal ends it below.
+  const selected = options.find(option => option.id === selectedId) ?? null;
   // Only a settled read for this job version admits a start; refreshing facts still explain, but do not admit.
   const checked = startControls?.state === 'ready' && !startControls.refreshing;
   const [limits, setLimits] = useState<Record<LimitKey, string> | null>(null);
@@ -188,7 +189,9 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
     if (refusedId === null || pending) return;
     setRefusedId(null);
     if (refusedId !== selectedId) return;
-    settle('heading');
+    // The cleared settings unmount the control that may hold focus; a settlement the request already recorded wins.
+    holdFocusThroughTransition(document.activeElement);
+    if (!settledFrom.current) settle('heading');
     setSelectedId(null); setLimits(null); setInputRevisionId(''); setChooseAgain(false);
   }, [refusedId, pending, selectedId]);
   // The server's ACTIVE_RUN guard when its checks were read; the job's reported status only describes it otherwise.
@@ -219,8 +222,11 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
     settledFrom.current = from && section.current?.contains(from) ? { from, fallback } : null;
   };
   useLayoutEffect(() => {
-    const settled = settledFrom.current; settledFrom.current = null;
+    const settled = settledFrom.current;
     if (!settled) return;
+    // The transition has not applied yet: its control still holds focus, so keep the settlement for the next render.
+    if (document.activeElement === settled.from && settled.from.isConnected && !settled.from.matches(':disabled')) return;
+    settledFrom.current = null;
     const fallback = { heading: heading.current, input: inputHeading.current, notice: noticeLine.current }[settled.fallback];
     restoreSettledFocus(settled.from, fallback);
     if (!document.activeElement || document.activeElement === document.body) fallback?.focus();
@@ -257,7 +263,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   const inputValid = !chooseAgain && settledInputs
     && (inputRevisionId === '' || (listed?.some(revision => revision.id === inputRevisionId) ?? false));
   const inputMissing = selected?.launch.input === 'recorded-required' && inputRevisionId === '';
-  const body: WorkflowStart | null = selected && values && problems && limitKeys.every(key => problems[key] === null)
+  const body: WorkflowStart | null = selected && selectedDecision?.kind === 'ready' && values && problems && limitKeys.every(key => problems[key] === null)
     && (selected.launch.input === 'none' || (!inputMissing && inputValid)) ? {
     workflow: selected.workflows[0]!, inputRevisionId: inputRevisionId === '' ? null : inputRevisionId,
     harnessCapabilityId: selected.launch.harnessCapabilityId,

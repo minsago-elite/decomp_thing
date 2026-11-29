@@ -460,12 +460,12 @@ it('explains every start reason the contract defines', () => {
 });
 
 it.each([
-  ['PREREQUISITES_UNKNOWN', true, /whether it can run is unknown/],
+  ['PREREQUISITES_UNKNOWN', true, /whether it can run is unknown. Reload the page to read readiness again; starting the option also checks them/],
   ['MODULE_COMPILATION_UNQUALIFIED', false, /This server build cannot run this option/],
   ['REPAIR_VALIDATOR_UNQUALIFIED', false, /This server build cannot run repair/],
   ['HARNESS_CONFIGURATION_INVALID', false, /An operator must correct it/],
   ['HARNESS_UNSUPPORTED', false, /select a supported harness/],
-  ['AGENT_PREFLIGHT_FAILED', false, /run the inspection again on the Runtime page/],
+  ['AGENT_PREFLIGHT_FAILED', false, /An operator must check the agent configuration and run the agent inspection again, then reload/],
   ['SANDBOX_HELPER_MISSING', false, /check that they are installed, executable and supported by this host/],
   ['SANDBOX_HELPER_UNCHECKED', true, /The server checks them when you start this option, once its other prerequisites hold/],
 ])('explains the %s prerequisite with its own next step', (code, unknown, text) => {
@@ -579,4 +579,43 @@ it('leaves runtime prerequisites to the start when the server has no current rea
   overview(ready(unobserved), launch.capabilities);
   expect(row('workflow-reconstruct-agent').textContent).toMatch(/the server has no current readiness observation to confirm or replace it/);
   expect(workflow('Reconstruction').queryByText(/older than the server's checks/)).toBeNull();
+});
+
+it('never points to a readiness or inspection control the page does not have', async () => {
+  const copy = await import('../src/copy/job');
+  const texts = [...Object.values(copy.startEligibilityCopy), ...Object.values(copy.prerequisiteCopy), ...Object.values(copy.startReasonCopy)];
+  expect(texts.filter(text => /Runtime page/.test(text))).toEqual([]);
+});
+
+const refuseEvidence = (controls: WorkflowStartControls) =>
+  withOption(controls, 'workflow-reconstruct-evidence-only', { available: false, reasons: ['CAPACITY_UNAVAILABLE'] });
+
+it('moves focus to the form heading when a refusal removes the focused settings control', async () => {
+  const { update } = launchForm(ready(available));
+  fireEvent.click(radio('Reconstruction: evidence only'));
+  const limit = screen.getByLabelText<HTMLInputElement>('Wall-clock limit (ms)');
+  limit.focus();
+  expect(document.activeElement).toBe(limit);
+  update(ready(refuseEvidence(available)));
+  await waitFor(() => expect(screen.queryByLabelText('Wall-clock limit (ms)')).toBeNull());
+  expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Start a workflow' }));
+});
+
+it('keeps the start answer focus target when a refusal arrives while the start is outstanding', async () => {
+  let refuse!: (failure: unknown) => void;
+  transport.post.mockImplementation(() => new Promise((_, reject) => { refuse = reject; }));
+  const { update } = launchForm(ready(available));
+  fireEvent.click(radio('Reconstruction: evidence only'));
+  const limit = screen.getByLabelText<HTMLInputElement>('Wall-clock limit (ms)');
+  limit.focus();
+  fireEvent.submit(startButton().closest('form')!);
+  expect(transport.post).toHaveBeenCalledOnce();
+  // A background read refuses the option while the start is outstanding; then the start is refused.
+  update(ready(refuseEvidence(available)));
+  await act(async () => { refuse(new ApiClientError('http_error', { status: 429 })); await Promise.resolve(); });
+  await waitFor(() => expect(screen.queryByLabelText('Wall-clock limit (ms)')).toBeNull());
+  // The start's own settlement (its refusal notice) wins over the background refusal's heading.
+  const notice = screen.getByRole('alert');
+  expect(notice.textContent).toMatch(/workflow capacity/);
+  expect(document.activeElement).toBe(notice);
 });
