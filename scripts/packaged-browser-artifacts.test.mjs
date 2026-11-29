@@ -4,7 +4,7 @@ import { runInNewContext } from 'node:vm';
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
-import { completeProcessTail, createArtifactSanitizer, createCredentialObserver, publishCredentialFailure, screenshotGuardExpression } from './packaged-browser-artifacts.mjs';
+import { completeProcessTail, createArtifactSanitizer, createCredentialObserver, libraryLoadDiagnosticExpression, publishCredentialFailure, screenshotGuardExpression } from './packaged-browser-artifacts.mjs';
 import { createCanaryTracker } from './packaged-browser-canary.mjs';
 
 const canary = 'synthetic-fixture-secret-negative-control';
@@ -180,4 +180,16 @@ test('a canceled newly issued cookie gets one credential read scoped to its owne
   await observer.flush();
   assert.deepEqual(recovered, [{ name, value, url }]);
   assert.deepEqual(values, [value, csrf]);
+});
+
+
+test('library diagnostics never read a token crossing the former 240-character limit', () => {
+  const token = 'test-session-credential-' + 'x'.repeat(40);
+  const alert = { innerText: 'z'.repeat(233) + token };
+  assert.ok(alert.innerText.slice(0, 240).endsWith(token.slice(0, 7)));
+  const value = runInNewContext(libraryLoadDiagnosticExpression('expected library'), {
+    location: { pathname: '/nested/' },
+    document: { querySelector: () => alert, body: { innerText: alert.innerText } },
+  });
+  assert.equal(JSON.stringify(value), '{"pathname":"/nested/","alertPresent":true,"libraryVisible":false}');
 });

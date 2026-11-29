@@ -11,6 +11,23 @@ export function observeRawBrowserCanary(target, canary, event) {
   if (canary && JSON.stringify(event)?.includes(canary)) target.rawCanarySeen = true;
 }
 
+/** Each process stream has its own overlap. The leak flag survives restarts. */
+export function createServerCanaryLatch(canary) {
+  let leaked = false;
+  return {
+    stream() {
+      let overlap = '';
+      return chunk => {
+        if (!canary || leaked) return;
+        const output = overlap + chunk.toString();
+        leaked = output.includes(canary);
+        overlap = output.slice(Math.max(0, output.length - canary.length + 1));
+      };
+    },
+    get leaked() { return leaked; },
+  };
+}
+
 function validStorage(value) {
   if (typeof value !== 'string') return false;
   try {

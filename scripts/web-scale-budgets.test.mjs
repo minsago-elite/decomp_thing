@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { runInNewContext } from 'node:vm';
 import { D0_BUDGETS } from './packaged-browser-scale.mjs';
 import { assertBudgets, createPeakTracker, createTransferLedger, evaluateBudgets, measureDashboardTransfers,
-  measureWorkflowTransfers, parseBaselineReport, recordWorkflowSessionTransfer, transferTimingExpression, validateBudgets } from './web-scale-budgets.mjs';
+  measureWorkflowTransfers, parseBaselineReport, recordWorkflowResponses, validateBudgets } from './web-scale-budgets.mjs';
 
 const checked = JSON.parse(readFileSync(new URL('../contracts/web/scale-budgets-v1.json', import.meta.url)));
 const document = () => ({ schemaVersion: 1, regressionTolerance: 1.5, exemptions: [], fixtures: {
@@ -105,80 +104,68 @@ test('the transfer ledger keeps interrupted and open streams without double-coun
   assert.throws(() => bounded.total(api), /ledger overflowed/);
 });
 
-test('dashboard budgets require a positive completed response for every distinct paginated page', () => {
+test('dashboard needs distinct exact transfers even when a same-URL retry finished', () => {
   const ledger = createTransferLedger();
-  const pageIds = Array.from({ length: 50 }, (_, index) => String(index));
-  const pageTransfers = new Map(pageIds.map(id => [id, null]));
-  for (const id of pageIds.slice(0, -1)) ledger.finished(id, '/nested/api/v1/jobs', 10);
-  ledger.received('49', '/nested/api/v1/jobs', 20);
-  assert.throws(() => measureDashboardTransfers(ledger, pageTransfers), /Missing payload evidence/);
-  assert.throws(() => measureDashboardTransfers(ledger, new Map(pageIds.slice(0, -1).map(id => [id, 10]))), /Missing payload evidence/);
-  pageTransfers.set('49', 0);
-  assert.throws(() => measureDashboardTransfers(ledger, pageTransfers), /Missing payload evidence/);
-  pageTransfers.set('49', 21);
-  assert.deepEqual(measureDashboardTransfers(ledger, pageTransfers), { listingPayloadBytesPerPage: 21, listingPayloadBytesTotal: 511 });
-  ledger.finished('49', '/nested/api/v1/jobs', 21);
-  pageTransfers.set('49', null);
-  assert.deepEqual(measureDashboardTransfers(ledger, pageTransfers), { listingPayloadBytesPerPage: 21, listingPayloadBytesTotal: 511 });
+  const url = 'http://127.0.0.1:1234/nested/api/v1/jobs';
+  const ids = Array.from({ length: 50 }, (_, index) => String(index));
+  for (const id of ids.slice(0, -1)) ledger.finished(id, url, 10);
+  ledger.finished('retry', url, 21);
+  ledger.aborted('49', url);
+  assert.throws(() => measureDashboardTransfers(ledger, new Set(ids)), /Missing payload evidence/);
+  assert.throws(() => measureDashboardTransfers(ledger, new Set(ids.slice(0, -1))), /Missing payload evidence/);
+  ledger.finished('49', url, 24);
+  assert.deepEqual(measureDashboardTransfers(ledger, new Set(ids)), { listingPayloadBytesPerPage: 24, listingPayloadBytesTotal: 535 });
 });
 
-test('workflow budgets reject empty, incomplete and overflowing API ledgers', () => {
-  const transfers = createTransferLedger();
-  const requests = [];
-  const target = { transfers, requests };
-  assert.throws(() => measureWorkflowTransfers([target]), /Missing workflow API payload evidence/);
-  const paths = [['POST', 'session'], ['POST', 'jobs'], ['POST', 'jobs/a/runs'], ['GET', 'jobs/a/runs/r/events'],
-    ['POST', 'jobs/a/runs/r/revisions/c/archive-verifications']];
-  for (const [index, [method, path]] of paths.entries()) {
-    requests.push({ requestId: index, method });
-    if (index === 3) transfers.received(index, '/nested/api/v1/' + path, 5);
-    else if (index < 4) transfers.finished(index, '/nested/api/v1/' + path, 10);
+test('an aborted response needs its own complete body and the real HTTP headers, including oversize headers', () => {
+  const ledger = createTransferLedger();
+  const url = 'http://127.0.0.1:1234/nested/api/v1/jobs';
+  const head = 'HTTP/1.1 200 OK\r\nContent-Length: 3\r\nX-Filler: ' + 'x'.repeat(131072) + '\r\n\r\n';
+  ledger.headers('original', url, head);
+  ledger.received('retry', url, 0, 0, 3);
+  ledger.aborted('original', url);
+  assert.equal(ledger.get('original').finished, false);
+  ledger.received('original', url, 0, 0, 2);
+  assert.equal(ledger.get('original').finished, false);
+  ledger.received('original', url, 0, 0, 1);
+  const observed = measureDashboardTransfers(ledger, new Set(['original']), 1);
+  assert.equal(observed.listingPayloadBytesPerPage, Buffer.byteLength(head) + 3);
+  const fixture = 'dashboard-10000-jobs';
+  assert.ok(evaluateBudgets(checked, fixture, observed).violations.includes('listingPayloadBytesPerPage'));
+  for (const [id, raw] of [['unavailable', undefined], ['compressed', head.replace('X-Filler', 'Content-Encoding')]]) {
+    ledger.headers(id, url, raw);
+    ledger.capturedBody(id, url, 3);
+    ledger.aborted(id, url);
+    assert.equal(ledger.get(id).finished, false);
   }
-  assert.throws(() => measureWorkflowTransfers([target]), /archive-verifications/);
-  transfers.finished(4, '/nested/api/v1/' + paths[4][1], 10);
-  assert.equal(measureWorkflowTransfers([target]), 45);
+});
+
+test('each workflow sign-in and upload needs its own response and transfer', () => {
+  const transfers = createTransferLedger();
+  const target = { transfers, requests: [], responses: [] };
+  const required = [];
+  const origin = 'http://127.0.0.1:1234/nested/api/v1/';
+  assert.throws(() => measureWorkflowTransfers([target], required), /Missing required workflow/);
+  const add = (label, method, route, status, streaming = false) => {
+    const from = target.requests.length;
+    const url = origin + route;
+    target.requests.push({ requestId: label, method, url });
+    target.responses.push({ requestId: label, status });
+    recordWorkflowResponses(required, target, from, { label, method, path: new RegExp('/' + route + '$'), status, streaming });
+    return url;
+  };
+  transfers.finished('initial sign-in', add('initial sign-in', 'POST', 'session', 200), 10);
+  transfers.finished('disk-full upload', add('disk-full upload', 'POST', 'jobs', 503), 10);
+  transfers.finished('successful upload', add('successful upload', 'POST', 'jobs', 201), 10);
+  transfers.received('stream', add('stream', 'GET', 'jobs/a/runs/r/events', 200, true), 0, 5);
+  const session = add('post-restart sign-in', 'POST', 'session', 200);
+  assert.throws(() => measureWorkflowTransfers([target], required), /post-restart sign-in/);
+  transfers.finished('post-restart sign-in', session, 10);
+  assert.equal(measureWorkflowTransfers([target], required), 45);
   const bounded = createTransferLedger(1);
-  bounded.finished('first', '/nested/api/v1/session', 10);
-  bounded.finished('omitted', '/nested/api/v1/jobs', 10);
-  assert.throws(() => measureWorkflowTransfers([{ ...target, transfers: bounded }]), /ledger overflowed/);
-});
-
-test('a rendered session accounts for its consumed POST response even after a CDP loader abort', () => {
-  const url = 'http://127.0.0.1:1234/nested/api/v1/session';
-  const transfers = createTransferLedger();
-  const responses = [
-    { requestId: 'prior', url, status: 200 },
-    { requestId: 'get', url, status: 200 },
-    { requestId: 'refused', url, status: 503 },
-  ];
-  const requestMethods = new Map([['prior', 'POST'], ['get', 'GET'], ['refused', 'POST'], ['current', 'POST']]);
-  const target = { responses, requestMethods, transfers };
-  recordWorkflowSessionTransfer(target, url, 1, 500);
-  assert.deepEqual(transfers.entries(), []);
-  responses.push({ requestId: 'current', url, status: 200 });
-  recordWorkflowSessionTransfer(target, url, 1, 0);
-  assert.deepEqual(transfers.entries(), []);
-  recordWorkflowSessionTransfer(target, url, 1, 500);
-  assert.deepEqual(transfers.entries(), [{ requestId: 'current', url, bytes: 500, finished: true }]);
-  transfers.finished('current', url, 520);
-  assert.equal(transfers.total(route => route === url), 520);
-});
-
-test('response timing must show a positive complete transfer for the exact requested resource', () => {
-  const url = 'http://127.0.0.1:1234/nested/api/v1/jobs?limit=50';
-  const complete = { encodedBodySize: 228, requestStart: 2, responseEnd: 20, transferSize: 647 };
-  const observe = entries => runInNewContext(transferTimingExpression(url), {
-    performance: { getEntriesByName: (name, type) => {
-      assert.equal(name, url);
-      assert.equal(type, 'resource');
-      return entries;
-    } },
-  });
-  assert.equal(observe([complete]), 647);
-  for (const entry of [{ transferSize: 0 }, { encodedBodySize: 0 }, { requestStart: 0 }, { responseEnd: 2 }]) {
-    assert.equal(observe([{ ...complete, ...entry }]), null);
-  }
-  assert.equal(observe([]), null);
+  bounded.finished('first', session, 10);
+  bounded.finished('omitted', session, 10);
+  assert.throws(() => measureWorkflowTransfers([{ ...target, transfers: bounded }], required), /ledger overflowed/);
 });
 
 test('baselines must contain each declared unit and one finite, non-negative value per metric', () => {

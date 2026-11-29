@@ -26,8 +26,8 @@ import { CdpProtocol, createCapture, assertCaptureLedger, recordPrimaryError, ca
 import { sessionSemanticsGate, statusRecorderSource, assertStatusObservations } from './packaged-browser-session-semantics.mjs';
 import { compareArchiveAssets, fetchArchiveAssets } from './packaged-browser-assets.mjs';
 import { qualifyWorkflow } from './packaged-browser-workflow.mjs';
-import { completeProcessTail, createArtifactSanitizer, createCredentialObserver, publishCredentialFailure, screenshotGuardExpression } from './packaged-browser-artifacts.mjs';
-import { observeRawBrowserCanary } from './packaged-browser-canary.mjs';
+import { completeProcessTail, createArtifactSanitizer, createCredentialObserver, libraryLoadDiagnosticExpression, publishCredentialFailure, screenshotGuardExpression } from './packaged-browser-artifacts.mjs';
+import { createServerCanaryLatch, observeRawBrowserCanary } from './packaged-browser-canary.mjs';
 import { assertBudgets, createPeakTracker, createTransferLedger, evaluateBudgets, measureWorkflowTransfers, processResources, readBaseline } from './web-scale-budgets.mjs';
 
 // Test driver only: the application is launched with a separate Node-free PATH.
@@ -162,6 +162,7 @@ assert.ok((await fs.stat(values['work-parent'])).isDirectory(), '--work-parent m
 if (values.mode === 'proxy') await fs.access(join(repo, 'frontend/node_modules/vite/bin/vite.js'));
 // Register the fixture secret before preparation/launch can fail, not only after sign-in.
 const artifactCanary = ['workflow', 'failure'].includes(values.mode) ? `decomp-canary-${randomUUID()}` : null;
+const serverCanary = createServerCanaryLatch(artifactCanary);
 const sensitiveValues = artifactCanary ? [artifactCanary] : [];
 const { safeDiagnostic, safeEvidence, safeText } = createArtifactSanitizer(sensitiveValues);
 const credentials = createCredentialObserver(sensitiveValues, async ({ name, value, url }) => {
@@ -257,6 +258,19 @@ async function snapshot(directory, relative = '') {
 }
 
 const forcedKill = new WeakSet();
+const applicationOutputClosed = new WeakMap();
+async function stopApplication(child) {
+  await stop(child);
+  const closed = child && applicationOutputClosed.get(child);
+  if (closed) {
+    let timer;
+    try {
+      await Promise.race([closed, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Owned application output did not close')), 5000);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
+}
 async function stop(process) {
   if (!process || process.exitCode !== null || process.signalCode !== null) return;
   if (!process.pid && launchErrors.has(process)) return; // Spawn failed before any process existed.
@@ -373,7 +387,10 @@ async function setupTarget({ targetId, sessionId, step, initialization, cspProbe
     }
   };
   cdp.on('Network.requestWillBeSentExtraInfo', observeExtraHeaders, sessionId);
-  cdp.on('Network.responseReceivedExtraInfo', observeExtraHeaders, sessionId);
+  cdp.on('Network.responseReceivedExtraInfo', event => {
+    observeExtraHeaders(event);
+    state.transfers.headers(event.requestId, state.requestUrls.get(event.requestId), event.headersText);
+  }, sessionId);
   cdp.on('Network.requestWillBeSent', (event) => {
     const priorDocument = state.pendingDocumentRequests.has(event.requestId);
     if (event.redirectResponse && (event.type === 'Document' || priorDocument)) {
@@ -381,6 +398,7 @@ async function setupTarget({ targetId, sessionId, step, initialization, cspProbe
     }
     const type = event.type ?? (priorDocument ? 'Document' : undefined);
     const url = event.request.url.split('#')[0].split('?')[0];
+    if (event.redirectResponse) state.transfers.redirected(event.requestId, url);
     state.requestUrls.set(event.requestId, url);
     state.requestMethods.set(event.requestId, event.request.method);
     if (event.request.method === 'GET' && url.endsWith('/api/v1/jobs')) {
@@ -416,13 +434,16 @@ async function setupTarget({ targetId, sessionId, step, initialization, cspProbe
   // Chromium reports delivered data even when encoded sizes are unavailable for an open stream.
   cdp.on('Network.dataReceived', (event) => {
     const url = state.requestUrls.get(event.requestId);
-    state.transfers.received(event.requestId, url, event.encodedDataLength, url?.endsWith('/events') ? event.dataLength : 0);
+    state.transfers.received(event.requestId, url, event.encodedDataLength, url?.endsWith('/events') ? event.dataLength : 0, event.dataLength);
   }, sessionId);
   cdp.on('Network.loadingFinished', (event) => {
     state.transfers.finished(event.requestId, state.requestUrls.get(event.requestId), event.encodedDataLength);
     credentials.finished(exchange(event.requestId), () => cdp.call('Network.getResponseBody', { requestId: event.requestId }, sessionId));
   }, sessionId);
   cdp.on('Network.loadingFailed', (event) => {
+    if (event.canceled && event.errorText === 'net::ERR_ABORTED') {
+      state.transfers.aborted(event.requestId, state.requestUrls.get(event.requestId));
+    }
     credentials.failed(exchange(event.requestId), event.canceled);
     if (event.type === 'Document') {
       const request = state.pendingDocumentRequests.get(event.requestId);
@@ -683,8 +704,12 @@ async function launchApplication(installation, port = '0', frontendOrigin, gitIm
   application = startOwned(command, args, {
     cwd: installation.working, env: installation.environment, stdio: ['ignore', 'pipe', 'pipe'],
   });
-  application.stdout.on('data', (chunk) => { applicationOutput = (applicationOutput + chunk).slice(-1048576); serverLog = (serverLog + chunk).slice(-2097152); });
-  application.stderr.on('data', (chunk) => { applicationError = (applicationError + chunk).slice(-1048576); phases?.push(chunk); serverLog = (serverLog + chunk).slice(-2097152); });
+  const applicationClosed = new Promise(resolve => application.once('close', resolve));
+  applicationOutputClosed.set(application, applicationClosed);
+  const observeStdout = serverCanary.stream();
+  const observeStderr = serverCanary.stream();
+  application.stdout.on('data', (chunk) => { observeStdout(chunk); applicationOutput = (applicationOutput + chunk).slice(-1048576); serverLog = (serverLog + chunk).slice(-2097152); });
+  application.stderr.on('data', (chunk) => { observeStderr(chunk); applicationError = (applicationError + chunk).slice(-1048576); phases?.push(chunk); serverLog = (serverLog + chunk).slice(-2097152); });
   const origin = await waitFor(() => {
     if (application.exitCode !== null || application.signalCode !== null) throw new Error(`Packaged application exited: ${completeProcessTail(applicationError, 1048576)}`);
     return applicationOutput.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
@@ -1007,15 +1032,16 @@ try {
     throw new Error(`${FAILURE_SENTINEL}: ${probes.join(' ')}`);
   }
   if (values.mode === 'workflow') {
-    report.workflow = await qualifyWorkflow({ installation, makeTarget, cdp, evaluate, ready, waitFor, delay, capture,
-      origin, launch: () => launchApplication(installation, new URL(origin).port), stop: () => stop(application),
+    const requiredTransfers = [];
+    report.workflow = await qualifyWorkflow({ requiredTransfers, installation, makeTarget, cdp, evaluate, ready, waitFor, delay, capture,
+      origin, launch: () => launchApplication(installation, new URL(origin).port), stop: () => stopApplication(application),
       bootstrapUrl: () => applicationOutput.split(/\s+/).find((part) => part.startsWith(origin + '/nested/#bootstrap=')),
-      serverLog: () => serverLog, sensitiveValues, repo, python: values.python, sample: samplePeaks });
+      sensitiveValues, repo, python: values.python, sample: samplePeaks });
     report.jobDataCreated = true;
     await samplePeaks('journey end');
     const pages = targets.filter((target) => !target.cspProbe);
     report.budgetSamples = peakTracker.samples();
-    await qualifyBudgets({ ...peakTracker.peaks(), apiPayloadBytesTotal: measureWorkflowTransfers(pages) });
+    await qualifyBudgets({ ...peakTracker.peaks(), apiPayloadBytesTotal: measureWorkflowTransfers(pages, requiredTransfers) });
   }
   if (legacyFixture) {
     const tab = await makeTarget({ stage: 'legacy' });
@@ -1380,9 +1406,7 @@ try {
     } catch (failure) {
       // Keep the bounded route/status evidence when a seeded library fails to load.
       // Do not retain response bodies, request identifiers, or the bootstrap token.
-      const visible = await evaluate(authenticated, `({ pathname: location.pathname,
-        alerts: [...document.querySelectorAll('[role="alert"]')].map(node => node.innerText.slice(0, 240)),
-        libraryVisible: document.body.innerText.includes(${JSON.stringify(libraryText)}) })`).catch(() => null);
+      const visible = await evaluate(authenticated, libraryLoadDiagnosticExpression(libraryText)).catch(() => null);
       const requests = authenticated.requests.slice(-12).map(({ method, url }) => ({ method, route: urlPath(url) }));
       const responses = authenticated.responses.slice(-12).map(({ url, status }) => ({ route: urlPath(url), status }));
       throw new Error(`Persistent job library diagnostic: ${JSON.stringify({ visible, requests, responses })}`, { cause: failure });
@@ -1692,7 +1716,7 @@ try {
   }
 
   if (scaleFixture) {
-    report.scale = await qualifyScale({ fixture: scaleFixture, makeTarget, cdp, evaluate, ready, waitFor,
+    report.scale = await qualifyScale({ fixture: scaleFixture, makeTarget, cdp, evaluate, ready,
       restartServer: (options) => restartScaleApplication(installation, options),
       profileName: values.profile,
       onProgress: (progress) => { report.scaleProgress = progress; } });
@@ -1771,8 +1795,16 @@ try {
   if (cdp) await retainFailurePages();
 } finally {
   if (cdp) await cdp.call('Browser.close').catch(() => {});
-  const cleanup = await Promise.allSettled([stop(browser), stop(application), stop(vite)]);
+  const cleanup = await Promise.allSettled([stop(browser), stopApplication(application), stop(vite)]);
   if (values.mode === 'logs') report.serverDownloadPhases = serverPhaseReport(applicationPhases);
+  if (values.mode === 'workflow') {
+    if (serverCanary.leaked) {
+      report.status = 'failed';
+      recordPrimaryError(report, 'The server secret canary escaped through server output');
+      process.exitCode = 1;
+    }
+    if (report.workflow?.canary) report.workflow.canary.serverLog = !serverCanary.leaked;
+  }
   if (values.mode === 'restart' && application && forcedKill.has(application)) {
     report.status = 'failed'; report.forcedShutdown = true; process.exitCode = 1;
   }

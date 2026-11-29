@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { createCanaryTracker, observeRawBrowserCanary, WORKFLOW_CANARY_VIEWS } from './packaged-browser-canary.mjs';
+import { createServerCanaryLatch, createCanaryTracker, observeRawBrowserCanary, WORKFLOW_CANARY_VIEWS } from './packaged-browser-canary.mjs';
 
 const canary = 'synthetic-fixture-secret-negative-control';
 const cleanView = () => ({ text: '<html>safe</html>', storage: { local: '{}', session: '{}' }, injectedFlag: 'undefined', injectedImages: 0 });
@@ -82,4 +82,24 @@ test('unavailable storage, malformed console and active markup cannot qualify', 
   for (const view of [{ ...cleanView(), injectedFlag: 'number' }, { ...cleanView(), injectedImages: 1 }]) {
     await assert.rejects(tracker.observe(target(), async () => view, 'uploaded job'), /markup became active/);
   }
+});
+
+
+test('server output latches early leaks after retention rolls over', () => {
+  const latch = createServerCanaryLatch('secret-canary');
+  const observe = latch.stream();
+  observe(Buffer.from('secret-canary\n'));
+  observe(Buffer.alloc(2 * 1024 * 1024 + 1, 'x'));
+  assert.equal(latch.leaked, true);
+});
+
+test('server output attaches overlap to each stdout/stderr stream', () => {
+  const latch = createServerCanaryLatch('secret-canary');
+  const stdout = latch.stream();
+  const stderr = latch.stream();
+  stdout(Buffer.from('secret-'));
+  stderr(Buffer.from('canary'));
+  assert.equal(latch.leaked, false);
+  stdout(Buffer.from('canary'));
+  assert.equal(latch.leaked, true);
 });

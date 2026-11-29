@@ -4,7 +4,8 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import vm from 'node:vm';
-import { recordCleanupTruth } from './packaged-browser-capture.mjs';
+import { recordCleanupTruth, recordPrimaryError } from './packaged-browser-capture.mjs';
+import { createServerCanaryLatch } from './packaged-browser-canary.mjs';
 import { publishCredentialFailure } from './packaged-browser-artifacts.mjs';
 import { assertGracefulShutdown, bootstrapHashExpression, assertOnlyPinWrites, boundReport, findBootstrap, hasOpenEventStream, isProgressReadUrl, matchingResponse, publishAtomically, publishReport, scrubTokens, summarizeRequests, MAX_REPORT_BYTES, MAX_REPORT_PARTS, REPORT_PART_BYTES } from './packaged-browser-restart.mjs';
 
@@ -577,7 +578,7 @@ test('evidence and primary I/O failures are recorded once, without retry, overwr
 });
 
 // The actual driver finalizer block, run in a VM with fake browser/process boundaries; the driver itself is never imported.
-async function runDriverFinalizer({ report, root, sensitiveValues, values = { mode: 'audit', 'keep-workdir': false }, rejectStop = false }) {
+async function runDriverFinalizer({ report, root, sensitiveValues, values = { mode: 'audit', 'keep-workdir': false }, rejectStop = false, shutdownLeak = false }) {
   const source = await readFile(new URL('./check-packaged-web-browser.mjs', import.meta.url), 'utf8');
   const start = source.lastIndexOf('\n} finally {\n');
   assert.ok(start > 0 && source.trimEnd().endsWith('}'));
@@ -585,9 +586,12 @@ async function runDriverFinalizer({ report, root, sensitiveValues, values = { mo
   const calls = [];
   const logs = [];
   const process = { exitCode: report.status === 'failed' ? 1 : undefined };
-  const context = vm.createContext({ report, root, sensitiveValues, values, process, join, publishReport, boundReport, scrubTokens, recordCleanupTruth,
+  const serverCanary = createServerCanaryLatch(token);
+  const emit = serverCanary.stream();
+  const stop = async child => { if (shutdownLeak && child === 'application') emit(token); calls.push(`stop ${child}`); if (rejectStop && child === 'application') throw new Error(`stuck ${sensitiveValues[0]}`); };
+  const context = vm.createContext({ report, root, sensitiveValues, values, process, join, publishReport, boundReport, scrubTokens, recordCleanupTruth, recordPrimaryError, serverCanary,
     cdp: { call: async method => { calls.push(`cdp ${method}`); }, lateEvidence: () => ({ settlements: [], dropped: 0 }) },
-    stop: async child => { calls.push(`stop ${child}`); if (rejectStop && child === 'application') throw new Error(`stuck ${sensitiveValues[0]}`); },
+    stop, stopApplication: stop,
     browser: 'browser', application: 'application', vite: null, forcedKill: new Set(), profile: '/fake/profile', browserTmp: null,
     safeDiagnostic: value => scrubTokens(String(value), sensitiveValues),
     safeEvidence: value => scrubTokens(value, sensitiveValues), targets: [], trace: [], serverLog: '',
@@ -708,4 +712,18 @@ test('a partial failed part write is retained as an unverified attempted file', 
   assert.equal(all['report.full.part-001'].length, 7);
   assert.equal(record.viteError.preview, 'vite [redacted]');
   for (const bytes of Object.values(all)) assertSecretFree(bytes);
+}));
+
+test('actual driver finalization fails a workflow when shutdown emits a canary', () => scratch(async root => {
+  const report = { status: 'passed', mode: 'workflow', workflow: { canary: {} } };
+  const { failure, process } = await runDriverFinalizer({
+    report, root, sensitiveValues: [token], values: { mode: 'workflow' }, shutdownLeak: true,
+  });
+  assert.equal(failure, null);
+  assert.equal(process.exitCode, 1);
+  const published = JSON.parse(await readFile(join(root, 'report.json'), 'utf8'));
+  assert.equal(published.status, 'failed');
+  assert.equal(published.workflow.canary.serverLog, false);
+  assert.equal(published.shutdownConfirmed, true);
+  assert.match(published.error, /escaped through server output/);
 }));

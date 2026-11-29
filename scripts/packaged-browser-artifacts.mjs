@@ -183,3 +183,10 @@ export function screenshotGuardExpression(sensitiveValues, { hideFields = true }
     return true;
   })()`;
 }
+
+/** Keep fixed facts only. Alert text may contain credentials unknown to the artifact registry. */
+export function libraryLoadDiagnosticExpression(libraryText) {
+  return `({ pathname: location.pathname,
+    alertPresent: document.querySelector('[role="alert"]') !== null,
+    libraryVisible: document.body.innerText.includes(${JSON.stringify(libraryText)}) })`;
+}

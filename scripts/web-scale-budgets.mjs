@@ -122,96 +122,107 @@ export function createPeakTracker() {
   };
 }
 
-/**
- * Per-request received bytes. Chunks are counted as they arrive, so failed, cancelled and still-open
- * streams contribute what they delivered; a finished request's reported total replaces its chunk sum
- * only when larger, so completed requests are never counted twice.
- */
+/** Only a plain HTTP/1 fixed-length response can be reconstructed from exact wire headers and body. */
+function fixedLengthWireHead(headersText) {
+  if (typeof headersText !== 'string' || !/^HTTP\/1\.[01] [1-5][0-9]{2} /.test(headersText) ||
+      !headersText.endsWith('\r\n\r\n') || /\r\n(?:transfer-encoding|content-encoding):/i.test(headersText)) return null;
+  const lengths = [...headersText.matchAll(/\r\ncontent-length:[ \t]*([0-9]+)[ \t]*\r\n/gi)];
+  const bodyBytes = lengths.length === 1 && Number(lengths[0][1]);
+  if (!Number.isSafeInteger(bodyBytes) || bodyBytes <= 0) return null;
+  return { bodyBytes, headBytes: Buffer.byteLength(headersText, 'latin1') };
+}
+
+/** Exact response totals keyed by the CDP request ID on one browser target. */
 export function createTransferLedger(maximumRequests = 20000) {
   const requests = new Map();
   let overflowed = false;
   const entry = (requestId, url) => {
     let item = requests.get(requestId);
     if (!item) {
-      if (requests.size === maximumRequests) overflowed = true;
-      else requests.set(requestId, item = { url: url ?? null, bytes: 0, finished: false });
+      if (requests.size >= maximumRequests) overflowed = true;
+      else requests.set(requestId, item = { url: url ?? null, bytes: 0, totalBytes: 0, delivered: 0 });
     }
     if (item && item.url === null && url) item.url = url;
     return item;
   };
+  const measurement = (requestId, item) => {
+    if (!item) return undefined;
+    const head = item.head;
+    const recovered = item.aborted && head &&
+      (item.delivered === head.bodyBytes || item.captured === head.bodyBytes) ? head.headBytes + head.bodyBytes : 0;
+    const exact = item.totalBytes || recovered;
+    return { requestId, url: item.url, bytes: Math.max(exact, item.bytes), finished: exact > 0 };
+  };
   const entries = () => {
     if (overflowed) throw new Error('Payload transfer ledger overflowed');
-    return [...requests].map(([requestId, item]) => ({ requestId, ...item }));
+    return [...requests].map(([requestId, item]) => measurement(requestId, item));
   };
   return {
-    received(requestId, url, encodedBytes, deliveredBytes = 0) {
+    received(requestId, url, encodedBytes, streamedBytes = 0, deliveredBytes = 0) {
       const item = entry(requestId, url);
-      // Chromium may report zero encoded bytes for delivered chunks of an
-      // open or canceled event stream. Count the delivered bytes in that case.
-      const bytes = encodedBytes > 0 ? encodedBytes : deliveredBytes;
-      if (item && Number.isFinite(bytes) && bytes > 0) item.bytes += bytes;
+      if (!item) return;
+      const bytes = encodedBytes > 0 ? encodedBytes : streamedBytes;
+      if (Number.isSafeInteger(bytes) && bytes > 0) item.bytes += bytes;
+      if (Number.isSafeInteger(deliveredBytes) && deliveredBytes > 0) item.delivered += deliveredBytes;
+    },
+    headers(requestId, url, headersText) {
+      const item = entry(requestId, url);
+      if (item) item.head = item.head === undefined ? fixedLengthWireHead(headersText) : null;
+    },
+    redirected(requestId, url) {
+      const item = entry(requestId, url);
+      if (item) item.head = null;
+    },
+    aborted(requestId, url) {
+      const item = entry(requestId, url);
+      if (item) item.aborted = true;
+    },
+    capturedBody(requestId, url, bodyBytes) {
+      const item = entry(requestId, url);
+      if (item) item.captured = bodyBytes;
     },
     finished(requestId, url, totalBytes) {
       const item = entry(requestId, url);
-      if (!item) return;
-      item.finished = true;
-      if (Number.isFinite(totalBytes)) item.bytes = Math.max(item.bytes, totalBytes);
+      if (item && Number.isSafeInteger(totalBytes) && totalBytes > 0) item.totalBytes = totalBytes;
     },
+    get: requestId => measurement(requestId, requests.get(requestId)),
     entries,
-    total: (matches) => entries().filter((item) => item.url !== null && matches(item.url)).reduce((sum, item) => sum + item.bytes, 0),
+    total: matches => entries().filter(item => item.url !== null && matches(item.url)).reduce((sum, item) => sum + item.bytes, 0),
   };
 }
 
-export function measureDashboardTransfers(ledger, pageTransfers, expectedPages = 50) {
-  const listing = new Map(ledger.entries().filter(entry => entry.url?.endsWith('/api/v1/jobs'))
-    .map(entry => [entry.requestId, entry]));
-  const missing = () => new Error(`Missing payload evidence for one or more of the ${expectedPages} dashboard pages`);
-  if (pageTransfers.size !== expectedPages) throw missing();
-  for (const [id, consumedBytes] of pageTransfers) {
-    const entry = listing.get(id);
-    if (entry?.finished && entry.bytes > 0) continue;
-    if (!Number.isFinite(consumedBytes) || consumedBytes <= 0) throw missing();
-    listing.set(id, { bytes: Math.max(entry?.bytes ?? 0, consumedBytes) });
+export function measureDashboardTransfers(ledger, pageIds, expectedPages = 50) {
+  const listing = ledger.entries().filter(entry => entry.url?.endsWith('/api/v1/jobs'));
+  const complete = new Set(listing.filter(entry => entry.finished).map(entry => entry.requestId));
+  if (pageIds.size !== expectedPages || [...pageIds].some(id => !complete.has(id))) {
+    throw new Error(`Missing payload evidence for one or more of the ${expectedPages} dashboard pages`);
   }
-  const bytes = [...listing.values()].map(entry => entry.bytes);
+  const bytes = listing.map(entry => entry.bytes);
   return { listingPayloadBytesPerPage: Math.max(...bytes),
     listingPayloadBytesTotal: bytes.reduce((sum, value) => sum + value, 0) };
 }
 
-/** The exact resource consumed by the UI can complete before CDP finishes its loader. */
-export function transferTimingExpression(url) {
-  return `(() => {
-    const entry = performance.getEntriesByName(${JSON.stringify(url)}, 'resource').at(-1);
-    return entry?.encodedBodySize > 0 && entry.requestStart > 0 && entry.responseEnd > entry.requestStart &&
-      entry.transferSize > 0 ? entry.transferSize : null;
-  })()`;
+/** Bind a demonstrated journey step to its own target and request IDs, never to a URL timing entry. */
+export function recordWorkflowResponses(required, target, requestFrom, { label, method, path, status, streaming = false }) {
+  const candidates = target.requests.slice(requestFrom).filter(request =>
+    request.method === method && path.test(new URL(request.url).pathname));
+  const matched = candidates.filter(request => target.responses.some(response =>
+    response.requestId === request.requestId && response.status === status));
+  if (!matched.length) throw new Error(`Missing workflow API response for ${label}`);
+  for (const { requestId } of matched) required.push({ target, requestId, label, streaming });
 }
 
-export function recordWorkflowSessionTransfer(target, url, responseFrom, consumedBytes) {
-  if (!Number.isFinite(consumedBytes) || consumedBytes <= 0) return;
-  const response = target.responses.slice(responseFrom).findLast(entry => entry.url === url &&
-    entry.status === 200 && target.requestMethods.get(entry.requestId) === 'POST');
-  if (response) target.transfers.finished(response.requestId, url, consumedBytes);
-}
-
-export function measureWorkflowTransfers(targets) {
-  const api = targets.flatMap(target => {
-    const requests = new Map(target.requests.map(request => [request.requestId, request.method]));
-    return target.transfers.entries().filter(entry => entry.url?.includes('/api/v1/'))
-      .map(entry => ({ ...entry, method: requests.get(entry.requestId) }));
-  });
-  for (const [method, path, streaming] of [
-    ['POST', /\/api\/v1\/session$/],
-    ['POST', /\/api\/v1\/jobs$/],
-    ['POST', /\/api\/v1\/jobs\/[^/]+\/runs$/],
-    ['GET', /\/events$/, true],
-    ['POST', /\/archive-verifications$/],
-  ]) {
-    if (!api.some(entry => entry.method === method && path.test(entry.url) && entry.bytes > 0 && (streaming || entry.finished))) {
-      throw new Error(`Missing workflow API payload evidence for ${method} ${path.source}`);
+export function measureWorkflowTransfers(targets, required) {
+  const api = new Map(targets.map(target => [target, new Map(target.transfers.entries()
+    .filter(entry => entry.url?.includes('/api/v1/')).map(entry => [entry.requestId, entry]))]));
+  if (!required.length) throw new Error('Missing required workflow API responses');
+  for (const { target, requestId, label, streaming } of required) {
+    const entry = api.get(target)?.get(requestId);
+    if (!entry || entry.bytes <= 0 || (!streaming && !entry.finished)) {
+      throw new Error(`Missing workflow API payload evidence for ${label}`);
     }
   }
-  return api.reduce((sum, entry) => sum + entry.bytes, 0);
+  return [...api.values()].flatMap(entries => [...entries.values()]).reduce((sum, entry) => sum + entry.bytes, 0);
 }
 
 /** Linux /proc resource observation of one owned process; unavailable values stay absent. */

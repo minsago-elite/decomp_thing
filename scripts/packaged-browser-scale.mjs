@@ -1,6 +1,6 @@
 import { qualifyFilterContrast } from './packaged-browser-contrast.mjs';
 import assert from 'node:assert/strict';
-import { measureDashboardTransfers, transferTimingExpression } from './web-scale-budgets.mjs';
+import { measureDashboardTransfers } from './web-scale-budgets.mjs';
 import { promises as fs } from 'node:fs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -215,7 +215,7 @@ export function instrumentRequests(cdp, tab, records, currentPhase = () => 'uncl
     const entry = live.get(event.requestId);
     if (!entry) return;
     live.delete(event.requestId);
-    records.push({ phase: entry.phase, class: entry.class, method: entry.method, responseStatus: entry.responseStatus ?? null,
+    records.push({ requestId: event.requestId, phase: entry.phase, class: entry.class, method: entry.method, responseStatus: entry.responseStatus ?? null,
       failed, ...(failed ? { errorText: event.errorText ?? null, canceled: event.canceled ?? false, blockedReason: event.blockedReason ?? null } : {}),
       requestBytes: requestHeadBytes(entry.method, entry.url, entry.headers) + entry.postBytes,
       responseBytes: failed ? entry.responseBytes : event.encodedDataLength, latencyMs: (event.timestamp - entry.start) * 1000 });
@@ -486,9 +486,8 @@ async function coldLoads({ fixture, makeTarget, cdp, evaluate, ready, restartSer
         ({ class: requestClass, method, responseStatus, failed, ...(failed ? { errorText, canceled, blockedReason } : {}) }))
     )}`);
     const timing = await evaluate(tab, `(() => {
-      const entry = performance.getEntriesByType('resource').filter(item => {
-        try { return new URL(item.name).pathname === '/nested/api/v1/jobs'; } catch { return false; }
-      }).at(-1);
+      const entries = performance.getEntriesByName(${JSON.stringify(browserOrigin + '/nested/api/v1/jobs?limit=50')}, 'resource');
+      const entry = entries.length === 1 ? entries[0] : null;
       return entry ? { requestStart: entry.requestStart, responseStart: entry.responseStart,
         responseEnd: entry.responseEnd, transferSize: entry.transferSize, encodedBodySize: entry.encodedBodySize } : null;
     })()`);
@@ -496,12 +495,14 @@ async function coldLoads({ fixture, makeTarget, cdp, evaluate, ready, restartSer
       `Cold load must retain complete same-origin resource timing for its page response: ${JSON.stringify(timing)}`);
     const responseMs = timing.responseEnd - timing.requestStart;
     firstPageMs.push(responseMs);
-    if (page.failed && page.responseStatus === 200 && timing.transferSize > 0) {
-      page.responseBytes = timing.transferSize;
+    const exactTransfer = tab.transfers.get(page.requestId);
+    assert.ok(exactTransfer?.finished, 'Cold load is missing exact response transfer bytes');
+    if (page.failed && page.responseStatus === 200) {
+      page.responseBytes = exactTransfer.bytes;
       page.consumedResponse = true;
     }
     firstPageEvidence.push({ method: page.method, responseStatus: page.responseStatus,
-      requestHeadBytes: page.requestBytes, responseTransferBytes: timing.transferSize,
+      requestHeadBytes: page.requestBytes, responseTransferBytes: exactTransfer.bytes,
       responseBodyBytes: timing.encodedBodySize, responseMs: Math.round(responseMs),
       ...(page.failed ? { cdpLoaderAbortAfterUiConsumption: page.errorText } : {}) });
     records.push(...tabRecords);
@@ -584,11 +585,11 @@ async function coldLoads({ fixture, makeTarget, cdp, evaluate, ready, restartSer
         response?.errorText === 'net::ERR_ABORTED' && response?.bodyCaptureSource === 'Fetch.getResponseBody' &&
         Number.isSafeInteger(response?.bodyBytes) && response.bodyBytes > 0;
       if (sampleEvidence.cdpAbortAfterCapturedBody && sampleEvidence.responseBytes === 0 && page.length === 1) {
-        const requestUrl = activeServer.browserOrigin + '/nested/api/v1/jobs?limit=50';
-        const consumedBytes = await evaluate(tab, transferTimingExpression(requestUrl));
-        if (Number.isSafeInteger(consumedBytes) && consumedBytes > 0) {
-          sampleEvidence.responseBytes = consumedBytes;
-          page[0].responseBytes = consumedBytes;
+        tab.transfers.capturedBody(response.requestId, activeServer.browserOrigin + response.path, response.bodyBytes);
+        const exactTransfer = tab.transfers.get(response.requestId);
+        if (exactTransfer?.finished && page[0].requestId === response.requestId) {
+          sampleEvidence.responseBytes = exactTransfer.bytes;
+          page[0].responseBytes = exactTransfer.bytes;
           page[0].consumedResponse = true;
         }
       }
@@ -749,7 +750,7 @@ async function coldLoads({ fixture, makeTarget, cdp, evaluate, ready, restartSer
     forcedScanRequestBudgetGate: forcedScan.requestBudgetGate, activeServer };
 }
 
-export async function qualifyScale({ fixture, makeTarget, cdp, evaluate, ready, waitFor, restartServer, onProgress,
+export async function qualifyScale({ fixture, makeTarget, cdp, evaluate, ready, restartServer, onProgress,
   profileName = 'loopback' }) {
   assert.equal(typeof restartServer, 'function', 'Scale qualification needs a fresh packaged server for each cold sample');
   const profile = SCALE_PROFILES[profileName];
@@ -762,7 +763,7 @@ export async function qualifyScale({ fixture, makeTarget, cdp, evaluate, ready, 
   const warmedIdleRssBytes = cold.warmedIdleRssBytes;
   const sampler = rssSampler(serverPid);
   try {
-    const result = await scaleJourney({ fixture, makeTarget, cdp, evaluate, ready, waitFor, browserOrigin, warmedIdleRssBytes,
+    const result = await scaleJourney({ fixture, makeTarget, cdp, evaluate, ready, browserOrigin, warmedIdleRssBytes,
       sampler, sessionCookie, cold, onProgress, profile });
     result.coldServerProcessIds = cold.serverProcessIds;
     result.cold.serverProcessIds = cold.serverProcessIds;
@@ -773,7 +774,7 @@ export async function qualifyScale({ fixture, makeTarget, cdp, evaluate, ready, 
   } finally { await sampler.stop(); }
 }
 
-async function scaleJourney({ fixture, makeTarget, cdp, evaluate, ready, waitFor, browserOrigin, warmedIdleRssBytes, sampler, sessionCookie, cold, onProgress, profile }) {
+async function scaleJourney({ fixture, makeTarget, cdp, evaluate, ready, browserOrigin, warmedIdleRssBytes, sampler, sessionCookie, cold, onProgress, profile }) {
   const n = fixture.count;
   onProgress?.({ stage: 'cold-loads-complete', cold });
   let phase = 'pagination-newest';
@@ -784,7 +785,7 @@ async function scaleJourney({ fixture, makeTarget, cdp, evaluate, ready, waitFor
   instrumentRequests(cdp, tab, records, () => phase);
   const rows = rowsExpression;
   const timings = [];
-  const pageTransfers = new Map();
+  const pageTransfers = new Set();
   let peakBrowserHeapBytes = 0;
   let peakDomNodes = 0;
   await cdp.call('Performance.enable', {}, tab.sessionId);
@@ -799,15 +800,13 @@ async function scaleJourney({ fixture, makeTarget, cdp, evaluate, ready, waitFor
     assert.deepEqual(await evaluate(tab, rows), expected);
     const cursor = page === 0 ? null : await evaluate(tab, `new URLSearchParams(location.search).get('cursor')`);
     if (page > 0) assert.match(cursor, /^[A-Za-z0-9_-]{1,128}$/, 'Expected the displayed dashboard continuation cursor');
-    const pageId = await waitFor(() => tab.responses.slice(responseFrom).find(response => {
+    const matches = tab.responses.slice(responseFrom).filter(response => {
       const url = tab.listingRequestUrls.get(response.requestId);
       return response.status === 200 && url?.origin === browserOrigin && url.pathname === '/nested/api/v1/jobs' &&
         url.searchParams.get('cursor') === cursor && !pageTransfers.has(response.requestId);
-    })?.requestId, `payload response for dashboard page ${page + 1}`);
-    // Chrome can signal an abort on effect cleanup after the UI consumed the complete response.
-    const requestUrl = tab.listingRequestUrls.get(pageId).href;
-    const consumedBytes = await evaluate(tab, transferTimingExpression(requestUrl));
-    pageTransfers.set(pageId, consumedBytes);
+    });
+    assert.equal(matches.length, 1, `Expected one observed response for dashboard page ${page + 1}`);
+    pageTransfers.add(matches[0].requestId);
     if (page) assert.equal(await evaluate(tab, 'document.activeElement.textContent'), 'Job results');
     peakBrowserHeapBytes = Math.max(peakBrowserHeapBytes, await heap(cdp, tab));
     peakDomNodes = Math.max(peakDomNodes, await evaluate(tab, `document.getElementsByTagName('*').length`));
