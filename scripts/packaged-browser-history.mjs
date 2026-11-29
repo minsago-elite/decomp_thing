@@ -124,7 +124,7 @@ async function seedNavigation(directory) {
 const navigationKeys = {
   Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' },
   p: { key: 'p', code: 'KeyP', windowsVirtualKeyCode: 80, text: 'p' },
-  s: { key: 's', code: 'KeyS', windowsVirtualKeyCode: 83, text: 's' },
+  End: { key: 'End', code: 'End', windowsVirtualKeyCode: 35 },
 };
 
 /**
@@ -203,7 +203,8 @@ async function qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, bro
   await traverse(1);
   await ready(tab, `${at(evidence, cases + '&explorationPage=2&explorationCase=21')} && document.body.innerText.includes('Retained case details')`, 'Forward restores the inspected case');
   await expectFocus(button('Inspect case "case_21"'), 'Forward moves disabled focus to the inspected case, in view');
-  await activate(`document.querySelector('.retained-cases select')`, 's');
+  // Reported sources are shown quoted; End selects the last one, SEED, in a single change.
+  await activate(`document.querySelector('.retained-cases select')`, 'End');
   await ready(tab, `${at(evidence, cases + '&explorationSource=1')} && ${showing(pageText(3, 3, 1))}`, 'keyboard source filter');
   await traverse(-1);
   await ready(tab, `${at(evidence, cases + '&explorationPage=2&explorationCase=21')} && document.querySelector('.retained-cases select').value === ''`, 'Back restores the unfiltered inspected case');
