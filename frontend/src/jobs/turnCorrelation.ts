@@ -42,7 +42,10 @@ export type RevisionCorrelation =
   | { state: 'completion-differs'; part: RevisionPart | null; rowsAgree: boolean }
   | { state: 'row-differs'; part: RevisionPart }
   | { state: 'turn-flagged'; recorded: boolean }
-  | { state: 'duplicate-completion' };
+  | { state: 'duplicate-completion' }
+  /** The completion could not read its revisions, so agreement is not established either way. */
+  | { state: 'unverified' }
+  | { state: 'completion-unverified' };
 
 export type RevisionScope = 'repair' | 'revision' | 'evidence';
 
@@ -60,6 +63,7 @@ interface Revisions { baseline: string; parent: string | undefined }
 interface Turn {
   completion?: {
     session: string | undefined; revisions: Revisions | undefined; sessionFlagged: boolean; revisionFlagged: boolean;
+    revisionUnverified: boolean;
     /** Another completion row for this turn disagreed; its value is never silently replaced. */
     sessionDuplicate: boolean; revisionDuplicate: boolean;
   };
@@ -113,6 +117,7 @@ export function turnCompletions(events: readonly WebEvent[]): TurnCompletions {
       const next = {
         session: digest(fields.sessionIdSha256), revisions: revisions(fields),
         sessionFlagged: fields.sessionCorrelationMismatch === true, revisionFlagged: fields.revisionCorrelationMismatch === true,
+        revisionUnverified: fields.revisionCorrelationUnverified === true,
       };
       const previous = turn.completion;
       if (!previous) {
@@ -121,7 +126,8 @@ export function turnCompletions(events: readonly WebEvent[]): TurnCompletions {
         // A repeated completion (another page, a replay or a stream) that agrees changes nothing;
         // one that disagrees makes that dimension of the whole turn a mismatch.
         if (previous.session !== next.session || previous.sessionFlagged !== next.sessionFlagged) previous.sessionDuplicate = true;
-        if (!sameRevisions(previous.revisions, next.revisions) || previous.revisionFlagged !== next.revisionFlagged) previous.revisionDuplicate = true;
+        if (!sameRevisions(previous.revisions, next.revisions) || previous.revisionFlagged !== next.revisionFlagged
+          || previous.revisionUnverified !== next.revisionUnverified) previous.revisionDuplicate = true;
       }
       continue;
     }
@@ -153,6 +159,7 @@ function rowSession(own: string | undefined, turn: Turn | undefined, flagged: bo
 
 function completionRevision(own: Revisions | undefined, turn: Turn | undefined, flagged: boolean, separate: boolean): RevisionCorrelation {
   if (turn?.completion?.revisionDuplicate) return { state: 'duplicate-completion' };
+  if (turn?.completion?.revisionUnverified) return { state: 'unverified' };
   if (!flagged) return own ? { state: 'completion' } : { state: 'not-recorded', separateRevision: separate };
   const part = own && turn?.requested ? differingPart(turn.requested, own) : null;
   return { state: 'completion-differs', part, rowsAgree: part === null && own !== undefined && turn?.requested !== undefined };
@@ -162,6 +169,7 @@ function rowRevision(own: Revisions | undefined, turn: Turn | undefined, separat
   const completion = turn?.completion;
   if (completion?.revisionDuplicate) return { state: 'duplicate-completion' };
   if (!completion) return own ? { state: 'awaiting-completion' } : { state: 'not-recorded', separateRevision: separate };
+  if (completion.revisionUnverified) return own ? { state: 'completion-unverified' } : { state: 'not-recorded', separateRevision: separate };
   const part = own ? differingPart(own, completion.revisions) : null;
   if (own && part) return { state: 'row-differs', part };
   if (completion.revisionFlagged) return { state: 'turn-flagged', recorded: own !== undefined };

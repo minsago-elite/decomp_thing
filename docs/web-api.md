@@ -2198,7 +2198,11 @@ A repair task's rows also carry `baselineRevisionIdSha256` (the canonical baseli
 named) and, when it edits on top of an unaccepted candidate, `provisionalParentRevisionIdSha256`.
 The `agent_finished` completion row states the receipt's session and the completion-time revisions,
 and reports `sessionCorrelationMismatch` / `revisionCorrelationMismatch` after comparing them with
-the values its earlier rows carried. A second, different session binding never replaces the first;
+the values its earlier rows carried. If the completion-time revisions could not be read, it reports
+`revisionCorrelationUnverified: true` and names no revisions; that is never agreement. Status rows
+about the same attempt after completion (validation onward) repeat the turn's `turnId`, receipt
+session and completion revisions. Validators reject a completion row that clears a session conflict
+an earlier row of its turn reported. A second, different session binding never replaces the first;
 later rows keep the first and set `sessionCorrelationMismatch: true`. Live and replayed rows are the
 same records, so a page replayed without its completion row keeps its correlation.
 

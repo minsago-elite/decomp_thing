@@ -1612,6 +1612,28 @@
       "file": "fixtures/invalid-event-message-raw-session.json",
       "valid": false,
       "reason": "Event correlation carries session commitments, never raw session identifiers."
+    },
+    {
+      "file": "fixtures/events-observation-session-conflict.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/invalid-events-observation-cleared-session-conflict.json",
+      "valid": false,
+      "reason": "A completion row cannot clear a session conflict its turn reported."
+    },
+    {
+      "file": "fixtures/events-observation-revision-unverified.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/invalid-events-observation-unverified-verdict.json",
+      "valid": false,
+      "reason": "An unverified completion names no revisions and claims no verdict."
+    },
+    {
+      "file": "fixtures/events-observation-validation-status.json",
+      "valid": true
     }
   ]
 }

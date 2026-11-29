@@ -171,6 +171,34 @@ describe('Activity session and revision correlation through the turn (#513)', ()
     });
   });
 
+  it('reports revisions the completion could not read as unverified, never as agreement (Sol P1)', () => {
+    const events = page('events-observation-revision-unverified.json');
+    const completion = lines(events[3]!, events);
+    expect(completion.revision?.getAttribute('data-state')).toBe('unverified');
+    expect(completion.revision?.textContent).toBe('Repair revisions: Not verified: the completion-time revisions could not be read.');
+    cleanup();
+    const live = lines(events[1]!, events);
+    expect(live.revision?.getAttribute('data-state')).toBe('completion-unverified');
+    expect(live.revision?.textContent).toBe('Repair revisions: Recorded; not verified because the completion row could not read the completion-time revisions.');
+    expect(live.session?.textContent).toBe('Session: Matches the completion row.');
+  });
+
+  it('keeps the session on a page that begins at the attempt\'s validation status row (Sol P2)', () => {
+    const [status] = page('events-observation-validation-status.json');
+    const { session, revision } = lines(status!, [status!]);
+    expect(session?.textContent).toBe('Session: Recorded; not yet confirmed because the completion row for this turn is not loaded.');
+    expect(revision?.textContent).toBe('Repair revisions: Recorded; not yet confirmed because the completion row for this turn is not loaded.');
+    cleanup();
+    expect(lines(status!, [message, finished, status!]).session?.textContent).toBe('Session: Matches the completion row.');
+  });
+
+  it('keeps a conflict reported by a live row through its flagged completion (Sol P2)', () => {
+    const events = page('events-observation-session-conflict.json');
+    expect(lines(events[3]!, events).session?.textContent).toBe('Session: Mismatch: a second session was bound during this turn.');
+    cleanup();
+    expect(lines(events[1]!, events).session?.textContent).toBe('Session: Matches the completion row, but this turn is flagged as mismatched.');
+  });
+
   it('scopes the revisions line to repair revisions and points to the separately recorded revision digest (J3)', async () => {
     const runState = page('events-observation-poll.json')[0]!;
     const { session, revision } = lines(runState, [runState]);

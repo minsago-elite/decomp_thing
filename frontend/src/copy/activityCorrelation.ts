@@ -56,6 +56,8 @@ export const activityCorrelationCopy = {
       turnFlagged: 'Match the completion row, but this turn is flagged as mismatched.',
       turnFlaggedUnrecorded: 'Not recorded on this row; this turn is flagged as mismatched.',
       duplicateCompletion: 'Mismatch: this turn has more than one completion row, and they record different revisions.',
+      unverified: 'Not verified: the completion-time revisions could not be read.',
+      completionUnverified: 'Recorded; not verified because the completion row could not read the completion-time revisions.',
     },
     parts: {
       completion: { baseline: 'the canonical baseline', parent: 'the provisional parent', both: 'the canonical baseline and provisional parent' },

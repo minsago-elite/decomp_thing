@@ -3097,6 +3097,9 @@
             },
             "revisionCorrelationMismatch": {
               "type": "boolean"
+            },
+            "revisionCorrelationUnverified": {
+              "type": "boolean"
             }
           },
           "additionalProperties": false

@@ -569,6 +569,10 @@ def check_observation_correlation(event: dict) -> None:
         raise ValueError("a provisional parent revision requires its canonical baseline")
     if "revisionCorrelationMismatch" in fields and not (finished and "baselineRevisionIdSha256" in fields):
         raise ValueError("revision correlation is verified only by a completion row naming its revisions")
+    if "revisionCorrelationUnverified" in fields:
+        if not finished or fields["revisionCorrelationUnverified"] is not True or "revisionCorrelationMismatch" in fields \
+                or "baselineRevisionIdSha256" in fields:
+            raise ValueError("an unverified completion names no revisions and claims no verdict")
     if "sessionCorrelationMismatch" in fields and not finished:
         if fields["sessionCorrelationMismatch"] is not True or "sessionIdSha256" not in fields:
             raise ValueError("a live row reports only a conflicting bound session")
@@ -599,7 +603,11 @@ def check_page_correlation(items: list) -> None:
         if "sessionIdSha256" in fields and fields["sessionIdSha256"] != completion.get("sessionIdSha256"):
             if completion.get("sessionCorrelationMismatch") is not True:
                 raise ValueError("a row's bound session disagrees with an unflagged completion row")
+        if fields.get("sessionCorrelationMismatch") is True and completion.get("sessionCorrelationMismatch") is not True:
+            raise ValueError("a completion row cannot clear a session conflict its turn reported")
         revisions = [key for key in CORRELATION_KEYS[1:] if key in fields or key in completion]
+        if completion.get("revisionCorrelationUnverified") is True:
+            continue
         if "baselineRevisionIdSha256" in fields and any(fields.get(key) != completion.get(key) for key in revisions):
             if completion.get("revisionCorrelationMismatch") is not True:
                 raise ValueError("a row's revisions disagree with an unflagged completion row")

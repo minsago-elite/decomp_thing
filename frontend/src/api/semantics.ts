@@ -240,6 +240,8 @@ function checkObservationCorrelation(event: WebEventDocument): void {
   const finished = event.payload.observationKind === 'agent_finished';
   requireValue(fields.provisionalParentRevisionIdSha256 === undefined || fields.baselineRevisionIdSha256 !== undefined);
   requireValue(fields.revisionCorrelationMismatch === undefined || (finished && fields.baselineRevisionIdSha256 !== undefined));
+  requireValue(fields.revisionCorrelationUnverified === undefined || (finished && fields.revisionCorrelationUnverified
+    && fields.revisionCorrelationMismatch === undefined && fields.baselineRevisionIdSha256 === undefined));
   requireValue(fields.sessionCorrelationMismatch === undefined || finished
     || (fields.sessionCorrelationMismatch && fields.sessionIdSha256 !== undefined));
   const correlated = fields.sessionIdSha256 !== undefined || fields.baselineRevisionIdSha256 !== undefined;
@@ -263,6 +265,9 @@ function checkPageCorrelation(items: readonly WebEventDocument[]): void {
     if (fields.sessionIdSha256 !== undefined && fields.sessionIdSha256 !== completion.sessionIdSha256) {
       requireValue(completion.sessionCorrelationMismatch === true);
     }
+    // A completion row cannot clear a session conflict that its turn already reported.
+    if (fields.sessionCorrelationMismatch === true) requireValue(completion.sessionCorrelationMismatch === true);
+    if (completion.revisionCorrelationUnverified === true) continue;
     if (fields.baselineRevisionIdSha256 !== undefined && (fields.baselineRevisionIdSha256 !== completion.baselineRevisionIdSha256
       || fields.provisionalParentRevisionIdSha256 !== completion.provisionalParentRevisionIdSha256)) {
       requireValue(completion.revisionCorrelationMismatch === true);

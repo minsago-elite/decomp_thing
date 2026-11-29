@@ -102,6 +102,8 @@ function revisionStatus(correlation: RevisionCorrelation, scope: RevisionScope):
     case 'row-differs': return textMessage(copy.rowDiffers, { part: parts.row[correlation.part] });
     case 'turn-flagged': return correlation.recorded ? copy.turnFlagged : copy.turnFlaggedUnrecorded;
     case 'duplicate-completion': return copy.duplicateCompletion;
+    case 'unverified': return copy.unverified;
+    case 'completion-unverified': return copy.completionUnverified;
   }
 }
 
