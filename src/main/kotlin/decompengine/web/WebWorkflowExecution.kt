@@ -43,14 +43,17 @@ internal class WorkflowExecutionMeter(
         private var sum: ULong? = null
         private var overflow = false
 
-        @Synchronized fun add(delta: ULong) {
+        private var exact = true
+
+        @Synchronized fun add(delta: ULong, exactDelta: Boolean = true) {
+            if (!exactDelta) exact = false
             if (overflow) return
             val previous = sum ?: 0uL
             overflow = delta > ULong.MAX_VALUE - previous
             sum = if (overflow) null else previous + delta
         }
 
-        @Synchronized fun value(): ULong? = sum
+        @Synchronized fun value(): ULong? = if (exact) sum else null
         @Synchronized fun exceeds(limit: ULong): Boolean = overflow || (sum ?: 0uL) > limit
     }
 
@@ -76,8 +79,12 @@ internal class WorkflowExecutionMeter(
         fun observe(event: AgentExecutionEvent) {
             activity()
             if (event is AgentToolEvent) synchronized(this) {
-                // A bounded identity set; beyond it each event is counted, which can only over-count.
-                if (identities.size >= 100_000 || identities.add(event.toolCallId)) count(1)
+                if (identities.size < 100_000) {
+                    if (identities.add(event.toolCallId)) count(1)
+                } else if (event.toolCallId !in identities) {
+                    // Count each untracked event toward the limit. Its identity cannot be retained for later updates.
+                    count(1, exactDelta = false)
+                }
             }
         }
 
@@ -90,9 +97,9 @@ internal class WorkflowExecutionMeter(
             usage.cachedInputTokens?.let { cachedInputTokens.add(it.toULong()) }
         }
 
-        private fun count(calls: Long) {
+        private fun count(calls: Long, exactDelta: Boolean = true) {
             counted += calls
-            toolCalls.add(calls.toULong())
+            toolCalls.add(calls.toULong(), exactDelta)
         }
     }
 

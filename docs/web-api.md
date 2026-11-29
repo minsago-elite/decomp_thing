@@ -455,8 +455,11 @@ runtime there, so the selected revision's evidence is never modified.
 Every adapter runs its body on an owned child thread and enforces the attempt's
 recorded limits: wall-clock time, idle time (no new output or agent progress),
 the byte total of the attempt's own report directory and, where metered, agent
-tool calls (identities are distinct within each agent invocation and summed across
-invocations; a returned receipt reporting more calls raises the count). Limits are
+tool calls. The meter sums distinct tool IDs across invocations. A returned
+receipt reporting more calls raises the count for its invocation. Each invocation
+tracks up to 100,000 distinct IDs. If another ID arrives, the attempt reports
+tool usage as unknown. Subsequent events for untracked IDs count toward the
+enforced limit, and updates for tracked IDs still count only once. Limits are
 checked again when a body finishes between samples. A breach or cancellation
 interrupts the child, and the adapter does not return while that child thread is
 alive. Exploration's angr and strings helpers still have an ownership gap: a

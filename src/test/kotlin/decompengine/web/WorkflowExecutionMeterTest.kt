@@ -7,9 +7,34 @@ import java.time.Instant
 import java.time.ZoneOffset
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import kotlin.test.assertNull
 
 class WorkflowExecutionMeterTest {
+    @Test fun repeatedToolUpdatesAtTheIdentityCapPreserveExactUsageUntilAnUntrackedIdArrives() {
+        val meter = WorkflowExecutionMeter(Path.of("reports"), true)
+        val invocation = meter.invocation()
+        fun observe(id: Int) {
+            invocation.observe(AgentToolEvent(id.toLong(), "tool-$id", "inert", AgentToolStatus.SUCCEEDED))
+        }
+        repeat(100_000, ::observe)
+        observe(0)
+        assertEquals(100_000uL, meter.usage(1).toolCalls)
+        assertFalse(meter.exceedsToolLimit(100_000uL))
+
+        observe(100_000)
+        observe(0)
+        val usage = meter.usage(2)
+        assertNull(usage.toolCalls)
+        assertEquals(listOf("wallClockMs"), usage.localMeasurement!!.fields)
+        assertTrue(meter.exceedsToolLimit(100_000uL))
+        assertFalse(meter.exceedsToolLimit(100_001uL))
+        observe(100_000)
+        assertTrue(meter.exceedsToolLimit(100_001uL))
+        assertNull(meter.usage(3).toolCalls)
+    }
+
     @Test fun measurementCarriesOnlyApplicableLocalFields() {
         val time = Instant.parse("2026-09-05T00:00:02Z")
         val meter = WorkflowExecutionMeter(Path.of("reports"), true, clock = Clock.fixed(time, ZoneOffset.UTC))
