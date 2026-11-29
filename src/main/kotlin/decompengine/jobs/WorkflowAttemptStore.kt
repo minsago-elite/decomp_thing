@@ -234,7 +234,8 @@ sealed interface WorkflowJobInspection {
 data class WorkflowMutation(val snapshot: WorkflowJobSnapshot, val attempt: WorkflowAttempt)
 /** Current attempt is for owned-task coordination; receipt describes the original request response. */
 internal data class WorkflowPinRequestResult(val attempt: WorkflowAttempt, val receipt: WorkflowPinAuditEntry, val replayed: Boolean)
-class WorkflowStoreException(val code: String, message: String, val outcomeUnknown: Boolean = false, cause: Throwable? = null) : RuntimeException(message, cause)
+open class WorkflowStoreException(val code: String, message: String, val outcomeUnknown: Boolean = false, cause: Throwable? = null) : RuntimeException(message, cause)
+internal class InadmissibleJobDirectoryException : WorkflowStoreException("INVALID_STORAGE_ENTRY", "The job storage entry is not a directory.")
 
 internal enum class WorkflowStoreFaultPoint { AFTER_TEMP_WRITE, AFTER_TEMP_FSYNC, BEFORE_RENAME, AFTER_RENAME, AFTER_DIRECTORY_FSYNC }
 internal fun interface WorkflowStoreFaultInjector { fun hit(point: WorkflowStoreFaultPoint) }
@@ -813,7 +814,7 @@ class WorkflowAttemptStore private constructor(
     private fun requireJobDirectory(directory: Path) {
         val attributes = recordAttributes(directory)
         if (attributes != null) {
-            if (!attributes.isDirectory) fail("INVALID_STORAGE_ENTRY", "The job storage entry is not a directory.")
+            if (!attributes.isDirectory) throw InadmissibleJobDirectoryException()
             return
         }
         // ENOENT on the full path could also mean that the configured storage root disappeared.

@@ -77,24 +77,28 @@ internal class WebSourceCatalogEvidence(
                 val selected = resolveRevisionSourceFile(snapshot, fileId)
                 val profile = profiles.getValue(manifest.profileId to manifest.profileSha256)
                 val files = WebRecordedModuleProvenance.evidenceFiles(profile, manifest, selected)
-                val recorded = try { files?.let { declarations ->
-                    fun read(entry: GeneratedFileEvidence): StableRegularFile {
+                val recorded = files?.let { declarations ->
+                    fun read(entry: GeneratedFileEvidence): StableRegularFile? {
                         val path = "reports/runs/${reference.runId}/source-tree/${entry.path}"
-                        val record = readArtifact(reference.jobId, path, WebRecordedModuleProvenance.MAXIMUM_BYTES.toLong())
-                        if (record.bytes.size > WebRecordedModuleProvenance.MAXIMUM_BYTES) {
-                            throw RepairBudgetExceededException("Optional generation record exceeds its metadata byte limit.")
+                        val record = try {
+                            readArtifact(reference.jobId, path, WebRecordedModuleProvenance.MAXIMUM_BYTES.toLong())
+                        } catch (_: decompengine.repair.PostAdmissionGrowthException) {
+                            revisionSourceChanged()
+                        } catch (_: RepairBudgetExceededException) {
+                            return null
                         }
+                        if (record.bytes.size > WebRecordedModuleProvenance.MAXIMUM_BYTES) return null
                         val detached = record.copy(bytes = record.bytes.copyOf())
                         if (detached.sha256 != entry.sha256 || WebExplorationArtifact.sha256(detached.bytes) != entry.sha256) revisionSourceChanged()
                         return detached
                     }
-                    val plan = read(declarations.plan)
-                    val generation = read(declarations.generation)
+                    val plan = read(declarations.plan) ?: return@let null
+                    val generation = read(declarations.generation) ?: return@let null
                     val result = WebRecordedModuleProvenance.project(profile, manifest, selected, plan.bytes, generation.bytes)
-                    requireSame(plan, revalidateSource { read(declarations.plan) })
-                    requireSame(generation, revalidateSource { read(declarations.generation) })
+                    requireSame(plan, revalidateSource { read(declarations.plan) } ?: return@let null)
+                    requireSame(generation, revalidateSource { read(declarations.generation) } ?: return@let null)
                     result
-                } } catch (_: RepairBudgetExceededException) { null }
+                }
                 WebRevisionFileMetadataSnapshot(snapshot, recorded)
             }
         }

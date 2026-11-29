@@ -2847,9 +2847,32 @@ class UploadServerTest {
             val moved = dataDir.resolve("moved-job")
             Files.move(original, moved)
             Files.createSymbolicLink(original, moved)
-            assertRejectedWithoutMarker(request(server, "GET", "/jobs/$jobId/source/source.c"))
-            assertRejectedWithoutMarker(request(server, "GET", "/jobs/$jobId/artifacts/reports/source-tree/source.c"))
-            assertRejectedWithoutMarker(request(server, "GET", "/jobs/$jobId"))
+            for (path in listOf("/jobs/$jobId/source/source.c", "/jobs/$jobId/artifacts/reports/source-tree/source.c", "/jobs/$jobId")) {
+                val response = request(server, "GET", path)
+                assertEquals(404, response.status, path)
+                val body = response.body.decodeToString()
+                assertTrue(body.contains("JOB_NOT_FOUND"), path)
+                assertFalse(body.contains("outside-boundary-marker"), path)
+                assertFalse(body.contains(dataDir.toString()), path)
+            }
+        }
+    }
+
+    @Test
+    fun `legacy job lookup remains unavailable when the storage root cannot be searched`() {
+        withServer { server, dataDir ->
+            val jobId = uploadedJobId(server)
+            val permissions = Files.getPosixFilePermissions(dataDir)
+            try {
+                Files.setPosixFilePermissions(dataDir, emptySet())
+                org.junit.jupiter.api.Assumptions.assumeFalse(Files.isExecutable(dataDir), "process can search mode-000 directories")
+                val response = request(server, "GET", "/jobs/$jobId")
+                assertEquals(503, response.status)
+                assertFalse(response.body.decodeToString().contains(dataDir.toString()))
+            } finally {
+                Files.setPosixFilePermissions(dataDir, permissions)
+            }
+            assertEquals(200, request(server, "GET", "/jobs/$jobId").status)
         }
     }
 

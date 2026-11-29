@@ -315,6 +315,7 @@ class WebJobService(
     private val sourceProfiles: List<decompengine.project.ReconstructionProfile> = defaultWebSourceProfiles(),
     retentionHolds: List<JobRetentionHold> = emptyList(),
     private val listingRefusalDiagnosticOutput: (String) -> Unit = {},
+    private val legacyJobLookup: Boolean = false,
 ) : AutoCloseable {
     private data class Registration(val adapter: DurableWebWorkflowAdapter, val limits: decompengine.jobs.WorkflowExecutionLimits,
         val harnessCapabilityId: String?) {
@@ -701,10 +702,13 @@ class WebJobService(
             "Workflow publication failed. Stop the service and reopen storage to reconcile before admitting more work.")
     }
 
+    private fun jobLookupCode(failure: WorkflowStoreException): String =
+        if (legacyJobLookup && failure is decompengine.jobs.InadmissibleJobDirectoryException) "JOB_NOT_FOUND" else failure.code
+
     private fun inspectStoredJob(owner: WorkflowAttemptStore, jobId: String): WorkflowJobInspection {
         if (!jobId.matches(Regex("[0-9a-f]{32}"))) throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
         val result = try { owner.inspect(jobId) } catch (failure: WorkflowStoreException) {
-            if (failure.code == "JOB_NOT_FOUND") throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
+            if (jobLookupCode(failure) == "JOB_NOT_FOUND") throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
             if (failure.code == "INVALID_STORAGE_ENTRY") return WorkflowJobInspection.Unavailable(jobId, publicWorkflowDiagnostic(failure.code))
             throw failure
         }
@@ -1034,7 +1038,7 @@ class WebJobService(
                 onEpochRefusal = { boundary = WebListingRefusalBoundary.WORKFLOW_EPOCH }, present = ::present)
         } catch (failure: WorkflowStoreException) {
             recordWebListingRefusal(boundary, listingRefusalDiagnosticOutput)
-            WebJobInspection.Unavailable(publicWebDiagnostic(jobId, failure.code))
+            WebJobInspection.Unavailable(publicWebDiagnostic(jobId, if (read == null) jobLookupCode(failure) else failure.code))
         } catch (_: Exception) {
             recordWebListingRefusal(boundary, listingRefusalDiagnosticOutput)
             WebJobInspection.Unavailable(publicWebDiagnostic(jobId, "JOB_RECORD_UNAVAILABLE"))
