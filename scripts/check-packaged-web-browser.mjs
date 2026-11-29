@@ -7,7 +7,7 @@ import { createServer as createHttpServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { qualifyUpload, qualifyUploadFailures, qualifyMeasuredUpload } from './packaged-browser-upload.mjs';
-import { seedScale, qualifyScale, dashboardFiltersWithSnapshot } from './packaged-browser-scale.mjs';
+import { seedScale, qualifyScale, dashboardFiltersWithSnapshot, evaluateBudgetGate, evaluateApiRequestBudgetGate } from './packaged-browser-scale.mjs';
 import { seedStructure, qualifyStructure, structureFailureEvidence } from './packaged-browser-structure.mjs';
 import { qualifyStructureBudgets, qualifyStructureColdSample, qualifyStructureRecordDownloads, structureColdSampleFailure } from './packaged-browser-structure.mjs';
 import { structureServerTimingSummary, structureProfile, verifyStructureQualificationSource, verifyStructureSourceRevision, verifyStructureBrowser } from './packaged-browser-structure-cold.mjs';
@@ -21,6 +21,7 @@ import { seedLegacy, qualifyLegacy } from './packaged-browser-legacy.mjs';
 import { qualifyRestart, assertGracefulShutdown, publishReport } from './packaged-browser-restart.mjs';
 import { qualifyUpgrade, qualifyUpgradeCache } from './packaged-browser-upgrade.mjs';
 import { qualifyAudit, assertAudit, auditFixtures, chromiumSupplementalInteractionContexts, compactJobFilterAuditEvidence, connectionNoticeNames } from './packaged-browser-audit.mjs';
+import { assertAuthenticatedMutations, qualifyGitScale, seedGitScale } from './packaged-browser-git-scale.mjs';
 import { TargetLifecycle } from './packaged-browser-target-lifecycle.mjs';
 import { PackagedBrowserCdpDiagnostics } from './packaged-browser-cdp-diagnostics.mjs';
 import { createServerPhaseCollector, serverPhaseReport } from './packaged-browser-log-server-phases.mjs';
@@ -33,7 +34,7 @@ const { values } = parseArgs({ options: {
   archive: { type: 'string' },
   'previous-archive': { type: 'string' },
   mode: { type: 'string', default: 'public' },
-  profile: { type: 'string', default: 'reference' },
+  profile: { type: 'string' },
   'work-parent': { type: 'string', default: join(repo, 'build') },
   'browser-temp-parent': { type: 'string', default: repo },
   'keep-workdir': { type: 'boolean', default: false },
@@ -45,9 +46,11 @@ const { values } = parseArgs({ options: {
   help: { type: 'boolean', default: false },
 } });
 if (values.help) {
-  console.log('Usage: node scripts/check-packaged-web-browser.mjs --archive /absolute/distribution.zip --chrome /absolute/chrome --java-home /absolute/jdk [--mode public|session|upload|metadata|history|restart|logs|sources|scale|structure|structure-cold|live|proxy|upgrade|legacy|audit] [--structure-profile loopback|constrained] [--profile reference|constrained] [--previous-archive /absolute/previous.zip] [--work-parent /absolute/scratch] [--browser-temp-parent /absolute/short-owned-directory] [--keep-workdir] [--python /absolute/python3] [--no-sandbox]');
+  console.log('Usage: node scripts/check-packaged-web-browser.mjs --archive /absolute/distribution.zip --chrome /absolute/chrome --java-home /absolute/jdk [--mode public|session|upload|metadata|history|restart|logs|sources|scale|git-scale|structure|structure-cold|live|proxy|upgrade|legacy|audit] [--structure-profile loopback|constrained] [--profile loopback|constrained (scale) | reference|constrained (audit)] [--previous-archive /absolute/previous.zip] [--work-parent /absolute/scratch] [--browser-temp-parent /absolute/short-owned-directory] [--keep-workdir] [--python /absolute/python3] [--no-sandbox]');
+  console.log('profile scale: loopback (default) enforces D0 loopback budgets; constrained enforces the constrained-profile budgets.');
   console.log('restart: seeded history on one JVM, graceful SIGTERM-only restart on the same installation/data/port, fresh bootstrap and serverInstanceId, then two tabs with a progress-pin stale If-Match 412. No live worker, no restart-while-running, one Chromium only.');
-  console.log('public: packaged home/Runtime/recovery; session: public plus local session journey; upload: session plus inert upload and lost-response retry; history: session plus preseeded inert multi-page attempts; sources: session plus two preseeded retained candidates browsed, previewed, highlighted and compared by keyboard; scale: session plus 10,000 persisted jobs and keyboard pagination; structure: session plus a 100,000-function recorded revision, or with --structure-profile the #536 budgeted journey; structure-cold: one fresh-JVM/browser first-inventory sample (default profile loopback); proxy: real Vite HMR and session journey against packaged JVM; upgrade: previous JVM to current JVM on one origin with an old tab.');
+  console.log('public: packaged home/Runtime/recovery; session: public plus local session journey; upload: session plus inert upload and lost-response retry; history: session plus preseeded inert multi-page attempts; sources: session plus two preseeded retained candidates browsed, previewed, highlighted and compared by keyboard; scale: exactly D0 persisted jobs, full keyboard pagination, 20 fresh-process cold loads and enforced loopback or constrained-profile budgets; structure: session plus a 100,000-function recorded revision, or with --structure-profile the #536 budgeted journey; structure-cold: one fresh-JVM/browser first-inventory sample (default profile loopback); proxy: real Vite HMR and session journey against packaged JVM; upgrade: previous JVM to current JVM on one origin with an old tab.');
+  console.log('git-scale: session plus a generated 10,000-commit import, real inert upload and authenticated Git API pagination/diff bounds. It does not qualify the separate unmerged Git SPA focus surface.');
   console.log('legacy: inert legacy HTML/polling with explicit test-owned state edits; no workflow execution.');
   console.log('audit: every route at 1440x900, 390x844, 320px and 200%/400% zoom in light/dark themes with contract-fixture API reads fulfilled in DevTools; measures reflow, text/focus contrast, target size, reduced motion, every packaged asset under CSP, navigation timing budgets, 50 job-filter submissions, and 50 alternating source-file metadata/preview actions (100ms local feedback / 500ms first data).');
   console.log('profile reference preserves browser defaults and enforces the documented navigation budgets; profile constrained applies 4x CPU throttling, 10 Mbit/s download, 2 Mbit/s upload and 100 ms latency to audit targets, records timings without applying those budgets, and does not establish a new threshold.');
@@ -58,22 +61,85 @@ if (values.help) {
   console.log('Reports/screenshots stay in build/. Owned extraction/profile/socket directories are removed after confirmed shutdown unless --keep-workdir is set. Proxy requires npm ci --ignore-scripts under the pinned Node beforehand.');
   process.exit(0);
 }
+assert.ok(['public', 'session', 'upload', 'metadata', 'history', 'restart', 'logs', 'sources', 'scale', 'git-scale', 'structure', 'structure-cold', 'live', 'proxy', 'upgrade', 'legacy', 'audit'].includes(values.mode), '--mode must be public, session, upload, metadata, history, restart, logs, sources, scale, git-scale, structure, structure-cold, live, proxy, upgrade, legacy or audit');
+const profileChoices = { scale: ['loopback', 'constrained'], audit: ['reference', 'constrained'] };
+if (values.mode in profileChoices) {
+  values.profile ??= profileChoices[values.mode][0];
+  assert.ok(profileChoices[values.mode].includes(values.profile), `--profile for --mode ${values.mode} must be ${profileChoices[values.mode].join(' or ')}`);
+} else assert.equal(values.profile, undefined, '--profile is only supported with --mode scale or audit');
 const nodeVersion = process.versions.node;
 const expectedNode = readFileSync(join(repo, '.node-version'), 'utf8').trim();
 assert.equal(nodeVersion, expectedNode, `Use the pinned test-driver Node ${expectedNode}`);
+function gitText(args, maxBuffer = 1024 * 1024) {
+  return execFileSync('git', args, { cwd: repo, encoding: 'utf8', maxBuffer }).trim();
+}
+function identifyQualificationSource() {
+  const checkedOutCommit = gitText(['rev-parse', 'HEAD']);
+  const driverCommit = process.env.GITHUB_SHA ?? checkedOutCommit;
+  assert.equal(driverCommit, checkedOutCommit, 'GITHUB_SHA must identify the checked-out qualification source');
+  const treeSha = gitText(['rev-parse', `${driverCommit}^{tree}`]);
+  const status = gitText(['status', '--porcelain=v1', '--untracked-files=all']);
+  assert.equal(status, '', 'the checkout must be clean before packaged qualification');
+
+  const entries = execFileSync('git', ['ls-tree', '-r', '-z', '--full-tree', driverCommit], {
+    cwd: repo,
+    encoding: 'buffer',
+    maxBuffer: 32 * 1024 * 1024,
+  }).toString('utf8').split('\0').filter(Boolean).map((entry) => {
+    const tab = entry.indexOf('\t');
+    assert.ok(tab > 0, 'Git returned a malformed qualification source tree entry');
+    const [mode, type, blob] = entry.slice(0, tab).split(' ');
+    return { mode, type, blob, path: entry.slice(tab + 1) };
+  }).filter((entry) => entry.type === 'blob' || entry.type === 'commit');
+  assert.ok(entries.length > 0, 'the checked-out source tree has no tracked files');
+  const sortedEntries = entries.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  const trackedManifest = sortedEntries
+    .map(({ mode, type, blob, path }) => `${mode} ${type} ${blob} ${path}\n`)
+    .join('');
+  const qualificationScripts = sortedEntries.filter((entry) => entry.path.startsWith('scripts/'));
+  assert.ok(qualificationScripts.length > 0, 'the checked-out source tree has no tracked qualification scripts');
+  const scriptManifest = qualificationScripts
+    .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
+    .map(({ mode, type, blob, path }) => `${mode} ${type} ${blob} ${path}\n`)
+    .join('');
+
+  let pullRequest = null;
+  const eventPath = process.env.GITHUB_EVENT_PATH;
+  if (eventPath) {
+    const event = JSON.parse(readFileSync(eventPath, 'utf8'));
+    if (event.pull_request) {
+      const baseSha = event.pull_request.base?.sha;
+      const headSha = event.pull_request.head?.sha;
+      assert.match(baseSha ?? '', /^[0-9a-f]{40}$/i, 'pull request event must declare its base commit');
+      assert.match(headSha ?? '', /^[0-9a-f]{40}$/i, 'pull request event must declare its head commit');
+      const commit = gitText(['cat-file', '-p', driverCommit]);
+      const parents = commit.split('\n').filter((line) => line.startsWith('parent ')).map((line) => line.slice(7));
+      const isHeadCheckout = driverCommit === headSha;
+      const isMergeCandidate = parents.length === 2 && parents.includes(baseSha) && parents.includes(headSha);
+      assert.ok(isHeadCheckout || isMergeCandidate,
+        'checked-out qualification commit must be the requested PR head or its two-parent merge candidate');
+      pullRequest = { baseSha, headSha, relation: isHeadCheckout ? 'pull-request-head' : 'pull-request-merge-candidate' };
+    }
+  }
+  return {
+    driverCommit,
+    treeSha,
+    trackedTree: { count: sortedEntries.length, manifestSha256: createHash('sha256').update(trackedManifest).digest('hex'), clean: true },
+    qualificationScripts: { count: qualificationScripts.length, manifestSha256: createHash('sha256').update(scriptManifest).digest('hex') },
+    pullRequest,
+  };
+}
+const qualificationSource = identifyQualificationSource();
 for (const option of ['archive', 'chrome', 'java-home', 'python']) {
   assert.ok(values[option] && isAbsolute(values[option]), `--${option} must name an absolute existing path; see --help`);
   await fs.access(values[option]);
 }
-assert.ok(['public', 'session', 'upload', 'metadata', 'history', 'restart', 'logs', 'sources', 'scale', 'structure', 'structure-cold', 'live', 'proxy', 'upgrade', 'legacy', 'audit'].includes(values.mode), '--mode must be public, session, upload, metadata, history, restart, logs, sources, scale, structure, structure-cold, live, proxy, upgrade, legacy or audit');
 // Without a profile, --mode structure runs the ordinary journey; a profile selects the #536 budgeted journey.
 assert.ok(values['structure-profile'] === undefined || ['structure', 'structure-cold'].includes(values.mode),
   '--structure-profile is only supported with --mode structure or structure-cold');
 const structureBudgetProfile = values.mode === 'structure-cold' ? values['structure-profile'] ?? 'loopback' : values['structure-profile'];
 if (structureBudgetProfile !== undefined) structureProfile(structureBudgetProfile);
 const structureQualification = structureBudgetProfile !== undefined;
-assert.ok(['reference', 'constrained'].includes(values.profile), '--profile must be reference or constrained');
-assert.ok(values.mode === 'audit' || values.profile === 'reference', '--profile constrained is only supported with --mode audit');
 if (values.mode === 'upgrade') {
   assert.ok(values['previous-archive'] && isAbsolute(values['previous-archive']), 'upgrade requires --previous-archive as an absolute existing ZIP path');
   await fs.access(values['previous-archive']);
@@ -124,15 +190,11 @@ let applicationError = '';
 let applicationOutput = '';
 let browserError = '';
 let viteError = '';
-let driverCommit = process.env.PACKAGED_WEB_SOURCE_COMMIT ?? process.env.GITHUB_SHA ?? null;
 const driverPullRequestHeadCommit = process.env.PACKAGED_WEB_SOURCE_HEAD_SHA || null;
 const driverPullRequestBaseCommit = process.env.PACKAGED_WEB_SOURCE_BASE_SHA || null;
-if (!driverCommit) {
-  try { driverCommit = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim(); }
-  catch { /* The report records unavailable provenance; structure qualification fails closed below. */ }
-}
-const report = { status: 'running', mode: values.mode, testDirectory: root, browserProfileDirectory: profile, startedAt: new Date().toISOString(), driverNode: nodeVersion,
-  driverCommit, driverPullRequestHeadCommit, driverPullRequestBaseCommit,
+const report = { status: 'running', mode: values.mode, ...(values.profile ? { profile: values.profile } : {}), testDirectory: root, browserProfileDirectory: profile, startedAt: new Date().toISOString(), driverNode: nodeVersion,
+  driverCommit: qualificationSource.driverCommit, driverPullRequestHeadCommit, driverPullRequestBaseCommit,
+  sourceIdentity: qualificationSource,
   tools: { node: process.execPath, chrome: chromeBinary, javaHome, python: values.python }, requests: {} };
 const launchErrors = new WeakMap();
 console.log(`Evidence directory: ${root}`);
@@ -481,7 +543,11 @@ async function prepareArchive(archivePath) {
   const working = join(work, 'unrelated working directory');
   await fs.mkdir(bins);
   await fs.mkdir(working);
-  for (const name of ['uname', 'ls', 'xargs', 'sed', 'tr']) {
+  // Git scale is the one packaged mode that exercises the server's real Git
+  // import capability. Keep it unavailable to every other mode, but expose
+  // the host executable through the same owned, Node-free launcher PATH.
+  const launcherTools = ['uname', 'ls', 'xargs', 'sed', 'tr', ...(values.mode === 'git-scale' ? ['git'] : [])];
+  for (const name of launcherTools) {
     const executable = execFileSync('/bin/sh', ['-c', `command -v ${name}`], { encoding: 'utf8' }).trim();
     await fs.symlink(executable, join(bins, name));
   }
@@ -517,13 +583,14 @@ function recordInstallation(installation) {
   });
 }
 
-async function launchApplication(installation, port = '0', frontendOrigin) {
+async function launchApplication(installation, port = '0', frontendOrigin, gitImportRoot) {
   applicationOutput = '';
   applicationError = '';
   const phases = values.mode === 'logs' ? createServerPhaseCollector() : null;
   applicationPhases = phases;
   application = startOwned(join(installation.app, 'bin/llm_bin_patch'), ['web', '--ui', values.mode === 'legacy' ? 'legacy' : 'spa', '--host', '127.0.0.1', '--port', port,
-    '--base-path', values.mode === 'legacy' ? '/' : '/nested/', '--data-dir', installation.data, ...(frontendOrigin ? ['--dev-frontend-origin', frontendOrigin] : [])], {
+    '--base-path', values.mode === 'legacy' ? '/' : '/nested/', '--data-dir', installation.data,
+    ...(frontendOrigin ? ['--dev-frontend-origin', frontendOrigin] : []), ...(gitImportRoot ? ['--git-import-root', gitImportRoot] : [])], {
     cwd: installation.working, env: installation.environment, stdio: ['ignore', 'pipe', 'pipe'],
   });
   application.stdout.on('data', (chunk) => { applicationOutput = (applicationOutput + chunk).slice(-1048576); });
@@ -536,6 +603,75 @@ async function launchApplication(installation, port = '0', frontendOrigin) {
   return origin;
 }
 
+async function restartScaleApplication(installation, { forceScan = false } = {}) {
+  await stop(application);
+  const startupStarted = performance.now();
+  const inheritedJavaOptions = installation.environment.JAVA_TOOL_OPTIONS ?? '';
+  assert.doesNotMatch(inheritedJavaOptions,
+    /-Ddecomp\.web\.(?:dashboardSeedDisabled|diagnosticJobCollectionDeadlineMillis)(?:=|\s|$)/,
+    'Packaged installation must not inherit the forced-scan diagnostic configuration');
+  const diagnosticDeadlineMillis = 1;
+  const environment = forceScan ? { ...installation.environment, JAVA_TOOL_OPTIONS:
+    [inheritedJavaOptions, '-Ddecomp.web.dashboardSeedDisabled=true',
+      `-Ddecomp.web.diagnosticJobCollectionDeadlineMillis=${diagnosticDeadlineMillis}`].filter(Boolean).join(' ') } : installation.environment;
+  const freshOrigin = await launchApplication({ ...installation, environment }, '0');
+  if (forceScan) {
+    await waitFor(() => applicationError.includes(`Web diagnostic job collection deadline: ${diagnosticDeadlineMillis} ms (default 5000 ms, dashboard seed disabled)`),
+      'effective forced-scan deadline diagnostic', 5000);
+  }
+  const bootstrapUrl = await waitFor(() => applicationOutput.split(/\s+/)
+    .find((part) => part.startsWith(freshOrigin + '/nested/#bootstrap=')), 'fresh-process local bootstrap handoff');
+  const token = new URL(bootstrapUrl).hash.slice('#bootstrap='.length);
+  assert.ok(token, 'Fresh packaged process did not issue a bootstrap token');
+  sensitiveValues.push(token);
+  const response = await fetch(freshOrigin + '/nested/api/v1/session', {
+    method: 'POST',
+    headers: { Origin: freshOrigin, Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token }),
+  });
+  assert.equal(response.status, 200, 'Fresh-process benchmark session exchange failed');
+  const cookieHeader = response.headers.getSetCookie?.().find((value) => value.startsWith('decomp_session_'));
+  assert.ok(cookieHeader, 'Fresh-process session response did not set its HttpOnly cookie');
+  const cookiePair = cookieHeader.split(';', 1)[0];
+  const separator = cookiePair.indexOf('=');
+  assert.ok(separator > 0, 'Fresh-process session cookie is malformed');
+  const sessionCookie = { name: cookiePair.slice(0, separator), value: cookiePair.slice(separator + 1),
+    path: '/nested/', secure: false, httpOnly: true, sameSite: 'Strict' };
+  sensitiveValues.push(sessionCookie.value);
+  assert.ok(sessionCookie.value, 'Fresh-process session cookie is empty');
+  let deadlineConfiguration;
+  if (forceScan) {
+    const expected = new RegExp(`^Web diagnostic job collection deadline: ${diagnosticDeadlineMillis} ms \\(default 5000 ms, dashboard seed disabled\\)$`, 'm');
+    assert.match(applicationError, expected, 'Forced-scan process must report its effective diagnostic deadline configuration');
+    deadlineConfiguration = { diagnostic: true, dashboardSeedDisabled: true,
+      requestedMillis: diagnosticDeadlineMillis, effectiveMillis: diagnosticDeadlineMillis, productionDefaultMillis: 5000 };
+  } else {
+    deadlineConfiguration = { diagnostic: false, dashboardSeedDisabled: false,
+      requestedMillis: null, effectiveMillis: 5000, productionDefaultMillis: 5000,
+      verifiedBy: 'no diagnostic JVM properties inherited; WebJobCollectionDeadline default' };
+  }
+  const observationPrefix = 'Web job-library startup observation: ';
+  const observationLines = applicationError.split(/\r?\n/).filter((line) => line.startsWith(observationPrefix));
+  assert.equal(observationLines.length, 1, 'Fresh scale process must emit exactly one successful startup-seed observation');
+  const seedDiagnostic = observationLines[0].slice(observationPrefix.length);
+  let startupObservation;
+  try { startupObservation = JSON.parse(seedDiagnostic); }
+  catch (error) { throw new Error('Fresh scale process emitted malformed startup-seed observation JSON', { cause: error }); }
+  assert.deepEqual(Object.keys(startupObservation).sort(),
+    ['initializationMs', 'schemaVersion', 'seedBytes', 'seedRows', 'seedStatus'].sort(),
+    'Startup-seed observation must use the bounded version 1 schema');
+  assert.equal(startupObservation.schemaVersion, 1, 'Unsupported startup-seed observation schema');
+  assert.ok(['seeded', 'disabled', 'ineligible', 'no-data'].includes(startupObservation.seedStatus),
+    'Startup-seed observation has an unknown state');
+  for (const field of ['seedRows', 'seedBytes', 'initializationMs']) {
+    assert.ok(Number.isSafeInteger(startupObservation[field]) && startupObservation[field] >= 0,
+      `Startup-seed observation ${field} must be a nonnegative safe integer`);
+  }
+  return { serverPid: application.pid, processId: `${application.pid}:${freshOrigin}`, browserOrigin: freshOrigin,
+    sessionCookie, startupMs: Math.round(performance.now() - startupStarted), seedDiagnostic, startupObservation,
+    forceScan, deadlineConfiguration };
+}
+
 async function removeOwnedWork() {
   if (!work) return;
   if (await fs.stat(join(work, '.packaged-browser-owned')).then(() => true, () => false)) {
@@ -546,7 +682,7 @@ async function removeOwnedWork() {
 
 try {
   if (structureQualification) {
-    report.sourceIdentity = await verifyStructureQualificationSource(repo, report.driverCommit);
+    report.sourceIdentity = { ...qualificationSource, ...await verifyStructureQualificationSource(repo, report.driverCommit) };
     report.sourceIdentity.revisionBinding = await verifyStructureSourceRevision(repo, report.driverCommit);
     report.browserIdentity = await verifyStructureBrowser({ repoRoot: repo, chromePath: chromeBinary });
     const browserLockSource = report.sourceIdentity.files.find(file => file.path === 'scripts/web-test-browser.json');
@@ -566,6 +702,7 @@ try {
   const sourcesFixture = values.mode === 'sources' ? await seedSources(data) : null;
   const restartFixture = values.mode === 'restart' ? await seedHistory(data) : null;
   const scaleFixture = values.mode === 'scale' ? await seedScale(data) : null;
+  const gitScaleFixture = values.mode === 'git-scale' ? await seedGitScale({ repo, root }) : null;
   // #536: the seed publishes the candidate's structure projection with the packaged encoder before launch.
   const structureFixture = values.mode === 'structure' || values.mode === 'structure-cold' ? await seedStructure(data, {
     launcher: join(installation.app, 'bin/llm_bin_patch'), cwd: installation.working, env: installation.environment }) : null;
@@ -587,7 +724,7 @@ try {
     await new Promise((resolve, reject) => reservation.close((error) => error ? reject(error) : resolve()));
     browserOrigin = `http://127.0.0.1:${developmentPort}`;
   }
-  const origin = await launchApplication(installation, '0', values.mode === 'proxy' ? browserOrigin : undefined);
+  const origin = await launchApplication(installation, '0', values.mode === 'proxy' ? browserOrigin : undefined, gitScaleFixture?.importRoot);
   report.origin = origin;
   browserOrigin ??= origin;
   const observeNativeVisibility = values.mode === 'restart';
@@ -963,7 +1100,7 @@ try {
     report.requests = {};
   }
 
-  if (values.mode === 'session' || values.mode === 'upload' || values.mode === 'metadata' || values.mode === 'history' || values.mode === 'logs' || values.mode === 'sources' || values.mode === 'scale' || values.mode === 'structure' || values.mode === 'structure-cold' || values.mode === 'live' || values.mode === 'proxy') {
+  if (values.mode === 'session' || values.mode === 'upload' || values.mode === 'metadata' || values.mode === 'history' || values.mode === 'logs' || values.mode === 'sources' || values.mode === 'scale' || values.mode === 'git-scale' || values.mode === 'structure' || values.mode === 'structure-cold' || values.mode === 'live' || values.mode === 'proxy') {
     const bootstrapUrl = await waitFor(() => applicationOutput.split(/\s+/).find((part) => part.startsWith(browserOrigin + '/nested/#bootstrap=')), 'local bootstrap handoff');
     const token = new URL(bootstrapUrl).hash.slice('#bootstrap='.length);
     sensitiveValues.push(token);
@@ -1137,7 +1274,6 @@ try {
     report.attemptHistory = { navigation: true, directReload: true, missingExplained: true, mutationRequests: 0 };
 
     if (logFixture) report.logs = await qualifyLogs({ fixture: logFixture, makeTarget, cdp, evaluate, ready, waitFor, browserOrigin });
-    if (scaleFixture) report.scale = await qualifyScale({ fixture: scaleFixture, makeTarget, cdp, evaluate, ready, browserOrigin });
     if (values.mode === 'structure') report.structure = structureQualification
       ? await qualifyStructureBudgets({ fixture: structureFixture, makeTarget, cdp, evaluate, ready, waitFor, browserOrigin,
         applicationPid: application.pid, profile: structureBudgetProfile })
@@ -1169,6 +1305,10 @@ try {
       report.upload = await qualifyUpload({ makeTarget, cdp, evaluate, ready, browserOrigin, data });
       report.uploadFailures = await qualifyUploadFailures({ makeTarget, cdp, evaluate, ready, browserOrigin, data });
       report.measuredUpload = await qualifyMeasuredUpload({ makeTarget, cdp, evaluate, ready, waitFor, browserOrigin, data });
+      report.jobDataCreated = true;
+    }
+    if (gitScaleFixture) {
+      report.gitScale = await qualifyGitScale({ evaluate, tab: authenticated, fixture: gitScaleFixture });
       report.jobDataCreated = true;
     }
 
@@ -1326,17 +1466,27 @@ try {
         evidenceKind: 'packaged Chrome DOM/axe/trusted keyboard; not screen-reader evidence (#617)' };
     }
     await delay(5000);
-    assert.equal(authenticated.requests.filter((request) => request.method === 'POST').length, 2);
-    assert.equal(authenticated.requests.filter((request) => request.method === 'DELETE').length, 1);
+    assertAuthenticatedMutations(authenticated.requests, { origin: browserOrigin, gitScaleJobId: gitScaleFixture ? report.gitScale.jobId : null });
     assert.equal(await evaluate(authenticated, 'location.hash'), '');
     assert.deepEqual(authenticated.exceptions, []);
     assert.equal(await evaluate(authenticated, 'localStorage.length + sessionStorage.length'), 0);
     assert.ok(authenticated.requests.every((request) => request.url.startsWith(browserOrigin + '/')));
-    assert.ok(authenticated.requests.every((request) => ['GET', 'HEAD'].includes(request.method) || request.url === browserOrigin + '/nested/api/v1/session'));
-    assert.equal(await fs.stat(data).then(() => true, () => false), values.mode === 'upload' || values.mode === 'metadata' || populated);
-    report.session = { authenticated: true, cookie: { httpOnly: true, sameSite: 'Strict', path: '/nested/', secure: false }, fragmentRemovedBeforeFetch: true, restoredAfterReload: true, explicitLogoutRequests: 1, successfulExchangeRequests: 1, consumedLinkRequests: 1, automaticMutationRetries: 0, storageEntries: 0, installationUnchanged: true, jobDataCreated: values.mode === 'upload' || values.mode === 'metadata' || populated };
+    assert.equal(await fs.stat(data).then(() => true, () => false), values.mode === 'upload' || values.mode === 'metadata' || values.mode === 'git-scale' || populated);
+    report.session = { authenticated: true, cookie: { httpOnly: true, sameSite: 'Strict', path: '/nested/', secure: false }, fragmentRemovedBeforeFetch: true, restoredAfterReload: true, explicitLogoutRequests: 1, successfulExchangeRequests: 1, consumedLinkRequests: 1, automaticMutationRetries: 0, storageEntries: 0, installationUnchanged: true, jobDataCreated: values.mode === 'upload' || values.mode === 'metadata' || values.mode === 'git-scale' || populated };
     report.requests.authenticated = authenticated.requests;
     }
+  }
+
+  if (scaleFixture) {
+    report.scale = await qualifyScale({ fixture: scaleFixture, makeTarget, cdp, evaluate, ready,
+      restartServer: (options) => restartScaleApplication(installation, options),
+      profileName: values.profile,
+      onProgress: (progress) => { report.scaleProgress = progress; } });
+    browserOrigin = report.scale.measurementOrigin;
+    report.origin = browserOrigin;
+    console.log('D0 resource and API request budget evaluation: ' + JSON.stringify({
+      resources: report.scale.budgets, coldRequests: report.scale.cold.requestBudgetGate,
+      interactionRequests: report.scale.requestBudgetGate }));
   }
 
   // Let the final DevTools events drain before taking the evidence snapshot.
@@ -1364,10 +1514,25 @@ try {
     await assertCaptureLedger(report.captures, root);
     report.captureLedgerVerified = true;
   }
-  report.status = 'passed';
+  if (values.mode === 'scale') {
+    const resourceGate = evaluateBudgetGate(report.scale?.budgets, values.profile);
+    const coldRequestGate = report.scale?.cold?.requestBudgetGate ?? evaluateApiRequestBudgetGate([]);
+    const interactionRequestGate = report.scale?.requestBudgetGate ?? evaluateApiRequestBudgetGate([]);
+    report.scaleBudgetGate = { passed: resourceGate.passed && coldRequestGate.passed && interactionRequestGate.passed,
+      resources: resourceGate, coldRequests: coldRequestGate, interactionRequests: interactionRequestGate };
+    if (!report.scaleBudgetGate.passed) {
+      report.status = 'failed';
+      process.exitCode = 1;
+      console.error('D0 scale budgets failed; full measurements are retained in report.json.');
+    } else report.status = 'passed';
+  } else report.status = 'passed';
 
 } catch (error) {
   report.status = 'failed';
+  if (values.mode === 'scale') report.scaleBudgetGate = { passed: false,
+    resources: evaluateBudgetGate(report.scale?.budgets, values.profile),
+    coldRequests: report.scale?.cold?.requestBudgetGate ?? evaluateApiRequestBudgetGate([]),
+    interactionRequests: report.scale?.requestBudgetGate ?? evaluateApiRequestBudgetGate([]) };
   // Which target setup step ended how (reply, deadline, detach, crash); a classification, not a cause.
   report.targetLifecycle = targetLifecycle.toJSON();
   report.contentSecurityPolicy = cspEvidence();

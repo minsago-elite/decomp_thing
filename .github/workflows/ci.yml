@@ -112,7 +112,12 @@ jobs:
           node --test scripts/generate-web-api.test.mjs scripts/legacy-session.test.mjs \
             | tee "$RUNNER_TEMP/frontend-ci/api-drift-tests.txt"
       - name: Verify generated large web fixtures
-        run: node --test scripts/web-scale-fixtures.test.mjs | tee "$RUNNER_TEMP/frontend-ci/scale-fixtures-tests.txt"
+        run: node --test scripts/web-scale-fixtures.test.mjs scripts/packaged-browser-scale.test.mjs | tee "$RUNNER_TEMP/frontend-ci/scale-fixtures-tests.txt"
+      - name: Verify packaged Git API scale controls
+        timeout-minutes: 1
+        run: |
+          node --test scripts/generate-git-scale-repo.test.mjs scripts/packaged-browser-git-scale.test.mjs
+          node --check scripts/packaged-browser-git-scale.mjs
       - name: Verify live dashboard audit preservation controls
         run: node --test scripts/packaged-browser-live.test.mjs | tee "$RUNNER_TEMP/frontend-ci/live-audit-tests.txt"
       - name: Check frontend freshness diagnostic controls
@@ -305,6 +310,19 @@ jobs:
             --archive "$WEB_TEST_ARCHIVE" \
             --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
             --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode scale --no-sandbox
+      - name: Verify constrained-profile dashboard budgets with ten thousand persisted jobs
+        run: |
+          node scripts/check-packaged-web-browser.mjs \
+            --archive "$WEB_TEST_ARCHIVE" \
+            --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
+            --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" \
+            --mode scale --profile constrained --no-sandbox
+      - name: Verify bounded Git history and diff API with ten thousand commits
+        run: |
+          node scripts/check-packaged-web-browser.mjs \
+            --archive "$WEB_TEST_ARCHIVE" \
+            --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
+            --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode git-scale --no-sandbox
       - name: Verify bounded program-structure views with one hundred thousand recorded functions
         run: |
           node scripts/check-packaged-web-browser.mjs \
@@ -559,6 +577,8 @@ jobs:
         run: bash scripts/ci-prepare-oracle-ext4-scratch.sh --bundled-ghidra-resume
       - name: Prepare separate bundled resume fresh-control scratch
         run: bash scripts/ci-prepare-oracle-ext4-scratch.sh --bundled-ghidra-resume-control
+      - name: Prepare separate bundled later-owner recovery scratch
+        run: bash scripts/ci-prepare-oracle-ext4-scratch.sh --bundled-ghidra-recovery
       - name: Prepare executable root-owned application-bundled Ghidra
         run: bash scripts/ci-prepare-bundled-ghidra-runtime.sh
       - name: Cache verified pinned Goose archive
@@ -609,6 +629,7 @@ jobs:
         env:
           DECOMP_REQUIRE_ORACLE_EXT4_SCRATCH: "true"
           DECOMP_REQUIRE_BUNDLED_GHIDRA_EXECUTION: "true"
+          DECOMP_REQUIRE_EXPORT_SUPERVISOR_NAMESPACES: "true"
           DECOMP_CI_TEST_SHARD: ${{ matrix.test-shard }}
         run: scripts/ci.sh
       - name: Require every source-declared recovery scenario in core reports
@@ -646,6 +667,9 @@ jobs:
       - name: Release bundled resume fresh-control scratch
         if: always()
         run: bash scripts/ci-release-oracle-ext4-scratch.sh --bundled-ghidra-resume-control
+      - name: Release bundled later-owner recovery scratch
+        if: always()
+        run: bash scripts/ci-release-oracle-ext4-scratch.sh --bundled-ghidra-recovery
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -688,6 +712,22 @@ jobs:
           python3 -B scripts/ci-observe-host-mount-events.py stop
           --workspace "$GITHUB_WORKSPACE"
           --session "${{ github.run_id }}-${{ github.run_attempt }}-kotlin-${{ matrix.shard }}"
+      - name: Summarize host mount churn restart telemetry
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 1
+        run: >-
+          bash scripts/ci-summarize-host-mount-churn-restarts.sh
+          "build/acp-host-mount-churn-restarts/github-${{ github.run_id }}-${{ github.run_attempt }}"
+      - name: Retain per-run host mount churn restart counts
+        uses: actions/upload-artifact@v7
+        if: always()
+        continue-on-error: true
+        with:
+          name: kotlin-${{ matrix.shard }}-host-mount-churn-restarts-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          retention-days: 14
+          path: build/acp-host-mount-churn-restarts/github-${{ github.run_id }}-${{ github.run_attempt }}/
       - name: Retain passive host mount diagnostics
         uses: actions/upload-artifact@v7
         if: always()
@@ -827,6 +867,8 @@ jobs:
         run: ./gradlew --no-daemon --offline verifyGhidraDistributionArchives
       - name: Verify atomic bundle publication and refusal controls
         run: ./gradlew --no-daemon --offline verifyAtomicGhidraBundlePublication
+      - name: Verify the installed export supervisor authenticates and supervises a worker
+        run: ./gradlew --no-daemon --offline verifyExportSupervisorInstalled
       - name: Verify installed Ghidra publication overlap coordinator controls
         run: python3 scripts/qualify-ghidra-install-overlap.py --self-test
       - name: Qualify real installed reconstruction during same-bundle publication

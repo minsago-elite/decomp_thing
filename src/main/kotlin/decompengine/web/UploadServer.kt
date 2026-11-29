@@ -895,12 +895,12 @@ class UploadServer(
                 renderErrorPage(exception.status, "Invalid request", "${exception.code}: ${exception.message ?: "The request was invalid."}")
             }
         } catch (exception: WebJobServiceException) {
-            val status = if (exception.code in setOf("JOB_NOT_FOUND", "RUN_NOT_FOUND")) 404 else 503
-            val code = if (status == 404 || exception.code in setOf("PROGRESS_UNAVAILABLE", "UPLOAD_CAPACITY", "UPLOAD_STORAGE", "JOB_RECORD_UNAVAILABLE", "RECOVERY_INSPECTION_BUSY")) exception.code else "JOB_STORAGE_UNAVAILABLE"
+            val status = if (exception.code in setOf("JOB_NOT_FOUND", "RUN_NOT_FOUND")) 404 else if (exception.code == "JOB_LIBRARY_FULL") 409 else 503
+            val code = if (status == 404 || exception.code in setOf("PROGRESS_UNAVAILABLE", "UPLOAD_CAPACITY", "UPLOAD_STORAGE", "JOB_LIBRARY_FULL", "JOB_RECORD_UNAVAILABLE", "RECOVERY_INSPECTION_BUSY")) exception.code else "JOB_STORAGE_UNAVAILABLE"
             legacyError(exchange, status, code, when (code) {
                 "PROGRESS_UNAVAILABLE" -> "The retained progress journal is unavailable. Missing data does not establish an empty history."
                 "UPLOAD_CAPACITY" -> "Upload capacity is temporarily unavailable. Retry shortly."
-                "UPLOAD_STORAGE" -> publicWebDiagnosticMessage(code)
+                "UPLOAD_STORAGE", "JOB_LIBRARY_FULL" -> publicWebDiagnosticMessage(code)
                 "JOB_RECORD_UNAVAILABLE", "RECOVERY_INSPECTION_BUSY" -> publicWebDiagnosticMessage(code)
                 "JOB_STORAGE_UNAVAILABLE" -> "Job storage is unavailable. Inspect storage before retrying."
                 else -> "The requested job or attempt is unavailable."
@@ -1040,6 +1040,9 @@ class UploadServer(
         val source = runCatching { archiveEvidence.read(jobId, reportPrefix = reports.artifactPrefix).source }
             .recoverCatching { sourceEvidence.read(jobId, reports.artifactPrefix).view() }
         val progress = runCatching { readLegacyProgress(jobId, reports.runId) }.getOrNull()
+        val explorationClassification = captureWebExplorationPresentation(redaction) {
+            jobs.readArtifact(jobId, "${reports.artifactPrefix}/exploration.json", 1_048_576).bytes
+        }
         // The fixed reader already captured diagnostic H once. Never reread it as display input.
         val legacyOnly = recorded.status == decompengine.repair.RepairHistoryReadStatus.NOT_RECORDED
         val repairHistory = if (legacyOnly) readLegacyJsonReport(jobId, reports, LegacyJsonReport.REPAIR_HISTORY) else null
@@ -1050,13 +1053,13 @@ class UploadServer(
         val recordedView = if (legacyOnly) null else recordedRepairEvidenceView(jobId, reports, recorded, artifacts, page, query.validationCasePageNumber)
         exchange.sendHtml(200, renderJobDocument(displayJob(view.job), reports, view.diagnostics, source.getOrNull(), source.isFailure,
             progressSnapshot = progress,
-            explorationReport = readLegacyJsonReport(jobId, reports, LegacyJsonReport.EXPLORATION),
             repairHistory = repairHistory,
             reconstructionProgress = readLegacyJsonReport(jobId, reports, LegacyJsonReport.RECONSTRUCTION_PROGRESS),
             artifacts = artifacts,
             repairEvidenceArtifactStates = repairEvidenceStates?.first,
             repairReceiptBindingStates = repairEvidenceStates?.second,
-            recordedRepairHistory = recordedView))
+            recordedRepairHistory = recordedView,
+            explorationClassification = explorationClassification))
     }
 
     /** Links need the same checked listing; receipt integrity is checked per canonical attempt. */
@@ -1234,7 +1237,7 @@ class UploadServer(
         .digest(bytes).joinToString("") { "%02x".format(it) }
 
     private enum class LegacyJsonReport(val filename: String) {
-        EXPLORATION("exploration.json"), REPAIR_HISTORY("repair_history.json"),
+        REPAIR_HISTORY("repair_history.json"),
         RECONSTRUCTION_PROGRESS("reconstruction_progress.json"),
     }
 
