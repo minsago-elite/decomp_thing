@@ -159,7 +159,7 @@ it('shows progress of the polled operation and keeps the action owned until it i
   await waitFor(() => { expect(document.getElementById('source-archive-operation')?.textContent).toBe('Verification operation: completed.'); });
 });
 
-it('releases the action after a failed request so a retry sends a fresh idempotent request', async () => {
+it('releases the action after a definite refusal so a retry sends a fresh idempotent request', async () => {
   transport.get.mockResolvedValue({ data: fixture('source-archive-verified') });
   const post = held();
   transport.post.mockReturnValueOnce(post.promise).mockReturnValueOnce(new Promise(() => {}));
@@ -167,7 +167,7 @@ it('releases the action after a failed request so a retry sends a fresh idempote
   const verify = await openVerify();
   fireEvent.click(verify);
   await screen.findByText(copy.submitting);
-  post.reject(new ApiClientError('http_error', { status: 503 }));
+  post.reject(new ApiClientError('http_error', { status: 429, serverCode: 'ARCHIVE_VERIFICATION_BUSY' }));
   await screen.findByRole('alert');
   expect(verify.hasAttribute('aria-disabled')).toBe(false);
   expect(screen.queryByText(copy.submitting)).toBeNull();
@@ -176,6 +176,31 @@ it('releases the action after a failed request so a retry sends a fresh idempote
   expect(transport.post.mock.calls[1]![4].idempotencyKey).not.toEqual(transport.post.mock.calls[0]![4].idempotencyKey);
   await waitFor(() => { expect(screen.queryByRole('alert')).toBeNull(); });
   expect(screen.getByText(copy.submitting)).toBeTruthy();
+});
+
+it.each([
+  ['a lost answer', new ApiClientError('network_error')],
+  ['a timeout', new ApiClientError('timeout')],
+  ['an unavailable server', new ApiClientError('http_error', { status: 503 })],
+] as const)('repeats the original key on an explicit retry after %s, so a verification that landed is replayed, not started again (#525)', async (_, lost) => {
+  transport.get.mockResolvedValue({ data: fixture('source-archive-verified') });
+  const post = held();
+  transport.post.mockReturnValueOnce(post.promise).mockReturnValueOnce(new Promise(() => {}));
+  mount();
+  const verify = await openVerify();
+  fireEvent.click(verify);
+  await screen.findByText(copy.submitting);
+  post.reject(lost);
+  await screen.findByRole('alert');
+  // No automatic resend: the retry is the reader's explicit action.
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+  expect(transport.post).toHaveBeenCalledOnce();
+  fireEvent.click(verify);
+  expect(transport.post).toHaveBeenCalledTimes(2);
+  const [first, second] = transport.post.mock.calls;
+  expect(second![4].idempotencyKey).toEqual(first![4].idempotencyKey);
+  expect(second![3]).toEqual(first![3]);
+  expect(second![1]).toBe(first![1]);
 });
 
 it('abandons a held verification and its feedback when the selected revision or session changes', async () => {

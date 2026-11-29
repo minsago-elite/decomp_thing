@@ -83,3 +83,35 @@ it('offers no initialization without a recorded candidate and ignores foreign li
   await waitFor(() => expect(screen.getByText(/could not be read/)).toBeTruthy());
   expect(screen.queryByRole('button', { name: 'Initialize repository from the latest candidate' })).toBeNull();
 });
+
+it.each([
+  ['landed', true],
+  ['was never recorded', false],
+] as const)('after an unconfirmed initialization that %s, requires an explicit fresh read before any second request (#525)', async (_, landed) => {
+  transport.get.mockResolvedValueOnce(empty).mockResolvedValueOnce(run);
+  if (landed) transport.get.mockResolvedValueOnce(listed).mockResolvedValueOnce(workspace);
+  else transport.get.mockResolvedValueOnce(empty).mockResolvedValueOnce(run);
+  transport.post.mockRejectedValueOnce(new ApiClientError('network_error')).mockResolvedValueOnce(operation('completed'));
+  mount();
+  fireEvent.click(await screen.findByRole('button', { name: 'Initialize repository from the latest candidate' }));
+  expect(await screen.findByText(/initialization could not be confirmed/)).toBeTruthy();
+  // The unconfirmed outcome withdraws the control: nothing is resent until the recorded state is read again.
+  expect(screen.queryByRole('button', { name: 'Initialize repository from the latest candidate' })).toBeNull();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(transport.post).toHaveBeenCalledOnce();
+  expect(transport.get).toHaveBeenCalledTimes(2);
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh repository' }));
+  if (landed) {
+    // The first request was recorded: the repository is shown and no second initialization is offered.
+    expect(await screen.findByText('Branch trunk (no commits yet)')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Initialize repository from the latest candidate' })).toBeNull();
+    expect(transport.post).toHaveBeenCalledOnce();
+    return;
+  }
+  const again = await screen.findByRole('button', { name: 'Initialize repository from the latest candidate' });
+  expect(transport.post).toHaveBeenCalledOnce();
+  fireEvent.click(again);
+  await waitFor(() => expect(transport.post).toHaveBeenCalledTimes(2));
+  // The same job guard: a request admitted in between would have changed the job and earned a 412, not a second repository.
+  expect(transport.post.mock.calls[1]?.[4].ifMatch).toBe(transport.post.mock.calls[0]?.[4].ifMatch);
+});

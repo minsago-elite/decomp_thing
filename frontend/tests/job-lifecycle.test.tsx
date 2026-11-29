@@ -72,6 +72,54 @@ it('reports a stale guard, re-reads the job and never retries the change automat
   expect(client.put).toHaveBeenCalledOnce();
 });
 
+it.each([
+  ['the tab is hidden', () => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    fireEvent(document, new Event('visibilitychange'));
+  }, () => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    fireEvent(document, new Event('visibilitychange'));
+  }],
+  ['the browser goes offline', () => {
+    Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
+    fireEvent(window, new Event('offline'));
+  }, () => {
+    Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
+    fireEvent(window, new Event('online'));
+  }],
+] as const)('says a saved change needs a refresh when %s cuts its readback, and never resends it (#525)', async (_, cut, restore) => {
+  const changed = vi.fn();
+  client.put.mockResolvedValueOnce({ data: job({ label: 'Mine', version: 'version_2' }) });
+  // A held readback that, like the real client, settles only by rejecting when its signal aborts.
+  client.get.mockImplementationOnce((...[, , { signal }]) => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => { reject(new ApiClientError('aborted')); });
+  }));
+  render(<JobOrganization job={job()} client={typed} basePath="/" session={session} onChanged={changed} />);
+  fireEvent.input(screen.getByLabelText('Display label (optional)'), { target: { value: 'Mine' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save organization' }));
+  await waitFor(() => expect(client.get).toHaveBeenCalledOnce());
+  await act(() => { cut(); });
+  expect(await screen.findByText(/paused while this tab is hidden or offline/)).toBeTruthy();
+  await act(() => { restore(); });
+  expect(await screen.findByText('Saved. The current job could not be read again; refresh the job before editing again.')).toBeTruthy();
+  expect(screen.queryByText(/^Saving and reading/)).toBeNull();
+  expect(client.get.mock.calls[0]?.[2].signal.aborted).toBe(true);
+  expect(screen.getByRole('button', { name: 'Save organization' })).toHaveProperty('disabled', false);
+  expect(client.put).toHaveBeenCalledOnce();
+  expect(changed).not.toHaveBeenCalled();
+});
+
+it('says a saved change needs a refresh when its readback fails, not that the change is unconfirmed (#525)', async () => {
+  client.put.mockResolvedValueOnce({ data: job({ label: 'Mine', version: 'version_2' }) });
+  client.get.mockRejectedValueOnce(new ApiClientError('network_error'));
+  render(<JobOrganization job={job()} client={typed} basePath="/" session={session} onChanged={vi.fn()} />);
+  fireEvent.input(screen.getByLabelText('Display label (optional)'), { target: { value: 'Mine' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save organization' }));
+  expect(await screen.findByText(/^Saved\. The current job could not be read again; refresh the job before editing again\./)).toBeTruthy();
+  expect(screen.queryByText(/could not be confirmed/)).toBeNull();
+  expect(client.put).toHaveBeenCalledOnce();
+});
+
 it('keeps previous organization visible when storage is read-only', async () => {
   client.put.mockRejectedValueOnce(new ApiClientError('http_error', { status: 503, serverCode: 'STORAGE_UNAVAILABLE' }));
   render(<JobOrganization job={job({ label: 'Kept' })} client={typed} basePath="/" session={session} onChanged={vi.fn()} />);

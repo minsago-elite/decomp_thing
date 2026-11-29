@@ -1109,7 +1109,8 @@ it('applies an unopposed organization reread and still reports a current failure
     fail = true;
     fireEvent.input(field, { target: { value: 'Other' } });
     fireEvent.submit(field.closest('form')!);
-    expect((await screen.findByText(/could not be confirmed/)).textContent).toContain(jobOrganizationCopy.failed);
+    // The PATCH was answered, so the change is saved; only its readback failed (#525).
+    expect((await screen.findByText(/could not be read again/)).textContent).toContain(jobOrganizationCopy.savedUnread);
     expect(screen.getByRole('heading', { name: 'Router firmware' })).toBeTruthy();
   } finally { auth.dispose(); }
 });

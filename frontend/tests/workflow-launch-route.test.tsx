@@ -98,6 +98,38 @@ it('resends a lost start with its original key, body and If-Match after a refres
   expect(attempts.size).toBe(1);
 });
 
+it('rebinds a start refused for capacity to the newer version a held refresh observed, instead of a stale If-Match (#525)', async () => {
+  serveJob(job, { ...job, version: 'job_version_2', status: 'completed', latestRunId: 'run_previous' });
+  type Settings = { ifMatch: string; idempotencyKey: string; signal: AbortSignal };
+  let refuse!: () => void;
+  transport.post.mockImplementation((...[, , , body, options]) => {
+    const { ifMatch } = options as unknown as Settings;
+    if (transport.post.mock.calls.length === 1) return new Promise((_, reject) => {
+      refuse = () => { reject(new ApiClientError('http_error', { status: 429, serverCode: 'QUOTA_EXCEEDED' })); };
+    });
+    if (ifMatch !== '"job_version_2"') return Promise.reject(new ApiClientError('http_error', { status: 412, serverCode: 'VERSION_CONFLICT' }));
+    return Promise.resolve({ data: { ...queued, jobId: job.jobId, runId: 'run_after_capacity', workflow: body.workflow, inputRevisionId: body.inputRevisionId,
+      harnessCapabilityId: body.harnessCapabilityId, launchSelection: body.launchSelection ?? null, limits: body.limits } });
+  });
+  await open();
+  fireEvent.click(start());
+  expect(transport.post).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getAllByRole('button', { name: 'Refresh job' })[0]!);
+  await waitFor(() => expect(transport.get.mock.calls.filter(([kind]) => kind === 'job')).toHaveLength(2));
+  refuse();
+  expect(await screen.findByText(/workflow capacity/)).toBeTruthy();
+  // Capacity returns: the next explicit start is bound to the version the page now shows.
+  fireEvent.click(start());
+  await waitFor(() => expect(location.pathname).toBe(`/nested/jobs/${job.jobId}/runs/run_after_capacity`));
+  expect(transport.post).toHaveBeenCalledTimes(2);
+  const [first, second] = transport.post.mock.calls.map(([, , , body, options]) => ({ body, ...options as unknown as Settings }));
+  expect(first!.ifMatch).toBe('"job_version_1"');
+  expect(second!.ifMatch).toBe('"job_version_2"');
+  // A confirmed refusal recorded nothing, so the rebound command is a new intent with its own key.
+  expect(second!.idempotencyKey).not.toBe(first!.idempotencyKey);
+  expect(second!.body).toEqual(first!.body);
+});
+
 it('ends the job view when the start request finds the job concurrently deleted', async () => {
   serveJob(job);
   transport.post.mockRejectedValue(new ApiClientError('http_error', { status: 410, serverCode: 'RESOURCE_GONE' }));

@@ -67,11 +67,13 @@ export function JobOrganization({ job, client, basePath, session, onChanged, rea
     const controller = new AbortController(); active.current = controller;
     setBusy(true); setNotice(copy.saving);
     let answered = false;
+    // The PATCH was acknowledged; only its follow-up read can still be lost (#525).
+    let saved = false;
     try {
       await client.put('job', `/jobs/${job.jobId}`, 'jobOrganizationRequest', change, {
         csrfToken, ifMatch: `"${job.version}"`, idempotencyKey: crypto.randomUUID(), signal: controller.signal,
       }, 'PATCH');
-      answered = true;
+      answered = true; saved = true;
       notifyLibraryChanged(basePath);
       await reread(controller.signal);
       if (controller.signal.aborted) return;
@@ -80,6 +82,8 @@ export function JobOrganization({ job, client, basePath, session, onChanged, rea
       if (controller.signal.aborted) return;
       answered = true;
       if (isDeletedJob(failure) && onDeleted) { onDeleted(failure); return; }
+      // The change is durable; the shown job is not current. Nothing is resent.
+      if (saved) { setNotice(withApiFailureReference(copy.savedUnread, failure)); return; }
       // A refusal names the current version as shown only once its readback is applied (#635).
       setNotice(withApiFailureReference(status(failure) === 412 ? copy.refused
         : status(failure) === 422 ? copy.invalidLabel
@@ -98,6 +102,8 @@ export function JobOrganization({ job, client, basePath, session, onChanged, rea
         active.current = null; setBusy(false);
         // Lost availability ended the change without an answer; it may or may not have been written.
         if (controller.signal.aborted && !answered) setNotice(copy.unconfirmed);
+        // Lost availability cut only the readback of a saved change.
+        else if (controller.signal.aborted && saved) setNotice(copy.savedUnread);
       }
     }
   }
