@@ -165,8 +165,9 @@ export function ArtifactCatalog({ jobId, runId, revisionId, basePath, onDeleted 
       <ul class="job-list" aria-label={copy.title}>
         {data.items.map(item => <li key={item.artifactId}>
           <h3>{copy.family[item.family!]}</h3>
-          <p class={item.verification === 'source-inventory-checked' ? 'artifact-inventory-checked' : 'artifact-unverified'}>
-            <strong>{item.verification === 'source-inventory-checked' ? copy.inventoryChecked : copy.available}</strong></p>
+          <p class={item.verification === 'not-verified' ? 'artifact-unverified' : 'artifact-inventory-checked'}>
+            <strong>{item.verification === 'source-inventory-checked' ? copy.inventoryChecked
+              : item.verification === 'attempt-commitment-checked' ? copy.commitmentChecked : copy.available}</strong></p>
           <dl class="job-facts">
             <dt>{copy.size}</dt><dd>{formatExactBytes(item.sizeBytes)}</dd>
             <dt>{copy.digest}</dt><dd><code>{item.sha256}</code></dd>

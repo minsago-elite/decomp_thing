@@ -1,7 +1,7 @@
 /** Artifact catalog copy. Identities, digests and file labels remain separate display data. */
 export const artifactCopy = {
   title: 'Retained artifacts',
-  boundary: 'The catalog lists the fixed report and source-tree files retained for this attempt: the exploration report, progress journal, source manifest, build contract and source archive. Other retained files are not listed here.',
+  boundary: 'The catalog lists the fixed report and source-tree files retained for this attempt: the exploration report, progress journal, source manifest, build contract and source archive, plus the validation receipt a repair attempt recorded. Other retained files are not listed here.',
   read: 'List retained artifacts',
   refresh: 'Refresh artifact list from its first page',
   revisionOnly: 'Show only files bound to the result revision',
@@ -22,6 +22,7 @@ export const artifactCopy = {
     'source-manifest': 'Source manifest',
     'build-contract': 'Build contract',
     'source-archive': 'Source archive',
+    'validation-receipt': 'Validation receipt',
   },
   size: 'Exact size',
   digest: 'SHA-256',
@@ -30,10 +31,11 @@ export const artifactCopy = {
   revision: 'Revision',
   noRevision: 'Not bound to a revision',
   inventoryChecked: 'Digest not validated; source inventory checked: the server confirmed that the source inputs this file records reproduce the revision source commitment. No commitment covers its other bytes, so this digest is only observed.',
+  commitmentChecked: 'Digest matches the attempt record: the repair attempt recorded this receipt\'s SHA-256 when it finished, and the current bytes match it. This does not validate what the receipt says or mean the revision was accepted.',
   available: 'Available file, digest not validated: the server computed this SHA-256 from the current bytes. No producer or revision commitment has validated it.',
   downloadCheck: 'Downloads are checked against this SHA-256. If the file changes, the download stops before completion instead of saving different bytes.',
-  projectionRedacted: 'This server-produced report downloads as a redacted copy: credentials, configured secrets and private host paths are replaced, so the file can differ from the SHA-256 and size above, which describe the stored report. The download is checked against the stored report first and stops if it changed.',
-  projectionUnavailable: 'Download withheld: this report is larger than the redacted-report limit (64 MiB for exploration reports, 2 MiB for progress journals), and the stored copy is never served unredacted. The numeric report summary remains available when recorded; retained case details are withheld too.',
+  projectionRedacted: 'This server-produced report or receipt downloads as a redacted copy: credentials, configured secrets and private host paths are replaced, so the file can differ from the SHA-256 and size above, which describe the stored file. The download is checked against the stored file first and stops if it changed.',
+  projectionUnavailable: 'Download withheld: this file is larger than the redacted-report limit (64 MiB for exploration reports and validation receipts, 2 MiB for progress journals), and the stored copy is never served unredacted. The numeric report summary remains available when recorded; retained case details are withheld too.',
   download: 'Download {name}',
-  acceptance: 'A matching digest identifies bytes. It does not verify compilation, behavior, archive contents or accepted reconstruction.',
+  acceptance: 'A matching digest identifies bytes. It does not verify compilation, behavior, archive or receipt contents, or accepted reconstruction.',
 } as const;

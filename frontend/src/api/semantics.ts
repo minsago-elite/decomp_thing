@@ -254,7 +254,7 @@ export function checkSourceChunk(data: SourceChunk): void {
 
 const codePoints = (value: string): number => Array.from(value).length;
 const ARTIFACT_CODES = { 'exploration-report': 'exploration', 'progress-journal': 'progress', 'source-manifest': 'manifest',
-  'build-contract': 'contract', 'source-archive': 'archive' } as const;
+  'build-contract': 'contract', 'source-archive': 'archive', 'validation-receipt': 'receipt' } as const;
 
 /** Mirrors verify.py: counts partition the changed total and modifications keep their path. */
 export function checkSourceDiff(data: SourceDiff): void {
@@ -349,13 +349,16 @@ export function checkSemantics(document: ContractDocument, basePath = '/'): void
     requireValue((item.family === undefined) === (item.verification === undefined));
     if (item.family === undefined) return;
     // Reports are served only as the redacted projection (or refused); source families are verbatim.
-    const report = item.family === 'exploration-report' || item.family === 'progress-journal';
+    const report = item.family === 'exploration-report' || item.family === 'progress-journal' || item.family === 'validation-receipt';
     requireValue(item.content !== undefined && (item.content.projection === 'verbatim') !== report);
     requireValue(item.artifactId === `${ARTIFACT_CODES[item.family]}_${item.artifactId.split('_')[1] ?? ''}_${item.sha256}`
       && /^[a-z]+_[a-f0-9]{32}_[a-f0-9]{64}$/u.test(item.artifactId) && item.binding.runId !== null);
     if (item.verification === 'source-inventory-checked') {
       requireValue((item.family === 'source-manifest' || item.family === 'build-contract') && item.binding.revisionId !== null);
     }
+    // Only a revision-bound validation receipt carries its attempt's recorded digest commitment.
+    requireValue((item.family === 'validation-receipt') === (item.verification === 'attempt-commitment-checked')
+      && (item.family !== 'validation-receipt' || item.binding.revisionId !== null));
   }
   switch (document.kind) {
     case 'validationHistory':

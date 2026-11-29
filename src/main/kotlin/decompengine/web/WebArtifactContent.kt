@@ -95,7 +95,7 @@ internal class WebArtifactContent(private val store: WebArtifactStore,
             if (values.size != 1 || values.single().length > 1024) throw WebAccessDenied(400, "INVALID_HEADER", "A conditional or range header is repeated or too long.")
         }
         val selection = resolveWebArtifact(store, jobId, artifactId)
-        if (!store.present(jobId, selection.attempt.runId, selection.family.path)) webArtifactUnavailable()
+        if (!store.present(jobId, selection.attempt.runId, selection.path)) webArtifactUnavailable()
         val cancellation = webExchangeCancellation(exchange)
         val deadline = WebRequestDeadline.of(exchange)
         val family = selection.family
@@ -105,7 +105,7 @@ internal class WebArtifactContent(private val store: WebArtifactStore,
         // projection is computed from exactly the bytes whose digest pass 1 reproduces.
         var stored: java.io.ByteArrayOutputStream? = null
         val observed = try {
-            store.stream(jobId, selection.attempt.runId, family.path, {
+            store.stream(jobId, selection.attempt.runId, selection.path, {
                 if (it > maximumBytes) throw WebArtifactTooLarge()
                 if (family.redactedContent) {
                     if (it > WebReportProjection.limit(progress)) throw WebArtifactProjectionTooLarge()
@@ -181,7 +181,7 @@ internal class WebArtifactContent(private val store: WebArtifactStore,
         val output = exchange.responseBody
         val deadline = WebRequestDeadline.of(exchange)
         val forwarder = WebRangeForwarder(range, { output.write(it) }, { deadline?.renew() })
-        val digest = store.stream(selection.jobId, selection.attempt.runId, selection.family.path, {
+        val digest = store.stream(selection.jobId, selection.attempt.runId, selection.path, {
             if (it != size) webArtifactChanged()
         }, forwarder::accept, cancellation)
         // The final bytes are released only after the complete pass reproduced the listed digest and identity.

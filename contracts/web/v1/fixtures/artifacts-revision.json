@@ -11,7 +11,8 @@
     "catalogedFamilies": [
       "source-manifest",
       "build-contract",
-      "source-archive"
+      "source-archive",
+      "validation-receipt"
     ],
     "unavailableFiles": 0,
     "items": [
