@@ -11,7 +11,7 @@ import { seedScale, qualifyScale, dashboardFiltersWithSnapshot, evaluateBudgetGa
 import { seedStructure, qualifyStructure, structureFailureEvidence } from './packaged-browser-structure.mjs';
 import { seedLive, qualifyLive } from './packaged-browser-live.mjs';
 import { qualifyLifecycle } from './packaged-browser-lifecycle.mjs';
-import { seedHistory, qualifyHistory } from './packaged-browser-history.mjs';
+import { seedHistory, qualifyHistory, checkForegroundPinRejection } from './packaged-browser-history.mjs';
 import { seedSources, qualifySources } from './packaged-browser-sources.mjs';
 import { seedLogs, qualifyLogs, logsFailureEvidence } from './packaged-browser-logs.mjs';
 import { seedLegacy, qualifyLegacy } from './packaged-browser-legacy.mjs';
@@ -1293,54 +1293,9 @@ try {
       assert.equal(await evaluate(unnotified, `document.querySelector('section[aria-label="Progress retention"]') !== null`), true,
         'The test tab unexpectedly received a peer invalidation');
       const pinUrl = browserOrigin + `/nested/api/v1/jobs/${historyFixture.jobId}/runs/run_fixture_3/progress-pin`;
-      const pinState = `(() => {
-        const section = document.querySelector('section[aria-label="Progress retention"]');
-        const button = section?.querySelector('button');
-        const text = document.body.innerText;
-        return {
-          visible: document.visibilityState === 'visible', focused: document.hasFocus(),
-          connected: !!document.querySelector('.session-notice.is-connected'),
-          signInRequired: text.includes('To access private work, open the sign-in link'),
-          attemptLocked: text.includes('Connect a local session to view this attempt.'),
-          pinControl: button ? (button.disabled ? 'disabled' : 'enabled') : 'absent',
-          activityPresent: !!document.querySelector('ol[aria-label="Activity observations"]'),
-        };
-      })()`;
-      const trace = report.pinRejection = { background: await evaluate(unnotified, pinState),
-        status: null, networkError: null, completed: false };
-      let pinRequestId;
-      const listen = (event, listener) => cdp.on('Network.' + event, listener, unnotified.sessionId);
-      const listeners = [
-        listen('requestWillBeSent', ({ requestId, request }) => {
-          if (!pinRequestId && request.method === 'GET' && request.url === pinUrl) pinRequestId = requestId;
-        }),
-        listen('responseReceived', ({ requestId, response }) => {
-          if (requestId === pinRequestId) trace.status = response.status;
-        }),
-        listen('loadingFailed', ({ requestId, canceled, errorText }) => {
-          if (requestId === pinRequestId) trace.networkError = canceled ? 'canceled'
-            : errorText === 'net::ERR_ABORTED' ? 'aborted' : 'other';
-        }),
-        listen('loadingFinished', ({ requestId }) => {
-          if (requestId === pinRequestId) trace.completed = true;
-        }),
-      ];
+      const trace = report.pinRejection = {};
       const before = unnotified.requests.length;
-      try {
-        await cdp.call('Page.bringToFront', {}, unnotified.sessionId);
-        trace.beforeClick = await ready(unnotified, `(() => {
-          const button = [...document.querySelectorAll('button')].find(button => button.textContent === 'Read progress pin');
-          if (!button || button.disabled) return false;
-          const state = ${pinState};
-          button.click();
-          return state;
-        })()`, 'unnotified tab foreground controls');
-        await ready(unnotified, `document.body.innerText.includes('To access private work, open the sign-in link') && document.body.innerText.includes('Connect a local session to view this attempt.')`, 'server rejection clears shared attempt state');
-      } finally {
-        trace.after = await evaluate(unnotified, pinState).catch(() => null);
-        trace.requestObserved = pinRequestId !== undefined;
-        for (const remove of listeners) remove();
-      }
+      const pinRequestId = await checkForegroundPinRejection({ cdp, evaluate, ready, tab: unnotified, pinUrl, trace });
       assert.equal(await evaluate(unnotified, `document.querySelector('section[aria-label="Progress retention"]') === null && document.querySelector('ol[aria-label="Activity observations"]') === null`), true);
       await delay(3000);
       const requests = unnotified.requests.slice(before);
