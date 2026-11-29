@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Controls for scripts/gradle-verification-metadata.py (#2044)."""
 import hashlib
+import importlib.util
 import json
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -241,6 +244,70 @@ class Tool(unittest.TestCase):
         result = self.run_tool("build-repository", committed, self.signatures, files, self.root / "repository-2")
         self.assertNotEqual(0, result.returncode)
         self.assertIn("signature", result.stderr)
+
+
+class Invocations(unittest.TestCase):
+    """Every call of the tool passes the argument count its command requires."""
+
+    def commands(self):
+        spec = importlib.util.spec_from_file_location("gradle_verification_metadata", TOOL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return {name: count for name, (_, count) in module.COMMANDS.items()}
+
+    def invocations(self):
+        sources = [*sorted((ROOT / ".github").rglob("*.yml")), ROOT / "Dockerfile",
+                   *sorted((ROOT / "scripts").glob("*.sh"))]
+        names = "|".join(map(re.escape, self.commands()))
+        for source in sources:
+            text = source.read_text(encoding="utf-8")
+            # Shell arrays that hold the tool, such as tool=(python3 -I -B .../gradle-verification-metadata.py).
+            aliases = re.findall(r"(\w+)=\([^)\n]*gradle-verification-metadata\.py\)", text)
+            callers = [r"gradle-verification-metadata\.py"] + [re.escape(f'"${{{a}[@]}}"') for a in aliases]
+            pattern = re.compile(rf"(?:{'|'.join(callers)})[ \t]+({names})(?=[ \t\n;)|&])(.*)")
+            # Join backslash continuations, keeping each command's first line number.
+            logical, start, pending = [], 0, ""
+            for number, line in enumerate(text.splitlines(), 1):
+                if not pending:
+                    start = number
+                if line.endswith("\\"):
+                    pending += line[:-1] + " "
+                    continue
+                logical.append((start, pending + line))
+                pending = ""
+            for number, line in logical:
+                for match in pattern.finditer(line):
+                    lexer = shlex.shlex(match.group(2), posix=True, punctuation_chars=True)
+                    lexer.whitespace_split = True
+                    arguments = []
+                    for token in lexer:
+                        if token and set(token) <= set(";&|()"):
+                            break
+                        arguments.append(token)
+                    yield source.relative_to(ROOT).as_posix(), number, match.group(1), arguments
+
+    def test_every_invocation_matches_the_command_arity(self):
+        required = self.commands()
+        found = list(self.invocations())
+        for source, number, command, arguments in found:
+            with self.subTest(f"{source}:{number} {command}"):
+                self.assertEqual(required[command], len(arguments), arguments)
+        seen = {(source, command) for source, _, command, _ in found}
+        # Guard against a lint that silently matches nothing.
+        for expected in ((".github/workflows/ci.yml", "validate-repository"),
+                         (".github/workflows/ci.yml", "build-repository"),
+                         ("scripts/archival-gradle-install.sh", "validate-repository"),
+                         ("scripts/gradle-dependency-verification.sh", "finalize"),
+                         ("scripts/gradle-dependency-verification.sh", "check")):
+            self.assertIn(expected, seen)
+        self.assertEqual(3, sum(1 for s, _, c, _ in found if (s, c) == (".github/workflows/ci.yml", "validate-repository")))
+
+    def test_the_lint_detects_a_missing_argument(self):
+        lexer = shlex.shlex('gradle/verification-metadata.xml "$R"; echo done', posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+        self.assertEqual(["gradle/verification-metadata.xml", "$R", ";", "echo", "done"], tokens)
+        self.assertNotEqual(self.commands()["validate-repository"], tokens.index(";"))
 
 
 if __name__ == "__main__":

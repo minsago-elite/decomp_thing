@@ -492,12 +492,16 @@ def validate_repository(metadata, signatures_path, repository):
           f"{hashlib.sha256(expected_manifest.encode()).hexdigest()}")
 
 
+# Each command and its exact argument count. scripts/test-gradle-verification-metadata.py
+# checks every invocation in the workflows, the Dockerfile and the scripts against it.
+COMMANDS = {"finalize": (finalize, 4), "check": (check, 5), "build-repository": (build_repository, 4),
+            "validate-repository": (validate_repository, 3)}
+
+
 def main():
-    commands = {"finalize": (finalize, 4), "check": (check, 5), "build-repository": (build_repository, 4),
-                "validate-repository": (validate_repository, 3)}
-    if len(sys.argv) < 2 or sys.argv[1] not in commands or len(sys.argv) - 2 != commands[sys.argv[1]][1]:
+    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS or len(sys.argv) - 2 != COMMANDS[sys.argv[1]][1]:
         raise SystemExit(__doc__)
-    function, _ = commands[sys.argv[1]]
+    function, _ = COMMANDS[sys.argv[1]]
     function(*sys.argv[2:])
 
 
