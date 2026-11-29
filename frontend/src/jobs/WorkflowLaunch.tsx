@@ -230,7 +230,9 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
     // An uncertain answer may have been recorded, so its exact command is resent. A confirmed capacity refusal recorded
     // nothing: once a newer job version has been observed, its old If-Match would only earn an avoidable 412 (#525).
     const reusable = intent?.settings === settings && (!intent.refused || intent.version === job.version);
-    const command = reusable ? intent
+    // Sending again makes the outcome unknown until this request is answered: the refusal mark is dropped and only
+    // another definite capacity refusal of this request restores it.
+    const command = reusable ? { settings: intent.settings, key: intent.key, body: intent.body, version: intent.version }
       : { settings, key: crypto.randomUUID().replaceAll('-', ''), body, version: job.version };
     setIntent(command);
     const { key, body: sent, version } = command;
