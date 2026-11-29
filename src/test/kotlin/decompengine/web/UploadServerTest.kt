@@ -2862,6 +2862,7 @@ class UploadServerTest {
     fun `legacy job lookup stays unavailable until its owned storage root is restored`() {
         withServer { server, root ->
             val jobId = uploadedJobId(server)
+            server.awaitRequestsIdle()
             val original = root.resolveSibling("${root.fileName}-owned")
             Files.move(root, original)
             try {
@@ -2873,6 +2874,9 @@ class UploadServerTest {
                 }
                 assertUnavailable()
                 Files.createFile(root.resolve(jobId))
+                assertUnavailable()
+                Files.delete(root.resolve(jobId))
+                Files.createDirectory(root.resolve(jobId))
                 assertUnavailable()
             } finally {
                 root.toFile().deleteRecursively()

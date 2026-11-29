@@ -7458,12 +7458,15 @@ private fun workflowMetadataPath(relative: String): String {
 }
 
 internal fun readStableWorkflowMetadataFile(root: Path, relative: String, maximumBytes: Long,
+    expectedRootFileKey: Any? = null,
     afterAuthorization: (() -> Unit)? = null,
 ): StableRegularFile = readStableRegularFileInternal(root, workflowMetadataPath(relative), maximumBytes,
-    afterAuthorization, null, {}, DirectoryLinkCountPolicy.WORKFLOW_RECORD, requireSingleName = true)
+    afterAuthorization, null, {}, DirectoryLinkCountPolicy.WORKFLOW_RECORD, requireSingleName = true,
+    expectedRootFileKey = expectedRootFileKey)
 
-internal fun inspectStableWorkflowMetadataFile(root: Path, relative: String): StableFileMetadata =
-    withPinnedRegularFile(root, workflowMetadataPath(relative), {}, directoryPolicy = DirectoryLinkCountPolicy.WORKFLOW_RECORD) {
+internal fun inspectStableWorkflowMetadataFile(root: Path, relative: String, expectedRootFileKey: Any): StableFileMetadata =
+    withPinnedRegularFile(root, workflowMetadataPath(relative), {}, directoryPolicy = DirectoryLinkCountPolicy.WORKFLOW_RECORD,
+        expectedRootFileKey = expectedRootFileKey) {
         _, metadata, _ -> metadata
     }
 
@@ -7524,13 +7527,14 @@ private fun readStableRegularFileInternal(
     cancellationCheck: () -> Unit,
     directoryPolicy: DirectoryLinkCountPolicy,
     requireSingleName: Boolean = false,
+    expectedRootFileKey: Any? = null,
     admittedRead: ((Path, Int) -> ByteArray)? = null,
 ): StableRegularFile {
     cancellationCheck()
     val minimumLimit = if (admittedRead == null) 1L else 0L
     require(maximumBytes in minimumLimit until Int.MAX_VALUE.toLong()) { "stable file-read limit is invalid" }
     return withPinnedRegularFile(root, normalizedRelative(relative), cancellationCheck, afterAuthorization,
-        directoryPolicy) { descriptorPath, metadata, descriptor ->
+        directoryPolicy, expectedRootFileKey = expectedRootFileKey) { descriptorPath, metadata, descriptor ->
         if (requireSingleName && metadata.identity.linkCount != 1) {
             throw StableFileUnavailableException("stable file-read target has more than one filesystem name")
         }
@@ -7558,6 +7562,7 @@ private fun <T> withPinnedRegularFile(
     afterAuthorization: (() -> Unit)? = null,
     directoryPolicy: DirectoryLinkCountPolicy = DirectoryLinkCountPolicy.STRICT,
     validateMetadata: (LinuxDescriptor) -> Unit = {},
+    expectedRootFileKey: Any? = null,
     inspect: (Path, StableFileMetadata, LinuxDescriptor) -> T,
 ): T {
     val base = root.toAbsolutePath().normalize()
@@ -7603,6 +7608,14 @@ private fun <T> withPinnedRegularFile(
     try {
         var parent = openRepairRootDirectory(base)
         pinnedDirectories += parent
+        // A workflow store may outlive this pathname binding. Check the opened directory before
+        // either a record or a confirmed absence can be attributed to that store.
+        if (expectedRootFileKey != null) {
+            val pinnedRoot = Files.readAttributes(LinuxFilesystemSyscalls.descriptorPath(parent), BasicFileAttributes::class.java)
+            if (pinnedRoot.fileKey() != expectedRootFileKey) {
+                throw StableRevalidationUnavailableException("workflow metadata root differs from the owned directory")
+            }
+        }
         parts.dropLast(1).forEach { segment ->
             cancellationCheck()
             parent = try { LinuxFilesystemSyscalls.openDirectoryAt(parent.fd, segment) }

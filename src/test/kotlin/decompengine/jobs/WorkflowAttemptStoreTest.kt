@@ -37,6 +37,30 @@ import kotlin.test.assertTrue
 
 @ExtendWith(RecoveryMatrixEvidence::class)
 class WorkflowAttemptStoreTest {
+    @Test fun `record open confirms its root even after the job directory was admitted`() = withRoot { root ->
+        val jobId = upload(root)
+        val owned = root.resolveSibling("${root.fileName}-owned")
+        var moved = false
+        WorkflowAttemptStore.open(root, CLOCK, WorkflowStoreFaultInjector {}, beforeRecordOpen = {
+            if (!moved) {
+                Files.move(root, owned)
+                moved = true
+                Files.createDirectories(root.resolve(jobId))
+            }
+        }).use { store ->
+            try {
+                val unavailable = assertIs<WorkflowJobInspection.Unavailable>(store.inspect(jobId))
+                assertEquals("INVALID_STORAGE_ENTRY", unavailable.diagnostic.code)
+            } finally {
+                if (moved) {
+                    root.toFile().deleteRecursively()
+                    Files.move(owned, root)
+                }
+            }
+            assertEquals(jobId, assertIs<WorkflowJobInspection.Available>(store.inspect(jobId)).jobId)
+        }
+    }
+
     @Test fun `optimistic listing capture neither pins ownership nor returns data across close`() = withRoot { root ->
         val job = upload(root)
         val owner = WorkflowAttemptStore.open(root, CLOCK)

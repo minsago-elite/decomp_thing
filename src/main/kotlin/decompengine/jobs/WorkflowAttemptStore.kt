@@ -248,7 +248,7 @@ internal fun interface WorkflowStoreFaultInjector { fun hit(point: WorkflowStore
  * The configured root and reserved state/lock filenames are application-owned, not upload paths.
  */
 class WorkflowAttemptStore private constructor(
-    private val root: Path, private val rootFileKey: Any?, private val ownerChannel: FileChannel, private val ownerLock: FileLock,
+    private val root: Path, private val rootFileKey: Any, private val ownerChannel: FileChannel, private val ownerLock: FileLock,
     private val clock: Clock, private val faultInjector: WorkflowStoreFaultInjector, private val ownerToken: Any,
     private val newId: (String) -> String,
     private val beforeRecordOpen: (Path) -> Unit,
@@ -635,11 +635,11 @@ class WorkflowAttemptStore private constructor(
         val relative = root.relativize(path).joinToString("/")
         beforeRecordOpen(path)
         try {
-            readStableWorkflowMetadataFile(root, relative, maximum.toLong()).bytes
+            readStableWorkflowMetadataFile(root, relative, maximum.toLong(), expectedRootFileKey = rootFileKey).bytes
         } catch (changed: StableFileChangedException) {
             // A lost binding during authentication can mean deletion or replacement. Confirm absence
             // without a second body read. A failed I/O operation alone supplies no evidence of deletion.
-            if (changed !is StableRevalidationUnavailableException) inspectStableWorkflowMetadataFile(root, relative)
+            if (changed !is StableRevalidationUnavailableException) inspectStableWorkflowMetadataFile(root, relative, expectedRootFileKey = rootFileKey)
             throw changed
         }
     } catch (_: StableRegularFileAbsentException) {
@@ -812,20 +812,27 @@ class WorkflowAttemptStore private constructor(
         throw WorkflowStoreException("INVALID_STORAGE_ENTRY", "The persisted job storage could not be inspected.", cause = failure)
     }
 
+    private fun requireOwnedRootBinding() {
+        if (recordAttributes(root)?.fileKey() != rootFileKey) {
+            fail("INVALID_STORAGE_ENTRY", "The workflow storage directory changed during inspection.")
+        }
+    }
+
     private fun requireJobDirectory(directory: Path) {
         val attributes = recordAttributes(directory)
-        if (attributes?.isDirectory == true) return
+        if (attributes?.isDirectory == true) {
+            requireOwnedRootBinding()
+            return
+        }
         // A negative pathname probe is authoritative only under the directory the store opened.
         try {
             LinuxFilesystemSyscalls.openRoot(root).use { parent ->
                 val pinnedRoot = Files.readAttributes(LinuxFilesystemSyscalls.descriptorPath(parent), BasicFileAttributes::class.java)
-                if (rootFileKey == null || pinnedRoot.fileKey() != rootFileKey) {
+                if (pinnedRoot.fileKey() != rootFileKey) {
                     fail("INVALID_STORAGE_ENTRY", "The workflow storage directory changed during inspection.")
                 }
                 val entry = LinuxFilesystemSyscalls.openPathAtOrNull(parent.fd, directory.fileName.toString())?.use { it.identity }
-                if (recordAttributes(root)?.fileKey() != rootFileKey) {
-                    fail("INVALID_STORAGE_ENTRY", "The workflow storage directory changed during inspection.")
-                }
+                requireOwnedRootBinding()
                 if (entry == null && attributes == null) fail("JOB_NOT_FOUND", "The job storage directory is missing.")
                 if (entry != null && !entry.isDirectory && attributes != null) throw InadmissibleJobDirectoryException()
                 fail("INVALID_STORAGE_ENTRY", "The job storage entry changed during inspection.")
@@ -884,6 +891,7 @@ class WorkflowAttemptStore private constructor(
             if (!Files.isDirectory(normalized, NOFOLLOW_LINKS)) fail("INVALID_STORAGE_ROOT", "Workflow storage must be an owned directory.")
             val canonical = normalized.toRealPath()
             val rootFileKey = Files.readAttributes(canonical, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey()
+                ?: fail("INVALID_STORAGE_ROOT", "The workflow storage directory identity is unavailable.")
             val token = Any()
             if (JVM_OWNERS.putIfAbsent(canonical, token) != null) fail("OWNERSHIP_CONFLICT", "Another server owns this job storage; stop it before opening workflow storage.")
             var channel: FileChannel? = null
