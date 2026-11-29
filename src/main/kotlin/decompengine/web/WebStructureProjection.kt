@@ -194,87 +194,31 @@ internal object WebStructureProjectionCodec {
         if ((binding.plan == null) != (planOutcome.state == "not-recorded")) refused("plan outcome")
         header.end()
 
-        // Allocation charge for everything decoded below, checked before each allocation.
-        var allocated = 0L
-        fun charge(bytes: Long) {
-            if (bytes < 0 || bytes > WebProgramStructureBuilder.MAXIMUM_RETAINED_BYTES - allocated) refused("allocation")
-            allocated += bytes
-        }
-        val stringSection = input.section(2)
-        val count = stringSection.count(MAXIMUM_STRINGS, 4)
-        charge(16L + 4L * count)
-        val lengths = IntArray(count) { stringSection.int().also { if (it !in 0..MAXIMUM_STRING_BYTES) refused("string length") } }
-        var total = 0L
-        for (length in lengths) { total += length; charge(64L + 2L * length) }
-        if (total != stringSection.remaining().toLong()) refused("string bytes")
-        val strings = arrayOfNulls<String>(count)
-        for (index in 0 until count) strings[index] = stringSection.utf8(lengths[index])
-        stringSection.end()
-        fun string(index: Int): String = if (index in 0 until count) strings[index]!! else refused("string index")
-        fun optionalString(index: Int): String? = if (index == NONE) null else string(index)
+        val budget = DecodeBudget()
+        val strings = decodeStrings(input.section(2), budget)
+        fun string(index: Int): String = resolveString(strings, index)
 
         val fileSection = input.section(3)
         val fileCount = fileSection.count(WebSourceCatalogSnapshot.MAXIMUM_FILES, 4)
-        charge(16L + 4L * fileCount)
+        budget.charge(16L + 4L * fileCount)
         val paths = List(fileCount) { string(fileSection.int()) }
         // The duplicate check's set and the file-ID map (one node and one 64-hex identity string per path).
-        charge(fileCount * (48L + 48L + 64L + 2L * 96L) + 64L)
+        budget.charge(fileCount * (48L + 48L + 64L + 2L * 96L) + 64L)
         if (paths.toSet().size != paths.size) refused("duplicate source path")
         fileSection.end()
         if (shared != null && shared !in paths) refused("shared interface")
 
         val tableSection = input.section(4)
-        val tables = WebStructureKind.entries.map { kind ->
-            val maximum = if (kind == WebStructureKind.FUNCTION) WebProgramStructureBuilder.MAXIMUM_FUNCTIONS
-                else WebProgramStructureBuilder.MAXIMUM_GLOBALS_OR_TYPES
-            // Fixed columns: id, name, address, presence, status, offset, owner, flags, two reference counts, string count.
-            val rows = tableSection.count(maximum, 4 + 4 + 8 + 1 + 1 + 8 + 4 + 1 + 4 + 4 + 4 + 4)
-            charge(rows * 64L + 256L)
-            val ids = Array(rows) { string(tableSection.int()) }
-            val names = Array(rows) { optionalString(tableSection.int()) }
-            val addresses = LongArray(rows) { tableSection.long() }
-            val hasAddress = BooleanArray(rows) { tableSection.boolean() }
-            val statuses = WebExtractionStatus.entries
-            val status = Array(rows) { statuses.getOrNull(tableSection.byte()) ?: refused("status") }
-            val offsets = LongArray(rows) { tableSection.long().also { if (it < 0) refused("offset") } }
-            val owners = IntArray(rows) { tableSection.int().also { if (it < OWNER_NOT_RECORDED) refused("owner") } }
-            val implementation = BooleanArray(rows)
-            val recovery = BooleanArray(rows)
-            for (row in 0 until rows) {
-                val flags = tableSection.byte()
-                if (flags !in 0..3) refused("flags")
-                implementation[row] = flags and 1 != 0; recovery[row] = flags and 2 != 0
-            }
-            var referenceTotal = 0L
-            fun references(): Array<Array<String>> {
-                val sizes = IntArray(rows) { tableSection.int().also { if (it !in 0..WebProgramStructureBuilder.MAXIMUM_REFERENCES) refused("references") } }
-                val sum = sizes.fold(0L) { acc, value -> acc + value }
-                referenceTotal += sum
-                if (referenceTotal > WebProgramStructureBuilder.MAXIMUM_MODEL_REFERENCES || sum * 4 > tableSection.remaining()) refused("references")
-                charge(sum * 8 + rows * 24L)
-                return Array(rows) { row -> if (sizes[row] == 0) NO_IDENTIFIERS else Array(sizes[row]) { string(tableSection.int()) } }
-            }
-            val calls = references()
-            val globals = references()
-            val stringCounts = IntArray(rows) { tableSection.int().also { if (it < 0) refused("string count") } }
-            val orderSize = tableSection.count(rows, 4)
-            if (orderSize != 0 && orderSize != rows) refused("order")
-            charge(16L + 4L * orderSize)
-            val order = IntArray(orderSize) { tableSection.int().also { if (it !in 0 until rows) refused("order index") } }
-            // Reserve the identity map even when sorted IDs allow construction to wait for a lookup.
-            charge(16L + rows * 48L + 4L * Integer.highestOneBit(maxOf(1, rows * 2)) * 2)
-            WebStructureTable(kind, ids, names, addresses, hasAddress, status, offsets, owners, implementation, recovery, calls, globals,
-                stringCounts, presetAddressOrder = order.takeIf { orderSize == rows }, deferSortedIdIndex = true)
-        }
+        val tables = WebStructureKind.entries.map { decodeTable(tableSection, it, strings, budget) }
         tableSection.end()
 
         val moduleSection = input.section(5)
         // The smallest module is four string indices and five list counts (an empty module encodes to 36 bytes).
         val moduleCount = moduleSection.count(WebSourceCatalogSnapshot.MAXIMUM_FILES, 4 * 4 + 5 * 4)
-        charge(moduleCount * 256L)
+        budget.charge(moduleCount * 256L)
         fun list(): List<String> {
             val size = moduleSection.count(MAXIMUM_MODULE_LIST, 4)
-            charge(16L + 8L * size)
+            budget.charge(16L + 8L * size)
             return List(size) { string(moduleSection.int()) }
         }
         val modules = List(moduleCount) {
@@ -289,8 +233,8 @@ internal object WebStructureProjectionCodec {
             val path = factSection.text(); val sha256 = factSection.text(); val generator = factSection.text()
             val prompt = factSection.optionalText()
             val entityCount = factSection.count(WebProgramStructureBuilder.MAXIMUM_MODEL_REFERENCES, 4)
-            charge(16L + 8L * entityCount)
-            val entityIds = List(entityCount) { factSection.text { length -> charge(64L + 2L * length) } }
+            budget.charge(16L + 8L * entityCount)
+            val entityIds = List(entityCount) { factSection.text { length -> budget.charge(64L + 2L * length) } }
             val accepted = when (factSection.byte()) { NONE -> null; 0 -> false; 1 -> true; else -> refused("acceptance") }
             val roles = List(factSection.count(ProjectFileRole.entries.size, 4)) { factSection.text() }.map { wire ->
                 ProjectFileRole.entries.singleOrNull { it.wireName == wire } ?: refused("role")
@@ -298,7 +242,7 @@ internal object WebStructureProjectionCodec {
             val contentKind = factSection.text().let { wire -> ProjectContentKind.entries.singleOrNull { it.wireName == wire } ?: refused("content kind") }
             // GeneratedFileEvidence validates by sorting a copy (reference array, merge scratch and the result), then
             // checks uniqueness on equal neighbors without another allocation; charge the copy before constructing it.
-            charge(3L * (16L + 8L * entityCount) + 256L)
+            budget.charge(3L * (16L + 8L * entityCount) + 256L)
             GeneratedFileEvidence(path, sha256, generator, prompt, entityIds, accepted, roles, contentKind)
         }
         val facts = WebStructureManifestFacts(confidence, factSection.boolean(),
@@ -316,6 +260,78 @@ internal object WebStructureProjectionCodec {
             confidenceDeclared = facts.confidenceDeclared, manifestUnresolvedEntities = facts.unresolvedEntities,
             manifestUnresolvedImplementations = facts.unresolvedImplementations)
         WebStructureProjectionDecoded(index, WebStructureRetention(charges), facts)
+    }
+
+    /** Check allocation estimates before constructing each section's objects and arrays. */
+    private class DecodeBudget {
+        private var allocated = 0L
+
+        fun charge(bytes: Long) {
+            if (bytes < 0 || bytes > WebProgramStructureBuilder.MAXIMUM_RETAINED_BYTES - allocated) refused("allocation")
+            allocated += bytes
+        }
+    }
+
+    private fun decodeStrings(stringSection: Section, budget: DecodeBudget): Array<String> {
+        val count = stringSection.count(MAXIMUM_STRINGS, 4)
+        budget.charge(16L + 4L * count)
+        val lengths = stringSection.ints(count)
+        for (length in lengths) if (length !in 0..MAXIMUM_STRING_BYTES) refused("string length")
+        var total = 0L
+        for (length in lengths) { total += length; budget.charge(64L + 2L * length) }
+        if (total != stringSection.remaining().toLong()) refused("string bytes")
+        val strings = Array(count) { stringSection.utf8(lengths[it]) }
+        stringSection.end()
+        return strings
+    }
+
+    private fun resolveString(strings: Array<String>, index: Int): String =
+        if (index in strings.indices) strings[index] else refused("string index")
+
+    private fun decodeTable(tableSection: Section, kind: WebStructureKind, strings: Array<String>,
+        budget: DecodeBudget): WebStructureTable {
+        val maximum = if (kind == WebStructureKind.FUNCTION) WebProgramStructureBuilder.MAXIMUM_FUNCTIONS
+            else WebProgramStructureBuilder.MAXIMUM_GLOBALS_OR_TYPES
+        // Fixed columns: id, name, address, presence, status, offset, owner, flags, two reference counts, string count.
+        val rows = tableSection.count(maximum, 4 + 4 + 8 + 1 + 1 + 8 + 4 + 1 + 4 + 4 + 4 + 4)
+        budget.charge(rows * 64L + 256L)
+        val ids = Array(rows) { resolveString(strings, tableSection.int()) }
+        val names = Array(rows) { tableSection.int().let { if (it == NONE) null else resolveString(strings, it) } }
+        val addresses = tableSection.longs(rows)
+        val hasAddress = BooleanArray(rows) { tableSection.boolean() }
+        val statuses = WebExtractionStatus.entries
+        val status = Array(rows) { statuses.getOrNull(tableSection.byte()) ?: refused("status") }
+        val offsets = tableSection.longs(rows)
+        for (offset in offsets) if (offset < 0) refused("offset")
+        val owners = tableSection.ints(rows)
+        for (owner in owners) if (owner < OWNER_NOT_RECORDED) refused("owner")
+        val implementation = BooleanArray(rows)
+        val recovery = BooleanArray(rows)
+        for (row in 0 until rows) {
+            val flags = tableSection.byte()
+            if (flags !in 0..3) refused("flags")
+            implementation[row] = flags and 1 != 0; recovery[row] = flags and 2 != 0
+        }
+        var referenceTotal = 0L
+        fun references(): Array<Array<String>> {
+            val sizes = IntArray(rows) { tableSection.int().also { if (it !in 0..WebProgramStructureBuilder.MAXIMUM_REFERENCES) refused("references") } }
+            val sum = sizes.fold(0L) { acc, value -> acc + value }
+            referenceTotal += sum
+            if (referenceTotal > WebProgramStructureBuilder.MAXIMUM_MODEL_REFERENCES || sum * 4 > tableSection.remaining()) refused("references")
+            budget.charge(sum * 8 + rows * 24L)
+            return Array(rows) { row -> if (sizes[row] == 0) NO_IDENTIFIERS else Array(sizes[row]) { resolveString(strings, tableSection.int()) } }
+        }
+        val calls = references()
+        val globals = references()
+        val stringCounts = IntArray(rows) { tableSection.int().also { if (it < 0) refused("string count") } }
+        val orderSize = tableSection.count(rows, 4)
+        if (orderSize != 0 && orderSize != rows) refused("order")
+        budget.charge(16L + 4L * orderSize)
+        val order = IntArray(orderSize) { tableSection.int().also { if (it !in 0 until rows) refused("order index") } }
+        // Reserve the identity map even when sorted IDs allow construction to wait for a lookup.
+        budget.charge(16L + rows * 48L + 4L * Integer.highestOneBit(maxOf(1, rows * 2)) * 2)
+        return WebStructureTable(kind, ids, names, addresses, hasAddress, status, offsets, owners, implementation, recovery, calls, globals,
+            stringCounts, presetAddressOrder = order.takeIf { orderSize == rows }, deferSortedIdIndex = true)
     }
 
     private val NO_IDENTIFIERS = emptyArray<String>()
@@ -370,6 +386,19 @@ internal object WebStructureProjectionCodec {
             .onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
         fun int(): Int = buffer.getInt()
         fun long(): Long = buffer.getLong()
+        // Only used for fixed columns whose entire range was checked by count().
+        fun ints(size: Int): IntArray {
+            val values = IntArray(size)
+            buffer.asIntBuffer().get(values)
+            buffer.position(buffer.position() + size * Int.SIZE_BYTES)
+            return values
+        }
+        fun longs(size: Int): LongArray {
+            val values = LongArray(size)
+            buffer.asLongBuffer().get(values)
+            buffer.position(buffer.position() + size * Long.SIZE_BYTES)
+            return values
+        }
         fun byte(): Int = buffer.get().toInt()
         fun boolean(): Boolean = when (buffer.get().toInt()) { 0 -> false; 1 -> true; else -> refused("boolean") }
         fun remaining(): Int = buffer.remaining()
@@ -382,9 +411,12 @@ internal object WebStructureProjectionCodec {
         fun utf8(length: Int): String {
             if (length > buffer.remaining()) refused("string bytes")
             val start = buffer.position()
-            var ascii = true
-            for (index in start until start + length) if (buffer.get(index) < 0) { ascii = false; break }
-            val value = if (ascii) String(buffer.array(), buffer.arrayOffset() + start, length, Charsets.ISO_8859_1)
+            val bytes = buffer.array()
+            val offset = buffer.arrayOffset() + start
+            var index = offset
+            val end = offset + length
+            while (index < end && bytes[index] >= 0) index++
+            val value = if (index == end) String(bytes, offset, length, Charsets.ISO_8859_1)
                 else try { decoder.decode(buffer.duplicate().position(start).limit(start + length) as ByteBuffer).toString() }
                     catch (_: CharacterCodingException) { refused("utf-8") }
             buffer.position(start + length)
