@@ -53,64 +53,65 @@ internal object AuthoredValidationReceiptMetadata {
     val runtimeSha256 = sha256(OracleJson.canonicalBytes(runtime))
 }
 
+private fun encoded(bytes: ByteArray) = JsonPrimitive(Base64.getEncoder().encodeToString(bytes))
+internal fun authoredValidationExecutableManifest(role: String): String? = when (role) {
+    "reference" -> "1".repeat(64)
+    "candidate" -> "2".repeat(64)
+    else -> null
+}
+private fun sandboxFields(fields: List<Pair<String, String>>) = JsonArray(fields.map { (name, value) ->
+    JsonArray(listOf(JsonPrimitive(name), JsonPrimitive(value)))
+})
+private fun sandboxDigest(fields: List<Pair<String, String>>) = sha256(buildString {
+    fields.forEach { (name, value) -> append(name.length).append(':').append(name)
+        .append(value.length).append(':').append(value).append(';') }
+}.toByteArray(Charsets.UTF_8))
+internal fun authoredValidationOutputQuota() = buildJsonObject {
+    put("provider", "dedicated-tmpfs-size+nr_inodes"); put("mountId", 1); put("maximumBytes", 4096)
+    put("maximumEntries", 20); put("mountPathSha256", sha256("/PRIVATE-output".toByteArray(Charsets.UTF_8)))
+}
+internal fun authoredValidationScope(role: String, id: String?, exit: Int = 0, stdout: ByteArray = byteArrayOf(0, -1),
+    stderr: ByteArray = byteArrayOf(10)): JsonObject = buildJsonObject {
+    put("role", role); put("inputId", id?.let(::JsonPrimitive) ?: JsonNull)
+    val command = listOf("PRIVATE-command")
+    put("output", buildJsonObject {
+        put("command", JsonArray(command.map(::JsonPrimitive)))
+        put("exitCode", exit); put("stdoutBase64", encoded(stdout)); put("stderrBase64", encoded(stderr)); put("networkIsolated", true)
+    })
+    val quota = authoredValidationOutputQuota()
+    put("writableQuota", quota)
+    val fields = linkedMapOf("provider" to "bubblewrap+systemd-cgroup-v2",
+        "launch[0].purpose" to "CANDIDATE_VALIDATION", "launch[0].mergeError" to "false",
+        "launch[0].writableMountClosure" to "9".repeat(64),
+        "launch[0].command" to acpSandboxCanonicalStringDigest(command),
+        "authority[0].mode" to "READ_WRITE", "PRIVATE-host-field" to "PRIVATE-peer-path")
+    for (name in listOf("cgroup.pids", "cgroup.memory", "cgroup.cpu", "network", "nestedUserns", "newSession",
+            "dieWithParent", "launch[0].gate.positiveByte")) fields[name] = "true"
+    authoredValidationExecutableManifest(role)?.let {
+        fields["launch[0].executable.manifest"] = it; fields["launch[0].executable.configuredManifest"] = it
+    }
+    for ((field, key) in mapOf("provider" to "provider", "mount" to "mountId", "bytes" to "maximumBytes",
+            "entries" to "maximumEntries", "path" to "mountPathSha256"))
+        fields["authority[0].quota.$field"] = quota.getValue(key).jsonPrimitive.content
+    put("sandboxSha256", sandboxDigest(fields.toList())); put("sandboxFields", sandboxFields(fields.toList()))
+    put("cleanupVerified", true)
+}
+
 /** Authored receipt DTOs and rendered strings only. No validation, process, server or browser trial. */
 class RecordedRepairValidationCasesTest {
     private val graph = "a".repeat(64)
     private val nonce = "validation_" + "b".repeat(32)
     private data class Fixture(val binding: RepairRecordedValidationObservation, val root: JsonObject, val bytes: ByteArray,
         val diffBytes: ByteArray? = null)
-    private fun encoded(bytes: ByteArray) = JsonPrimitive(Base64.getEncoder().encodeToString(bytes))
-    private fun executableManifest(role: String): String? = when (role) {
-        "reference" -> "1".repeat(64)
-        "candidate" -> "2".repeat(64)
-        else -> null
-    }
-    private fun sandboxFields(fields: List<Pair<String, String>>) = JsonArray(fields.map { (name, value) ->
-        JsonArray(listOf(JsonPrimitive(name), JsonPrimitive(value)))
-    })
-    private fun sandboxDigest(fields: List<Pair<String, String>>) = sha256(buildString {
-        fields.forEach { (name, value) -> append(name.length).append(':').append(name)
-            .append(value.length).append(':').append(value).append(';') }
-    }.toByteArray(Charsets.UTF_8))
-    private fun outputQuota() = buildJsonObject {
-        put("provider", "dedicated-tmpfs-size+nr_inodes"); put("mountId", 1); put("maximumBytes", 4096)
-        put("maximumEntries", 20); put("mountPathSha256", sha256("/PRIVATE-output".toByteArray(Charsets.UTF_8)))
-    }
-    private fun scope(role: String, id: String?, exit: Int = 0, stdout: ByteArray = byteArrayOf(0, -1),
-        stderr: ByteArray = byteArrayOf(10)): JsonObject = buildJsonObject {
-        put("role", role); put("inputId", id?.let(::JsonPrimitive) ?: JsonNull)
-        val command = listOf("PRIVATE-command")
-        put("output", buildJsonObject {
-            put("command", JsonArray(command.map(::JsonPrimitive)))
-            put("exitCode", exit); put("stdoutBase64", encoded(stdout)); put("stderrBase64", encoded(stderr)); put("networkIsolated", true)
-        })
-        val quota = outputQuota()
-        put("writableQuota", quota)
-        val fields = linkedMapOf("provider" to "bubblewrap+systemd-cgroup-v2",
-            "launch[0].purpose" to "CANDIDATE_VALIDATION", "launch[0].mergeError" to "false",
-            "launch[0].writableMountClosure" to "9".repeat(64),
-            "launch[0].command" to acpSandboxCanonicalStringDigest(command),
-            "authority[0].mode" to "READ_WRITE", "PRIVATE-host-field" to "PRIVATE-peer-path")
-        for (name in listOf("cgroup.pids", "cgroup.memory", "cgroup.cpu", "network", "nestedUserns", "newSession",
-                "dieWithParent", "launch[0].gate.positiveByte")) fields[name] = "true"
-        executableManifest(role)?.let {
-            fields["launch[0].executable.manifest"] = it; fields["launch[0].executable.configuredManifest"] = it
-        }
-        for ((field, key) in mapOf("provider" to "provider", "mount" to "mountId", "bytes" to "maximumBytes",
-                "entries" to "maximumEntries", "path" to "mountPathSha256"))
-            fields["authority[0].quota.$field"] = quota.getValue(key).jsonPrimitive.content
-        put("sandboxSha256", sandboxDigest(fields.toList())); put("sandboxFields", sandboxFields(fields.toList()))
-        put("cleanupVerified", true)
-    }
     private fun fixture(count: Int = 2, outcome: RepairValidationObservedOutcome = RepairValidationObservedOutcome.BEHAVIOR_CHECKED,
         mismatch: Boolean = false, exit: Int = 0): Fixture {
         val ids = (0 until count).map { "PRIVATE-case-" + it.toString().padStart(4, '0') }
         val corpus = repairRegressionCorpusSha256(ids.map { ProcessInput(it) })
         val original = "6".repeat(64).takeUnless { outcome == RepairValidationObservedOutcome.COMPILE_VALID }
         val rebuilt = "7".repeat(64).takeUnless { outcome == RepairValidationObservedOutcome.COMPILE_FAILED }
-        val scopes = listOf(scope("build", null, if (outcome == RepairValidationObservedOutcome.COMPILE_FAILED) 2 else 0)) +
+        val scopes = listOf(authoredValidationScope("build", null, if (outcome == RepairValidationObservedOutcome.COMPILE_FAILED) 2 else 0)) +
             if (outcome == RepairValidationObservedOutcome.BEHAVIOR_CHECKED) ids.flatMapIndexed { index, id ->
-                listOf(scope("reference", id, exit), scope("candidate", id, exit,
+                listOf(authoredValidationScope("reference", id, exit), authoredValidationScope("candidate", id, exit,
                     if (mismatch && index == 0) byteArrayOf(0, 1) else byteArrayOf(0, -1)))
             } else emptyList()
         val root = buildJsonObject {
@@ -124,10 +125,10 @@ class RecordedRepairValidationCasesTest {
             put("sourceSnapshot", AuthoredValidationReceiptMetadata.snapshot)
             put("buildOutputLink", buildJsonObject {
                 put("path", "build"); put("role", "application-owned-output-link"); put("target", "/PRIVATE-output/program")
-                put("quota", outputQuota())
+                put("quota", authoredValidationOutputQuota())
             })
             fun executable(hash: String?, role: String) = hash?.let { buildJsonObject {
-                put("sha256", it); put("runtimeManifestSha256", requireNotNull(executableManifest(role)))
+                put("sha256", it); put("runtimeManifestSha256", requireNotNull(authoredValidationExecutableManifest(role)))
                 put("role", role); put("mode", 320); put("bytes", 1)
             } } ?: JsonNull
             put("originalExecutable", executable(original, "reference")); put("rebuiltExecutable", executable(rebuilt, "candidate"))
@@ -264,25 +265,25 @@ class RecordedRepairValidationCasesTest {
         }
     }
     @Test fun `self consistent scope quotas must equal the application owned output quota across every role`() {
-        val f = fixture(); val quota = outputQuota()
+        val f = fixture(); val quota = authoredValidationOutputQuota()
         val variants = listOf(quota + ("mountId" to JsonPrimitive(2)), quota + ("maximumBytes" to JsonPrimitive(8192)),
             quota + ("maximumEntries" to JsonPrimitive(40)), quota + ("mountPathSha256" to JsonPrimitive("9".repeat(64))))
         for (index in 0 until f.root.getValue("scopes").jsonArray.size) for (variant in variants) {
             val changed = withScopeQuota(f, index, JsonObject(variant))
             val scope = changed.root.getValue("scopes").jsonArray[index].jsonObject
-            requireRecordedRepairValidationSandbox(scope, executableManifest(scope.getValue("role").jsonPrimitive.content))
+            requireRecordedRepairValidationSandbox(scope, authoredValidationExecutableManifest(scope.getValue("role").jsonPrimitive.content))
             corrupt(changed)
         }
     }
     @Test fun `a rebound output link cannot borrow independently consistent scopes from another staging area`() {
         val f = fixture(); val link = f.root.getValue("buildOutputLink").jsonObject
-        val quota = JsonObject(outputQuota() + ("mountPathSha256" to JsonPrimitive(sha256("/PRIVATE-other".toByteArray(Charsets.UTF_8)))))
+        val quota = JsonObject(authoredValidationOutputQuota() + ("mountPathSha256" to JsonPrimitive(sha256("/PRIVATE-other".toByteArray(Charsets.UTF_8)))))
         val changedLink = JsonObject(link + mapOf("target" to JsonPrimitive("/PRIVATE-other/program"), "quota" to quota))
         assertEquals(quota, requireRecordedRepairValidationOutputQuota(changedLink))
         corrupt(rebind(f, JsonObject(f.root + ("buildOutputLink" to changedLink))))
     }
     @Test fun `coherent output link and every scope quota preserve existing normal case comparisons`() {
-        val f = fixture(); val quota = JsonObject(outputQuota() + mapOf("mountId" to JsonPrimitive(3),
+        val f = fixture(); val quota = JsonObject(authoredValidationOutputQuota() + mapOf("mountId" to JsonPrimitive(3),
             "maximumBytes" to JsonPrimitive(8192), "maximumEntries" to JsonPrimitive(40),
             "mountPathSha256" to JsonPrimitive(sha256("/PRIVATE-other".toByteArray(Charsets.UTF_8)))))
         var changed = f
@@ -290,7 +291,7 @@ class RecordedRepairValidationCasesTest {
         for (index in 0 until f.root.getValue("scopes").jsonArray.size) {
             assertEquals("bubblewrap+systemd-cgroup-v2", fields(changed, index).toMap().getValue("provider"))
             requireRecordedRepairValidationSandbox(changed.root.getValue("scopes").jsonArray[index].jsonObject,
-                executableManifest(changed.root.getValue("scopes").jsonArray[index].jsonObject.getValue("role").jsonPrimitive.content))
+                authoredValidationExecutableManifest(changed.root.getValue("scopes").jsonArray[index].jsonObject.getValue("role").jsonPrimitive.content))
         }
         val link = f.root.getValue("buildOutputLink").jsonObject
         changed = rebind(changed, JsonObject(changed.root + ("buildOutputLink" to JsonObject(link +

@@ -22,6 +22,7 @@ import decompengine.repair.RepairBudgetExceededException
 import decompengine.repair.RepairCandidateValidationOutcome
 import decompengine.repair.RepairCandidateValidationRequest
 import decompengine.repair.RepairResourceBudget
+import decompengine.repair.MAXIMUM_REPAIR_VALIDATION_ARTIFACT_BYTES
 import decompengine.repair.RepairValidationAssurance
 import decompengine.repair.RepairValidationProof
 import decompengine.repair.RepairValidationFailureEvidence
@@ -486,7 +487,7 @@ private class GeneratedCValidationReceipt(private val request: RepairCandidateVa
     private var source: JsonObject = JsonObject(emptyMap())
     private var outputLink: JsonObject = JsonObject(emptyMap())
     private var retainedMetadata = 0L
-    private val maximumBytes = minOf(request.budget.maximumIndexEvidenceBytes, 64L * 1024 * 1024).toInt()
+    private val maximumBytes = minOf(request.budget.maximumIndexEvidenceBytes, MAXIMUM_REPAIR_VALIDATION_ARTIFACT_BYTES).toInt()
 
     fun snapshot(snapshot: GeneratedCValidationSnapshot) {
         source = JsonObject(mapOf("manifestSha256" to JsonPrimitive(snapshot.sourceManifestSha256),

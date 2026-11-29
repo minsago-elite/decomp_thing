@@ -1305,6 +1305,13 @@ class UploadServer(
         // under reports must pass the report projection rather than the source exemption.
         val committedSource = sourcePath.isNotEmpty() && (!sourcePath.startsWith("reports/") || sourcePath == "reports/build_contract.json")
         val public = when {
+            decompengine.repair.validationObservationReceiptPath(sourcePath) ->
+                WebValidationReceiptProjection.project(artifact.bytes) ?: webArtifactProjectionUnavailable()
+            !committedSource && name.toString().endsWith(".validation.json") ->
+                // Older producers also used this suffix. Return just the file identity for unknown formats.
+                WebValidationReceiptProjection.project(artifact.bytes) ?: buildJsonObject {
+                    put("storedSha256", artifact.sha256); put("sizeBytes", artifact.bytes.size.toString())
+                }.toString().toByteArray()
             committedSource -> progressArtifactProjection(relativePath, artifact.bytes)
             progress || name.toString().endsWith(".json", ignoreCase = true) -> WebReportProjection.project(progress, artifact.bytes, redaction)
             else -> WebReportProjection.legacyText(artifact.bytes, redaction)

@@ -19,11 +19,13 @@ import kotlinx.serialization.json.longOrNull
 /** Returned validation operation, independent of the later candidate acceptance decision. */
 enum class RepairValidationObservedOutcome { COMPILE_FAILED, COMPILE_VALID, BEHAVIOR_CHECKED }
 
+internal const val MAXIMUM_REPAIR_VALIDATION_ARTIFACT_BYTES = 64L * 1024 * 1024
+
 /** A primary receipt and a derived diff have distinct roles even when both are JSON. */
 data class RepairValidationObservedArtifact(val path: String, val sha256: String, val bytes: Long) {
     init {
         require((validationReportPath(path) || validationObservationReceiptPath(path) || validationObservationDiffPath(path)) &&
-            validationDigest(sha256) && bytes in 1..64L * 1024 * 1024)
+            validationDigest(sha256) && bytes in 1..MAXIMUM_REPAIR_VALIDATION_ARTIFACT_BYTES)
     }
 
     internal fun toJsonObject() = JsonObject(mapOf("path" to JsonPrimitive(path),
@@ -118,7 +120,7 @@ internal fun repairValidationDiffInputIds(root: JsonObject): List<String> {
 
 /** Cleanup's quarantine guard verifies the exact admitted payload twice before unlink. */
 internal fun reserveRepairValidationArtifactCleanupBytes(bytes: Long, remaining: Long): Long {
-    require(bytes in 1..64L * 1024 * 1024 && remaining in 0..2L * 64 * 1024 * 1024)
+    require(bytes in 1..MAXIMUM_REPAIR_VALIDATION_ARTIFACT_BYTES && remaining in 0..2L * 64 * 1024 * 1024)
     if (bytes > remaining / 2) throw RepairBudgetExceededException("validation artifact cleanup exceeds its evidence allowance")
     return remaining - 2L * bytes
 }

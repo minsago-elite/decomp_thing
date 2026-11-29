@@ -10,6 +10,7 @@ import decompengine.oracle.core.OracleJson
 import decompengine.oracle.core.StrictJsonLimits
 import decompengine.oracle.core.StrictJsonException
 import decompengine.project.ArchiveTransportLayout
+import decompengine.repair.StableFileChangedException
 import decompengine.repair.StableRegularFile
 import decompengine.repair.readStableJobMetadataFile
 import decompengine.repair.readStableRegularFile
@@ -472,7 +473,7 @@ class JobStore internal constructor(
             // Refuse growth before a chunk past the initially authorized size is hashed or consumed, so byte ceilings
             // and page budgets cannot be exceeded while waiting for the final size revalidation.
             decompengine.repair.hashStableRegularFile(root, "$jobId/$relativePath", { size -> authorized = size; declaredSize(size) },
-                { _, total -> require(total <= authorized) { "artifact grew while it was read" } },
+                { _, total -> if (total > authorized) throw StableFileChangedException("artifact grew while it was read") },
                 cancellationCheck,
                 // Descriptor pinning contains the path, not the inode: refuse a second name (hard link to bytes
                 // owned elsewhere) before any byte is declared or consumed, as the bounded readers do.

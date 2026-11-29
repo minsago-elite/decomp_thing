@@ -5,8 +5,15 @@ import decompengine.repair.RepairPublicationCommitment
 import decompengine.repair.RepairPublicationOwner
 import decompengine.repair.RepairValidationInvocation
 import decompengine.repair.repairValidationReceiptPath
+import decompengine.repair.repairRegressionCorpusSha256
+import decompengine.validation.ProcessInput
 import kotlinx.serialization.json.*
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.io.RandomAccessFile
+import java.util.Base64
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.*
@@ -15,11 +22,51 @@ class WebValidationReceiptHttpTest {
     private val root = Files.createTempDirectory(Files.createDirectories(Path.of("build/test-tmp")), "receipt-http-")
     private val jobs = JobStore(root)
     private val job = jobs.createFromUpload("receipt.elf", elfFixture()).id
-    private val source = "a".repeat(64)
+    private val source = AuthoredValidationReceiptMetadata.sourceSha256
     private val revision = "source_$source"
+    private val processInput = ProcessInput("private-case", listOf("/home/private/argument"), "stdin-private-token".toByteArray())
     private val invocation = RepairValidationInvocation("validation_" + "b".repeat(32), "run_00000001",
-        "root_" + "c".repeat(24), source, source, source, source)
-    private val stored = """{"result":"passed","apiKey":"receipt-private-value"}""".toByteArray()
+        "root_" + "c".repeat(24), source, source, source, repairRegressionCorpusSha256(listOf(processInput)))
+    private val stored = receipt()
+    private val summary = buildJsonObject {
+        put("schemaVersion", 2); put("outcome", "behavior-checked"); put("caseCount", 1)
+        put("matches", true); put("cleanupVerified", true)
+    }
+    private fun receipt(stdout: String = "stdout-private-token"): ByteArray {
+        val input = buildJsonObject {
+            put("id", processInput.id); put("args", JsonArray(processInput.args.map(::JsonPrimitive)))
+            put("stdinBase64", Base64.getEncoder().encodeToString(processInput.stdin))
+        }
+        return buildJsonObject {
+            put("schemaVersion", 2); put("provider", "generated-c-linux-bubblewrap-cgroup-v1")
+            put("profileId", AuthoredValidationReceiptMetadata.profileId); put("profileSha256", invocation.profileSha256)
+            put("indexSha256", invocation.indexSha256); put("sourceRevisionSha256", source)
+            put("regressionCorpusSha256", invocation.regressionCorpusSha256)
+            put("runtimeSha256", AuthoredValidationReceiptMetadata.runtimeSha256)
+            put("runtimeConfiguration", AuthoredValidationReceiptMetadata.runtime)
+            put("sourceSnapshot", AuthoredValidationReceiptMetadata.snapshot)
+            put("behaviorBudgetEvidence", decompengine.project.GeneratedCValidationBudgetPolicy.DEFAULT
+                .admit(AuthoredValidationReceiptMetadata.context.budget))
+            put("buildOutputLink", buildJsonObject {
+                put("path", "build"); put("role", "application-owned-output-link"); put("target", "/PRIVATE-output/program")
+                put("quota", authoredValidationOutputQuota())
+            })
+            for ((key, role) in listOf("originalExecutable" to "reference", "rebuiltExecutable" to "candidate")) {
+                put(key, buildJsonObject {
+                    put("sha256", source); put("runtimeManifestSha256", authoredValidationExecutableManifest(role))
+                    put("bytes", 1); put("mode", 320); put("role", role)
+                })
+            }
+            put("inputs", buildJsonArray { add(input) })
+            put("scopes", buildJsonArray {
+                for (role in listOf("build", "reference", "candidate")) add(authoredValidationScope(role,
+                    processInput.id.takeUnless { role == "build" }, stdout = stdout.toByteArray(),
+                    stderr = "stderr-private-token".toByteArray()))
+            })
+            put("outcome", "behavior-checked"); put("caseCount", 1); put("matches", true)
+            put("cleanupVerified", true); put("assurance", "strict-contained")
+        }.toString().toByteArray()
+    }
     private val digest = WebExplorationArtifact.sha256(stored)
     private val octets = mapOf("Accept" to "application/octet-stream")
 
@@ -90,8 +137,14 @@ class WebValidationReceiptHttpTest {
             assertEquals(200, content.statusCode(), content.text())
             assertEquals(digest, content.headers().firstValue("X-Decomp-Artifact-SHA256").orElseThrow())
             assertEquals("redacted", content.headers().firstValue("X-Decomp-Content-Projection").orElseThrow())
-            assertEquals("passed", content.json().getValue("result").jsonPrimitive.content)
-            assertFalse(content.text().contains("receipt-private-value"))
+            assertEquals(summary, content.json())
+            val servedDigest = WebExplorationArtifact.sha256(content.body())
+            assertNotEquals(digest, servedDigest)
+            assertEquals(servedDigest, content.headers().firstValue("X-Decomp-Content-SHA256").orElseThrow())
+            assertEquals(304, browser.get("$detail/content", octets + ("If-None-Match" to "\"$servedDigest\"")).statusCode())
+            val range = browser.get("$detail/content", octets + ("Range" to "bytes=0-6"))
+            assertEquals(206, range.statusCode())
+            assertContentEquals(content.body().copyOfRange(0, 7), range.body())
 
             Files.writeString(file(run, digest), """{"result":"failed"}""")
             browser.assertArtifactError(detail, 409, "ARTIFACT_CHANGED")
@@ -99,6 +152,64 @@ class WebValidationReceiptHttpTest {
             assertTrue(changed.getValue("items").jsonArray.isEmpty())
             assertEquals(1, changed.getValue("unavailableFiles").jsonPrimitive.int)
         }
+    }
+
+    @Test fun `receipt projection agrees across descriptors and downloads for large streams and unsupported documents`() {
+        val large = complete(bytes = receipt("s".repeat(1024 * 1024)))
+        val invalid = complete(bytes = stored + "trailing data".toByteArray())
+        val tooDeep = complete(bytes = stored.decodeToString().replace("\"inputs\":[", "\"extra\":" +
+            "[".repeat(40) + "0" + "]".repeat(40) + ",\"inputs\":[").toByteArray())
+        val tooManyTokens = complete(bytes = stored.decodeToString().replace("\"inputs\":[",
+            "\"extra\":[" + "0,".repeat(250_000) + "0],\"inputs\":[").toByteArray())
+        withBrowser { browser ->
+            for (run in listOf(large, invalid, tooDeep, tooManyTokens)) {
+                val projection = if (run == large) "redacted" else "unavailable"
+                val id = assertNotNull(run.acceptedRevision).artifactId
+                val detail = "${artifacts(job)}/$id"
+                val entry = browser.get("${artifacts(job)}?runId=${run.runId}").ok().getValue("items").jsonArray.single()
+                assertEquals(entry, browser.get(detail).ok())
+                assertEquals(projection, entry.jsonObject.getValue("content").jsonObject.getValue("projection").jsonPrimitive.content)
+                val response = browser.get("$detail/content", octets)
+                if (run == large) {
+                    assertEquals(200, response.statusCode(), response.text()); assertEquals(summary, response.json())
+                } else {
+                    assertEquals(409, response.statusCode()); assertEquals("ARTIFACT_PROJECTION_UNAVAILABLE", response.errorCode())
+                }
+                for (ceiling in listOf(WebValidationReceiptProjection.MAXIMUM_BYTES, WebArtifactCatalog.MAXIMUM_ARTIFACT_BYTES)) {
+                    RandomAccessFile(file(run, run.acceptedRevision.artifactSha256).toFile(), "rw").use { it.setLength(ceiling + 1) }
+                    browser.assertArtifactError(detail, 409, "ARTIFACT_CHANGED")
+                }
+            }
+        }
+    }
+
+    @Test fun `legacy receipt paths serve the safe summary and historical validation files retain an identity-only download`() {
+        val run = complete()
+        val primary = file(run, digest)
+        val alias = root.resolve(job).resolve("reports/runs/${run.runId}/source-tree/reports/iteration_1.validation.json")
+        Files.write(alias, stored)
+        val old = alias.resolveSibling("older.validation.json")
+        Files.writeString(old, """{"stdinBase64":"cHJpdmF0ZQ==","oldFormat":true}""")
+        val server = UploadServer("127.0.0.1", 0, root, JobAnalyzer { _, _ -> error("unexpected analysis") },
+            JobReconstructor { _, _ -> error("unexpected reconstruction") })
+        server.start()
+        try {
+            val headers = legacySessionHeaders(server)
+            HttpClient.newHttpClient().use { http ->
+                for (path in listOf(primary, alias, old)) {
+                    val relative = root.resolve(job).relativize(path)
+                    val request = HttpRequest.newBuilder(URI("http://127.0.0.1:${server.serverPort}/jobs/$job/artifacts/$relative"))
+                    headers.forEach { (key, value) -> request.header(key, value) }
+                    val response = http.send(request.GET().build(), HttpResponse.BodyHandlers.ofByteArray())
+                    assertEquals(200, response.statusCode(), response.text())
+                    if (path != old) assertEquals(summary, response.json())
+                    else assertEquals(buildJsonObject {
+                        put("storedSha256", WebExplorationArtifact.sha256(Files.readAllBytes(old)))
+                        put("sizeBytes", Files.size(old).toString())
+                    }, response.json())
+                }
+            }
+        } finally { server.stop() }
     }
 
     @Test fun `foreign jobs runs and revisions and unbound legacy repairs cannot resolve the receipt`() {

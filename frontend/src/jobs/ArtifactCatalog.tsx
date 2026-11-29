@@ -176,9 +176,9 @@ export function ArtifactCatalog({ jobId, runId, revisionId, basePath, onDeleted 
             <dt>{copy.revision}</dt><dd>{item.binding.revisionId === null ? copy.noRevision : <code>{item.binding.revisionId}</code>}</dd>
           </dl>
           {item.content?.projection === 'unavailable'
-            ? <p class="artifact-projection-unavailable"><strong>{copy.projectionUnavailable}</strong></p>
+            ? <p class="artifact-projection-unavailable"><strong>{item.family === 'validation-receipt' ? copy.receiptUnavailable : copy.projectionUnavailable}</strong></p>
             : <>
-              <p>{item.content?.projection === 'redacted' ? copy.projectionRedacted : copy.downloadCheck}</p>
+              <p>{item.family === 'validation-receipt' ? copy.receiptSummary : item.content?.projection === 'redacted' ? copy.projectionRedacted : copy.downloadCheck}</p>
               <a href={item.contentHref} download={item.displayName}
                 aria-label={textMessage(copy.download, { name: item.displayName })}>{message(copy.download, { name: <bdi>{item.displayName}</bdi> })}</a>
             </>}
