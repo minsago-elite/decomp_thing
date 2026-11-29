@@ -7527,6 +7527,11 @@ private fun <T> withPinnedRegularFile(
         if (!authorized.identity.isRegularFile || authorized.identity.isSymbolicLink) {
             throw StableFileUnavailableException("stable file-read target is not a regular non-symbolic-link file: $normalized")
         }
+        try {
+            LinuxFilesystemSyscalls.authenticateNamedRegularFile(parent.fd, parts.last(), authorized, "stable file-read target")
+        } catch (_: java.io.IOException) {
+            throw StableFileChangedException("stable file-read target changed during authorization")
+        }
         afterAuthorization?.invoke()
         readable = LinuxFilesystemSyscalls.openReadableFrom(authorized)
         requireUnchanged(readable.identity == authorized.identity) {

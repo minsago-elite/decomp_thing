@@ -1401,7 +1401,7 @@ internal object LinuxFilesystemSyscalls {
     }
 
     /** Authenticates that a named open still denotes the regular file returned to the caller. */
-    private fun authenticateNamedRegularFile(
+    internal fun authenticateNamedRegularFile(
         parentFd: Int,
         name: String,
         opened: LinuxDescriptor,
