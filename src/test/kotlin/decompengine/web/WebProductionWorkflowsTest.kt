@@ -628,6 +628,54 @@ class WebProductionWorkflowsTest {
     }
 
     @Test
+    fun `repair admission is fenced through publication and a later repair checks its private copy`() = withRoot { root ->
+        val store = JobStore(root)
+        val job = store.createFromUpload("follow-on.elf", elfFixture())
+        val engines = FakeEngines().also { it.ownedRepair = ::commitReleaseObservation }
+        val registrations = adapters(engines)
+        val repair = registrations.single { it.workflow == WorkflowKind.REPAIR }
+        lateinit var service: WebJobService
+        fun start(id: String, key: String) = service.requestDurableStart(job.id, version(service, job.id),
+            NewWorkflowAttempt(WorkflowKind.REPAIR, WebWorkflowDefaults.REPAIR, id, "agent-acp"), key).attempt
+        var competingStarts = 0
+        val observed = object : DurableWebWorkflowAdapter by repair {
+            override val publication = DurableWebWorkflowPublication { context ->
+                val accepted = repair.publication!!.verify(context)
+                if (accepted != null) {
+                    // The adapter has finished reading. Its completed candidate is selectable, but this
+                    // worker still owns the job until the service commits the verified reference.
+                    assertCode("ACTIVE_RUN") { start(accepted.revisionId, "concurrent_repair_start") }
+                    competingStarts++
+                }
+                accepted
+            }
+        }
+        service = service(store, registrations - repair + observed)
+        service.use {
+            service.initializeExistingStorage()
+            val input = service.requestDurableStart(job.id, version(service, job.id),
+                NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, WebWorkflowDefaults.RECONSTRUCT_EVIDENCE,
+                    harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY), "initial_reconstruct_start").attempt
+            val first = start(input.candidate!!.revisionId, "initial_repair_start")
+            val accepted = assertNotNull(first.acceptedRevision)
+            assertEquals(1, competingStarts)
+            val source = store.runReportsDirectory(job.id, first.runId).resolve("source-tree/code.c")
+            engines.ownedRepair = null
+            engines.repairBody = { copy ->
+                assertTrue(copy.resolve("code.c") != source)
+                assertContentEquals(ReleaseAcceptanceFixture.REPAIRED, copy.resolve("code.c").readBytes())
+            }
+            assertEquals(WorkflowRunState.COMPLETED, start(accepted.revisionId, "unchanged_repair_start").state)
+            val before = engines.calls.get()
+            source.writeText("X" + source.readText().drop(1))
+            val refused = start(accepted.revisionId, "changed_repair_start")
+            assertEquals(WorkflowTerminalReason.REFUSED, refused.terminalReason)
+            assertNull(refused.candidate)
+            assertEquals(before, engines.calls.get(), "changed bytes reached the repair engine")
+        }
+    }
+
+    @Test
     fun `production policy never accepts a release-ineligible test-only repair graph`() = withRoot { root ->
         val store = JobStore(root); val job = store.createFromUpload("test-only.elf", elfFixture())
         service(store, adapters(FakeEngines())).use { service ->
@@ -1005,6 +1053,7 @@ class WebProductionWorkflowsTest {
     }
 
     private class FakeEngines : WebWorkflowEngines {
+        override val repairIndexProfile = ReleaseAcceptanceFixture.PROFILE
         val calls = AtomicInteger()
         val modes = mutableListOf<WebReconstructionMode>()
         var exploreBody: (Path) -> Unit = { reports -> Files.createDirectories(reports); reports.resolve("exploration.json").writeText("{}") }

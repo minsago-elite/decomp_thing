@@ -7353,6 +7353,13 @@ private fun parseDelta(element: JsonElement): RevisionFileDelta {
     )
 }
 
+/** Rediscover the repair engine's canonical inputs and hash their installed bytes before launch. */
+internal fun installedRepairSourceRevisionSha256(root: Path, profile: RepairIndexProfile): String {
+    val budget = RepairResourceBudget()
+    val layout = profile.resolve(root, budget)
+    return revisionSha256(captureSourceSnapshot(root, layout.sourcePaths, budget, profile))
+}
+
 private fun captureSourceSnapshot(
     root: Path,
     paths: Collection<String>,
@@ -7559,8 +7566,9 @@ internal fun readBudgetedStableRegularFile(
     cancellationCheck: () -> Unit,
     admitSize: (Long) -> Unit,
     chargeBytes: (Int) -> Unit,
+    retainIdentity: ((LinuxDescriptor) -> Unit)? = null,
 ): StableRegularFile = readStableRegularFileInternal(
-    root, relative, maximumBytes, null, null, cancellationCheck, false,
+    root, relative, maximumBytes, null, null, cancellationCheck, false, retainIdentity,
 ) { descriptorPath, size ->
     admitSize(size.toLong())
     cancellationCheck()
@@ -7590,6 +7598,7 @@ private fun readStableRegularFileInternal(
     afterRead: (() -> Unit)?,
     cancellationCheck: () -> Unit,
     allowFinalDirectoryLinkCountChange: Boolean,
+    retainIdentity: ((LinuxDescriptor) -> Unit)? = null,
     admittedRead: ((Path, Int) -> ByteArray)? = null,
 ): StableRegularFile {
     cancellationCheck()
@@ -7676,7 +7685,13 @@ private fun readStableRegularFileInternal(
             allowFinalDirectoryLinkCountChange,
         )
         cancellationCheck()
-        return StableRegularFile(bytes, sha256(bytes), authorized.identity)
+        val result = StableRegularFile(bytes, sha256(bytes), authorized.identity)
+        if (retainIdentity != null) {
+            // Transfer the already authenticated O_PATH handle only after a successful read.
+            retainIdentity(authorized)
+            authorized = null
+        }
+        return result
     } finally {
         readable?.close()
         authorized?.close()

@@ -1,5 +1,6 @@
 package decompengine.web
 
+import decompengine.acp.LinuxDescriptor
 import decompengine.jobs.WorkflowAcceptanceReference
 import decompengine.jobs.WorkflowCandidate
 import decompengine.jobs.WorkflowKind
@@ -52,12 +53,16 @@ internal class RepairAcceptanceReadBudget(
     private val checkpoint: () -> Unit,
     private val reserve: (Long) -> Unit,
     private val reserveEntry: () -> Unit = {},
-) {
+) : AutoCloseable {
+    private val identityPins = mutableListOf<LinuxDescriptor>()
+
+    override fun close() = identityPins.forEach { it.close() }
+
     var admittedBytes = 0L; private set
     var entries = 0; private set
 
     /** Pinned, nofollow descriptor read of exactly one regular file; no directory is listed or created. */
-    fun read(root: Path, relative: String, maximumFileBytes: Long): decompengine.repair.StableRegularFile {
+    fun read(root: Path, relative: String, maximumFileBytes: Long, pinIdentity: Boolean = false): decompengine.repair.StableRegularFile {
         checkpoint()
         require(entries < limits.maximumEntries) { "repair acceptance entry budget exhausted" }
         reserveEntry()
@@ -66,11 +71,11 @@ internal class RepairAcceptanceReadBudget(
             require(size <= limits.maximumBytes - admittedBytes) { "repair acceptance byte budget exhausted" }
             admittedBytes += size
             reserve(size)
-        }, { _ -> })
+        }, { _ -> }, retainIdentity = if (pinIdentity) { descriptor -> identityPins.add(descriptor) } else null)
     }
 
     fun capture(root: Path, relative: String, maximumFileBytes: Long): Pair<ByteArray, RepairAcceptanceCapture> {
-        val file = read(root, relative, maximumFileBytes)
+        val file = read(root, relative, maximumFileBytes, pinIdentity = true)
         return file.bytes to RepairAcceptanceCapture(relative, file.bytes.size.toLong(), file.sha256, file.identity)
     }
 
@@ -94,10 +99,12 @@ internal class RepairAcceptanceReadBudget(
  * accepted, release-mode head validated under strict containment is published.
  *
  * At the publication boundary the installed sources, graph and recovery binding are captured again
- * and must be the same files (identity, size and digest), following the recorded-history reader's
- * final continuity checks. That proves the tree was unchanged throughout this attestation, not
- * afterwards: a later consumer of the accepted revision must verify the installed tree against the
- * accepted `sourceSha256` itself before trusting it.
+ * and compared by identity, size and digest while the original descriptors remain pinned.
+ * The run directory and evidence are owner-private. Independent same-uid writers are outside
+ * the threat model. Production repair writes only its own run's private copy and joins its worker
+ * before verification. The terminal task holds the job's admission slot through the acceptance
+ * commit. Startup reconciles under exclusive store ownership before admitting work. A subsequent
+ * repair checks the indexed sources of its own copy against the accepted digest before execution.
  *
  * Any refusal, exhausted allowance or interruption leaves the attempt completed but unpublished.
  */
@@ -107,7 +114,9 @@ internal fun verifyRepairAcceptance(
 ): WorkflowAcceptanceReference? {
     context.checkpoint()
     val reference = try {
-        attestRepairAcceptance(context, limits)
+        RepairAcceptanceReadBudget(limits, context.checkpoint, context.reserveCapture, context.reserveEntry).use { budget ->
+            attestRepairAcceptance(context, budget)
+        }
     } catch (failure: Exception) {
         if (failure is InterruptedException) throw failure
         null
@@ -119,7 +128,7 @@ internal fun verifyRepairAcceptance(
 
 private fun attestRepairAcceptance(
     context: DurableWebWorkflowPublicationContext,
-    limits: RepairAcceptanceReadLimits,
+    budget: RepairAcceptanceReadBudget,
 ): WorkflowAcceptanceReference? {
     val attempt = context.attempt
     val binding = attempt.repairBinding ?: return null
@@ -132,7 +141,6 @@ private fun attestRepairAcceptance(
     if (attempt.candidate != candidate) return null
 
     val project = context.reportsDirectory.resolve("source-tree")
-    val budget = RepairAcceptanceReadBudget(limits, context.checkpoint, context.reserveCapture, context.reserveEntry)
     val (graphBytes, graph) = budget.capture(project, ATTESTED_GRAPH, MAXIMUM_ATTESTED_EVIDENCE_BYTES)
     if (graph.sha256 != binding.graphSha256) return null
     val (recoveryBytes, recovery) = budget.capture(project, ATTESTED_RECOVERY_BINDING, MAXIMUM_ATTESTED_EVIDENCE_BYTES)
@@ -159,7 +167,7 @@ private fun attestRepairAcceptance(
     if (!releaseReceiptMatches(receipt.bytes, binding, facts)) return null
     if (!everyCaseMatched(receipt.bytes, facts)) return null
 
-    // Publication boundary: nothing this attestation relied on was replaced or rewritten meanwhile.
+    // Recheck the pinned files while the service excludes production writers.
     context.checkpoint()
     if (!installed.all { budget.same(project, it) } || !budget.same(project, graph) || !budget.same(project, recovery)) return null
     context.checkpoint()

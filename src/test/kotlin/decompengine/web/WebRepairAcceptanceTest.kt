@@ -466,6 +466,33 @@ class WebRepairAcceptanceTest {
     }
 
     @Test
+    fun `republishing twice cannot recycle the captured inode and refusal releases its pin`() = withRoot { root ->
+        val f = completed(root)
+        val source = f.project.resolve("code.c")
+        val key = Files.getAttribute(source, "unix:ino")
+        val device = Files.getAttribute(source, "unix:dev")
+        fun hasOriginalDescriptor() = Files.newDirectoryStream(Path.of("/proc/self/fd")).use { entries ->
+            entries.any { fd ->
+                try { Files.getAttribute(fd, "unix:dev") == device && Files.getAttribute(fd, "unix:ino") == key }
+                catch (_: java.nio.file.NoSuchFileException) { false }
+            }
+        }
+        var reads = 0
+        assertNull(verifyRepairAcceptance(f.context(reserve = {
+            if (++reads == 5) {
+                repeat(2) {
+                    val replacement = f.project.resolve("replacement")
+                    replacement.writeBytes(ReleaseAcceptanceFixture.REPAIRED)
+                    Files.move(replacement, source, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                    assertTrue(hasOriginalDescriptor(), "the original file must stay pinned after unlink")
+                }
+            }
+        })))
+        assertEquals(false, hasOriginalDescriptor(), "the refused verification leaked its source pin")
+        assertNotNull(verifyRepairAcceptance(f.context()))
+    }
+
+    @Test
     fun `acceptance is withheld for a binding from another run`() = withRoot { root ->
         val first = completed(root.resolve("first"))
         val second = completed(root.resolve("second"))

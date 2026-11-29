@@ -1226,12 +1226,12 @@ class WebJobService(
         val publicVersion = webJob(presentation(jobId)).getValue("version").jsonPrimitive.content
         if (publicVersion != expectedJobVersion) throw WorkflowStoreException("VERSION_CONFLICT", "The workflow version changed; refresh before starting another attempt.")
         if (active.containsKey(jobId) || view.snapshot.attempts.any { !it.state.terminal }) return DurableWebWorkflowAdmission.AlreadyRunning
-        val inputSourceTree = selectInput(jobId, view.snapshot, registration.adapter.input, request.inputRevisionId)
+        val selectedInput = selectInput(jobId, view.snapshot, registration.adapter.input, request.inputRevisionId)
         val job = store.get(jobId)
         val queued = owner.create(jobId, view.snapshot.version,
             NewWorkflowAttempt(request.workflow, registration.limits, request.inputRevisionId,
                 harnessCapabilityId = registration.harnessCapabilityId, previousRunId = request.previousRunId))
-        val task = DurableTask(job, queued.attempt, registration.adapter, inputSourceTree = inputSourceTree)
+        val task = DurableTask(job, queued.attempt, registration.adapter, selectedInput = selectedInput)
         active[jobId] = task
         try { workflowExecutor.execute(task) }
         catch (_: RejectedExecutionException) {
@@ -1307,13 +1307,13 @@ class WebJobService(
         }
         // Admission uses owned task accounting, never sampled executor telemetry.
         if (active.size >= maximumInFlight) throw WebJobServiceException("CAPACITY_UNAVAILABLE", "Workflow capacity is currently full.")
-        val inputSourceTree = selectInput(jobId, view.snapshot, registration.adapter.input, request.inputRevisionId)
+        val selectedInput = selectInput(jobId, view.snapshot, registration.adapter.input, request.inputRevisionId)
         val job = store.get(jobId)
         val admitted = publishStart(jobId) {
             owner.createIdempotent(jobId, view.snapshot.version, request, requestKey, expectedJobVersion)
         }
         if (admitted.replayed) return DurableWebWorkflowStartResult(admitted.attempt, replayed = true)
-        return dispatchAdmitted(DurableTask(job, admitted.attempt, registration.adapter, inputSourceTree = inputSourceTree))
+        return dispatchAdmitted(DurableTask(job, admitted.attempt, registration.adapter, selectedInput = selectedInput))
     }
 
     /** Once admitted durably, a scheduler refusal retains that run rather than inviting re-execution. */
@@ -1342,6 +1342,7 @@ class WebJobService(
         val publication = adapter.publication ?: return null
         val completed = synchronized(this) {
             if (closed || stopping) return null
+            checkPublicationOwnership(job.id, runId, startup = false)
             (attempts?.inspect(job.id) as? WorkflowJobInspection.Available)?.snapshot?.attempts?.singleOrNull { it.runId == runId }
         } ?: return null
         if (!completed.publicationPending) return null
@@ -1353,12 +1354,23 @@ class WebJobService(
         return synchronized(this) { recordAcceptance(job.id, completed, reference) }
     }
 
+    /** A finished live task retains its admission slot until publication returns. Startup owns the monitor. */
+    private fun checkPublicationOwnership(jobId: String, runId: String, startup: Boolean) {
+        check(Thread.holdsLock(this))
+        val task = active[jobId]
+        if (startup) check(task == null) { "Startup publication requires an idle job" }
+        else check(task is DurableTask && task.attempt.runId == runId && task.terminal && task.worker === Thread.currentThread()) {
+            "Live publication requires the completed run's admission slot"
+        }
+    }
+
     /** Called under the service monitor. recordAcceptedRevision refuses a second acceptance for the attempt. */
     private fun recordAcceptance(jobId: String, verified: WorkflowAttempt, reference: decompengine.jobs.WorkflowAcceptanceReference,
         startup: decompengine.jobs.WorkflowStartupRecoveryBudget? = null,
     ): WorkflowAttempt? = completionPublication.publishCompletion {
             val owner = attempts
             if (closed || stopping || owner == null || publicationFailures.isNotEmpty()) return@publishCompletion null
+            checkPublicationOwnership(jobId, verified.runId, startup != null)
             val view = (if (startup == null) owner.inspect(jobId) else owner.inspectForListing(
                 jobId,
                 { relative, maximum -> startup.read(store.storageRoot, relative, maximum) },
@@ -1399,6 +1411,7 @@ class WebJobService(
             val latest = snapshot.latestRun?.takeIf { it.publicationPending } ?: continue
             val registration = registrations[latest.workflow to latest.harnessCapabilityId] ?: continue
             val publication = registration.adapter.publication ?: continue
+            checkPublicationOwnership(jobId, latest.runId, startup = true)
             val reference = try {
                 val job = store.decodeJobRecord(jobId, decompengine.oracle.core.OracleJson.parse(checkNotNull(jobBytes)) as kotlinx.serialization.json.JsonObject)
                 publication.verify(DurableWebWorkflowPublicationContext(job, latest, store.runReportsDirectory(jobId, latest.runId),
@@ -1423,9 +1436,11 @@ class WebJobService(
     /** Last startup reconciliation, or null when no registered workflow publishes acceptance. */
     internal fun startupReconciliation(): WebStartupReconciliation? = startupReconciliation
 
+    private data class SelectedInput(val tree: Path, val acceptedSha256: String?)
+
     /** Applies the adapter's input policy under the service monitor; the returned source tree never leaves the service. */
     private fun selectInput(jobId: String, snapshot: decompengine.jobs.WorkflowJobSnapshot, policy: DurableWebWorkflowInput,
-        inputRevisionId: String?): Path? {
+        inputRevisionId: String?): SelectedInput? {
         fun unavailable(message: String = "The selected input revision is unavailable for this job."): Nothing =
             throw WebJobServiceException("INPUT_REVISION_UNAVAILABLE", message)
         return when (policy) {
@@ -1441,12 +1456,14 @@ class WebJobService(
                 if (inputRevisionId == null) throw WebJobServiceException("INPUT_REVISION_REQUIRED",
                     "This workflow starts from a revision recorded by this job. Select one before starting.")
                 // The accepted revision first; otherwise the newest completed attempt that recorded this candidate.
-                val sourceRun = snapshot.acceptedRevision?.takeIf { it.revisionId == inputRevisionId }?.runId
+                val accepted = snapshot.acceptedRevision?.takeIf { it.revisionId == inputRevisionId }
+                    ?: snapshot.attempts.lastOrNull { it.acceptedRevision?.revisionId == inputRevisionId }?.acceptedRevision
+                val sourceRun = accepted?.runId
                     ?: snapshot.attempts.lastOrNull { it.state == WorkflowRunState.COMPLETED && it.candidate?.revisionId == inputRevisionId }?.runId
                     ?: unavailable()
                 val tree = try { store.runReportsDirectory(jobId, sourceRun).resolve("source-tree") } catch (_: Exception) { unavailable() }
                 if (!Files.isDirectory(tree, NOFOLLOW_LINKS)) unavailable("The selected revision's retained source is unavailable.")
-                tree
+                SelectedInput(tree, accepted?.sourceSha256)
             }
         }
     }
@@ -1477,7 +1494,7 @@ class WebJobService(
 
     private sealed interface RecoveryDecision {
         data class Admissible(val registration: Registration, val recovery: WorkflowAttemptRecovery,
-            val inputSourceTree: Path? = null) : RecoveryDecision
+            val selectedInput: SelectedInput? = null) : RecoveryDecision
         data class Refused(val code: String) : RecoveryDecision
     }
 
@@ -1548,7 +1565,7 @@ class WebJobService(
                 "HARNESS_CHANGED" else "WORKFLOW_UNAVAILABLE")
         // Never silently substitute another workspace: the recorded input must still be trusted evidence.
         // An option that starts from a recorded revision re-resolves that revision's retained source here.
-        val inputSourceTree = if (registration.adapter.input == DurableWebWorkflowInput.RECORDED_REQUIRED) {
+        val selectedInput = if (registration.adapter.input == DurableWebWorkflowInput.RECORDED_REQUIRED) {
             try { selectInput(jobId, snapshot, registration.adapter.input, predecessor.inputRevisionId) }
             catch (_: WebJobServiceException) { return refuse("INPUT_UNVERIFIED") }
         } else {
@@ -1558,7 +1575,7 @@ class WebJobService(
             null
         }
         val decision = if (mode == WorkflowRecoveryMode.RETRY) {
-            RecoveryDecision.Admissible(registration, WorkflowAttemptRecovery(WorkflowRecoveryMode.RETRY), inputSourceTree)
+            RecoveryDecision.Admissible(registration, WorkflowAttemptRecovery(WorkflowRecoveryMode.RETRY), selectedInput)
         } else {
             if (registration.adapter.continuation == null) return refuse("RESUME_UNSUPPORTED")
             val policy = registration.adapter.checkpoints ?: return refuse("RESUME_UNSUPPORTED")
@@ -1573,7 +1590,7 @@ class WebJobService(
                 is DurableWebWorkflowCheckpoint.Refused -> return refuse(checkpoint.reason.code)
                 is DurableWebWorkflowCheckpoint.Verified -> RecoveryDecision.Admissible(registration,
                     WorkflowAttemptRecovery(WorkflowRecoveryMode.RESUME, checkpoint.restores, checkpoint.checkpointSha256),
-                    inputSourceTree)
+                    selectedInput)
             }
         }
         if (uploads.isNotEmpty()) return refuse("UPLOAD_CAPACITY")
@@ -1631,7 +1648,7 @@ class WebJobService(
         }
         if (admitted.replayed) return@withRecoveryInspection RecoveryStep.Done(DurableWebWorkflowStartResult(admitted.attempt, replayed = true))
         RecoveryStep.Done(dispatchAdmitted(DurableTask(job, admitted.attempt, decision.registration.adapter,
-            decision.inputSourceTree, predecessor)))
+            decision.selectedInput, predecessor)))
     }
 
     /** Shared by starts and recovery commands: a declared prerequisite must hold in the supplied snapshot. */
@@ -2066,7 +2083,7 @@ class WebJobService(
     }
 
     private inner class DurableTask(val job: Job, var attempt: WorkflowAttempt, val adapter: DurableWebWorkflowAdapter,
-        val inputSourceTree: Path? = null, private var admittedPredecessor: WorkflowAttempt? = null) : OwnedTask(job.id) {
+        val selectedInput: SelectedInput? = null, private var admittedPredecessor: WorkflowAttempt? = null) : OwnedTask(job.id) {
         // Invoked under the service monitor only after pin publication succeeded.
         fun pinPublished(previous: WorkflowAttempt, current: WorkflowAttempt) {
             if (current.runId == attempt.runId) attempt = current
@@ -2091,7 +2108,7 @@ class WebJobService(
                     worker = Thread.currentThread()
                     attempt = checkNotNull(attempts).transition(jobId, attempt.runId, attempt.version, WorkflowTransition.Start).attempt
                     DurableWebWorkflowContext(job, attempt, store.runReportsDirectory(jobId, attempt.runId, create = true),
-                        inputSourceTree = inputSourceTree)
+                        inputSourceTree = selectedInput?.tree, acceptedInputSha256 = selectedInput?.acceptedSha256)
                 }
                 val outcome = when {
                     !matchesAdmission(context.attempt) -> DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.REFUSED)

@@ -490,9 +490,15 @@ release mode, validated under strict containment, is published. A ROOT baseline
 or a test-only node is never published. The verifier decodes captured bytes and
 never opens the graph, takes its lock or runs recovery. Just before it returns,
 it captures the installed sources, graph and recovery binding again, and each
-must be the same file with the same bytes. That proves the tree did not change
-during attestation, not afterwards. A consumer of an accepted revision must
-verify the installed tree against the accepted `sourceSha256` before trusting it.
+must have the same bytes and identity as its still-open original descriptor.
+Publication assumes that the job's source tree and evidence are private to the
+service owner. Independent same-uid edits are outside this threat model. Production repair writes
+only its attempt's private copy. The service waits for that worker to exit and
+retains its per-job admission slot through the workflow-state commit. On startup,
+the service owns the store exclusively and completes reconciliation before admitting
+another writer. A later repair hashes the indexed sources of its own private copy
+against the accepted `sourceSha256`. A mismatch refuses the attempt (`REFUSED`)
+before the repair engine starts and logs `SOURCE_REVISION_CHANGED` with the run ID.
 During startup every attestation also charges one startup-wide evidence-entry
 allowance before opening each file. That allowance is separate from the root
 entry quota. A refusal, an exhausted allowance or an interruption leaves the

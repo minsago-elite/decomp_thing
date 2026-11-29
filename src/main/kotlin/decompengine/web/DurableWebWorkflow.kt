@@ -164,7 +164,9 @@ data class DurableWebWorkflowPublicationContext(
  */
 data class DurableWebWorkflowContext(val job: Job, val attempt: WorkflowAttempt, val reportsDirectory: Path,
     /** Retained for source compatibility. Verified continuation receives detached checkpoint bytes. */
-    val predecessorReportsDirectory: Path? = null, val inputSourceTree: Path? = null)
+    val predecessorReportsDirectory: Path? = null, val inputSourceTree: Path? = null,
+    /** Persisted digest when the selected input is an accepted revision. */
+    val acceptedInputSha256: String? = null)
 
 sealed interface DurableWebWorkflowOutcome {
     data class Completed(val candidate: WorkflowCandidate? = null, val usage: WorkflowUsage? = null,

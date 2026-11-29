@@ -15,7 +15,10 @@ import decompengine.jobs.WorkflowTerminalReason
 import decompengine.oracle.core.OracleJson
 import decompengine.oracle.core.StrictJsonLimits
 import decompengine.project.ArchivalReconstructionService
+import decompengine.project.GeneratedCValidationProfile
 import decompengine.project.GhidraHeadlessProgramModelAnalyzer
+import decompengine.repair.RepairIndexProfile
+import decompengine.repair.installedRepairSourceRevisionSha256
 import decompengine.repair.ModuleRevisionStatus
 import decompengine.repair.RepairPublicationCommitment
 import decompengine.repair.RepairPublicationOwner
@@ -48,6 +51,9 @@ internal data class WebRepairResult(val status: RepairRunStatus, val publication
  * entry points the `explore`, `reconstruct` and `repair` commands use.
  */
 internal interface WebWorkflowEngines {
+    /** Source selection used by the generated-c-make repair runtime below. */
+    val repairIndexProfile: RepairIndexProfile get() = GeneratedCValidationProfile.registeredMake.indexProfile
+
     /** [activity] is called after each completed exploration sample. */
     fun explore(binary: Path, reportsDirectory: Path, activity: () -> Unit)
     fun reconstruct(binary: Path, reportsDirectory: Path, mode: WebReconstructionMode, progress: AgentWorkflowProgress)
@@ -73,7 +79,7 @@ internal interface WebWorkflowEngines {
 
             override fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: String,
                 owner: RepairPublicationOwner?): WebRepairResult {
-                val configuration = RepairRuntimeConfiguration("generated-c-make-v1", reportsDirectory.resolve("repair_history.json"),
+                val configuration = RepairRuntimeConfiguration(repairIndexProfile.profileId(), reportsDirectory.resolve("repair_history.json"),
                     harnessOverride = harness)
                 return SecureRepairRuntime.open(configuration).use { runtime ->
                     val inputs = listOf(ProcessInput("default"))
@@ -268,13 +274,17 @@ internal class RepairWorkflowAdapter(
         val meter = WorkflowExecutionMeter(context.reportsDirectory, toolCallsMetered = false)
         val (result, usage) = executor.run(context.attempt.limits, meter) {
             // The attempt owns a private copy; the selected revision's retained evidence is never modified.
-            copyWebSourceTree(input, project)
+            copyRepairInput(input, project, context.acceptedInputSha256)
             val owner = context.attempt.repairPublicationNonce?.let {
                 RepairPublicationOwner(context.job.id, context.attempt.runId, it)
             }
             engines.repair(project, context.job.binaryPath, context.reportsDirectory, harness, owner)
         }
         val completed = unwrap(result)
+        if (completed is BoundedWorkflowResult.Threw && completed.failure is AcceptedRepairSourceChanged) {
+            System.err.println("Repair refused: SOURCE_REVISION_CHANGED (run ${context.attempt.runId})")
+            return DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.REFUSED, usage = usage)
+        }
         val binding = (completed as? BoundedWorkflowResult.Returned)?.value?.publication?.let {
             WorkflowRepairBinding.from(context.attempt, it)
         }
@@ -292,6 +302,21 @@ internal class RepairWorkflowAdapter(
             }
         }
     }
+
+    private fun copyRepairInput(input: Path, project: Path, acceptedSha256: String?) {
+        try {
+            copyWebSourceTree(input, project)
+            if (acceptedSha256 == null || installedRepairSourceRevisionSha256(project, engines.repairIndexProfile) == acceptedSha256) return
+        } catch (cancelled: InterruptedException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (acceptedSha256 == null) throw failure
+            // An unreadable or incomplete copy cannot be consumed under the accepted identity.
+        }
+        throw AcceptedRepairSourceChanged()
+    }
+
+    private class AcceptedRepairSourceChanged : Exception()
 }
 
 private val GRAPH_IDENTITY = Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
