@@ -1,5 +1,7 @@
 package decompengine.web
 
+import decompengine.jobs.ArtifactAccessUnavailableException
+import decompengine.jobs.ArtifactRevalidationUnavailableException
 import decompengine.jobs.JobStoreException
 import decompengine.repair.StableFileMetadata
 import decompengine.jobs.WorkflowAttempt
@@ -48,6 +50,8 @@ internal fun WebArtifactStore.streamAdmitted(jobId: String, runId: String, path:
                 if (size != expected.size) webArtifactChanged()
                 declaredSize(size)
             }, consume, cancellationCheck)
+        } catch (failure: ArtifactAccessUnavailableException) {
+            throw ArtifactRevalidationUnavailableException("The admitted artifact could not be accessed.").apply { initCause(failure) }
         } catch (_: JobStoreException) {
             webArtifactChanged()
         }
@@ -191,7 +195,7 @@ internal class WebArtifactCatalog(
                 store.streamAdmitted(jobId, attempt.runId, family.path, metadata, budget::reserve, { _, _ -> }, cancellationCheck)
             } catch (_: WebArtifactBudgetExceeded) { break }
             catch (failure: Exception) {
-                if (failure is decompengine.jobs.ArtifactRevalidationUnavailableException) throw failure
+                if (failure is ArtifactRevalidationUnavailableException) throw failure
                 if (failure is WebAccessDenied || failure is java.util.concurrent.CancellationException || failure is InterruptedException) throw failure
                 // The complete declared size remains reserved even when the read fails late.
                 unavailable++; position++; continue
