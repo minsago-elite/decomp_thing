@@ -37,13 +37,19 @@ class StableReadChangeClassificationTest {
     @Test fun `absence revalidation reports an appearing target or a replaced or vanished prefix as a change`() = withRoot { root ->
         for (case in listOf("appears", "replaced", "vanished", "unreadable", "absent")) {
             val directory = Files.createDirectories(root.resolve("$case/a"))
+            if (case == "replaced") Files.createDirectory(directory.resolveSibling("a-spare"))
             var calls = 0
             // Checks: entry (1), two per traversed directory (2-5), then the first check of the absence revalidation (6).
             val check = {
                 if (++calls == 6) when (case) {
                     "appears" -> { Files.writeString(directory.resolve("missing.txt"), "now"); Unit }
-                    "replaced" -> { Files.move(directory, directory.resolveSibling("a-old")); Files.createDirectory(directory); Unit }
-                    "vanished" -> Files.delete(directory)
+                    // Same-parent renames preserve the parent's link count during revalidation.
+                    "replaced" -> {
+                        Files.move(directory, directory.resolveSibling("a-old"))
+                        Files.move(directory.resolveSibling("a-spare"), directory)
+                        Unit
+                    }
+                    "vanished" -> { Files.move(directory, directory.resolveSibling("a-old")); Unit }
                     "unreadable" -> Files.setPosixFilePermissions(directory.parent, emptySet())
                     else -> Unit
                 }
