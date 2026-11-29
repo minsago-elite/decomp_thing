@@ -73,6 +73,26 @@ it('rejects a foreign policy and forgets a completed mutation when its reconcili
   expect(screen.queryByRole('button', { name: 'Unpin progress history' })).toBeNull();
 });
 
+it('keeps a read started as soon as the foreground control becomes enabled', async () => {
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+  transport.get.mockImplementationOnce(() => new Promise(() => undefined));
+  mount();
+  const read = screen.getByRole<HTMLButtonElement>('button', { name: 'Read progress pin' });
+  expect(read.disabled).toBe(true);
+
+  // Native dispatch and click allow the foreground DOM commit and input to precede passive effects.
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+  document.dispatchEvent(new Event('visibilitychange'));
+  await Promise.resolve();
+  expect(read.disabled).toBe(false);
+  read.click();
+  await Promise.resolve();
+
+  expect(transport.get).toHaveBeenCalledOnce();
+  expect(transport.get.mock.calls[0]![2].signal.aborted).toBe(false);
+  expect(read.disabled).toBe(true);
+});
+
 it('aborts on offline or unmount and ignores late responses', async () => {
   let resolve!: (value: unknown) => void;
   transport.get.mockImplementationOnce(() => new Promise(done => { resolve = done; }));

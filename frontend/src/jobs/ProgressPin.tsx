@@ -1,6 +1,6 @@
 import { progressPinCopy as copy } from '../copy/attempt';
 import { usePrivateTransport } from '../session/PrivateTransport';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { ApiClientError, withApiFailureReference } from '../api/client';
 import type { ProgressPin as Policy } from '../api/generated';
 import type { BrowserSession } from '../session/session';
@@ -27,7 +27,8 @@ export function ProgressPin({ jobId, runId, basePath, session, onDeleted }: {
   const [message, setMessage] = useState<string>(copy.readTheCurrentPolicyBeforeChangingIt);
   const available = availability.online && availability.visible;
   const path = `/jobs/${jobId}/runs/${runId}/progress-pin`;
-  useEffect(() => {
+  // Finish the previous binding's cleanup before its replacement accepts input.
+  useLayoutEffect(() => {
     setPolicy(null); setBusy(false); setMessage(copy.readTheCurrentPolicyBeforeChangingIt);
     return () => { active.current?.abort(); active.current = null; };
   }, [jobId, runId, client, available]);
