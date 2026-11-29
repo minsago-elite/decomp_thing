@@ -50,8 +50,10 @@ and an unverified completion names no revisions) arrive in the same release as e
 read, so no reader can enforce one without knowing the others. In particular an unverified repair
 completion (`revisionCorrelationUnverified: true`, no revisions named) is accepted by the base
 decoder, which never applied a revision-agreement rule. `frontend/tests/legacy-decoder-compat.test.ts`
-materializes the base branch's decoder from Git unchanged and decodes each correlation fixture as a
-polled page and as streamed events; CI fetches the base branch for it.
+materializes the pre-correlation decoder from Git unchanged (pinned to `e413f8b29ce8`, the last
+master commit before #513, so it keeps testing a legacy reader after merge) and decodes each
+correlation fixture as a polled page and as streamed events. CI fetches that exact commit
+anonymously and always runs the test; a local checkout without it skips with the fetch command.
 An unknown response kind, enum, event type or producer report version renders an explicit
 unsupported/unknown state; it never maps to success or accepted. Invalid JSON or known fields with
 wrong types produce a decoder error, retain the previous snapshot as stale and disable dependent
