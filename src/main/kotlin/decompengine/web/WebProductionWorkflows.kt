@@ -204,6 +204,9 @@ internal class ReconstructWorkflowAdapter(
     private val sensitiveValues: Collection<String>,
     // Inert integration controls only. Production registration never opts into uncontained compilation.
     private val allowTestOnlyExecution: Boolean = false,
+    private val openJournal: (Path) -> BestEffortProgressJournal = {
+        BestEffortProgressJournal(it, "reconstruction", sensitiveValues)
+    },
 ) : DurableWebWorkflowAdapter {
     private val agent = mode == WebReconstructionMode.AGENT
     override val workflow = WorkflowKind.RECONSTRUCT
@@ -218,7 +221,7 @@ internal class ReconstructWorkflowAdapter(
             override fun continueFrom(context: DurableWebWorkflowContext, checkpoint: VerifiedWebCheckpoint,
                 fence: DurableWebWorkflowContinuationFence): DurableWebWorkflowOutcome = fence.launch({ Unit }) {
                 publishEvidenceContinuation(context) { directory ->
-                    runReconstruction(context.copy(reportsDirectory = directory)) { progress, published ->
+                    runReconstruction(context.copy(reportsDirectory = directory), joinProgressWriter = true) { progress, published ->
                         val bytes = checkpoint.bytes()
                         val model = ProgramModelJson.readCanonical(bytes, ::checkEvidenceContinuation)
                         val path = directory.resolve(WebEvidenceModelCheckpoint.MODEL_PATH)
@@ -262,19 +265,25 @@ internal class ReconstructWorkflowAdapter(
         }
     }
 
-    private fun runReconstruction(context: DurableWebWorkflowContext,
+    private fun runReconstruction(context: DurableWebWorkflowContext, joinProgressWriter: Boolean = false,
         work: (AgentWorkflowProgress, (WorkflowEvidenceModel?) -> Unit) -> Unit): DurableWebWorkflowOutcome {
         val meter = WorkflowExecutionMeter(context.reportsDirectory, toolCallsMetered = true)
         var evidenceModel: WorkflowEvidenceModel? = null
         val (result, usage) = executor.run(context.attempt.limits, meter) {
-            BestEffortProgressJournal(context.reportsDirectory, "reconstruction", sensitiveValues).use { journal ->
-                val progress = MeteredWorkflowProgress(journal, meter)
-                try {
-                    work(progress) { evidenceModel = it }
-                } catch (failure: Exception) {
-                    progress.phase(AgentWorkflowPhase.FAILED)
-                    throw failure
+            val journal = openJournal(context.reportsDirectory)
+            try {
+                journal.use {
+                    val progress = MeteredWorkflowProgress(journal, meter)
+                    try {
+                        work(progress) { evidenceModel = it }
+                    } catch (failure: Exception) {
+                        progress.phase(AgentWorkflowPhase.FAILED)
+                        throw failure
+                    }
                 }
+            } finally {
+                // close() can time out or be interrupted. The journal still owns its private path.
+                if (joinProgressWriter) journal.awaitWriterTermination()
             }
         }
         // Candidate output is recorded whenever a canonical source revision exists; it is never acceptance.

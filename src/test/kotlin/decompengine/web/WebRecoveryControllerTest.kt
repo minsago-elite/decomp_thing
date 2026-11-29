@@ -228,6 +228,8 @@ class WebRecoveryControllerTest {
     }
 
     private fun evidenceRecovery(modelSize: Int? = null, changedProfile: Boolean = false,
+        executor: BoundedWorkflowExecutor = BoundedWorkflowExecutor(),
+        openJournal: (Path) -> BestEffortProgressJournal = { BestEffortProgressJournal(it, "reconstruction") },
         verify: (Fixture, WorkflowAttempt, Path, ByteArray) -> Unit) {
         val root = createTempDirectory("evidence-model-resume-")
         val input = sha256(elfFixture())
@@ -244,8 +246,8 @@ class WebRecoveryControllerTest {
                 error("unexpected analysis")
             }
         }
-        val adapter = ReconstructWorkflowAdapter(engines, BoundedWorkflowExecutor(), WebReconstructionMode.EVIDENCE_ONLY,
-            EVIDENCE_ONLY_CAPABILITY, emptyList())
+        val adapter = ReconstructWorkflowAdapter(engines, executor, WebReconstructionMode.EVIDENCE_ONLY,
+            EVIDENCE_ONLY_CAPABILITY, emptyList(), openJournal = openJournal)
         // Keep HTTP admission deterministic without probing a bundled installation.
         val registration = object : DurableWebWorkflowAdapter by adapter {
             override val requirements = emptySet<WebWorkflowRequirement>()
@@ -292,6 +294,54 @@ class WebRecoveryControllerTest {
         assertEquals("true", replay.headers().firstValue("Idempotency-Replayed").orElseThrow())
         assertEquals(id, run(replay).getValue("runId").jsonPrimitive.content)
         assertTrue(f.pending.isEmpty())
+    }
+
+    @Test
+    fun `success cancellation and limits retain continuation workspace until journal termination`() {
+        for (scenario in listOf("success", "cancellation", "limit")) {
+            val finishing = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val closeReturned = CountDownLatch(1)
+            val now = java.util.concurrent.atomic.AtomicLong()
+            val executor = BoundedWorkflowExecutor(pollMillis = 10, nanoTime = now::get)
+            lateinit var privateOutput: Path
+            lateinit var journal: BestEffortProgressJournal
+            evidenceRecovery(executor = executor, openJournal = { workspace ->
+                privateOutput = workspace.toRealPath()
+                BestEffortProgressJournal(workspace, "reconstruction", recordFullRun = true,
+                    onUnavailable = { closeReturned.countDown() }, fullRunWriterHooks = FullRunJournalWriterHooks(
+                        beforeFinalize = { finishing.countDown(); release.await() })).also { journal = it }
+            }) { f, pred, _, _ ->
+                val id = run(f.recover(pred.runId, mode = "resume")).getValue("runId").jsonPrimitive.content
+                val reports = f.store.runReportsDirectory(f.job.id, id)
+                val task = f.pending.remove()
+                val worker = Thread(task).apply { start() }
+                try {
+                    assertTrue(finishing.await(20, TimeUnit.SECONDS))
+                    when (scenario) {
+                        "cancellation" -> f.service.cancelDurable(f.job.id, id, f.attempt(id).version)
+                        "limit" -> now.set(TimeUnit.DAYS.toNanos(1))
+                    }
+                    assertTrue(closeReturned.await(10, TimeUnit.SECONDS), "best-effort close must return while held")
+                    worker.join(200)
+                    assertTrue(worker.isAlive && journal.writerAlive)
+                    assertTrue(Files.isDirectory(privateOutput))
+                    assertTrue(Files.notExists(reports))
+                } finally {
+                    release.countDown()
+                    worker.join(15_000)
+                }
+                assertFalse(worker.isAlive || journal.writerAlive)
+                assertTrue(Files.notExists(privateOutput))
+                val expected = when (scenario) {
+                    "success" -> WorkflowTerminalReason.COMPLETED
+                    "limit" -> WorkflowTerminalReason.LIMIT_EXHAUSTED
+                    else -> WorkflowTerminalReason.CANCELLED
+                }
+                assertEquals(expected, f.attempt(id).terminalReason)
+                assertEquals(scenario != "cancellation", Files.isDirectory(reports))
+            }
+        }
     }
 
     @Test
