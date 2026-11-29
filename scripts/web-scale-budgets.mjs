@@ -182,7 +182,8 @@ export function measureDashboardTransfers(ledger, pageTransfers, expectedPages =
 export function transferTimingExpression(url) {
   return `(() => {
     const entry = performance.getEntriesByName(${JSON.stringify(url)}, 'resource').at(-1);
-    return entry?.encodedBodySize > 0 && entry.responseEnd > entry.requestStart ? entry.transferSize : null;
+    return entry?.encodedBodySize > 0 && entry.requestStart > 0 && entry.responseEnd > entry.requestStart &&
+      entry.transferSize > 0 ? entry.transferSize : null;
   })()`;
 }
 

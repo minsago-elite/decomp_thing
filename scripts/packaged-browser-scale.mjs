@@ -583,6 +583,15 @@ async function coldLoads({ fixture, makeTarget, cdp, evaluate, ready, restartSer
       sampleEvidence.cdpAbortAfterCapturedBody = response?.networkFailed === true &&
         response?.errorText === 'net::ERR_ABORTED' && response?.bodyCaptureSource === 'Fetch.getResponseBody' &&
         Number.isSafeInteger(response?.bodyBytes) && response.bodyBytes > 0;
+      if (sampleEvidence.cdpAbortAfterCapturedBody && sampleEvidence.responseBytes === 0 && page.length === 1) {
+        const requestUrl = activeServer.browserOrigin + '/nested/api/v1/jobs?limit=50';
+        const consumedBytes = await evaluate(tab, transferTimingExpression(requestUrl));
+        if (Number.isSafeInteger(consumedBytes) && consumedBytes > 0) {
+          sampleEvidence.responseBytes = consumedBytes;
+          page[0].responseBytes = consumedBytes;
+          page[0].consumedResponse = true;
+        }
+      }
       sampleEvidence.renderedRowCount = Array.isArray(renderedRows) ? renderedRows.length : null;
       sampleEvidence.alertPresent = typeof alertText === 'string';
       sampleEvidence.listingLimitCopy = typeof alertText === 'string' && alertText.toLowerCase().includes('listing limit');

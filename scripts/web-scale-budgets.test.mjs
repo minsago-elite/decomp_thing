@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { assertBudgets, createPeakTracker, createTransferLedger, evaluateBudgets, measureDashboardTransfers,
-  measureWorkflowTransfers, parseBaselineReport, recordWorkflowSessionTransfer, validateBudgets } from './web-scale-budgets.mjs';
+  measureWorkflowTransfers, parseBaselineReport, recordWorkflowSessionTransfer, transferTimingExpression, validateBudgets } from './web-scale-budgets.mjs';
 
 const checked = JSON.parse(readFileSync(new URL('../contracts/web/scale-budgets-v1.json', import.meta.url)));
 const document = () => ({ schemaVersion: 1, regressionTolerance: 1.5, exemptions: [], fixtures: {
@@ -150,6 +151,23 @@ test('a rendered session accounts for its consumed POST response even after a CD
   assert.deepEqual(transfers.entries(), [{ requestId: 'current', url, bytes: 500, finished: true }]);
   transfers.finished('current', url, 520);
   assert.equal(transfers.total(route => route === url), 520);
+});
+
+test('response timing must show a positive complete transfer for the exact requested resource', () => {
+  const url = 'http://127.0.0.1:1234/nested/api/v1/jobs?limit=50';
+  const complete = { encodedBodySize: 228, requestStart: 2, responseEnd: 20, transferSize: 647 };
+  const observe = entries => runInNewContext(transferTimingExpression(url), {
+    performance: { getEntriesByName: (name, type) => {
+      assert.equal(name, url);
+      assert.equal(type, 'resource');
+      return entries;
+    } },
+  });
+  assert.equal(observe([complete]), 647);
+  for (const entry of [{ transferSize: 0 }, { encodedBodySize: 0 }, { requestStart: 0 }, { responseEnd: 2 }]) {
+    assert.equal(observe([{ ...complete, ...entry }]), null);
+  }
+  assert.equal(observe([]), null);
 });
 
 test('baselines must contain each declared unit and one finite, non-negative value per metric', () => {
