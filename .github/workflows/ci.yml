@@ -160,7 +160,8 @@ jobs:
       NPM_CONFIG_CACHE: ${{ github.workspace }}/build/npm-download-cache
     name: Packaged web contracts and browser
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    # Build, both dashboard scale profiles, and the remaining journeys share one runner.
+    timeout-minutes: 35
     permissions:
       contents: read
     defaults:
