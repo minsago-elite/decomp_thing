@@ -346,7 +346,8 @@ class AgentProgressJournal private constructor(
                         }
                     }
                 }
-                rememberCompletedTurn(taskIdSha256, CompletedTurn(turnId, receiptSession, completionRevisions))
+                // Only a task bound to a durable workflow run can be identified by later status rows.
+                workflowRun?.let { (_, run) -> rememberCompletedTurn(run, taskIdSha256, CompletedTurn(turnId, receiptSession, completionRevisions)) }
             }
         }
     }
@@ -358,12 +359,16 @@ class AgentProgressJournal private constructor(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CompletedTurn>) = size > MAXIMUM_REMEMBERED_TURNS
     }
 
-    private fun rememberCompletedTurn(taskIdSha256: String, turn: CompletedTurn) =
-        synchronized(completedTurns) { completedTurns[taskIdSha256] = turn }
+    // A task ID can recur across workflow runs; the run identity keeps a delayed status row from
+    // inheriting another run's turn, session or revisions.
+    private fun turnKey(workflowRunIdSha256: String, taskIdSha256: String) = "$workflowRunIdSha256/$taskIdSha256"
 
-    /** A status row about a completed attempt repeats that turn's receipt session and completion revisions. */
-    private fun JsonObjectBuilder.stampCompletedTurn(taskIdSha256: String) {
-        val turn = synchronized(completedTurns) { completedTurns[taskIdSha256] } ?: return
+    private fun rememberCompletedTurn(workflowRunIdSha256: String, taskIdSha256: String, turn: CompletedTurn) =
+        synchronized(completedTurns) { completedTurns[turnKey(workflowRunIdSha256, taskIdSha256)] = turn }
+
+    /** A run-state row about a completed attempt repeats that turn's receipt session and completion revisions. */
+    private fun JsonObjectBuilder.stampCompletedTurn(workflowRunIdSha256: String, taskIdSha256: String) {
+        val turn = synchronized(completedTurns) { completedTurns[turnKey(workflowRunIdSha256, taskIdSha256)] } ?: return
         put("turnId", turn.turnId)
         turn.session?.let { put("sessionIdSha256", it) }
         turn.revisions?.stamp(this)
@@ -374,7 +379,8 @@ class AgentProgressJournal private constructor(
         require(acceptedRevisionSha256 == null || phase == AgentWorkflowPhase.ACCEPTED)
         enqueue("workflow_phase", preserveTerminal = phase in TERMINAL_PHASES) {
             put("phase", phase.name.lowercase())
-            taskId?.let { put("taskId", redactor.text(it)); put("taskIdSha256", digest(it)); stampCompletedTurn(digest(it)) }
+            // A phase row names no workflow run, so its task ID is ambiguous across runs: no turn correlation.
+            taskId?.let { put("taskId", redactor.text(it)); put("taskIdSha256", digest(it)) }
             acceptedRevisionSha256?.let { put("acceptedRevisionSha256", it) }
         }
         onPhase(phase)
@@ -384,9 +390,10 @@ class AgentProgressJournal private constructor(
         enqueue("workflow_run_state", preserveTerminal = observation.phase in TERMINAL_PHASES) {
             put("phase", observation.phase.name.lowercase())
             put("workflowRunId", redactor.text(observation.workflowRunId))
-            put("workflowRunIdSha256", digest(observation.workflowRunId))
+            val run = digest(observation.workflowRunId)
+            put("workflowRunIdSha256", run)
             observation.revisionId?.let { put("revisionId", redactor.text(it)); put("revisionIdSha256", digest(it)) }
-            observation.taskId?.let { put("taskId", redactor.text(it)); put("taskIdSha256", digest(it)); stampCompletedTurn(digest(it)) }
+            observation.taskId?.let { put("taskId", redactor.text(it)); put("taskIdSha256", digest(it)); stampCompletedTurn(run, digest(it)) }
             observation.acceptedRevisionSha256?.let { put("acceptedRevisionSha256", it) }
         }
         onPhase(observation.phase)

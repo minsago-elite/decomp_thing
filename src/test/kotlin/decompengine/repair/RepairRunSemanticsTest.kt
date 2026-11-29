@@ -227,6 +227,24 @@ class RepairRunSemanticsTest {
             }
         }
         assertEquals(1, reads)
+        // A writer that fails after the task began also performs no completion read.
+        val failing = Files.createTempDirectory("repair-progress-failed-")
+        val armed = java.util.concurrent.atomic.AtomicBoolean(false)
+        var warnings = 0
+        lateinit var owned: AgentProgressJournal
+        RepairProgressProjection(failing, onUnavailable = { warnings++ }, openJournal = {
+            AgentProgressJournal.withSnapshotWriteHook(it, "repair") { if (armed.get()) throw java.io.IOException("disk lost") }.also { journal -> owned = journal }
+        }).use { projection ->
+            val task = projection.task("attempt-3", request, "run-1", RevisionHeads("root", null)) { reads++; RevisionHeads("root", null) }
+            armed.set(true)
+            task.event(AgentMessageEvent(0, "message", AgentMessageRole.ASSISTANT, "text", true))
+            val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
+            while (owned.persistenceFailure == null && System.nanoTime() < deadline) Thread.sleep(5)
+            assertNotNull(owned.persistenceFailure)
+            task.complete(receipt)
+        }
+        assertEquals(1, reads)
+        assertEquals(1, warnings)
     }
 
     @Test

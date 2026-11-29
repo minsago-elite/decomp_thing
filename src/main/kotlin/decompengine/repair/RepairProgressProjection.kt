@@ -11,12 +11,13 @@ internal class RepairProgressProjection(
     private val onUnavailable: () -> Unit = {
         ProgressWarnings.repairUnavailable()
     },
+    openJournal: (Path) -> AgentProgressJournal = { AgentProgressJournal(it, "repair", System.getenv().values) },
 ) : AutoCloseable {
     private var warned = false
     private var journal: AgentProgressJournal? = null
 
     init {
-        observe { journal = AgentProgressJournal(reportsDirectory, "repair", System.getenv().values) }
+        observe { journal = openJournal(reportsDirectory) }
     }
 
     fun task(id: String, request: AgentExecutionRequest, graph: ModuleRevisionGraph): AgentTaskProgress {
@@ -51,8 +52,10 @@ internal class RepairProgressProjection(
         return object : AgentTaskProgress {
             override fun event(event: AgentExecutionEvent) = observe { task.event(event) }
             override fun complete(receipt: AgentExecutionReceipt) = observe {
-                // An unavailable projection performs no graph read at all.
+                // An unavailable projection performs no graph read at all, including one whose
+                // writer failed asynchronously after the task began.
                 if (task === AgentTaskProgress.NONE) return@observe
+                journal?.persistenceFailure?.let { throw IllegalStateException("repair progress persistence failed") }
                 val completion = try {
                     AgentTaskCompletionRevisions.Observed(completionHeads().correlation())
                 } catch (failure: Exception) {

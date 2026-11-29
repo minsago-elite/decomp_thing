@@ -261,7 +261,9 @@ class AgentProgressCorrelationTest {
         val turn = all.first { it.kind == "task_started" }.getValue("turnId")
         val validation = all.dropWhile { it.kind != "workflow_run_state" }
         val (policy, building, other) = validation
-        for (row in listOf(policy, building)) {
+        // A phase row names no workflow run, so it cannot be tied to one run's turn.
+        listOf("turnId", "sessionIdSha256", "baselineRevisionIdSha256").forEach { assertFalse(it in building, building.toString()) }
+        for (row in listOf(policy)) {
             val observation = webProgressObservation("job_fixture", "attempt_fixture", "cursor_fixture", row)
             val fields = observation.getValue("payload").jsonObject.getValue("fields").jsonObject
             assertEquals(turn, fields.getValue("turnId"))
@@ -271,6 +273,28 @@ class AgentProgressCorrelationTest {
             assertEquals(sha256("parent"), fields.getValue("provisionalParentRevisionIdSha256").jsonPrimitive.content)
         }
         listOf("turnId", "sessionIdSha256", "baselineRevisionIdSha256").forEach { assertFalse(it in other, other.toString()) }
+    }
+
+    @Test
+    fun `a delayed status row for one run never inherits another run's turn for the same task ID`() {
+        val root = createTempDirectory("progress-status-runs-")
+        val first = request(root)
+        val second = request(root)
+        AgentProgressJournal(root, "repair", maximumQueuedEvents = 1024).use { journal ->
+            journal.beginTask("attempt-1", first, "run-A", AgentTaskRevisionCorrelation("baseline-A"))
+                .complete(receipt(first, "session-A"), AgentTaskCompletionRevisions.Observed(AgentTaskRevisionCorrelation("baseline-A")))
+            journal.beginTask("attempt-1", second, "run-B", AgentTaskRevisionCorrelation("baseline-B"))
+                .complete(receipt(second, "session-B"), AgentTaskCompletionRevisions.Observed(AgentTaskRevisionCorrelation("baseline-B")))
+            journal.runState(AgentWorkflowRunObservation("run-A", AgentWorkflowPhase.POLICY_CHECKING, "attempt-1", "attempt-1"))
+            journal.runState(AgentWorkflowRunObservation("run-C", AgentWorkflowPhase.POLICY_CHECKING, "attempt-1", "attempt-1"))
+        }
+        val all = rows(root)
+        val turns = all.filter { it.kind == "task_started" }.map { it.getValue("turnId") }
+        val (delayed, foreign) = all.filter { it.kind == "workflow_run_state" }
+        assertEquals(turns[0], delayed.getValue("turnId"))
+        assertEquals(sha256("session-A"), delayed.getValue("sessionIdSha256").jsonPrimitive.content)
+        assertEquals(sha256("baseline-A"), delayed.getValue("baselineRevisionIdSha256").jsonPrimitive.content)
+        listOf("turnId", "sessionIdSha256", "baselineRevisionIdSha256").forEach { assertFalse(it in foreign, foreign.toString()) }
     }
 
     private val JsonObject.kind get() = getValue("kind").jsonPrimitive.content
