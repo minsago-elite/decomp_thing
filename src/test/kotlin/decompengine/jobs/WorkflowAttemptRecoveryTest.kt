@@ -243,6 +243,80 @@ class WorkflowAttemptRecoveryTest {
     }
 
     @Test
+    fun `completed build between inventory and deletion defers the entire changed stage`() = withRoot { root ->
+        val job = upload(root)
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val run = startEvidenceResume(store, job)
+            val mode = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+            val stage = Files.createTempDirectory(root.resolve(job), evidenceContinuationStagePrefix(run.runId), mode)
+            val output = Files.createDirectory(stage.resolve("output"), mode)
+            val keep = output.resolve("keep").also { it.writeText("keep") }
+            val tree = Files.createDirectory(output.resolve("src"))
+            val source = tree.resolve("partial.c").also { it.writeText("first") }
+            val late = tree.resolve("late.c")
+            fun completedBuild(change: () -> Unit) {
+                store.recoverForStartup(beforeChanges = {
+                    Fs.openRoot(stage).use { supervisor ->
+                        assertTrue(Fs.tryExclusiveLock(supervisor))
+                        val marker = Files.createDirectory(stage.resolve(".build-active"))
+                        change()
+                        Files.delete(marker)
+                    }
+                })
+                assertEquals("keep", keep.readText())
+                assertEquals(WorkflowRunState.INTERRUPTED, store.available(job).snapshot.latestRun!!.state)
+            }
+            completedBuild { late.writeText("new") } // Extra regular file leaves directory link counts unchanged.
+            assertEquals("first", source.readText())
+            assertEquals("new", late.readText())
+            completedBuild { Files.move(late, tree.resolve("renamed.c")) } // Same count, different names.
+            assertEquals("new", tree.resolve("renamed.c").readText())
+            completedBuild {
+                val replacement = tree.resolve("replacement").also { it.writeText("replacement") }
+                Files.move(replacement, source, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+            assertEquals("replacement", source.readText()) // Same names, different inode.
+            store.recoverForStartup()
+            assertTrue(Files.notExists(stage))
+        }
+    }
+
+    @Test
+    fun `inventory and deletion observe the descriptor identity after the marker handoff`() = withRoot { root ->
+        val job = upload(root)
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val run = startEvidenceResume(store, job)
+            val snapshot = store.available(job).snapshot
+            val mode = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+            // Exercise each open separately so equal stale counts on both passes cannot mask a failure.
+            for (handoff in 1..2) {
+                val stage = Files.createTempDirectory(root.resolve(job), evidenceContinuationStagePrefix(run.runId), mode)
+                Files.createDirectory(stage.resolve("output"), mode)
+                var opens = 0
+                val recovery = EvidenceContinuationRecovery(root, WorkflowStartupRecoveryBudget()) { parent, name ->
+                    if (++opens != handoff) Fs.openDirectoryAt(parent, name) else {
+                        Fs.openRoot(stage).use { supervisor ->
+                            assertTrue(Fs.tryExclusiveLock(supervisor))
+                            val marker = Files.createDirectory(stage.resolve(".build-active"))
+                            // btrfs can report nlink=1 even with subdirectories. Vary mode too so a
+                            // cached identity is observably stale on both btrfs and link-counting filesystems.
+                            Files.setPosixFilePermissions(stage, PosixFilePermissions.fromString("r-x------"))
+                            Fs.openDirectoryAt(parent, name).also { opened ->
+                                Files.setPosixFilePermissions(stage, mode.value())
+                                Files.delete(marker)
+                                assertNotEquals(opened.identity, Fs.identity(opened.fd))
+                            }
+                        }
+                    }
+                }
+                checkNotNull(recovery.prepare(snapshot)).invoke()
+                assertEquals(2, opens)
+                assertTrue(Files.notExists(stage))
+            }
+        }
+    }
+
+    @Test
     fun `new store defers the outstanding Make writer after the worker JVM exits and retries interrupted cleanup`() = withRoot { root ->
         val job = upload(root)
         val successor = WorkflowAttemptStore.open(root, CLOCK).use { startEvidenceResume(it, job) }

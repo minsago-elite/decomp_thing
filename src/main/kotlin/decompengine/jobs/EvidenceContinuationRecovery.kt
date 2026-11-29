@@ -6,13 +6,18 @@ import decompengine.acp.LinuxFilesystemSyscalls as Fs
 import decompengine.acp.LinuxResourceLimitException
 import decompengine.acp.permissions
 import decompengine.project.ContinuationBuildStage
+import java.nio.file.Files
 import java.nio.file.Path
 
 private const val STAGE_PREFIX = ".resume-build-v2-"
 internal fun evidenceContinuationStagePrefix(runId: String) = "$STAGE_PREFIX$runId-"
 
 /** One bounded inventory for the exclusive startup owner, admitted before any status or filesystem mutation. */
-internal class EvidenceContinuationRecovery(private val root: Path, private val budget: WorkflowStartupRecoveryBudget) {
+internal class EvidenceContinuationRecovery(
+    private val root: Path,
+    private val budget: WorkflowStartupRecoveryBudget,
+    private val openStage: (Int, String) -> LinuxDescriptor = Fs::openDirectoryAt,
+) {
     private var entriesLeft = 200_000
     private data class Entry(val name: String, val identity: LinuxFileIdentity, val children: List<Entry>)
 
@@ -42,11 +47,11 @@ internal class EvidenceContinuationRecovery(private val root: Path, private val 
                 val suffix = name.substringAfterLast('-')
                 if (runId !in owners || suffix.toULongOrNull()?.toString() != suffix) return@mapNotNull null
                 requireOwned(seen.add(runId))
-                withQuietStage(job, name) { stage ->
+                withQuietStage(job, name) { stage, identity ->
                     budget.retain(256L + 2L * name.length)
                     val children = names(stage, 1)
                     requireOwned(children.all { it == "output" })
-                    Entry(name, stage.identity, children.map { inspect(stage, it, 1, jobIdentity) })
+                    Entry(name, identity, children.map { inspect(stage, it, 1, jobIdentity) })
                 }
             }
             if (stages.isEmpty()) return@withJob null
@@ -54,9 +59,12 @@ internal class EvidenceContinuationRecovery(private val root: Path, private val 
                 withJob(jobId) { current ->
                     requireOwned(sameDirectory(current.identity, jobIdentity))
                     stages.forEach { stage ->
-                        withQuietStage(current, stage.name) { locked ->
-                            removeDirectory(current, locked, stage)
-                            Fs.synchronize(current)
+                        withQuietStage(current, stage.name) { locked, identity ->
+                            requireOwned(sameDirectory(identity, stage.identity))
+                            if (identity == stage.identity && matchesChildren(locked, stage)) {
+                                removeDirectory(current, locked, stage)
+                                Fs.synchronize(current)
+                            }
                         }
                     }
                 }
@@ -66,12 +74,16 @@ internal class EvidenceContinuationRecovery(private val root: Path, private val 
     }
 
     /** A contended lock or a surviving marker defers this stage without inspecting its live tree. */
-    private fun <T> withQuietStage(job: LinuxDescriptor, name: String, work: (LinuxDescriptor) -> T): T? {
+    private fun <T> withQuietStage(job: LinuxDescriptor, name: String, work: (LinuxDescriptor, LinuxFileIdentity) -> T): T? {
         budget.checkpoint()
-        return Fs.openDirectoryAt(job.fd, name).use { stage ->
-            requireOwned(stage.identity.uid == job.identity.uid && stage.identity.mountId == job.identity.mountId &&
-                stage.identity.mode.permissions == 0x1c0)
-            if (ContinuationBuildStage.claimQuiet(stage)) work(stage) else null
+        return openStage(job.fd, name).use { stage ->
+            requireOwned(stage.identity.uid == job.identity.uid && stage.identity.mountId == job.identity.mountId)
+            val quiet = ContinuationBuildStage.claimQuiet(stage)
+            // The supervisor may have removed its marker since open, changing the stage's link count.
+            val identity = Fs.identity(stage.fd)
+            requireOwned(identity.uid == job.identity.uid && identity.mountId == job.identity.mountId &&
+                identity.mode.permissions == 0x1c0 && identity.linkCount > 0)
+            if (quiet) work(stage, identity) else null
         }
     }
 
@@ -110,6 +122,28 @@ internal class EvidenceContinuationRecovery(private val root: Path, private val 
         }
     }
 
+    // Check the entire admitted tree before the first unlink, while holding the lock through deletion.
+    // Exact cardinality plus a descriptor lookup for every admitted name also detects extra names.
+    private fun matchesChildren(dir: LinuxDescriptor, entry: Entry): Boolean {
+        var count = 0
+        Files.newDirectoryStream(Fs.descriptorPath(dir)).use { names ->
+            for (ignored in names) {
+                budget.checkpoint()
+                if (++count > entry.children.size) return false
+            }
+        }
+        if (count != entry.children.size) return false
+        return entry.children.all { child ->
+            budget.checkpoint()
+            Fs.openPathAtOrNull(dir.fd, child.name).use { pinned ->
+                pinned?.identity == child.identity && (!child.identity.isDirectory ||
+                    Fs.openDirectoryAt(dir.fd, child.name).use { subdir ->
+                        subdir.identity == child.identity && matchesChildren(subdir, child)
+                    })
+            }
+        }
+    }
+
     private fun remove(parent: LinuxDescriptor, entry: Entry) {
         budget.checkpoint()
         Fs.openPathAtOrNull(parent.fd, entry.name).use { pinned ->
@@ -123,12 +157,12 @@ internal class EvidenceContinuationRecovery(private val root: Path, private val 
     }
 
     private fun removeDirectory(parent: LinuxDescriptor, dir: LinuxDescriptor, entry: Entry) {
-        requireOwned(dir.identity == entry.identity)
+        requireOwned(Fs.identity(dir.fd) == entry.identity)
         entry.children.forEach { remove(dir, it) }
         budget.checkpoint()
         Fs.synchronize(dir)
         Fs.openPathAtOrNull(parent.fd, entry.name).use { current ->
-            requireOwned(current != null && sameDirectory(current.identity, dir.identity))
+            requireOwned(current != null && sameDirectory(current.identity, entry.identity))
             Fs.removeDirectory(parent.fd, entry.name)
         }
     }

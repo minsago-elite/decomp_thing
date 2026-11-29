@@ -515,10 +515,12 @@ the marker. Publication and cleanup both require the stage lock and an absent ma
 
 Under the exclusive store lease, startup matches each private stage to a started continuation and
 its predecessor’s recorded model digest. An interrupted, cancelled, or infrastructure-failed
-continuation can be reclaimed even after a subsequent retry. A busy stage is deferred until a
+continuation can be reclaimed even after a subsequent retry. Before deleting any entries, recovery
+reacquires the stage lock, checks every directory entry count and every admitted name and identity,
+and holds the lock through removal. Recovery defers a busy stage or a changed inventory until a
 later startup. A marker left by loss of the supervisor itself requires independent reconciliation.
 Stages from earlier versions lack this ownership evidence and are retained. Recovery inventories
-at most 4,096 entries per eligible job directory and 200,000 entries across staging scans, to a
+at most 4,096 entries per eligible job directory and 200,000 entries across initial staging scans, to a
 maximum tree depth of 64. Each retained entry consumes the startup plan-byte allowance. Published
 successor reports remain available.
 Reconciliation never executes a binary, model or adapter body.
