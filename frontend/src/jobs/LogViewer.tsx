@@ -254,6 +254,16 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     installed.current = { key: positionKey(next), read };
     if (search !== current) route.route(`${routePath.current}${search}`, replace);
   };
+  /**
+   * A deliberate read that now shows another recording than the saved position names leaves that position unable to
+   * describe the displayed lines, so it is removed in place; reloading then shows these lines, not a mismatch.
+   */
+  const forgetReplacedPosition = (data: AvailableLog | null) => {
+    if (!data || !route.url || window.location.pathname !== routePath.current) return;
+    let present: LogPosition | null;
+    try { present = logLocation(window.location.search); } catch { return; }
+    if (present && present.sourceSha256 !== data.sourceSha256) publish(null, true);
+  };
 
   const ended = attemptState !== null && terminal.has(attemptState);
   // A terminal attempt can still have pages after the reader's current window. Keep
@@ -318,7 +328,7 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     const sourceSha256 = searchObservation.sourceSha256;
     void read({ fromLine: String(from), limit: String(LOG_PAGE_LINES) }, 'replace', () => line, { sourceSha256 }).then(data => {
       // Only the searched recording's line is saved; a changed recording already reported its replacement.
-      if (data?.sourceSha256 === sourceSha256) publish({ sourceSha256, line });
+      if (data?.sourceSha256 === sourceSha256) publish({ sourceSha256, line }); else forgetReplacedPosition(data);
     });
   };
 
@@ -400,10 +410,11 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
             // The opened earlier range is saved by its first line, so Back returns to the range it replaced.
             const loaded = bufferRef.current;
             if (data?.sourceSha256 === sourceSha256 && loaded?.sourceSha256 === sourceSha256) publish({ sourceSha256, line: BigInt(data.range.firstLine) });
+            else forgetReplacedPosition(data);
           });
         }}>{copy.loadEarlier}</button>
         <button type="button" disabled={lastLine(buffer) >= buffer.totalLines} onClick={() => {
-          void read({ fromLine: String(lastLine(buffer) + 1n), limit: String(LOG_PAGE_LINES) }, 'end');
+          void read({ fromLine: String(lastLine(buffer) + 1n), limit: String(LOG_PAGE_LINES) }, 'end').then(forgetReplacedPosition);
         }}>{copy.loadLater}</button>
         <button type="button" onClick={() => { void newest('end').then(data => { if (data) publish(null); }); }}>{copy.newest}</button>
         {!finished && <button type="button" onClick={() => {

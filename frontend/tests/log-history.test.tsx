@@ -456,6 +456,36 @@ it('refuses a search-result line beyond the server range with that reason, befor
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
+it.each([
+  ['Load earlier lines', 'beforeLine'],
+  ['Load later lines', 'fromLine=532'],
+])('drops the saved position when %s shows a replaced recording, so reload shows these lines', async (control, read) => {
+  const auth = await session();
+  const serve = transport.get.getMockImplementation()!;
+  transport.get.mockImplementation((kind, path, options) => {
+    // The recording changes after the saved position was restored: the next page belongs to other bytes.
+    if (kind === 'logRange' && path.includes(read)) return Promise.resolve({ data: range(801, 200, other) });
+    return serve(kind, path, options);
+  });
+  history.replaceState(null, '', at(42));
+  try {
+    const view = render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(showing(32, 531));
+    const entries = history.length;
+    fireEvent.click(screen.getByRole('button', { name: control }));
+    expect(await screen.findByText('The recorded log changed. Loaded lines were replaced with the new recording.')).toBeTruthy();
+    await waitFor(() => expect(`${location.pathname}${location.search}`).toBe(logs));
+    expect(history.length).toBe(entries);
+    // The address and the displayed recording agree: the lines shown name the other digest, and the address no position.
+    expect(document.body.textContent).toContain(`Source SHA-256 ${other}`);
+    // Reloading the address shows the current recording's lines, not a digest mismatch.
+    view.unmount(); current = other;
+    render(<App basePath="/nested" session={auth} />);
+    expect(await screen.findByText(showing(801, 1000))).toBeTruthy();
+    expect(screen.queryByText(/belongs to other log bytes/u)).toBeNull();
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
 it('parses only the closed log keys and refuses a position with no room in the address', () => {
   expect(logLocation('')).toBeNull();
   expect(logLocation(`?x=${'y'.repeat(4096)}`)).toBeNull();
