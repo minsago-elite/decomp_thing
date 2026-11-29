@@ -274,8 +274,11 @@ it.each([[404, 'NOT_FOUND'], [409, 'ARTIFACT_CHANGED']] as const)(
       expect(within(list()).getByRole('link', { name: 'Download exploration.json' })).toBeTruthy();
       expect(within(list()).getByText(status === 404 ? /^This file is no longer available/u : /^This file changed after listing/u)).toBeTruthy();
       replies.set(detailPath, success);
-      fireEvent.click(within(list()).getByRole('link', { name: 'Inspect agent-progress.json from attempt run_example_2' }));
+      const inspect = within(list()).getByRole('link', { name: 'Inspect agent-progress.json from attempt run_example_2' });
+      inspect.focus();
+      fireEvent.click(inspect);
       expect(await within(list()).findByRole('link', { name: 'Download agent-progress.json' })).toBeTruthy();
+      expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Selected artifact' }));
     } finally { release(); auth.dispose(); }
   },
 );

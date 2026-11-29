@@ -13,7 +13,7 @@ import { onLibraryChange } from '../jobs/libraryChannel';
 import { usePrivateTransport } from '../session/PrivateTransport';
 import type { BrowserSession } from '../session/session';
 import { useSession } from '../session/useSession';
-import { focusSurvivingNotice, sameTabNavigationLink, useDepartingFocus } from '../shared/departingFocus';
+import { focusSurvivingNotice, onRouteTraversal, sameTabNavigationLink, useDepartingFocus } from '../shared/departingFocus';
 import { message, textMessage } from '../shared/messages';
 import { isDeletedJob } from '../shared/retainMetadata';
 
@@ -103,8 +103,7 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
         moveFocus.current = { from, to: 'inspect', inspectId: artifact };
       }
     };
-    window.addEventListener('popstate', onHistory, true);
-    return () => { window.removeEventListener('popstate', onHistory, true); };
+    return onRouteTraversal(onHistory);
   }, [artifact, basePath, jobId]);
   const listKey = saved === null ? '' : [jobId, run, revision, cursor, refresh].join('/');
   const [list, setList] = useState<Read<ArtifactPage, CatalogFailure>>({ key: '', loading: false, data: null, failure: null, error: null });
@@ -128,6 +127,10 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
 
   const detailKey = artifact === null ? '' : [jobId, artifact, refresh].join('/');
   const [detail, setDetail] = useState<Read<Artifact, DetailFailure>>({ key: '', loading: false, data: null, failure: null, error: null });
+  useLayoutEffect(() => {
+    // Closing retires the detail panel. Its last error must not claim focus when this ID is opened again.
+    if (!detailKey) setDetail({ key: '', loading: false, data: null, failure: null, error: null });
+  }, [detailKey]);
   useEffect(() => {
     if (!detailKey || artifact === null) return undefined;
     const controller = new AbortController();

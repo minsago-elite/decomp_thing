@@ -1,3 +1,4 @@
+import { notifyRouteTraversal } from '../shared/departingFocus';
 import { appCopy as copy } from '../copy/shell';
 import { sourceTitleCopy } from '../copy/sourceTitles';
 import { structureTitles } from '../copy/structureTitles';
@@ -84,6 +85,7 @@ function Shell({ basePath, guard, identity, recovery, reload, session }: ShellPr
   const historyFocusPath = useRef<string | null>(null);
   useLayoutEffect(() => {
     const traversed = () => {
+      notifyRouteTraversal();
       historyFocusPath.current = window.location.pathname.replace(/\/+$/g, '') || '/';
     };
     window.addEventListener('popstate', traversed, true);

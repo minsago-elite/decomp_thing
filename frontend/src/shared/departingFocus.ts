@@ -1,6 +1,18 @@
 import { useCallback, useLayoutEffect, useRef } from 'preact/hooks';
 import type { RefObject } from 'preact';
 
+// The shell calls these observers from its popstate listener, before the router removes the focused node.
+const traversalObservers = new Set<() => void>();
+
+export function onRouteTraversal(observer: () => void) {
+  traversalObservers.add(observer);
+  return () => { traversalObservers.delete(observer); };
+}
+
+export function notifyRouteTraversal() {
+  for (const observer of traversalObservers) observer();
+}
+
 // The control whose own operation is synchronously re-rendering the view (#512). Chrome reports the removal of a focused
 // control as an ordinary blur of a still-connected, enabled element, so only that operation's synchronous transition may
 // keep it as the departing control; the claim lapses before any later user action can be mistaken for it.
