@@ -576,7 +576,7 @@ test('evidence and primary I/O failures are recorded once, without retry, overwr
 });
 
 // The actual driver finalizer block, run in a VM with fake browser/process boundaries; the driver itself is never imported.
-async function runDriverFinalizer({ report, root, sensitiveValues, values = { mode: 'audit', 'keep-workdir': false }, rejectStop = false }) {
+async function runDriverFinalizer({ report, root, sensitiveValues, values = { mode: 'audit', 'keep-workdir': false }, rejectStop = false, nginx = null }) {
   const source = await readFile(new URL('./check-packaged-web-browser.mjs', import.meta.url), 'utf8');
   const start = source.lastIndexOf('\n} finally {\n');
   assert.ok(start > 0 && source.trimEnd().endsWith('}'));
@@ -587,7 +587,7 @@ async function runDriverFinalizer({ report, root, sensitiveValues, values = { mo
   const context = vm.createContext({ report, root, sensitiveValues, values, process, join, publishReport, boundReport, scrubTokens, recordCleanupTruth,
     cdp: { call: async method => { calls.push(`cdp ${method}`); }, lateEvidence: () => ({ settlements: [], dropped: 0 }) },
     stop: async child => { calls.push(`stop ${child}`); if (rejectStop && child === 'application') throw new Error(`stuck ${sensitiveValues[0]}`); },
-    browser: 'browser', application: 'application', vite: null, forcedKill: new Set(), profile: '/fake/profile', browserTmp: null,
+    browser: 'browser', application: 'application', vite: null, nginx, forcedKill: new Set(), profile: '/fake/profile', browserTmp: null,
     safeDiagnostic: value => scrubTokens(String(value), sensitiveValues),
     cdpDiagnostics: { snapshot: () => ({ calls: calls.length }) },
     removeOwnedWork: async () => { calls.push('remove work'); },
@@ -601,9 +601,9 @@ async function runDriverFinalizer({ report, root, sensitiveValues, values = { mo
 test('actual driver finalizer keeps cleanup order and facts, then publishes bounded lossless evidence', () => scratch(async root => {
   const report = sourceShapedReport('failed', 3000);
   delete report.shutdownConfirmed; delete report.workCleanupConfirmed; report.workRetained = undefined;
-  const { calls, logs, process, failure } = await runDriverFinalizer({ report, root, sensitiveValues: [token] });
+  const { calls, logs, process, failure } = await runDriverFinalizer({ report, root, sensitiveValues: [token], nginx: 'nginx' });
   assert.equal(failure, null);
-  assert.deepEqual(calls, ['cdp Browser.close', 'stop browser', 'stop application', 'stop null', 'remove work', 'rm /fake/profile', 'log', 'log'],
+  assert.deepEqual(calls, ['cdp Browser.close', 'stop browser', 'stop application', 'stop null', 'stop nginx', 'remove work', 'rm /fake/profile', 'log', 'log'],
     'No added browser call, and publication only after confirmed cleanup');
   assert.equal(process.exitCode, 1);
   const result = { primaryText: await readFile(join(root, 'report.json'), 'utf8') };
