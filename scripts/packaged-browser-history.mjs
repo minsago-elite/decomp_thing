@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { nativeDownloadByClick } from './packaged-browser-native-download.mjs';
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
@@ -376,7 +377,7 @@ async function qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, bro
     scrolledPathnameEntryHeadingRevealed: true, duplicateLogFocusInView: true, readOnly: true };
 }
 
-export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready, browserOrigin }) {
+export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready, waitFor, browserOrigin }) {
   const tab = await makeTarget();
   // After a pathname Back or Forward the shell focuses the route heading; it must also be in view (#495).
   const headingFocused = `(() => { const h = document.querySelector('main h1'); if (!h || document.activeElement !== h) return false;
@@ -762,19 +763,14 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   assert.ok(chartAccessibility.nodes.some(node => ['img', 'image'].includes(node.role?.value)
     && node.name?.value === 'Observed output signature counts'), 'The chart must have its accessible image name in the browser accessibility tree');
   assert.equal(await fs.readFile(fixture.reportPath, 'utf8'), fixture.exploration);
-  const downloads = join(fixture.directory, '..', '..', 'browser downloads');
-  await fs.mkdir(downloads, { mode: 0o700 });
-  await cdp.call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
-  await evaluate(tab, `document.querySelector('a[download="exploration.json"]').click()`);
-  const downloaded = join(downloads, 'exploration.json');
-  const deadline = Date.now() + 15000;
-  // Chrome can create the final path before it has written the bytes; wait for the complete download, not its path.
-  const expectedBytes = Buffer.byteLength(fixture.exploration);
-  while ((await fs.stat(downloaded).then(stat => stat.size, () => -1)) !== expectedBytes) {
-    assert.ok(Date.now() < deadline, 'Native report download did not complete');
-    await new Promise(resolve => setTimeout(resolve, 50));
-  }
-  assert.equal(await fs.readFile(downloaded, 'utf8'), fixture.exploration);
+  const reportLinkText = 'Download observed exploration JSON';
+  assert.equal(await evaluate(tab, `document.querySelector('a[download="exploration.json"]')?.textContent`), reportLinkText);
+  const reportDownload = await nativeDownloadByClick({
+    cdp, tab, evaluate, waitFor, directory: join(fixture.directory, '..', '..', 'browser downloads'),
+    text: reportLinkText, expectedFilename: 'exploration.json',
+    expected: Buffer.from(fixture.exploration), timeout: 15_000,
+  });
+  assert.equal(await fs.readFile(fixture.reportPath, 'utf8'), fixture.exploration);
   assert.equal(await evaluate(tab, 'location.pathname'), `${path}/run_fixture_3`);
   // The read report is attempt URL state (#495): leaving for another tab and going Back restores it with one report read.
   assert.equal(await evaluate(tab, 'location.search'), '?exploration=report');
@@ -832,7 +828,7 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
     earlierAttemptReload: true, previousInterruptedAttempt: true, exactUnsignedUsage: true,
     unacceptedCandidate: true, explorationSummary: true, explorationChart: { accessibleName: true, reportAndRunIdentityDescribed: true,
       measurementAndDenominatorTable: true, noProgramCoverageClaim: true, accessibilityTreeRole: true },
-    nativeReportDownload: true, downloadedBytesMatch: true, reportBytesUnchanged: true, readPhaseRetainedBytesUnchanged: true,
+    reportDownload, nativeReportDownload: true, downloadedBytesMatch: true, reportBytesUnchanged: true, readPhaseRetainedBytesUnchanged: true,
     pinUi: { readBeforeChange: true, pinAndUnpinReconciled: true, auditedBrowserActor: true, otherAttemptDataPreserved: true },
     mutationRequests: 2, executionStarted: false };
 }
