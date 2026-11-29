@@ -180,6 +180,7 @@ class ChildJvmTest {
             "acp/LinuxBubblewrapBoundaryTest.kt :: `private controls reject native bind aliases and late callback exposure without denying disjoint grants` :: \"unshare\"" to (1 to PRIVATE_ROOT),
             "acp/LinuxBubblewrapBoundaryTest.kt :: `private controls reject native bind aliases and late callback exposure without denying disjoint grants` :: java.toString()" to (1 to PRIVATE_ROOT),
             "acp/LinuxBubblewrapBoundaryTest.kt :: `unproved partial control creation poisons all later authority admission without descriptor leaks` :: Path.of(System.getProperty(\"java.home\"),\"bin\",\"java\").toString()" to (1 to PRIVATE_ROOT),
+            "acp/AcpProviderBrokerTest.kt :: run :: listOf(\"setsid\", Path.of(System.getProperty(\"java.home\"),\"bin\",\"java\").toString(),\"-Xmx512m\",\"-XX:-UsePerfData\",\"-Djava.io.tmpdir=\$temporary\", ) + trustProperties + listOf(\"-cp\", System.getProperty(\"java.class.path\"), AcpProviderBrokerScenarios::class.java.name, scenario) + stores.map(Path::toString)" to (1 to PRIVATE_ROOT),
             "acp/LinuxBubblewrapBoundaryTest.kt :: command :: *argv" to (1 to NON_JDK),
             "acp/LinuxBubblewrapBoundaryTest.kt :: runDirectGate :: listOf( GATE_HELPER.toString(), stdinDispositionArgument, environmentPath.toString(), target.toString(), ) + targetArguments" to (1 to NON_JDK),
             "analysis/BoundedProgramModelAcquisitionProcessTest.kt :: main :: workerCommand(root,\"fifo\")" to (1 to PRIVATE_ROOT),
