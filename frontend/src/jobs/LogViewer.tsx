@@ -11,7 +11,7 @@ import { isDeletedJob } from '../shared/retainMetadata';
 import { LOG_BUFFER_LINES, LOG_PAGE_LINES, lastLine, mergeLogRange, visibleWindow, type AvailableLog, type LogBuffer } from './logBuffer';
 import { logLocation, logRouteSearch, samePosition, type LogPosition } from './logNavigation';
 import { AddressTooLong } from '../shared/addressLength';
-import { listenForTraversal, TraversalCapture } from '../shared/traversalCapture';
+import { listenForEntryTraversal, TraversalCapture } from '../shared/traversalCapture';
 import { useTraversalFocus } from '../shared/traversalFocus';
 
 /** Fixed row geometry lets the viewport render only visible rows of a large buffer. */
@@ -124,8 +124,9 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     // A read belongs to the address it started at. Back, Forward or any navigation supersedes it before the restored
     // entry's own read starts, so a late response is never applied or published under another entry.
     const address = window.location.pathname + window.location.search;
+    const entryKey = window.navigation?.currentEntry?.key;
     const current = () => !controller.signal.aborted && mounted.current && generation.current === ownGeneration
-      && window.location.pathname + window.location.search === address;
+      && window.location.pathname + window.location.search === address && window.navigation?.currentEntry?.key === entryKey;
     const fetchRange = async (selection: Record<string, string>) => {
       const { data } = await client.get('logRange', `/jobs/${jobId}/runs/${runId}/logs/build?${new URLSearchParams(selection)}`, { signal: controller.signal });
       if (!current()) return null;
@@ -212,7 +213,7 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
       }
       if (needsRead) setTraversal(value => value + 1);
     };
-    const unsubscribe = listenForTraversal(captures, onTraversal);
+    const unsubscribe = listenForEntryTraversal(captures, onTraversal);
     return () => {
       unsubscribe();
       mounted.current = false;

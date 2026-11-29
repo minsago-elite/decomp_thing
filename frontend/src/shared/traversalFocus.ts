@@ -1,4 +1,4 @@
-import { listenForTraversal, TraversalCapture } from './traversalCapture';
+import { listenForEntryTraversal, listenForTraversal, TraversalCapture } from './traversalCapture';
 import { useContext, useLayoutEffect, useRef } from 'preact/hooks';
 import { useLocation } from 'preact-iso/router';
 import type { RefObject } from 'preact';
@@ -104,22 +104,12 @@ export function useFocusInViewAfterTraversal() {
   const settleRef = useRef(settle); settleRef.current = settle;
   useLayoutEffect(() => {
     const here = () => window.location.pathname.replace(/\/+$/g, '') || '/';
-    const navigation = (window as { navigation?: EventTarget }).navigation;
-    // A committed duplicate entry can restore scroll without a popstate or a router render.
-    let duplicate: string | null = null;
     const clear = () => {
-      duplicate = null;
       pending.current = null;
       if (timer.current !== null) clearTimeout(timer.current);
     };
     const rememberHash = () => { hash.current = window.location.hash; };
-    const onNavigate = (event: Event) => {
-      clear();
-      const traversal = event as Event & { navigationType?: string; destination?: { url: string } };
-      if (traversal.navigationType === 'traverse' && traversal.destination?.url === window.location.href)
-        duplicate = window.location.href;
-    };
-    const onPopstate = () => {
+    const onTraversal = () => {
       clear();
       if (here() !== rendered.current.path) return;
       const target = window.location.pathname + window.location.search;
@@ -127,19 +117,9 @@ export function useFocusInViewAfterTraversal() {
       else if (window.location.hash === hash.current) settleRef.current();
       rememberHash();
     };
-    const onSuccess = () => {
-      if (duplicate === window.location.href) settleRef.current();
-      duplicate = null;
-    };
-    navigation?.addEventListener('navigate', onNavigate);
-    navigation?.addEventListener('navigatesuccess', onSuccess);
-    navigation?.addEventListener('navigateerror', clear);
     window.addEventListener('hashchange', rememberHash);
-    const unsubscribe = listenForTraversal(captures, onPopstate);
+    const unsubscribe = listenForEntryTraversal(captures, onTraversal, clear);
     return () => {
-      navigation?.removeEventListener('navigate', onNavigate);
-      navigation?.removeEventListener('navigatesuccess', onSuccess);
-      navigation?.removeEventListener('navigateerror', clear);
       window.removeEventListener('hashchange', rememberHash);
       unsubscribe();
       if (timer.current !== null) clearTimeout(timer.current);

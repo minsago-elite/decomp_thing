@@ -164,6 +164,47 @@ it('a pending newest read cannot publish over a different restored position', as
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
+it.each(['before', 'after'] as const)('keeps the duplicate entry when the newest read settles %s navigatesuccess without popstate', async timing => {
+  const auth = await session();
+  const navigation = Object.assign(new EventTarget(), { currentEntry: { key: 'departing' } });
+  vi.stubGlobal('navigation', navigation);
+  history.replaceState(null, '', at(42));
+  history.pushState(null, '', at(42));
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(showing(32, 531));
+    let signal: AbortSignal | undefined;
+    let finish!: () => void;
+    const serve = transport.get.getMockImplementation()!;
+    transport.get.mockImplementation((kind, path, options) => {
+      if (kind !== 'logRange' || !path.includes('tail=true')) return serve(kind, path, options);
+      signal = options.signal;
+      return new Promise(resolve => { finish = () => resolve({ data: range(801, 200) }); });
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Go to the newest lines' }));
+    await waitFor(() => expect(signal).toBeDefined());
+    const push = vi.spyOn(history, 'pushState');
+    const begin = () => navigation.dispatchEvent(Object.assign(new Event('navigate'), {
+      navigationType: 'traverse', destination: { url: location.href },
+    }));
+    begin();
+    navigation.dispatchEvent(new Event('navigateerror'));
+    expect(signal?.aborted).toBe(false);
+    begin();
+    navigation.currentEntry = { key: 'restored' };
+    if (timing === 'before') await act(() => { finish(); });
+    navigation.dispatchEvent(new Event('navigatesuccess'));
+    if (timing === 'after') {
+      expect(signal?.aborted).toBe(true);
+      await act(() => { finish(); });
+    }
+    expect(push).not.toHaveBeenCalled();
+    expect(location.pathname + location.search).toBe(at(42));
+    expect(screen.getByText(showing(32, 531))).toBeTruthy();
+    expect(logReads()).toEqual(['?fromLine=32&limit=500', '?tail=true&limit=200']);
+  } finally { auth.dispose(); cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); }
+}, 15000);
+
 it('reports a saved position whose log bytes changed and never shows the other recording in its place', async () => {
   const auth = await session();
   current = other;
