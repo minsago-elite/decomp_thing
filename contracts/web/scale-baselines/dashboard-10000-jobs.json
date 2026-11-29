@@ -1,12 +1,14 @@
 {
   "reference": {
-    "status": "provisional-pre-exact-accounting",
-    "driverCommit": "7756d51492bcea12166f77b1b1b89c9b7703c297",
-    "archiveSha256": "e75b4fad3b2314b926d482126c8b44f54e7d60a4356eb154c09ec4031d890212",
+    "measurementVersion": "exact-requests-v1",
+    "reportSha256": "4d4c18b882e3fa8742b0eab5a2a5328b3f0c6c79c4661a3148d386465c27bcb7",
+    "driverCommit": "18781f5f65d6dcd8a703ede701fe74347fee5169",
+    "driverTree": "8c547fd35d8c9e9404277a438990a005f8f95598",
+    "archiveSha256": "feb2b8f9f1d98d1b8df6794968f876eafa39b8f1b6cad0ec28f9fec65c1d64fe",
     "chrome": "Chrome/149.0.7827.55",
     "node": "24.20.0",
-    "javaMajor": 21,
-    "jvmOptions": "-Xmx512m"
+    "jvmOptions": "-Xmx512m",
+    "profile": "loopback"
   },
   "budgets": {
     "fixture": "dashboard-10000-jobs",
@@ -20,17 +22,17 @@
       {
         "metric": "listingPayloadBytesTotal",
         "unit": "bytes",
-        "measured": 5064420
+        "measured": 5427919
       },
       {
         "metric": "peakBrowserHeapBytes",
         "unit": "bytes",
-        "measured": 30315044
+        "measured": 30355868
       },
       {
         "metric": "maxPageLatencyMs",
         "unit": "milliseconds",
-        "measured": 1773
+        "measured": 348
       },
       {
         "metric": "peakDomNodes",
@@ -40,17 +42,17 @@
       {
         "metric": "serverPeakRssBytes",
         "unit": "bytes",
-        "measured": 967016448
+        "measured": 582639616
       },
       {
         "metric": "serverThreads",
         "unit": "count",
-        "measured": 54
+        "measured": 53
       },
       {
         "metric": "serverOpenFiles",
         "unit": "count",
-        "measured": 50
+        "measured": 51
       }
     ]
   }

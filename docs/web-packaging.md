@@ -283,9 +283,8 @@ table of measured value, ceiling and unit. A missing measurement also fails.
 same fixture's earlier report. CI uses the checked-in measurements under
 [`contracts/web/scale-baselines/`](../contracts/web/scale-baselines), which record
 the source revision, distribution digest, and tool versions. Current references
-also record the SHA-256 of their source report. The dashboard reference remains
-provisional until a passing loopback report with exact request accounting is
-available. Its comparison and all D0 and named ceilings stay active.
+also record the SHA-256 of their source report. The dashboard reference uses the
+loopback profile, including the D0 cold loads and full pagination.
 
 To refresh a reference, use a complete passing `report.json` from the corrected
 fixture run, then run
