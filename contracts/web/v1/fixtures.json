@@ -1568,6 +1568,18 @@
       "valid": true
     },
     {
+      "file": "fixtures/event-observation-session-only.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/invalid-event-session-mismatch-without-turn.json",
+      "valid": false
+    },
+    {
+      "file": "fixtures/invalid-event-revision-unverified-without-task.json",
+      "valid": false
+    },
+    {
       "file": "fixtures/events-observation-session-mismatch.json",
       "valid": true
     },
