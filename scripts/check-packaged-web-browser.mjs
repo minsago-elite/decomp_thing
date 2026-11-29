@@ -1296,7 +1296,27 @@ try {
       await ready(unnotified, `[...document.querySelectorAll('button')].some(button => button.textContent === 'Read progress pin' && !button.disabled)`, 'unnotified tab foreground controls');
       const before = unnotified.requests.length;
       await evaluate(unnotified, `[...document.querySelectorAll('button')].find(button => button.textContent === 'Read progress pin').click()`);
-      await ready(unnotified, `document.body.innerText.includes('To access private work, open the sign-in link') && document.body.innerText.includes('Connect a local session to view this attempt.')`, 'server rejection clears shared attempt state');
+      try {
+        await ready(unnotified, `document.body.innerText.includes('To access private work, open the sign-in link') && document.body.innerText.includes('Connect a local session to view this attempt.')`, 'server rejection clears shared attempt state');
+      } catch (error) {
+        // Keep failure evidence bounded and exclude rendered text, headers and response bodies.
+        const route = `/nested/api/v1/jobs/${historyFixture.jobId}/runs/run_fixture_3/progress-pin`;
+        const relevantRequests = unnotified.requests.slice(before).filter(request => request.url === browserOrigin + route).slice(0, 4);
+        const relevantResponses = unnotified.responses.filter(response => response.url === browserOrigin + route).slice(-4);
+        let rendered = null;
+        try {
+          rendered = await evaluate(unnotified, `({ signInPrompt: document.body.innerText.includes('To access private work, open the sign-in link'),
+            reconnectPrompt: document.body.innerText.includes('Connect a local session to view this attempt.'),
+            progressPinPresent: document.querySelector('section[aria-label="Progress retention"]') !== null,
+            activityPresent: document.querySelector('ol[aria-label="Activity observations"]') !== null })`);
+        } catch { rendered = { evaluationUnavailable: true }; }
+        console.error('Bounded session-rejection diagnostics', JSON.stringify({
+          requests: relevantRequests.map(({ method, url }) => ({ method, route: urlPath(url) })),
+          responses: relevantResponses.map(({ status }) => ({ status })), rendered,
+          targetExceptions: unnotified.exceptions.length,
+        }));
+        throw error;
+      }
       assert.equal(await evaluate(unnotified, `document.querySelector('section[aria-label="Progress retention"]') === null && document.querySelector('ol[aria-label="Activity observations"]') === null`), true);
       await delay(3000);
       const requests = unnotified.requests.slice(before);
