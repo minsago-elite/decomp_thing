@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "contractSha256": "e51231b2167fcfc536b4b403035676b7c14b87896bb5cfce86bfa21e6bea9fea",
+  "admissions": {
+    "reference-populations": null,
+    "candidate-populations": null,
+    "candidate-build": null,
+    "run-1": null,
+    "run-2": null,
+    "real-preprocessing-and-dependency-observations": null,
+    "real-compile-link-and-produced-program-observations": null
+  }
+}

@@ -22,3 +22,66 @@ When structural analysis is added, it must run through the application-bundled
 Ghidra worker boundary and retain authenticated oracle provenance. This record
 does not require `GHIDRA_HOME`, invoke an external `analyzeHeadless`, or allow
 candidate observations to author oracle truth.
+
+## Verifying an evidence directory
+
+Call `GccDriverReleaseEvidenceV1.verify(profile, evidence, candidateRevision)`
+from Kotlin with the versioned profile directory, the retained evidence directory,
+and the candidate Git revision being considered. The result contains a sorted
+state for each obligation, exact structural numerators and denominators when
+available, and the verified build identity. Eligibility requires every check to
+pass. A missing or changed profile root yields a single blocking profile state.
+
+The verifier independently pins this contract and `release-admissions-v1.json`
+and rehashes the six named checked inputs and the stripped oracle executable.
+The admissions index assigns one SHA-256 per independently qualified receipt.
+A null entry means no receipt has been admitted for that role. All seven entries
+are currently null. Supplying the reference report, a hash alongside a candidate
+file, or a JSON acceptance flag cannot admit evidence.
+
+The retained selected replay under `production-function-replay/` independently
+records 3,269 exact starts and six surviving aliases for the stripped driver.
+It supplies historical evidence for #689 and #690. The aggregate verifier also
+requires the complete call population and the current archive binding before
+those projections can fill its production slots.
+
+Admission requires the upstream evidence owners to qualify provenance before a
+digest enters the reviewed profile. For example, the population projection must
+come from the authenticated bundled-worker replay with the reviewed oracle
+exclusions. The build receipt must come from the accepted reconstruction
+archive. Each run receipt must come from an independent clean build and isolated
+execution of that candidate against the pinned case plan. Reference workflow
+corpora require independently established real tool and produced-program
+observations. These production qualifications belong to #719 and its dependencies.
+
+### Receipt layout
+
+Each receipt has a fixed filename `<role>.json` in the evidence directory.
+The common fields are numeric `schemaVersion` (1), `role` (the filename stem),
+and `contractSha256` (the digest of the checked contract). The following are
+the complete additional fields.
+
+| Role | Fields and interpretation |
+| --- | --- |
+| `candidate-build` | `revision`, `toolchainImageDigest`, integer `exitCode`, and `artifacts`. The latter maps `sourceArchive`, `modules`, `buildArchive`, and `executable` to the SHA-256 of `source.archive`, `module-revisions.json`, `build.archive`, and `candidate.executable`. The module file maps nonempty module IDs to exact Git revisions. The verifier reads all four nonempty files and requires exit zero. |
+| `reference-populations` | `populations` contains arrays `functionStarts`, `survivingSymbols`, and `callEdges` of unique, scoreable identities. Start identities represent exact RVAs, symbol identities include both RVA and alias, and edge identities use the independent call oracle's edge identity. |
+| `candidate-populations` | `buildSha256` (the admitted build receipt digest) and the same `populations` structure for the complete recovered population. Unknown and fabricated recoveries retain unmatched identities in the precision denominator. Only reviewed oracle exclusions may be removed when preparing these projections. |
+| Each `mandatoryWorkflowGaps` ID | `cases` maps each mandatory ID to an immutable input `planSha256` and its complete `expected` observation. These independently fixed real-workflow cases extend the original 14-case denominator in each run. Their qualified IDs are prefixed with the workflow ID and a slash. |
+| `run-1`, `run-2` | `buildSha256`, `operationId`, `buildOperationId`, `buildExitCode`, `executableSha256`, `executorImageDigest`, `workflowReferences` (workflow ID to admitted reference digest), and `cases` (qualified case ID to observation). The two execution IDs and two clean build IDs must each be distinct. Both builds must exit zero and produce the bound executable. |
+
+The exact set intersection supplies the numerator for each threshold. Precision
+uses the recovered population and recall uses the reference population. Symbol
+identity uses the full reference alias population. Decimal threshold comparisons
+use exact arithmetic, and an empty denominator fails.
+
+Each observation uses the checked corpus's `expected` shape, including the exit
+code, stdout and stderr bytes and the complete artifact array with paths,
+presence, modes and contents. The base corpus has no stream normalizations.
+The verifier compares the entire observation separately for every mandatory
+case in each run, even when another case is missing or fails.
+
+Receipt parsing uses strict bounded oracle JSON, with at most 4 MiB per receipt,
+unique object keys, and exact field sets. Each supplemental corpus has at most
+128 cases. Artifact access uses the bounded oracle file reader. Module
+inventories have a 1 MiB limit and each archive or executable has a 64 MiB
+limit in this version.
