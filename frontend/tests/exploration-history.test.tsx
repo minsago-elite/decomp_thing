@@ -295,7 +295,7 @@ it('moves focus that Back or Forward removed to the case-list control leading ba
   } finally { focus.mockRestore(); auth.dispose(); cleanup(); }
 }, 15000);
 
-it('handles a control the browser unfocused before Back or Forward, as Chrome does for its toolbar traversal', async () => {
+it('handles a control already unfocused when popstate reaches the hook, as after the router re-renders in Chrome', async () => {
   const auth = await session();
   history.replaceState(null, '', overview);
   try {
@@ -307,7 +307,7 @@ it('handles a control the browser unfocused before Back or Forward, as Chrome do
     const inspect = await screen.findByRole('button', { name: 'Inspect case "case_21"' });
     inspect.focus(); fireEvent.click(inspect);
     await waitFor(() => expect(location.search).toBe(`?${opened}&explorationPage=2&explorationCase=21`));
-    // Chrome unfocuses the control before popstate; the removed row still hands focus to Next cases.
+    // In Chrome the router's render has already blurred the control when this hook sees popstate.
     inspect.blur(); expect(document.activeElement).toBe(document.body);
     await traverse('back', `${overview}?${opened}`);
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Next cases' })));
@@ -319,9 +319,9 @@ it('handles a control the browser unfocused before Back or Forward, as Chrome do
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
-it('captures focus at the Navigation API traverse event when the browser renders the entry before popstate', async () => {
+it('captures focus at the Navigation API traverse event when the router renders the entry before the hook sees popstate', async () => {
   const auth = await session();
-  // Packaged Chrome dispatches navigate (traverse), renders the restored entry, then dispatches popstate.
+  // In packaged Chrome navigate (traverse) comes first, then the router's popstate render, then this hook's popstate.
   const navigation = new EventTarget();
   Object.defineProperty(window, 'navigation', { configurable: true, value: navigation });
   history.replaceState(null, '', `${overview}?${opened}`);
@@ -333,7 +333,7 @@ it('captures focus at the Navigation API traverse event when the browser renders
     inspect.focus(); fireEvent.click(inspect);
     await waitFor(() => expect(location.search).toBe(`?${opened}&explorationPage=2&explorationCase=21`));
     navigation.dispatchEvent(Object.assign(new Event('navigate'), { navigationType: 'traverse' }));
-    // The router renders the first page before any popstate, as Chrome does for a restored entry.
+    // The router renders the first page before this hook's popstate listener runs.
     const restored = document.createElement('a');
     restored.href = `${overview}?${opened}`; document.body.append(restored);
     fireEvent.click(restored); restored.remove();
@@ -341,6 +341,64 @@ it('captures focus at the Navigation API traverse event when the browser renders
     await act(() => { window.dispatchEvent(new PopStateEvent('popstate')); });
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Next cases' })));
   } finally { Reflect.deleteProperty(window, 'navigation'); auth.dispose(); cleanup(); }
+}, 15000);
+
+it('keeps the applied source in the filter after two consecutive refused source changes', async () => {
+  const auth = await session();
+  // Room for the opened list, not for a source key as well.
+  const crowded = `?x=${'y'.repeat(3980)}&${opened}`;
+  history.replaceState(null, '', `${overview}${crowded}`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(pageText(20, 23, 1));
+    const seed = screen.getByRole<HTMLOptionElement>('option', { name: '"SEED"' });
+    const mutation = screen.getByRole<HTMLOptionElement>('option', { name: '"MUTATION"' });
+    fireEvent.change(sourceFilter(), { target: { value: seed.value } });
+    expect(await screen.findByText('The address is too long to also save the case selection. Clear other selections saved in the address, then try again.')).toBeTruthy();
+    expect(sourceFilter().value).toBe('');
+    fireEvent.change(sourceFilter(), { target: { value: mutation.value } });
+    expect(sourceFilter().value).toBe('');
+    expect(location.search).toBe(crowded);
+    expect(screen.getByText(pageText(20, 23, 1))).toBeTruthy();
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it('does not take focus back to the list after the reader pressed on the page', async () => {
+  const auth = await session();
+  history.replaceState(null, '', `${overview}?${opened}`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(pageText(20, 23, 1));
+    fireEvent.click(screen.getByRole('button', { name: 'Next cases' }));
+    const inspect = await screen.findByRole('button', { name: 'Inspect case "case_21"' });
+    inspect.focus();
+    // A deliberate press on blank page area moves focus to the document.
+    fireEvent.pointerDown(document.body); fireEvent.mouseDown(document.body); inspect.blur();
+    expect(document.activeElement).toBe(document.body);
+    await traverse('back', `${overview}?${opened}`);
+    await screen.findByText(pageText(20, 23, 1));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(document.activeElement).toBe(document.body);
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it('drops a traversal that left the address unchanged, so a later explicit change keeps its own focus policy', async () => {
+  const auth = await session();
+  history.replaceState(null, '', `${overview}?${opened}`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(pageText(20, 23, 1));
+    const inspect = screen.getByRole('button', { name: 'Inspect case "case_0"' });
+    inspect.focus();
+    // A popstate for an entry with the same address restores nothing.
+    await act(() => { window.dispatchEvent(new PopStateEvent('popstate')); });
+    // A later explicit filter removes the focused row. No traversal is pending, so nothing moves focus to the filter.
+    const mutation = screen.getByRole<HTMLOptionElement>('option', { name: '"MUTATION"' });
+    fireEvent.change(sourceFilter(), { target: { value: mutation.value } });
+    await screen.findByText(pageText(20, 20, 1));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(document.activeElement).toBe(document.body);
+  } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
 it('treats an over-long address without exploration keys as absent, and explains one that carries them', async () => {

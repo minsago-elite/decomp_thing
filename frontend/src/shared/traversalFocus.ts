@@ -15,15 +15,20 @@ export function useTraversalFocus(root: RefObject<Element>, location: string,
   destination: (from: string, to: string) => HTMLElement | null | undefined, ready = true) {
   const rendered = useRef(location);
   const pending = useRef<{ from: string; focused: Element } | null>(null);
-  // The control inside `root` that last lost focus to nothing. Chrome unfocuses the focused control before it
-  // dispatches popstate for the toolbar's Back or Forward, so the document is already focused by then.
+  // The control inside `root` that last lost focus to nothing. In Chrome the router's own popstate listener, registered
+  // before this one, has already rendered the restored entry and removed or replaced that control by the time this
+  // hook sees popstate, so the document is focused then; this remembered control stands in for it.
   const unfocused = useRef<Element | null>(null);
   const choose = useRef(destination); choose.current = destination;
   useLayoutEffect(() => {
+    // A deliberate press on the page decides where focus goes; it is never remembered as focus to restore.
+    let pressing = false;
+    const press = () => { pressing = true; unfocused.current = null; setTimeout(() => { pressing = false; }, 0); };
     const into = () => { unfocused.current = null; };
     const out = (event: FocusEvent) => {
       const target = event.target;
-      unfocused.current = event.relatedTarget === null && target instanceof Element && root.current?.contains(target) ? target : null;
+      unfocused.current = !pressing && event.relatedTarget === null && target instanceof Element && root.current?.contains(target)
+        ? target : null;
     };
     // Capture before the router renders the restored entry, while the departing control is still in the document.
     const capture = () => {
@@ -31,20 +36,30 @@ export function useTraversalFocus(root: RefObject<Element>, location: string,
       const focused = active instanceof Element && active !== document.body ? active : unfocused.current;
       pending.current = focused && root.current?.contains(focused) ? { from: rendered.current, focused } : null;
     };
-    // Chrome renders the restored entry before popstate, so its Navigation API traverse event, which precedes that
-    // render, is the capture point where available; popstate is the fallback and is then skipped for that traversal.
+    // In Chrome the router's earlier popstate listener has rendered the restored entry before this one runs, so the
+    // address left is no longer the rendered one here. The Navigation API traverse event precedes that render and is
+    // the capture point where available; popstate is the fallback and is then skipped for that traversal.
     const navigation = (window as { navigation?: EventTarget }).navigation;
     let navigated = false;
     const onNavigate = (event: Event) => {
       if ((event as Event & { navigationType?: string }).navigationType !== 'traverse') return;
       navigated = true; capture();
     };
-    const onPopstate = () => { if (navigated) { navigated = false; return; } capture(); };
+    const onPopstate = () => {
+      if (navigated) navigated = false; else capture();
+      // A traversal that leaves this owner's address unchanged has nothing to restore; it must not linger and act on a
+      // later, unrelated change.
+      if (pending.current?.from === window.location.search) pending.current = null;
+    };
+    document.addEventListener('pointerdown', press, true);
+    document.addEventListener('mousedown', press, true);
     document.addEventListener('focusin', into, true);
     document.addEventListener('focusout', out, true);
     navigation?.addEventListener('navigate', onNavigate);
     window.addEventListener('popstate', onPopstate, true);
     return () => {
+      document.removeEventListener('pointerdown', press, true);
+      document.removeEventListener('mousedown', press, true);
       document.removeEventListener('focusin', into, true);
       document.removeEventListener('focusout', out, true);
       navigation?.removeEventListener('navigate', onNavigate);
