@@ -92,6 +92,33 @@ class GhidraProgramModelExporterTest {
     }
 
     @Test
+    fun `verified model forces the destination chain and cleans staging on failure or retry`() {
+        val run = createTempDirectory("verified-model-")
+        try {
+            val work = run.resolve("analysis")
+            val reports = work.resolve("reports").createDirectories()
+            val target = reports.resolve("program_model.json")
+            val bytes = "verified model".toByteArray()
+            val forced = mutableListOf<Path>()
+            assertFailsWith<java.io.IOException> {
+                publishVerifiedModel(bytes, target, work, {}) { directory ->
+                    forced.add(directory)
+                    if (directory == work) throw java.io.IOException("directory force failed")
+                }
+            }
+            assertEquals(listOf(reports, work), forced)
+            assertTrue(work.listDirectoryEntries("model-publication-*").isEmpty())
+            forced.clear()
+            publishVerifiedModel(bytes, target, work, {}, forced::add)
+            assertEquals(listOf(reports, work, run), forced)
+            kotlin.test.assertContentEquals(bytes, target.readBytes())
+            assertTrue(work.listDirectoryEntries("model-publication-*").isEmpty())
+        } finally {
+            run.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun `headless adapter installs the staged exporter and reads its final model`() {
         val temp = createTempDirectory("program-model-adapter-")
         val home = fakeGhidraHome(temp, complete = true)

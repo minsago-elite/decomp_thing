@@ -2476,8 +2476,9 @@ class WebJobService(
                     started = true
                     worker = Thread.currentThread()
                     attempt = checkNotNull(attempts).transition(jobId, attempt.runId, attempt.version, WorkflowTransition.Start).attempt
-                    DurableWebWorkflowContext(job, attempt, store.runReportsDirectory(jobId, attempt.runId, create = true),
-                        inputSourceTree = inputSourceTree)
+                    val reports = store.runReportsDirectory(jobId, attempt.runId, create = true,
+                        forceParents = adapter.launch?.mode == DurableWebWorkflowMode.EVIDENCE_ONLY)
+                    DurableWebWorkflowContext(job, attempt, reports, inputSourceTree = inputSourceTree)
                 }
                 val outcome = when {
                     !matchesAdmission(context.attempt) -> DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.REFUSED)
