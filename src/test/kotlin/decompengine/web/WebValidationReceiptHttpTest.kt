@@ -125,7 +125,10 @@ class WebValidationReceiptHttpTest {
             run.acceptedRevision)
         withBrowser { browser ->
             val catalog = "${artifacts(job)}?runId=${run.runId}&revisionId=$revision"
-            val entry = browser.get(catalog).ok().getValue("items").jsonArray.single().jsonObject
+            val page = browser.get(catalog).ok()
+            assertTrue(JsonPrimitive("validation-receipt") in page.getValue("catalogedFamilies").jsonArray)
+            assertTrue(JsonPrimitive("validation-receipt") in browser.get(artifacts(job)).ok().getValue("catalogedFamilies").jsonArray)
+            val entry = page.getValue("items").jsonArray.single().jsonObject
             assertEquals(id, entry.getValue("artifactId").jsonPrimitive.content)
             assertEquals(buildJsonObject { put("jobId", job); put("runId", run.runId); put("revisionId", revision) }, entry["binding"])
             assertEquals("validation-receipt", entry.getValue("family").jsonPrimitive.content)
@@ -188,6 +191,12 @@ class WebValidationReceiptHttpTest {
         val primary = file(run, digest)
         val alias = root.resolve(job).resolve("reports/runs/${run.runId}/source-tree/reports/iteration_1.validation.json")
         Files.write(alias, stored)
+        val unpublished = listOf(primary.resolveSibling(".${primary.fileName}.repair-atomic.tmp"),
+            primary.resolveSibling("${primary.fileName}.cleanup"), primary.resolveSibling("unknown.json"),
+            alias.resolveSibling(".${alias.fileName}.repair-atomic.tmp"), alias.resolveSibling(".${alias.fileName}.123.tmp"))
+        unpublished.forEach { Files.writeString(it, "synthetic staged receipt") }
+        // The same refusal must precede the size check even for a large staged file.
+        RandomAccessFile(unpublished.last().toFile(), "rw").use { it.setLength(WebReportProjection.limit(false) + 1) }
         val old = alias.resolveSibling("older.validation.json")
         Files.writeString(old, """{"stdinBase64":"cHJpdmF0ZQ==","oldFormat":true}""")
         val server = UploadServer("127.0.0.1", 0, root, JobAnalyzer { _, _ -> error("unexpected analysis") },
@@ -196,6 +205,15 @@ class WebValidationReceiptHttpTest {
         try {
             val headers = legacySessionHeaders(server)
             HttpClient.newHttpClient().use { http ->
+                for (path in unpublished) {
+                    val relative = root.resolve(job).relativize(path)
+                    val request = HttpRequest.newBuilder(URI("http://127.0.0.1:${server.serverPort}/jobs/$job/artifacts/$relative"))
+                    headers.forEach { (key, value) -> request.header(key, value) }
+                    val response = http.send(request.GET().build(), HttpResponse.BodyHandlers.ofByteArray())
+                    assertEquals(404, response.statusCode(), relative.toString())
+                    assertContains(response.text(), "NOT_FOUND: The requested artifact")
+                    assertFalse(response.text().contains("synthetic staged receipt"))
+                }
                 for (path in listOf(primary, alias, old)) {
                     val relative = root.resolve(job).relativize(path)
                     val request = HttpRequest.newBuilder(URI("http://127.0.0.1:${server.serverPort}/jobs/$job/artifacts/$relative"))
@@ -231,7 +249,9 @@ class WebValidationReceiptHttpTest {
             }
             val legacyApi = "/w/api/v1/jobs/$job/runs/${legacy.runId}"
             assertEquals("accepted", browser.get(legacyApi).ok().getValue("acceptance").jsonPrimitive.content)
-            assertTrue(browser.get("${artifacts(job)}?runId=${legacy.runId}&revisionId=$revision").ok().getValue("items").jsonArray.isEmpty())
+            val legacyPage = browser.get("${artifacts(job)}?runId=${legacy.runId}&revisionId=$revision").ok()
+            assertTrue(legacyPage.getValue("items").jsonArray.isEmpty())
+            assertFalse(JsonPrimitive("validation-receipt") in legacyPage.getValue("catalogedFamilies").jsonArray)
             val mismatch = browser.get("${artifacts(job)}?runId=${run.runId}&revisionId=other")
             assertEquals(404, mismatch.statusCode())
             assertEquals("REVISION_NOT_FOUND", mismatch.errorCode())

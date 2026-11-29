@@ -1273,6 +1273,14 @@ class UploadServer(
     }
 
     private fun handleArtifact(exchange: HttpExchange, jobId: String, relativePath: String) {
+        val sourcePath = relativePath.substringAfter("/source-tree/", "")
+        val name = Path.of(relativePath).fileName
+        // The repair writer and behavior report writer use different temporary suffixes.
+        // A hidden validation alias or an unrecognized primary name has no public representation.
+        if (decompengine.project.isRepairAtomicTemporary(name) ||
+            (name.toString().startsWith(".") && name.toString().contains(".validation.json")) ||
+            (sourcePath.startsWith(decompengine.repair.REPAIR_VALIDATION_RECEIPT_PREFIX) &&
+                !decompengine.repair.validationObservationReceiptPath(sourcePath))) webArtifactUnavailable()
         if (relativePath.endsWith("/source-tree.zip")) {
             val expected = exchange.requestURI.rawQuery?.let { query ->
                 require(query.startsWith("sha256=") && '&' !in query) { "archive query must contain only one SHA-256 digest" }
@@ -1283,7 +1291,6 @@ class UploadServer(
             exchange.sendUntrustedAttachment(200, verified.bytes, "application/zip", "source-tree.zip")
             return
         }
-        val sourcePath = relativePath.substringAfter("/source-tree/", "")
         if (sourcePath == "reports/build.log") {
             // The generated build log is not committed source. Reuse the v1 line projection,
             // including malformed-text replacement, credential/path masking and visible controls.
@@ -1299,7 +1306,6 @@ class UploadServer(
         }
         val progress = isProgressJournalArtifact(relativePath)
         val artifact = jobs.readArtifact(jobId, relativePath, WebReportProjection.limit(progress))
-        val name = Path.of(relativePath).fileName
         // Server-produced reports pass through the shared report projection; committed source-tree files are job content.
         // The build contract is a committed artifact identity; other generated diagnostics
         // under reports must pass the report projection rather than the source exemption.

@@ -71,6 +71,8 @@ class WebArtifactCatalogTest {
         val catalog = WebArtifactCatalog(store)
         val page = catalog.page("session", jobId, null, "/nested/")
         val listed = items(page)
+        assertEquals(listOf("exploration-report", "progress-journal", "source-manifest", "build-contract", "source-archive"),
+            page.getValue("catalogedFamilies").jsonArray.map { it.jsonPrimitive.content })
         // Attempts in creation order, then fixed family order; the stray path is never considered.
         assertEquals(listOf("exploration-report", "progress-journal", "source-manifest", "build-contract", "source-archive"), listed.map { field(it, "family") })
         assertEquals(listOf("run_a", "run_a", "run_b", "run_b", "run_b"), listed.map { it.getValue("binding").jsonObject.getValue("runId").jsonPrimitive.content })
@@ -95,7 +97,7 @@ class WebArtifactCatalogTest {
         val revision = catalog.page("s", jobId, "runId=run_b&revisionId=revision_b", "/")
         assertEquals(listOf("source-archive"), items(revision).map { field(it, "family") })
         assertEquals("revision_b", revision.getValue("binding").jsonObject.getValue("revisionId").jsonPrimitive.content)
-        assertEquals(listOf("source-manifest", "build-contract", "source-archive", "validation-receipt"), revision.getValue("catalogedFamilies").jsonArray.map { it.jsonPrimitive.content })
+        assertEquals(listOf("source-manifest", "build-contract", "source-archive"), revision.getValue("catalogedFamilies").jsonArray.map { it.jsonPrimitive.content })
         assertEquals("VALIDATION_FAILED", assertFailsWith<WebAccessDenied> { catalog.page("s", jobId, "revisionId=revision_b", "/") }.code)
         assertEquals("REVISION_NOT_FOUND", assertFailsWith<WebAccessDenied> { catalog.page("s", jobId, "runId=run_a&revisionId=revision_b", "/") }.code)
         assertEquals("RUN_NOT_FOUND", assertFailsWith<WebAccessDenied> { catalog.page("s", jobId, "runId=run_other", "/") }.code)
