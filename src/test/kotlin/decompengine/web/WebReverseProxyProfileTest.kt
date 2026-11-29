@@ -124,13 +124,13 @@ class WebReverseProxyProfileTest {
                 WebReverseProxyProfile.SECRET_HEADER to "client-forged-secret"), "{\"token\":\"$token\"}"))
 
     private fun credentials(response: RawResponse): Pair<String, String> {
-        assertEquals(200, response.status, response.body)
+        assertEquals(200, response.status, response.code)
         val csrf = Json.parseToJsonElement(response.body).jsonObject.getValue("data").jsonObject.getValue("csrfToken").jsonPrimitive.content
         return response.header("Set-Cookie")!!.substringBefore(';') to csrf
     }
 
     private fun assertNoCors(response: RawResponse) =
-        assertFalse(response.headers.any { it.first.startsWith("Access-Control-", true) }, "CORS header in ${response.headers}")
+        assertFalse(response.headers.any { it.first.startsWith("Access-Control-", true) }, "response contained a CORS header")
 
     @Test
     fun `profile configuration accepts only an exact public HTTPS origin and loopback literal proxy peers`() {
@@ -214,17 +214,17 @@ class WebReverseProxyProfileTest {
             assertEquals(403, shell.status); assertEquals("PROXY_PEER_DENIED", shell.code)
 
             val admitted = exchangeToken(server, token = token)
-            assertEquals(200, admitted.status, admitted.body); assertNoCors(admitted)
+            assertEquals(200, admitted.status, admitted.code); assertNoCors(admitted)
             val cookie = admitted.header("Set-Cookie")!!
             val attributes = cookie.split(';').map(String::trim)
-            assertTrue(attributes.first().startsWith("__Secure-decomp_session_"), cookie)
-            assertTrue("Secure" in attributes && "HttpOnly" in attributes && "SameSite=Strict" in attributes && "Path=$BASE" in attributes, cookie)
-            assertFalse(attributes.any { it.startsWith("Domain", true) }, cookie)
+            assertTrue(attributes.first().startsWith("__Secure-decomp_session_"))
+            assertTrue("Secure" in attributes && "HttpOnly" in attributes && "SameSite=Strict" in attributes && "Path=$BASE" in attributes)
+            assertFalse(attributes.any { it.startsWith("Domain", true) })
             val session = cookie.substringBefore(';')
             val csrf = Json.parseToJsonElement(admitted.body).jsonObject.getValue("data").jsonObject.getValue("csrfToken").jsonPrimitive.content
 
             val bootstrap = raw(server.serverPort, TRUSTED_PEER, "GET", "${BASE}api/v1/bootstrap", forwarding + listOf("Cookie" to session, "Accept" to "application/json"))
-            assertEquals(200, bootstrap.status, bootstrap.body)
+            assertEquals(200, bootstrap.status, bootstrap.code)
             assertEquals(BASE, Json.parseToJsonElement(bootstrap.body).jsonObject.getValue("data").jsonObject.getValue("basePath").jsonPrimitive.content)
             // The same valid cookie and headers from a direct peer remain refused: a stolen cookie needs the proxy too.
             val replay = raw(server.serverPort, "127.0.0.1", "GET", "${BASE}api/v1/bootstrap", forwarding + listOf("Cookie" to session, "Accept" to "application/json"))
@@ -269,7 +269,7 @@ class WebReverseProxyProfileTest {
                 }
                 val admitted = raw(URI(proxy.origin).port, "127.0.0.1", "GET", "${BASE}api/v1/bootstrap",
                     listOf("Host" to "decomp.example", "Cookie" to session, "Accept" to "application/json", "Authorization" to OPERATOR_CREDENTIAL))
-                assertEquals(200, admitted.status, admitted.body)
+                assertEquals(200, admitted.status, admitted.code)
                 assertNull(admitted.header(WebReverseProxyProfile.SECRET_HEADER))
                 assertFalse(admitted.body.contains(PROXY_SECRET))
             }
@@ -317,7 +317,7 @@ class WebReverseProxyProfileTest {
             )
             for ((headers, code) in refused) {
                 val response = read(headers)
-                assertEquals(code, response.code, "$headers -> ${response.status} ${response.body.take(200)}")
+                assertEquals(code, response.code, "headers=${headers.map { it.first }} status=${response.status}")
                 assertTrue(response.status in 400..499); assertNoCors(response)
             }
             // A proxy that strips the configured prefix gets explicit guidance instead of a generic miss.
@@ -354,7 +354,7 @@ class WebReverseProxyProfileTest {
                 "Content-Type" to "application/json"), "{\"token\":\"$token\"}")
             assertEquals(200, session.status)
             val cookie = session.header("Set-Cookie")!!
-            assertTrue(cookie.startsWith("decomp_session_") && !cookie.contains("Secure"), cookie)
+            assertTrue(cookie.startsWith("decomp_session_") && !cookie.contains("Secure"))
         } finally { server.stop() }
     }
 
@@ -637,9 +637,9 @@ class WebReverseProxyProfileTest {
         try {
             val reader = BufferedReader(InputStreamReader(process.inputStream))
             val lines = CompletableFuture.supplyAsync { listOf(reader.readLine(), reader.readLine(), reader.readLine()) }.get(60, TimeUnit.SECONDS)
-            assertTrue(lines[0].startsWith("Serving decomp_engine spa UI on http://127.0.0.1:"), lines.toString())
-            assertTrue(lines[1].startsWith("Reverse-proxy profile:") && lines[1].contains("127.0.0.1"), lines.toString())
-            assertTrue(lines[2].contains(": $public$BASE#bootstrap="), lines.toString())
+            assertTrue(lines[0].startsWith("Serving decomp_engine spa UI on http://127.0.0.1:"))
+            assertTrue(lines[1].startsWith("Reverse-proxy profile:") && lines[1].contains("127.0.0.1"))
+            assertTrue(lines[2].contains(": $public$BASE#bootstrap="))
             assertFalse(lines.any { it.contains(PROXY_SECRET) }, "the upstream credential must never be printed")
         } finally { process.destroyForcibly().waitFor(10, TimeUnit.SECONDS) }
     }
