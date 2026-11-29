@@ -22,6 +22,7 @@ internal interface ReconstructionAdapter {
         projectDir: Path,
         profile: ReconstructionProfile,
         hostSafetyLimits: ReconstructionHostSafetyLimits = ReconstructionHostSafetyLimits.DEFAULT,
+        buildStage: ContinuationBuildStage? = null,
     ): BuildReport
     fun rendering(model: RecoveredProgramModel, plan: ModulePlan, profile: ReconstructionProfile): ProjectRendering
     fun admitGeneration(projectDir: Path, profile: ReconstructionProfile, reconstructor: ModuleReconstructor) = Unit

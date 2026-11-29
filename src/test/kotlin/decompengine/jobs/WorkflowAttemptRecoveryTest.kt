@@ -1,5 +1,14 @@
 package decompengine.jobs
 
+import decompengine.acp.LinuxFilesystemSyscalls as Fs
+import decompengine.project.ContinuationBuildStage
+import decompengine.project.GeneratedCProjectBuilder
+import decompengine.testing.ChildJvm
+import decompengine.web.DurableWebWorkflowContext
+import decompengine.web.DurableWebWorkflowOutcome
+import decompengine.web.publishEvidenceContinuation
+import java.io.IOException
+import java.util.concurrent.TimeUnit
 import decompengine.testing.RecoveryMatrixEvidence
 import decompengine.testing.recoveryMatrixTempDirectory as createTempDirectory
 import org.junit.jupiter.api.extension.ExtendWith
@@ -191,25 +200,15 @@ class WorkflowAttemptRecoveryTest {
     fun `fresh startup admits bounded cleanup of only the interrupted evidence resume stage`() = withRoot { root ->
         val job = upload(root)
         val directory = root.resolve(job)
-        val successor = WorkflowAttemptStore.open(root, CLOCK).use { store ->
-            val request = NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, LIMITS, harnessCapabilityId = "evidence-only")
-            val queued = store.create(job, store.available(job).snapshot.version, request).attempt
-            val started = store.transition(job, queued.runId, queued.version, WorkflowTransition.Start).attempt
-            val failed = store.transition(job, started.runId, started.version, WorkflowTransition.Finish(
-                WorkflowRunState.FAILED, WorkflowTerminalReason.FAILED,
-                evidenceModel = WorkflowEvidenceModel(job, started.runId, SHA, SHA, 1, SHA))).attempt
-            val resume = request.copy(previousRunId = failed.runId, recovery = WorkflowAttemptRecovery(
-                WorkflowRecoveryMode.RESUME, WorkflowResumeRestoration.PROJECT_EVIDENCE, SHA))
-            val next = store.createIdempotent(job, store.available(job).snapshot.version, resume, KEY, failed.version).attempt
-            store.transition(job, next.runId, next.version, WorkflowTransition.Start).attempt
-        }
+        val successor = WorkflowAttemptStore.open(root, CLOCK).use { startEvidenceResume(it, job) }
         val mode = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
         val stage = Files.createTempDirectory(directory, evidenceContinuationStagePrefix(successor.runId), mode)
         val output = Files.createDirectory(stage.resolve("output"), mode)
         val partial = Files.createDirectories(output.resolve("source-tree/src")).resolve("partial.c")
         partial.writeText("private unfinished output")
         val preserved = listOf(
-            directory.resolve(".resume-${successor.previousRunId}-12345"),
+            directory.resolve(evidenceContinuationStagePrefix(successor.previousRunId!!) + "12345"),
+            directory.resolve(".resume-${successor.runId}-12345"),
             directory.resolve(".resume-${successor.runId}-notes"),
             directory.resolve("reports/runs/${successor.previousRunId}"),
             directory.resolve("reports/runs/${successor.runId}"),
@@ -228,6 +227,11 @@ class WorkflowAttemptRecoveryTest {
             assertContentEquals(before, state(root, job).readBytes())
             assertEquals("private unfinished output", partial.readText())
             assertTrue(deep.toFile().deleteRecursively())
+            // A late launch can take the stage lock between inventory and the mutation pass.
+            Fs.openRoot(stage).use { holder ->
+                reopened.recoverForStartup(beforeChanges = { assertTrue(Fs.tryExclusiveLock(holder)) })
+                assertEquals("private unfinished output", partial.readText())
+            }
             reopened.recoverForStartup()
             assertEquals(WorkflowRunState.INTERRUPTED, reopened.available(job).snapshot.latestRun!!.state)
             assertTrue(Files.notExists(stage))
@@ -238,6 +242,132 @@ class WorkflowAttemptRecoveryTest {
         }
     }
 
+    @Test
+    fun `new store defers the outstanding Make writer after the worker JVM exits and retries interrupted cleanup`() = withRoot { root ->
+        val job = upload(root)
+        val successor = WorkflowAttemptStore.open(root, CLOCK).use { startEvidenceResume(it, job) }
+        val jobDir = root.resolve(job)
+        val published = Files.createDirectories(jobDir.resolve("reports/runs/${successor.previousRunId}")).resolve("keep")
+        published.writeText("published")
+        val log = root.resolve("worker.log")
+        val worker = ProcessBuilder(ChildJvm.command(
+            "-Djna.boot.library.path=${System.getProperty("jna.boot.library.path")}",
+            "-Ddecompengine.oracle.nativeLibraryDirectory=${System.getProperty("decompengine.oracle.nativeLibraryDirectory")}",
+            "-cp", System.getProperty("java.class.path"), ContinuationBuildCrashProbe::class.java.name, root.toString(), job,
+        )).redirectErrorStream(true).redirectOutput(log.toFile()).start()
+        var supervisor: ProcessHandle? = null
+        try {
+            fun stagePath() = Files.list(jobDir).use { paths -> paths.filter {
+                it.fileName.toString().startsWith(evidenceContinuationStagePrefix(successor.runId))
+            }.toList().singleOrNull() }
+            await("private build stage", log) { stagePath() != null }
+            val stage = checkNotNull(stagePath())
+            val tree = stage.resolve("output/source-tree")
+            val writerPid = tree.resolve("writer.pid")
+            await("Make writer", log) { Files.exists(writerPid) && writerPid.readText().trim().toLongOrNull() != null }
+            val writer = ProcessHandle.of(writerPid.readText().trim().toLong()).orElseThrow()
+            supervisor = worker.children().use { it.toList().single() }
+            // Pause the trusted supervisor to deterministically separate store lease release from tree exit.
+            signal(supervisor, "STOP")
+            val status = Path.of("/proc", supervisor.pid().toString(), "status")
+            await("paused supervisor", log) { Files.readAllLines(status).any { it.startsWith("State:") && "(stopped)" in it } }
+            assertCode("OWNERSHIP_CONFLICT") { WorkflowAttemptStore.open(root) }
+            worker.destroyForcibly()
+            assertTrue(worker.waitFor(10, TimeUnit.SECONDS))
+            val marker = stage.resolve(".build-active")
+            WorkflowAttemptStore.open(root, CLOCK).use { reopened ->
+                reopened.recoverForStartup()
+                assertEquals(WorkflowRunState.INTERRUPTED, reopened.available(job).snapshot.latestRun!!.state)
+                assertTrue(Files.isDirectory(marker))
+                assertTrue(writer.isAlive)
+                tree.resolve("release-writer").writeText("continue")
+                await("write after service restart", log) { tree.resolve("partial").readText().trim() == "released" }
+            }
+            signal(supervisor, "CONT")
+            await("tree reaped and stage released", log) {
+                !writer.isAlive && Fs.openRoot(stage).use(ContinuationBuildStage::claimQuiet)
+            }
+            WorkflowAttemptStore.open(root, CLOCK).use { reopened ->
+                val failure = assertFailsWith<WorkflowStoreException> {
+                    reopened.recoverForStartup(cancellation = { Files.notExists(tree.resolve("partial")) })
+                }
+                assertEquals("RECOVERY_CANCELLED", failure.code)
+                assertTrue(failure.outcomeUnknown)
+                assertTrue(Files.isDirectory(stage))
+            }
+            WorkflowAttemptStore.open(root, CLOCK).use { it.recoverForStartup() }
+            assertTrue(Files.notExists(stage))
+            assertEquals("published", published.readText())
+        } finally {
+            if (supervisor?.isAlive == true) runCatching { signal(supervisor, "CONT") }
+            if (worker.isAlive) { worker.destroyForcibly(); worker.waitFor(10, TimeUnit.SECONDS) }
+        }
+    }
+
+    @Test
+    fun `failed runtime deletion remains recoverable after a newer retry and unproven build stays private`() = withRoot { root ->
+        val job = upload(root)
+        val jobDir = root.resolve(job)
+        val files = JobStore(root)
+        lateinit var stage: Path
+        val failed = WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val run = startEvidenceResume(store, job)
+            val reports = files.runReportsDirectory(job, run.runId)
+            Files.createDirectories(reports.parent)
+            val context = DurableWebWorkflowContext(files.get(job), run, reports)
+            val cleanupFailure = assertFailsWith<IOException> {
+                publishEvidenceContinuation(context, removeOutput = { throw IOException("interrupted deletion") }) { output, _ ->
+                    stage = output.toRealPath().parent
+                    output.resolve("partial").writeText("retained")
+                    throw IOException("generation interrupted")
+                }
+            }
+            assertEquals("interrupted deletion", cleanupFailure.message)
+            assertTrue(Files.notExists(reports))
+            val failed = store.transition(job, run.runId, run.version, WorkflowTransition.Finish(
+                WorkflowRunState.FAILED, WorkflowTerminalReason.INFRASTRUCTURE_FAILED)).attempt
+            store.createIdempotent(job, store.available(job).snapshot.version, NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, LIMITS,
+                harnessCapabilityId = "evidence-only", previousRunId = failed.runId,
+                recovery = WorkflowAttemptRecovery(WorkflowRecoveryMode.RETRY)), "successor_retry_after_failure", failed.version)
+            failed
+        }
+        val unowned = Files.createDirectories(jobDir.resolve(evidenceContinuationStagePrefix(failed.previousRunId!!) + "1234"))
+        // A supervisor killed before reporting ECHILD can release its lock and leave this marker.
+        val marker = Files.createDirectory(stage.resolve(".build-active"))
+        WorkflowAttemptStore.open(root, CLOCK).use { it.recoverForStartup() }
+        assertEquals("retained", stage.resolve("output/partial").readText())
+        Files.delete(marker) // Test fixture supplies the missing quiescence evidence.
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            store.recoverForStartup()
+            assertEquals(failed, store.available(job).snapshot.attempts.single { it.runId == failed.runId })
+        }
+        assertTrue(Files.notExists(stage))
+        assertTrue(Files.isDirectory(unowned))
+    }
+
+    private fun await(reason: String, log: Path, complete: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
+        while (!complete() && System.nanoTime() < deadline) Thread.sleep(10)
+        assertTrue(complete(), "$reason: ${log.readText()}")
+    }
+
+    private fun signal(handle: ProcessHandle, signal: String) {
+        val command = ProcessBuilder("/bin/kill", "-$signal", handle.pid().toString()).start()
+        check(command.waitFor(5, TimeUnit.SECONDS) && command.exitValue() == 0)
+    }
+
+    private fun startEvidenceResume(store: WorkflowAttemptStore, job: String): WorkflowAttempt {
+        val request = NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, LIMITS, harnessCapabilityId = "evidence-only")
+        val queued = store.create(job, store.available(job).snapshot.version, request).attempt
+        val started = store.transition(job, queued.runId, queued.version, WorkflowTransition.Start).attempt
+        val failed = store.transition(job, started.runId, started.version, WorkflowTransition.Finish(
+            WorkflowRunState.FAILED, WorkflowTerminalReason.FAILED,
+            evidenceModel = WorkflowEvidenceModel(job, started.runId, SHA, SHA, 1, SHA))).attempt
+        val resume = request.copy(previousRunId = failed.runId, recovery = WorkflowAttemptRecovery(
+            WorkflowRecoveryMode.RESUME, WorkflowResumeRestoration.PROJECT_EVIDENCE, SHA))
+        val next = store.createIdempotent(job, store.available(job).snapshot.version, resume, KEY, failed.version).attempt
+        return store.transition(job, next.runId, next.version, WorkflowTransition.Start).attempt
+    }
     private fun failedAttempt(store: WorkflowAttemptStore, job: String): WorkflowAttempt {
         val created = store.create(job, store.available(job).snapshot.version, NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, LIMITS)).attempt
         val started = store.transition(job, created.runId, created.version, WorkflowTransition.Start).attempt
@@ -257,5 +387,28 @@ class WorkflowAttemptRecoveryTest {
         val LIMITS = WorkflowExecutionLimits(60_000uL, 15_000uL, 1_048_576uL, 16uL)
         const val KEY = "operator_recover_request_1234"
         val SHA = "c".repeat(64)
+    }
+}
+
+/** The real build launcher and stage publisher in a separately killable store owner. */
+internal object ContinuationBuildCrashProbe {
+    @JvmStatic fun main(args: Array<String>) {
+        val root = Path.of(args[0])
+        val jobs = JobStore(root)
+        val job = jobs.get(args[1])
+        WorkflowAttemptStore.open(root).use { store ->
+            val run = (store.inspect(job.id) as WorkflowJobInspection.Available).snapshot.latestRun!!
+            val reports = jobs.runReportsDirectory(job.id, run.runId)
+            Files.createDirectories(reports.parent)
+            publishEvidenceContinuation(DurableWebWorkflowContext(job, run, reports)) { output, owner ->
+                val project = output.resolve("source-tree")
+                Files.createDirectories(project.resolve("src"))
+                project.resolve("src/main.c").writeText("int main(void) { return 0; }")
+                project.resolve("Makefile").writeText("all:\n\t@exec 3>partial; echo $$$$ > writer.pid; " +
+                    "while test ! -f release-writer; do sleep 0.02; done; echo released >&3; exec sleep 90\n")
+                GeneratedCProjectBuilder.build(project, buildStage = owner)
+                DurableWebWorkflowOutcome.Completed()
+            }
+        }
     }
 }

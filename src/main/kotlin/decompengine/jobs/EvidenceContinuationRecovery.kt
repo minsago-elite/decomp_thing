@@ -5,9 +5,11 @@ import decompengine.acp.LinuxFileIdentity
 import decompengine.acp.LinuxFilesystemSyscalls as Fs
 import decompengine.acp.LinuxResourceLimitException
 import decompengine.acp.permissions
+import decompengine.project.ContinuationBuildStage
 import java.nio.file.Path
 
-internal fun evidenceContinuationStagePrefix(runId: String) = ".resume-$runId-"
+private const val STAGE_PREFIX = ".resume-build-v2-"
+internal fun evidenceContinuationStagePrefix(runId: String) = "$STAGE_PREFIX$runId-"
 
 /** One bounded inventory for the exclusive startup owner, admitted before any status or filesystem mutation. */
 internal class EvidenceContinuationRecovery(private val root: Path, private val budget: WorkflowStartupRecoveryBudget) {
@@ -15,32 +17,61 @@ internal class EvidenceContinuationRecovery(private val root: Path, private val 
     private data class Entry(val name: String, val identity: LinuxFileIdentity, val children: List<Entry>)
 
     fun prepare(snapshot: WorkflowJobSnapshot): (() -> Unit)? {
-        val run = snapshot.latestRun ?: return null
-        if (run.workflow != WorkflowKind.RECONSTRUCT || run.harnessCapabilityId != "evidence-only" ||
-            run.startedAt == null || (run.state.terminal && run.state != WorkflowRunState.INTERRUPTED) ||
-            run.recovery?.restores != WorkflowResumeRestoration.PROJECT_EVIDENCE) return null
-        val predecessor = snapshot.attempts.singleOrNull { it.runId == run.previousRunId } ?: return null
-        val model = predecessor.evidenceModel ?: return null
-        if (model.modelSha256 != run.recovery.checkpointSha256) return null
-
-        val prefix = evidenceContinuationStagePrefix(run.runId)
+        // A retry may already have superseded an interrupted or infrastructure-failed owner.
+        val eligible = snapshot.attempts.filter { run ->
+            run.workflow == WorkflowKind.RECONSTRUCT && run.harnessCapabilityId == "evidence-only" &&
+                run.startedAt != null && (!run.state.terminal || run.state == WorkflowRunState.INTERRUPTED ||
+                run.state == WorkflowRunState.FAILED && run.terminalReason == WorkflowTerminalReason.INFRASTRUCTURE_FAILED ||
+                run.state == WorkflowRunState.CANCELLED) &&
+                run.recovery?.restores == WorkflowResumeRestoration.PROJECT_EVIDENCE
+        }
+        if (eligible.isEmpty()) return null
+        val attempts = snapshot.attempts.associateBy { it.runId }
+        val owners = eligible.filter { run ->
+            val model = attempts[run.previousRunId]?.evidenceModel
+            model != null && model.modelSha256 == run.recovery?.checkpointSha256
+        }.associateBy { it.runId }
+        if (owners.isEmpty()) return null
         val jobId = snapshot.jobId
         return withJob(jobId) { job ->
-            val names = names(job, 4096).filter {
-                it.startsWith(prefix) && it.removePrefix(prefix).let { suffix -> suffix.toULongOrNull()?.toString() == suffix }
-            }
-            if (names.isEmpty()) return@withJob null
-            requireOwned(names.size == 1) // One admitted run owns at most one private workspace.
+            val seen = mutableSetOf<String>()
             val jobIdentity = job.identity
-            val stage = inspect(job, names.single(), 0, jobIdentity)
+            val stages = names(job, 4096).mapNotNull { name ->
+                if (!name.startsWith(STAGE_PREFIX)) return@mapNotNull null
+                val runId = name.removePrefix(STAGE_PREFIX).substringBeforeLast('-')
+                val suffix = name.substringAfterLast('-')
+                if (runId !in owners || suffix.toULongOrNull()?.toString() != suffix) return@mapNotNull null
+                requireOwned(seen.add(runId))
+                withQuietStage(job, name) { stage ->
+                    budget.retain(256L + 2L * name.length)
+                    val children = names(stage, 1)
+                    requireOwned(children.all { it == "output" })
+                    Entry(name, stage.identity, children.map { inspect(stage, it, 1, jobIdentity) })
+                }
+            }
+            if (stages.isEmpty()) return@withJob null
             val cleanup: () -> Unit = {
                 withJob(jobId) { current ->
                     requireOwned(sameDirectory(current.identity, jobIdentity))
-                    remove(current, stage)
-                    Fs.synchronize(current)
+                    stages.forEach { stage ->
+                        withQuietStage(current, stage.name) { locked ->
+                            removeDirectory(current, locked, stage)
+                            Fs.synchronize(current)
+                        }
+                    }
                 }
             }
             cleanup
+        }
+    }
+
+    /** A contended lock or a surviving marker defers this stage without inspecting its live tree. */
+    private fun <T> withQuietStage(job: LinuxDescriptor, name: String, work: (LinuxDescriptor) -> T): T? {
+        budget.checkpoint()
+        return Fs.openDirectoryAt(job.fd, name).use { stage ->
+            requireOwned(stage.identity.uid == job.identity.uid && stage.identity.mountId == job.identity.mountId &&
+                stage.identity.mode.permissions == 0x1c0)
+            if (ContinuationBuildStage.claimQuiet(stage)) work(stage) else null
         }
     }
 
@@ -67,12 +98,10 @@ internal class EvidenceContinuationRecovery(private val root: Path, private val 
         return Fs.openPathAtOrNull(parent.fd, name).use { pinned ->
             val id = pinned?.identity ?: unavailable()
             requireOwned(id.uid == owner.uid && id.mountId == owner.mountId)
-            if (depth <= 1) requireOwned(id.isDirectory && id.mode.permissions == 0x1c0)
+            if (depth == 1) requireOwned(id.isDirectory && id.mode.permissions == 0x1c0)
             val children = if (id.isDirectory) Fs.openDirectoryAt(parent.fd, name).use { dir ->
                 requireOwned(dir.identity == id)
-                val children = names(dir, if (depth == 0) 1 else 200_000)
-                if (depth == 0) requireOwned(children.all { it == "output" })
-                children.map { inspect(dir, it, depth + 1, owner) }
+                names(dir, 200_000).map { inspect(dir, it, depth + 1, owner) }
             } else {
                 requireOwned(id.isRegularFile && id.linkCount == 1)
                 emptyList()
@@ -87,16 +116,20 @@ internal class EvidenceContinuationRecovery(private val root: Path, private val 
             requireOwned(pinned?.identity == entry.identity)
             if (entry.identity.isDirectory) {
                 Fs.openDirectoryAt(parent.fd, entry.name).use { dir ->
-                    requireOwned(dir.identity == entry.identity)
-                    entry.children.forEach { remove(dir, it) }
-                    budget.checkpoint()
-                    Fs.synchronize(dir)
-                    Fs.openPathAtOrNull(parent.fd, entry.name).use { current ->
-                        requireOwned(current != null && sameDirectory(current.identity, dir.identity))
-                        Fs.removeDirectory(parent.fd, entry.name)
-                    }
+                    removeDirectory(parent, dir, entry)
                 }
             } else Fs.unlink(parent.fd, entry.name)
+        }
+    }
+
+    private fun removeDirectory(parent: LinuxDescriptor, dir: LinuxDescriptor, entry: Entry) {
+        requireOwned(dir.identity == entry.identity)
+        entry.children.forEach { remove(dir, it) }
+        budget.checkpoint()
+        Fs.synchronize(dir)
+        Fs.openPathAtOrNull(parent.fd, entry.name).use { current ->
+            requireOwned(current != null && sameDirectory(current.identity, dir.identity))
+            Fs.removeDirectory(parent.fd, entry.name)
         }
     }
 

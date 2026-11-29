@@ -5,6 +5,8 @@ import decompengine.acp.LinuxFilesystemSyscalls as Fs
 import decompengine.acp.LinuxSyscallException
 import decompengine.jobs.evidenceContinuationStagePrefix
 import decompengine.jobs.WorkflowTerminalReason
+import decompengine.project.ContinuationBuildStage
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
@@ -26,7 +28,8 @@ internal fun checkEvidenceContinuation(stage: String) {
 internal fun publishEvidenceContinuation(
     context: DurableWebWorkflowContext,
     synchronize: (LinuxDescriptor) -> Unit = Fs::synchronize,
-    generate: (Path) -> DurableWebWorkflowOutcome,
+    removeOutput: (Path) -> Unit = { it.deleteRecursively() },
+    generate: (Path, ContinuationBuildStage) -> DurableWebWorkflowOutcome,
 ): DurableWebWorkflowOutcome {
     val refused = DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.REFUSED)
     val root = context.job.binaryPath.parent.parent
@@ -45,11 +48,15 @@ internal fun publishEvidenceContinuation(
 
         val privateMode = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
         val staging = Files.createTempDirectory(Fs.descriptorPath(parents[1]), evidenceContinuationStagePrefix(run), privateMode)
-        try {
-            Fs.openRoot(staging).use { owner ->
+        Fs.openRoot(staging).use { owner ->
+            var quiet = false
+            try {
+                synchronize(parents[1])
                 val workspace = Files.createDirectory(Fs.descriptorPath(owner).resolve("output"), privateMode)
                 Fs.openDirectoryAt(owner.fd, "output").use { output ->
-                    val result = generate(workspace)
+                    val result = generate(workspace, ContinuationBuildStage(owner.identity.key))
+                    quiet = ContinuationBuildStage.claimQuiet(owner)
+                    if (!quiet) throw IOException("Continuation build ownership is unsettled")
                     checkEvidenceContinuation("before installing continuation output")
                     if (!sameDirectoryChain(root, parts, parents)) return refused
                     try {
@@ -64,9 +71,20 @@ internal fun publishEvidenceContinuation(
                     if (!sameDirectoryChain(root, parts + run, parents + output)) return refused
                     return result
                 }
+            } finally {
+                // A failed owner or an outstanding build keeps its private workspace for startup.
+                if (quiet || ContinuationBuildStage.claimQuiet(owner)) {
+                    removeOutput(Fs.descriptorPath(owner).resolve("output"))
+                    val job = parents[1]
+                    val name = staging.fileName.toString()
+                    Fs.openPathAtOrNull(job.fd, name).use { current ->
+                        if (current?.identity?.key != owner.identity.key || current.identity.mountId != owner.identity.mountId)
+                            throw IOException("Continuation staging directory changed before removal")
+                        Fs.removeDirectory(job.fd, name)
+                    }
+                    Fs.synchronize(job)
+                }
             }
-        } finally {
-            staging.deleteRecursively()
         }
     } finally {
         parents.asReversed().forEach { it.close() }

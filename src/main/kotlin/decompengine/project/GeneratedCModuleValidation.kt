@@ -24,7 +24,8 @@ internal object GeneratedCModuleValidation : ModuleCompilationPolicy {
             listOf("-c", sourcePath, "-o", "/dev/null")
     }
 
-    override fun validate(projectDir: Path, sourcePath: String, profile: ReconstructionProfile): ModuleCompilationEvidence {
+    override fun validate(projectDir: Path, sourcePath: String, profile: ReconstructionProfile,
+        buildStage: ContinuationBuildStage?): ModuleCompilationEvidence {
         if (Thread.interrupted()) throw InterruptedException("module compilation cancelled before launch")
         val command = command(profile, sourcePath)
         val source = projectDir.resolve(sourcePath)
@@ -37,8 +38,8 @@ internal object GeneratedCModuleValidation : ModuleCompilationPolicy {
         try {
             val builder = ProcessBuilder(command).directory(projectDir.toFile()).redirectErrorStream(true)
             MakeProjectBuilder.sanitizeBuildEnvironment(builder.environment())
-            process = builder.start()
-            process.outputStream.close()
+            process = buildStage?.start(builder) ?: builder.start()
+            if (buildStage == null) process.outputStream.close()
             val running = process
             val reader = CompletableFuture.runAsync {
                 running.inputStream.use { input ->

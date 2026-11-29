@@ -220,7 +220,7 @@ internal class ReconstructWorkflowAdapter(
 
             override fun continueFrom(context: DurableWebWorkflowContext, checkpoint: VerifiedWebCheckpoint,
                 fence: DurableWebWorkflowContinuationFence): DurableWebWorkflowOutcome = fence.launch({ Unit }) {
-                publishEvidenceContinuation(context) { directory ->
+                publishEvidenceContinuation(context) { directory, buildStage ->
                     runReconstruction(context.copy(reportsDirectory = directory), joinProgressWriter = true) { progress, published ->
                         val bytes = checkpoint.bytes()
                         val model = ProgramModelJson.readCanonical(bytes, ::checkEvidenceContinuation)
@@ -230,7 +230,8 @@ internal class ReconstructWorkflowAdapter(
                         published(WorkflowEvidenceModel(context.job.id, context.attempt.runId, model.inputSha256,
                             checkpoint.sha256, bytes.size, strategy.profile.sha256))
                         Files.writeString(directory.resolve("reconstruction_harness_selection.json"), renderWebReconstructionHarnessSelection(strategy))
-                        ArchivalModelGeneration(strategy.reconstructor, strategy.profile, progress = progress).reconstruct(directory) { model }
+                        ArchivalModelGeneration(strategy.reconstructor, strategy.profile, progress = progress,
+                            buildStage = buildStage).reconstruct(directory) { model }
                     }
                 }
             }

@@ -372,7 +372,7 @@ class WebRecoveryControllerTest {
         val reports = f.store.runReportsDirectory(f.job.id, id)
         val context = DurableWebWorkflowContext(f.job, pred.copy(runId = id), reports)
         val original = Files.list(f.job.binaryPath.parent).use { it.toList().toSet() }
-        val outcome = publishEvidenceContinuation(context) { workspace ->
+        val outcome = publishEvidenceContinuation(context) { workspace, _ ->
             assertEquals("rwx------", java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(workspace)))
             Files.writeString(workspace.resolve("journal"), "first")
             // Another owner reserves the destination before this writer finishes.
@@ -392,7 +392,7 @@ class WebRecoveryControllerTest {
         val context = DurableWebWorkflowContext(f.job, pred.copy(runId = "successor"), reports)
         val original = Files.list(f.job.binaryPath.parent).use { it.toList().toSet() }
         assertFailsWith<InterruptedException> {
-            publishEvidenceContinuation(context) { workspace ->
+            publishEvidenceContinuation(context) { workspace, _ ->
                 Files.writeString(workspace.resolve("progress"), "started")
                 throw InterruptedException()
             }
@@ -404,7 +404,7 @@ class WebRecoveryControllerTest {
                 if (decompengine.acp.LinuxFilesystemSyscalls.descriptorPath(directory).toRealPath() == reports.parent)
                     throw IOException("destination sync unavailable")
                 decompengine.acp.LinuxFilesystemSyscalls.synchronize(directory)
-            }) { workspace ->
+            }) { workspace, _ ->
                 Files.writeString(workspace.resolve("progress"), "finished")
                 DurableWebWorkflowOutcome.Completed(evidenceModel = assertNotNull(pred.evidenceModel).copy(runId = "successor"))
             }

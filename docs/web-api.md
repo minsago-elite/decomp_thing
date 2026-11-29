@@ -507,12 +507,20 @@ test controls) share the recovery operation's admitted inventory, aggregate read
 and retention allowances, and cancellation checkpoints, including final mutation
 rechecks. A limit or cancellation after recovery changes began retains outcome
 uncertainty; an earlier durable acceptance is not rolled back or repeated.
-For an interrupted evidence-only resume, startup checks the latest successor and its predecessor’s
-recorded model digest before reclaiming the private staging directory. Under the exclusive store
-lease it inventories at most 4,096 entries per eligible job directory and 200,000 entries across
-all staging scans, with a maximum tree depth of 64. Inventory also consumes the startup plan-byte
-budget. A stage that fails this inventory is preserved for inspection. Published successor reports
-remain available.
+Evidence-only continuation runs each native compiler and Make invocation under the packaged Linux
+child subreaper. Before launching a worker, the supervisor locks the private stage and flushes a
+build marker. Losing the service JVM closes the control pipe and triggers termination and reaping
+of the build tree. Only after reaping the worker and all descendants does the supervisor remove
+the marker. Publication and cleanup both require the stage lock and an absent marker.
+
+Under the exclusive store lease, startup matches each private stage to a started continuation and
+its predecessor’s recorded model digest. An interrupted, cancelled, or infrastructure-failed
+continuation can be reclaimed even after a subsequent retry. A busy stage is deferred until a
+later startup. A marker left by loss of the supervisor itself requires independent reconciliation.
+Stages from earlier versions lack this ownership evidence and are retained. Recovery inventories
+at most 4,096 entries per eligible job directory and 200,000 entries across staging scans, to a
+maximum tree depth of 64. Each retained entry consumes the startup plan-byte allowance. Published
+successor reports remain available.
 Reconciliation never executes a binary, model or adapter body.
 
 ### Admission and overload

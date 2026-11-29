@@ -562,7 +562,7 @@ object SourceTreeGenerator {
         onModuleProgress: (completed: Int, total: Int, moduleId: String) -> Unit = { _, _, _ -> },
     ): SourceTreeManifest = generateWithCompilerFeedback(
         model, projectDir, ReconstructionHostSafetyLimits.DEFAULT, planner, reconstructor, overrides,
-        observedBehavior, profile, progress, { null }, {}, onModuleProgress,
+        observedBehavior, profile, progress, { null }, {}, onModuleProgress = onModuleProgress,
     )
 
     /** Explicit host policy can authorize a profile without changing its recorded budgets or identity. */
@@ -579,7 +579,7 @@ object SourceTreeGenerator {
         onModuleProgress: (completed: Int, total: Int, moduleId: String) -> Unit = { _, _, _ -> },
     ): SourceTreeManifest = generateWithCompilerFeedback(
         model, projectDir, hostSafetyLimits, planner, reconstructor, overrides,
-        observedBehavior, profile, progress, { null }, {}, onModuleProgress,
+        observedBehavior, profile, progress, { null }, {}, onModuleProgress = onModuleProgress,
     )
 
     internal fun generateWithCompilerFeedback(
@@ -594,6 +594,7 @@ object SourceTreeGenerator {
         progress: AgentWorkflowProgress = AgentWorkflowProgress.NONE,
         compilerFeedback: (moduleId: String) -> ModuleCompilerFeedback? = { null },
         onCompilerFeedback: (ModuleCompilerFeedback) -> Unit = {},
+        buildStage: ContinuationBuildStage? = null,
         onModuleProgress: (completed: Int, total: Int, moduleId: String) -> Unit = { _, _, _ -> },
     ): SourceTreeManifest {
         hostSafetyLimits.requireAllows(profile.budgets)
@@ -856,7 +857,7 @@ object SourceTreeGenerator {
                 val compilation = if (issues.isEmpty()) {
                     progress.phase(AgentWorkflowPhase.BUILD_VALIDATING, module.id)
                     val validation = try {
-                        compilationPolicy.validate(projectDir, module.sourcePath, profile)
+                        compilationPolicy.validate(projectDir, module.sourcePath, profile, buildStage)
                     } catch (failure: Exception) {
                         if (failure !is InterruptedException && !Thread.currentThread().isInterrupted) throw failure
                         // Restore durable state before reinstating cancellation, since file

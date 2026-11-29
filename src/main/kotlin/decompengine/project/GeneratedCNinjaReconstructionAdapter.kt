@@ -32,12 +32,13 @@ internal object GeneratedCNinjaReconstructionAdapter : ReconstructionAdapter by 
         projectDir: Path,
         profile: ReconstructionProfile,
         hostSafetyLimits: ReconstructionHostSafetyLimits,
+        buildStage: ContinuationBuildStage?,
     ): BuildReport {
         hostSafetyLimits.requireAllows(profile.budgets)
         val configuration = configuration(profile, 4)
         requireBuildDefinitionBindsConfiguration(projectDir, profile, configuration)
         return GeneratedCProjectBuilder.build(
-            projectDir, configuration, profile, invocation(profile, configuration.parallelism), hostSafetyLimits,
+            projectDir, configuration, profile, invocation(profile, configuration.parallelism), hostSafetyLimits, buildStage,
         )
     }
 
