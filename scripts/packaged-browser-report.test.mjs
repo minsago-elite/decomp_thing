@@ -400,7 +400,9 @@ test('R1: CI requires exactly the packaged modes it executes', async () => {
   const requirements = [...workflow.matchAll(/--require-modes ([a-z0-9,-]+)/g)];
   assert.equal(requirements.length, 1);
   assert.ok(executed.length > 0);
-  assert.deepEqual(requirements[0][1].split(',').sort(), executed.sort());
+  // A mode can run more than once (scale runs loopback and constrained profiles); the CLI refuses
+  // duplicate requirements, so CI requires each distinct executed mode exactly once.
+  assert.deepEqual(requirements[0][1].split(',').sort(), [...new Set(executed)].sort());
 });
 
 test('F3: loader rejects unresolved, unlisted and inline-shaped references', async () => {

@@ -306,17 +306,21 @@ class BuildProvenanceControls(unittest.TestCase):
                        processStarterKind='default-process-builder', observation='process-starter-returned-and-exit-value',
                        commandDisclosure='qualified-worker-fields-only', exitCode=0, analysisArgumentOffset=2)
         report = dict(schemaVersion=2, analysisOutcome='succeeded', invocation=receipt, binary=binary, metadataInputSha256='f'*64)
-        observed = dict(schemaVersion=2, runId='run-authored', pid=22, startTicks='77', parentPid=12,
+        supervisor = dict(pid=17, startTicks='70', parentPid=12, image='/proc/12/fd/39', leftoverGraceMillis=1000,
+                          interval='owned-supervisor-pre-permit', samples=3, coverage='sampled-direct-children-only',
+                          workerCommandMatches=True, cwd=work, projectIdentity='1:2')
+        observed = dict(schemaVersion=3, runId='run-authored', pid=22, startTicks='77', parentPid=17,
                         projectIdentity='1:2', projectAliasTarget=work+'/ghidra_project', projectArgument=alias,
-                        cwd=work, osInvocation=os_fields, inputSha256='f'*64, interval='owned-exporter-pre-permit',
-                        samples=3, coverage='sampled-direct-children-only', lifecycleInstrumented=True,
-                        observerSettledBeforePermit=True, processReaped=True, retainedIdentityAbsent=True, finalDirectChildren=0)
+                        cwd=work, osInvocation=os_fields, inputSha256='f'*64, interval='supervised-worker-post-permit',
+                        samples=3, coverage='sampled-supervisor-children-only', lifecycleInstrumented=True,
+                        observerSettledBeforePermit=True, processReaped=True, retainedIdentityAbsent=True, finalDirectChildren=0,
+                        supervisor=supervisor)
         (source / 'retained-invocation.json').write_text(json.dumps(report))
         (source / 'observed-worker.json').write_text(json.dumps(observed))
         (source / 'compiler.json').write_text('{"exitCode":0}')
         evidence = {p.name: w.digest(p) for p in source.iterdir()}
-        provenance = dict(schemaVersion=2, runId='run-authored', evidence=evidence, probePid=12, exporterPid=22,
-                          exporterStartTicks='77', projectIdentityAfter='1:2',
+        provenance = dict(schemaVersion=3, runId='run-authored', evidence=evidence, probePid=12, exporterPid=22,
+                          exporterStartTicks='77', supervisorPid=17, supervisorStartTicks='70', projectIdentityAfter='1:2',
                           activeExporterSha256=exporter, stagedExporterSha256=exporter,
                           build=dict(sources={'src/main/resources/ghidra_scripts/ExportProgramModelOwned.java': exporter}))
         encoded = (json.dumps(provenance['build'], sort_keys=True, separators=(',', ':')) + '\n').encode()
@@ -332,7 +336,9 @@ class BuildProvenanceControls(unittest.TestCase):
         receipt = original['retained-invocation.json']['invocation']
         fields = [('retained-invocation.json', ('invocation', field)) for field in receipt]
         fields += [('observed-worker.json', (field,)) for field in original['observed-worker.json']]
-        fields += [('provenance.json', (field,)) for field in ('stagedExporterSha256', 'exporterPid', 'projectIdentityAfter', 'buildManifestSha256')]
+        fields += [('observed-worker.json', ('supervisor', field)) for field in original['observed-worker.json']['supervisor']]
+        fields += [('provenance.json', (field,)) for field in ('stagedExporterSha256', 'exporterPid', 'projectIdentityAfter',
+                                                               'buildManifestSha256', 'supervisorPid', 'supervisorStartTicks')]
         for name, keys in fields:
             with self.subTest(name=name, keys=keys):
                 values = json.loads(json.dumps(original))
@@ -340,6 +346,35 @@ class BuildProvenanceControls(unittest.TestCase):
                 for key in keys[:-1]:
                     target = target[key]
                 target[keys[-1]] = 'changed'
+                for directory in (source, copied):
+                    for member in values.keys() - {'provenance.json'}:
+                        (directory / member).write_text(json.dumps(values[member]))
+                        values['provenance.json']['evidence'][member] = w.digest(directory / member)
+                    (directory / 'provenance.json').write_text(json.dumps(values['provenance.json']))
+                with self.assertRaises((ValueError, TypeError, KeyError)):
+                    w.verify_uploaded(source, copied)
+
+    def test_supervisor_sampled_as_worker_or_unparented_worker_refuses(self):
+        source, copied = self.upload_fixture()
+        original = {path.name: json.loads(path.read_text()) for path in source.iterdir()}
+        w.verify_uploaded(source, copied)
+        mutations = (
+            # The JVM must be the supervisor's child, not the probe's.
+            lambda v: v['observed-worker.json'].update(parentPid=12),
+            # A pre-permit supervisor sample recorded as the worker: same identity on both sides.
+            lambda v: v['observed-worker.json'].update(pid=17, startTicks='70') or v['provenance.json'].update(
+                exporterPid=17, exporterStartTicks='70'),
+            # The supervisor ran another process's descriptor, or the receipt names its image.
+            lambda v: v['observed-worker.json']['supervisor'].update(image='/proc/99/fd/39'),
+            lambda v: v['retained-invocation.json']['invocation'].update(executable='/proc/12/fd/39') or
+                v['observed-worker.json']['osInvocation'].update(executable='/proc/12/fd/39'),
+            lambda v: v['observed-worker.json']['supervisor'].update(parentPid=22),
+            lambda v: v['observed-worker.json']['supervisor'].update(extra=True),
+        )
+        for index, mutate in enumerate(mutations):
+            with self.subTest(mutation=index):
+                values = json.loads(json.dumps(original))
+                mutate(values)
                 for directory in (source, copied):
                     for member in values.keys() - {'provenance.json'}:
                         (directory / member).write_text(json.dumps(values[member]))

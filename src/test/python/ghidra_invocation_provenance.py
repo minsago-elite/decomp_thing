@@ -307,7 +307,7 @@ def verify_uploaded(expected, downloaded):
     for name in names:
         need(digest(expected / name, LIMIT) == digest(downloaded / name, LIMIT))
     provenance = read(downloaded / 'provenance.json')
-    need(provenance['schemaVersion'] == 2 and set(provenance['evidence']) == set(names[:-1]))
+    need(provenance['schemaVersion'] == 3 and set(provenance['evidence']) == set(names[:-1]))
     for name in names[:-1]:
         need(provenance['evidence'][name] == digest(downloaded / name, LIMIT))
     worker = read(downloaded / 'observed-worker.json')
@@ -321,12 +321,30 @@ def verify_uploaded(expected, downloaded):
         need(type(receipt[key]) is type(value) and receipt[key] == value)
     fields = ('executable', 'mainClass', 'workerArguments', 'workingDirectory')
     need(worker['osInvocation'] == {key: receipt[key] for key in fields})
-    need(worker['schemaVersion'] == 2 and worker['runId'] == provenance['runId'])
-    need(worker['interval'] == 'owned-exporter-pre-permit' and worker['coverage'] == 'sampled-direct-children-only')
+    need(worker['schemaVersion'] == 3 and worker['runId'] == provenance['runId'])
+    need(worker['interval'] == 'supervised-worker-post-permit' and worker['coverage'] == 'sampled-supervisor-children-only')
     need(worker['samples'] == 3 and worker['finalDirectChildren'] == 0)
     need(all(worker[key] is True for key in ('lifecycleInstrumented', 'observerSettledBeforePermit',
                                              'processReaped', 'retainedIdentityAbsent')))
-    need(worker['pid'] == provenance['exporterPid'] and worker['parentPid'] == provenance['probePid'])
+    # #2009: the probe owns the export supervisor, sampled before its permit; the supervisor is the
+    # worker JVM's parent. The supervisor carries the worker command but is never the worker.
+    supervisor = worker['supervisor']
+    need(type(supervisor) is dict and set(supervisor) == {
+        'pid', 'startTicks', 'parentPid', 'image', 'leftoverGraceMillis', 'interval', 'samples', 'coverage',
+        'workerCommandMatches', 'cwd', 'projectIdentity'})
+    need(supervisor['interval'] == 'owned-supervisor-pre-permit' and supervisor['coverage'] == 'sampled-direct-children-only')
+    need(supervisor['samples'] == 3 and supervisor['workerCommandMatches'] is True)
+    need(type(supervisor['pid']) is int and type(supervisor['parentPid']) is int and type(worker['pid']) is int)
+    need(supervisor['parentPid'] == provenance['probePid'] and worker['parentPid'] == supervisor['pid'])
+    need(supervisor['pid'] == provenance['supervisorPid'] and supervisor['startTicks'] == provenance['supervisorStartTicks'])
+    need(len({provenance['probePid'], supervisor['pid'], worker['pid']}) == 3)
+    image = re.fullmatch(r'/proc/([0-9]+)/fd/[0-9]+', supervisor['image'])
+    need(image is not None and int(image.group(1)) == provenance['probePid'])
+    need(type(supervisor['leftoverGraceMillis']) is int and 0 <= supervisor['leftoverGraceMillis'] <= 1000)
+    need(supervisor['cwd'] == worker['cwd'] and supervisor['projectIdentity'] == worker['projectIdentity'])
+    # The worker is the pinned Java image, never the supervisor's descriptor image.
+    need(receipt['executable'].startswith('/') and receipt['executable'] != supervisor['image'])
+    need(worker['pid'] == provenance['exporterPid'])
     need(worker['startTicks'] == provenance['exporterStartTicks'] and worker['pid'] != worker['parentPid'])
     need(worker['projectIdentity'] == provenance['projectIdentityAfter'] and re.fullmatch(r'[0-9]+:[0-9]+', worker['projectIdentity']))
     args = receipt['workerArguments']

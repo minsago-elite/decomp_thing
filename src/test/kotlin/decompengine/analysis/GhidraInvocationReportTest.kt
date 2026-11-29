@@ -196,8 +196,8 @@ class GhidraInvocationReportTest {
                 listOf("/fixture/java", "-Dfixture=private", "fixture.Worker", "/fixture/release", "await-parent-launch", "analyze"),
                 2, 5,
             )
-            val startedProcesses = ConcurrentHashMap<Process, String>()
-            val observedProcesses = ConcurrentHashMap<String, Process>()
+            val startedProcesses = ConcurrentHashMap<Long, String>()
+            val observedProcesses = ConcurrentHashMap<String, Long>()
             val adapter = GhidraHeadlessProgramModelAnalyzer.forInvocationReceiptTests(
                 prepared, GhidraProgramModelExportLimits(),
             ) { command, directory ->
@@ -211,10 +211,11 @@ class GhidraInvocationReportTest {
                 bothStarted.countDown()
                 val release = if (key == dotWork.toAbsolutePath().toString()) releaseFirst else releaseSecond
                 check(release.await(10, TimeUnit.SECONDS)) { "concurrent test did not release both starters" }
-                GhidraInvocationTestProcess { observedExits[key] = it }.also { startedProcesses[it] = key }
+                val pid = 9_000_000_100L + if (key == dotWork.toAbsolutePath().toString()) 1 else 2
+                GhidraInvocationTestProcess(pid = pid) { observedExits[key] = it }.also { startedProcesses[pid] = key }
             }.withPrePermitObserverForTests { process ->
-                val work = startedProcesses.getValue(process)
-                check(observedProcesses.putIfAbsent(work, process) == null)
+                val work = startedProcesses.getValue(process.pid())
+                check(observedProcesses.putIfAbsent(work, process.pid()) == null)
             }
             val analyzer = GhidraJvmAnalyzer(adapter)
             val first = executor.submit<GhidraAnalysis> { analyzer.analyze(firstInput, dotWork) }
@@ -447,7 +448,7 @@ class GhidraInvocationReportTest {
                 adapter.withExportBudgets(decompengine.project.GeneratedCMakeReconstructionProfile.descriptor.budgets),
                 adapter.withStreamCloseSubmitterForTests { java.util.concurrent.CompletableFuture.runAsync(it) },
                 adapter.withAnalysisTaskExecutorForTests(java.util.concurrent.ForkJoinPool.commonPool()),
-                adapter.withProcessLifecycleForTests(BoundedAnalysisProcessLaunch(), { process, grace -> decompengine.project.ExportProcessTree(process, grace) }))
+                adapter.withProcessLifecycleForTests(BoundedAnalysisProcessLaunch()) { decompengine.project.ExportProcessTreePolicy() })
             clones.forEachIndexed { i, clone ->
                 val result = clone.analyzeWithInvocationReceipt(input, root.resolve("work-$i"),
                     AnalysisDeadline.start(TimeUnit.SECONDS.toNanos(10), "clone control"))

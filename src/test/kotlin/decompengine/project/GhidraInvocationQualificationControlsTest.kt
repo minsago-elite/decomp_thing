@@ -51,10 +51,124 @@ class GhidraInvocationQualificationControlsTest {
     private fun sampler(source: ScriptProc, records: MutableList<JsonObject> = mutableListOf()) =
         InvocationQualification.ProcSampler(source, 1, "WORKER", "INPUT", "run-authored", sink = records::add)
 
-    private class HeldProcess : Synthetic() {
+    private class HeldProcess : ExportProcessView {
         var live = true
         override fun pid() = 101L
         override fun isAlive() = live
+        override fun info(): ProcessHandle.Info = error("authored view has no host metadata")
+        override fun childPids(): List<Long> = emptyList()
+    }
+
+    /**
+     * A supervisor (pid 201, parent 1) and its children. [frames] advance between polls (on each sleep);
+     * [hook] sees every read by name and per-name count, so a test can change the tree inside a sample.
+     */
+    private class SupervisedProc(private val frames: List<Map<Long, List<String>>>) : InvocationQualification.ProcSource {
+        var frame = 0
+        var supervisorStart = 9L
+        val extra = mutableMapOf<Long, List<String>>()
+        var hook: (String, Int) -> Unit = { _, _ -> }
+        private val counts = mutableMapOf<String, Int>()
+        private fun call(name: String) { val count = (counts[name] ?: 0) + 1; counts[name] = count; hook(name, count) }
+        private val current get() = frames[minOf(frame, frames.lastIndex)] + extra
+        override fun children() = listOf(201L)
+        override fun workerChildren(pid: Long): List<Long> { call("children"); return current.keys.sorted() }
+        override fun stat(pid: Long): ByteArray {
+            call("stat")
+            if (pid == 201L) return ScriptProc.statBytes(201, start = supervisorStart, ppid = 1)
+            if (pid !in current) throw java.nio.file.NoSuchFileException("private")
+            return ScriptProc.statBytes(pid, start = pid + 10, ppid = 201)
+        }
+        override fun alive(pid: Long) = pid == 201L || pid in current
+        override fun cmdline(pid: Long): ByteArray {
+            call("cmdline")
+            val vector = current[pid] ?: throw java.nio.file.NoSuchFileException("private")
+            return if (vector.isEmpty()) byteArrayOf() else (vector.joinToString("\u0000") + "\u0000").toByteArray()
+        }
+        override fun cwd(pid: Long) = Path.of("/authored/cwd")
+        override fun project(pid: Long): Path? = Path.of("/authored/cwd/ghidra_project")
+        override fun projectKey(path: Path) = "1:2"
+    }
+
+    private val supervisedWorker = listOf("/java", "-cp", "bridge", "WORKER", "bundle", "INPUT")
+    private val supervisorCommand = listOf("/proc/1/fd/39", "1000") + supervisedWorker
+    private val supervisorSnapshot = InvocationQualification.WorkerSnapshot(InvocationQualification.Identity(201, "9"),
+        supervisorCommand, Path.of("/authored/cwd"), Path.of("/authored/cwd/ghidra_project"), "1:2")
+
+    private fun supervisedSample(
+        source: SupervisedProc,
+        clock: java.util.concurrent.atomic.AtomicLong = java.util.concurrent.atomic.AtomicLong(),
+        timeoutNanos: Long = TimeUnit.SECONDS.toNanos(2),
+        pollNanos: Long = 1,
+        sleeps: MutableList<Long> = mutableListOf(),
+    ) = InvocationQualification.SupervisedWorkerSampler(source, supervisorSnapshot.identity,
+        q.supervisorLaunch(supervisorSnapshot, 1, "WORKER"), supervisorCommand, "WORKER", pollNanos = pollNanos,
+        nanoTime = clock::get, sleepNanos = { nanos -> sleeps += nanos; clock.addAndGet(nanos); source.frame++ },
+    ).await(timeoutNanos)
+
+    @Test fun `supervised worker sampling waits past fork and exec and refuses every other vector`() {
+        val worker = supervisedWorker
+        assertEquals(InvocationQualification.SupervisorLaunch("/proc/1/fd/39", 1000, worker),
+            q.supervisorLaunch(supervisorSnapshot, 1, "WORKER"))
+        // Not yet forked, forked but not exec'd, mid-exec (empty vector), then the worker for three samples.
+        val accepted = supervisedSample(SupervisedProc(listOf(emptyMap(), mapOf(301L to supervisorCommand),
+            mapOf(301L to emptyList()), mapOf(301L to worker))))
+        assertEquals(InvocationQualification.Identity(301, "311"), accepted.identity)
+        assertEquals(worker, accepted.command)
+        for (refused in listOf(
+            mapOf(301L to listOf("/other-java") + worker.drop(1)),
+            mapOf(301L to worker + "extra"),
+            mapOf(301L to listOf("/bin/sh", "-c", "WORKER")),
+            mapOf(301L to worker, 302L to worker),
+        )) assertFails { supervisedSample(SupervisedProc(listOf(refused))) }
+        // A worker that disappears after acceptance, or a replaced supervisor, cannot complete the samples.
+        assertFails { supervisedSample(SupervisedProc(listOf(mapOf(301L to worker), emptyMap()))) }
+        assertFails { supervisedSample(SupervisedProc(listOf(mapOf(301L to worker))).apply { supervisorStart = 10 }) }
+        // The pre-permit supervisor vector must name the probe's own descriptor and a bounded grace.
+        for (command in listOf(listOf("/proc/2/fd/39", "1000") + worker, listOf("/proc/1/fd/39", "1001") + worker,
+            worker, listOf("/proc/1/fd/39", "1000", "/java", "WORKER", "WORKER"))) {
+            assertFails { q.supervisorLaunch(supervisorSnapshot.copy(command = command), 1, "WORKER") }
+        }
+    }
+
+    @Test fun `supervised worker sampling refuses a tree that changes during the final sample`() {
+        val worker = supervisedWorker
+        // Each accepted sample reads the vector twice, so the third sample starts at cmdline read five.
+        for (change in listOf("second-child", "supervisor-identity")) {
+            val source = SupervisedProc(listOf(mapOf(301L to worker)))
+            source.hook = { name, count ->
+                if (name == "cmdline" && count == 5) when (change) {
+                    "second-child" -> source.extra[302L] = worker
+                    else -> source.supervisorStart = 10
+                }
+            }
+            assertFails("$change during sample three was accepted") { supervisedSample(source) }
+        }
+        // The first child is bound before exec; a different child cannot supply the samples after it vanishes.
+        assertFails {
+            supervisedSample(SupervisedProc(listOf(mapOf(301L to supervisorCommand), mapOf(302L to worker))))
+        }
+        // The control: an unchanged tree is accepted.
+        supervisedSample(SupervisedProc(listOf(mapOf(301L to worker))))
+    }
+
+    @Test fun `supervised worker sampling refuses proof read after its deadline and caps sleeps`() {
+        val worker = supervisedWorker
+        val budget = TimeUnit.MILLISECONDS.toNanos(150)
+        // A slow final read: the last vector read of sample three ends 178 ms into a 150 ms budget.
+        for (slowRead in listOf(5, 6)) {
+            val clock = java.util.concurrent.atomic.AtomicLong()
+            val source = SupervisedProc(listOf(mapOf(301L to worker)))
+            source.hook = { name, count -> if (name == "cmdline" && count == slowRead) clock.set(TimeUnit.MILLISECONDS.toNanos(178)) }
+            assertFails("a sample read after the deadline was counted") { supervisedSample(source, clock, budget) }
+        }
+        // Each sleep is capped at the remaining budget, and an exhausted budget refuses instead of sleeping on.
+        val sleeps = mutableListOf<Long>()
+        assertFails { supervisedSample(SupervisedProc(listOf(emptyMap())), timeoutNanos = budget,
+            pollNanos = TimeUnit.SECONDS.toNanos(10), sleeps = sleeps) }
+        assertEquals(listOf(budget), sleeps)
+        // The control: the same timing within budget is accepted.
+        supervisedSample(SupervisedProc(listOf(mapOf(301L to worker))), timeoutNanos = budget)
     }
 
     @Test fun `owned samples refuse every second or missing child even between coherent snapshots`() {

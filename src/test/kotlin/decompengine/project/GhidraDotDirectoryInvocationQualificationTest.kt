@@ -4,6 +4,7 @@ import decompengine.analysis.BundledGhidra
 import decompengine.analysis.GhidraJvmAnalyzer
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.TimeUnit
 import java.util.jar.JarFile
 import kotlin.io.path.createDirectories
 import kotlin.test.Test
@@ -144,7 +145,8 @@ object GhidraInstalledInvocationProbe {
         q.publish(run.resolve("compiler.json"), buildJsonObject {
             put("exitCode", 0); put("bytes", compilerOutput.size); put("sha256", q.digest(compilerOutput))
         })
-        val sampler = InvocationQualification.ProcSampler(object : InvocationQualification.ProcSource {
+        val probePid = ProcessHandle.current().pid()
+        val procSource = object : InvocationQualification.ProcSource {
             override fun children() = workerChildren(ProcessHandle.current().pid())
             override fun workerChildren(pid: Long): List<Long> {
                 val result = mutableListOf<Long>()
@@ -171,15 +173,32 @@ object GhidraInstalledInvocationProbe {
                 catch (_: java.nio.file.NoSuchFileException) { null }
             override fun projectKey(path: Path) = Files.readAttributes(path, "unix:dev,ino").let {
                 "${it.getValue("dev")}:${it.getValue("ino")}" }
-        }, ProcessHandle.current().pid(), BundledGhidra.WORKER_CLASS, input.toString(), run.fileName.toString(),
+        }
+        // Linux exports run under the export supervisor: the pre-permit sample is the supervisor, which
+        // carries the worker command but has started nothing. The JVM is sampled after the permit.
+        val sampler = InvocationQualification.ProcSampler(procSource, probePid, BundledGhidra.WORKER_CLASS, input.toString(), run.fileName.toString(),
             followupSink = { q.writeFailure(run.resolve("observer-followup.json"), it) }) {
             q.writeFailure(run.resolve("observer-failure.json"), it)
         }
         phase = InvocationQualification.Phase.ANALYSIS_OBSERVER_OWNERSHIP
         val observerThread = java.util.concurrent.atomic.AtomicReference<Thread?>()
+        val supervisorSampled = java.util.concurrent.CompletableFuture<InvocationQualification.SupervisorLaunch>()
+        val workerSampled = java.util.concurrent.CompletableFuture<InvocationQualification.WorkerSnapshot>()
+        val workerSampling = Thread({
+            try {
+                val launch = supervisorSampled.get()
+                val supervisor = checkNotNull(sampler.observed)
+                workerSampled.complete(InvocationQualification.SupervisedWorkerSampler(procSource, supervisor.identity,
+                    launch, supervisor.command, BundledGhidra.WORKER_CLASS).await(TimeUnit.SECONDS.toNanos(60)))
+            } catch (failure: Throwable) {
+                workerSampled.completeExceptionally(failure)
+            }
+        }, "invocation-qualification-worker-sampler").apply { isDaemon = true }
+        // The observer sees only a read-only view: no stream, no Process, no permit channel.
         val adapter = GhidraHeadlessProgramModelAnalyzer().withPrePermitObserverForTests { process ->
             q.requireProof(observerThread.compareAndSet(null, Thread.currentThread()))
             sampler.observeOwned(process) { sample ->
+                q.supervisorLaunch(sample, probePid, BundledGhidra.WORKER_CLASS)
                 val args = sample.command.drop(sample.command.indexOf(BundledGhidra.WORKER_CLASS) + 1)
                 val output = work.resolve("reports/program_model.json")
                 q.requireProof(args.size == 15 && args.take(14) == listOf(
@@ -193,10 +212,14 @@ object GhidraInstalledInvocationProbe {
                     Regex("\\.program_model\\.json-model-[a-f0-9]+-[a-f0-9]+\\.candidate")))
                 q.requireProof(sample.cwd == work && sample.project == project)
             }
+            supervisorSampled.complete(q.supervisorLaunch(checkNotNull(sampler.observed), probePid, BundledGhidra.WORKER_CLASS))
         }
+        workerSampling.start()
         val analysis = try {
             GhidraJvmAnalyzer(adapter).analyze(input, work)
         } catch (failure: Throwable) {
+            workerSampling.interrupt()
+            workerSampling.join(5000)
             val thread = observerThread.get()
             val first = sampler.fault.get()?.original
             if (first != null && first !== failure && first !== failure.cause) failure.addSuppressed(first)
@@ -208,9 +231,27 @@ object GhidraInstalledInvocationProbe {
             }, failure)
             throw failure
         }
+        val worker = try {
+            workerSampled.get(65, TimeUnit.SECONDS)
+        } catch (failed: java.util.concurrent.ExecutionException) {
+            throw failed.cause ?: failed
+        } finally {
+            workerSampling.interrupt()
+            workerSampling.join(5000)
+        }
+        q.requireProof(!workerSampling.isAlive)
         sampler.confirmReaped()
+        try {
+            q.requireProof(q.procStat(worker.identity.pid, procSource.stat(worker.identity.pid)).identity != worker.identity)
+        } catch (_: java.nio.file.NoSuchFileException) {
+            // Only ENOENT establishes the worker's absence without a readable replacement identity.
+        }
         phase = InvocationQualification.Phase.RECEIPT_COMPARISON
-        val worker = checkNotNull(sampler.observed) { "Invocation qualification did not observe its worker" }
+        val supervisor = checkNotNull(sampler.observed) { "Invocation qualification did not observe its supervisor" }
+        val launch = q.supervisorLaunch(supervisor, probePid, BundledGhidra.WORKER_CLASS)
+        // The supervisor carried exactly the worker's command, and the worker is the supervisor's child.
+        q.requireProof(launch.workerCommand == worker.command && worker.identity != supervisor.identity)
+        q.requireProof(supervisor.cwd == worker.cwd && supervisor.project == worker.project && supervisor.projectKey == worker.projectKey)
         val reportBytes = q.read(analysis.reportPath)
         val report = Json.parseToJsonElement(reportBytes.toString(Charsets.UTF_8)).jsonObject
         val invocation = report.getValue("invocation").jsonObject
@@ -219,6 +260,7 @@ object GhidraInstalledInvocationProbe {
         q.requireProof(workerArgs == invocation.getValue("workerArguments").jsonArray.map { it.jsonPrimitive.content })
         q.requireProof(worker.command.first() == invocation.getValue("executable").jsonPrimitive.content)
         q.requireProof(invocation.getValue("mainClass").jsonPrimitive.content == BundledGhidra.WORKER_CLASS)
+        q.requireProof(invocation.getValue("exitCode").jsonPrimitive.content == "0")
         q.requireProof(invocation.getValue("workingDirectory").jsonPrimitive.content == work.toString() && worker.cwd == work.toRealPath())
         q.requireProof(workerArgs[0] == bundle.resolve("ghidra_${BundledGhidra.VERSION}_PUBLIC").toString())
         val cpIndex = worker.command.indexOf("-cp")
@@ -243,9 +285,17 @@ object GhidraInstalledInvocationProbe {
             put("cwd", worker.cwd.toString()); put("projectArgument", workerArgs[3])
             put("projectAliasTarget", worker.project.toString()); put("projectIdentity", worker.projectKey)
             put("inputSha256", q.hash(input))
-            put("schemaVersion", 2); put("parentPid", ProcessHandle.current().pid())
-            put("interval", "owned-exporter-pre-permit"); put("samples", 3)
-            put("coverage", "sampled-direct-children-only"); put("lifecycleInstrumented", true)
+            put("schemaVersion", 3); put("parentPid", supervisor.identity.pid)
+            put("interval", "supervised-worker-post-permit"); put("samples", 3)
+            put("coverage", "sampled-supervisor-children-only"); put("lifecycleInstrumented", true)
+            put("supervisor", buildJsonObject {
+                put("pid", supervisor.identity.pid); put("startTicks", supervisor.identity.start)
+                put("parentPid", probePid); put("image", launch.image)
+                put("leftoverGraceMillis", launch.leftoverGraceMillis)
+                put("interval", "owned-supervisor-pre-permit"); put("samples", 3)
+                put("coverage", "sampled-direct-children-only"); put("workerCommandMatches", true)
+                put("cwd", supervisor.cwd.toString()); put("projectIdentity", supervisor.projectKey)
+            })
             put("observerSettledBeforePermit", true); put("processReaped", true)
             put("retainedIdentityAbsent", true); put("finalDirectChildren", 0)
             put("osInvocation", buildJsonObject {
@@ -255,8 +305,9 @@ object GhidraInstalledInvocationProbe {
             })
         })
         q.publish(run.resolve("provenance.json"), buildJsonObject {
-            put("schemaVersion", 2); put("runId", run.fileName.toString()); put("probePid", ProcessHandle.current().pid())
+            put("schemaVersion", 3); put("runId", run.fileName.toString()); put("probePid", probePid)
             put("exporterPid", worker.identity.pid); put("exporterStartTicks", worker.identity.start)
+            put("supervisorPid", supervisor.identity.pid); put("supervisorStartTicks", supervisor.identity.start)
             put("projectIdentityAfter", Files.readAttributes(project, "unix:dev,ino").let {
                 "${it.getValue("dev")}:${it.getValue("ino")}" })
             put("buildManifestSha256", q.digest(pinBytes)); put("build", pin)
