@@ -2763,6 +2763,12 @@ inferred; the declared report's limitations follow it. It never carries placehol
 receipt without a withheld prefix stay fully available to both kinds of client, including the summary and the
 complete-corpus comparison index.
 
+On an undeclared client, restoring a saved comparison requires its original baseline and
+comparison index. A partial baseline or a later comparison window whose selected page
+is partial triggers the saved-selection-unavailable message. The client keeps the URL
+and does not substitute another observation. Opening the affected owner directly
+still shows the partial report and its privacy limitation.
+
 The decision is made when a representation is served, from the retained receipt, so reading the same observation
 again, restoring it from a saved location and the legacy job page all reach it. The retained receipt itself is
 unchanged; this section does not describe raw receipt downloads.

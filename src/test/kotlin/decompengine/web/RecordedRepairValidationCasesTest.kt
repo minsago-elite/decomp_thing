@@ -3,6 +3,13 @@ package decompengine.web
 import decompengine.acp.acpSandboxCanonicalStringDigest
 import decompengine.binary.ElfMetadata
 import decompengine.jobs.Job
+import decompengine.jobs.JobStore
+import decompengine.jobs.NewWorkflowAttempt
+import decompengine.jobs.WorkflowAttemptStore
+import decompengine.jobs.WorkflowExecutionLimits
+import decompengine.jobs.WorkflowJobInspection
+import decompengine.jobs.WorkflowKind
+import decompengine.jobs.elfFixture
 import decompengine.oracle.core.OracleJson
 import decompengine.project.GeneratedCValidationBudgetPolicy
 import decompengine.project.sha256
@@ -10,6 +17,11 @@ import decompengine.project.requireRecordedRepairValidationSandbox
 import decompengine.project.requireRecordedRepairValidationOutputQuota
 import decompengine.repair.*
 import decompengine.validation.ProcessInput
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Base64
 import kotlinx.serialization.json.*
@@ -53,7 +65,7 @@ internal object AuthoredValidationReceiptMetadata {
     val runtimeSha256 = sha256(OracleJson.canonicalBytes(runtime))
 }
 
-/** Authored receipt DTOs and rendered strings only. No validation, process, server or browser trial. */
+/** Authored receipt controls, including a persisted graph read through authenticated loopback routes. */
 class RecordedRepairValidationCasesTest {
     private val graph = "a".repeat(64)
     private val nonce = "validation_" + "b".repeat(32)
@@ -516,6 +528,21 @@ class RecordedRepairValidationCasesTest {
         assertEquals(127, preview.textBytes); assertEquals("A".repeat(127), preview.text)
         assertTrue(preview.hex.endsWith("e2")); assertFalse(preview.hex.contains("82 ac"))
     }
+    @Test fun `truncated UTF8 contract vectors retain exact receipt bytes and only completable text`() {
+        val vectors = Json.parseToJsonElement(java.nio.file.Files.readString(
+            Path.of("contracts/web/v1/truncated-preview-vectors.json"))).jsonArray
+        for (vector in vectors.map { it.jsonObject }) {
+            val bytes = Base64.getDecoder().decode(vector.getValue("streamBase64").jsonPrimitive.content)
+            val preview = requireNotNull(page(stdoutPair(bytes)).cases.first().originalStdoutPreview)
+            val consumed = vector.getValue("textBytes").jsonPrimitive.intOrNull
+            assertEquals(consumed, preview.textBytes, vector.toString())
+            assertEquals(consumed?.let { "A".repeat(it) }, preview.text)
+            assertContentEquals(bytes.copyOf(128), preview.hex.split(Regex("\\s+")).map { it.toInt(16).toByte() }.toByteArray())
+            assertTrue(preview.hex.filterNot(Char::isWhitespace).endsWith(vector.getValue("suffixHex").jsonPrimitive.content))
+            assertEquals(bytes.size.toLong(), preview.totalBytes)
+        }
+    }
+
     @Test fun `identical bounded prefixes cannot hide a mismatch after the preview boundary`() {
         val original = ByteArray(1024) { 65 }; val rebuilt = original.copyOf().also { it[it.lastIndex] = 66 }
         val f = stdoutPair(original, rebuilt); val value = page(f).cases.first()
@@ -897,6 +924,104 @@ class RecordedRepairValidationCasesTest {
             java.nio.file.Files.writeString(actual, Json { prettyPrint = true; prettyPrintIndent = "  " }.encodeToString(JsonElement.serializer(), document) + "\n")
             changedContractFixtures += "$path is not what the server serves for this receipt; the served document was written to $actual"
         }
+    }
+
+    private fun persistWithheldObservation(project: Path, output: ByteArray): String {
+        val paths = listOf("Makefile", "src/main.c")
+        Files.createDirectories(project.resolve("src"))
+        for (path in paths) Files.write(project.resolve(path), byteArrayOf(65))
+        val profile = DeclarativeRepairIndexProfile(AuthoredValidationReceiptMetadata.profileId,
+            RepairIndexLayout(paths, paths, modules = listOf(RepairModuleEvidence("fixture", paths))))
+        val f = stdoutPair(output)
+        ModuleRevisionGraph.open(project, profile).use { revisions ->
+            revisions.retainRegressionInputs(f.root.getValue("inputs").jsonArray.map {
+                ProcessInput(it.jsonObject.getValue("id").jsonPrimitive.content)
+            })
+            val run = revisions.beginRun(1, 60_000)
+            val state = revisions.snapshot
+            val source = repairCandidateSourceSha256(revisions.candidateSources())
+            val files = JsonArray(AuthoredValidationReceiptMetadata.files.map { JsonObject(it.jsonObject +
+                ("sha256" to JsonPrimitive(sha256(byteArrayOf(65))))) })
+            val snapshot = JsonObject(AuthoredValidationReceiptMetadata.snapshot + mapOf("files" to files,
+                "manifestSha256" to JsonPrimitive(sha256(OracleJson.canonicalBytes(files)))))
+            val bytes = OracleJson.canonicalBytes(JsonObject(f.root + mapOf("sourceRevisionSha256" to JsonPrimitive(source),
+                "profileSha256" to JsonPrimitive(state.profileSha256), "indexSha256" to JsonPrimitive(state.indexSha256),
+                "sourceSnapshot" to snapshot)))
+            val proof = f.binding.proof.copy(sourceRevisionSha256 = source, profileSha256 = state.profileSha256,
+                indexSha256 = state.indexSha256, evidenceSha256 = sha256(bytes))
+            revisions.bindOriginalBinary(requireNotNull(proof.originalBinarySha256))
+            revisions.bindExpectedObservations(requireNotNull(f.binding.expectedObservationsSha256))
+            val invocation = RepairValidationInvocation(nonce, run.id, state.headId, source, state.profileSha256,
+                state.indexSha256, proof.regressionCorpusSha256)
+            val file = Files.write(project.resolve("fixture.validation.json"), bytes)
+            revisions.recordValidationObservation(invocation, proof, f.binding.outcome,
+                RepairValidationPublishedArtifact(file, sha256(bytes), bytes.size.toLong()), null)
+            revisions.finishRun(RepairRunStatus.CANCELLED, RepairEvidence("cancelled", "fixture"))
+        }
+        return requireNotNull(readProjectRecordedRepairHistory(project).snapshot).graphSha256
+    }
+
+    @Test fun `authenticated routes negotiate a persisted validation observation and the legacy page withholds it`() {
+        val root = Files.createTempDirectory(Path.of("build"), "withheld-route-")
+        try {
+            val store = JobStore(root)
+            val job = store.createFromUpload("inert.elf", elfFixture())
+            val attempt = WorkflowAttemptStore.open(root).use { owner ->
+                val initial = (owner.inspect(job.id) as WorkflowJobInspection.Available).snapshot
+                owner.create(job.id, initial.version, NewWorkflowAttempt(WorkflowKind.RECONSTRUCT,
+                    WorkflowExecutionLimits(60000u, 15000u, 1048576u, 16u))).attempt
+            }
+            val secret = "日本語-canary-for-validation"
+            val digest = persistWithheldObservation(store.runReportsDirectory(job.id, attempt.runId, create = true)
+                .resolve("source-tree"), ByteArray(124) { 65 } + secret.toByteArray())
+            val query = "historyGraph=$digest&historyRunEvidence=run_00000001"
+            for (mode in listOf(WebUiMode.SPA, WebUiMode.LEGACY)) {
+                val server = UploadServer("127.0.0.1", 0, root, JobAnalyzer { _, _ -> error("unexpected analysis") },
+                    JobReconstructor { _, _ -> error("unexpected reconstruction") }, uiMode = mode,
+                    durableAdapters = emptyList(), sensitiveValues = emptyList(), redactionEnvironment = mapOf("TEST_TOKEN" to secret))
+                server.start()
+                try {
+                    val cookie = legacySessionHeaders(server).getValue("Cookie")
+                    val path = if (mode == WebUiMode.SPA)
+                        "/api/v1/jobs/${job.id}/runs/${attempt.runId}/reports/revision-validation?$query"
+                    else "/jobs/${job.id}?runId=${attempt.runId}&$query"
+                    HttpClient.newHttpClient().use { client ->
+                        fun read(method: String, authenticated: Boolean, capability: String? = null): HttpResponse<String> {
+                            val request = HttpRequest.newBuilder(URI("http://127.0.0.1:${server.serverPort}$path"))
+                                .method(method, HttpRequest.BodyPublishers.noBody())
+                                .header("Accept", if (mode == WebUiMode.SPA) "application/json" else "text/html")
+                            if (authenticated) request.header("Cookie", cookie)
+                            capability?.let { request.header(VALIDATION_PREVIEWS_HEADER, it) }
+                            return client.send(request.build(), HttpResponse.BodyHandlers.ofString())
+                        }
+                        val denied = read("GET", false)
+                        assertEquals(401, denied.statusCode())
+                        for (capability in if (mode == WebUiMode.SPA) listOf(null, "withheld") else listOf(null)) {
+                            val response = read("GET", true, capability)
+                            assertEquals(200, response.statusCode(), response.body())
+                            for (hidden in listOf(secret, "AAAA", "e6 97 a5")) assertFalse(hidden in response.body(), hidden)
+                            if (mode == WebUiMode.LEGACY) {
+                                assertTrue("Original: Preview withheld by the server’s privacy policy" in response.body())
+                            } else {
+                                val data = Json.parseToJsonElement(response.body()).jsonObject.getValue("data").jsonObject
+                                if (capability == null) {
+                                    assertEquals(JsonPrimitive("partial"), data["state"])
+                                    assertEquals(JsonNull, data["validationCases"])
+                                } else {
+                                    val item = data.getValue("validationCases").jsonObject.getValue("items").jsonArray.first().jsonObject
+                                    assertEquals(JsonPrimitive(true), item.getValue("originalStdoutPreview").jsonObject["withheld"])
+                                }
+                                val head = read("HEAD", true, capability)
+                                assertEquals(200, head.statusCode())
+                                assertEquals("", head.body())
+                                assertEquals(response.headers().firstValue("Content-Length").orElseThrow(),
+                                    head.headers().firstValue("Content-Length").orElseThrow())
+                            }
+                        }
+                    }
+                } finally { server.stop(0) }
+            }
+        } finally { root.toFile().deleteRecursively() }
     }
 
     @Test fun `a receipt cut inside a UTF-8 credential is withheld for declaring clients and has no case detail for original v1 clients`() {

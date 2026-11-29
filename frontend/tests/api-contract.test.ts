@@ -160,6 +160,13 @@ describe('generated v1 contract pipeline', () => {
       { bytes: [0xe2], text: null, consumed: null },
       { bytes: [...Array<number>(127).fill(65), 0xe2], total: '130', text: 'A'.repeat(127), consumed: 127 },
     ];
+    const vectors = JSON.parse(readFileSync(resolve(root, 'truncated-preview-vectors.json'), 'utf8')) as
+      { streamBase64: string; textBytes: number | null }[];
+    for (const vector of vectors) {
+      const stream = Buffer.from(vector.streamBase64, 'base64');
+      cases.push({ bytes: [...stream.subarray(0, 128)], total: String(stream.length),
+        text: vector.textBytes === null ? null : 'A'.repeat(vector.textBytes), consumed: vector.textBytes });
+    }
     for (const value of cases) {
       const hex = value.bytes.map((byte, index) => `${index === 0 ? '' : index % 16 === 0 ? '\n' : ' '}${byte.toString(16).padStart(2, '0')}`).join('');
       const total = value.total ?? String(value.bytes.length);

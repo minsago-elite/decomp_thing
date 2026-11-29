@@ -10,6 +10,7 @@ export const validationExportLimitations = [
   'This export contains the selected observation only, not a complete receipt or every case page.',
   'A compact full-corpus mismatch index may be included; unselected case details and full outputs are not included.',
   'Output previews are bounded prefixes; comparison flags describe the retained full-byte observations.',
+  'A withheld stream preview contains only size and truncation metadata. Its output bytes are omitted.',
   'Failure labels and completed-pair counts are producer reports, not inferred per-case outcomes.',
   'This export grants no acceptance, authentication, containment or equivalence qualification.',
 ] as const;
@@ -18,7 +19,7 @@ export const recordedValidationCopy = {
   savedSelectionInvalid: 'This saved validation selection is invalid. No validation read was made. Read validation evidence to select a current observation.',
   savedSelectionUnavailable: 'This exact saved validation selection could not be restored. No different observation was substituted. Read validation evidence to select a current observation.',
   exportPage: 'Download this validation page JSON', exportFailure: 'Download this failure diagnostic JSON',
-  exportScope: 'The download contains this selected observation only, including its snapshot commitments and bounded previews. Other pages, full output bytes and source files are not included. Saving it does not run validation.',
+  exportScope: 'The download contains this selected observation only, including its snapshot commitments and bounded previews. A withheld stream preview contains only size and truncation metadata. Its output bytes are omitted. Other pages, full output bytes and source files are not included. Saving it does not run validation.',
   exportUnavailable: 'This observation cannot be exported within the supported format and 192 KiB limit.',
   title: 'Recorded validation evidence', read: 'Read validation evidence', loading: 'Reading validation evidence…',
   scope: 'Select a recorded operation to inspect its retained validation receipt or enclosing failure diagnostic. Reads never execute cases or start a workflow.',

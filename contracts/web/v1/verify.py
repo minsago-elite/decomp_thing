@@ -7,7 +7,7 @@ requirements/oracle-generation.txt. This is not an HTTP or runtime conformance t
 
 from __future__ import annotations
 
-import codecs
+import base64
 import copy
 import json
 import re
@@ -54,8 +54,13 @@ def check_validation_preview(value: dict | None, byte_count: str | None) -> None
         raise ValueError("validation UTF-8 preview has an invalid consumed byte count")
     expected_text = expected_bytes = None
     try:
-        decoded = codecs.getincrementaldecoder("utf-8")("strict").decode(
-            bytes.fromhex("".join(tokens)), final=not value["truncated"])
+        raw = bytes.fromhex(value["hex"])
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeDecodeError as error:
+            if not value["truncated"] or error.reason != "unexpected end of data" or error.end != len(raw):
+                raise
+            decoded = raw[:error.start].decode("utf-8")
         expected_bytes = len(decoded.encode("utf-8"))
         def escape(character: str) -> str:
             special = {"\\": "\\\\", "\r": "\\r", "\n": "\\n\n", "\t": "\\t"}
@@ -898,6 +903,10 @@ def check_validation_display_controls(validate) -> int:
             if not valid:
                 raise ValueError("fabricated validation display metadata was accepted")
         checked += 1
+    for vector in load_json(ROOT / "truncated-preview-vectors.json"):
+        stream = base64.b64decode(vector["streamBase64"], validate=True)
+        consumed = vector["textBytes"]
+        cases.append((stream[:128], str(len(stream)), None if consumed is None else "A" * consumed, consumed))
     for octets, total, text, consumed in cases:
         document = copy.deepcopy(original)
         item = document["data"]["validationCases"]["items"][0]

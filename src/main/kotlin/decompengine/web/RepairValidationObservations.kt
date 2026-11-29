@@ -344,7 +344,16 @@ internal fun canonicalRecordedValidationPreview(bytes: ByteArray, totalBytes: Lo
         .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
     // A truncated UTF-8 suffix stays undecoded; malformed bytes are never replaced or dropped.
     val result = decoder.decode(input, output, totalBytes == count.toLong())
-    val textBytes = input.position().takeIf { result.isUnderflow }
+    // A JVM decoder may buffer ED A0 at end-of-input even though no continuation can
+    // complete it. Check the restricted second byte of a buffered UTF-8 sequence.
+    val validSuffix = input.remaining() < 2 || when (bytes[input.position()].toInt() and 255) {
+        0xe0 -> (bytes[input.position() + 1].toInt() and 255) in 0xa0..0xbf
+        0xed -> (bytes[input.position() + 1].toInt() and 255) in 0x80..0x9f
+        0xf0 -> (bytes[input.position() + 1].toInt() and 255) in 0x90..0xbf
+        0xf4 -> (bytes[input.position() + 1].toInt() and 255) in 0x80..0x8f
+        else -> true
+    }
+    val textBytes = input.position().takeIf { result.isUnderflow && validSuffix }
     val text = textBytes?.let {
         output.flip()
         val decoded = output.toString()

@@ -133,7 +133,8 @@ describe('withheld validation previews across client versions', () => {
     for (const bytes of recordedBytes) expect(view.container.textContent).not.toContain(bytes);
 
     const href = screen.getByRole('link', { name: 'Download this validation page JSON' }).getAttribute('href')!;
-    const saved = JSON.parse(decodeURIComponent(href.slice(href.indexOf(',') + 1))) as Pick<typeof declared, 'reportId' | 'summary' | 'validationCases'>;
+    const saved = JSON.parse(decodeURIComponent(href.slice(href.indexOf(',') + 1))) as Pick<typeof declared, 'reportId' | 'summary' | 'validationCases' | 'limitations'>;
+    expect(saved.limitations).toContain('A withheld stream preview contains only size and truncation metadata. Its output bytes are omitted.');
     expect(saved.validationCases).toEqual(cases); expect(saved.summary).toEqual(declared.summary); expect(saved.reportId).toBe(declared.reportId);
     const withheld = { totalBytes: '161', prefixBytes: 128, hex: '', text: null, textBytes: null, truncated: true, withheld: true };
     expect(saved.validationCases!.items.map(item => [item.originalStdoutPreview, item.rebuiltStdoutPreview?.withheld ?? false]))
