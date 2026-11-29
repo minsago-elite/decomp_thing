@@ -591,8 +591,8 @@ export async function checkForegroundPinRejection({ cdp, evaluate, ready, tab, p
     trace.targetExceptions = tab.exceptions.length - initialExceptions;
     const releaseTrace = () => { for (const remove of listeners) remove(); };
     // Disconnecting the observer prevents another click. A GET it already started can still settle during shutdown.
-    const requestSettled = trace.completed || trace.networkError !== null;
-    if (browserStopped.aborted || (trace.after && requestSettled)) releaseTrace();
+    trace.settledAtCleanup = trace.completed || trace.networkError !== null;
+    if (browserStopped.aborted || (trace.after && trace.settledAtCleanup)) releaseTrace();
     else browserStopped.addEventListener('abort', releaseTrace, { once: true });
   }
   assert.ok(trace.after, 'Could not confirm foreground pin observer cleanup');

@@ -111,6 +111,7 @@ test('the first eligible disabled-attribute mutation activates exactly once', as
   assert.equal(run.trace.activationSource, 'disabled-attribute-observer');
   assert.equal(run.trace.beforeClick.visible, true);
   assert.equal(run.trace.beforeClick.pinControl, 'enabled');
+  assert.equal(run.trace.settledAtCleanup, true);
   assert.equal(run.listenerCount(), 0);
 });
 
@@ -137,6 +138,7 @@ test('a confirmed observer disconnect preserves the pending GET after the reject
   run.finishPin();
   assert.equal(run.trace.status, 401);
   assert.equal(run.trace.completed, true);
+  assert.equal(run.trace.settledAtCleanup, false);
   run.stopBrowser();
   assert.equal(run.listenerCount(), 0);
 });
