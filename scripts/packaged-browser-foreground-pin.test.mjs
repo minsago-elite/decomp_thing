@@ -6,7 +6,7 @@ import { checkForegroundPinRejection } from './packaged-browser-history.mjs';
 const { JSDOM } = createRequire(new URL('../frontend/package.json', import.meta.url))('jsdom');
 
 function fixture(t, { hidden = true, disabled = true, enableWhileHidden = false, rejectForeground = false,
-  rejectCleanup = false } = {}) {
+  rejectCleanup = false, deferPinResponse = false } = {}) {
   const dom = new JSDOM('<section aria-label="Progress retention"><button>Read progress pin</button></section>',
     { runScripts: 'outside-only' });
   t.after(() => dom.window.close());
@@ -21,13 +21,16 @@ function fixture(t, { hidden = true, disabled = true, enableWhileHidden = false,
   const browserStopped = new AbortController();
   result.stopBrowser = () => browserStopped.abort();
   result.listenerCount = () => listeners.size;
-  button.onclick = () => {
-    result.clicks++;
-    const requestId = 'pin-read';
-    listeners.get('Network.requestWillBeSent')?.({ requestId, request: { method: 'GET', url: '/pin' } });
+  const requestId = 'pin-read';
+  result.finishPin = () => {
     listeners.get('Network.responseReceived')?.({ requestId, response: { status: 401 } });
     listeners.get('Network.loadingFinished')?.({ requestId });
     document.body.textContent = 'To access private work, open the sign-in link. Connect a local session to view this attempt.';
+  };
+  button.onclick = () => {
+    result.clicks++;
+    listeners.get('Network.requestWillBeSent')?.({ requestId, request: { method: 'GET', url: '/pin' } });
+    if (!deferPinResponse) result.finishPin();
   };
   const cdp = {
     on(method, listener) {
@@ -121,6 +124,19 @@ test('a cleanup evaluation deadline keeps a late foreground read traceable until
   assert.equal(run.trace.status, 401);
   assert.equal(run.trace.completed, true);
   assert.equal(run.listenerCount(), 4);
+  run.stopBrowser();
+  assert.equal(run.listenerCount(), 0);
+});
+
+test('a confirmed observer disconnect preserves the pending GET after the rejection assertion expires', async t => {
+  const run = fixture(t, { deferPinResponse: true });
+  await assert.rejects(run.run(), /server rejection clears shared attempt state/);
+  assert.ok(run.trace.after);
+  assert.equal(run.trace.pinGets, 1);
+  assert.equal(run.trace.completed, false);
+  run.finishPin();
+  assert.equal(run.trace.status, 401);
+  assert.equal(run.trace.completed, true);
   run.stopBrowser();
   assert.equal(run.listenerCount(), 0);
 });
