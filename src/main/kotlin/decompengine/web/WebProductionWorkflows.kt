@@ -187,7 +187,7 @@ internal class ReconstructWorkflowAdapter(
 
     override fun execute(context: DurableWebWorkflowContext): DurableWebWorkflowOutcome {
         if (agent && !allowTestOnlyExecution) return DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.REFUSED)
-        val meter = WorkflowExecutionMeter(context.reportsDirectory, toolCallsMetered = true)
+        val meter = WorkflowExecutionMeter(context.reportsDirectory, toolCallsMetered = agent)
         val (result, usage) = executor.run(context.attempt.limits, meter) {
             BestEffortProgressJournal(context.reportsDirectory, "reconstruction", sensitiveValues).use { journal ->
                 val progress = MeteredWorkflowProgress(journal, meter)

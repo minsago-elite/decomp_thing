@@ -1,5 +1,7 @@
 package decompengine.jobs
 
+import decompengine.agent.AgentToolEvent
+import decompengine.agent.AgentToolStatus
 import decompengine.testing.recoveryMatrixTempDirectory
 import decompengine.testing.RecoveryMatrixEvidence
 import decompengine.web.WorkflowExecutionMeter
@@ -33,7 +35,9 @@ class WorkflowUsageProvenanceTest {
                     WorkflowExecutionLimits(60_000u, 60_000u, 1024u, 10u))).attempt
                 val started = store.transition(job, created.runId, created.version, WorkflowTransition.Start).attempt
                 now = sampleTime
-                val sampled = WorkflowExecutionMeter(root, toolCallsMetered = true, clock = clock).usage(0)
+                val meter = WorkflowExecutionMeter(root, toolCallsMetered = true, clock = clock)
+                meter.invocation().observe(AgentToolEvent(0, "call", "test tool", AgentToolStatus.SUCCEEDED))
+                val sampled = meter.usage(0)
                 now = endTime
                 store.transition(job, started.runId, started.version,
                     WorkflowTransition.Finish(WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED, usage = sampled)).attempt
@@ -55,7 +59,7 @@ class WorkflowUsageProvenanceTest {
                 val api = webRun(reloaded)["usage"]!!.jsonObject
                 assertEquals("workflow-execution-meter", api["localMeasurement"]!!.jsonObject["source"]!!.jsonPrimitive.content)
                 assertEquals(setOf("source", "sampledAt", "fields"), api["localMeasurement"]!!.jsonObject.keys)
-                assertEquals("0", api["toolCalls"]!!.jsonPrimitive.content)
+                assertEquals("1", api["toolCalls"]!!.jsonPrimitive.content)
                 assertEquals("0", api["wallClockMs"]!!.jsonPrimitive.content)
                 assertEquals(JsonNull, api["inputTokens"])
                 assertEquals(JsonNull, api["outputTokens"])

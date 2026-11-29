@@ -35,6 +35,16 @@ async function seedAcceptedSources(directory, jobId, input) {
   return { acceptedRevision, acceptedSources };
 }
 
+function historyUsage(index, time) {
+  const usage = { inputTokens: '18446744073709551615', outputTokens: null, cachedInputTokens: null, toolCalls: '0', wallClockMs: '1000' };
+  if (index === 1) return null;
+  if (index !== 2 && index !== 3) return usage; // Legacy receipt without a local sample.
+  const sampledAt = time.slice(0, 19) + '.999999999Z';
+  const localMeasurement = { source: 'workflow-execution-meter', sampledAt, fields: ['wallClockMs'] };
+  if (index === 2) return { ...usage, inputTokens: null, cachedInputTokens: '0', toolCalls: null, wallClockMs: '0', localMeasurement };
+  return { ...usage, outputTokens: '9007199254740993', localMeasurement: { ...localMeasurement, fields: ['wallClockMs', 'toolCalls'] } };
+}
+
 /** Test-only persisted data, written before server ownership; never invokes a workflow. */
 export async function seedHistory(root, { includeAccepted = false } = {}) {
   await fs.mkdir(root, { mode: 0o700 }); // Refuse any existing root, including links.
@@ -65,7 +75,7 @@ export async function seedHistory(root, { includeAccepted = false } = {}) {
       previousRunId: index ? `run_fixture_${index - 1}` : null, inputRevisionId: null, harnessCapabilityId: null,
       limits: { wallClockMs: '60000', idleMs: '15000', maxOutputBytes: '1048576', maxToolCalls: '16' },
       terminalReason: { completed: 'COMPLETED', failed: 'FAILED', interrupted: 'PROCESS_INTERRUPTED' }[state],
-      usage: { inputTokens: '18446744073709551615', outputTokens: null, cachedInputTokens: null, toolCalls: '0', wallClockMs: '1000' },
+      usage: historyUsage(index, time),
       candidate: state === 'completed' ? { revisionId: `revision_fixture_${index}`, sourceSha256: acceptance?.sourceSha256 ?? 'e'.repeat(64) } : null,
       acceptedRevision: acceptance };
   });
@@ -98,9 +108,74 @@ export async function seedHistory(root, { includeAccepted = false } = {}) {
   return { jobId, directory, retained, count: attempts.length, reportPath, exploration, progressPath, progress, acceptedRevision, acceptedSources };
 }
 
+/** Read the installed, authenticated run endpoint and its rendered overview for the same persisted attempt. */
+async function checkTerminalUsage({ fixture, tab, cdp, evaluate, ready, browserOrigin, path }) {
+  const fields = { 'Input tokens': 'inputTokens', 'Output tokens': 'outputTokens', 'Cached input tokens': 'cachedInputTokens',
+    'Tool calls': 'toolCalls', 'Wall-clock usage': 'wallClockMs' };
+  const attempts = JSON.parse(fixture.retained['workflow-state.json']).attempts.slice(1, 5);
+  for (const attempt of attempts) {
+    const route = path + '/' + attempt.runId;
+    await cdp.call('Page.navigate', { url: browserOrigin + route }, tab.sessionId);
+    await ready(tab, `[...document.querySelectorAll('dl.job-facts code')].some(el => el.textContent === '${attempt.runId}')
+      && [...document.querySelectorAll('h2')].some(el => el.textContent === 'Reported usage')`, 'terminal usage for ' + attempt.runId);
+    const endpoint = '/nested/api/v1/jobs/' + fixture.jobId + '/runs/' + attempt.runId;
+    const observed = await evaluate(tab, `(async () => {
+      const response = await fetch('${endpoint}');
+      const run = (await response.json()).data;
+      const heading = [...document.querySelectorAll('h2')].find(el => el.textContent === 'Reported usage');
+      const limitHeading = [...document.querySelectorAll('h2')].find(el => el.textContent === 'Recorded limits');
+      const limitSource = limitHeading.nextElementSibling;
+      const limits = Object.fromEntries([...limitSource.nextElementSibling.querySelectorAll('dt')].map(dt => [dt.textContent, dt.nextElementSibling.textContent]));
+      const receipt = heading.nextElementSibling;
+      const details = receipt.nextElementSibling;
+      const rows = Object.fromEntries([...details.querySelectorAll('dt')].map(dt => {
+        const cell = dt.nextElementSibling;
+        return [dt.textContent, { value: cell.querySelector('span').textContent, source: cell.querySelector('small')?.textContent ?? null,
+          sampledAt: cell.querySelector('time')?.dateTime ?? null }];
+      }));
+      return { status: response.status, jobId: run.jobId, runId: run.runId, usage: run.usage, endedAt: run.endedAt,
+        limits, apiLimits: run.limits, limitsAt: limitSource.querySelector('time').dateTime, createdAt: run.createdAt,
+        recordedAt: receipt.querySelector('time').dateTime, details: details.textContent, rows };
+    })()`);
+    assert.equal(observed.status, 200);
+    assert.equal(observed.runId, attempt.runId);
+    assert.equal(observed.jobId, fixture.jobId);
+    assert.deepEqual(observed.usage, attempt.usage);
+    assert.equal(Date.parse(observed.endedAt), Date.parse(attempt.endedAt));
+    assert.equal(observed.recordedAt, observed.endedAt);
+    assert.deepEqual(observed.apiLimits, attempt.limits);
+    assert.equal(observed.limitsAt, observed.createdAt);
+    assert.equal(Date.parse(observed.limitsAt), Date.parse(attempt.createdAt));
+    assert.deepEqual(observed.limits, {
+      'Wall-clock limit': attempt.limits.wallClockMs + ' milliseconds', 'Idle limit': attempt.limits.idleMs + ' milliseconds',
+      'Output limit': attempt.limits.maxOutputBytes + ' bytes', 'Tool-call limit': attempt.limits.maxToolCalls + ' calls',
+    });
+    if (!attempt.usage) {
+      assert.equal(observed.details, 'Usage was not reported for this attempt.');
+      assert.deepEqual(observed.rows, {});
+      continue;
+    }
+    assert.deepEqual(Object.keys(observed.rows), Object.keys(fields));
+    for (const [label, field] of Object.entries(fields)) {
+      const { value, sampledAt, source } = observed.rows[label];
+      const count = attempt.usage[field];
+      assert.equal(value, count === null ? 'Not reported' : field === 'wallClockMs' ? count + ' milliseconds' : count);
+      if (attempt.usage.localMeasurement?.fields.includes(field)) {
+        assert.equal(sampledAt, attempt.usage.localMeasurement.sampledAt);
+        assert.equal(source, 'Measured locally by the workflow execution meter, sampled at ' + sampledAt.replace('T', ' ').replace('Z', ' UTC') + '.');
+      } else {
+        assert.equal(sampledAt, null);
+        if (field === 'wallClockMs' || field === 'toolCalls') assert.equal(source, 'Local measurement time not recorded for this attempt.');
+        else assert.equal(source, count === null ? null : 'Total from available agent usage receipts. Provider measurement time not reported.');
+      }
+    }
+  }
+}
+
 export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready, browserOrigin }) {
   const tab = await makeTarget();
   const path = `/nested/jobs/${fixture.jobId}/runs`;
+  await checkTerminalUsage({ fixture, tab, cdp, evaluate, ready, browserOrigin, path });
   const { runId, revisionId, sourceSha256 } = fixture.acceptedRevision;
   const evidencePath = `${path}/${runId}/evidence`;
   const sourcesPath = `${path}/${runId}/revisions/${revisionId}/sources/root`;
@@ -512,7 +587,7 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   assert.deepEqual(tab.exceptions, []);
   return { activityUi: { emptyCutoverSnapshotAndSseResume: true, emptyCutoverFixtureRestored: true, expiredCursorShowsGap: true, explicitGapRecovery: true, appendedObservationViaSseWithoutPolling: true, appendedFixtureRestored: true, pausedReceiptAgeAdvances: true, receiptAgeIsNotSourceAge: true, exactObservedUsage: true, explicitUsageUnitsAndProvenance: true, durationWithoutRounding: true, missingPricingBasis: true, backgroundSuspendsReads: true, offlineSuspendsReads: true, recoveryReconcilesSnapshot: true, recoveryPreservesRows: true, lastReceivedTime: true, categoryAndTaskFilters: true, filtersPreserveCursor: true, exactAttemptLinks: true, correlationReferences: true, narrowViewport: 320, firstPage: 200, continuationPage: 5, keyboardStart: true, focusPreserved: true, pauseStopsPolling: true, resumeWithoutDuplicates: true, navigationStopsPolling: true, privateTextWithheld: true, politeStatusOnly: true }, progressPolling: true, nativeEventSourceMatchesPolling: true, targetPollingQuery: true, cursorAliasPreservesPage: true, privateProseAbsentFromResponses: true, privatePathsAbsentFromResponses: true, presentationOmissionsCounted: true, progressBytesRestoredAfterControlledAppend: true, fixtureAttempts: 55, firstPage: 50, secondPage: 5, exactOrder: true, cursorReload: true, historyPageAndAttemptViewBackForward: true,
     acceptedEvidenceToSources: { jobId: fixture.jobId, runId, revisionId, sourceSha256, sourcesEndpoint, populatedDirectory: true },
-    earlierAttemptReload: true, previousInterruptedAttempt: true, exactUnsignedUsage: true,
+    earlierAttemptReload: true, previousInterruptedAttempt: true, exactUnsignedUsage: true, terminalUsageCases: ['absent', 'partial', 'large', 'legacy'],
     unacceptedCandidate: true, explorationSummary: true, explorationChart: { accessibleName: true, reportAndRunIdentityDescribed: true,
       measurementAndDenominatorTable: true, noProgramCoverageClaim: true, accessibilityTreeRole: true },
     nativeReportDownload: true, downloadedBytesMatch: true, reportBytesUnchanged: true, readPhaseRetainedBytesUnchanged: true,

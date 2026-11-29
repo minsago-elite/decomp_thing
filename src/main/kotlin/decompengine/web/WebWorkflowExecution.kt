@@ -37,7 +37,7 @@ internal class WorkflowExecutionMeter(
     private val nanoTime: () -> Long = System::nanoTime,
     private val clock: Clock = Clock.systemUTC(),
 ) {
-    private val toolCalls = AtomicLong()
+    private val toolCalls = AtomicLong(-1)
     private val inputTokens = AtomicLong(-1)
     private val outputTokens = AtomicLong(-1)
     private val cachedInputTokens = AtomicLong(-1)
@@ -45,7 +45,7 @@ internal class WorkflowExecutionMeter(
 
     fun activity() { lastActivity.set(nanoTime()) }
     fun lastActivityNanos(): Long = lastActivity.get()
-    fun toolCalls(): Long = toolCalls.get()
+    fun toolCalls(): Long = toolCalls.get().coerceAtLeast(0)
 
     /**
      * One agent invocation. Tool-call identities are unique only within an invocation, so each one
@@ -67,7 +67,7 @@ internal class WorkflowExecutionMeter(
         fun receipt(receipt: AgentExecutionReceipt) {
             activity()
             val usage = (receipt.outcome as? AgentExecutionOutcome.Returned)?.result?.usage ?: return
-            synchronized(this) { usage.toolCalls?.toLong()?.let { reported -> if (reported > counted) count(reported - counted) } }
+            synchronized(this) { usage.toolCalls?.toLong()?.let { reported -> count((reported - counted).coerceAtLeast(0)) } }
             fun add(target: AtomicLong, value: Long?) {
                 if (value == null) return
                 target.updateAndGet { current -> val base = maxOf(current, 0); if (Long.MAX_VALUE - base < value) Long.MAX_VALUE else base + value }
@@ -77,7 +77,10 @@ internal class WorkflowExecutionMeter(
 
         private fun count(calls: Long) {
             counted += calls
-            toolCalls.updateAndGet { if (Long.MAX_VALUE - it < calls) Long.MAX_VALUE else it + calls }
+            toolCalls.updateAndGet { previous ->
+                val observed = previous.coerceAtLeast(0)
+                if (Long.MAX_VALUE - observed < calls) Long.MAX_VALUE else observed + calls
+            }
         }
     }
 
@@ -116,14 +119,17 @@ internal class WorkflowExecutionMeter(
         } catch (_: WalkLimit) { null } catch (_: java.io.IOException) { null }
     }
 
-    fun usage(wallClockMillis: Long): WorkflowUsage = WorkflowUsage(
-        inputTokens = inputTokens.get().takeIf { it >= 0 }?.toULong(),
-        outputTokens = outputTokens.get().takeIf { it >= 0 }?.toULong(),
-        cachedInputTokens = cachedInputTokens.get().takeIf { it >= 0 }?.toULong(),
-        toolCalls = if (toolCallsMetered) toolCalls.get().toULong() else null,
-        wallClockMs = wallClockMillis.coerceAtLeast(0).toULong(),
-        localMeasurement = WorkflowLocalMeasurement(Instant.now(clock), if (toolCallsMetered) listOf("wallClockMs", "toolCalls") else listOf("wallClockMs")),
-    )
+    fun usage(wallClockMillis: Long): WorkflowUsage {
+        val observedCalls = toolCalls.get().takeIf { toolCallsMetered && it >= 0 }?.toULong()
+        return WorkflowUsage(
+            inputTokens = inputTokens.get().takeIf { it >= 0 }?.toULong(),
+            outputTokens = outputTokens.get().takeIf { it >= 0 }?.toULong(),
+            cachedInputTokens = cachedInputTokens.get().takeIf { it >= 0 }?.toULong(),
+            toolCalls = observedCalls,
+            wallClockMs = wallClockMillis.coerceAtLeast(0).toULong(),
+            localMeasurement = WorkflowLocalMeasurement(Instant.now(clock), if (observedCalls != null) listOf("wallClockMs", "toolCalls") else listOf("wallClockMs")),
+        )
+    }
 
     private class WalkLimit : RuntimeException(null, null, false, false)
 }

@@ -661,8 +661,7 @@
               "const": "workflow-execution-meter"
             },
             "sampledAt": {
-              "type": "string",
-              "format": "date-time"
+              "$ref": "#/definitions/instant"
             },
             "fields": {
               "type": "array",
@@ -686,7 +685,53 @@
         "toolCalls",
         "wallClockMs"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "toolCalls": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "localMeasurement": {
+                "properties": {
+                  "fields": {
+                    "items": {
+                      "const": "wallClockMs"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "wallClockMs": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "localMeasurement": {
+                "properties": {
+                  "fields": {
+                    "items": {
+                      "const": "toolCalls"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
     },
     "run": {
       "type": "object",

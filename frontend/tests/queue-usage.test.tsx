@@ -137,7 +137,7 @@ it('attributes usage counters to local meter or provider without inventing sampl
     }
     expect(view.container.querySelector(`time[datetime="${ended}"]`)).toBeTruthy();
     expect(source('provider').length).toBe(2);
-    for (const node of source('provider')) { expect(node.textContent).toBe('Reported by the provider; measurement time not reported.'); expect(node.querySelector('time')).toBeNull(); }
+    for (const node of source('provider')) { expect(node.textContent).toBe('Total from available agent usage receipts. Provider measurement time not reported.'); expect(node.querySelector('time')).toBeNull(); }
     view.unmount();
     // toolCalls not designated: only wall clock carries the local sample.
     ({ view, source } = await show({ ...base, toolCalls: null, localMeasurement: { source: 'workflow-execution-meter', sampledAt: sampled, fields: ['wallClockMs'] } }));

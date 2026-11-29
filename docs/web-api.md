@@ -1368,9 +1368,11 @@ cancellation, infrastructure failure and interruption.
 The terminal receipt supplies attempt usage and its recording time (`endedAt`).
 When the local execution meter takes its final sample, `usage.localMeasurement` identifies
 the source (`workflow-execution-meter`), the UTC sample time (`sampledAt`), and the
-`fields` measured at that time. Those fields are `wallClockMs` and, when metered, `toolCalls`.
-Older receipts can omit this object. The provider token counters have an unknown measurement
-time, and missing counter values display as "Not reported". Limits name the configuration persisted at
+`fields` measured at that time. The meter samples `wallClockMs` for every execution and includes `toolCalls`
+when agent tool events or an explicit receipt count are available. A reported zero is retained.
+Older receipts can omit this object. Each token counter sums the values available for that field
+in agent usage receipts. Provider measurement time is unknown. Missing counters display as
+"Not reported". Limits name the configuration persisted at
 `createdAt`. Live context-usage observations are coalesced for display only (one pending snapshot
 per 100 ms window) and never change the acknowledged cursor or persisted evidence.
 
