@@ -211,6 +211,7 @@ async function qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, bro
   await expectFocus(`document.querySelector('.retained-cases select')`, 'focus stays on the surviving filter');
   await traverse(1);
   await ready(tab, `${at(evidence, cases + '&explorationSource=1')} && document.querySelector('.retained-cases select').value === '1'`, 'Forward restores the source filter');
+  await expectFocus(`document.querySelector('.retained-cases select')`, 'Forward keeps focus on the surviving filter, in view');
   assert.equal(tab.requests.slice(firstRequest).filter(request => new URL(request.url).pathname.includes('/artifacts/')).length, artifactReads,
     'Paging, filtering, inspecting and their history read no more case bytes');
   await traverse(-3);
@@ -218,6 +219,8 @@ async function qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, bro
   await expectFocus(button('Read retained case details'), 'Back moves removed focus to Read retained case details, in view');
   await traverse(1);
   await ready(tab, `${at(evidence, cases)} && ${showing(pageText(20, 23, 1))}`, 'Forward reopens the case list');
+  // The read control was disabled for the re-read; it keeps focus once the restored list settles.
+  await expectFocus(button('Refresh retained case details'), 'Forward keeps focus on the case read control, in view');
   await cdp.call('Page.reload', {}, tab.sessionId);
   await ready(tab, `${at(evidence, cases)} && ${showing(pageText(20, 23, 1))}`, 'reload restores the case list');
 
@@ -233,12 +236,13 @@ async function qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, bro
   await traverse(-1);
   await ready(tab, `${at(attempt, '?activityCategory=plans')} && document.querySelector('.activity-filters select')?.value === 'plans'`, 'Back restores the Overview category');
   // A pathname traversal announces the route heading without scrolling over the browser's restored viewport.
-  await expectFocus(heading, 'Back focuses the Overview heading', false);
+  await expectFocus(heading, 'Back focuses the Overview heading, in view');
   await traverse(1);
   await ready(tab, `${at(evidence)} && document.querySelector('h1')?.textContent === 'Attempt evidence'`, 'Forward restores the Evidence tab');
-  await expectFocus(heading, 'Forward focuses the Evidence heading', false);
+  await expectFocus(heading, 'Forward focuses the Evidence heading, in view');
   await traverse(-1);
   await ready(tab, `${at(attempt, '?activityCategory=plans')} && document.querySelector('.activity-filters select')?.value === 'plans'`, 'Back again restores the category');
+  await expectFocus(heading, 'Back again focuses the Overview heading, in view');
   await cdp.call('Page.reload', {}, tab.sessionId);
   await ready(tab, `${at(attempt, '?activityCategory=plans')} && document.querySelector('.activity-filters select')?.value === 'plans'`, 'reload restores the category');
 
@@ -270,14 +274,17 @@ async function qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, bro
     const r = row.getBoundingClientRect(), v = viewport.getBoundingClientRect(); return r.top >= v.top - 1 && r.bottom <= v.bottom + 1; })()`;
   await traverse(-1);
   await ready(tab, `${at(logs, position(5))} && ${lines(1, 500)} && ${rowInView(5)}`, 'Back reopens the saved log line in view');
-  await expectFocus(heading, 'Back focuses the Build log heading', false);
+  await expectFocus(heading, 'Back focuses the Build log heading, in view');
   assert.equal(reads(logEndpoint), beforeBack + 1, 'Back reads only the saved log range');
   await traverse(-1);
   await ready(tab, `${at(logs, position(42))} && ${lines(32, 531)} && ${rowInView(42)}`, 'Back restores the earlier search result');
+  await expectFocus(heading, 'the Build log heading keeps focus through Back, in view');
   await traverse(-1);
   await ready(tab, `${at(logs, position(301))} && ${lines(291, 790)}`, 'Back restores the earlier range');
+  await expectFocus(heading, 'the Build log heading keeps focus through a second Back, in view');
   await traverse(1);
   await ready(tab, `${at(logs, position(42))} && ${lines(32, 531)}`, 'Forward restores the search result');
+  await expectFocus(heading, 'the Build log heading keeps focus through Forward, in view');
   // Load earlier lines is disabled at the start of the log; a Forward that disables it moves focus to the log lines.
   await evaluate(tab, `(${button('Load earlier lines')}).focus()`);
   await traverse(1);
@@ -286,17 +293,41 @@ async function qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, bro
   await cdp.call('Page.reload', {}, tab.sessionId);
   await ready(tab, `${at(logs, position(5))} && ${lines(1, 500)} && ${rowInView(5)}`, 'reload restores the saved log line');
 
+  // A saved Activity window and live activity swap the whole panel; focus follows into the restored panel.
+  const activity = `/nested/jobs/${fixture.jobId}/runs/run_fixture_3/activity`;
+  const link = text => `[...document.querySelectorAll('a')].find(a => a.textContent === ${JSON.stringify(text)})`;
+  await cdp.call('Page.navigate', { url: browserOrigin + activity }, tab.sessionId);
+  await ready(tab, `${at(activity)} && !!(${button('Follow activity')})`, 'live Activity tab');
+  await activate(button('Follow activity'));
+  await ready(tab, `!!(${link('Open this paused activity window')})`, 'a bounded activity page with its saved-window link');
+  await activate(link('Open this paused activity window'));
+  await ready(tab, `location.pathname === ${JSON.stringify(activity)} && /^\?after=[A-Za-z0-9_-]+&through=[A-Za-z0-9_-]+$/.test(location.search)
+    && !!(${link('Open live activity explicitly')})`, 'keyboard-opened saved activity window');
+  const window = await evaluate(tab, 'location.search');
+  await activate(link('Open live activity explicitly'));
+  await ready(tab, `${at(activity)} && !!(${button('Follow activity')})`, 'keyboard return to live activity');
+  await evaluate(tab, `(${button('Follow activity')}).focus()`);
+  await traverse(-1);
+  await ready(tab, `${at(activity, window)} && !!(${link('Open live activity explicitly')})`, 'Back restores the saved activity window');
+  await expectFocus(link('Open live activity explicitly'), 'Back moves removed focus into the saved window, in view');
+  await traverse(1);
+  await ready(tab, `${at(activity)} && !!(${button('Follow activity')})`, 'Forward restores live activity');
+  await expectFocus(button('Follow activity'), 'Forward moves removed focus into live activity, in view');
+
   const issued = tab.requests.slice(firstRequest);
   assert.ok(issued.every(request => ['GET', 'HEAD'].includes(request.method)), 'URL-state navigation only reads');
   assert.deepEqual(tab.exceptions, []);
   return { keyboardOnly: true, browserHistoryEntries: true, caseListPageFilterInspect: true, inspectReplaces: true,
     pagingFocusHeading: true, removedFocusToSurvivingControl: true, focusedControlInView: true, settledReadFocus: true,
     overviewCategoryBackForwardReload: true, logRangeAndSearchLineBackForwardReload: true, logLineInViewport: true,
-    searchTextNotInAddress: true, readOnly: true };
+    searchTextNotInAddress: true, savedAndLiveActivityFocus: true, focusCheckedAfterEveryTraversal: true, readOnly: true };
 }
 
 export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready, browserOrigin }) {
   const tab = await makeTarget();
+  // After a pathname Back or Forward the shell focuses the route heading; it must also be in view (#495).
+  const headingFocused = `(() => { const h = document.querySelector('main h1'); if (!h || document.activeElement !== h) return false;
+    const r = h.getBoundingClientRect(); return r.height > 0 && r.bottom > 0 && r.top < innerHeight; })()`;
   const path = `/nested/jobs/${fixture.jobId}/runs`;
   const { runId, revisionId, sourceSha256 } = fixture.acceptedRevision;
   const evidencePath = `${path}/${runId}/evidence`;
@@ -349,6 +380,7 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   const secondPage = Array.from({ length: 5 }, (_, i) => `reconstruct: run_fixture_${4 - i}`);
   await evaluate(tab, 'history.back()');
   await ready(tab, `location.pathname === '${path}' && location.search.startsWith('?cursor=') && (${rows}).length === 5`, 'Back restores the saved attempt-history page');
+  await ready(tab, headingFocused, 'Back focuses the attempt-history heading, in view');
   assert.deepEqual(await evaluate(tab, rows), secondPage);
   assert.equal(await evaluate(tab, `document.querySelector('a[aria-label="Result revision sources of revision revision_fixture_3 from attempt run_fixture_3"]')?.getAttribute('href')`),
     `${path}/run_fixture_3/revisions/revision_fixture_3/sources/root`);
@@ -356,9 +388,11 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   await ready(tab, `location.pathname === '${path}/run_fixture_3/evidence' && document.querySelector('h1')?.textContent === 'Attempt evidence' && document.body.innerText.includes('revision_fixture_3')`, 'earlier attempt evidence view from history');
   await evaluate(tab, 'history.back()');
   await ready(tab, `location.pathname === '${path}' && (${rows}).length === 5`, 'Back from evidence restores the saved attempt-history page');
+  await ready(tab, headingFocused, 'Back from evidence focuses the attempt-history heading, in view');
   assert.deepEqual(await evaluate(tab, rows), secondPage);
   await evaluate(tab, 'history.forward()');
   await ready(tab, `location.pathname === '${path}/run_fixture_3/evidence' && document.querySelector('h1')?.textContent === 'Attempt evidence'`, 'Forward restores the earlier attempt evidence view');
+  await ready(tab, headingFocused, 'Forward focuses the attempt evidence heading, in view');
   // Every attempt tab is a path segment, so Back, Forward and reload keep the tab and the exact attempt (#495).
   const attemptTab = (suffix, heading) => `location.pathname === '${path}/run_fixture_3${suffix}' && document.querySelector('h1')?.textContent === '${heading}'
     && document.querySelector('nav[aria-label="Attempt views"] a[aria-current="page"]')?.getAttribute('href') === '${path}/run_fixture_3${suffix}'`;
@@ -368,10 +402,13 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   }
   await evaluate(tab, 'history.back()');
   await ready(tab, attemptTab('/activity', 'Attempt activity'), 'Back restores the Activity tab');
+  await ready(tab, headingFocused, 'Back focuses the Activity tab heading, in view');
   await evaluate(tab, 'history.back()');
   await ready(tab, attemptTab('/evidence', 'Attempt evidence'), 'Back restores the Evidence tab');
+  await ready(tab, headingFocused, 'Back focuses the Evidence tab heading, in view');
   await evaluate(tab, 'history.forward()');
   await ready(tab, attemptTab('/activity', 'Attempt activity'), 'Forward restores the Activity tab');
+  await ready(tab, headingFocused, 'Forward focuses the Activity tab heading, in view');
   await cdp.call('Page.reload', {}, tab.sessionId);
   await ready(tab, `${attemptTab('/activity', 'Attempt activity')} && document.body.innerText.includes('revision_fixture_3')`, 'reloaded Activity tab');
   await evaluate(tab, `document.querySelector('nav[aria-label="Attempt views"] a[href="${path}/run_fixture_3"]').click()`);
@@ -696,6 +733,7 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   await ready(tab, `location.pathname === '${path}/run_fixture_3' && location.search === '?exploration=report'
     && document.body.innerText.includes('Report state: available. Authority: observations.')
     && [...document.querySelectorAll('button')].some(b => b.textContent === 'Refresh exploration evidence')`, 'Back restores the read exploration report');
+  await ready(tab, headingFocused, 'Back to the read report focuses the attempt heading, in view');
   assert.equal(explorationReads(), explorationReadsBeforeTab + 1);
   await evaluate(tab, `[...document.querySelectorAll('a')].find(a => a.textContent === 'Open previous attempt').click()`);
   await ready(tab, `document.body.innerText.includes('PROCESS_INTERRUPTED')`, 'previous interrupted attempt');

@@ -70,8 +70,9 @@ windows. The router-less embedding keeps both filters in component state.
 
 On the Build log route, a deliberately opened position is `log={sha256}` (the recording's SHA-256) with
 `logLine={n}` (a one-based line). Opening an earlier range saves its first line, and going to a whole-log search
-result saves that line; both push history. Going to the newest lines pushes an entry without a position, and
-following new lines replaces the entry without one. Loading later lines and scrolling do not add entries. The whole-log
+result saves that line; both push history. A position the address has no room for is refused before any lines are
+read, so the visible range, find and scroll stay as they were. Going to the newest lines pushes an entry without a
+position, and following new lines, including while the log is still missing, replaces the entry without one. Loading later lines and scrolling do not add entries. The whole-log
 search text and the in-page find never enter the address.
 
 Back, Forward and reload read that exact recording again from ten lines before the saved line and scroll to it.
@@ -79,15 +80,16 @@ Restoring clears the previous entry's lines first, so a failed read shows its er
 saved position again. A recording with other bytes is reported with both digests and none of its lines are shown in
 place of the saved position; an explicit control opens the newest lines of the current log and replaces the entry. A
 line the recording does not have, and an unavailable or oversized log, are reported explicitly. A malformed saved
-position is explained and the newest lines are shown.
+position, including a line beyond the server's nine-digit range, is explained and the newest lines are shown without a
+retry.
 
 ## Address length
 
 Every owner of attempt query state reads and writes at most 4,096 characters of query text. A query that carries none
 of an owner's keys is absent state for that owner, however long, and is never reported as an invalid selection. A
 saved selection in an over-long query is explained as too long to read, and nothing is read for it. A change that
-would take the query past the limit is refused in place: the address, the entry and the current panel stay as they
-were, with an explanation. This applies to the exploration, Activity window and category, build-log position,
+would take the query past the limit is refused in place: the address, the entry, the current panel and the
+control's shown value stay as they were, with an explanation, however many times it is tried. This applies to the exploration, Activity window and category, build-log position,
 artifact catalog and validation keys.
 
 ## Focus after Back and Forward
@@ -101,7 +103,8 @@ that lost focus in that render its focus back. Focus that the reader already mov
 on the page, is left alone. The check waits until the
 restored entry's own read settles. In the exploration case list, focus lands on the inspected case, the page control leading back to the
 entry just left, the source filter, or Read retained case details once the list closes. In the evidence panel it
-lands on Read exploration evidence. In the build log it lands on the log lines. Read and Refresh controls that a
+lands on Read exploration evidence. In the build log it lands on the log lines. Between a saved Activity window and
+live activity, which swap the whole panel, it lands on the restored panel's first available control. Read and Refresh controls that a
 browser blurred while they were disabled for their read get focus back once it settles.
 
 ## Attempt URL state summary
