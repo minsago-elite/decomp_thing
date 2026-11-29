@@ -152,11 +152,24 @@ internal class WebRequestDeadline(
     private var lastRenewal = started
     @Volatile var expired = false
         private set
+    private var generation = 0L
     private var future: ScheduledFuture<*>? = schedule(initialMs)
 
-    private fun schedule(delayMs: Long): ScheduledFuture<*>? = try {
-        scheduler.schedule({ expired = true; try { target.close() } catch (_: Exception) {} }, delayMs, TimeUnit.MILLISECONDS)
-    } catch (_: java.util.concurrent.RejectedExecutionException) { expired = true; null }
+    // A cancelled future may already be running and waiting for the monitor. Only the
+    // current generation may interrupt the owner. The callback must never perform blocking I/O.
+    private fun schedule(delayMs: Long): ScheduledFuture<*>? {
+        val ticket = ++generation
+        return try {
+            scheduler.schedule({
+                synchronized(this) {
+                    if (ticket == generation) {
+                        expired = true
+                        try { target.close() } catch (_: Exception) {}
+                    }
+                }
+            }, delayMs, TimeUnit.MILLISECONDS)
+        } catch (_: java.util.concurrent.RejectedExecutionException) { expired = true; null }
+    }
 
     /** Called after successful progress; renewals are coalesced to at most one per second. */
     fun renew() = synchronized(this) {
@@ -168,7 +181,13 @@ internal class WebRequestDeadline(
         future = schedule(minOf(idleMs, remaining))
     }
 
-    fun cancel() = synchronized(this) { future?.cancel(false); Unit }
+    fun cancel() {
+        synchronized(this) {
+            generation++
+            future?.cancel(false)
+            future = null
+        }
+    }
 
     companion object {
         // Identity-keyed per request: HttpExchange attributes are shared by every exchange of one HttpContext.

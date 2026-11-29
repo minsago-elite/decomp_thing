@@ -2,6 +2,8 @@ package decompengine.web
 
 import java.time.Instant
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
@@ -21,6 +23,30 @@ class WebStreamResourcesTest {
     private fun deny(code: String, operation: () -> Unit) = assertEquals(code, assertFailsWith<WebAccessDenied>(block = operation).code)
     private fun uninterruptible(latch: CountDownLatch) {
         while (latch.count > 0) try { latch.await() } catch (_: InterruptedException) { }
+    }
+
+    @Test fun `late timer deliveries after renewal and cancellation leave the worker alone`() {
+        val callbacks = mutableListOf<Runnable>()
+        val scheduler = object : ScheduledThreadPoolExecutor(1) {
+            override fun schedule(command: Runnable, delay: Long, unit: TimeUnit): ScheduledFuture<*> {
+                callbacks.add(command)
+                return super.schedule(command, 1, TimeUnit.DAYS)
+            }
+        }
+        try {
+            var now = 0L
+            var deliveries = 0
+            val deadline = WebRequestDeadline(scheduler, AutoCloseable { deliveries++ }, 1_000, nanoTime = { now })
+            now = TimeUnit.SECONDS.toNanos(2)
+            deadline.renew()
+            assertEquals(2, callbacks.size)
+            callbacks.first().run()
+            assertFalse(deadline.expired)
+            deadline.cancel()
+            callbacks.last().run()
+            assertFalse(deadline.expired)
+            assertEquals(0, deliveries)
+        } finally { scheduler.shutdownNow() }
     }
 
     @Test fun `global and session admission limits leave rejected connections with the caller`() {

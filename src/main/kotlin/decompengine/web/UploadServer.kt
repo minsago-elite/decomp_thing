@@ -383,8 +383,7 @@ class UploadServer(
     val browserOrigin: String = devFrontendOrigin ?: webOrigin(host, serverPort)
 
     /** In-module coordination for deterministic bounded-admission tests; not part of the HTTP API. */
-    internal fun requestPoolSaturatedForTest(): Boolean =
-        requestExecutor.activeCount == requestExecutor.maximumPoolSize && requestExecutor.queue.remainingCapacity() == 0
+    internal fun submitRequestWorkForTest(work: Runnable) = requestExecutor.execute(work)
 
     /** The CLI calls this explicitly; no HTTP route can issue a local link. */
     fun issueBrowserBootstrap(): WebBootstrapToken {
@@ -455,21 +454,32 @@ class UploadServer(
         // Only accepted requests transfer from the interrupting header watchdog to the exchange deadline.
         // Both early refusals above retain the watchdog until the entire JDK connection task has unwound;
         // exchange.close() alone cannot abort a response close already blocked draining unread input.
-        currentHeaderDeadline.get()?.enterHandler()
+        if (!checkNotNull(currentHeaderDeadline.get()).enterHandler()) {
+            exchange.close()
+            return
+        }
         val upload = exchange.requestMethod == "POST" &&
             headers.getFirst("Content-Type")?.startsWith("multipart/form-data", true) == true
-        val finished = java.util.concurrent.atomic.AtomicBoolean(false)
-        // A slow or vanished client cannot keep a worker, a staged upload or a read descriptor past this point.
-        // Streaming downloads renew it while they make progress, up to the deadline's absolute lifetime.
-        // This schedules exchange closure, not worker interruption. An ordinary refusal already
-        // draining an incomplete body can retain its worker/socket beyond this deadline (open #589).
+        val worker = Thread.currentThread()
+        // JDK socket-channel reads and writes (including close-time body draining) unblock on
+        // interruption. The timer never performs I/O, and cancel() retires it before worker reuse.
         val deadline = WebRequestDeadline(requestDeadlines, AutoCloseable {
-            if (!finished.get()) { capacity.requestDeadlineClosures.incrementAndGet(); exchange.close() }
+            capacity.requestDeadlineClosures.incrementAndGet()
+            worker.interrupt()
         }, if (upload) limits.uploadDeadlineMs else limits.requestDeadlineMs)
-        if (deadline.expired) { exchange.close(); return }
         // Exchange attributes live in the shared HttpContext; keep the deadline keyed by this exchange instead.
         WebRequestDeadline.register(exchange, deadline)
-        try { route(exchange) } finally { finished.set(true); WebRequestDeadline.release(exchange); deadline.cancel() }
+        try {
+            if (!deadline.expired) route(exchange)
+        } finally {
+            deadline.cancel()
+            WebRequestDeadline.release(exchange)
+            if (deadline.expired) {
+                // A handler may have consumed the interrupt. Keep final socket cleanup interruptible.
+                worker.interrupt()
+                exchange.close()
+            }
+        }
     }
 
     /** Overload transitions are logged at most once a minute, with counts only. */
@@ -497,7 +507,11 @@ class UploadServer(
      */
     private inner class HeaderDeadlineTask(private val task: Runnable) : Runnable, WebHandlerEntry {
         private var state = HEADERS
-        override fun enterHandler() { synchronized(this) { if (state == HEADERS) state = HANDLER } }
+        override fun enterHandler(): Boolean = synchronized(this) {
+            if (state != HEADERS) return false
+            state = HANDLER
+            true
+        }
         override fun run() {
             val worker = Thread.currentThread()
             val watchdog = try {
@@ -1342,7 +1356,7 @@ class UploadServer(
 private const val MAX_UPLOAD_BYTES = 32L * 1024 * 1024
 private const val OVERLOAD_RESPONDER_THREAD = "decomp-web-overload"
 
-private fun interface WebHandlerEntry { fun enterHandler() }
+private fun interface WebHandlerEntry { fun enterHandler(): Boolean }
 private val currentHeaderDeadline = ThreadLocal<WebHandlerEntry?>()
 
 private fun encodeJob(job: Job): String = Json.encodeToString(JsonElement.serializer(), legacyJobPresentation(job))
