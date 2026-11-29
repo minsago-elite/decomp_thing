@@ -7570,8 +7570,9 @@ internal fun readBudgetedStableRegularFile(
     cancellationCheck: () -> Unit,
     admitSize: (Long) -> Unit,
     chargeBytes: (Int) -> Unit,
+    requireSingleLink: Boolean = false,
 ): StableRegularFile = readStableRegularFileInternal(
-    root, relative, maximumBytes, null, null, cancellationCheck, false,
+    root, relative, maximumBytes, null, null, cancellationCheck, false, requireSingleLink,
 ) { descriptorPath, size ->
     admitSize(size.toLong())
     cancellationCheck()
@@ -7601,6 +7602,7 @@ private fun readStableRegularFileInternal(
     afterRead: (() -> Unit)?,
     cancellationCheck: () -> Unit,
     allowFinalDirectoryLinkCountChange: Boolean,
+    requireSingleLink: Boolean = false,
     admittedRead: ((Path, Int) -> ByteArray)? = null,
 ): StableRegularFile {
     cancellationCheck()
@@ -7654,6 +7656,9 @@ private fun readStableRegularFileInternal(
             ?: initiallyAbsent()
         if (!authorized.identity.isRegularFile || authorized.identity.isSymbolicLink) {
             throw StableFileUnavailableException("stable file-read target is not a regular non-symbolic-link file: $relative")
+        }
+        if (requireSingleLink && authorized.identity.linkCount != 1) {
+            throw StableFileUnavailableException("stable file-read target has multiple names: $relative")
         }
         afterAuthorization?.invoke()
         readable = LinuxFilesystemSyscalls.openReadableFrom(authorized)

@@ -30,12 +30,12 @@ import kotlinx.serialization.json.intOrNull
 /**
  * One allowance for every capture an acceptance attestation makes: the graph and its recovery
  * binding, each installed source and its retained blob, the validation receipt body, and the final
- * recapture of the sources, graph and binding. Defaults cover the largest source tree a repair
+ * recapture of the sources, graph, binding and receipt. Defaults cover the largest source tree a repair
  * attempt may copy, three times, plus its canonical evidence twice.
  */
 internal data class RepairAcceptanceReadLimits(
-    val maximumBytes: Long = 3 * MAXIMUM_ATTESTED_SOURCE_BYTES + 5 * MAXIMUM_ATTESTED_EVIDENCE_BYTES,
-    val maximumEntries: Int = 3 * MAXIMUM_ATTESTED_SOURCE_ENTRIES + 5,
+    val maximumBytes: Long = 3 * MAXIMUM_ATTESTED_SOURCE_BYTES + 6 * MAXIMUM_ATTESTED_EVIDENCE_BYTES,
+    val maximumEntries: Int = 3 * MAXIMUM_ATTESTED_SOURCE_ENTRIES + 6,
 ) {
     init { require(maximumBytes >= 0 && maximumEntries >= 0) }
 }
@@ -58,7 +58,8 @@ internal class RepairAcceptanceReadBudget(
     var entries = 0; private set
 
     /** Pinned, nofollow descriptor read of exactly one regular file; no directory is listed or created. */
-    fun read(root: Path, relative: String, maximumFileBytes: Long): decompengine.repair.StableRegularFile {
+    fun read(root: Path, relative: String, maximumFileBytes: Long,
+        requireSingleLink: Boolean = false): decompengine.repair.StableRegularFile {
         checkpoint()
         require(entries < limits.maximumEntries) { "repair acceptance entry budget exhausted" }
         reserveEntry()
@@ -67,16 +68,17 @@ internal class RepairAcceptanceReadBudget(
             require(size <= limits.maximumBytes - admittedBytes) { "repair acceptance byte budget exhausted" }
             admittedBytes += size
             reserve(size)
-        }, { _ -> })
+        }, { _ -> }, requireSingleLink)
     }
 
-    fun capture(root: Path, relative: String, maximumFileBytes: Long): Pair<ByteArray, RepairAcceptanceCapture> {
-        val file = read(root, relative, maximumFileBytes)
+    fun capture(root: Path, relative: String, maximumFileBytes: Long,
+        requireSingleLink: Boolean = false): Pair<ByteArray, RepairAcceptanceCapture> {
+        val file = read(root, relative, maximumFileBytes, requireSingleLink)
         return file.bytes to RepairAcceptanceCapture(relative, file.bytes.size.toLong(), file.sha256, file.identity, checkNotNull(file.times))
     }
 
-    fun same(root: Path, first: RepairAcceptanceCapture): Boolean =
-        capture(root, first.relativePath, first.bytes).second == first
+    fun same(root: Path, first: RepairAcceptanceCapture, requireSingleLink: Boolean = false): Boolean =
+        capture(root, first.relativePath, first.bytes, requireSingleLink).second == first
 }
 
 /**
@@ -91,7 +93,7 @@ internal class RepairAcceptanceReadBudget(
  * runtime/sandbox/quota records, and agreement with the run's expected-observations digest. Only an
  * accepted, release-mode head validated under strict containment is published.
  *
- * At the publication boundary the installed sources, graph and recovery binding are captured again
+ * At the publication boundary the installed sources, graph, recovery binding and receipt are captured again
  * and compared by device/inode, size, nanosecond change/modification times and digest.
  * Metadata detects observable replacement. The accepted identity is the content digest, so
  * an indistinguishable replacement with identical bytes satisfies the commitment. Each read
@@ -156,17 +158,18 @@ private fun attestRepairAcceptance(
     }
 
     val primary = requireNotNull(facts.observation).primary
-    val receipt = budget.read(project, primary.path, primary.bytes)
-    if (receipt.bytes.size.toLong() != primary.bytes || receipt.sha256 != binding.receiptSha256) return null
+    val (receipt, capture) = budget.capture(project, primary.path, primary.bytes, requireSingleLink = true)
+    if (capture.bytes != primary.bytes || capture.sha256 != binding.receiptSha256) return null
     // Publish only a receipt whose committed bytes can be downloaded through its public ID.
-    if (WebValidationReceiptProjection.project(receipt.bytes) == null) return null
-    if (!releaseReceiptMatches(receipt.bytes, binding, facts)) return null
-    if (!everyCaseMatched(receipt.bytes, facts)) return null
+    if (WebValidationReceiptProjection.project(receipt) == null) return null
+    if (!releaseReceiptMatches(receipt, binding, facts)) return null
+    if (!everyCaseMatched(receipt, facts)) return null
 
     // Recheck the captured files while the service excludes production writers.
     context.checkpoint()
     if (!installed.all { budget.same(project, it) } || !budget.same(project, graph) || !budget.same(project, recovery)) return null
     context.checkpoint()
+    if (!budget.same(project, capture, requireSingleLink = true)) return null
     return webRepairAcceptanceReference(binding)
 }
 

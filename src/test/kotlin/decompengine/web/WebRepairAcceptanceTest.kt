@@ -38,6 +38,7 @@ import decompengine.repair.RevisionRepairMetadata
 import decompengine.repair.open
 import decompengine.repair.repairCandidateSourceSha256
 import decompengine.repair.repairValidationPublishedTextArtifact
+import decompengine.repair.repairValidationReceiptPath
 import decompengine.testing.RecoveryMatrixEvidence
 import decompengine.testing.recoveryMatrixTempDirectory as createTempDirectory
 import decompengine.validation.ProcessInput
@@ -287,10 +288,9 @@ class WebRepairAcceptanceTest {
         assertEquals(binding.receiptSha256, reference.artifactSha256)
         val graph = "reports/repair-revisions/graph.json"
         val recovery = "reports/repair-revisions/recovery-binding.json"
-        // First captures, then the publication-boundary recapture of the sources, graph and binding.
+        val receipt = repairValidationReceiptPath(binding.invocationId, binding.receiptSha256)
         val evidence = listOf(graph, recovery, "code.c", "reports/repair-revisions/blobs/${sha256(ReleaseAcceptanceFixture.REPAIRED)}",
-            "reports/repair-revisions/validation-receipts/${binding.invocationId}_${binding.receiptSha256}.json",
-            "code.c", graph, recovery)
+            receipt, "code.c", graph, recovery, receipt)
         assertEquals(evidence.size, captures)
         assertEquals(evidence.size, entries)
         assertEquals(evidence.sumOf { Files.size(f.project.resolve(it)) }, reserved)
@@ -402,6 +402,12 @@ class WebRepairAcceptanceTest {
         val binding = assertNotNull(f.attempt.repairBinding)
         val receipt = f.project.resolve("reports/repair-revisions/validation-receipts/${binding.invocationId}_${binding.receiptSha256}.json")
         val original = receipt.readBytes()
+        // Refuse the multiply linked inode before admitting its bytes, even on the first capture.
+        val secondName = Files.createLink(root.resolve("receipt-alias"), receipt)
+        var captures = 0
+        assertNull(verifyRepairAcceptance(f.context(reserve = { captures++ })))
+        assertEquals(4, captures, "only graph, recovery binding, installed source and blob may be admitted")
+        Files.delete(secondName)
         // Same size and still a well-formed receipt: only the binding's receipt digest can refuse it.
         val parsed = Json.parseToJsonElement(original.toString(Charsets.UTF_8)).jsonObject
         assertContentEquals(original, OracleJson.canonicalBytes(parsed))
@@ -484,6 +490,11 @@ class WebRepairAcceptanceTest {
             }, "replacement during capture $capture")
             assertNotNull(verifyRepairAcceptance(f.context()), "the replaced but identical tree no longer verifies afresh")
         }
+        // Give the receipt another name after its first capture, while recapturing the source.
+        val secondName = root.resolve("second-name")
+        assertNull(duringLaterCapture(6) { Files.createLink(secondName, f.receipt) })
+        Files.delete(secondName)
+        assertNotNull(verifyRepairAcceptance(f.context()))
         // A replaced graph with the same bytes is refused by the same continuity check.
         val graph = f.project.resolve("reports/repair-revisions/graph.json")
         assertNull(duringLaterCapture(5) {
@@ -613,7 +624,7 @@ class WebRepairAcceptanceTest {
         val reportsBefore = tree(f.reports)
         val bytes = listOf(0L, 1L, Files.size(f.project.resolve("reports/repair-revisions/graph.json")))
         for (limit in bytes) assertNull(verifyRepairAcceptance(f.context(), RepairAcceptanceReadLimits(limit, 100)))
-        for (entries in 0..7) assertNull(verifyRepairAcceptance(f.context(), RepairAcceptanceReadLimits(maximumEntries = entries)))
+        for (entries in 0..8) assertNull(verifyRepairAcceptance(f.context(), RepairAcceptanceReadLimits(maximumEntries = entries)))
         // Interrupt at every checkpoint the verifier reaches: it never returns a reference.
         var total = 0
         assertNotNull(verifyRepairAcceptance(f.context(checkpoint = { total++ })))

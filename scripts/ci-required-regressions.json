@@ -27,6 +27,6 @@
     "decompengine.web.WebSessionRealRoutesTest": 2,
     "decompengine.web.WebStreamHandshakeTest": 4,
     "decompengine.web.WebStreamLifecycleHttpTest": 2,
-    "decompengine.web.WebValidationReceiptHttpTest": 9
+    "decompengine.web.WebValidationReceiptHttpTest": 10
   }
 }

@@ -145,6 +145,26 @@ class WebValidationReceiptHttpTest {
         }
     }
 
+    @Test fun `startup leaves a multiply linked receipt unpublished across restart`() {
+        val pending = ReleaseAcceptanceFixture.completedRepairFixture(jobs, upload, WebHarnessReadinessProjector.agentHarnessCapabilityId())
+        val binding = assertNotNull(pending.repairBinding)
+        val primary = root.resolve(job).resolve("reports/runs/${pending.runId}/source-tree")
+            .resolve(repairValidationReceiptPath(binding.invocationId, binding.receiptSha256))
+        Files.createLink(root.resolve("second-name"), primary)
+        repeat(2) {
+            withBrowser { browser ->
+                val run = browser.get("/w/api/v1/jobs/$job/runs/${pending.runId}").ok()
+                assertEquals("not-evaluated", run.getValue("acceptance").jsonPrimitive.content)
+                browser.assertArtifactError("${artifacts(job)}/${webValidationReceiptArtifactId(binding)}", 404, "NOT_FOUND")
+            }
+            WorkflowAttemptStore.open(root).use { owner ->
+                val snapshot = (owner.inspect(job) as WorkflowJobInspection.Available).snapshot
+                assertNull(snapshot.acceptedRevision)
+                assertNull(assertNotNull(snapshot.latestRun).acceptedRevision)
+            }
+        }
+    }
+
     @Test fun `startup publishes and serves the receipt at the catalog token limit after restart`() {
         val pending = pendingWithReceiptTokens(250_000)
         assertTrue(pending.publicationPending)
