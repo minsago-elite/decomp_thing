@@ -1,5 +1,6 @@
 package decompengine.builtin
 
+import decompengine.testing.ChildJvm
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -31,8 +32,7 @@ object BuiltinJournalLockProbe {
             Path.of(requireNotNull(it.protectionDomain.codeSource).location.toURI()).toString()
         }
         val output = Files.createTempFile(scratch, "journal-lock-probe-", ".out")
-        val process = ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-            "-cp", classPath, BuiltinJournalLockProbe::class.java.name, path.toString())
+        val process = ProcessBuilder(ChildJvm.command("-cp", classPath, BuiltinJournalLockProbe::class.java.name, path.toString()))
             .redirectErrorStream(true).redirectOutput(output.toFile()).redirectInput(ProcessBuilder.Redirect.from(java.io.File("/dev/null")))
             .start()
         var primary: Throwable? = null
