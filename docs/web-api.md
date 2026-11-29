@@ -1963,6 +1963,9 @@ It interrupts two partial responses, checks the server's open file descriptors, 
 activates the retained attempt’s download link in Chrome. The driver hashes the saved file
 in chunks and compares its length and SHA-256 with the fixture before server startup.
 The resulting report records both hashes, the suggested filename and URL/history preservation.
+Two local runs with Chrome 149.0.7827.55 each saved the same 134,217,866 bytes and
+released all six observed archive descriptors after the clients disconnected.
+[Retained measurements and package identity](evidence/web-large-artifact-download-20261129.json).
 Physical D0 throughput is a separate qualification.
 
 ## SPA workflow launch form
