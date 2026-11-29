@@ -223,6 +223,64 @@ class WebAdmissionBoundsTest {
     }
 
     @Test
+    fun `expiry during a successful session audit preserves the durable record and releases its worker`() {
+        val root = Files.createDirectory(directory.resolve("jobs"))
+        val server = UploadServer("127.0.0.1", 0, root, uiMode = WebUiMode.SPA, basePath = "/w/",
+            admissionLimits = WebAdmissionLimits(workerThreads = 1, headerDeadlineMs = 60_000, requestDeadlineMs = 30_000))
+        val channel = java.util.concurrent.atomic.AtomicReference<java.nio.channels.FileChannel>()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val append: (java.nio.channels.FileChannel, java.nio.ByteBuffer) -> Unit = { file, bytes ->
+            channel.set(file)
+            entered.countDown()
+            check(release.await(15, TimeUnit.SECONDS))
+            while (bytes.hasRemaining()) file.write(bytes)
+        }
+        WebAuditLog::class.java.getDeclaredField("append").apply { isAccessible = true }.set(server.audit, append)
+        val timers = UploadServer::class.java.getDeclaredField("requestDeadlines").apply { isAccessible = true }
+            .get(server) as java.util.concurrent.ScheduledThreadPoolExecutor
+        val caller = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            server.start()
+            val port = server.serverPort
+            val token = server.issueBrowserBootstrap().token
+            val login = caller.submit<Raw> {
+                send(port, "POST /w/api/v1/session HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://127.0.0.1:$port\r\n" +
+                    "Content-Type: application/json\r\nContent-Length: ${token.length + 12}\r\nConnection: close\r\n\r\n" +
+                    "{\"token\":\"$token\"}", 15_000)
+            }
+            assertTrue(entered.await(10, TimeUnit.SECONDS))
+            assertTrue(channel.get().isOpen)
+            // Deliver the actual pending request timer on its scheduler while the channel is open.
+            // The only other timer belongs to header parsing and has the later 60-second deadline.
+            val expiry = checkNotNull(timers.queue.peek())
+            assertTrue(timers.queue.remove(expiry))
+            timers.submit(expiry).get(5, TimeUnit.SECONDS)
+            release.countDown()
+            val response = login.get(10, TimeUnit.SECONDS)
+            assertEquals(200, response.status)
+            awaitIdle(server)
+            assertFalse(channel.get().isOpen)
+            assertEquals(1L, server.capacity.requestDeadlineClosures.get())
+            val page = WebAuditLog(root).read()
+            assertTrue(page.complete)
+            assertEquals(0L, page.unrecordedEntries)
+            val entry = page.entries.single()
+            assertEquals(WebAuditAction.SESSION_START, entry.action)
+            assertEquals(WebAuditOutcome.ACCEPTED, entry.outcome)
+            assertEquals(response.headers.getValue("x-request-id"), entry.requestId)
+            val cookie = response.headers.getValue("set-cookie").substringBefore(';')
+            assertEquals(200, get(port, path = "/w/api/v1/capacity", headers = "Cookie: $cookie\r\n").status)
+            awaitIdle(server)
+            assertEquals(0, openDescriptorsUnder(root.resolve(".web-audit")))
+        } finally {
+            release.countDown()
+            caller.shutdownNow()
+            server.stop()
+        }
+    }
+
+    @Test
     fun `ordinary handler expiry releases its resource and the worker serves the next request`() {
         val interrupted = CountDownLatch(1)
         val release = CountDownLatch(1)

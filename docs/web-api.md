@@ -535,7 +535,9 @@ A request that finds every worker and queue slot taken is answered immediately w
 request deadline; it is retry guidance, not a guarantee that a worker or capacity will be available then. If the responder
 pool is also busy, the connection is closed without a response; clients should treat a reset connection like `SERVER_BUSY`.
 An expired request closes its exchange as the handler unwinds. The deadline scheduler only signals the owner,
-so cleanup on one request leaves other timers free to run. An artifact download can renew on progress within
+so cleanup on one request leaves other timers free to run. If the deadline expires during the durable audit
+append, the server delivers the interrupt after the write, fsync and channel close. The append continues
+to occupy its request worker until it finishes. An artifact download can renew on progress within
 its one-hour absolute lifetime. Event streams transfer ownership to the separately bounded stream executor.
 
 `GET`/`HEAD /api/v1/capacity` (session, no query) returns `capacity`: the limits above, sampled worker/queue/responder/

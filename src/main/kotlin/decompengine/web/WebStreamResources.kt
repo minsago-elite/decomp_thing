@@ -152,6 +152,8 @@ internal class WebRequestDeadline(
     private var lastRenewal = started
     @Volatile var expired = false
         private set
+    private var auditAppend = false
+    private var pendingInterrupt = false
     private var generation = 0L
     private var future: ScheduledFuture<*>? = schedule(initialMs)
 
@@ -164,11 +166,27 @@ internal class WebRequestDeadline(
                 synchronized(this) {
                     if (ticket == generation) {
                         expired = true
-                        try { target.close() } catch (_: Exception) {}
+                        if (auditAppend) pendingInterrupt = true else deliverExpiry()
                     }
                 }
             }, delayMs, TimeUnit.MILLISECONDS)
         } catch (_: java.util.concurrent.RejectedExecutionException) { expired = true; null }
+    }
+
+    private fun deliverExpiry() {
+        try { target.close() } catch (_: Exception) {}
+    }
+
+    // On return, any already-started delivery has finished. WebAuditLog can drain its flag
+    // before opening a channel. Expiry still advances on time while the transaction owns it.
+    @Synchronized fun beginAuditAppend() { auditAppend = true }
+
+    @Synchronized fun endAuditAppend() {
+        auditAppend = false
+        if (pendingInterrupt) {
+            pendingInterrupt = false
+            deliverExpiry()
+        }
     }
 
     /** Called after successful progress; renewals are coalesced to at most one per second. */
@@ -184,6 +202,7 @@ internal class WebRequestDeadline(
     fun cancel() {
         synchronized(this) {
             generation++
+            pendingInterrupt = false
             future?.cancel(false)
             future = null
         }
