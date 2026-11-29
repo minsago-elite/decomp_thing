@@ -192,11 +192,15 @@ it.each(['before', 'after'] as const)('keeps the duplicate entry when the newest
     expect(signal?.aborted).toBe(false);
     begin();
     navigation.currentEntry = { key: 'restored' };
-    if (timing === 'before') await act(() => { finish(); });
+    const settleTail = () => act(async () => {
+      finish();
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+    if (timing === 'before') await settleTail();
     navigation.dispatchEvent(new Event('navigatesuccess'));
     if (timing === 'after') {
       expect(signal?.aborted).toBe(true);
-      await act(() => { finish(); });
+      await settleTail();
     }
     expect(push).not.toHaveBeenCalled();
     expect(location.pathname + location.search).toBe(at(42));
