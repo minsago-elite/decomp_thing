@@ -1092,6 +1092,10 @@
       "valid": true
     },
     {
+      "file": "fixtures/artifacts-ordinary-revision.json",
+      "valid": true
+    },
+    {
       "file": "fixtures/artifacts-revision.json",
       "valid": true
     },

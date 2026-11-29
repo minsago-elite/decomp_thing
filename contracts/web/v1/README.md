@@ -49,6 +49,11 @@ commitments do not confer workflow acceptance. Unsupported payload fields need
 explicit omission accounting, separate from event-retention gaps. See
 [`docs/web-progress-adapter.md`](../../../docs/web-progress-adapter.md).
 
+The artifact catalog advertises `validation-receipt` only when at least one selected attempt
+has an eligible repair binding. The `artifacts-run`, `artifacts-job-partial` and
+`artifacts-ordinary-revision` fixtures retain the ordinary v1 family lists. The
+`artifacts-revision` fixture includes a bound repair receipt.
+
 The `event-observation-public-metadata` and `event-observation-plan-metadata` fixtures
 capture the public producer output after raw labels, prose, paths and plan entries are omitted.
 The retained-record input examples that contain those fields are declared invalid as public

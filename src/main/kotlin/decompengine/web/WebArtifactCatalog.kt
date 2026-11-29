@@ -174,7 +174,10 @@ internal class WebArtifactCatalog(
         if (filter.revisionId != null && selected.single().candidate?.revisionId != filter.revisionId) {
             throw WebAccessDenied(404, "REVISION_NOT_FOUND", "The requested revision is not registered for this attempt.")
         }
-        val families = WebArtifactFamily.entries.filter { filter.revisionId == null || it.revisionBound }
+        val receiptEligible = selected.any { webReceiptBinding(jobId, it) != null }
+        val families = WebArtifactFamily.entries.filter {
+            (filter.revisionId == null || it.revisionBound) && (it != WebArtifactFamily.RECEIPT || receiptEligible)
+        }
         val candidates = selected.flatMap { attempt -> families.map { attempt to it } }
         // Changes to the attempt set or a candidate revision expire continuations explicitly.
         val version = WebExplorationArtifact.sha256(("artifact-catalog-v1\u0000" + selected.joinToString("\u0000") {

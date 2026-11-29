@@ -1898,7 +1898,9 @@ the catalog also serves the primary validation receipt. The server derives its p
 attempt's source tree from the recorded validation invocation and receipt digest.
 `runId` restricts the catalog to one attempt. `revisionId` is accepted only together
 with `runId`, must equal that attempt's persisted candidate revision, and restricts the
-catalog to the revision-bound families, including the validation receipt. Unknown attempts and
+catalog to the revision-bound families. A page advertises `validation-receipt` in `catalogedFamilies`
+only when the selection includes a repair bound to its own job, run and candidate revision.
+Ordinary job, run and revision selections retain their original v1 family lists. Unknown attempts and
 mismatched revisions return 404. Other parameters, repeated keys and invalid limits return 422.
 
 Each page inspects at most 200 candidates in attempt creation order and fixed family
@@ -1951,8 +1953,12 @@ For a validation receipt, `redacted` means a typed JSON summary containing the r
 version, recorded outcome, case count, match result and cleanup status. The server omits process
 inputs, outputs, commands, paths and opaque fields. Catalog, detail and content use the same
 bounded parser on digest-checked bytes. Unsupported or malformed summaries are marked
-`unavailable`. A replacement larger than the producer's 64 MiB receipt ceiling is immediately
-reported as changed. The content ETag and byte ranges apply to the summary.
+`unavailable`. The generated-C producer caps the entire encoded receipt at the smaller of its
+configured index-evidence byte budget and 64 MiB (67,108,864 bytes). The catalog accepts stored
+receipts up to and including 64 MiB. A larger file counts toward `unavailableFiles`, and detail
+and content return `409 ARTIFACT_CHANGED` before reading its body. The ETag and byte ranges
+apply to the summary. Legacy attachments serve summaries for published primary receipts and
+return 404 for unpublished receipt files, including the producers' temporary names.
 
 The exploration report and progress journal use the shared redacted report projection.
 Their first pass buffers the stored bytes within the redacted-report limit (64 MiB, the legacy
