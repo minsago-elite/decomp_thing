@@ -186,7 +186,7 @@ internal storage optimization and must not merge identity, permissions or histor
 | `GET`, `HEAD R/revisions/{revisionId}/source-diff/file` | `200 sourceFileDiff` | One classified pair (`baseFileId` and/or `headFileId`), bounded hunk pages and explicit binary/oversize/budget states; #550 |
 | `GET`, `HEAD R/revisions/{revisionId}/source-diff/patch` | `200 application/octet-stream` | Complete unified diff of one text comparison, no Range or conditional headers; #550 |
 | `GET`, `HEAD R/revisions/{revisionId}/source-search` | `200 sourceSearch` | Explicit revision and query/byte/result/deadline bounds over canonical inputs; replaces the reserved `V/search`; #547, #548 |
-| `GET`, `HEAD J/artifacts` | `200 artifacts` | Fixed attempt families; optional `runId`, with `revisionId` only together with `runId`; #551 |
+| `GET`, `HEAD J/artifacts` | `200 artifacts` | Fixed attempt families; optional `runId`, with `revisionId` only together with `runId`; `include=validation-receipt` enables bound repair receipts; #551 |
 | `GET`, `HEAD J/artifacts/{artifactId}` | `200 artifact` | One cataloged artifact descriptor; #551 |
 | `GET`/`HEAD J/artifacts/{artifactId}/content` | `200`, `206`, `304` bytes | Digest-bound pinned stream, single byte range, strong ETag preconditions; #552 |
 | `GET`, `HEAD R/revisions/{revisionId}/source-archive` | `200 sourceArchive` | Revision, recorded build, acceptance, archive digest, verification state and Git mapping before download; #554, #556 |
@@ -1864,7 +1864,7 @@ attempt's source tree from the recorded validation invocation and receipt digest
 `runId` restricts the catalog to one attempt. `revisionId` is accepted only together
 with `runId`, must equal that attempt's persisted candidate revision, and restricts the
 catalog to the revision-bound families. A page advertises `validation-receipt` in `catalogedFamilies`
-only when the selection includes a repair bound to its own job, run and candidate revision.
+only when the request opts in with `include=validation-receipt` and the selection includes a repair bound to its own job, run and candidate revision. Omit the parameter to receive the original v1 family set, including on receipt-bearing jobs. Continuations require the same capability selection.
 Ordinary job, run and revision selections retain their original v1 family lists. Unknown attempts and
 mismatched revisions return 404. Other parameters, repeated keys and invalid limits return 422.
 
@@ -1923,7 +1923,7 @@ configured index-evidence byte budget and 64 MiB (67,108,864 bytes). The catalog
 receipts up to and including 64 MiB. A larger file counts toward `unavailableFiles`, and detail
 and content return `409 ARTIFACT_CHANGED` before reading its body. The ETag and byte ranges
 apply to the summary. Legacy attachments serve summaries for published primary receipts and
-return 404 for unpublished receipt files, including the producers' temporary names.
+return 404 for unpublished receipt files, including canonical names absent from the selected report directory’s graph and the producers’ temporary names. A primary differing from its observation’s recorded size or SHA-256 returns 409.
 
 The exploration report and progress journal use the shared redacted report projection.
 Their first pass buffers the stored bytes within the redacted-report limit (64 MiB, the legacy

@@ -1,11 +1,8 @@
 package decompengine.web
 
 import decompengine.jobs.*
-import decompengine.repair.RepairPublicationCommitment
-import decompengine.repair.RepairPublicationOwner
-import decompengine.repair.RepairValidationInvocation
-import decompengine.repair.repairValidationReceiptPath
-import decompengine.repair.repairRegressionCorpusSha256
+import decompengine.repair.*
+import io.github.optimumcode.json.schema.JsonSchema
 import decompengine.validation.ProcessInput
 import kotlinx.serialization.json.*
 import java.net.URI
@@ -124,10 +121,10 @@ class WebValidationReceiptHttpTest {
         assertEquals(WorkflowAcceptanceReference(job, run.runId, revision, source, invocation.candidateRevisionId, id, digest),
             run.acceptedRevision)
         withBrowser { browser ->
-            val catalog = "${artifacts(job)}?runId=${run.runId}&revisionId=$revision"
+            val catalog = "${artifacts(job)}?include=validation-receipt&runId=${run.runId}&revisionId=$revision"
             val page = browser.get(catalog).ok()
             assertTrue(JsonPrimitive("validation-receipt") in page.getValue("catalogedFamilies").jsonArray)
-            assertTrue(JsonPrimitive("validation-receipt") in browser.get(artifacts(job)).ok().getValue("catalogedFamilies").jsonArray)
+            assertTrue(JsonPrimitive("validation-receipt") in browser.get("${artifacts(job)}?include=validation-receipt").ok().getValue("catalogedFamilies").jsonArray)
             val entry = page.getValue("items").jsonArray.single().jsonObject
             assertEquals(id, entry.getValue("artifactId").jsonPrimitive.content)
             assertEquals(buildJsonObject { put("jobId", job); put("runId", run.runId); put("revisionId", revision) }, entry["binding"])
@@ -157,6 +154,40 @@ class WebValidationReceiptHttpTest {
         }
     }
 
+    @Test fun `original v1 readers can page the same receipt bearing job run and revision`() {
+        val run = complete()
+        val project = file(run, digest).parent.parent.parent.parent
+        Files.writeString(project.resolve("source_tree_manifest.json"), "{}")
+        Files.writeString(project.resolve("reports/build_contract.json"), "{}")
+        val original = JsonSchema.fromDefinition(Files.readString(Path.of("src/test/resources/web/pre-receipt-artifacts.schema.json")))
+        withBrowser { browser ->
+            for (selection in listOf("", "&runId=${run.runId}", "&runId=${run.runId}&revisionId=$revision")) {
+                val first = "${artifacts(job)}?limit=1$selection"
+                val listed = mutableListOf<String>()
+                var route = first
+                do {
+                    val response = browser.get(route)
+                    val page = response.ok()
+                    assertEquals("no-store", response.headers().firstValue("Cache-Control").orElseThrow())
+                    assertTrue(original.validate(response.json()) { fail(it.toString()) })
+                    val binding = page.getValue("binding").jsonObject
+                    assertEquals(JsonPrimitive(job), binding["jobId"])
+                    assertEquals(if (selection.isEmpty()) JsonNull else JsonPrimitive(run.runId), binding["runId"])
+                    assertEquals(if ("revisionId" in selection) JsonPrimitive(revision) else JsonNull, binding["revisionId"])
+                    assertEquals(1, page.getValue("page").jsonObject.getValue("limit").jsonPrimitive.int)
+                    listed += page.getValue("items").jsonArray.map { it.jsonObject.getValue("family").jsonPrimitive.content }
+                    val cursor = page.getValue("page").jsonObject["nextCursor"]?.jsonPrimitive?.contentOrNull ?: break
+                    route = "$first&cursor=$cursor"
+                    assertEquals("INVALID_CURSOR", browser.get("$route&include=validation-receipt").errorCode())
+                } while (true)
+                assertEquals(listOf("source-manifest", "build-contract"), listed)
+                val modern = browser.get("$first&include=validation-receipt").ok()
+                val cursor = modern.getValue("page").jsonObject.getValue("nextCursor").jsonPrimitive.content
+                assertEquals("INVALID_CURSOR", browser.get("$first&cursor=$cursor").errorCode())
+            }
+        }
+    }
+
     @Test fun `receipt projection agrees across descriptors and downloads for large streams and unsupported documents`() {
         val large = complete(bytes = receipt("s".repeat(1024 * 1024)))
         val invalid = complete(bytes = stored + "trailing data".toByteArray())
@@ -169,7 +200,7 @@ class WebValidationReceiptHttpTest {
                 val projection = if (run == large) "redacted" else "unavailable"
                 val id = assertNotNull(run.acceptedRevision).artifactId
                 val detail = "${artifacts(job)}/$id"
-                val entry = browser.get("${artifacts(job)}?runId=${run.runId}").ok().getValue("items").jsonArray.single()
+                val entry = browser.get("${artifacts(job)}?include=validation-receipt&runId=${run.runId}").ok().getValue("items").jsonArray.single()
                 assertEquals(entry, browser.get(detail).ok())
                 assertEquals(projection, entry.jsonObject.getValue("content").jsonObject.getValue("projection").jsonPrimitive.content)
                 val response = browser.get("$detail/content", octets)
@@ -186,17 +217,47 @@ class WebValidationReceiptHttpTest {
         }
     }
 
+    /** Publish the retained primary through the real graph writer using only authored fixture bytes. */
+    private fun publishBaseline(project: Path, alias: Path): Path {
+        Files.writeString(project.resolve("code.c"), "base")
+        val profile = DeclarativeRepairIndexProfile("receipt-http-fixture", RepairIndexLayout(listOf("code.c"), listOf("code.c"),
+            modules = listOf(RepairModuleEvidence("fixture-module", listOf("code.c")))))
+        return ModuleRevisionGraph.open(project, profile).use { graph ->
+            graph.enableRunContract()
+            graph.retainRegressionInputs(listOf(processInput))
+            graph.beginRun(1, 60_000)
+            graph.bindOriginalBinary(source)
+            graph.bindExpectedObservations(source)
+            val selected = graph.validationInvocation(null)
+            val proof = RepairValidationProof(selected.sourceRevisionSha256, selected.profileSha256, selected.indexSha256,
+                selected.regressionCorpusSha256, source, source, source, digest, true, RepairValidationAssurance.STRICT_CONTAINED)
+            graph.recordValidationObservation(selected, proof, RepairValidationObservedOutcome.BEHAVIOR_CHECKED,
+                repairValidationPublishedTextArtifact(alias, stored.decodeToString()), null)
+            project.resolve(repairValidationReceiptPath(selected.id, digest))
+        }
+    }
+
     @Test fun `legacy receipt paths serve the safe summary and historical validation files retain an identity-only download`() {
         val run = complete()
-        val primary = file(run, digest)
+        val orphan = file(run, digest)
         val alias = root.resolve(job).resolve("reports/runs/${run.runId}/source-tree/reports/iteration_1.validation.json")
         Files.write(alias, stored)
-        val unpublished = listOf(primary.resolveSibling(".${primary.fileName}.repair-atomic.tmp"),
+        val primary = publishBaseline(alias.parent.parent, alias)
+        // This file has a valid content-addressed name and even an attempt binding, but no graph observation.
+        Files.write(orphan, stored)
+        val other = complete()
+        val foreign = file(other, digest).resolveSibling(primary.fileName)
+        Files.write(foreign, stored)
+        val rootCopy = root.resolve(job).resolve("reports/source-tree").resolve(
+            alias.parent.parent.relativize(primary))
+        Files.createDirectories(rootCopy.parent)
+        Files.write(rootCopy, stored)
+        val staged = listOf(primary.resolveSibling(".${primary.fileName}.repair-atomic.tmp"),
             primary.resolveSibling("${primary.fileName}.cleanup"), primary.resolveSibling("unknown.json"),
             alias.resolveSibling(".${alias.fileName}.repair-atomic.tmp"), alias.resolveSibling(".${alias.fileName}.123.tmp"))
-        unpublished.forEach { Files.writeString(it, "synthetic staged receipt") }
+        staged.forEach { Files.writeString(it, "synthetic staged receipt") }
         // The same refusal must precede the size check even for a large staged file.
-        RandomAccessFile(unpublished.last().toFile(), "rw").use { it.setLength(WebReportProjection.limit(false) + 1) }
+        RandomAccessFile(staged.last().toFile(), "rw").use { it.setLength(WebReportProjection.limit(false) + 1) }
         val old = alias.resolveSibling("older.validation.json")
         Files.writeString(old, """{"stdinBase64":"cHJpdmF0ZQ==","oldFormat":true}""")
         val server = UploadServer("127.0.0.1", 0, root, JobAnalyzer { _, _ -> error("unexpected analysis") },
@@ -205,20 +266,20 @@ class WebValidationReceiptHttpTest {
         try {
             val headers = legacySessionHeaders(server)
             HttpClient.newHttpClient().use { http ->
-                for (path in unpublished) {
+                fun get(path: Path): HttpResponse<ByteArray> {
                     val relative = root.resolve(job).relativize(path)
                     val request = HttpRequest.newBuilder(URI("http://127.0.0.1:${server.serverPort}/jobs/$job/artifacts/$relative"))
                     headers.forEach { (key, value) -> request.header(key, value) }
-                    val response = http.send(request.GET().build(), HttpResponse.BodyHandlers.ofByteArray())
-                    assertEquals(404, response.statusCode(), relative.toString())
+                    return http.send(request.GET().build(), HttpResponse.BodyHandlers.ofByteArray())
+                }
+                for (path in staged + listOf(orphan, foreign, rootCopy)) {
+                    val response = get(path)
+                    assertEquals(404, response.statusCode(), path.toString())
                     assertContains(response.text(), "NOT_FOUND: The requested artifact")
                     assertFalse(response.text().contains("synthetic staged receipt"))
                 }
                 for (path in listOf(primary, alias, old)) {
-                    val relative = root.resolve(job).relativize(path)
-                    val request = HttpRequest.newBuilder(URI("http://127.0.0.1:${server.serverPort}/jobs/$job/artifacts/$relative"))
-                    headers.forEach { (key, value) -> request.header(key, value) }
-                    val response = http.send(request.GET().build(), HttpResponse.BodyHandlers.ofByteArray())
+                    val response = get(path)
                     assertEquals(200, response.statusCode(), response.text())
                     if (path != old) assertEquals(summary, response.json())
                     else assertEquals(buildJsonObject {
@@ -226,6 +287,13 @@ class WebValidationReceiptHttpTest {
                         put("sizeBytes", Files.size(old).toString())
                     }, response.json())
                 }
+                val changed = stored.decodeToString().replace("\"caseCount\":1", "\"caseCount\":2").toByteArray()
+                assertNotEquals(digest, WebExplorationArtifact.sha256(changed))
+                assertEquals(stored.size, changed.size)
+                Files.write(primary, changed)
+                assertEquals(409, get(primary).statusCode())
+                Files.write(primary, stored + 0)
+                assertEquals(409, get(primary).statusCode())
             }
         } finally { server.stop() }
     }
@@ -249,7 +317,7 @@ class WebValidationReceiptHttpTest {
             }
             val legacyApi = "/w/api/v1/jobs/$job/runs/${legacy.runId}"
             assertEquals("accepted", browser.get(legacyApi).ok().getValue("acceptance").jsonPrimitive.content)
-            val legacyPage = browser.get("${artifacts(job)}?runId=${legacy.runId}&revisionId=$revision").ok()
+            val legacyPage = browser.get("${artifacts(job)}?include=validation-receipt&runId=${legacy.runId}&revisionId=$revision").ok()
             assertTrue(legacyPage.getValue("items").jsonArray.isEmpty())
             assertFalse(JsonPrimitive("validation-receipt") in legacyPage.getValue("catalogedFamilies").jsonArray)
             val mismatch = browser.get("${artifacts(job)}?runId=${run.runId}&revisionId=other")

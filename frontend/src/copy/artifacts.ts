@@ -13,7 +13,7 @@ export const artifactCopy = {
   busy: 'Another read is using the artifact capacity. Refresh the list later.',
   empty: 'No retained file of the cataloged families was found for this selection.',
   page: 'Showing {count} artifacts on this page.',
-  unavailable: '{count} retained files could not be read consistently and are not listed. They may be changing or exceed the 512 MiB per-file catalog ceiling. Detail reads and downloads have a separate 4 GiB ceiling.',
+  unavailable: '{count} retained files could not be read consistently and are not listed. The bytes may have changed or exceeded a size limit. Validation receipts allow up to and including 64 MiB. Other files allow up to 512 MiB for listing and 4 GiB for detail reads and downloads.',
   next: 'Next artifact page',
   first: 'First artifact page',
   family: {

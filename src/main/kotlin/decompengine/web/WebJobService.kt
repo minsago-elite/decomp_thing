@@ -1477,6 +1477,31 @@ class WebJobService(
         }
     }
 
+    /** A legacy attachment names its report directory explicitly. Never select the latest attempt as a fallback. */
+    internal fun readPublishedValidationPrimary(jobId: String, relativePath: String, sourcePath: String): ByteArray {
+        val segments = canonicalReportSegments(relativePath)
+        val runId = segments[2].takeIf { segments[1] == "runs" }
+        val prefix = if (runId == null) "reports" else "reports/runs/$runId"
+        if (relativePath != "$prefix/source-tree/$sourcePath") webArtifactUnavailable()
+        synchronized(this) {
+            requireInitializedRead()
+            if (runId == null) presentation(jobId) else getAttempt(jobId, runId)
+        }
+        val graph = store.readRecordedRepairHistory(jobId, runId).snapshot ?: webArtifactUnavailable()
+        val reference = decompengine.repair.recordedRepairArtifactReference(graph.corpusSha256, sourcePath)
+        val observations = graph.runs.asSequence().mapNotNull { it.baselineValidationObservation } +
+            graph.attempts.asSequence().mapNotNull { it.validationObservation } +
+            sequenceOf(graph.pending?.validationObservation).filterNotNull()
+        val primary = observations.map { it.primary }.firstOrNull { it.artifact == reference } ?: webArtifactUnavailable()
+        val captured = try {
+            readArtifact(jobId, relativePath, primary.bytes)
+        } catch (_: decompengine.repair.RepairBudgetExceededException) {
+            webArtifactChanged()
+        }
+        if (captured.bytes.size.toLong() != primary.bytes || captured.sha256 != primary.sha256) webArtifactChanged()
+        return captured.bytes
+    }
+
     /** Validate the report namespace and attempt ownership before a bounded retained-descriptor read. */
     @Synchronized
     internal fun readArtifact(jobId: String, relativePath: String, maximumBytes: Long,
