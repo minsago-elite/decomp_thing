@@ -337,6 +337,125 @@ it('brings the surviving focused heading back into view after a same-route Back 
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
+/** Serve a log whose newest window starts at `first`, and `earlier` for the Load earlier read. */
+function serveWindow(first: number, total: number, earlier: () => AvailableLog) {
+  transport.get.mockImplementation((kind, path) => {
+    if (kind === 'run') return Promise.resolve({ data: run });
+    if (kind === 'logRange') {
+      const query = new URL(path, 'https://log.invalid').searchParams;
+      if (query.get('tail') === 'true') return Promise.resolve({ data: range(first, total - first + 1, recorded, { totalLines: String(total) }) });
+      if (query.has('beforeLine')) return Promise.resolve({ data: { ...earlier(), totalLines: String(total) } });
+    }
+    return Promise.reject(new Error(`Unexpected read ${kind} ${path}`));
+  });
+}
+
+it('opens earlier one-digit lines from a two-digit window when the address has room for exactly them', async () => {
+  const auth = await session();
+  serveWindow(10, 209, () => range(1, 9));
+  // 4,017 characters now; a one-digit position adds 79, exactly the 4,096 limit, and a two-digit one would not fit.
+  const crowded = `?x=${'y'.repeat(4014)}`;
+  history.replaceState(null, '', `${logs}${crowded}`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText('Showing lines 10–209 of 209. At most 2000 lines stay loaded.');
+    fireEvent.click(screen.getByRole('button', { name: 'Load earlier lines' }));
+    expect(await screen.findByText('Showing lines 1–209 of 209. At most 2000 lines stay loaded.')).toBeTruthy();
+    expect(location.search).toBe(`${crowded}&log=${recorded}&logLine=1`);
+    expect(location.search).toHaveLength(4096);
+    expect(screen.queryByText(/too long to also save this build-log position/u)).toBeNull();
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it.each([
+  ['a byte-limited page starting at a three-digit line is refused before it replaces the window', 400, false],
+  ['a full page starting at a one-digit line is applied', 5, true],
+])('lets the returned first line decide when only some earlier lines fit: %s', async (_, earliest, applied) => {
+  const auth = await session();
+  serveWindow(505, 704, () => range(earliest, 505 - earliest));
+  // Room for a two-digit position exactly: line 5 fits, line 504 does not.
+  const crowded = `?x=${'y'.repeat(4013)}`;
+  history.replaceState(null, '', `${logs}${crowded}`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText('Showing lines 505–704 of 704. At most 2000 lines stay loaded.');
+    const entries = history.length;
+    fireEvent.click(screen.getByRole('button', { name: 'Load earlier lines' }));
+    if (applied) {
+      expect(await screen.findByText('Showing lines 5–704 of 704. At most 2000 lines stay loaded.')).toBeTruthy();
+      expect(location.search).toBe(`${crowded}&log=${recorded}&logLine=5`);
+    } else {
+      expect(await screen.findByText(/too long to also save this build-log position, so those lines were not opened/u)).toBeTruthy();
+      expect(screen.getByText('Showing lines 505–704 of 704. At most 2000 lines stay loaded.')).toBeTruthy();
+      expect(location.search).toBe(crowded);
+      expect(history.length).toBe(entries);
+    }
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it('removes malformed log keys, and only them, when following a missing log', async () => {
+  const auth = await session();
+  transport.get.mockImplementation((kind, path) => kind === 'run' ? Promise.resolve({ data: run })
+    : kind === 'logRange' ? Promise.resolve({ data: { ...range(1, 0), attempt: { ...logFixture.attempt, state: 'running', endedAt: null }, state: 'missing' } })
+    : Promise.reject(new Error(`Unexpected read ${kind} ${path}`)));
+  history.replaceState(null, '', `${logs}?keep=1&log=bad&other=2`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    expect(await screen.findByText('The build-log position saved in this address is invalid. The newest lines are shown instead.')).toBeTruthy();
+    const entries = history.length;
+    fireEvent.click(await screen.findByRole('button', { name: 'Follow new lines' }));
+    await waitFor(() => expect(location.search).toBe('?keep=1&other=2'));
+    expect(history.length).toBe(entries);
+    expect(screen.queryByText(/position saved in this address is invalid/u)).toBeNull();
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it('reveals the focused heading after a same-route Back that follows a view switch, without the Navigation API', async () => {
+  const auth = await session();
+  expect('navigation' in window).toBe(false);
+  history.replaceState(null, '', runViewPath('/nested', run.jobId, run.runId, 'overview'));
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByRole('heading', { level: 1, name: 'Workflow attempt' });
+    fireEvent.click(screen.getByRole('link', { name: 'Build log' }));
+    await screen.findByText(showing(801, 1000));
+    const title = screen.getByRole('heading', { level: 1, name: 'Attempt build log' });
+    await waitFor(() => expect(document.activeElement).toBe(title));
+    fireEvent.click(screen.getByRole('button', { name: 'Load earlier lines' }));
+    await waitFor(() => expect(`${location.pathname}${location.search}`).toBe(at(301)));
+    fireEvent.click(await searchFor('needle'));
+    await waitFor(() => expect(`${location.pathname}${location.search}`).toBe(at(42)));
+    const rect = vi.spyOn(title, 'getBoundingClientRect').mockImplementation(() => ({ top: -500, bottom: -460, height: 40, left: 0, right: 100, width: 100, x: 0, y: -500, toJSON: () => ({}) }));
+    const reveal = vi.fn(); Object.defineProperty(title, 'scrollIntoView', { configurable: true, value: reveal });
+    await traverse('back', at(301));
+    await waitFor(() => expect(reveal).toHaveBeenCalledWith({ block: 'nearest' }));
+    rect.mockRestore();
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it('refuses a search-result line beyond the server range with that reason, before reading it', async () => {
+  const auth = await session();
+  const serve = transport.get.getMockImplementation()!;
+  transport.get.mockImplementation((kind, path, options) => {
+    if (kind === 'logRange' && new URL(path, 'https://log.invalid').searchParams.has('search')) return Promise.resolve({ data: range(801, 1, recorded, {
+      search: { query: 'far', scope: 'whole-log', matchCount: '1', matches: ['1000000000'], matchesTruncated: false } }) });
+    return serve(kind, path, options);
+  });
+  history.replaceState(null, '', logs);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(showing(801, 1000));
+    fireEvent.input(screen.getByRole('textbox', { name: 'Search the whole log' }), { target: { value: 'far' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search the whole log' }));
+    const reads = logReads().length;
+    fireEvent.click(await screen.findByRole('button', { name: 'Go to line 1000000000' }));
+    expect(await screen.findByText('Line 1000000000 is beyond the line range the server can read, so it was not opened.')).toBeTruthy();
+    expect(screen.queryByText(/too long to also save/u)).toBeNull();
+    expect(logReads()).toHaveLength(reads);
+    expect(location.search).toBe('');
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
 it('parses only the closed log keys and refuses a position with no room in the address', () => {
   expect(logLocation('')).toBeNull();
   expect(logLocation(`?x=${'y'.repeat(4096)}`)).toBeNull();

@@ -51,4 +51,5 @@ export const logCopy = {
   savedChanged: 'The build-log position saved in this address belongs to other log bytes, SHA-256 {saved}. The current build log is SHA-256 {current}, so its lines are not shown in place of the saved position.',
   savedPosition: 'Line {line} saved in this address is not in this build log. No other lines were substituted.',
   openNewest: 'Open the newest lines of the current build log',
+  unaddressable: 'Line {line} is beyond the line range the server can read, so it was not opened.',
 } as const;

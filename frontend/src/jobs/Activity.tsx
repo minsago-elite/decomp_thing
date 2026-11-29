@@ -40,7 +40,7 @@ export function Activity(props: ActivityProps) {
   // focus removed with one panel lands on the first available control of the panel restored (#495).
   const root = useRef<HTMLDivElement>(null);
   useTraversalFocus(root, props.navigation?.search ?? '',
-    () => root.current?.querySelector<HTMLElement>('button:not(:disabled), a[href]'));
+    () => root.current?.querySelector<HTMLElement>('button:not(:disabled), select:not(:disabled), a[href]'));
   return <div ref={root}><ActivityPanel {...props} /></div>;
 }
 

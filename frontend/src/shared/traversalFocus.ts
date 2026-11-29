@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef } from 'preact/hooks';
+import { useLocation } from 'preact-iso/router';
 import type { RefObject } from 'preact';
 
 /**
@@ -89,36 +90,54 @@ export function useTraversalFocus(root: RefObject<Element>, location: string,
  * element back into view with the least scrolling (#495). A pathname traversal keeps the shell's own heading policy.
  */
 export function useFocusInViewAfterTraversal() {
+  const { path, url } = useLocation();
+  // What this view last rendered, so a traversal can be recognized as staying on it, whenever its event arrives.
+  const rendered = useRef({ path, url }); rendered.current = { path, url };
+  const pending = useRef(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reveal = () => {
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement) || active === document.body || !active.isConnected) return;
+    const rect = active.getBoundingClientRect();
+    if (rect.height > 0 && rect.bottom > 0 && rect.top < window.innerHeight) return;
+    active.scrollIntoView?.({ block: 'nearest' });
+  };
+  // Check after the restored render, and once more after the traversal's task for a viewport restored after it.
+  const settle = () => {
+    reveal();
+    if (timer.current !== null) clearTimeout(timer.current);
+    timer.current = setTimeout(() => { timer.current = null; reveal(); }, 0);
+  };
+  const settleRef = useRef(settle); settleRef.current = settle;
   useLayoutEffect(() => {
-    const mountedPath = window.location.pathname;
-    const timers = new Set<ReturnType<typeof setTimeout>>();
-    const reveal = () => {
-      const active = document.activeElement;
-      if (!(active instanceof HTMLElement) || active === document.body || !active.isConnected) return;
-      const rect = active.getBoundingClientRect();
-      if (rect.height > 0 && rect.bottom > 0 && rect.top < window.innerHeight) return;
-      active.scrollIntoView?.({ block: 'nearest' });
-    };
-    // Scroll restoration and the restored render both precede these checks.
-    const settle = () => { for (const delay of [0, 150]) { const timer = setTimeout(() => { timers.delete(timer); reveal(); }, delay); timers.add(timer); } };
+    const here = () => window.location.pathname.replace(/\/+$/g, '') || '/';
     const navigation = (window as { navigation?: EventTarget }).navigation;
     let navigated = false;
     const onNavigate = (event: Event) => {
       const traversal = event as Event & { navigationType?: string; destination?: { url: string } };
       if (traversal.navigationType !== 'traverse' || !traversal.destination) return;
       navigated = true;
-      if (new URL(traversal.destination.url).pathname === window.location.pathname) settle();
+      // The destination is known before the router renders it; the check runs once that render commits.
+      if ((new URL(traversal.destination.url).pathname.replace(/\/+$/g, '') || '/') === here()) pending.current = true;
     };
     const onPopstate = () => {
       if (navigated) { navigated = false; return; }
-      if (window.location.pathname === mountedPath) settle();
+      if (here() !== rendered.current.path) return;
+      // Without the Navigation API the router may already have rendered the restored entry; check now if so.
+      if (rendered.current.url === window.location.pathname + window.location.search) settleRef.current();
+      else pending.current = true;
     };
     navigation?.addEventListener('navigate', onNavigate);
     window.addEventListener('popstate', onPopstate, true);
     return () => {
       navigation?.removeEventListener('navigate', onNavigate);
       window.removeEventListener('popstate', onPopstate, true);
-      for (const timer of timers) clearTimeout(timer);
+      if (timer.current !== null) clearTimeout(timer.current);
     };
   }, []);
+  useLayoutEffect(() => {
+    if (!pending.current) return;
+    pending.current = false;
+    settle();
+  }, [url]);
 }

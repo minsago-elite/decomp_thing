@@ -75,8 +75,10 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     catch (failure: unknown) { if (failure instanceof AddressTooLong) savedTooLong = true; else savedInvalid = true; }
   }
   const [savedIssue, setSavedIssue] = useState<SavedIssue | null>(null);
-  // A position the address has no room for is shown but explained as not saved.
+  // A position the address has no room for is refused before it is opened, with an explanation.
   const [overflow, setOverflow] = useState<string | null>(null);
+  // A line beyond the server's nine-digit range can never be read, so it is refused with that reason.
+  const [unaddressable, setUnaddressable] = useState<bigint | null>(null);
   // The address whose position this view already shows, so its own pushes do not read again.
   const installed = useRef<{ key: string; read: unknown } | null>(null);
   const section = useRef<HTMLElement>(null);
@@ -102,7 +104,9 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
   };
 
   const read = useCallback(async (parameters: Record<string, string>, keep: 'start' | 'end' | 'replace',
-    scroll?: () => 'end' | bigint | null, intent: { follow?: boolean; sourceSha256?: string; exact?: boolean } = {}): Promise<AvailableLog | null> => {
+    scroll?: () => 'end' | bigint | null, intent: { follow?: boolean; sourceSha256?: string; exact?: boolean;
+      /** Decides from the response, before anything is applied, whether this range may replace the window. */
+      accept?: (data: AvailableLog) => boolean } = {}): Promise<AvailableLog | null> => {
     cancelReads();
     const ownGeneration = generation.current;
     const previousSource = bufferRef.current?.sourceSha256;
@@ -118,6 +122,8 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     try {
       let data = await fetchRange(parameters);
       if (!data || !current()) return null;
+      // A refused range leaves the window, find and scroll exactly as they were.
+      if (intent.accept && data.state === 'available' && !intent.accept(data)) return null;
       setSavedIssue(null);
       if (intent.exact && data.state === 'available' && data.sourceSha256 !== intent.sourceSha256) {
         // A saved position belongs to its recording; other bytes are reported and never shown in its place.
@@ -220,19 +226,28 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     if (saved) restore(saved);
     else void newest('end');
   }, [savedKey, read]);
-  /** Record a deliberate position in the address; Back then returns to the position it replaced. */
-  /** Whether the address has room for `next`; a position with no room is refused before any lines are opened. */
-  const fits = (next: LogPosition) => {
-    if (!route.url) return true;
-    try { logRouteSearch(window.location.search, next); return true; }
-    catch { setOverflow(window.location.search); return false; }
+  /** Whether the address can hold `next`: 'fits', no 'room', or a line outside the server's 'range'. */
+  const placement = (next: LogPosition): 'fits' | 'room' | 'range' => {
+    if (!route.url) return 'fits';
+    try { logRouteSearch(window.location.search, next); return 'fits'; }
+    catch (failure: unknown) { return failure instanceof AddressTooLong ? 'room' : 'range'; }
   };
+  const roomFor = (next: LogPosition) => placement(next) === 'fits';
+  /** Whether `next` can be saved; one that cannot is refused, with its reason, before any lines are opened. */
+  const fits = (next: LogPosition) => {
+    const result = placement(next);
+    setUnaddressable(result === 'range' ? next.line : null);
+    if (result === 'room') setOverflow(window.location.search);
+    return result === 'fits';
+  };
+  /** Record a deliberate position in the address; Back then returns to the position it replaced. */
   const publish = (next: LogPosition | null, replace = false) => {
     if (!route.url || !mounted.current || window.location.pathname !== routePath.current) return;
     const current = window.location.search;
-    let present: LogPosition | null = null;
-    try { present = logLocation(current); } catch { replace = true; }
-    if (samePosition(present, next) && installed.current) return;
+    let present: LogPosition | null = null, malformed = false;
+    try { present = logLocation(current); } catch { replace = true; malformed = true; }
+    // Malformed log keys are never the same position: they are removed, with every other query key kept.
+    if (!malformed && samePosition(present, next) && installed.current) return;
     let search: string;
     try { search = logRouteSearch(current, next); } catch { setOverflow(current); return; }
     setOverflow(null);
@@ -329,6 +344,7 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     {savedInvalid && <p role="alert">{copy.savedInvalid}</p>}
     {savedTooLong && <p role="alert">{copy.savedTooLong}</p>}
     {overflow !== null && overflow === address?.search && <p role="alert">{copy.addressTooLong}</p>}
+    {unaddressable !== null && <p role="alert">{displayMessage(copy.unaddressable, { line: unaddressable.toString() })}</p>}
     {saved && (status.state === 'missing' || status.state === 'oversized') && <p role="alert">{copy.savedUnavailable}</p>}
     {savedIssue && <div class="notice" role="alert">
       <p>{savedIssue.kind === 'changed'
@@ -369,12 +385,18 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
       {notice && <p role="status">{notice}</p>}
       <div class="job-actions">
         <button type="button" disabled={buffer.firstLine <= 1n} onClick={() => {
-          // The earlier range's first line has no more digits than this one, so checking it refuses before reading.
-          if (!fits({ sourceSha256: buffer.sourceSha256, line: buffer.firstLine })) return;
+          const sourceSha256 = buffer.sourceSha256;
+          // The earlier page ends just before this window and starts no earlier than one page before it, or later when
+          // its byte budget ends it sooner. Its lowest possible first line has the fewest digits: if even that has no
+          // room, nothing is read. If the highest possible one has room, every outcome fits; otherwise the returned
+          // first line decides, before the window changes.
+          const lowest = buffer.firstLine > BigInt(LOG_PAGE_LINES) ? buffer.firstLine - BigInt(LOG_PAGE_LINES) : 1n;
+          if (!fits({ sourceSha256, line: lowest })) return;
+          const certain = roomFor({ sourceSha256, line: buffer.firstLine - 1n });
           pause();
           // The server fills this page backward from the line before the window, so it is always adjacent.
-          const sourceSha256 = buffer.sourceSha256;
-          void read({ beforeLine: String(buffer.firstLine), limit: String(LOG_PAGE_LINES) }, 'start').then(data => {
+          void read({ beforeLine: String(buffer.firstLine), limit: String(LOG_PAGE_LINES) }, 'start', undefined, certain ? {}
+            : { accept: data => fits({ sourceSha256, line: BigInt(data.range.firstLine) }) }).then(data => {
             // The opened earlier range is saved by its first line, so Back returns to the range it replaced.
             const loaded = bufferRef.current;
             if (data?.sourceSha256 === sourceSha256 && loaded?.sourceSha256 === sourceSha256) publish({ sourceSha256, line: BigInt(data.range.firstLine) });
