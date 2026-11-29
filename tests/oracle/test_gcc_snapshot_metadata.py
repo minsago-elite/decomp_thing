@@ -80,7 +80,9 @@ class RecipeAndSanitizerTest(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, stdout=b"")
 
         try:
-            with patch.object(subprocess, "run", side_effect=fake_run):
+            # The mocked GnuPG process never opens a socket in this checkout.
+            with (patch.object(subprocess, "run", side_effect=fake_run),
+                  patch.object(sys.modules[__name__], "_overlong_gpg_socket_names", return_value=[])):
                 with self.assertRaisesRegex(RuntimeError, "fingerprint unavailable"):
                     fixture.setUpClass()
                 fixture.doClassCleanups()
