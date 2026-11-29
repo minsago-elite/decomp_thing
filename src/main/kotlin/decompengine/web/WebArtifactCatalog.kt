@@ -1,16 +1,25 @@
 package decompengine.web
 
+import decompengine.jobs.WorkflowAcceptanceReference
 import decompengine.jobs.WorkflowAttempt
+import decompengine.jobs.WorkflowCandidate
+import decompengine.jobs.WorkflowKind
+import decompengine.jobs.WorkflowRepairBinding
 import decompengine.repair.StableFileDigest
+import decompengine.repair.repairValidationReceiptPath
 import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import kotlinx.serialization.json.*
 
-/** Fixed attempt artifact families. No request supplies a path; each family names exactly one retained file. */
+/**
+ * Attempt artifact families. No request supplies a path; each family names exactly one retained file per attempt.
+ * [path] is that file for fixed families; it is null for the validation receipt, whose file is derived on the
+ * server from the attempt's own durable repair binding (see [webArtifactPath]).
+ */
 internal enum class WebArtifactFamily(
-    val code: String, val wire: String, val path: String, val displayName: String,
+    val code: String, val wire: String, val path: String?, val displayName: String,
     val mediaType: String, val role: String, val revisionBound: Boolean,
     /** Server-produced reports are served only through [WebReportProjection]; other families are verbatim job content. */
     val redactedContent: Boolean = false,
@@ -20,7 +29,9 @@ internal enum class WebArtifactFamily(
         decompengine.jobs.AgentProgressJournal.FILE_NAME, "application/json", "raw-evidence", false, true),
     MANIFEST("manifest", "source-manifest", "source-tree/source_tree_manifest.json", "source_tree_manifest.json", "application/json", "source", true),
     CONTRACT("contract", "build-contract", "source-tree/reports/build_contract.json", "build_contract.json", "application/json", "source", true),
-    ARCHIVE("archive", "source-archive", "source-tree.zip", "source-tree.zip", "application/zip", "archive", true);
+    ARCHIVE("archive", "source-archive", "source-tree.zip", "source-tree.zip", "application/zip", "archive", true),
+    /** The primary validation receipt named by a repair attempt's binding. Its body records host paths, so it is redacted. */
+    RECEIPT("receipt", "validation-receipt", null, "validation_receipt.json", "application/json", "raw-evidence", true, true);
 
     companion object {
         fun forCode(code: String): WebArtifactFamily? = entries.singleOrNull { it.code == code }
@@ -53,11 +64,50 @@ internal class WebArtifactReadBudget(private val maximumBytes: Long, val cancell
 internal class WebArtifactBudgetExceeded : RuntimeException("artifact request byte budget exhausted")
 internal class WebArtifactTooLarge : RuntimeException("artifact exceeds the catalog byte ceiling")
 
-/** One resolved artifact identity: the attempt, its fixed family and the digest bound into the opaque ID. */
+/** One resolved artifact identity: the attempt, its family, the server-derived file and the digest bound into the opaque ID. */
 internal data class WebArtifactSelection(val jobId: String, val attempt: WorkflowAttempt, val family: WebArtifactFamily, val sha256: String) {
     val artifactId: String get() = webArtifactId(jobId, attempt.runId, family, sha256)
     val revisionId: String? get() = if (family.revisionBound) attempt.candidate?.revisionId else null
+    /** Never from the request: a fixed family path, or the receipt named by this attempt's repair binding. */
+    val path: String get() = checkNotNull(webArtifactPath(jobId, attempt, family)) { "artifact family is unavailable for this attempt" }
 }
+
+/**
+ * The receipt binding of a completed repair attempt, or null. It must name this job and attempt, and the attempt's
+ * candidate must be the binding's source revision, so the descriptor's revision is the one the receipt validated.
+ */
+internal fun webReceiptBinding(jobId: String, attempt: WorkflowAttempt): WorkflowRepairBinding? {
+    val binding = attempt.repairBinding ?: return null
+    if (attempt.workflow != WorkflowKind.REPAIR || binding.jobId != jobId || attempt.jobId != jobId || binding.runId != attempt.runId) return null
+    if (attempt.candidate != WorkflowCandidate(webSourceRevisionId(binding.sourceSha256), binding.sourceSha256)) return null
+    return binding
+}
+
+/** Attempt-relative file of [family], derived only from durable server state; null when the attempt has none. */
+internal fun webArtifactPath(jobId: String, attempt: WorkflowAttempt, family: WebArtifactFamily): String? = when (family) {
+    WebArtifactFamily.RECEIPT -> webReceiptBinding(jobId, attempt)?.let {
+        // The repair project is the attempt's private `source-tree` copy; the receipt name is content-addressed.
+        "source-tree/" + repairValidationReceiptPath(it.invocationId, it.receiptSha256)
+    }
+    else -> checkNotNull(family.path)
+}
+
+/** The digest the file must have, when durable state commits to one before any read; null for observed-only families. */
+private fun webCommittedSha256(jobId: String, attempt: WorkflowAttempt, family: WebArtifactFamily): String? =
+    if (family == WebArtifactFamily.RECEIPT) webReceiptBinding(jobId, attempt)?.receiptSha256 else null
+
+/** Public catalog identity of the validation receipt a repair binding commits to. */
+internal fun webValidationReceiptArtifactId(binding: WorkflowRepairBinding): String =
+    webArtifactId(binding.jobId, binding.runId, WebArtifactFamily.RECEIPT, binding.receiptSha256)
+
+/**
+ * Acceptance reference whose artifact is the binding's validation receipt, resolvable through
+ * `GET J/artifacts/{artifactId}` for the same job, attempt and revision. It records identity only:
+ * the caller must already have verified the attempt's sources and receipt (#478).
+ */
+internal fun webRepairAcceptanceReference(binding: WorkflowRepairBinding): WorkflowAcceptanceReference =
+    WorkflowAcceptanceReference(binding.jobId, binding.runId, webSourceRevisionId(binding.sourceSha256), binding.sourceSha256,
+        binding.graphNodeId, webValidationReceiptArtifactId(binding), binding.receiptSha256)
 
 internal fun webArtifactBinding(jobId: String, runId: String): String =
     WebExplorationArtifact.sha256("$jobId\u0000$runId".toByteArray()).take(32)
@@ -77,6 +127,9 @@ internal fun resolveWebArtifact(store: WebArtifactStore, jobId: String, artifact
     val match = ARTIFACT_ID.matchEntire(artifactId) ?: webArtifactUnavailable()
     val family = WebArtifactFamily.forCode(match.groupValues[1]) ?: webArtifactUnavailable()
     val attempt = store.attempts(jobId).singleOrNull { webArtifactBinding(jobId, it.runId) == match.groupValues[2] } ?: webArtifactUnavailable()
+    if (webArtifactPath(jobId, attempt, family) == null) webArtifactUnavailable()
+    // A committed family has exactly one identity per attempt; any other digest was never issued for it.
+    webCommittedSha256(jobId, attempt, family)?.let { if (it != match.groupValues[3]) webArtifactUnavailable() }
     return WebArtifactSelection(jobId, attempt, family, match.groupValues[3])
 }
 
@@ -142,10 +195,11 @@ internal class WebArtifactCatalog(
         while (position < candidates.size && items.size < filter.limit && position - offset < MAXIMUM_PAGE_CANDIDATES) {
             cancellationCheck()
             val (attempt, family) = candidates[position]
-            if (!store.present(jobId, attempt.runId, family.path)) { position++; continue }
+            val path = webArtifactPath(jobId, attempt, family)
+            if (path == null || !store.present(jobId, attempt.runId, path)) { position++; continue }
             var size = -1L
             val digest = try {
-                store.stream(jobId, attempt.runId, family.path, { declared ->
+                store.stream(jobId, attempt.runId, path, { declared ->
                     // An entry larger than a whole page is explicitly unavailable, not an endless continuation.
                     if (declared > minOf(maximumArtifactBytes, maximumPageHashBytes)) throw WebArtifactTooLarge()
                     budget.reserve(declared)
@@ -159,6 +213,8 @@ internal class WebArtifactCatalog(
             }
             check(digest.size == size)
             position++
+            // Bytes that differ from the attempt's own commitment are never listed under another identity.
+            if (webCommittedSha256(jobId, attempt, family)?.let { it != digest.sha256 } == true) { unavailable++; continue }
             val selection = WebArtifactSelection(jobId, attempt, family, digest.sha256)
             val verified = selection.revisionId?.takeIf { family == WebArtifactFamily.MANIFEST || family == WebArtifactFamily.CONTRACT }?.let { revision ->
                 // containsKey deliberately caches null: an unavailable capture must not be retried for the next family.
@@ -194,10 +250,10 @@ internal class WebArtifactCatalog(
     /** Detail re-hashes current bytes; the ID's digest must still describe them. */
     fun detail(jobId: String, artifactId: String, basePath: String, cancellationCheck: () -> Unit = {}): JsonObject {
         val selection = resolveWebArtifact(store, jobId, artifactId)
-        if (!store.present(jobId, selection.attempt.runId, selection.family.path)) webArtifactUnavailable()
+        if (!store.present(jobId, selection.attempt.runId, selection.path)) webArtifactUnavailable()
         val budget = WebArtifactReadBudget(maximumArtifactBytes, cancellationCheck)
         val digest = try {
-            store.stream(jobId, selection.attempt.runId, selection.family.path,
+            store.stream(jobId, selection.attempt.runId, selection.path,
                 { if (it > maximumArtifactBytes) throw WebArtifactTooLarge(); budget.reserve(it) }, { _, _ -> }, cancellationCheck)
         } catch (failure: Exception) {
             if (failure is WebAccessDenied || failure is java.util.concurrent.CancellationException || failure is InterruptedException) throw failure
@@ -245,9 +301,15 @@ internal fun webArtifactDescriptor(selection: WebArtifactSelection, size: Long, 
     put("contentHref", "${basePath}api/v1/jobs/${selection.jobId}/artifacts/${selection.artifactId}/content")
     put("role", family.role); put("derivedFromArtifactId", JsonNull)
     put("family", family.wire)
-    // No independently persisted digest exists for these files: the digest is always observed. The inventory check only
-    // says the recorded source inputs reproduce the candidate's source commitment; it never covers other bytes.
-    put("verification", if (revisionVerified) "source-inventory-checked" else "not-verified")
+    // Only the validation receipt has an independently persisted digest: resolution and listing require the current
+    // bytes to equal the attempt's recorded repair-binding commitment. That says nothing about the receipt's contents.
+    // Other digests are observed. The inventory check only says the recorded source inputs reproduce the candidate's
+    // source commitment; it never covers other bytes.
+    put("verification", when {
+        family == WebArtifactFamily.RECEIPT -> "attempt-commitment-checked"
+        revisionVerified -> "source-inventory-checked"
+        else -> "not-verified"
+    })
     // sha256/sizeBytes describe the stored artifact; this names the representation the content route serves.
     put("content", webArtifactContentState(family, size))
 }

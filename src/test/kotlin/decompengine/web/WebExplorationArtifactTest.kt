@@ -34,7 +34,7 @@ class WebExplorationArtifactTest {
             val catalog = WebArtifactCatalog(artifacts)
             assertEquals(descriptor.getValue("artifactId"), catalog.detail(first.id, id, "/nested/").getValue("artifactId"))
             val streamed = java.io.ByteArrayOutputStream()
-            val digest = artifacts.stream(first.id, run.runId, selection.family.path, {}, { buffer, count -> streamed.write(buffer, 0, count) }, {})
+            val digest = artifacts.stream(first.id, run.runId, selection.path, {}, { buffer, count -> streamed.write(buffer, 0, count) }, {})
             assertContentEquals(bytes, streamed.toByteArray()); assertEquals(selection.sha256, digest.sha256)
             assertFailsWith<WebAccessDenied> { resolveWebArtifact(artifacts, other.id, id) }
             assertFailsWith<WebAccessDenied> { resolveWebArtifact(artifacts, first.id, "../exploration.json") }

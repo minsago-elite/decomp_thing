@@ -1889,13 +1889,13 @@ replaced, tree-mismatched and `.git`-carrying archives never receive the verifie
 job's attempts through the private session read policy. The families are the exploration
 report (`exploration.json`), progress journal (`agent-progress.json`), source manifest
 (`source-tree/source_tree_manifest.json`), build contract (`source-tree/reports/build_contract.json`)
-and source archive (`source-tree.zip`) under each attempt's own report namespace. Other
-retained files are not cataloged. No request supplies a path: the catalog considers only
-attempts in the job's durable snapshot and only these names, and entries never contain host
-paths. `runId` restricts the catalog to one attempt; `revisionId` is accepted only together
+and source archive (`source-tree.zip`). For a completed repair with a durable repair binding,
+the catalog also serves the primary validation receipt. The server derives its path in the
+attempt's source tree from the recorded validation invocation and receipt digest.
+`runId` restricts the catalog to one attempt. `revisionId` is accepted only together
 with `runId`, must equal that attempt's persisted candidate revision, and restricts the
-catalog to the revision-bound source families. Unknown attempts and mismatched revisions
-return 404; other parameters, repeated keys and invalid limits return 422.
+catalog to the revision-bound families, including the validation receipt. Unknown attempts and
+mismatched revisions return 404. Other parameters, repeated keys and invalid limits return 422.
 
 Each page inspects at most 200 candidates in attempt creation order and fixed family
 order, returns at most `limit` (default 50, maximum 200) entries and reserves at most 512 MiB
@@ -1911,9 +1911,12 @@ another session or filter returns `400 INVALID_CURSOR`, and a changed attempt se
 candidate revision returns `410 CURSOR_EXPIRED`.
 
 Entries reuse the `artifact` DTO with `family` and `verification`. `sizeBytes` and `sha256`
-are measured from the current bytes during the listing. No independently persisted digest
-exists for these families, so every listed digest is a server observation and the catalog
-never claims byte verification. `verification: "source-inventory-checked"` appears only for
+are measured from the current bytes during the listing. For a validation receipt the server checks
+the bytes against the completed attempt's independently persisted `receiptSha256`. A match
+yields `verification: "attempt-commitment-checked"`. Changed bytes count towards
+`unavailableFiles` and requests using the committed ID return `409 ARTIFACT_CHANGED`.
+
+`verification: "source-inventory-checked"` appears only for
 the source manifest or build contract of a revision-bound attempt when the revision source
 capture confirmed that the source inputs those files record reproduce the persisted
 candidate's source commitment. That check does not cover their other bytes (formatting or
@@ -1924,7 +1927,7 @@ the request, including negative results. If the shared read budget cannot admit 
 capture, the artifact remains `not-verified`; this does not claim corrupt source inputs.
 Inventory reads share the exchange cancellation/deadline boundary and do not hold the job
 service monitor during IO. Detail requests share their 4 GiB read budget with optional capture.
-Neither state verifies compilation, behavior, archive contents or accepted reconstruction.
+These checks establish artifact identity. Compilation, behavior and acceptance require separate evidence.
 The artifact ID is `<family>_<job/run binding>_<sha256>`, so it is stable for the same bytes
 and the existing exploration report descriptor names the same artifact. `GET`/`HEAD
 J/artifacts/{artifactId}` re-hashes the current bytes: missing artifacts return 404 and
@@ -1940,7 +1943,7 @@ the response is 409. `ETag` is the strong `"<sha256>"` of the bytes actually ser
 repeats the served representation's digest, `X-Decomp-Artifact-SHA256` the stored artifact's
 digest (the ID's commitment) and `X-Decomp-Content-Projection` is `verbatim` or `redacted`.
 
-Server-produced report families (exploration report and progress journal) are never served raw.
+The exploration report, progress journal and validation receipt use the redacted report projection.
 Their first pass buffers the stored bytes within the redacted-report limit (64 MiB, the legacy
 report ceiling; progress journals keep their 2 MiB journal read limit) under the shared download
 admission and request cancellation, confirms the stored digest (`409 ARTIFACT_CHANGED` otherwise,

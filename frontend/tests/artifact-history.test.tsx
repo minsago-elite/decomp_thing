@@ -87,7 +87,7 @@ it('keeps the catalog scope and page in the attempt URL so Back, Forward, tab ch
     await traverse('back', `${overview}?${validation}&artifacts=revision`);
     await screen.findByRole('heading', { level: 1, name: 'Workflow attempt' });
     await waitFor(() => expect(revisionFilter()).toHaveProperty('checked', true));
-    expect(await screen.findByText('Showing 1 artifacts on this page.')).toBeTruthy();
+    expect(await screen.findByText('Validation receipt')).toBeTruthy();
     expect(artifactReads().at(-1)).toBe(catalog(`&revisionId=${run.resultRevisionId!}`));
 
     await traverse('back', `${overview}?${validation}&artifacts=run&artifactCursor=cursor_artifacts_2`);
