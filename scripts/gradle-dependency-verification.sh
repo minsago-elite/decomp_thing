@@ -12,7 +12,9 @@
 #   2. sha256: adds a SHA-256 pin for every artifact, signed ones included.
 # scripts/gradle-verification-metadata.py finalize then adds the independently
 # verified pins in gradle/verification-supplement.tsv, scopes every trusted key
-# to exact pinned files and disables key servers. Key discovery happens only here.
+# to exact pinned files, pins their detached signatures in
+# gradle/verification-signatures.tsv and disables key servers. Key discovery
+# happens only here. update ends with check in an empty Gradle home.
 #
 # check is hermetic with respect to keys and fails on any of:
 #   1. strict resolution of every configuration, plus the plugin classpath,
@@ -22,7 +24,8 @@
 #   2. a SHA-256-only regeneration whose artifact names and checksums, plus the
 #      supplement, differ from the committed pins. Signature metadata isn't
 #      compared, because it depends on key-server availability.
-#   3. committed verification settings or trust rules that aren't exact.
+#   3. committed verification settings, trust rules or signature pins that
+#      aren't exact.
 # Extra arguments go to every Gradle invocation.
 set -euo pipefail
 
@@ -37,6 +40,7 @@ esac
 metadata=gradle/verification-metadata.xml
 keyring=gradle/verification-keyring.keys
 supplement=gradle/verification-supplement.tsv
+signatures=gradle/verification-signatures.tsv
 tool=(python3 -I -B scripts/gradle-verification-metadata.py)
 gradle=("${DECOMP_VERIFICATION_GRADLEW:-./gradlew}" --no-daemon --console=plain "$@")
 
@@ -44,6 +48,7 @@ mkdir -p build
 work=$(mktemp -d "$PWD/build/gradle-dependency-verification.XXXXXX")
 cp -- "$metadata" "$work/committed.xml"
 cp -- "$keyring" "$work/committed.keys"
+cp -- "$signatures" "$work/committed.signatures"
 restore=1
 
 finish() {
@@ -52,6 +57,7 @@ finish() {
   if ((restore)); then
     cp -- "$work/committed.xml" "$metadata"
     cp -- "$work/committed.keys" "$keyring"
+    cp -- "$work/committed.signatures" "$signatures"
   fi
   rm -f -- gradle/verification-keyring.gpg
   rm -rf -- "$work"
@@ -76,11 +82,14 @@ if [[ $mode == update ]]; then
   seed true
   "${gradle[@]}" --write-verification-metadata sha256,pgp --export-keys help
   "${gradle[@]}" --write-verification-metadata sha256 help
-  "${tool[@]}" finalize "$metadata" "$supplement"
+  "${tool[@]}" finalize "$metadata" "$supplement" \
+    "${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2/files-2.1" "$signatures"
   restore=0
   rm -f -- gradle/verification-keyring.gpg
-  echo "Updated $metadata and $keyring; checking the result"
-  "$0" check "$@"
+  # Check as CI does after a cache miss: with an empty Gradle home, where Gradle
+  # reads files that a warm home's resolution cache skips.
+  echo "Updated $metadata, $keyring and $signatures; checking with an empty Gradle home"
+  GRADLE_USER_HOME="$work/empty-gradle-home" "$0" check "$@"
   exit
 fi
 
@@ -93,7 +102,7 @@ seed false
 cp -- "$metadata" "$work/regenerated.xml"
 cp -- "$work/committed.xml" "$metadata"
 # 3. Compare artifact pins and validate the committed trust rules.
-if ! "${tool[@]}" check "$metadata" "$work/regenerated.xml" "$supplement" "$keyring"; then
+if ! "${tool[@]}" check "$metadata" "$work/regenerated.xml" "$supplement" "$signatures" "$keyring"; then
   echo "Gradle dependency verification metadata is stale or invalid." >&2
   echo "Run scripts/gradle-dependency-verification.sh update, review the diff and commit it." >&2
   echo "See docs/gradle-dependency-verification.md." >&2

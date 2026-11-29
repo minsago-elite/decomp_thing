@@ -1,34 +1,36 @@
 #!/usr/bin/env python3
 """Maintain and check gradle/verification-metadata.xml (#2044).
 
-finalize METADATA SUPPLEMENT
+finalize METADATA SUPPLEMENT FILES_2_1 SIGNATURES
     After Gradle regenerates METADATA, add the independently verified pins in
     SUPPLEMENT and scope every trusted key to exact pinned files. Gradle groups
     trusted keys by group or regular expression, so a correctly signed but unpinned
     version, classifier or metadata file would pass on its signature alone. After
-    this step, each trusted key names group, name, version and file, and only for
-    files that the metadata also pins by SHA-256.
+    this step, each trusted key names group, name, version and file, only for
+    pinned files that have a detached signature in the Gradle cache's FILES_2_1
+    tree. SIGNATURES is rewritten with the SHA-256 of each of those signatures.
 
-check COMMITTED REGENERATED SUPPLEMENT KEYRING
+check COMMITTED REGENERATED SUPPLEMENT SIGNATURES KEYRING
     Compare only the artifact names and SHA-256 values. COMMITTED must pin
     exactly the artifacts of REGENERATED, a SHA-256-only regeneration, plus
     SUPPLEMENT; a supplement entry may also be generated, with the same SHA-256.
-    Then validate the committed verification settings and trust rules
-    on their own.
+    Then validate the committed verification settings and trust rules on their
+    own: SIGNATURES must list exactly the trusted files.
 
-build-repository METADATA FILES_2_1 OUTPUT
+build-repository METADATA SIGNATURES FILES_2_1 OUTPUT
     Copy every pinned artifact from a Gradle cache's files-2.1 tree into a new
     Maven-layout repository, keeping only files whose SHA-256 matches the
-    metadata, plus their detached .asc signatures. A file is published at the
-    URL that its pinned Gradle Module file declares. Fail if a pinned artifact
-    is missing. Each module gets a maven-metadata.xml that lists exactly its
-    pinned versions. Then write verified-repository.sha256.
+    metadata, plus exactly the detached .asc signatures listed in SIGNATURES. A
+    file is published at the URL that its pinned Gradle Module file declares.
+    Fail if a pinned artifact or listed signature is missing. Each module gets a
+    maven-metadata.xml that lists exactly its pinned versions. Then write
+    verified-repository.sha256.
 
-validate-repository METADATA REPOSITORY
+validate-repository METADATA SIGNATURES REPOSITORY
     Fail unless REPOSITORY holds exactly the layout build-repository derives from
-    METADATA, byte for byte: every pinned file, every version listing and the
-    manifest. The only other files allowed are detached .asc signatures of
-    pinned files. Run it before using a restored repository.
+    METADATA and SIGNATURES, byte for byte: every pinned file, every listed
+    signature, every version listing and the manifest. Run it before using a
+    restored repository.
 """
 import hashlib
 import json
@@ -73,7 +75,16 @@ def pins(root, path):
         coordinate = tuple(component.attrib.get(k) for k in ("group", "name", "version"))
         if None in coordinate:
             fail(f"{path}: incomplete component {component.attrib}")
+        for child in component:
+            if local(child.tag) != "artifact":
+                fail(f"{path}: unexpected <{local(child.tag)}> in {':'.join(coordinate)}")
         for artifact in component.iterfind("v:artifact", Q):
+            for check in artifact:
+                # <also-trust> under <sha256> would admit another checksum, and
+                # any other element would change what Gradle accepts.
+                if local(check.tag) not in ("sha256", "pgp") or len(check):
+                    fail(f"{path}: {':'.join(coordinate)} {artifact.attrib.get('name')} has an unsupported "
+                         f"<{local(check.tag)}> or nested element")
             values = [c.attrib.get("value") for c in artifact if local(c.tag) == "sha256"]
             if len(values) != 1 or not SHA256.fullmatch(values[0] or ""):
                 fail(f"{path}: {':'.join(coordinate)} {artifact.attrib.get('name')} needs exactly one SHA-256")
@@ -90,13 +101,48 @@ def supplement(path):
         if not line.strip() or line.startswith("#"):
             continue
         fields = line.split("\t")
-        if len(fields) != 4 or fields[0].count(":") != 2 or not SHA256.fullmatch(fields[2]) or not fields[3].strip():
-            fail(f"{path}:{number}: expected group:name:version<TAB>file<TAB>sha256<TAB>evidence")
+        if (len(fields) != 5 or fields[0].count(":") != 2 or not SHA256.fullmatch(fields[2])
+                or not (fields[3] == "-" or FINGERPRINT.fullmatch(fields[3])) or not fields[4].strip()):
+            fail(f"{path}:{number}: expected group:name:version<TAB>file<TAB>sha256<TAB>signer or -<TAB>evidence")
         key = (*fields[0].split(":"), fields[1])
         if key in result:
             fail(f"{path}:{number}: duplicate entry")
-        result[key] = (fields[2], fields[3].strip())
+        result[key] = (fields[2], None if fields[3] == "-" else fields[3], fields[4].strip())
     return result
+
+
+def signatures(path):
+    """Map (group, name, version, file) to the SHA-256 of file's .asc signature."""
+    result = {}
+    for number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if len(fields) != 3 or fields[0].count(":") != 2 or not SHA256.fullmatch(fields[2]):
+            fail(f"{path}:{number}: expected group:name:version<TAB>file<TAB>sha256 of file.asc")
+        key = (*fields[0].split(":"), fields[1])
+        if key in result:
+            fail(f"{path}:{number}: duplicate entry")
+        result[key] = fields[2]
+    return result
+
+
+SIGNATURES_HEADER = """# Detached signatures that dependency verification relies on (#2044).
+# Generated by scripts/gradle-dependency-verification.sh update; don't edit.
+# Each file below is covered by an exact trusted-key rule in
+# gradle/verification-metadata.xml, and the SHA-256 is that of the file's .asc.
+# The verified repository must hold exactly these signatures.
+# Fields, separated by one tab: group:name:version, file, SHA-256 of file.asc.
+"""
+
+
+def cache_candidates(files):
+    candidates = {}
+    for path in sorted(Path(files).glob("*/*/*/*/*")):
+        parts = path.relative_to(files).parts
+        if not path.is_symlink() and path.is_file() and all(SAFE_NAME.fullmatch(p) for p in parts):
+            candidates.setdefault((*parts[:3], parts[4]), []).append(path)
+    return candidates
 
 
 def element(tag, attrib, indent, children=()):
@@ -143,7 +189,7 @@ def matches(rule, coordinate, file):
     return True
 
 
-def finalize(metadata, supplement_path):
+def finalize(metadata, supplement_path, files, signatures_path):
     root = parse(metadata)
     extra = supplement(supplement_path)
     configuration = []
@@ -167,7 +213,7 @@ def finalize(metadata, supplement_path):
             components.setdefault(coordinate, {})[artifact.attrib["name"]] = [
                 (local(c.tag), dict(c.attrib)) for c in artifact]
     pins(root, metadata)
-    for (group, name, version, file), (value, evidence) in extra.items():
+    for (group, name, version, file), (value, _, evidence) in extra.items():
         existing = components.get((group, name, version), {}).get(file)
         if existing is not None:
             # The generator records some of these only on some runs, for example
@@ -191,7 +237,38 @@ def finalize(metadata, supplement_path):
             if not matched:
                 fail(f"trusted key {fingerprint} matches no pinned file: {rule}")
             trust.setdefault(fingerprint, set()).update(matched)
+    ignored_ids = {k.get("id", "") for k in ignored}
+    for key, (_, signer, _) in extra.items():
+        if signer is not None:
+            if any(signer.endswith(i) for i in ignored_ids):
+                fail(f"supplement signer {signer} is an ignored key")
+            trust.setdefault(signer, set()).add(key)
+    # Keep trust only where the Gradle cache has the file's detached signature,
+    # and pin that signature's bytes.
+    pinned = {(*c, f): next(a["value"] for t, a in checks if t == "sha256")
+              for c, files_ in components.items() for f, checks in files_.items()}
+    candidates = cache_candidates(files)
+    urls = published_urls(pinned, lambda key, url: [p.read_bytes() for p in candidates.get(key, [])])
+    signed = {}
+    for fingerprint in list(trust):
+        for key in sorted(trust[fingerprint]):
+            asc = {p.read_bytes() for p in candidates.get((*key[:3], urls.get(key, key[3]) + ".asc"), [])}
+            if len(asc) > 1:
+                fail(f"{':'.join(key)} has more than one distinct signature in {files}")
+            if not asc:
+                trust[fingerprint].discard(key)
+                continue
+            digest = hashlib.sha256(asc.pop()).hexdigest()
+            if signed.setdefault(key, digest) != digest:
+                fail(f"{':'.join(key)} has conflicting signatures")
+        if not trust[fingerprint]:
+            del trust[fingerprint]
+    for key, (_, signer, _) in extra.items():
+        if signer is not None and key not in signed:
+            fail(f"{':'.join(key)}: no signature for supplement signer {signer} in {files}")
     Path(metadata).write_text(render(configuration, ignored, trust, components), encoding="utf-8")
+    Path(signatures_path).write_text(SIGNATURES_HEADER + "".join(
+        f"{g}:{n}:{v}\t{f}\t{d}\n" for (g, n, v, f), d in sorted(signed.items())), encoding="utf-8")
 
 
 def keyring_ids(path):
@@ -199,7 +276,7 @@ def keyring_ids(path):
     return set(re.findall(r"^(?:pub|sub) +([0-9A-F]{16})$", text, re.M))
 
 
-def validate(root, path, keyring):
+def validate(root, path, keyring, signatures_path):
     settings = {local(n.tag): n for n in root.find("v:configuration", Q)}
     expected = {"verify-metadata": "true", "verify-signatures": "true", "keyring-format": "armored"}
     for tag, value in expected.items():
@@ -214,6 +291,7 @@ def validate(root, path, keyring):
     pinned = pins(root, path)
     known = keyring_ids(keyring)
     rules = 0
+    trusted = set()
     for key in root.iterfind("v:configuration/v:trusted-keys/v:trusted-key", Q):
         fingerprint = key.attrib.get("id", "")
         if not FINGERPRINT.fullmatch(fingerprint):
@@ -230,17 +308,22 @@ def validate(root, path, keyring):
                 fail(f"{path}: trusted key {fingerprint} rule must name exactly group, name, version and file: {rule}")
             if (rule["group"], rule["name"], rule["version"], rule["file"]) not in pinned:
                 fail(f"{path}: trusted key {fingerprint} trusts an unpinned file: {rule}")
+            trusted.add((rule["group"], rule["name"], rule["version"], rule["file"]))
+    listed = set(signatures(signatures_path))
+    if listed != trusted:
+        fail(f"{signatures_path} must list exactly the trusted files; unlisted {sorted(trusted - listed)[:3]}, "
+             f"untrusted {sorted(listed - trusted)[:3]}")
     return pinned, rules
 
 
-def check(committed_path, regenerated_path, supplement_path, keyring):
-    committed, rules = validate(parse(committed_path), committed_path, keyring)
+def check(committed_path, regenerated_path, supplement_path, signatures_path, keyring):
+    committed, rules = validate(parse(committed_path), committed_path, keyring, signatures_path)
     regenerated = pins(parse(regenerated_path), regenerated_path)
     extra = supplement(supplement_path)
     conflicts = sorted(k for k in set(extra) & set(regenerated) if regenerated[k] != extra[k][0])
     if conflicts:
         fail(f"generated SHA-256 differs from {supplement_path}: {conflicts}")
-    expected = {**regenerated, **{k: v for k, (v, _) in extra.items()}}
+    expected = {**regenerated, **{k: v for k, (v, _, _) in extra.items()}}
     problems = []
     for key in sorted(set(expected) | set(committed)):
         label = f"{':'.join(key[:3])} {key[3]}"
@@ -254,7 +337,7 @@ def check(committed_path, regenerated_path, supplement_path, keyring):
         print("\n".join(problems), file=sys.stderr)
         fail(f"{len(problems)} artifact difference(s); run scripts/gradle-dependency-verification.sh update")
     print(f"{len(committed)} pinned artifacts match the resolved build "
-          f"({len(extra)} supplemental); {rules} exact trusted-key rules are valid")
+          f"({len(extra)} supplemental); {rules} exact trusted-key rules, each with a pinned signature")
 
 
 def module_urls(data, label):
@@ -274,6 +357,19 @@ def module_urls(data, label):
     return urls
 
 
+def published_urls(pinned, read):
+    """Map pinned files to the URL their pinned Gradle Module file declares."""
+    published = {}
+    for key in pinned:
+        if key[3].endswith(".module"):
+            data = next((d for d in read(key, key[3]) if hashlib.sha256(d).hexdigest() == pinned[key]), None)
+            if data is not None:
+                for name, url in module_urls(data, ":".join(key)).items():
+                    if (*key[:3], name) in pinned:
+                        published[(*key[:3], name)] = url
+    return published
+
+
 def repository_layout(pinned, read):
     """Return {relative path: bytes} for the pinned files that read() supplies.
 
@@ -286,17 +382,11 @@ def repository_layout(pinned, read):
     def pick(key, url):
         return next((d for d in read(key, url) if hashlib.sha256(d).hexdigest() == pinned[key]), None)
 
-    published = {}
-    modules = {k: pick(k, k[3]) for k in pinned if k[3].endswith(".module")}
-    for key, data in modules.items():
-        if data is not None:
-            for name, url in module_urls(data, ":".join(key)).items():
-                if (*key[:3], name) in pinned:
-                    published[(*key[:3], name)] = url
+    published = published_urls(pinned, read)
     found, missing = {}, []
     for key in sorted(pinned):
         url = published.get(key, key[3])
-        data = modules[key] if key in modules else pick(key, url)
+        data = pick(key, url)
         if data is None:
             missing.append(key)
         else:
@@ -315,7 +405,7 @@ def repository_layout(pinned, read):
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             f"<metadata><groupId>{group}</groupId><artifactId>{name}</artifactId>"
             f"<versioning><versions>{listing}</versions></versioning></metadata>\n").encode()
-    return layout, set(found)
+    return layout, published
 
 
 def write_manifest(output, entries):
@@ -324,40 +414,45 @@ def write_manifest(output, entries):
     return hashlib.sha256(manifest.encode()).hexdigest()
 
 
-def build_repository(metadata, files, output):
+def signature_paths(signed, published):
+    return {Path(*g.split("."), n, v, published.get((g, n, v, f), f) + ".asc").as_posix(): (g, n, v, f)
+            for g, n, v, f in signed}
+
+
+def build_repository(metadata, signatures_path, files, output):
     pinned = pins(parse(metadata), metadata)
+    signed = signatures(signatures_path)
     files, output = Path(files), Path(output)
     if output.exists() or output.is_symlink():
         fail(f"{output} already exists")
-    candidates = {}
-    for path in sorted(files.glob("*/*/*/*/*")):
-        parts = path.relative_to(files).parts
-        if not path.is_symlink() and path.is_file() and all(SAFE_NAME.fullmatch(p) for p in parts):
-            candidates.setdefault((*parts[:3], parts[4]), []).append(path)
+    candidates = cache_candidates(files)
 
     def read(key, url):
         return [p.read_bytes() for p in candidates.get(key, []) + candidates.get((*key[:3], url), [])]
 
     layout, published = repository_layout(pinned, read)
-    # Detached signatures aren't pinned. Gradle uses them only to verify the
-    # signature of a pinned file, whose SHA-256 it still checks, so a bad one can
-    # only fail the build.
-    for group, name, version, url in published:
-        for path in candidates.get((group, name, version, url + ".asc"), [])[:1]:
-            layout[Path(*group.split("."), name, version, url + ".asc").as_posix()] = path.read_bytes()
+    # Exactly the committed detached signatures, so a repository can't lose or
+    # replace the signature that a trusted-key rule relies on.
+    for relative, key in signature_paths(signed, published).items():
+        url = relative.rsplit("/", 1)[1]
+        data = next((p.read_bytes() for p in candidates.get((*key[:3], url), [])
+                     if hashlib.sha256(p.read_bytes()).hexdigest() == signed[key]), None)
+        if data is None:
+            fail(f"{files}: the pinned signature {url} of {':'.join(key[:3])} is missing or altered")
+        layout[relative] = data
     for relative, data in layout.items():
         target = output / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
     digest = write_manifest(output, layout)
-    signatures = sum(1 for p in layout if p.endswith(".asc"))
-    print(f"verified repository: {len(pinned)} pinned artifacts, {signatures} signatures, "
+    print(f"verified repository: {len(pinned)} pinned artifacts, {len(signed)} pinned signatures, "
           f"manifest {digest}")
 
 
-def validate_repository(metadata, repository):
+def validate_repository(metadata, signatures_path, repository):
     """Require REPOSITORY to be exactly what the committed metadata determines."""
     pinned = pins(parse(metadata), metadata)
+    signed = signatures(signatures_path)
     root = Path(repository)
     if root.is_symlink() or not root.is_dir():
         fail(f"{root} is not a directory")
@@ -374,14 +469,17 @@ def validate_repository(metadata, repository):
         return [path.read_bytes()] if path else []
 
     expected, published = repository_layout(pinned, read)
-    signatures = {Path(*g.split("."), n, v, u + ".asc").as_posix() for g, n, v, u in published}
+    expected_signatures = signature_paths(signed, published)
     for relative, path in present.items():
         if relative in expected:
             if path.read_bytes() != expected[relative]:
                 fail(f"{root}: {relative} differs from the pinned content")
-        elif relative not in signatures:
-            fail(f"{root}: {relative} is not a pinned file")
-    absent = sorted(set(expected) - set(present))
+        elif relative in expected_signatures:
+            if hashlib.sha256(path.read_bytes()).hexdigest() != signed[expected_signatures[relative]]:
+                fail(f"{root}: signature {relative} differs from the pinned signature")
+        else:
+            fail(f"{root}: {relative} is neither a pinned file nor a pinned signature")
+    absent = sorted((set(expected) | set(expected_signatures)) - set(present))
     if absent:
         fail(f"{root}: missing {absent[:3]}")
     manifest = root / MANIFEST
@@ -390,13 +488,13 @@ def validate_repository(metadata, repository):
     if not manifest.is_file() or manifest.read_text(encoding="ascii") != expected_manifest:
         fail(f"{root}: {MANIFEST} doesn't match the repository")
     print(f"verified repository matches {metadata}: {len(pinned)} pinned artifacts, "
-          f"{len(present) - len(expected)} signatures, manifest "
+          f"{len(signed)} pinned signatures, manifest "
           f"{hashlib.sha256(expected_manifest.encode()).hexdigest()}")
 
 
 def main():
-    commands = {"finalize": (finalize, 2), "check": (check, 4), "build-repository": (build_repository, 3),
-                "validate-repository": (validate_repository, 2)}
+    commands = {"finalize": (finalize, 4), "check": (check, 5), "build-repository": (build_repository, 4),
+                "validate-repository": (validate_repository, 3)}
     if len(sys.argv) < 2 or sys.argv[1] not in commands or len(sys.argv) - 2 != commands[sys.argv[1]][1]:
         raise SystemExit(__doc__)
     function, _ = commands[sys.argv[1]]

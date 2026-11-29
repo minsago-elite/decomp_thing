@@ -46,7 +46,7 @@ if [ -n "${ARCHIVAL_GRADLE_REPOSITORY:-}" ] && [ -f "$ARCHIVAL_GRADLE_REPOSITORY
     exit 2
   fi
   python3 -I -B scripts/gradle-verification-metadata.py validate-repository \
-    gradle/verification-metadata.xml "$ARCHIVAL_GRADLE_REPOSITORY"
+    gradle/verification-metadata.xml gradle/verification-signatures.tsv "$ARCHIVAL_GRADLE_REPOSITORY"
   export DECOMP_GRADLE_VERIFIED_REPOSITORY="$ARCHIVAL_GRADLE_REPOSITORY"
   set -- --init-script scripts/gradle-verified-repository.init.gradle.kts
   echo "archival Gradle dependencies: only from the verified repository $ARCHIVAL_GRADLE_REPOSITORY"

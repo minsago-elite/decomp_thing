@@ -6,13 +6,12 @@
       <keyring-format>armored</keyring-format>
       <key-servers enabled="false"/>
       <ignored-keys>
-         <ignored-key id="1FD471E03E7C9B92" reason="Key couldn't be downloaded from any key server"/>
          <ignored-key id="3D5839A2262CBBFB" reason="Key couldn't be downloaded from any key server"/>
-         <ignored-key id="824B40F0D3D8E241" reason="Key couldn't be downloaded from any key server"/>
       </ignored-keys>
       <trusted-keys>
          <trusted-key id="28118C070CB22A0175A2E8D43D12CA2AC19F3181">
             <trusting group="com.fasterxml" name="oss-parent" version="75" file="oss-parent-75.pom"/>
+            <trusting group="com.fasterxml.jackson" name="jackson-base" version="2.21.5" file="jackson-base-2.21.5.pom"/>
             <trusting group="com.fasterxml.jackson" name="jackson-bom" version="2.21.5" file="jackson-bom-2.21.5.pom"/>
             <trusting group="com.fasterxml.jackson" name="jackson-parent" version="2.21" file="jackson-parent-2.21.pom"/>
             <trusting group="com.fasterxml.jackson.core" name="jackson-core" version="2.21.5" file="jackson-core-2.21.5.jar"/>
@@ -51,6 +50,14 @@
             <trusting group="io.github.oshai" name="kotlin-logging-jvm" version="7.0.0" file="kotlin-logging-jvm-7.0.0.jar"/>
             <trusting group="io.github.oshai" name="kotlin-logging-jvm" version="7.0.0" file="kotlin-logging-jvm-7.0.0.module"/>
          </trusted-key>
+         <trusted-key id="4E9BF82D00CCE296867657F21FD471E03E7C9B92">
+            <trusting group="io.github.optimumcode" name="json-schema-validator" version="0.5.5" file="json-schema-validator-0.5.5.module"/>
+            <trusting group="io.github.optimumcode" name="json-schema-validator-jvm" version="0.5.5" file="json-schema-validator-jvm-0.5.5.jar"/>
+            <trusting group="io.github.optimumcode" name="json-schema-validator-jvm" version="0.5.5" file="json-schema-validator-jvm-0.5.5.module"/>
+            <trusting group="io.github.optimumcode" name="karacteristics" version="0.0.8" file="karacteristics-0.0.8.module"/>
+            <trusting group="io.github.optimumcode" name="karacteristics-jvm" version="0.0.8" file="karacteristics-jvm-0.0.8.jar"/>
+            <trusting group="io.github.optimumcode" name="karacteristics-jvm" version="0.0.8" file="karacteristics-jvm-0.0.8.module"/>
+         </trusted-key>
          <trusted-key id="60200AC4AE761F1614D6C46766D68DAA073BE985">
             <trusting group="org.slf4j" name="slf4j-api" version="2.0.16" file="slf4j-api-2.0.16.jar"/>
             <trusting group="org.slf4j" name="slf4j-api" version="2.0.16" file="slf4j-api-2.0.16.pom"/>
@@ -58,6 +65,10 @@
             <trusting group="org.slf4j" name="slf4j-nop" version="2.0.16" file="slf4j-nop-2.0.16.jar"/>
             <trusting group="org.slf4j" name="slf4j-nop" version="2.0.16" file="slf4j-nop-2.0.16.pom"/>
             <trusting group="org.slf4j" name="slf4j-parent" version="2.0.16" file="slf4j-parent-2.0.16.pom"/>
+         </trusted-key>
+         <trusted-key id="64EE0DF33CBEB345471E1233824B40F0D3D8E241">
+            <trusting group="io.airlift" name="aircompressor" version="2.0.3" file="aircompressor-2.0.3.jar"/>
+            <trusting group="io.airlift" name="aircompressor" version="2.0.3" file="aircompressor-2.0.3.pom"/>
          </trusted-key>
          <trusted-key id="6C171BBE85F08E2511CAE924388D8FD98D54A2BE">
             <trusting group="com.doist.x" name="normalize" version="1.3.3" file="normalize-1.3.3.module"/>
@@ -193,8 +204,14 @@
             <trusting group="org.apiguardian" name="apiguardian-api" version="1.1.2" file="apiguardian-api-1.1.2.jar"/>
             <trusting group="org.apiguardian" name="apiguardian-api" version="1.1.2" file="apiguardian-api-1.1.2.module"/>
             <trusting group="org.junit" name="junit-bom" version="5.10.1" file="junit-bom-5.10.1.module"/>
+            <trusting group="org.junit" name="junit-bom" version="5.10.1" file="junit-bom-5.10.1.pom"/>
+            <trusting group="org.junit" name="junit-bom" version="5.12.2" file="junit-bom-5.12.2.module"/>
             <trusting group="org.junit" name="junit-bom" version="5.12.2" file="junit-bom-5.12.2.pom"/>
+            <trusting group="org.junit" name="junit-bom" version="5.13.1" file="junit-bom-5.13.1.module"/>
             <trusting group="org.junit" name="junit-bom" version="5.13.1" file="junit-bom-5.13.1.pom"/>
+            <trusting group="org.junit" name="junit-bom" version="5.14.1" file="junit-bom-5.14.1.module"/>
+            <trusting group="org.junit" name="junit-bom" version="5.14.1" file="junit-bom-5.14.1.pom"/>
+            <trusting group="org.junit" name="junit-bom" version="5.8.0-M1" file="junit-bom-5.8.0-M1.module"/>
             <trusting group="org.junit" name="junit-bom" version="5.8.0-M1" file="junit-bom-5.8.0-M1.pom"/>
             <trusting group="org.junit.jupiter" name="junit-jupiter-api" version="5.10.1" file="junit-jupiter-api-5.10.1.jar"/>
             <trusting group="org.junit.jupiter" name="junit-jupiter-api" version="5.10.1" file="junit-jupiter-api-5.10.1.module"/>
@@ -267,6 +284,11 @@
       <component group="com.fasterxml" name="oss-parent" version="75">
          <artifact name="oss-parent-75.pom">
             <sha256 value="fcbbf1c18c9047e6917d384f2064e21b42a58fc85fb0523a9e2e015eff7c619d" origin="Generated by Gradle"/>
+         </artifact>
+      </component>
+      <component group="com.fasterxml.jackson" name="jackson-base" version="2.21.5">
+         <artifact name="jackson-base-2.21.5.pom">
+            <sha256 value="4f4e2bea00ffe575f5ec054c07a4fbc34c1955d8635c01a3e88013bf2c71deff" origin="Independently verified" reason="Read on a clean Gradle home but not recorded by the generator; bytes identical from repo.maven.apache.org, the Google Maven Central mirror and Gradle's download; matches Maven Central .sha256 and .sha1; gpg-verified signature by the trusted key"/>
          </artifact>
       </component>
       <component group="com.fasterxml.jackson" name="jackson-bom" version="2.21.5">
@@ -350,36 +372,36 @@
       </component>
       <component group="io.airlift" name="aircompressor" version="2.0.3">
          <artifact name="aircompressor-2.0.3.jar">
-            <sha256 value="b86bb66f610079e0bf790d62e2ff68853eb0dc4748a6d68ae28bce92b68094aa" origin="Generated by Gradle" reason="A key couldn't be downloaded"/>
+            <sha256 value="b86bb66f610079e0bf790d62e2ff68853eb0dc4748a6d68ae28bce92b68094aa" origin="Generated by Gradle"/>
          </artifact>
          <artifact name="aircompressor-2.0.3.pom">
-            <sha256 value="0e80c936e1706ecd2b33ac7a85c5351c273b39a85dd524cd785eb544ffe6046d" origin="Generated by Gradle" reason="A key couldn't be downloaded"/>
+            <sha256 value="0e80c936e1706ecd2b33ac7a85c5351c273b39a85dd524cd785eb544ffe6046d" origin="Generated by Gradle"/>
          </artifact>
       </component>
       <component group="io.github.optimumcode" name="json-schema-validator" version="0.5.5">
          <artifact name="json-schema-validator-0.5.5.module">
-            <sha256 value="83a8762284e2587626d55635b81ed17525ab45c692ca065332e22b3af6ea4268" origin="Generated by Gradle" reason="A key couldn't be downloaded"/>
+            <sha256 value="83a8762284e2587626d55635b81ed17525ab45c692ca065332e22b3af6ea4268" origin="Generated by Gradle"/>
          </artifact>
       </component>
       <component group="io.github.optimumcode" name="json-schema-validator-jvm" version="0.5.5">
          <artifact name="json-schema-validator-jvm-0.5.5.jar">
-            <sha256 value="c75dddbea600503eada9a2d053fedd66efe3c45a618cab329b37c8e9fc174714" origin="Generated by Gradle" reason="A key couldn't be downloaded"/>
+            <sha256 value="c75dddbea600503eada9a2d053fedd66efe3c45a618cab329b37c8e9fc174714" origin="Generated by Gradle"/>
          </artifact>
          <artifact name="json-schema-validator-jvm-0.5.5.module">
-            <sha256 value="b4f42aa77e0a7871de470a00b5b7fa0d636ed7b358e934312593b14c76f3977d" origin="Generated by Gradle" reason="A key couldn't be downloaded"/>
+            <sha256 value="b4f42aa77e0a7871de470a00b5b7fa0d636ed7b358e934312593b14c76f3977d" origin="Generated by Gradle"/>
          </artifact>
       </component>
       <component group="io.github.optimumcode" name="karacteristics" version="0.0.8">
          <artifact name="karacteristics-0.0.8.module">
-            <sha256 value="d8ee74b60ca9a558f41d275743e35d2e0eeb571376c4fa2acfd44e937938c1c8" origin="Generated by Gradle" reason="A key couldn't be downloaded"/>
+            <sha256 value="d8ee74b60ca9a558f41d275743e35d2e0eeb571376c4fa2acfd44e937938c1c8" origin="Generated by Gradle"/>
          </artifact>
       </component>
       <component group="io.github.optimumcode" name="karacteristics-jvm" version="0.0.8">
          <artifact name="karacteristics-jvm-0.0.8.jar">
-            <sha256 value="71ec857eaf4a6623b855601662e29b59ca5318009203f99208ae3235ce95ba1a" origin="Generated by Gradle" reason="A key couldn't be downloaded"/>
+            <sha256 value="71ec857eaf4a6623b855601662e29b59ca5318009203f99208ae3235ce95ba1a" origin="Generated by Gradle"/>
          </artifact>
          <artifact name="karacteristics-jvm-0.0.8.module">
-            <sha256 value="09f020ee95fcaf402623d1b6dba821d7674268ed53d35412e7983c09b74bd1eb" origin="Generated by Gradle" reason="A key couldn't be downloaded"/>
+            <sha256 value="09f020ee95fcaf402623d1b6dba821d7674268ed53d35412e7983c09b74bd1eb" origin="Generated by Gradle"/>
          </artifact>
       </component>
       <component group="io.github.oshai" name="kotlin-logging" version="7.0.0">
@@ -847,7 +869,7 @@
       </component>
       <component group="org.jetbrains.kotlinx" name="kotlinx-coroutines-bom" version="1.8.0">
          <artifact name="kotlinx-coroutines-bom-1.8.0.pom">
-            <sha256 value="1239e9dbe1397cd5971342956b2511bc3ace7b641842e4372a088dcfa8b9ad55" origin="Independently verified" reason="Evicted BOM POM read by the Kotlin plugin classpath; checked against Maven Central .sha256/.sha1, a second mirror and its PGP signature"/>
+            <sha256 value="1239e9dbe1397cd5971342956b2511bc3ace7b641842e4372a088dcfa8b9ad55" origin="Generated by Gradle" reason="A key couldn't be downloaded"/>
          </artifact>
       </component>
       <component group="org.jetbrains.kotlinx" name="kotlinx-coroutines-bom" version="1.9.0">
@@ -957,18 +979,38 @@
          <artifact name="junit-bom-5.10.1.module">
             <sha256 value="21b0afcfffe2ecb3770f5eb00ae7a19feaee94e771fa3918173850dae78067b7" origin="Generated by Gradle"/>
          </artifact>
+         <artifact name="junit-bom-5.10.1.pom">
+            <sha256 value="21c4b0286f4b20069577ff4b20978a85c100ac8a46b6f1c8672fbaab337bc3f2" origin="Independently verified" reason="Read on a clean Gradle home but not recorded by the generator; bytes identical from repo.maven.apache.org, the Google Maven Central mirror and Gradle's download; matches Maven Central .sha256 and .sha1; gpg-verified signature by the trusted key"/>
+         </artifact>
       </component>
       <component group="org.junit" name="junit-bom" version="5.12.2">
+         <artifact name="junit-bom-5.12.2.module">
+            <sha256 value="de70ac5d91a52656d8890a6d23b9e04d99b99b1a0402530decad71bf31b2735e" origin="Independently verified" reason="Read on a clean Gradle home but not recorded by the generator; bytes identical from repo.maven.apache.org, the Google Maven Central mirror and Gradle's download; matches Maven Central .sha256 and .sha1; gpg-verified signature by the trusted key"/>
+         </artifact>
          <artifact name="junit-bom-5.12.2.pom">
             <sha256 value="cef80fec86454f6806bfb0df24669b5c6f32e2cb728539ea859f47dfdc9bbc17" origin="Generated by Gradle"/>
          </artifact>
       </component>
       <component group="org.junit" name="junit-bom" version="5.13.1">
+         <artifact name="junit-bom-5.13.1.module">
+            <sha256 value="33c07ab9724790a6e5859ba07d69117ac530439724545a81c4179e3272c75de8" origin="Independently verified" reason="Read on a clean Gradle home but not recorded by the generator; bytes identical from repo.maven.apache.org, the Google Maven Central mirror and Gradle's download; matches Maven Central .sha256 and .sha1; gpg-verified signature by the trusted key"/>
+         </artifact>
          <artifact name="junit-bom-5.13.1.pom">
             <sha256 value="fa68451ea830572ed43ffe51d75b6a05f7a5e665a602a51f49d6be02063a65f3" origin="Generated by Gradle"/>
          </artifact>
       </component>
+      <component group="org.junit" name="junit-bom" version="5.14.1">
+         <artifact name="junit-bom-5.14.1.module">
+            <sha256 value="278acb11ccc9998694224386f96fb4941a22edb42cb446c92e0f1f33014b6b48" origin="Independently verified" reason="Read on a clean Gradle home but not recorded by the generator; bytes identical from repo.maven.apache.org, the Google Maven Central mirror and Gradle's download; matches Maven Central .sha256 and .sha1; gpg-verified signature by the trusted key"/>
+         </artifact>
+         <artifact name="junit-bom-5.14.1.pom">
+            <sha256 value="01b01dfa366550b40ac5760548a7d728b6109d17c451e83864d1e5e0ce862c94" origin="Independently verified" reason="Read on a clean Gradle home but not recorded by the generator; bytes identical from repo.maven.apache.org, the Google Maven Central mirror and Gradle's download; matches Maven Central .sha256 and .sha1; gpg-verified signature by the trusted key"/>
+         </artifact>
+      </component>
       <component group="org.junit" name="junit-bom" version="5.8.0-M1">
+         <artifact name="junit-bom-5.8.0-M1.module">
+            <sha256 value="be051471303a503f4c22467075b2749041377ddd6d5a8cb0739ded67d916d82d" origin="Independently verified" reason="Read on a clean Gradle home but not recorded by the generator; bytes identical from repo.maven.apache.org, the Google Maven Central mirror and Gradle's download; matches Maven Central .sha256 and .sha1; gpg-verified signature by the trusted key"/>
+         </artifact>
          <artifact name="junit-bom-5.8.0-M1.pom">
             <sha256 value="77144432ffc68bd98a790ab1069619d91032cfc0e4e13c08163aa03da36fd6e2" origin="Generated by Gradle"/>
          </artifact>

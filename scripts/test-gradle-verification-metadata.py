@@ -23,6 +23,10 @@ JAR = b"jar bytes"
 POM = b"<project/>"
 MODULE = json.dumps({"variants": [{"files": [{"name": "lib-jvm-1.0.jar", "url": "lib-1.0.jar"}]}]}).encode()
 OLD_POM = b"<project>old</project>"
+EVICTED = b"<project>evicted</project>"
+SIGNATURE = b"jar signature"
+OLD_SIGNATURE = b"old pom signature"
+EVICTED_SIGNATURE = b"evicted signature"
 
 
 def metadata(trusted, components, settings=None):
@@ -54,6 +58,7 @@ class Tool(unittest.TestCase):
         self.keyring.write_text(f"pub    {KEY[-16:]}\nuid    Example\n", encoding="utf-8")
         self.supplement = self.root / "supplement.tsv"
         self.supplement.write_text("# none\n", encoding="utf-8")
+        self.signatures = self.root / "signatures.tsv"
 
     def run_tool(self, *args):
         return subprocess.run([sys.executable, "-I", "-B", str(TOOL), *map(str, args)],
@@ -67,36 +72,47 @@ class Tool(unittest.TestCase):
     def finalized(self):
         path = self.write("metadata.xml", metadata(
             f'<trusted-key id="{KEY}" group="^org[.]example($|([.].*))" regex="true"/>', COMPONENTS))
-        result = self.run_tool("finalize", path, self.supplement)
+        result = self.run_tool("finalize", path, self.supplement, self.cache(), self.signatures)
         self.assertEqual(0, result.returncode, result.stderr)
         return path
 
-    def test_finalize_scopes_regex_trust_to_exact_pinned_files(self):
+    def test_finalize_scopes_regex_trust_to_exact_signed_pinned_files(self):
         text = self.finalized().read_text()
         self.assertNotIn("regex", text)
-        for file in ("lib-1.0.module", "lib-jvm-1.0.jar", "lib-0.9.pom"):
+        for file in ("lib-jvm-1.0.jar", "lib-0.9.pom"):
             self.assertIn(f'file="{file}"', text)
+        # No detached signature in the cache: no trust, and no signature pin.
+        self.assertNotIn('file="lib-1.0.module"', text)
         self.assertNotIn('file="tool-2.0.pom"', text)
         self.assertIn('<key-servers enabled="false"/>', text)
+        listed = self.signatures.read_text()
+        self.assertIn(f"org.example:lib:1.0\tlib-jvm-1.0.jar\t{sha(SIGNATURE)}", listed)
+        self.assertIn(f"org.example:lib:0.9\tlib-0.9.pom\t{sha(OLD_SIGNATURE)}", listed)
+        self.assertNotIn("lib-1.0.module", listed)
 
-    def test_finalize_merges_supplement_and_rejects_a_conflict(self):
-        extra = b"evicted"
-        self.supplement.write_text(f"org.example:bom:1.0\tbom-1.0.pom\t{sha(extra)}\tevidence\n")
-        self.assertIn(sha(extra), self.finalized().read_text())
-        path = self.write("conflict.xml", metadata("", COMPONENTS.replace(
-            "</components>", "") + component("org.example", "bom", "1.0", [("bom-1.0.pom", b"other")])))
-        result = self.run_tool("finalize", path, self.supplement)
+    def test_finalize_merges_supplement_with_its_signer_and_rejects_a_conflict(self):
+        self.supplement.write_text(
+            f"org.other:bom:1.0\tbom-1.0.pom\t{sha(EVICTED)}\t{KEY}\tevidence\n"
+            f"org.other:parent:1\tparent-1.pom\t{sha(b'parent')}\t-\tunsigned evidence\n")
+        text = self.finalized().read_text()
+        self.assertIn(sha(EVICTED), text)
+        self.assertIn('name="bom" version="1.0" file="bom-1.0.pom"', text)
+        self.assertNotIn('file="parent-1.pom"', text)
+        self.assertIn(f"org.other:bom:1.0\tbom-1.0.pom\t{sha(EVICTED_SIGNATURE)}", self.signatures.read_text())
+        path = self.write("conflict.xml", metadata("", COMPONENTS + component(
+            "org.other", "bom", "1.0", [("bom-1.0.pom", b"other")])))
+        result = self.run_tool("finalize", path, self.supplement, self.cache(), self.signatures)
         self.assertNotEqual(0, result.returncode)
         self.assertIn("differs", result.stderr)
 
     def test_check_accepts_matching_pins_and_reports_each_difference(self):
         committed = self.finalized()
         regenerated = self.write("regenerated.xml", metadata("", COMPONENTS))
-        self.assertEqual(0, self.run_tool("check", committed, regenerated, self.supplement, self.keyring).returncode)
+        self.assertEqual(0, self.run_tool("check", committed, regenerated, self.supplement, self.signatures, self.keyring).returncode)
         changed = COMPONENTS.replace(sha(POM), sha(b"changed")) + component("org.new", "dep", "1.0", [("dep-1.0.jar", b"n")])
         changed = changed.replace(component("org.example", "lib", "0.9", [("lib-0.9.pom", OLD_POM)]), "")
         result = self.run_tool("check", committed, self.write("changed.xml", metadata("", changed)),
-                               self.supplement, self.keyring)
+                               self.supplement, self.signatures, self.keyring)
         self.assertNotEqual(0, result.returncode)
         for marker in ("+ org.new:dep:1.0", "- org.example:lib:0.9", "! org.other:tool:2.0"):
             self.assertIn(marker, result.stderr)
@@ -111,68 +127,120 @@ class Tool(unittest.TestCase):
         }
         for label, rule in rules.items():
             committed = self.write(f"{label}.xml", metadata(rule, COMPONENTS))
-            result = self.run_tool("check", committed, regenerated, self.supplement, self.keyring)
+            self.signatures.write_text(f"org.other:tool:2.0\ttool-2.0.pom\t{sha(b'x')}\n"
+                                       f"org.other:tool:2.0\ttool-2.0-sources.jar\t{sha(b'x')}\n")
+            result = self.run_tool("check", committed, regenerated, self.supplement, self.signatures, self.keyring)
             self.assertNotEqual(0, result.returncode, label)
+        self.signatures.write_text("")
         servers = self.write("servers.xml", metadata("", COMPONENTS, settings=(
             "<verify-metadata>true</verify-metadata><verify-signatures>true</verify-signatures>"
             "<keyring-format>armored</keyring-format>")))
-        self.assertNotEqual(0, self.run_tool("check", servers, regenerated, self.supplement, self.keyring).returncode)
+        self.assertNotEqual(0, self.run_tool("check", servers, regenerated, self.supplement, self.signatures, self.keyring).returncode)
         trust = self.write("trust.xml", metadata("", COMPONENTS).replace(
             "<trusted-keys>", '<trusted-artifacts><trust group="org.other"/></trusted-artifacts><trusted-keys>'))
-        self.assertNotEqual(0, self.run_tool("check", trust, regenerated, self.supplement, self.keyring).returncode)
+        self.assertNotEqual(0, self.run_tool("check", trust, regenerated, self.supplement, self.signatures, self.keyring).returncode)
 
     def cache(self, extra=()):
         files = self.root / "files-2.1"
         entries = [("org.example", "lib", "1.0", "lib-1.0.module", MODULE),
                    ("org.example", "lib", "1.0", "lib-jvm-1.0.jar", JAR),
-                   ("org.example", "lib", "1.0", "lib-1.0.jar.asc", b"signature"),
+                   # Gradle stores a renamed file's signature under its URL.
+                   ("org.example", "lib", "1.0", "lib-1.0.jar.asc", SIGNATURE),
                    ("org.example", "lib", "0.9", "lib-0.9.pom", OLD_POM),
-                   ("org.other", "tool", "2.0", "tool-2.0.pom", POM), *extra]
+                   ("org.example", "lib", "0.9", "lib-0.9.pom.asc", OLD_SIGNATURE),
+                   ("org.other", "tool", "2.0", "tool-2.0.pom", POM),
+                   ("org.other", "bom", "1.0", "bom-1.0.pom", EVICTED),
+                   ("org.other", "bom", "1.0", "bom-1.0.pom.asc", EVICTED_SIGNATURE),
+                   ("org.other", "parent", "1", "parent-1.pom", b"parent"), *extra]
         for group, name, version, file, data in entries:
             path = files / group / name / version / hashlib.sha1(data).hexdigest() / file
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
         return files
 
-    def test_repository_uses_module_urls_version_listings_and_validates(self):
+    def test_check_rejects_also_trust_and_unlisted_signatures(self):
+        committed = self.finalized()
+        regenerated = self.write("regenerated.xml", metadata("", COMPONENTS))
+        tool = (self.supplement, self.signatures, self.keyring)
+        self.assertEqual(0, self.run_tool("check", committed, regenerated, *tool).returncode)
+        text = committed.read_text()
+        also = self.write("also.xml", text.replace(f'<sha256 value="{sha(POM)}"/>', (
+            f'<sha256 value="{sha(POM)}"><also-trust value="{"0" * 64}"/></sha256>')))
+        result = self.run_tool("check", also, regenerated, *tool)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("unsupported", result.stderr)
+        sibling = self.write("sibling.xml", text.replace(f'<sha256 value="{sha(POM)}"/>', (
+            f'<sha256 value="{sha(POM)}"/><sha512 value="{"0" * 128}"/>')))
+        self.assertNotEqual(0, self.run_tool("check", sibling, regenerated, *tool).returncode)
+        listed = self.signatures.read_text()
+        self.signatures.write_text("".join(l for l in listed.splitlines(True) if "lib-0.9.pom" not in l))
+        result = self.run_tool("check", committed, regenerated, *tool)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("exactly the trusted files", result.stderr)
+
+    def repository(self):
         committed = self.finalized()
         repository = self.root / "repository"
-        result = self.run_tool("build-repository", committed, self.cache([
+        result = self.run_tool("build-repository", committed, self.signatures, self.cache([
             ("org.other", "tool", "2.0", "tool-2.0.jar", b"unpinned"),
-            ("org.other", "tool", "2.0", "tool-2.0.pom", b"tampered duplicate")]), repository)
+            ("org.other", "tool", "2.0", "tool-2.0.pom", b"tampered duplicate"),
+            ("org.other", "tool", "2.0", "tool-2.0.pom.asc", b"unpinned signature")]), repository)
         self.assertEqual(0, result.returncode, result.stderr)
+        return committed, repository
+
+    def tampered(self, committed, repository, mutate, consistent_manifest=True):
+        copy = self.root / f"copy-{len(list(self.root.glob('copy-*')))}"
+        subprocess.run(["cp", "-a", str(repository), str(copy)], check=True)
+        mutate(copy)
+        if consistent_manifest:
+            # A whole replaced cache entry would carry a matching manifest.
+            files = sorted(p for p in copy.rglob("*") if p.is_file() and p.name != "verified-repository.sha256")
+            (copy / "verified-repository.sha256").write_text("".join(
+                f"{sha(p.read_bytes())}  {p.relative_to(copy).as_posix()}\n" for p in files))
+        return self.run_tool("validate-repository", committed, self.signatures, copy)
+
+    def test_repository_uses_module_urls_version_listings_and_pinned_signatures(self):
+        committed, repository = self.repository()
         self.assertEqual(JAR, (repository / "org/example/lib/1.0/lib-1.0.jar").read_bytes())
-        self.assertTrue((repository / "org/example/lib/1.0/lib-1.0.jar.asc").is_file())
+        self.assertEqual(SIGNATURE, (repository / "org/example/lib/1.0/lib-1.0.jar.asc").read_bytes())
         self.assertFalse((repository / "org/other/tool/2.0/tool-2.0.jar").exists())
+        self.assertFalse((repository / "org/other/tool/2.0/tool-2.0.pom.asc").exists())
         listing = (repository / "org/example/lib/maven-metadata.xml").read_text()
         self.assertIn("<version>0.9</version><version>1.0</version>", listing)
-        self.assertEqual(0, self.run_tool("validate-repository", committed, repository).returncode)
-
-        def tampered(mutate):
-            copy = self.root / f"copy-{len(list(self.root.glob('copy-*')))}"
-            subprocess.run(["cp", "-a", str(repository), str(copy)], check=True)
-            mutate(copy)
-            return self.run_tool("validate-repository", committed, copy)
-
+        self.assertEqual(0, self.run_tool("validate-repository", committed, self.signatures, repository).returncode)
         cases = {
             "pom": lambda r: (r / "org/other/tool/2.0/tool-2.0.pom").write_bytes(b"<project>evil</project>"),
             "listing": lambda r: (r / "org/example/lib/maven-metadata.xml").write_text(listing.replace("<version>1.0</version>", "")),
             "extra version": lambda r: (r / "org/example/lib/0.8").mkdir() or (r / "org/example/lib/0.8/lib-0.8.pom").write_bytes(b"x"),
             "metadata index": lambda r: (r / "modules-2/metadata-2.107").mkdir(parents=True) or (r / "modules-2/metadata-2.107/descriptors.bin").write_bytes(b"x"),
             "missing": lambda r: (r / "org/example/lib/1.0/lib-1.0.jar").unlink(),
-            "manifest": lambda r: (r / "verified-repository.sha256").write_text(""),
+            "dropped signature": lambda r: (r / "org/example/lib/1.0/lib-1.0.jar.asc").unlink(),
+            "substituted signature": lambda r: (r / "org/example/lib/0.9/lib-0.9.pom.asc").write_bytes(b"other signature"),
+            "extra signature": lambda r: (r / "org/other/tool/2.0/tool-2.0.pom.asc").write_bytes(b"signature"),
         }
         for label, mutate in cases.items():
-            self.assertNotEqual(0, tampered(mutate).returncode, label)
+            result = self.tampered(committed, repository, mutate)
+            self.assertNotEqual(0, result.returncode, label)
+        stale = self.tampered(committed, repository, lambda r: None, consistent_manifest=False)
+        self.assertEqual(0, stale.returncode, stale.stderr)
+        broken = self.tampered(committed, repository,
+                               lambda r: (r / "verified-repository.sha256").write_text(""), consistent_manifest=False)
+        self.assertNotEqual(0, broken.returncode)
 
-    def test_repository_requires_every_pinned_file(self):
+    def test_repository_requires_every_pinned_file_and_signature(self):
         committed = self.finalized()
         files = self.cache()
         for path in files.rglob("tool-2.0.pom"):
             path.write_bytes(b"tampered")
-        result = self.run_tool("build-repository", committed, files, self.root / "repository")
+        result = self.run_tool("build-repository", committed, self.signatures, files, self.root / "repository")
         self.assertNotEqual(0, result.returncode)
         self.assertIn("missing or altered", result.stderr)
+        files = self.cache()
+        for path in files.rglob("lib-0.9.pom.asc"):
+            path.unlink()
+        result = self.run_tool("build-repository", committed, self.signatures, files, self.root / "repository-2")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("signature", result.stderr)
 
 
 if __name__ == "__main__":

@@ -17,29 +17,42 @@ dependencies. Their own SHA-256 pins in `ghidra-bridge/build.gradle.kts` and
 
 - **SHA-256 for every artifact.** Each artifact entry has exactly one SHA-256
   checksum, including signed ones. Gradle checks a declared checksum even when the
-  artifact's signature is valid.
-- **Independently verified supplements.** Gradle sometimes reads a file that its
-  metadata generator doesn't record reliably.
-  [`gradle/verification-supplement.tsv`](../gradle/verification-supplement.tsv)
-  pins those files and records the evidence for each one. Today it pins
-  `kotlinx-coroutines-bom-1.8.0.pom`. The Kotlin plugin classpath imports that BOM
-  before conflict resolution selects 1.9.0, so Gradle parses and verifies it on a
-  clean Gradle home, but the generator recorded it in some runs and missed it in
-  others. Its SHA-256 was checked against Maven Central's published `.sha256` and
-  `.sha1`, against identical bytes from a second mirror and from the Gradle Plugin
-  Portal, and against a gpg-verified signature from the Kotlin Libraries Release
-  key.
+  artifact's signature is valid. The check rejects `<also-trust>`, which would admit
+  an alternate checksum, and any element other than `<sha256>` and `<pgp>` in an
+  artifact entry.
+- **Independently verified supplements.** On a clean Gradle home, Gradle reads
+  some BOM, parent POM and `.module` files that its metadata generator records
+  only in some runs. Most belong to versions that conflict resolution evicts
+  later. [`gradle/verification-supplement.tsv`](../gradle/verification-supplement.tsv)
+  pins them with their evidence and their signer. It currently pins 8 files:
+  - `kotlinx-coroutines-bom-1.8.0.pom`;
+  - `jackson-base-2.21.5.pom`;
+  - the JUnit BOM `.module` files for 5.8.0-M1, 5.12.2, 5.13.1 and 5.14.1;
+  - the JUnit BOM POMs for 5.10.1 and 5.14.1.
+
+  For each file:
+  - the bytes from Maven Central, the Google Maven Central mirror and Gradle's own
+    download were identical;
+  - they matched Maven Central's published `.sha256` and `.sha1`;
+  - gpg verified the detached signature against the signer's key.
+
+  The Jackson and JUnit files get exact-file trust for their signers, which are
+  already in the committed keyring. The Kotlin BOM's signing key isn't in the
+  keyring, so that file stays checksum-only.
 - **Signatures where a key is available.** `verify-signatures` is on. When an
   artifact's signing key is in
   [`gradle/verification-keyring.keys`](../gradle/verification-keyring.keys), Gradle
   verifies the signature as well as the checksum.
-- **Trusted keys scoped to exact files.** Gradle's generator groups trusted keys by
-  group or by regular expression, for example `^org[.]junit($|([.].*))`. Under such
-  a rule, a correctly signed but unpinned version, classifier or metadata file
-  would pass on its signature alone. `scripts/gradle-verification-metadata.py
-  finalize` rewrites every trusted key as exact group, name, version and file
-  entries for files that the metadata also pins by SHA-256. The file has no
-  `<trust>` entries and no wildcard or regular-expression trust.
+- **Trusted keys scoped to exact files, with pinned signatures.** Gradle's
+  generator groups trusted keys by group or by regular expression, for example
+  `^org[.]junit($|([.].*))`. Under such a rule, a correctly signed but unpinned
+  version, classifier or metadata file would pass on its signature alone.
+  `scripts/gradle-verification-metadata.py finalize` rewrites every trusted key as
+  exact group, name, version and file entries for pinned files that have a
+  detached signature. [`gradle/verification-signatures.tsv`](../gradle/verification-signatures.tsv)
+  pins the SHA-256 of each of those `.asc` files, so a repository can't drop or
+  replace a signature that a rule relies on. The file has no `<trust>` entries and
+  no wildcard or regular-expression trust.
 - **Unavailable keys are ignored, not trusted.** An `ignored-key` entry is a
   signing key that Gradle's default key servers couldn't supply when the metadata
   was generated. Gradle then doesn't check that signature, and the artifact still
@@ -71,16 +84,23 @@ unpinned artifact fails with `Dependency verification failed`.
    fetches signing keys that the committed keyring doesn't have from Gradle's
    default key servers and re-exports the keyring. Key discovery happens only in
    this mode. `finalize` then merges the supplement, scopes the trusted keys to
-   exact files and disables key servers. Finally, `update` runs `check`.
-3. If `check` fails on a strict resolution because a file has no entry, but
-   regeneration doesn't add it, verify that file independently, add it to
-   `gradle/verification-supplement.tsv` with the evidence, and run `update` again.
+   exact files, pins their detached signatures from the Gradle home and disables
+   key servers. Finally, `update` runs `check` in a fresh, empty Gradle home, as CI
+   does after a cache miss.
+3. If that check's strict resolution fails because a file has no entry, the
+   generator missed a file that Gradle reads. To list every such file at once, run
+   `./gradlew --no-daemon --dependency-verification=lenient --init-script
+   scripts/gradle-resolve-all.init.gradle.kts help resolveAllConfigurations` with an
+   empty Gradle home. Verify each file independently, as for the existing entries.
+   Add it to `gradle/verification-supplement.tsv` with its signer and evidence,
+   and run `update` again.
 4. Review the diff of `gradle/verification-metadata.xml`,
-   `gradle/verification-keyring.keys` and the supplement. Check each new
+   `gradle/verification-keyring.keys`, `gradle/verification-signatures.tsv` and
+   the supplement. Check each new
    coordinate and checksum against the upstream release, and each new key
    fingerprint against the publisher's documented signing key.
-5. Commit the metadata, keyring, supplement and dependency change together, and
-   reference the issue.
+5. Commit the metadata, keyring, signature list, supplement and dependency change
+   together, and reference the issue.
 
 Both modes use `./gradlew --no-daemon` and honor `GRADLE_USER_HOME`. Extra
 arguments, such as resolver retry properties, go to every Gradle invocation.
@@ -108,10 +128,11 @@ fails on any of these:
    checksums. Signature metadata isn't compared, because which keys can be fetched
    varies between runs. The check reports each missing, extra or changed pin.
 3. **Settings and trust rules.** `verify-metadata` and `verify-signatures` must be
-   on, key servers off and the keyring armored. There must be no `<trust>`
-   entries. Every trusted-key rule must name exactly a group, name, version and
-   file that the metadata pins by SHA-256, and every trusted key must be in the
-   committed keyring.
+   on, key servers off and the keyring armored. The metadata must have no `<trust>`
+   or `<also-trust>` entries. Every trusted-key rule must name exactly a group,
+   name, version and file that the metadata pins by SHA-256. Every trusted key must
+   be in the committed keyring, and `gradle/verification-signatures.tsv` must list
+   exactly the trusted files.
 
 ## Archival image dependency repository
 
@@ -131,14 +152,15 @@ The verified repository holds only bytes that the committed metadata determines:
 
 - `scripts/gradle-verification-metadata.py build-repository` copies each pinned
   artifact from a Gradle cache's `files-2.1` tree into a new Maven-layout
-  repository. It keeps only bytes whose SHA-256 matches the pin. A file is placed
-  at the URL its pinned Gradle Module file declares. Each module gets a
-  `maven-metadata.xml` listing exactly its pinned versions. The only unpinned
-  files are detached `.asc` signatures of pinned files. Gradle uses those only to
-  check a signature, and still checks the SHA-256, so a bad signature file can
-  only fail the build. A `verified-repository.sha256` manifest lists every file.
-- `validate-repository` requires a repository to equal that layout byte for byte,
-  with no extra files, and prints the manifest digest. It runs before every use.
+  repository. It keeps only bytes whose SHA-256 matches the pin, plus exactly the
+  detached signatures in `gradle/verification-signatures.tsv`, checked against
+  their pinned SHA-256. A file is placed at the URL its pinned Gradle Module file
+  declares. Each module gets a `maven-metadata.xml` listing exactly its pinned
+  versions. A `verified-repository.sha256` manifest lists every file.
+- `validate-repository` requires a repository to equal that layout byte for byte:
+  no extra, missing or altered file, including signatures. It prints the manifest
+  digest. The repository's own manifest isn't trusted, so a replaced entry with a
+  matching manifest still fails. It runs before every use.
   So the repository's origin doesn't matter: a restored cache entry, an artifact
   handed between jobs, or the image build context.
 - `scripts/gradle-verified-repository.init.gradle.kts` makes the repository the
@@ -164,8 +186,12 @@ How CI uses it:
    `refs/heads/master`, and only when the exact key wasn't already present. A
    pull request never saves an entry, and a restored entry is trusted only after
    `validate-repository` accepts it.
-3. The job uploads the repository as a one-day artifact. `archival-ghidra` needs
-   this job, downloads the artifact and validates it.
+3. The job uploads the repository as an artifact named for the run attempt and
+   kept for 30 days, Actions' rerun window, and exposes its ID as a job output.
+   `archival-ghidra` needs this job, downloads that artifact by ID and validates
+   it. A full rerun uploads a new attempt's artifact rather than colliding with
+   the earlier one. Rerunning only `archival-ghidra` reuses the earlier job's output
+   and artifact.
    `scripts/validate-archival-docker.sh` then passes it to `docker build` as the
    named context `archival-gradle-repository`, accepting only a normalized
    directory beneath the repository's `build/` that contains the manifest.
@@ -190,8 +216,9 @@ its own Gradle home there:
 
 | Control | Result |
 |---|---|
-| `help` with `--dependency-verification=strict` in an empty Gradle home, before the supplement | Failed on `kotlinx-coroutines-bom-1.8.0.pom` |
-| `update` then `check` in an empty Gradle home, after the supplement | Passed: 203 pinned artifacts, 1 of them supplemental, and 162 exact trusted-key rules |
+| Strict `help` in an empty Gradle home, before any supplement | Failed on `kotlinx-coroutines-bom-1.8.0.pom` |
+| Lenient `help resolveAllConfigurations` in an empty Gradle home, with only the Kotlin BOM supplemented | Listed 7 more unpinned files, now the other supplement entries |
+| `update` from an empty Gradle home, ending with `check` in another empty home | Passed: 210 pinned artifacts, 8 of them supplemental, and 177 exact trusted-key rules, each with a pinned signature |
 | A wrong SHA-256 for a signed jar, an unsigned-key jar or the Kotlin plugin jar | Each failed with `Dependency verification failed` |
 | Upgrading `commons-compress` to the signed but unpinned 1.27.1 | Failed |
 | Adding the signed but unpinned `commons-compress-1.28.0-sources.jar` at a pinned coordinate | Failed with these exact-file rules; passed with the earlier coordinate-only rules |
@@ -201,3 +228,6 @@ its own Gradle home there:
 | Repository with an unpinned version directory, or a planted `modules-2/metadata-2.107` index | `validate-repository` failed. Gradle ignored both. |
 | `archival-gradle-install.sh` with the verified repository and a fresh Gradle home | `installDist` passed. The writable cache gained only Gradle's own copies of the two files whose `.module` URL differs from their name. |
 | `check --offline` from the validated repository in an empty Gradle home, the CI cache-hit path | Passed |
+| The CI cache-miss sequence, each step with its own empty Gradle home: online `check`, then `build-repository`, `validate-repository` and the image's `archival-gradle-install.sh`, Ghidra download included, then the offline cache-hit `check` | All passed: 210 pinned artifacts and 177 pinned signatures, manifest `97d5e32f…` |
+| `<also-trust>` or an extra `<sha512>` in an artifact entry | `check` failed |
+| A dropped or substituted `.asc`, or an extra one, in a repository whose own manifest was rewritten to match | `validate-repository` failed |
