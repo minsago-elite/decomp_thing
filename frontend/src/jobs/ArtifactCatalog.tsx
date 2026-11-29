@@ -7,12 +7,14 @@ import { message, textMessage } from '../shared/messages';
 import { usePrivateTransport } from '../session/PrivateTransport';
 import { formatExactBytes } from './metadataFormat';
 import { isDeletedJob } from '../shared/retainMetadata';
+import { jobArtifactsPath } from './artifactAddress';
 
 const ARTIFACT_PAGE_LIMIT = 50;
 
-/** Route for one bounded catalog page; IDs and cursors are opaque and validated by the shared path builder. */
-export function artifactCatalogRoute(jobId: string, runId: string, revisionId: string | null, cursor: string | null): string {
-  const query = new URLSearchParams({ runId });
+/** Route for one bounded catalog page; a null runId lists every attempt of the job. IDs and cursors are opaque. */
+export function artifactCatalogRoute(jobId: string, runId: string | null, revisionId: string | null, cursor: string | null): string {
+  const query = new URLSearchParams();
+  if (runId !== null) query.set('runId', runId);
   if (revisionId !== null) query.set('revisionId', revisionId);
   query.set('limit', String(ARTIFACT_PAGE_LIMIT));
   if (cursor !== null) query.set('cursor', cursor);
@@ -20,7 +22,7 @@ export function artifactCatalogRoute(jobId: string, runId: string, revisionId: s
 }
 
 /** Withhold a page that is not the exact requested job, attempt and revision selection. */
-export function bindArtifactCatalog(data: Artifacts, jobId: string, runId: string, revisionId: string | null): Artifacts {
+export function bindArtifactCatalog(data: Artifacts, jobId: string, runId: string | null, revisionId: string | null): Artifacts {
   if (data.binding.jobId !== jobId || data.binding.runId !== runId || data.binding.revisionId !== revisionId
     || data.page.limit !== ARTIFACT_PAGE_LIMIT || data.items.some(item => item.family === undefined || item.verification === undefined || item.content === undefined)) {
     throw new ApiClientError('invalid_response');
@@ -116,6 +118,34 @@ function failureMessage(failure: unknown): string {
   return withApiFailureReference(text, failure);
 }
 
+type CatalogArtifact = Artifacts['items'][number];
+
+/**
+ * One server-authorized catalog entry. The availability line is the only place a digest state is named: an available
+ * file has an observed digest; an inventory-checked file is still observed, never validated or accepted (#551).
+ */
+export function ArtifactEntry({ item, heading: Heading = 'h3' }: { item: CatalogArtifact; heading?: 'h3' | 'h4' }) {
+  return <>
+    <Heading>{copy.family[item.family!]}</Heading>
+    <p class={item.verification === 'source-inventory-checked' ? 'artifact-inventory-checked' : 'artifact-unverified'}>
+      <strong>{item.verification === 'source-inventory-checked' ? copy.inventoryChecked : copy.available}</strong></p>
+    <dl class="job-facts">
+      <dt>{copy.size}</dt><dd>{formatExactBytes(item.sizeBytes)}</dd>
+      <dt>{copy.digest}</dt><dd><code>{item.sha256}</code></dd>
+      <dt>{copy.mediaType}</dt><dd><code>{item.mediaType}</code></dd>
+      <dt>{copy.role}</dt><dd>{item.role}</dd>
+      <dt>{copy.revision}</dt><dd>{item.binding.revisionId === null ? copy.noRevision : <code>{item.binding.revisionId}</code>}</dd>
+    </dl>
+    {item.content?.projection === 'unavailable'
+      ? <p class="artifact-projection-unavailable"><strong>{copy.projectionUnavailable}</strong></p>
+      : <>
+        <p>{item.content?.projection === 'redacted' ? copy.projectionRedacted : copy.downloadCheck}</p>
+        <a href={item.contentHref} download={item.displayName}
+          aria-label={textMessage(copy.download, { name: item.displayName })}>{message(copy.download, { name: <bdi>{item.displayName}</bdi> })}</a>
+      </>}
+  </>;
+}
+
 /** Explicit, paged catalog read. Downloads use ordinary browser attachment links, never in-page blobs. */
 export function ArtifactCatalog({ jobId, runId, revisionId, basePath, onDeleted }: {
   jobId: string; runId: string; revisionId: string | null; basePath: string;
@@ -126,6 +156,8 @@ export function ArtifactCatalog({ jobId, runId, revisionId, basePath, onDeleted 
   const deletedHandler = useRef(onDeleted); deletedHandler.current = onDeleted;
   const heading = useRef<HTMLHeadingElement>(null);
   const { selection, invalid, tooLong, select, activated } = useCatalogSelection(revisionId);
+  // The job catalog is a routed view; the router-less embedding has no address to open it in.
+  const routed = !!useLocation().url;
   const [state, setState] = useState<{ key: string; loading: boolean; data: Artifacts | null; error: string }>({ key: '', loading: false, data: null, error: '' });
   const filter = selection.revisionOnly ? revisionId : null;
   const key = [jobId, runId, filter, selection.cursor, selection.request].join('/');
@@ -150,6 +182,7 @@ export function ArtifactCatalog({ jobId, runId, revisionId, basePath, onDeleted 
   return <section aria-labelledby="artifact-catalog-title" class="artifact-catalog">
     <h2 id="artifact-catalog-title" ref={heading} tabIndex={-1}>{copy.title}</h2>
     <p>{copy.boundary}</p>
+    {routed && <p><a href={jobArtifactsPath(basePath, jobId, { run: runId })}>{copy.openInJobCatalog}</a></p>}
     {invalid && <p role="alert">{copy.invalidSaved}</p>}
     {tooLong && <p role="alert">{copy.addressTooLong}</p>}
     {revisionId !== null && <label><input type="checkbox" checked={selection.revisionOnly} disabled={current.loading}
@@ -163,25 +196,7 @@ export function ArtifactCatalog({ jobId, runId, revisionId, basePath, onDeleted 
       {data.unavailableFiles > 0 && <p><strong>{message(copy.unavailable, { count: data.unavailableFiles })}</strong></p>}
       <p>{copy.acceptance}</p>
       <ul class="job-list" aria-label={copy.title}>
-        {data.items.map(item => <li key={item.artifactId}>
-          <h3>{copy.family[item.family!]}</h3>
-          <p class={item.verification === 'source-inventory-checked' ? 'artifact-inventory-checked' : 'artifact-unverified'}>
-            <strong>{item.verification === 'source-inventory-checked' ? copy.inventoryChecked : copy.available}</strong></p>
-          <dl class="job-facts">
-            <dt>{copy.size}</dt><dd>{formatExactBytes(item.sizeBytes)}</dd>
-            <dt>{copy.digest}</dt><dd><code>{item.sha256}</code></dd>
-            <dt>{copy.mediaType}</dt><dd><code>{item.mediaType}</code></dd>
-            <dt>{copy.role}</dt><dd>{item.role}</dd>
-            <dt>{copy.revision}</dt><dd>{item.binding.revisionId === null ? copy.noRevision : <code>{item.binding.revisionId}</code>}</dd>
-          </dl>
-          {item.content?.projection === 'unavailable'
-            ? <p class="artifact-projection-unavailable"><strong>{copy.projectionUnavailable}</strong></p>
-            : <>
-              <p>{item.content?.projection === 'redacted' ? copy.projectionRedacted : copy.downloadCheck}</p>
-              <a href={item.contentHref} download={item.displayName}
-                aria-label={textMessage(copy.download, { name: item.displayName })}>{message(copy.download, { name: <bdi>{item.displayName}</bdi> })}</a>
-            </>}
-        </li>)}
+        {data.items.map(item => <li key={item.artifactId}><ArtifactEntry item={item} /></li>)}
       </ul>
       <nav aria-label={copy.title}>
         <button type="button" disabled={selection.cursor === null} onClick={() => { select({ ...selection, cursor: null }); }}>{copy.first}</button>

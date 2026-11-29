@@ -1,0 +1,237 @@
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useLocation } from 'preact-iso/router';
+import { ApiClientError, withApiFailureReference } from '../api/errors';
+import type { Artifact, Artifacts as ArtifactPage } from '../api/generated';
+import { appPath, jobPath, runPath } from '../app/paths';
+import { artifactCopy, jobArtifactCopy as copy } from '../copy/artifacts';
+import { jobCopy } from '../copy/job';
+import { ArtifactEntry, artifactCatalogRoute, bindArtifactCatalog } from '../jobs/ArtifactCatalog';
+import { jobArtifactAddress, jobArtifactsPath } from '../jobs/artifactAddress';
+import type { JobArtifactAddress } from '../jobs/artifactAddress';
+import { forgetAttemptCommandForDeletedJob } from '../jobs/attemptCommandRecovery';
+import { onLibraryChange } from '../jobs/libraryChannel';
+import { usePrivateTransport } from '../session/PrivateTransport';
+import type { BrowserSession } from '../session/session';
+import { useSession } from '../session/useSession';
+import { focusSurvivingNotice, useDepartingFocus } from '../shared/departingFocus';
+import { message, textMessage } from '../shared/messages';
+import { isDeletedJob } from '../shared/retainMetadata';
+
+type CatalogFailure = 'stale-run' | 'stale-revision' | 'expired' | 'busy' | 'failed';
+type DetailFailure = 'missing' | 'changed' | 'busy' | 'failed';
+
+function catalogFailure(failure: unknown): CatalogFailure {
+  if (!(failure instanceof ApiClientError)) return 'failed';
+  if (failure.serverCode === 'RUN_NOT_FOUND') return 'stale-run';
+  if (failure.serverCode === 'REVISION_NOT_FOUND') return 'stale-revision';
+  if (failure.status === 410 || ['CURSOR_EXPIRED', 'INVALID_CURSOR'].includes(failure.serverCode ?? '')) return 'expired';
+  return failure.status === 429 ? 'busy' : 'failed';
+}
+
+function detailFailure(failure: unknown): DetailFailure {
+  if (!(failure instanceof ApiClientError)) return 'failed';
+  if (failure.status === 404) return 'missing';
+  if (failure.status === 409 || failure.serverCode === 'ARTIFACT_CHANGED') return 'changed';
+  return failure.status === 429 ? 'busy' : 'failed';
+}
+
+/** The detail read must describe exactly the saved identity, inside this job, with its catalog states. */
+function bindArtifact(data: Artifact, jobId: string, artifactId: string): Artifact {
+  if (data.artifactId !== artifactId || data.binding.jobId !== jobId || data.binding.runId === null
+    || data.family === undefined || data.verification === undefined || data.content === undefined) {
+    throw new ApiClientError('invalid_response');
+  }
+  return data;
+}
+
+function AttemptFact({ basePath, jobId, runId }: { basePath: string; jobId: string; runId: string }) {
+  return <dl class="job-facts"><dt>{copy.attempt}</dt><dd><a href={runPath(basePath, jobId, runId)}
+    aria-label={textMessage(copy.openAttempt, { runId })}><code>{runId}</code></a></dd></dl>;
+}
+
+type Read<T, F> = { key: string; loading: boolean; data: T | null; failure: F | null; error: unknown };
+
+/**
+ * Job Artifacts (#551): one bounded, server-authorized catalog page for every attempt or one attempt/revision, with
+ * the filter, page and inspected artifact kept in the address (#495). Links push deliberate navigation; Refresh and
+ * the cleanup of an invalid address or expired page replace the entry. A saved identity the server no longer
+ * recognizes is explained in place with that identity, never swapped for another attempt, revision or file.
+ */
+function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: string; onDeleted: (failure: unknown) => void }) {
+  const deletedHandler = useRef(onDeleted); deletedHandler.current = onDeleted;
+  const location = useLocation();
+  const { client } = usePrivateTransport(basePath);
+  const search = new URL(location.url || window.location.href, window.location.origin).search;
+  let saved: JobArtifactAddress | null = null;
+  try { saved = jobArtifactAddress(search); } catch { /* explained below; nothing is read */ }
+  const [refresh, setRefresh] = useState(0);
+  // Set by an explicit control so the next completed read moves focus; Back/Forward restores keep the browser's.
+  const moveFocus = useRef<'list' | 'detail' | null>(null);
+  const listHeading = useRef<HTMLHeadingElement>(null);
+  const detailHeading = useRef<HTMLHeadingElement>(null);
+  // A deletion or new attempt in another tab re-reads this view rather than leaving stale entries on screen.
+  useEffect(() => onLibraryChange(basePath, () => setRefresh(value => value + 1)), [basePath]);
+
+  const run = saved?.run ?? null, revision = saved?.revision ?? null, cursor = saved?.cursor ?? null, artifact = saved?.artifact ?? null;
+  const listKey = saved === null ? '' : [jobId, run, revision, cursor, refresh].join('/');
+  const [list, setList] = useState<Read<ArtifactPage, CatalogFailure>>({ key: '', loading: false, data: null, failure: null, error: null });
+  useEffect(() => {
+    if (!listKey) return undefined;
+    const controller = new AbortController();
+    setList({ key: listKey, loading: true, data: null, failure: null, error: null });
+    void client.get('artifacts', artifactCatalogRoute(jobId, run, revision, cursor), { signal: controller.signal }).then(response => {
+      if (controller.signal.aborted) return;
+      const bound = bindArtifactCatalog(response.data, jobId, run, revision);
+      // Every cataloged file belongs to one attempt; an unbound entry would have no attempt to show or filter by.
+      if (bound.items.some(item => item.binding.runId === null)) throw new ApiClientError('invalid_response');
+      setList({ key: listKey, loading: false, data: bound, failure: null, error: null });
+      if (moveFocus.current === 'list') { moveFocus.current = null; listHeading.current?.focus(); }
+    }).catch((failure: unknown) => {
+      if (controller.signal.aborted) return;
+      if (isDeletedJob(failure)) { deletedHandler.current(failure); return; }
+      setList({ key: listKey, loading: false, data: null, failure: catalogFailure(failure), error: failure });
+    });
+    return () => { controller.abort(); };
+  }, [client, listKey]);
+
+  const detailKey = artifact === null ? '' : [jobId, artifact, refresh].join('/');
+  const [detail, setDetail] = useState<Read<Artifact, DetailFailure>>({ key: '', loading: false, data: null, failure: null, error: null });
+  useEffect(() => {
+    if (!detailKey || artifact === null) return undefined;
+    const controller = new AbortController();
+    setDetail({ key: detailKey, loading: true, data: null, failure: null, error: null });
+    void client.get('artifact', `/jobs/${jobId}/artifacts/${artifact}`, { signal: controller.signal }).then(response => {
+      if (controller.signal.aborted) return;
+      setDetail({ key: detailKey, loading: false, data: bindArtifact(response.data, jobId, artifact), failure: null, error: null });
+      if (moveFocus.current === 'detail') { moveFocus.current = null; detailHeading.current?.focus(); }
+    }).catch((failure: unknown) => {
+      if (controller.signal.aborted) return;
+      if (isDeletedJob(failure)) { deletedHandler.current(failure); return; }
+      setDetail({ key: detailKey, loading: false, data: null, failure: detailFailure(failure), error: failure });
+    });
+    return () => { controller.abort(); };
+  }, [client, detailKey]);
+
+  const page = list.key === listKey ? list : { key: listKey, loading: !!listKey, data: null, failure: null, error: null };
+  const selected = detail.key === detailKey ? detail : { key: detailKey, loading: !!detailKey, data: null, failure: null, error: null };
+  const href = (next: Partial<JobArtifactAddress>) => jobArtifactsPath(basePath, jobId, { run, revision, cursor, artifact, ...next });
+  /** Replace this entry, then read again even if the address was already the target. */
+  const replace = (next: Partial<JobArtifactAddress>, focus: 'list' | 'detail' | null = 'list') => {
+    moveFocus.current = focus;
+    location.route(saved === null ? jobArtifactsPath(basePath, jobId) : href(next), true);
+    setRefresh(value => value + 1);
+  };
+
+  if (saved === null) return <>
+    <p role="alert">{copy.invalidSaved}</p>
+    <button type="button" onClick={() => { replace({}, 'list'); }}>{copy.showFullCatalog}</button>
+  </>;
+
+  const data = page.data;
+  const listFailure = page.failure === null ? '' : withApiFailureReference({
+    'stale-run': textMessage(copy.staleRun, { runId: run ?? '' }),
+    'stale-revision': textMessage(copy.staleRevision, { runId: run ?? '', revisionId: revision ?? '' }),
+    expired: copy.expired, busy: artifactCopy.busy, failed: artifactCopy.failed,
+  }[page.failure], page.error);
+  const detailFailureText = selected.failure === null ? '' : withApiFailureReference({
+    missing: textMessage(copy.staleArtifact, { id: artifact ?? '' }),
+    changed: textMessage(copy.changedArtifact, { id: artifact ?? '' }),
+    busy: artifactCopy.busy, failed: copy.detailFailed,
+  }[selected.failure], selected.error);
+  const outsideFilter = selected.data !== null && ((run !== null && selected.data.binding.runId !== run)
+    || (revision !== null && selected.data.binding.revisionId !== revision));
+
+  return <>
+    <p>{copy.boundary}</p>
+    <p role="status">{run === null ? copy.scopeAll : revision === null
+      ? message(copy.scopeRun, { runId: <code>{run}</code> })
+      : message(copy.scopeRevision, { runId: <code>{run}</code>, revisionId: <code>{revision}</code> })}</p>
+    {run !== null && <p><a href={href({ run: null, revision: null, cursor: null })}>{copy.showAllAttempts}</a></p>}
+    <button type="button" disabled={page.loading} onClick={() => { replace({ cursor: null }); }}>{copy.refresh}</button>
+
+    {artifact !== null && <section aria-labelledby="selected-artifact-title" class="artifact-selected">
+      <h2 id="selected-artifact-title" ref={detailHeading} tabIndex={-1}>{copy.selectedTitle}</h2>
+      <p>{message(copy.selectedIdentity, { id: <code>{artifact}</code> })}</p>
+      {selected.loading && <p role="status">{copy.detailLoading}</p>}
+      {detailFailureText && <p role="alert">{detailFailureText}</p>}
+      {selected.data && <>
+        {outsideFilter && <p role="note">{message(copy.outsideFilter, { runId: <code>{selected.data.binding.runId ?? ''}</code> })}</p>}
+        <p>{copy.detailBoundary}</p>
+        <ArtifactEntry item={selected.data} />
+        {selected.data.binding.runId !== null && <AttemptFact basePath={basePath} jobId={jobId} runId={selected.data.binding.runId} />}
+      </>}
+      <p><a href={href({ artifact: null })}>{copy.closeSelection}</a></p>
+    </section>}
+
+    <h2 id="artifact-list-title" ref={listHeading} tabIndex={-1}>{artifactCopy.title}</h2>
+    {page.loading && <p role="status">{artifactCopy.loading}</p>}
+    {listFailure && <p role="alert">{listFailure}</p>}
+    {page.failure === 'expired' && <button type="button" onClick={() => { replace({ cursor: null }); }}>{copy.returnToFirst}</button>}
+    {data && <>
+      <p role="status">{data.items.length ? message(artifactCopy.page, { count: data.items.length }) : artifactCopy.empty}</p>
+      {data.unavailableFiles > 0 && <p><strong>{message(artifactCopy.unavailable, { count: data.unavailableFiles })}</strong></p>}
+      <p>{artifactCopy.acceptance}</p>
+      <ul class="job-list" aria-labelledby="artifact-list-title">
+        {data.items.map(item => item.binding.runId !== null && <li key={item.artifactId}>
+          <ArtifactEntry item={item} />
+          <AttemptFact basePath={basePath} jobId={jobId} runId={item.binding.runId} />
+          <p class="job-actions">
+            {item.artifactId === artifact ? <strong aria-current="true">{copy.inspected}</strong>
+              : <a href={href({ artifact: item.artifactId })} onClick={() => { moveFocus.current = 'detail'; }}
+                aria-label={textMessage(copy.inspect, { name: item.displayName, runId: item.binding.runId })}>
+                {message(copy.inspect, { name: <bdi>{item.displayName}</bdi>, runId: <code>{item.binding.runId}</code> })}</a>}
+            {run === null && <a href={href({ run: item.binding.runId, revision: null, cursor: null })}
+              onClick={() => { moveFocus.current = 'list'; }}>{message(copy.onlyAttempt, { runId: <code>{item.binding.runId}</code> })}</a>}
+            {revision === null && item.binding.revisionId !== null && <a href={href({ run: item.binding.runId, revision: item.binding.revisionId, cursor: null })}
+              onClick={() => { moveFocus.current = 'list'; }}>{message(copy.onlyRevision, { revisionId: <code>{item.binding.revisionId}</code> })}</a>}
+          </p>
+        </li>)}
+      </ul>
+      <nav aria-label={artifactCopy.title}>
+        {cursor !== null && <a href={href({ cursor: null })} onClick={() => { moveFocus.current = 'list'; }}>{artifactCopy.first}</a>}
+        {data.page.nextCursor !== null && <a href={href({ cursor: data.page.nextCursor })}
+          onClick={() => { moveFocus.current = 'list'; }}>{artifactCopy.next}</a>}
+      </nav>
+    </>}
+  </>;
+}
+
+export default function Artifacts({ jobId, basePath, session }: { jobId: string; basePath: string; session: BrowserSession | null }) {
+  const state = useSession(session);
+  const valid = /^[0-9a-f]{32}$/.test(jobId);
+  // A tombstone belongs to one authenticated view of one job, matching the Job, Run and history routes.
+  const generation = state?.status === 'authenticated' ? state.generation : null;
+  const viewKey = generation === null ? null : `${generation}/${jobId}`;
+  const [gone, setGone] = useState<{ key: string; message: string } | null>(null);
+  const departing = useRef<Element | null>(null);
+  const notice = useRef<HTMLParagraphElement>(null);
+  const deleted = viewKey !== null && gone?.key === viewKey;
+  const route = useRef<HTMLElement>(null);
+  const departingFocus = useDepartingFocus(route);
+  useLayoutEffect(() => {
+    if (!deleted) return;
+    const from = departing.current; departing.current = null;
+    focusSurvivingNotice(from, notice.current);
+  }, [deleted]);
+  const title = <h1 id="job-artifacts-title">{copy.title}</h1>;
+  if (deleted) return <section aria-labelledby="job-artifacts-title" ref={route}>{title}
+    <div class="notice" role="alert"><p ref={notice} tabIndex={-1}>{gone.message}</p>
+      <a href={appPath(basePath, '/')}>{jobCopy.returnToJobs}</a></div>
+  </section>;
+  const markDeleted = (failure: unknown) => {
+    if (viewKey === null || gone?.key === viewKey || !isDeletedJob(failure)) return;
+    const live = session?.snapshot();
+    if (live?.status !== 'authenticated' || live.generation !== generation) return;
+    departing.current = departingFocus();
+    forgetAttemptCommandForDeletedJob(basePath, jobId);
+    setGone({ key: viewKey, message: withApiFailureReference(copy.deleted, failure) });
+  };
+  return <section aria-labelledby="job-artifacts-title" ref={route}>
+    {title}
+    {valid ? <>
+      <a href={jobPath(basePath, jobId)}>{copy.returnToJob}</a>
+      {session && viewKey !== null ? <Catalog key={viewKey} jobId={jobId} basePath={basePath} onDeleted={markDeleted} />
+        : <p>{copy.connect}</p>}
+    </> : <p role="alert">{copy.invalidJob}</p>}
+  </section>;
+}
