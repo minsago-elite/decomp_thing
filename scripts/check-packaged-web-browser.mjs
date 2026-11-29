@@ -1482,8 +1482,8 @@ try {
 } finally {
   if (cdp) await cdp.call('Browser.close').catch(() => {});
   const cleanup = await Promise.allSettled([stop(browser), stop(application), stop(vite)]);
-  if (cleanup[0].status === 'fulfilled') browserStopped.abort();
   if (values.mode === 'logs') report.serverDownloadPhases = serverPhaseReport(applicationPhases);
+  if (cleanup[0].status === 'fulfilled') browserStopped.abort();
   if (values.mode === 'restart' && application && forcedKill.has(application)) {
     report.status = 'failed'; report.forcedShutdown = true; process.exitCode = 1;
   }
