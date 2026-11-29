@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { useLocation } from 'preact-iso/router';
 import { logCopy as copy } from '../copy/logs';
 import { message as displayMessage, textMessage } from '../shared/messages';
@@ -11,6 +11,7 @@ import { isDeletedJob } from '../shared/retainMetadata';
 import { LOG_BUFFER_LINES, LOG_PAGE_LINES, lastLine, mergeLogRange, visibleWindow, type AvailableLog, type LogBuffer } from './logBuffer';
 import { logLocation, logRouteSearch, samePosition, type LogPosition } from './logNavigation';
 import { AddressTooLong } from '../shared/addressLength';
+import { listenForTraversal, TraversalCapture } from '../shared/traversalCapture';
 import { useTraversalFocus } from '../shared/traversalFocus';
 
 /** Fixed row geometry lets the viewport render only visible rows of a large buffer. */
@@ -69,6 +70,8 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
   // and one line, never log text or search input. Back, Forward and reload read that exact recording again.
   const route = useLocation();
   const address = route.url ? new URL(route.url, window.location.origin) : null;
+  const captures = useContext(TraversalCapture);
+  const renderedSearch = useRef(address?.search); renderedSearch.current = address?.search;
   const routePath = useRef(address?.pathname ?? null);
   let saved: LogPosition | null = null, savedInvalid = false, savedTooLong = false;
   if (address) {
@@ -202,11 +205,14 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
       // entry was still loading, restart its read even when the URL did not change.
       const needsRead = loading.current || (requests.current.size > 0 && !bufferRef.current);
       cancelReads();
+      if (renderedSearch.current !== undefined && renderedSearch.current !== window.location.search) {
+        followRef.current = 'off'; setFollow('off'); setFind('');
+      }
       if (needsRead) setTraversal(value => value + 1);
     };
-    window.addEventListener('popstate', onTraversal, true);
+    const unsubscribe = listenForTraversal(captures, onTraversal);
     return () => {
-      window.removeEventListener('popstate', onTraversal, true);
+      unsubscribe();
       mounted.current = false;
       installed.current = null;
       for (const controller of active) controller.abort();
@@ -214,7 +220,7 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
       // Release the loaded lines with the view; nothing is cached across routes.
       bufferRef.current = null;
     };
-  }, [read]);
+  }, [captures, read]);
 
   /** Read a saved position from its exact recording, then check that the line is one this recording has. */
   const restore = useCallback((position: LogPosition) => {

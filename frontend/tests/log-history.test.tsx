@@ -294,6 +294,40 @@ it('keeps the loaded log and focused search input on Back and Forward through du
   } finally { auth.dispose(); cleanup(); vi.unstubAllGlobals(); }
 });
 
+it('reveals a committed duplicate without popstate and leaves focus alone after hash-only or interrupted traversal', async () => {
+  const auth = await session();
+  const navigation = new EventTarget();
+  vi.stubGlobal('navigation', navigation);
+  history.replaceState(null, '', logs);
+  const begin = (url: string) => navigation.dispatchEvent(Object.assign(new Event('navigate'),
+    { navigationType: 'traverse', destination: { url } }));
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(showing(801, 1000));
+    const field = screen.getByRole('textbox', { name: 'Search the whole log' });
+    field.focus();
+    const reveal = vi.fn();
+    Object.defineProperty(field, 'scrollIntoView', { configurable: true, value: reveal });
+
+    begin(location.href);
+    navigation.dispatchEvent(new Event('navigateerror'));
+    navigation.dispatchEvent(new Event('navigatesuccess'));
+    expect(reveal).not.toHaveBeenCalled();
+
+    begin(location.href + '#main');
+    history.replaceState(null, '', logs + '#main');
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    navigation.dispatchEvent(new Event('navigatesuccess'));
+    expect(reveal).not.toHaveBeenCalled();
+
+    begin(location.href);
+    navigation.dispatchEvent(new Event('navigatesuccess'));
+    expect(reveal).toHaveBeenCalledWith({ block: 'nearest' });
+    expect(document.activeElement).toBe(field);
+    expect(logReads()).toEqual(['?tail=true&limit=200']);
+  } finally { auth.dispose(); cleanup(); vi.unstubAllGlobals(); }
+});
+
 it('ignores a range response once the browser address changes before the traversal listener runs', async () => {
   const auth = await session();
   history.replaceState(null, '', logs);
@@ -383,6 +417,44 @@ it('clears the previous window when Back restores another position, so a failed 
     expect(`${location.pathname}${location.search}`).toBe(at(301));
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
+
+it('pauses active Follow on Back to another newest entry and clears a paused Find on Forward', async () => {
+  const auth = await session();
+  transport.get.mockImplementation(kind => kind === 'run' ? Promise.resolve({ data: run }) : Promise.resolve({
+    data: range(801, 200, recorded, { attempt: { ...logFixture.attempt, state: 'running', endedAt: null } }),
+  }));
+  history.replaceState(null, '', logs);
+  history.pushState(null, '', logs + '?other=kept');
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(showing(801, 1000));
+    fireEvent.click(screen.getByRole('button', { name: 'Follow new lines' }));
+    expect(screen.getByRole('button', { name: 'Pause following' })).toBeTruthy();
+    await traverse('back', logs);
+    fireEvent.click(await screen.findByRole('button', { name: 'Follow new lines' }));
+    const field = screen.getByRole<HTMLInputElement>('textbox', { name: 'Find in loaded lines' });
+    fireEvent.input(field, { target: { value: 'line 810' } });
+    expect(screen.getByRole('button', { name: 'Resume following' })).toBeTruthy();
+    await traverse('forward', logs + '?other=kept');
+    expect(await screen.findByRole('button', { name: 'Follow new lines' })).toBeTruthy();
+    expect(field.value).toBe('');
+  } finally { auth.dispose(); cleanup(); }
+});
+
+it('clears the in-page find when Back restores newest lines', async () => {
+  const auth = await session();
+  history.replaceState(null, '', logs);
+  history.pushState(null, '', at(42));
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(showing(32, 531));
+    fireEvent.input(screen.getByRole('textbox', { name: 'Find in loaded lines' }), { target: { value: 'line 42' } });
+    await traverse('back', logs);
+    await screen.findByText(showing(801, 1000));
+    expect(screen.getByRole<HTMLInputElement>('textbox', { name: 'Find in loaded lines' }).value).toBe('');
+    expect(viewport().querySelector('.log-row')).toBeTruthy();
+  } finally { auth.dispose(); cleanup(); }
+});
 
 it('clears the in-page find when Back restores a saved position, so the saved line is shown and scrolled to', async () => {
   const auth = await session();

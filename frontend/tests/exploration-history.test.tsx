@@ -295,7 +295,7 @@ it('moves focus that Back or Forward removed to the case-list control leading ba
   } finally { focus.mockRestore(); auth.dispose(); cleanup(); }
 }, 15000);
 
-it('handles a control already unfocused when popstate reaches the hook, as after the router re-renders in Chrome', async () => {
+it('handles a control already unfocused when the shell receives popstate', async () => {
   const auth = await session();
   history.replaceState(null, '', overview);
   try {
@@ -307,7 +307,7 @@ it('handles a control already unfocused when popstate reaches the hook, as after
     const inspect = await screen.findByRole('button', { name: 'Inspect case "case_21"' });
     inspect.focus(); fireEvent.click(inspect);
     await waitFor(() => expect(location.search).toBe(`?${opened}&explorationPage=2&explorationCase=21`));
-    // In Chrome the router's render has already blurred the control when this hook sees popstate.
+    // Simulate a browser that has already blurred the departing control.
     inspect.blur(); expect(document.activeElement).toBe(document.body);
     await traverse('back', `${overview}?${opened}`);
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Next cases' })));
@@ -319,28 +319,27 @@ it('handles a control already unfocused when popstate reaches the hook, as after
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
-it('captures focus at the Navigation API traverse event when the router renders the entry before the hook sees popstate', async () => {
+it('captures focus before a synchronous popstate render removes the departing case without the Navigation API', async () => {
   const auth = await session();
-  // In packaged Chrome navigate (traverse) comes first, then the router's popstate render, then this hook's popstate.
-  const navigation = new EventTarget();
-  Object.defineProperty(window, 'navigation', { configurable: true, value: navigation });
   history.replaceState(null, '', `${overview}?${opened}`);
+  // Register after the shell mounts and before the lazy case list mounts. Force the removal
+  // during popstate dispatch so a listener registered by the case list would already be too late.
+  let removed = false;
+  const removeDeparting = () => {
+    const active = document.activeElement;
+    if (active?.textContent === 'Inspect case "case_21"') { active.remove(); removed = true; }
+  };
   try {
     render(<App basePath="/nested" session={auth} />);
+    window.addEventListener('popstate', removeDeparting, true);
     await screen.findByText(pageText(20, 23, 1));
     fireEvent.click(screen.getByRole('button', { name: 'Next cases' }));
     const inspect = await screen.findByRole('button', { name: 'Inspect case "case_21"' });
-    inspect.focus(); fireEvent.click(inspect);
-    await waitFor(() => expect(location.search).toBe(`?${opened}&explorationPage=2&explorationCase=21`));
-    navigation.dispatchEvent(Object.assign(new Event('navigate'), { navigationType: 'traverse' }));
-    // The router renders the first page before this hook's popstate listener runs.
-    const restored = document.createElement('a');
-    restored.href = `${overview}?${opened}`; document.body.append(restored);
-    fireEvent.click(restored); restored.remove();
-    await screen.findByText(pageText(20, 23, 1));
-    await act(() => { window.dispatchEvent(new PopStateEvent('popstate')); });
+    inspect.focus();
+    await traverse('back', `${overview}?${opened}`);
+    expect(removed).toBe(true);
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Next cases' })));
-  } finally { Reflect.deleteProperty(window, 'navigation'); auth.dispose(); cleanup(); }
+  } finally { window.removeEventListener('popstate', removeDeparting, true); auth.dispose(); cleanup(); }
 }, 15000);
 
 it('keeps the applied source in the filter after two consecutive refused source changes', async () => {
@@ -382,7 +381,9 @@ it('does not take focus back to the list after the reader pressed on the page', 
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
-it('drops a traversal that left the address unchanged, so a later explicit change keeps its own focus policy', async () => {
+it.each(['unchanged', 'hash only', 'interrupted'] as const)('drops a %s traversal before a later explicit change', async kind => {
+  const navigation = new EventTarget();
+  vi.stubGlobal('navigation', navigation);
   const auth = await session();
   history.replaceState(null, '', `${overview}?${opened}`);
   try {
@@ -390,15 +391,23 @@ it('drops a traversal that left the address unchanged, so a later explicit chang
     await screen.findByText(pageText(20, 23, 1));
     const inspect = screen.getByRole('button', { name: 'Inspect case "case_0"' });
     inspect.focus();
-    // A popstate for an entry with the same address restores nothing.
-    await act(() => { window.dispatchEvent(new PopStateEvent('popstate')); });
+    const to = new URL(location.href);
+    if (kind === 'hash only') to.hash = '#retained-cases-title';
+    if (kind === 'interrupted') to.searchParams.set('explorationPage', '2');
+    navigation.dispatchEvent(Object.assign(new Event('navigate'), { navigationType: 'traverse', destination: { url: to.href } }));
+    if (kind === 'interrupted') navigation.dispatchEvent(new Event('navigateerror'));
+    else {
+      history.replaceState(null, '', to.href);
+      await act(() => { window.dispatchEvent(new PopStateEvent('popstate')); });
+      navigation.dispatchEvent(new Event('navigatesuccess'));
+    }
     // A later explicit filter removes the focused row. No traversal is pending, so nothing moves focus to the filter.
     const mutation = screen.getByRole<HTMLOptionElement>('option', { name: '"MUTATION"' });
     fireEvent.change(sourceFilter(), { target: { value: mutation.value } });
     await screen.findByText(pageText(20, 20, 1));
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
     expect(document.activeElement).toBe(document.body);
-  } finally { auth.dispose(); cleanup(); }
+  } finally { auth.dispose(); cleanup(); vi.unstubAllGlobals(); }
 }, 15000);
 
 it('treats an over-long address without exploration keys as absent, and explains one that carries them', async () => {

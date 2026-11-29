@@ -5,6 +5,7 @@ import { message as displayMessage, textMessage } from '../shared/messages';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { LocationProvider, Route, Router, useLocation } from 'preact-iso/router';
 import { NotFound } from '../routes/NotFound';
+import { TraversalCapture } from '../shared/traversalCapture';
 import { ViewBoundary } from '../shared/ViewBoundary';
 import { AssetRecoveryNotice, BuildMismatchNotice } from '../shared/AssetRecoveryNotice';
 import { createReloadGuard } from './reloadGuard';
@@ -91,14 +92,18 @@ function Shell({ basePath, guard, identity, recovery, reload, session }: ShellPr
   useLayoutEffect(() => () => { if (revealTimer.current !== null) clearTimeout(revealTimer.current); }, []);
   // A history traversal keeps the viewport restored by the browser. Route focus
   // still announces its heading, without scrolling that heading into view again.
+  // This child mounts its layout effect before LocationProvider installs the router's popstate listener.
+  // Later mounts (including lazy routes) can therefore capture the departing DOM in all engines.
+  const captures = useMemo(() => new Set<() => void>(), []);
   const historyFocusPath = useRef<string | null>(null);
   useLayoutEffect(() => {
     const traversed = () => {
+      for (const capture of captures) capture();
       historyFocusPath.current = window.location.pathname.replace(/\/+$/g, '') || '/';
     };
     window.addEventListener('popstate', traversed, true);
     return () => window.removeEventListener('popstate', traversed, true);
-  }, []);
+  }, [captures]);
   const [loading, setLoading] = useState(false);
   const [narrowNavigation, setNarrowNavigation] = useState(() => window.matchMedia?.('(width < 48rem)').matches ?? false);
   const [navigationOpen, setNavigationOpen] = useState(false);
@@ -196,7 +201,7 @@ function Shell({ basePath, guard, identity, recovery, reload, session }: ShellPr
   }
 
   return (
-    <>
+    <TraversalCapture.Provider value={captures}>
       <a class="skip-link" href="#main" onClick={() => main.current?.focus()}>{copy.skipToContent}</a>
       <header class="app-header">
         <a class="brand" href={homePath} aria-label={copy.decompWorkbenchHome}>
@@ -269,7 +274,7 @@ function Shell({ basePath, guard, identity, recovery, reload, session }: ShellPr
         </main>
       </div>
       <footer class="app-footer">{copy.sourceAndValidationEvidenceStayConnectedToTheirRevision}</footer>
-    </>
+    </TraversalCapture.Provider>
   );
 }
 

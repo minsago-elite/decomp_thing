@@ -14,9 +14,8 @@ authenticated session or browser is started by those controls. Original commands
 assertions and bundle budgets remain unchanged. Qualification uses ordinary Actions on the exact source.
 
 This advanced selection preservation in #527 and filter history in #495. The design contract remains
-docs/web-navigation.md. Under the #495 scope decision, the attempt URL state below completes #495 for every view
-that exists today. URL state for the Revisions and Git routes moves to #583 with those routes, and the job
-Artifacts catalog to #551; the attempt artifact list keeps its own keys below. Parent #167 tracks its other
+docs/web-navigation.md. The table below records the URL state implemented for current attempt views.
+URL state for the Revisions and Git routes moves to #583 with those routes, and the job Artifacts catalog to #551; the attempt artifact list keeps its own keys below. Parent #167 tracks its other
 children.
 
 ## Attempt artifact catalog
@@ -78,7 +77,11 @@ position, and following new lines, including while the log is still missing, rep
 malformed log keys as well and keeping every other query key. Loading later lines and scrolling do not add entries. The whole-log
 search text and the in-page find never enter the address.
 
-Back, Forward and reload read that exact recording again from ten lines before the saved line and scroll to it.
+Back and Forward to a different query pause following and clear Find in loaded lines, including when the
+restored entry shows the newest lines. Traversing duplicate entries with an already loaded window keeps the
+reader's draft, focus and loaded lines.
+
+Back, Forward and reload to a saved position read that exact recording again from ten lines before the saved line and scroll to it.
 Restoring clears the previous entry's lines first, so a failed read shows its error and Retry, and Retry reads the
 saved position again. A recording with other bytes is reported with both digests and none of its lines are shown in
 place of the saved position; an explicit control opens the newest lines of the current log and replaces the entry. A
@@ -102,11 +105,9 @@ describes. After a pathname Back or Forward the heading still takes focus withou
 viewport. If the restored entry was saved scrolled below it, the heading is then revealed with the least scrolling, so
 it is always focused and in view. Back and Forward between entries of one route re-render it in place instead. When such a traversal
 removes or disables the focused control, focus moves to a surviving control and scrolls it into view. A control that
-survives keeps focus. In Chrome, the router's own popstate listener re-renders the restored entry before the focus
-check sees popstate. The check therefore captures at the Navigation API traverse event, and gives a surviving control
-that lost focus in that render its focus back. Focus that the reader already moved elsewhere, including by pressing
-on the page, is left alone. The check waits until the
-restored entry's own read settles. Each entry's scroll position is restored by the browser, so after a Back or
+survives keeps focus. The shell captures the departing control and address on popstate before the router renders.
+The panel uses that capture once the restored entry's own read settles. Moving focus elsewhere or pressing
+on the page cancels the handoff. Each entry's scroll position is restored by the browser, so after a Back or
 Forward between entries of one attempt route, a surviving focused element that ends up off screen is scrolled back
 into view with the least movement. In the exploration case list, focus lands on the inspected case, the page control leading back to the
 entry just left, the source filter, or Read retained case details once the list closes. In the evidence panel it
@@ -135,5 +136,6 @@ browser blurred while they were disabled for their read get focus back once it s
 A stale attempt or revision id stays in the address and its links; the route shows its explicit unavailable state
 and never substitutes another attempt or revision. The job overview has no tabs. The activity task digest, build-log
 search text and the source preview's row window stay in the view. The JSDOM route tests use an inert transport; the
-packaged history journey in pinned Chrome checks the same Back, Forward, reload and focus behaviour with keyboard
-input. Scroll is not restored to a pixel offset; the restored target is focused and in view.
+packaged history journey in pinned Chrome exercises exploration, Activity and log history with keyboard
+input. The focused cross-engine check exercises Back and Forward between Activity panels with the Navigation
+API disabled. The browser restores the viewport and the workbench reveals a focused target that falls outside it.

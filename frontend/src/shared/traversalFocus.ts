@@ -1,4 +1,5 @@
-import { useLayoutEffect, useRef } from 'preact/hooks';
+import { listenForTraversal, TraversalCapture } from './traversalCapture';
+import { useContext, useLayoutEffect, useRef } from 'preact/hooks';
 import { useLocation } from 'preact-iso/router';
 import type { RefObject } from 'preact';
 
@@ -14,11 +15,10 @@ import type { RefObject } from 'preact';
  */
 export function useTraversalFocus(root: RefObject<Element>, location: string,
   destination: (from: string, to: string) => HTMLElement | null | undefined, ready = true) {
+  const captures = useContext(TraversalCapture);
   const rendered = useRef(location);
-  const pending = useRef<{ from: string; focused: Element } | null>(null);
-  // The control inside `root` that last lost focus to nothing. In Chrome the router's own popstate listener, registered
-  // before this one, has already rendered the restored entry and removed or replaced that control by the time this
-  // hook sees popstate, so the document is focused then; this remembered control stands in for it.
+  const pending = useRef<{ from: string; to: string; focused: Element } | null>(null);
+  // A browser may blur the departing control before dispatching popstate.
   const unfocused = useRef<Element | null>(null);
   const choose = useRef(destination); choose.current = destination;
   useLayoutEffect(() => {
@@ -39,42 +39,29 @@ export function useTraversalFocus(root: RefObject<Element>, location: string,
     const capture = () => {
       const active = document.activeElement;
       const focused = active instanceof Element && active !== document.body ? active : unfocused.current;
-      pending.current = focused && root.current?.contains(focused) ? { from: rendered.current, focused } : null;
-    };
-    // In Chrome the router's earlier popstate listener has rendered the restored entry before this one runs, so the
-    // address left is no longer the rendered one here. The Navigation API traverse event precedes that render and is
-    // the capture point where available; popstate is the fallback and is then skipped for that traversal.
-    const navigation = (window as { navigation?: EventTarget }).navigation;
-    let navigated = false;
-    const onNavigate = (event: Event) => {
-      if ((event as Event & { navigationType?: string }).navigationType !== 'traverse') return;
-      navigated = true; capture();
-    };
-    const onPopstate = () => {
-      if (navigated) navigated = false; else capture();
-      // A traversal that leaves this owner's address unchanged has nothing to restore; it must not linger and act on a
-      // later, unrelated change.
-      if (pending.current?.from === window.location.search) pending.current = null;
+      const from = rendered.current, to = window.location.search;
+      pending.current = from !== to && focused && root.current?.contains(focused) ? { from, to, focused } : null;
     };
     document.addEventListener('pointerdown', press, true);
     document.addEventListener('mousedown', press, true);
     document.addEventListener('focusin', into, true);
     document.addEventListener('focusout', out, true);
-    navigation?.addEventListener('navigate', onNavigate);
-    window.addEventListener('popstate', onPopstate, true);
+    const unsubscribe = listenForTraversal(captures, capture);
     return () => {
       document.removeEventListener('pointerdown', press, true);
       document.removeEventListener('mousedown', press, true);
       document.removeEventListener('focusin', into, true);
       document.removeEventListener('focusout', out, true);
-      navigation?.removeEventListener('navigate', onNavigate);
-      window.removeEventListener('popstate', onPopstate, true);
+      unsubscribe();
     };
-  }, [root]);
+  }, [captures, root]);
   useLayoutEffect(() => {
     rendered.current = location;
     const traversal = pending.current;
-    if (traversal === null || traversal.from === location || !ready) return;
+    if (!traversal) return;
+    if (window.location.search !== traversal.to) { pending.current = null; return; }
+    if (location !== traversal.to) return;
+    if (!ready) return;
     pending.current = null;
     const { focused } = traversal, active = document.activeElement;
     const unowned = active === null || active === document.body;
@@ -94,10 +81,12 @@ export function useTraversalFocus(root: RefObject<Element>, location: string,
  * element back into view with the least scrolling (#495). A pathname traversal keeps the shell's own heading policy.
  */
 export function useFocusInViewAfterTraversal() {
+  const captures = useContext(TraversalCapture);
   const { path, url } = useLocation();
   // What this view last rendered, so a traversal can be recognized as staying on it, whenever its event arrives.
   const rendered = useRef({ path, url }); rendered.current = { path, url };
-  const pending = useRef(false);
+  const hash = useRef(window.location.hash);
+  const pending = useRef<string | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reveal = () => {
     const active = document.activeElement;
@@ -116,47 +105,50 @@ export function useFocusInViewAfterTraversal() {
   useLayoutEffect(() => {
     const here = () => window.location.pathname.replace(/\/+$/g, '') || '/';
     const navigation = (window as { navigation?: EventTarget }).navigation;
-    let navigated = false;
-    const onNavigate = (event: Event) => {
-      const traversal = event as Event & { navigationType?: string; destination?: { url: string } };
-      if (traversal.navigationType !== 'traverse' || !traversal.destination) return;
-      navigated = true;
-      // The destination is known before the router renders it; the check runs once that render commits.
-      if ((new URL(traversal.destination.url).pathname.replace(/\/+$/g, '') || '/') === here()) pending.current = true;
+    // A committed duplicate entry can restore scroll without a popstate or a router render.
+    let duplicate: string | null = null;
+    const clear = () => {
+      duplicate = null;
+      pending.current = null;
+      if (timer.current !== null) clearTimeout(timer.current);
     };
-    const settleIfRendered = () => {
-      if (rendered.current.url !== window.location.pathname + window.location.search) return;
-      pending.current = false;
-      settleRef.current();
+    const rememberHash = () => { hash.current = window.location.hash; };
+    const onNavigate = (event: Event) => {
+      clear();
+      const traversal = event as Event & { navigationType?: string; destination?: { url: string } };
+      if (traversal.navigationType === 'traverse' && traversal.destination?.url === window.location.href)
+        duplicate = window.location.href;
     };
     const onPopstate = () => {
-      if (navigated) {
-        navigated = false;
-        if (!pending.current) return;
-      }
+      clear();
       if (here() !== rendered.current.path) return;
-      pending.current = true;
-      settleIfRendered();
+      const target = window.location.pathname + window.location.search;
+      if (target !== rendered.current.url) pending.current = target;
+      else if (window.location.hash === hash.current) settleRef.current();
+      rememberHash();
     };
-    // A duplicate entry need not change router state or dispatch popstate. Its committed
-    // navigation still restores scroll, so check the existing focused element afterwards.
     const onSuccess = () => {
-      navigated = false;
-      if (pending.current && here() === rendered.current.path) settleIfRendered();
+      if (duplicate === window.location.href) settleRef.current();
+      duplicate = null;
     };
     navigation?.addEventListener('navigate', onNavigate);
     navigation?.addEventListener('navigatesuccess', onSuccess);
-    window.addEventListener('popstate', onPopstate, true);
+    navigation?.addEventListener('navigateerror', clear);
+    window.addEventListener('hashchange', rememberHash);
+    const unsubscribe = listenForTraversal(captures, onPopstate);
     return () => {
       navigation?.removeEventListener('navigate', onNavigate);
       navigation?.removeEventListener('navigatesuccess', onSuccess);
-      window.removeEventListener('popstate', onPopstate, true);
+      navigation?.removeEventListener('navigateerror', clear);
+      window.removeEventListener('hashchange', rememberHash);
+      unsubscribe();
       if (timer.current !== null) clearTimeout(timer.current);
     };
-  }, []);
+  }, [captures]);
   useLayoutEffect(() => {
-    if (!pending.current) return;
-    pending.current = false;
-    settle();
+    hash.current = window.location.hash;
+    const target = pending.current;
+    pending.current = null;
+    if (target === url) settle();
   }, [url]);
 }
