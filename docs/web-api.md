@@ -1615,11 +1615,10 @@ without a body. Range and conditional HTTP headers are explicitly unsupported on
 routes; bounded JSON offsets provide the chunk operation.
 
 Each chunk currently verifies a complete bounded file before returning its range.
-No timing, RSS, physical deep-path or actual HTTP/browser qualification is inferred
-from captured-byte controls. General viewer qualification, all-manifest/log/report
-families, local highlighting and full D0 physical budgets remain open. Bootstrap
-source chunk advertising reports the enforced 131,072-byte range ceiling; it does not
-qualify those gates.
+Bootstrap advertises the enforced 131,072-byte range ceiling. The packaged source
+journey exercises the served file families, attempt logs, historical clipboard
+ranges and local highlighting. Physical D0 timing, RSS and deep-path workload
+qualification remains open.
 
 ### Served source file families
 
@@ -1637,8 +1636,9 @@ evidence-only variants). Every family is declared UTF-8 text, `VIEWABLE` and
 | Markdown note | `UNRESOLVED.md`, shown as plain text | manifest digest |
 
 No profile declares C++ sources or a binary family, so `declared-binary` is unreachable
-for served generated trees. Binary bytes inside a declared text file use the
-`invalid-utf8` hex fallback, and a line over 256 KiB uses `line-too-long`. Build logs
+for served generated trees. Malformed UTF-8 in a declared text file selects
+`invalid-utf8`. Valid UTF-8 containing controls such as NUL stays in text view with
+visible control markers. A line over 256 KiB selects `line-too-long`. Build logs
 are not source files. They are attempt artifacts, read through the attempt build-log
 range and content routes described in [Attempt build log ranges](#attempt-build-log-ranges).
 `WebRevisionSourceContentTest` pins this family list. Adding a family must change
@@ -2071,9 +2071,10 @@ through directories, previews, line links with reload, inert markup, the invalid
 fallback, JSON and Markdown manifest entries, the bundled highlight worker (its URL must be
 the packaged `assets/highlight.worker-*.js`; it exits after one answer and is terminated
 when the viewer is left while it is pending) and the parent comparison with its patch at
-320 px. It also opens one file of every served family. The real clipboard copy of an exact
-historical line range must equal that revision's original bytes from the linked offset,
-with no line numbers or U+ markers. The journey downloads complete files natively: a C
+320 px. It also opens one file of every served family. The journey reloads a historical link to line 20, then reads the
+native clipboard after copying lines 20–219 and again after advancing to lines 220–245
+in the same loaded range. Each copy must match the corresponding fixture bytes,
+including original line endings, tabs and zero-width characters where present. The journey downloads complete files natively: a C
 file with its committed-digest headers, a binary file, and a file with a line over 256 KiB.
 It reads the binary file through the complete-range `invalid-utf8` hex view and the long
 line through bounded `line-too-long` hex ranges, neither of which offers a text copy. The
@@ -2138,10 +2139,9 @@ No external rendering asset or new package is used.
 
 Pure Node DTO/string controls cover the range, identity, representation, Unicode,
 row and copy-span decisions, plus lexer/response and memory-only worker-owner
-lifetime controls. Actual source HTTP/browser/clipboard/focus/keyboard,
-packaged worker loading/termination and physical D0 workload/time/memory qualification remain
-outstanding. The current zero bootstrap limit remains unchanged, so this consumer
-does not activate previews against that report.
+lifetime controls. The packaged source journey above also exercises keyboard
+navigation and focus, clipboard writes, and worker loading and termination.
+Physical D0 workload, time and memory qualification remains open.
 
 ## Legacy session migration
 

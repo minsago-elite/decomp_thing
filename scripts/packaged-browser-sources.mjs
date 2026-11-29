@@ -47,7 +47,7 @@ const binary = Buffer.from([0x69, 0x6e, 0x74, 0x20, 0xff, 0x0a, 0x00, 0x7f, 0x45
 /** The attempt build log: an attempt artifact read through the log capability, never a source-tree manifest entry. */
 const buildLog = 'cc -std=c11 -Iinclude -c src/modules/core.c\npackaged-sources-build-log-line\n';
 
-const core = (changed) => Array.from({ length: 30 }, (_, index) => {
+const core = (changed) => Array.from({ length: 245 }, (_, index) => {
   if (index === 1) return '/* </pre><script>globalThis.__sourceExecuted = true</script> <img src=x onerror="globalThis.__sourceExecuted = true"> */';
   if (index === 4) return 'int core(void) { return DECOMP_VALUE; }';
   if (index === 19) return changed ? 'int changed_line(void) { return 2; }' : 'int original_line(void) { return 1; }';
@@ -319,7 +319,7 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
   await ready(tab, `document.querySelectorAll('.source-diff-row').length > 0`, 'file hunks');
   assert.deepEqual(await evaluate(tab, `[...document.querySelectorAll('.source-diff-removed pre, .source-diff-added pre')].map(row => row.textContent.trim())`),
     ['removed int original_line(void) { return 1; }', 'added int changed_line(void) { return 2; }']);
-  assert.ok(await evaluate(tab, `document.body.innerText.includes('16 unchanged lines omitted.') && document.body.innerText.includes('7 unchanged lines omitted at the end of the file.')`));
+  assert.ok(await evaluate(tab, `document.body.innerText.includes('16 unchanged lines omitted.') && document.body.innerText.includes('222 unchanged lines omitted at the end of the file.')`));
   const patchHref = await evaluate(tab, `[...document.querySelectorAll('a[download]')].find(a => a.textContent === 'Download the complete unified diff').getAttribute('href')`);
   const patch = await evaluate(tab, `fetch(${JSON.stringify(patchHref)}, { headers: { Accept: 'application/octet-stream' } }).then(async r => ({ status: r.status, type: r.headers.get('content-type'), disposition: r.headers.get('content-disposition'), text: await r.text() }))`);
   assert.equal(patch.status, 200);
@@ -340,10 +340,12 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
   await activate(cdp, ready, tab, 'button', 'Open source preview');
   await ready(tab, `!!document.querySelector('[aria-label="Source range content"]')`, 'historical preview');
   assert.ok(await evaluate(tab, `${content}.includes('original_line')`));
-  // Copy one exact historical range through the real clipboard: only the displayed original bytes,
-  // without line numbers, U+ markers, earlier bytes or the later revision's content.
-  const baseCore = Buffer.from(fixture.trees.run_source_a['src/modules/core.c']);
-  const lineOffset = Buffer.byteLength(baseCore.toString().split('\n').slice(0, 19).join('\n') + '\n');
+  // Keep the fixture's line terminators when slicing the expected clipboard bytes.
+  const historicalLines = fixture.trees.run_source_a['src/modules/core.c'].match(/[^\n]*\n/g);
+  assert.equal(historicalLines.length, 245);
+  const lineOffset = Buffer.byteLength(historicalLines.slice(0, 19).join(''));
+  const firstPage = historicalLines.slice(19, 219).join('');
+  const secondPage = historicalLines.slice(219).join('');
   await activate(cdp, ready, tab, 'a.source-position', `Open revision line 20 at byte ${lineOffset}`);
   await ready(tab, `location.search.endsWith('&byte=${lineOffset}&line=20') && document.activeElement?.id === 'source-preview-title'`, 'historical line link');
   const historicalRange = await evaluate(tab, 'location.pathname + location.search');
@@ -351,11 +353,9 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
   await cdp.call('Page.reload', {}, tab.sessionId);
   await ready(tab, `document.querySelector('.source-row a')?.textContent === '20' && [...document.querySelectorAll('button')].some(b => b.textContent === 'Copy displayed text range')`, 'reloaded historical range');
   assert.equal(await evaluate(tab, 'location.pathname + location.search'), historicalRange);
-  const expectedCopy = baseCore.subarray(lineOffset).toString();
-  assert.ok(expectedCopy.includes('\u200b') && expectedCopy.includes('\t') && !expectedCopy.includes('changed_line'));
+  assert.ok(firstPage.includes('\u200b') && firstPage.includes('\t') && !firstPage.includes('changed_line'));
   assert.ok(await evaluate(tab, `${content}.includes('zero_width⟦U+200B⟧_name') && !${content}.includes('\u200b')`), 'Invisible characters must be marked in the display');
   assert.ok(await evaluate(tab, text('This is a partial file range. Other bytes are not displayed or copied.')));
-  assert.ok(await evaluate(tab, text(`Copy includes only the displayed rows: ${Buffer.byteLength(expectedCopy)} original UTF-8 bytes starting at byte ${lineOffset}. U+ markers and line numbers are excluded.`)));
   await cdp.call('Browser.grantPermissions', { origin: browserOrigin, permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
   await cdp.call('Page.bringToFront', {}, tab.sessionId);
   const clipboard = async (expression) => {
@@ -366,10 +366,20 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
   // A sentinel first, so an unchanged clipboard cannot pass for a copy.
   await clipboard(`navigator.clipboard.writeText('packaged-clipboard-sentinel').then(() => navigator.clipboard.readText())`);
   assert.equal(await clipboard('navigator.clipboard.readText()'), 'packaged-clipboard-sentinel');
-  await activate(cdp, ready, tab, 'button', 'Copy displayed text range');
-  await ready(tab, text('Copied only the displayed text range. Use the complete download to preserve original bytes.'), 'clipboard copy');
-  const copied = await clipboard('navigator.clipboard.readText()');
-  assert.equal(copied, expectedCopy, 'The clipboard must hold exactly the displayed historical range');
+  async function checkClipboardPage(expected, offset, firstLine, count) {
+    await ready(tab, text(`Showing ${count} of 226 rows in this loaded range.`), 'historical row window');
+    assert.equal(await evaluate(tab, "document.querySelector('.source-row a')?.textContent"), String(firstLine));
+    assert.ok(await evaluate(tab, text(`Copy includes only the displayed rows: ${Buffer.byteLength(expected)} original UTF-8 bytes starting at byte ${offset}. U+ markers and line numbers are excluded.`)));
+    await activate(cdp, ready, tab, 'button', 'Copy displayed text range');
+    await ready(tab, text('Copied only the displayed text range. Use the complete download to preserve original bytes.'), 'clipboard copy');
+    const copied = await clipboard('navigator.clipboard.readText()');
+    assert.equal(copied, expected, `Clipboard differs from the historical rows starting at line ${firstLine}`);
+    return { offset, bytes: Buffer.byteLength(copied), firstLine, rows: count };
+  }
+  const firstCopy = await checkClipboardPage(firstPage, lineOffset, 20, 200);
+  await activate(cdp, ready, tab, 'button', 'Next rows');
+  const nextCopy = await checkClipboardPage(secondPage, lineOffset + firstCopy.bytes, 220, 26);
+  assert.equal(await evaluate(tab, 'location.pathname + location.search'), historicalRange);
   assert.ok(tab.requests.every((request) => ['GET', 'HEAD'].includes(request.method)), 'Source browsing must not mutate');
 
   // The archive panel identifies the archive before download and only an explicit operation can label it.
@@ -415,7 +425,7 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
     fallbacks: { invalidUtf8Binary: { completeRange: true, textCopyOffered: false, download: binaryDownload },
       lineTooLong: { boundedRangeBytes: 65536, nextRange: true, textCopyOffered: false, download: wideDownload } },
     completeDownload: { headers: 'committed-digest', download: coreDownload },
-    clipboard: { historicalRange: true, bytes: Buffer.byteLength(copied), offset: lineOffset, exactOriginalText: true, markersExcluded: true },
+    clipboard: { historicalRange: true, bytes: firstCopy.bytes, offset: lineOffset, pages: [firstCopy, nextCopy], exactOriginalText: true, markersExcluded: true },
     buildLog: { route: 'attempt-logs', rows: true, contentAttachment: true, absentFromSourceManifest: true },
     workerAsset: workerAsset.path, workerExitedAfterAnswer: true, workerTerminatedOnLeave: true,
     diff: { statuses: 5, parentSuggested: true, patchHttpAttachment: true, patchDownload: true, nativePatchDownload: patchDownload, keyboardPatchDownload, narrowViewport: 320, historicalBase: true },
