@@ -686,6 +686,8 @@ try {
   if (values.mode === 'trusted-proxy') {
     edge = await prepareTrustedProxy({ binary: values.nginx, work, repo, edgePort: developmentPort });
     browserOrigin = edge.origin;
+    installation.environment.TMPDIR = installation.working;
+    installation.environment.JAVA_OPTS = '-XX:-UsePerfData -Djava.io.tmpdir=. -Djna.tmpdir=. -Duser.home=.';
     sensitiveValues.push(...edge.secrets);
   }
   const origin = await launchApplication(installation, '0', values.mode === 'proxy' ? browserOrigin : undefined, gitScaleFixture?.importRoot, edge?.jvmArgs);
