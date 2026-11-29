@@ -41,4 +41,6 @@ esac
 mkdir -p "$DECOMP_GRADLE_TMPDIR" || die "ERROR: cannot create $DECOMP_GRADLE_TMPDIR"
 TMPDIR=$DECOMP_GRADLE_TMPDIR
 export TMPDIR
+# GNU Make 4.4+ then follows the current task's TMPDIR for synchronized output.
+unset MAKE_TMPDIR
 GRADLE_OPTS="$GRADLE_OPTS \"-XX:-UsePerfData\" \"-Djava.io.tmpdir=$DECOMP_GRADLE_TMPDIR\""

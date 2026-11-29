@@ -572,6 +572,8 @@ jobs:
         run: |
           case "$DECOMP_CI_TEST_SHARD" in
             core-main|core-oracle)
+              bash scripts/ci-prepare-make.sh
+              export PATH="$PWD/.gradle/ci-make/bin:$PATH"
               python3 -B scripts/check-system-temp-isolation.py --label "kotlin-$DECOMP_CI_TEST_SHARD" -- scripts/ci.sh ;;
             *) scripts/ci.sh ;;
           esac

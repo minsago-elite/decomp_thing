@@ -189,6 +189,12 @@ Gradle build tools keep their temporary files under the repository (#2008):
   client's `java.io.tmpdir`. The daemon passes `TMPDIR` to the tools it runs (`cc`,
   npm and Python). `.gradle/` is ignored by Git and survives `clean`. Delete
   `.gradle/tmp` only while no build of this checkout is running.
+- Generated-C tests run parallel GNU Make with synchronized target output. Use GNU Make
+  4.4 or newer on `PATH` for these tests. Make 4.3 uses libc `tmpfile()` for this
+  output and writes to `/tmp` even when `TMPDIR` points into the checkout. The wrapper
+  clears `MAKE_TMPDIR` so Make follows the test worker's `TMPDIR`. On Ubuntu 24.04,
+  run `bash scripts/ci-prepare-make.sh` and `export PATH="$PWD/.gradle/ci-make/bin:$PATH"`
+  to use the same GNU Make 4.4.1 executable as the hosted core shards.
 - Regenerating the wrapper (`./gradlew wrapper`) rewrites `gradlew`. The root
   `wrapper` task then re-adds the single sourcing line after `DEFAULT_JVM_OPTS`.
   `scripts/test-gradle-temp-isolation.py` regenerates the wrapper into a scratch
@@ -225,9 +231,10 @@ command's process tree writes to `/tmp`. Its default command is
 1. The command runs in a private mount namespace. That namespace's `/tmp` is an empty
    directory under `.ci-observations/system-temp-isolation/<label>-<time>-<pid>/observed-tmp`,
    and the scan target is always `/tmp`.
-2. inotify records every entry created there, including entries deleted again, and
-   the directory is listed after the command.
-3. Any recorded creation or remaining entry fails the check. Only that process tree
+2. inotify records creations and modifications, including writes to anonymous files.
+   For anonymous inodes, `events-detail.txt` lists processes still holding a descriptor
+   when sampled. The directory is listed again after the command.
+3. Any recorded event or remaining entry fails the check. Only that process tree
    can see the directory, so concurrent work on a shared host is not attributed to the
    build.
 4. The host `/tmp` is listed recursively before and after, for context. New host

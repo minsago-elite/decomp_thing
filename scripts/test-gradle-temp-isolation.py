@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -21,7 +22,11 @@ if [ "$*" = "-XX:-UsePerfData -version" ]; then
     printf 'openjdk version "%s" 2026-10-20\\n' "$DECOMP_FAKE_JAVA_VERSION" >&2
     exit 0
 fi
-{ printf '%s\\n' "$@"; printf 'TMPDIR=%s\\n' "$TMPDIR"; } > "$DECOMP_FAKE_JAVA_RECORD"
+{
+    printf '%s\\n' "$@"
+    printf 'TMPDIR=%s\\n' "$TMPDIR"
+    printf 'MAKE_TMPDIR=%s\\n' "${MAKE_TMPDIR-unset}"
+} > "$DECOMP_FAKE_JAVA_RECORD"
 """
 
 # Groovy, so the probes do not pay for Kotlin script compilation.
@@ -118,7 +123,8 @@ class GradleWrapperHookTest(unittest.TestCase):
             "JAVA_HOME": str(java.parent.parent), "DECOMP_FAKE_JAVA_RECORD": str(record),
             "DECOMP_FAKE_JAVA_VERSION": probe_version,
             # A caller's own settings must not move build-tool temporary files out of the repository.
-            "TMPDIR": "/elsewhere", "GRADLE_OPTS": "-Djava.io.tmpdir=/elsewhere -XX:+UsePerfData",
+            "TMPDIR": "/elsewhere", "MAKE_TMPDIR": "/elsewhere",
+            "GRADLE_OPTS": "-Djava.io.tmpdir=/elsewhere -XX:+UsePerfData",
         }, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         return root, record, result
 
@@ -145,6 +151,7 @@ class GradleWrapperHookTest(unittest.TestCase):
         expected = root / ".gradle/tmp"
         self.assertTrue(expected.is_dir(), "gradlew must create the temporary directory before java starts")
         self.assertIn(f"TMPDIR={expected}", lines)
+        self.assertIn("MAKE_TMPDIR=unset", lines, "Make must follow each task's TMPDIR")
         arguments = lines[:lines.index("-jar")]
         perf_data = [argument for argument in arguments if argument.endswith("UsePerfData")]
         self.assertEqual("-XX:-UsePerfData", perf_data[-1], "the last UsePerfData option wins")
@@ -198,6 +205,15 @@ class SystemTemporaryDirectoryCheckTest(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stdout)
         self.assertEqual("", (report / "remaining.txt").read_text())
         self.assertIn(f"create {self.marker}", (report / "events.txt").read_text().splitlines())
+
+    def test_fails_on_an_anonymous_output_buffer_closed_before_exit(self):
+        # Like GNU Make's synchronized output buffer, this uses O_TMPFILE when supported.
+        probe = 'import tempfile\nwith tempfile.TemporaryFile(dir="/tmp") as buffer:\n    buffer.write(b"x")'
+        result, report = checked("selftest-output-buffer", [sys.executable, "-I", "-c", probe])
+        self.assertEqual(1, result.returncode, result.stdout)
+        self.assertEqual(0, self.summary(report)["commandExitStatus"])
+        self.assertEqual("", (report / "remaining.txt").read_text())
+        self.assertEqual("leak", self.summary(report)["result"])
 
     def test_fails_on_a_hotspot_perf_data_file(self):
         result, report = checked("selftest-hsperfdata", ["java", "-XX:+UsePerfData", "-version"])
