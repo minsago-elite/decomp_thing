@@ -54,6 +54,37 @@ describe('Activity session and revision correlation through the turn (#513)', ()
     expect(turnCorrelation(rows[2]!, turnCompletions(rows.slice(0, 3)))?.session.state).toBe('awaiting-completion');
   });
 
+  it('compares polling rows only when both carry task and turn identity', () => {
+    const base = fixture('events-observation-mixed-task-identity.json') as { data: { items: Observation[]; nextCursor: string } };
+    const [messageRow, completionRow] = base.data.items as [Observation, Observation];
+    const taskDigest = 'b'.repeat(64), otherTaskDigest = 'c'.repeat(64);
+    const identities = ['absent', 'turn', 'task', 'both'] as const;
+    for (const left of identities) for (const right of identities) {
+      for (const conflict of ['none', 'session', 'task'] as const) {
+        const row = edit(messageRow, {
+          turnId: left === 'both' || left === 'turn' ? 'turn_fixture_1' : undefined,
+          taskIdSha256: left === 'both' || left === 'task' ? taskDigest : undefined,
+          sessionIdSha256: SESSION,
+        });
+        const completion = edit(completionRow, {
+          turnId: right === 'both' || right === 'turn' ? 'turn_fixture_1' : undefined,
+          taskIdSha256: right === 'both' || right === 'task' ? (conflict === 'task' ? otherTaskDigest : taskDigest) : undefined,
+          sessionIdSha256: conflict === 'session' ? OTHER_SESSION : SESSION,
+        });
+        const items = [row, completion];
+        const wire = JSON.stringify({ ...base, data: { ...base.data, items, nextCursor: completion.cursor } });
+        const comparable = left === 'both' && right === 'both';
+        if (comparable && conflict !== 'none') {
+          expect(() => decodeContract(wire)).toThrow();
+        } else {
+          expect(decodeContract(wire).kind).toBe('events');
+          const state = turnCorrelation(row, turnCompletions(items))?.session.state;
+          expect(state).toBe(comparable ? 'confirmed' : left === 'both' ? 'awaiting-completion' : 'recorded');
+        }
+      }
+    }
+  });
+
   it('leads with the status, keeps digests out of the summary and confirms agreeing rows', () => {
     const { session, revision } = lines(message, [started, message, tool, finished]);
     expect(session?.textContent).toBe('Session: Matches the completion row.');

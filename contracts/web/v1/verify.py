@@ -890,6 +890,33 @@ def check_semantics(document: dict) -> None:
             raise ValueError("Git refs must be unique")
 
 
+def check_partial_turn_identities(validate) -> None:
+    page = load_json(ROOT / "fixtures/events-observation-mixed-task-identity.json")
+    message, completion = page["data"]["items"][:2]
+    identities = [{}, {"turnId": "turn_fixture_1"}, {"taskIdSha256": "b" * 64},
+                  {"turnId": "turn_fixture_1", "taskIdSha256": "b" * 64}]
+    for left in identities:
+        for right in identities:
+            for conflict in (None, "sessionIdSha256", "taskIdSha256"):
+                message_fields = {"sessionIdSha256": "1" * 64, **left}
+                completion_fields = {"sessionIdSha256": "1" * 64, **right}
+                if conflict in completion_fields:
+                    completion_fields[conflict] = "2" * 64
+                rows = [{**row, "payload": {**row["payload"], "fields": fields}}
+                        for row, fields in ((message, message_fields), (completion, completion_fields))]
+                data = {**page["data"], "items": rows, "nextCursor": completion["cursor"]}
+                document = {**page, "data": data}
+                validate(document)
+                try:
+                    check_semantics(document)
+                except ValueError:
+                    accepted = False
+                else:
+                    accepted = True
+                if accepted != (conflict is None or len(left) < 2 or len(right) < 2):
+                    raise ValueError(f"unexpected turn comparison for {left.keys()}, {right.keys()}, {conflict}")
+
+
 def check_run_lifecycle_controls(validate) -> int:
     """Exercise every state/reason pair and start alternative in each Run position."""
     single = load_json(ROOT / "fixtures/run-completed-unaccepted.json")
@@ -1127,6 +1154,10 @@ def main() -> int:
         check_outcomes(manifest, validate)
     except (fastjsonschema.JsonSchemaException, KeyError, TypeError, ValueError) as error:
         failures.append(f"outcomes.json: {error}")
+    try:
+        check_partial_turn_identities(validate)
+    except (fastjsonschema.JsonSchemaException, KeyError, TypeError, ValueError) as error:
+        failures.append(f"partial turn identities: {error}")
     try:
         lifecycle_controls = check_run_lifecycle_controls(validate)
     except (fastjsonschema.JsonSchemaException, KeyError, TypeError, ValueError) as error:
