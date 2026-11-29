@@ -33,7 +33,7 @@ class WebRevisionSourceContentTest {
     private fun next(page: JsonObject) = page.getValue("nextOffsetBytes").jsonPrimitive.contentOrNull
 
     @Test fun `UTF8 ranges preserve exact bytes CRLF markup and revision line positions`() {
-        val original = "α😀\r\n<script>\" & x\nfinal".toByteArray()
+        val original = "α😀\r\n<script>\u0000\" & x\nfinal".toByteArray()
         val content = makeContent(original)
         val pages = mutableListOf<JsonObject>(); var offset = "0"
         do {

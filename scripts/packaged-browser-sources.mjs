@@ -207,10 +207,12 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
   const coreHref = await evaluate(tab, `[...document.querySelectorAll('a[download]')].find(a => a.textContent === 'Download complete recorded input').getAttribute('href')`);
   const coreHeaders = await evaluate(tab, `fetch(${JSON.stringify(coreHref)}).then(async r => ({ status: r.status, type: r.headers.get('content-type'),
     disposition: r.headers.get('content-disposition'), nosniff: r.headers.get('x-content-type-options'), cache: r.headers.get('cache-control'),
+    csp: r.headers.get('content-security-policy'),
     verification: r.headers.get('x-decomp-content-verification'), sha256: r.headers.get('x-decomp-content-sha256'),
     source: r.headers.get('x-decomp-source-sha256'), bytes: (await r.arrayBuffer()).byteLength }))`);
   assert.deepEqual({ ...coreHeaders, disposition: /^attachment;/.test(coreHeaders.disposition), cache: /no-store/.test(coreHeaders.cache) },
     { status: 200, type: 'application/octet-stream', disposition: true, nosniff: 'nosniff', cache: true, verification: 'committed-digest',
+      csp: "sandbox; default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
       sha256: sha256(headCore), source: fixture.candidates.run_source_b.sourceSha256, bytes: headCore.length });
   const coreDownload = await nativeDownloadByClick({ cdp, tab, evaluate, waitFor, directory: downloads, text: 'Download complete recorded input',
     expected: headCore, expectedFilename: 'core.c', activation: 'keyboard' });
@@ -295,6 +297,18 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
   assert.equal(await evaluate(tab, "new URLSearchParams(location.search).get('byte')"), '65535');
   const renderedRows = `[...document.querySelectorAll('.source-row')].map(row => [row.querySelector('a').textContent, row.querySelector('pre').textContent])`;
   assert.deepEqual(await evaluate(tab, renderedRows), [['3 (continued)', 'é */'], ['4', '#define DECOMP_END 1']]);
+  await cdp.call('Browser.grantPermissions', { origin: browserOrigin, permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
+  await cdp.call('Page.bringToFront', {}, tab.sessionId);
+  const clipboard = async (expression) => {
+    const result = await cdp.call('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, userGesture: true }, tab.sessionId);
+    assert.equal(result.exceptionDetails, undefined, `Clipboard access failed: ${result.exceptionDetails?.exception?.description}`);
+    return result.result.value;
+  };
+  await clipboard("navigator.clipboard.writeText('continuation-sentinel')");
+  await activate(cdp, ready, tab, 'button', 'Copy displayed text range');
+  await ready(tab, text('Copied only the displayed text range. Use the complete download to preserve original bytes.'), 'continued header copy');
+  const continuedText = await clipboard('navigator.clipboard.readText()');
+  assert.equal(continuedText, header.subarray(65535).toString('utf8'));
   const headerDownload = await nativeDownloadByClick({ cdp, tab, evaluate, waitFor, directory: downloads, text: 'Download complete recorded input',
     expected: header, expectedFilename: 'decomp_types.h' });
 
@@ -349,6 +363,10 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
   await activate(cdp, ready, tab, 'a', 'Open the base file');
   await ready(tab, `!!document.querySelector('h2 bdi') && document.querySelector('h2 bdi').textContent === 'src/modules/core.c'`, 'historical base file');
   assert.match(await evaluate(tab, 'location.pathname + location.search'), new RegExp(`/runs/run_source_a/revisions/revision_source_a/source-files/file_\\d+_[a-f0-9]{64}\\?sourceSha256=${fixture.candidates.run_source_a.sourceSha256}&metadataVersion=[a-f0-9]{64}$`));
+  const baseCore = Buffer.from(fixture.trees.run_source_a['src/modules/core.c']);
+  assert.notDeepEqual(baseCore, headCore);
+  const historicalDownload = await nativeDownloadByClick({ cdp, tab, evaluate, waitFor, directory: downloads, text: 'Download complete recorded input',
+    expected: baseCore, expectedFilename: 'core.c', activation: 'keyboard' });
   await activate(cdp, ready, tab, 'button', 'Open source preview');
   await ready(tab, `!!document.querySelector('[aria-label="Source range content"]')`, 'historical preview');
   assert.ok(await evaluate(tab, `${content}.includes('original_line')`));
@@ -368,13 +386,6 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
   assert.ok(firstPage.includes('\u200b') && firstPage.includes('\t') && !firstPage.includes('changed_line'));
   assert.ok(await evaluate(tab, `${content}.includes('zero_width⟦U+200B⟧_name') && !${content}.includes('\u200b')`), 'Invisible characters must be marked in the display');
   assert.ok(await evaluate(tab, text('This is a partial file range. Other bytes are not displayed or copied.')));
-  await cdp.call('Browser.grantPermissions', { origin: browserOrigin, permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'] });
-  await cdp.call('Page.bringToFront', {}, tab.sessionId);
-  const clipboard = async (expression) => {
-    const result = await cdp.call('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, userGesture: true }, tab.sessionId);
-    assert.equal(result.exceptionDetails, undefined, `Clipboard access failed: ${result.exceptionDetails?.exception?.description}`);
-    return result.result.value;
-  };
   // A sentinel first, so an unchanged clipboard cannot pass for a copy.
   await clipboard(`navigator.clipboard.writeText('packaged-clipboard-sentinel').then(() => navigator.clipboard.readText())`);
   assert.equal(await clipboard('navigator.clipboard.readText()'), 'packaged-clipboard-sentinel');
@@ -395,7 +406,10 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
     assert.equal(copied, expected, `Clipboard differs from the historical rows starting at line ${firstLine}`);
     return { offset, bytes: Buffer.byteLength(copied), firstLine, rows: count };
   }
-  await evaluate(tab, "[...document.querySelectorAll('button')].find(b => b.textContent === 'Copy displayed text range').focus()");
+  await evaluate(tab, "document.querySelector('.source-row:last-child a').focus()");
+  await press(cdp, tab, 'Tab');
+  assert.equal(await evaluate(tab, 'document.activeElement.textContent'), 'Next rows', 'Tab skips Previous rows on the first page');
+  await press(cdp, tab, 'Tab');
   const firstCopy = await checkClipboardPage(firstPage, lineOffset, 20, 200);
   await activate(cdp, ready, tab, 'button', 'Next rows');
   await ready(tab, "document.activeElement.textContent === 'Next rows' && document.activeElement.getAttribute('aria-disabled') === 'true'", 'focus at the last row page');
@@ -446,8 +460,8 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
     emptyDirectoriesExplained: true, markupInert: true, lineLinkReload: true, hexFallback: 'invalid-utf8',
     fallbacks: { invalidUtf8Binary: { completeRange: true, textCopyOffered: false, download: binaryDownload },
       lineTooLong: { boundedRangeBytes: 65536, nextRange: true, textCopyOffered: false, download: wideDownload } },
-    completeDownload: { headers: 'committed-digest', download: coreDownload },
-    utf8Continuation: { offset: 65535, firstLine: 3, completeDownload: headerDownload },
+    completeDownload: { headers: 'committed-digest', download: coreDownload, historicalDownload },
+    utf8Continuation: { offset: 65535, firstLine: 3, copiedBytes: Buffer.byteLength(continuedText), completeDownload: headerDownload },
     clipboard: { historicalRange: true, bytes: firstCopy.bytes, offset: lineOffset, pages: [firstCopy, nextCopy], exactOriginalText: true, markersExcluded: true },
     buildLog: { route: 'attempt-logs', rows: true, contentAttachment: true, absentFromSourceManifest: true },
     workerAsset: workerAsset.path, workerExitedAfterAnswer: true, workerTerminatedOnLeave: true,
