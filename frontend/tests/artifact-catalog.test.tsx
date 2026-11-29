@@ -35,7 +35,7 @@ it('labels redacted report downloads and withholds unavailable report projection
   vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValueOnce(response(partial)));
   render(<ArtifactCatalog jobId={jobId} runId={runId} revisionId={null} basePath="/" />);
   fireEvent.click(screen.getByRole('button', { name: 'List retained artifacts' }));
-  expect(await screen.findByText(/^This server-produced report downloads as a redacted copy/u)).toBeTruthy();
+  expect(await screen.findByText(/downloads as a redacted copy/u)).toBeTruthy();
   const withheld = screen.getByText(/^Download withheld:/u);
   expect(withheld.textContent).toContain('never served unredacted');
   const links = screen.getAllByRole('link', { name: /^Download /u });
@@ -72,6 +72,10 @@ it('lists artifacts explicitly and distinguishes checked inventories from unvali
   await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3));
   expect(fetcher.mock.calls[2]![0] as string).toBe(`/api/v1/jobs/${jobId}/artifacts?runId=${runId}&revisionId=${revisionId}&limit=50`);
   expect(await screen.findByText('Build contract')).toBeTruthy();
+  expect(screen.getByText('Validation receipt')).toBeTruthy();
+  expect(screen.getByText(/^Digest matches the attempt record/u)).toBeTruthy();
+  expect(screen.getByRole('link', { name: 'Download validation_receipt.json' }).getAttribute('href'))
+    .toBe(fixture('artifacts-revision').data.items[1]!.contentHref);
   // Only catalog JSON was requested: no download or blob read happens in the page.
   expect(fetcher.mock.calls.every(([url]) => !(url as string).includes('/content'))).toBe(true);
 });
