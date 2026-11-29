@@ -1,6 +1,6 @@
 import { useState } from 'preact/hooks';
 import { useLocation } from 'preact-iso/router';
-import { AddressTooLong, ownsQuery } from '../shared/addressLength';
+import { AddressTooLong, ownsQuery, replaceOwnedQuery } from '../shared/addressLength';
 
 /**
  * Exploration evidence state saved in an attempt address (#495). Only the public artifact digest and positions
@@ -47,8 +47,7 @@ export function explorationLocation(search: string): ExplorationLocation {
 
 /** Replace only the exploration keys in the current attempt query; the first page and an unfiltered list are implicit. */
 export function explorationRouteSearch(current: string, next: ExplorationLocation): string {
-  const params = new URLSearchParams(current);
-  for (const key of KEYS) params.delete(key);
+  const params = new URLSearchParams();
   if (next !== null) {
     params.set(MODE_KEY, next.cases === null ? 'report' : 'cases');
     if (next.cases !== null) {
@@ -58,7 +57,7 @@ export function explorationRouteSearch(current: string, next: ExplorationLocatio
       if (next.cases.selected !== null) params.set(CASE_KEY, String(next.cases.selected));
     }
   }
-  const encoded = params.toString(), search = encoded ? `?${encoded}` : '';
+  const search = replaceOwnedQuery(current, key => KEYS.some(owned => owned === key), params);
   // A selection the parser would read differently (such as an out-of-range position) is refused, never saved.
   if (!sameLocation(explorationLocation(search), next)) return invalidLocation();
   return search;

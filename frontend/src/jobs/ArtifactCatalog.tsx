@@ -8,7 +8,7 @@ import { message, textMessage } from '../shared/messages';
 import { usePrivateTransport } from '../session/PrivateTransport';
 import { formatExactBytes } from './metadataFormat';
 import { isDeletedJob } from '../shared/retainMetadata';
-import { AddressTooLong, ownsQuery } from '../shared/addressLength';
+import { AddressTooLong, ownsQuery, replaceOwnedQuery } from '../shared/addressLength';
 
 const ARTIFACT_PAGE_LIMIT = 50;
 
@@ -53,13 +53,12 @@ export function artifactLocation(search: string): ArtifactLocation {
 
 /** Replace only the catalog keys in the current attempt query. */
 export function artifactRouteSearch(current: string, next: ArtifactLocation): string {
-  const params = new URLSearchParams(current);
-  params.delete(SCOPE_KEY); params.delete(CURSOR_KEY);
+  const params = new URLSearchParams();
   if (next !== null) {
     params.set(SCOPE_KEY, next.scope);
     if (next.cursor !== null) params.set(CURSOR_KEY, next.cursor);
   }
-  const encoded = params.toString(), search = encoded ? `?${encoded}` : '';
+  const search = replaceOwnedQuery(current, key => key === SCOPE_KEY || key === CURSOR_KEY, params);
   artifactLocation(search);
   return search;
 }

@@ -1,5 +1,5 @@
 import type { Report, ValidationHistory, ValidationOwner } from '../api/generated';
-import { AddressTooLong, MAX_ADDRESS_QUERY, ownsQuery } from '../shared/addressLength';
+import { AddressTooLong, MAX_ADDRESS_QUERY, ownsQuery, replaceOwnedQuery } from '../shared/addressLength';
 
 export type ValidationNavigation = {
   search: string; currentSearch: () => string | null;
@@ -120,10 +120,8 @@ export function validationRouteLocation(search: string): ValidationLocation | nu
 /** Replace only validation metadata, keeping the complete route context fenced and bounded. */
 export function validationRouteSearch(current: string, next: string): string {
   validationLocation(next);
-  const params = routeQuery(current);
-  for (const key of [...params.keys()]) if (ownsValidationQuery(key)) params.delete(key);
-  for (const [key, value] of new URLSearchParams(next)) params.append(key, value);
-  const encoded = params.toString(), search = encoded ? '?' + encoded : '';
+  routeQuery(current);
+  const search = replaceOwnedQuery(current, ownsValidationQuery, new URLSearchParams(next));
   validationRouteLocation(search);
   return search;
 }

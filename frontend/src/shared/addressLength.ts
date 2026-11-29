@@ -6,6 +6,22 @@ export class AddressTooLong extends Error {
   override name = 'AddressTooLong';
 }
 
+/** Rewrite one panel's keys without re-encoding the rest of the browser address. */
+export function replaceOwnedQuery(current: string, owns: (key: string) => boolean, next: URLSearchParams): string {
+  const query = current.replace(/^\?/, '');
+  const fields = query ? query.split('&') : [];
+  const retained = fields.filter(field => {
+    const [rawKey = ''] = field.split('=', 1);
+    // Use the reader's form decoding for aliases, including malformed percent escapes.
+    const key = /[%+]/.test(rawKey) ? new URLSearchParams('key=' + rawKey).get('key') ?? '' : rawKey;
+    return !owns(key);
+  });
+  const replacement = next.toString();
+  if (replacement) retained.push(replacement);
+  const encoded = retained.join('&');
+  return encoded ? '?' + encoded : '';
+}
+
 /**
  * An over-long query is explained only by an owner whose keys it carries; for every other owner it is simply absent
  * state, never an invalid selection. Throws AddressTooLong for an owner with keys in an over-long query.

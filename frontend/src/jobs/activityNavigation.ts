@@ -1,6 +1,6 @@
 import type { Events, WebEvent } from '../api/generated';
 import type { ActivityGroup } from './ActivityRow';
-import { AddressTooLong, MAX_ADDRESS_QUERY, ownsQuery } from '../shared/addressLength';
+import { AddressTooLong, MAX_ADDRESS_QUERY, ownsQuery, replaceOwnedQuery } from '../shared/addressLength';
 
 export type ActivityWindow = { after: string; through: string; event: string | null };
 export type ActivityNavigation = { search: string; currentSearch: () => string | null };
@@ -89,10 +89,9 @@ export function activityCategoryLocation(search: string): { group: 'all' | Activ
  * would take the query past the shared limit throws AddressTooLong; clearing the category is always possible.
  */
 export function activityCategorySearch(current: string, group: 'all' | ActivityGroup): string {
-  const params = new URLSearchParams(current);
-  params.delete(CATEGORY_KEY);
+  const params = new URLSearchParams();
   if (group !== 'all') params.set(CATEGORY_KEY, group);
-  const encoded = params.toString(), search = encoded ? `?${encoded}` : '';
+  const search = replaceOwnedQuery(current, key => key === CATEGORY_KEY, params);
   if (group !== 'all' && search.length > MAX_ADDRESS_QUERY) throw new AddressTooLong();
   return search;
 }

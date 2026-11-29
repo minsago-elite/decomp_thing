@@ -23,19 +23,19 @@ const reportFixture = () => fixture<ResponseOf<'report'>>('report-normal-cases')
 const jobId = historyFixture().data.binding.jobId, runId = historyFixture().data.binding.runId;
 const pathname = `/nested/jobs/${jobId}/runs/${runId}/evidence`;
 
-function observation(id: 'before' | 'after', page = 1) {
+function observation(id: 'before' | 'after', page = 1, total = 80) {
   const document = reportFixture(), detail = document.data.validationCases!, item = detail.items[0]!;
   const owner = { ...historyFixture().data.items[0]!, ownerKind: 'attempt' as const, ownerId: `attempt_${id}`,
     candidateId: `revision_${id}`, sourceSha256: (id === 'before' ? 'd' : 'e').repeat(64), normalOutcome: 'behavior-checked' as const };
   const ordinals = Array.from({ length: 45 }, (_, index) => index + (id === 'before' ? 1 : 23));
-  const mismatches = new Set(ordinals), bytes = new Uint8Array(10), total = 80;
+  const mismatches = new Set(ordinals), bytes = new Uint8Array(Math.ceil(total / 8));
   for (const ordinal of ordinals) { const offset = (ordinal - 1) >>> 3; bytes[offset] = (bytes[offset] ?? 0) | (1 << ((ordinal - 1) & 7)); }
   const mismatchPages = [...new Set(ordinals.map(ordinal => Math.floor((ordinal - 1) / 20) + 1))];
   document.data.reportId = `validation_${id}`; document.data.binding.revisionId = owner.candidateId;
   document.data.summary = { result: 'failed', casesCompared: String(total), sourceSha256: owner.sourceSha256 };
   document.data.validationCases = { ...detail, ownerKind: owner.ownerKind, ownerId: owner.ownerId, sourceSha256: owner.sourceSha256,
-    normalOutcome: 'behavior-checked', totalInputs: String(total), matchedInputs: '35', page, totalPages: 4,
-    previousPage: page > 1 ? page - 1 : null, nextPage: page < 4 ? page + 1 : null,
+    normalOutcome: 'behavior-checked', totalInputs: String(total), matchedInputs: String(total - mismatches.size), page, totalPages: Math.ceil(total / 20),
+    previousPage: page > 1 ? page - 1 : null, nextPage: page < Math.ceil(total / 20) ? page + 1 : null,
     firstMismatchPage: mismatchPages[0] ?? null, previousMismatchPage: mismatchPages.filter(value => value < page).at(-1) ?? null,
     nextMismatchPage: mismatchPages.find(value => value > page) ?? null,
     comparisonIndex: { referenceObservationsSha256: 'c'.repeat(64), mismatchBitmapHex: Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('') },
@@ -62,12 +62,12 @@ function saved(id: 'before' | 'after' = 'after', page = 1): ValidationLocation {
   return { graphSha256: historyFixture().data.graphSha256!, historyPage: 1, selected: selected(id, page), baseline: null, comparisonPage: 1 };
 }
 function install(search: string) { history.replaceState(null, '', pathname + search); }
-function respond(split = false) {
+function respond(split = false, total = 80) {
   transport.get.mockImplementation((kind, path) => {
     const query = new URL(path, 'https://fixture.invalid').searchParams;
     if (kind === 'validationHistory') return Promise.resolve(historyPage(Number(query.get('historyPage') ?? 1), split));
     if (kind === 'report') return Promise.resolve(observation(query.get('historyEvidence') === 'attempt_before' ? 'before' : 'after',
-      Number(query.get('historyValidationPage') ?? 1)).document);
+      Number(query.get('historyValidationPage') ?? 1), total).document);
     return Promise.reject(new Error('Unexpected metadata read'));
   });
 }
@@ -223,8 +223,8 @@ async function routedSession() {
   await value.initialize({ kind: 'absent' });
   return value;
 }
-function respondRouted() {
-  respond();
+function respondRouted(total = 80) {
+  respond(false, total);
   const metadata = transport.get.getMockImplementation()!;
   const attempt = { ...fixture<{ data: Run }>('run-completed-unaccepted').data, jobId, runId };
   transport.get.mockImplementation((kind, path, options) => kind === 'run' ? Promise.resolve({ data: attempt }) : metadata(kind, path, options));
@@ -300,18 +300,18 @@ it('keeps the address and explains when a validation selection has no room in it
 }, 15000);
 
 it('keeps the applied validation report, baseline and comparison window while an oversized case selection is pending and after refusal', async () => {
-  respondRouted(); const auth = await routedSession();
-  const selection = { ...saved('after', 2), baseline: selected('before'), comparisonPage: 2 };
-  // A literal tilde takes three characters when the new combined query is serialized.
+  respondRouted(200); const auth = await routedSession();
+  const selection = { ...saved('after', 9), baseline: selected('before'), comparisonPage: 2 };
+  // Page 10 adds one digit to an address already at the limit.
   const crowded = (validationSearch(selection) + '&other=').padEnd(4096, '~');
   install(crowded);
   try {
     render(<App basePath="/nested" session={auth} />);
-    await screen.findByText('case_21');
+    await screen.findByText('case_161');
     const entries = history.length;
     const next = screen.getByRole('button', { name: 'Next validation cases' });
     const comparison = screen.getByRole('table', { name: 'Complete-corpus mismatch changes' });
-    const appliedCase = screen.getByText('case_21');
+    const appliedCase = screen.getByText('case_161');
     const serve = transport.get.getMockImplementation()!;
     let finish: (() => void) | undefined;
     transport.get.mockImplementation((kind, path, options) => new Promise(resolve => {
@@ -328,7 +328,7 @@ it('keeps the applied validation report, baseline and comparison window while an
     expect(validationReads()).toBe(pendingReads);
     const expectApplied = () => {
       expect(document.activeElement).toBe(next);
-      expect(screen.getByText('case_21')).toBe(appliedCase);
+      expect(screen.getByText('case_161')).toBe(appliedCase);
       expect(screen.getByRole('table', { name: 'Complete-corpus mismatch changes' })).toBe(comparison);
       expect(comparison.querySelectorAll('tbody tr')).toHaveLength(7);
       expect(location.search).toBe(crowded);
@@ -339,7 +339,7 @@ it('keeps the applied validation report, baseline and comparison window while an
     await screen.findByText(/^The address is too long to also save this validation selection/u);
     expectApplied();
     expect(next.hasAttribute('aria-disabled')).toBe(false);
-    expect(screen.queryByText('case_41')).toBeNull();
+    expect(screen.queryByText('case_181')).toBeNull();
     expect(screen.getByRole('link', { name: 'Download this validation page JSON' }).getAttribute('href')).toContain('validation_after');
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
