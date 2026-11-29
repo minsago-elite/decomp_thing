@@ -24,7 +24,7 @@ export function useTraversalFocus(root: RefObject<Element>, location: string,
   useLayoutEffect(() => {
     // A deliberate press on the page decides where focus goes; it is never remembered as focus to restore.
     let pressing = false;
-    const press = () => { pressing = true; unfocused.current = null; setTimeout(() => { pressing = false; }, 0); };
+    const press = () => { pressing = true; pending.current = null; unfocused.current = null; setTimeout(() => { pressing = false; }, 0); };
     const into = () => { unfocused.current = null; };
     const out = (event: FocusEvent) => {
       const target = event.target;

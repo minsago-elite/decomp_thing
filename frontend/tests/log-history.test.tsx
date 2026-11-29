@@ -241,6 +241,72 @@ it('accepts the last server-addressable saved line and explains one beyond it wi
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
+it('settles the initial log read after Back between identical entries', async () => {
+  const auth = await session();
+  const serve = transport.get.getMockImplementation()!;
+  let held: AbortSignal | undefined;
+  transport.get.mockImplementation((kind, path, options) => {
+    if (kind === 'logRange' && !held) {
+      held = options.signal;
+      return new Promise(() => {});
+    }
+    return serve(kind, path, options);
+  });
+  history.replaceState(null, '', logs);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await waitFor(() => expect(held).toBeDefined());
+    history.pushState(null, '', logs);
+    await traverse('back', logs);
+    await screen.findByText(showing(801, 1000));
+    expect(held?.aborted).toBe(true);
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it('ignores a range response once the browser address changes before the traversal listener runs', async () => {
+  const auth = await session();
+  history.replaceState(null, '', logs);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(showing(801, 1000));
+    const serve = transport.get.getMockImplementation()!;
+    let finish: (() => void) | undefined;
+    transport.get.mockImplementation((kind, path, options) => path.includes('beforeLine')
+      ? new Promise(resolve => { finish = () => resolve({ data: range(301, 500) }); })
+      : serve(kind, path, options));
+    fireEvent.click(screen.getByRole('button', { name: 'Load earlier lines' }));
+    await waitFor(() => expect(finish).toBeDefined());
+    // Change only the browser address to isolate the interval before popstate is delivered.
+    history.replaceState(null, '', at(42));
+    await act(() => { finish!(); });
+    expect(screen.queryByText(showing(301, 1000))).toBeNull();
+    expect(location.pathname + location.search).toBe(at(42));
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it('respects a page press while a restored log range is pending', async () => {
+  const auth = await session();
+  history.replaceState(null, '', at(5));
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(showing(1, 500));
+    fireEvent.click(screen.getByRole('button', { name: 'Go to the newest lines' }));
+    await screen.findByText(showing(801, 1000));
+    screen.getByRole('button', { name: 'Load earlier lines' }).focus();
+    const serve = transport.get.getMockImplementation()!;
+    let finish: (() => void) | undefined;
+    transport.get.mockImplementation((kind, path, options) => kind === 'logRange'
+      ? new Promise(resolve => { finish = () => resolve({ data: range(1, 500) }); })
+      : serve(kind, path, options));
+    await traverse('back', at(5));
+    await waitFor(() => expect(finish).toBeDefined());
+    fireEvent.mouseDown(document.body);
+    await act(() => { finish!(); });
+    await screen.findByText(showing(1, 500));
+    expect(document.activeElement).toBe(document.body);
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
 it('moves focus from a control that Back or Forward disabled to the restored log lines', async () => {
   const auth = await session();
   history.replaceState(null, '', logs);

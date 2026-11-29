@@ -80,7 +80,8 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
   // A line beyond the server's nine-digit range can never be read, so it is refused with that reason.
   const [unaddressable, setUnaddressable] = useState<bigint | null>(null);
   // The address whose position this view already shows, so its own pushes do not read again.
-  const installed = useRef<{ key: string; read: unknown } | null>(null);
+  const [traversal, setTraversal] = useState(0);
+  const installed = useRef<{ key: string; read: unknown; traversal: number } | null>(null);
   const section = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   // Each completed follow read schedules the next one, including consecutive missing responses.
@@ -195,9 +196,13 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     mounted.current = true;
     const active = requests.current;
     // A traversal ends every outstanding read at once, before the restored entry renders or reads.
-    window.addEventListener('popstate', cancelReads, true);
+    const onTraversal = () => {
+      cancelReads();
+      setTraversal(value => value + 1);
+    };
+    window.addEventListener('popstate', onTraversal, true);
     return () => {
-      window.removeEventListener('popstate', cancelReads, true);
+      window.removeEventListener('popstate', onTraversal, true);
       mounted.current = false;
       installed.current = null;
       for (const controller of active) controller.abort();
@@ -226,9 +231,9 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
   // Opening the view, and Back, Forward or reload to another saved position, reads what that address names.
   const savedKey = savedInvalid || savedTooLong ? 'newest' : positionKey(saved);
   useEffect(() => {
-    if (installed.current?.key === savedKey && installed.current.read === read) return;
+    if (installed.current?.key === savedKey && installed.current.read === read && installed.current.traversal === traversal) return;
     const first = installed.current === null;
-    installed.current = { key: savedKey, read };
+    installed.current = { key: savedKey, read, traversal };
     if (!first) {
       // The previous entry's lines never stand under the restored address: a failed restoration shows its error and
       // Retry, not unrelated lines. Recovery reads keep their own controls and do not pass through here.
@@ -237,7 +242,7 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     }
     if (saved) restore(saved);
     else void newest('end');
-  }, [savedKey, read]);
+  }, [savedKey, read, traversal]);
   /** Whether the address can hold `next`: 'fits', no 'room', or a line outside the server's 'range'. */
   const placement = (next: LogPosition): 'fits' | 'room' | 'range' => {
     if (!route.url) return 'fits';
@@ -263,7 +268,7 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     let search: string;
     try { search = logRouteSearch(current, next); } catch { setOverflow(current); return; }
     setOverflow(null);
-    installed.current = { key: positionKey(next), read };
+    installed.current = { key: positionKey(next), read, traversal };
     if (search !== current) route.route(`${routePath.current}${search}`, replace);
   };
   /**
