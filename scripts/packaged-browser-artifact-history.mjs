@@ -33,6 +33,8 @@ export async function qualifyArtifactHistory({ fixture, tab, cdp, evaluate, read
   const list = (count) => `document.querySelector(${JSON.stringify(listSelector)}) !== null &&
     document.querySelectorAll(${JSON.stringify(rows)}).length === ${count}`;
   const first = api + '?limit=50';
+  await cdp.call('Page.navigate', { url: browserOrigin + job }, tab.sessionId);
+  await ready(tab, link('Browse retained artifacts'), 'artifact catalog link on job overview');
   await transition(click('Browse retained artifacts'), '', list(4), [[first, 200]], 'job catalog from overview');
   const names = await evaluate(tab, `[...document.querySelectorAll('${rows} h3')].map(h => h.textContent)`);
   assert.deepEqual(names, ['Source manifest', 'Build contract', 'Exploration report', 'Progress journal']);
