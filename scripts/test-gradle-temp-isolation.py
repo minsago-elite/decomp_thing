@@ -207,11 +207,17 @@ class SystemTemporaryDirectoryCheckTest(unittest.TestCase):
         self.assertIn(f"create {self.marker}", (report / "events.txt").read_text().splitlines())
 
     def test_fails_on_an_anonymous_output_buffer_closed_before_exit(self):
-        # Like GNU Make's synchronized output buffer, this uses O_TMPFILE when supported.
-        probe = 'import tempfile\nwith tempfile.TemporaryFile(dir="/tmp") as buffer:\n    buffer.write(b"x")'
+        probe = """import os
+with os.fdopen(os.open("/tmp", os.O_TMPFILE | os.O_RDWR, 0o600), "wb") as buffer:
+    print(f"inode={os.fstat(buffer.fileno()).st_ino}")
+    buffer.write(b"x")
+"""
         result, report = checked("selftest-output-buffer", [sys.executable, "-I", "-c", probe])
         self.assertEqual(1, result.returncode, result.stdout)
         self.assertEqual(0, self.summary(report)["commandExitStatus"])
+        inode = re.search(r"^inode=([0-9]+)$", result.stdout, re.MULTILINE)
+        self.assertIsNotNone(inode, result.stdout)
+        self.assertIn(f"modify #{inode[1]}", (report / "events.txt").read_text().splitlines())
         self.assertEqual("", (report / "remaining.txt").read_text())
         self.assertEqual("leak", self.summary(report)["result"])
 
