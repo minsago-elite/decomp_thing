@@ -1634,6 +1634,11 @@
     {
       "file": "fixtures/events-observation-validation-status.json",
       "valid": true
+    },
+    {
+      "file": "fixtures/invalid-events-observation-duplicate-completion-cleared-conflict.json",
+      "valid": false,
+      "reason": "A later flagged completion cannot hide an earlier completion that cleared the turn's reported session conflict."
     }
   ]
 }

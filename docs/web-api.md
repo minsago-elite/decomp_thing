@@ -42,6 +42,16 @@ The checked producer schema is intentionally closed: accidental fields, internal
 values fail verification. Readers may ignore additive response object fields within v1 after
 validating all known fields, but must reject unknown request fields. New optional response fields
 are compatible; removal, type/meaning changes and new required fields require a new major namespace.
+Task, session and revision correlation (#513) is additive under these rules and needs no capability
+or version parameter. Every new correlation field is optional, so a reader built before it projects
+the field away in response mode and accepts the page; the only new cross-row rules (a row's session
+and revisions agree with its turn's unflagged completion row, a reported conflict is never cleared,
+and an unverified completion names no revisions) arrive in the same release as every field they
+read, so no reader can enforce one without knowing the others. In particular an unverified repair
+completion (`revisionCorrelationUnverified: true`, no revisions named) is accepted by the base
+decoder, which never applied a revision-agreement rule. `frontend/tests/legacy-decoder-compat.test.ts`
+materializes the base branch's decoder from Git unchanged and decodes each correlation fixture as a
+polled page and as streamed events; CI fetches the base branch for it.
 An unknown response kind, enum, event type or producer report version renders an explicit
 unsupported/unknown state; it never maps to success or accepted. Invalid JSON or known fields with
 wrong types produce a decoder error, retain the previous snapshot as stale and disable dependent

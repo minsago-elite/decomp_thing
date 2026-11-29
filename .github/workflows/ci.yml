@@ -125,6 +125,8 @@ jobs:
         run: npm --prefix frontend run typecheck
       - name: Lint frontend source and tests
         run: npm --prefix frontend run lint
+      - name: Fetch the base decoder for v1 legacy-reader compatibility tests
+        run: git fetch --no-tags --depth=1 origin +refs/heads/master:refs/remotes/origin/master
       - name: Run frontend component and state tests
         run: |
           npm --prefix frontend test -- --reporter=default --reporter=junit \

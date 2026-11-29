@@ -250,27 +250,29 @@ function checkObservationCorrelation(event: WebEventDocument): void {
 
 /** A turn's rows agree with its completion row on the page unless that row surfaces the mismatch. */
 function checkPageCorrelation(items: readonly WebEventDocument[]): void {
-  const completions = new Map<string, ObservationFields>();
+  // Every completion of a turn is checked, so a later flagged duplicate cannot hide one that cleared a conflict.
+  const completions = new Map<string, ObservationFields[]>();
   for (const event of items) {
     if (event.type === 'workflow.observation' && event.payload.observationKind === 'agent_finished' && event.payload.fields.turnId) {
-      completions.set(`${event.payload.writerId}\n${event.payload.fields.turnId}`, event.payload.fields);
+      const key = `${event.payload.writerId}\n${event.payload.fields.turnId}`;
+      completions.set(key, [...completions.get(key) ?? [], event.payload.fields]);
     }
   }
   for (const event of items) {
     if (event.type !== 'workflow.observation' || event.payload.observationKind === 'agent_finished') continue;
     const fields = event.payload.fields;
-    const completion = fields.turnId ? completions.get(`${event.payload.writerId}\n${fields.turnId}`) : undefined;
-    if (!completion) continue;
-    requireValue(fields.taskIdSha256 === completion.taskIdSha256);
-    if (fields.sessionIdSha256 !== undefined && fields.sessionIdSha256 !== completion.sessionIdSha256) {
-      requireValue(completion.sessionCorrelationMismatch === true);
-    }
-    // A completion row cannot clear a session conflict that its turn already reported.
-    if (fields.sessionCorrelationMismatch === true) requireValue(completion.sessionCorrelationMismatch === true);
-    if (completion.revisionCorrelationUnverified === true) continue;
-    if (fields.baselineRevisionIdSha256 !== undefined && (fields.baselineRevisionIdSha256 !== completion.baselineRevisionIdSha256
-      || fields.provisionalParentRevisionIdSha256 !== completion.provisionalParentRevisionIdSha256)) {
-      requireValue(completion.revisionCorrelationMismatch === true);
+    for (const completion of fields.turnId ? completions.get(`${event.payload.writerId}\n${fields.turnId}`) ?? [] : []) {
+      requireValue(fields.taskIdSha256 === completion.taskIdSha256);
+      if (fields.sessionIdSha256 !== undefined && fields.sessionIdSha256 !== completion.sessionIdSha256) {
+        requireValue(completion.sessionCorrelationMismatch === true);
+      }
+      // A completion row cannot clear a session conflict that its turn already reported.
+      if (fields.sessionCorrelationMismatch === true) requireValue(completion.sessionCorrelationMismatch === true);
+      if (completion.revisionCorrelationUnverified === true) continue;
+      if (fields.baselineRevisionIdSha256 !== undefined && (fields.baselineRevisionIdSha256 !== completion.baselineRevisionIdSha256
+        || fields.provisionalParentRevisionIdSha256 !== completion.provisionalParentRevisionIdSha256)) {
+        requireValue(completion.revisionCorrelationMismatch === true);
+      }
     }
   }
 }

@@ -582,35 +582,37 @@ def check_observation_correlation(event: dict) -> None:
 
 
 def check_page_correlation(items: list) -> None:
-    """Rows of one turn agree with its completion row unless that row surfaces the mismatch."""
-    completions = {}
+    """Rows of one turn agree with EVERY completion row of that turn unless it surfaces the mismatch.
+
+    Checking each completion, not only the last, keeps a later flagged duplicate from hiding an
+    earlier completion that cleared a reported conflict.
+    """
+    completions: dict = {}
     for event in items:
         payload = event["payload"]
         if event["type"] == "workflow.observation" and payload["observationKind"] == "agent_finished":
             fields = payload["fields"]
             if "turnId" in fields:
-                completions[(payload["writerId"], fields["turnId"])] = fields
+                completions.setdefault((payload["writerId"], fields["turnId"]), []).append(fields)
     for event in items:
         payload = event["payload"]
         if event["type"] != "workflow.observation" or payload["observationKind"] == "agent_finished":
             continue
         fields = payload["fields"]
-        completion = completions.get((payload["writerId"], fields.get("turnId")))
-        if completion is None:
-            continue
-        if fields.get("taskIdSha256") != completion.get("taskIdSha256"):
-            raise ValueError("a turn's rows must name one task")
-        if "sessionIdSha256" in fields and fields["sessionIdSha256"] != completion.get("sessionIdSha256"):
-            if completion.get("sessionCorrelationMismatch") is not True:
-                raise ValueError("a row's bound session disagrees with an unflagged completion row")
-        if fields.get("sessionCorrelationMismatch") is True and completion.get("sessionCorrelationMismatch") is not True:
-            raise ValueError("a completion row cannot clear a session conflict its turn reported")
-        revisions = [key for key in CORRELATION_KEYS[1:] if key in fields or key in completion]
-        if completion.get("revisionCorrelationUnverified") is True:
-            continue
-        if "baselineRevisionIdSha256" in fields and any(fields.get(key) != completion.get(key) for key in revisions):
-            if completion.get("revisionCorrelationMismatch") is not True:
-                raise ValueError("a row's revisions disagree with an unflagged completion row")
+        for completion in completions.get((payload["writerId"], fields.get("turnId")), []):
+            if fields.get("taskIdSha256") != completion.get("taskIdSha256"):
+                raise ValueError("a turn's rows must name one task")
+            if "sessionIdSha256" in fields and fields["sessionIdSha256"] != completion.get("sessionIdSha256"):
+                if completion.get("sessionCorrelationMismatch") is not True:
+                    raise ValueError("a row's bound session disagrees with an unflagged completion row")
+            if fields.get("sessionCorrelationMismatch") is True and completion.get("sessionCorrelationMismatch") is not True:
+                raise ValueError("a completion row cannot clear a session conflict its turn reported")
+            if completion.get("revisionCorrelationUnverified") is True:
+                continue
+            revisions = [key for key in CORRELATION_KEYS[1:] if key in fields or key in completion]
+            if "baselineRevisionIdSha256" in fields and any(fields.get(key) != completion.get(key) for key in revisions):
+                if completion.get("revisionCorrelationMismatch") is not True:
+                    raise ValueError("a row's revisions disagree with an unflagged completion row")
 
 
 def check_semantics(document: dict) -> None:
