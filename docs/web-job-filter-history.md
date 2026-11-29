@@ -29,3 +29,28 @@ unopened catalog and reads nothing. An invalid saved selection, or a revision sc
 result revision, is explained in place without a read and replaced when the list is opened again. Other attempt
 query keys, including the validation selection, are preserved. The router-less embedding keeps the selection in
 component state. The attempt tab (Overview, Activity, Evidence, Logs), run and revision are path segments.
+
+## Job artifact catalog
+
+`J/artifacts` lists the same fixed, server-authorized families for every attempt of the job, or for one attempt
+and optionally its result revision. Its query holds only opaque identifiers and the server cursor, in this
+order: `run`, `revision` (valid only with `run`), `cursor` and `artifact`, the inspected catalog entry. Any other,
+repeated or malformed key makes the whole saved address invalid: it is explained in place, nothing is read, and
+**Show the full artifact catalog** replaces the entry. The route reads its catalog page on open; the inspected
+artifact is a separate bounded detail read that re-hashes its bytes against the saved identity.
+
+Filtering by attempt or revision, clearing the filter, paging and inspecting or closing an artifact are links
+that push history. Filtering drops the page cursor; paging keeps the inspected artifact. Refresh returns to the
+first page with replace and reads the list and the inspected artifact again. An expired or rejected cursor is
+explained and **Return to the first page** replaces the entry. Back, Forward and reload restore the exact
+filter, page and selection, and perform only the reads whose keys changed: closing or reopening the inspected
+artifact never reads the list again.
+
+Stale identities are never substituted. An attempt or revision the server no longer records for this job is
+named in the explanation and the list stays empty; widening to every attempt is an explicit, pushed choice.
+A saved artifact the server no longer retains, or whose bytes changed since it was listed, is named in the
+explanation without showing other bytes in its place. A saved artifact outside the current filter is still
+opened by its identity, with a note that it belongs to another attempt. Every entry states whether it is an
+available file with an observed digest or an inventory-checked file; neither is a validated artifact.
+The `kind` family filter named in the `docs/web-navigation.md` route matrix is not offered: the catalog API
+does not filter by family, and filtering a bounded page in the browser would misstate what the page contains.
