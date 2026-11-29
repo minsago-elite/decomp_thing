@@ -476,6 +476,28 @@ it('restores the function filters, sort and page cursor through Back, Forward an
   } finally { auth.dispose(); }
 }, 15000);
 
+it('reveals a surviving Structure heading on Back between function filters', async () => {
+  const auth = await session();
+  transport.get.mockResolvedValue({ data: inventory });
+  history.replaceState(null, '', revision + '/functions');
+  history.pushState(null, '', revision + '/functions?search=help');
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText('Showing 1–3 of 5 matching functions (5 recorded).');
+    const heading = screen.getByRole('heading', { level: 1 });
+    heading.focus();
+    let top = -400;
+    vi.spyOn(heading, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, top, 200, 40));
+    const reveal = vi.fn(() => { top = 20; });
+    Object.defineProperty(heading, 'scrollIntoView', { configurable: true, value: reveal });
+    await act(() => { history.back(); });
+    await waitFor(() => expect(location.search).toBe(''));
+    await waitFor(() => expect(reveal).toHaveBeenCalledWith({ block: 'nearest' }));
+    expect(document.activeElement).toBe(heading);
+    expect(heading.getBoundingClientRect().top).toBe(20);
+  } finally { auth.dispose(); }
+}, 15000);
+
 it('restores the module detail owned-kind selection through Back, Forward and reload', async () => {
   const auth = await session();
   const detail = fixture<ModuleDetail>('module-detail');

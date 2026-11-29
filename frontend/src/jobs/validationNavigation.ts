@@ -96,12 +96,10 @@ export function validationLocationOwner(history: ValidationHistory, selection: V
 }
 
 
-function routeQuery(search: string): URLSearchParams {
-  if (search === '' || search === '?') return new URLSearchParams();
+function checkRouteQuery(search: string): void {
+  if (search === '') return;
   if (search.length > MAX_ADDRESS_QUERY) throw new AddressTooLong();
   if (!search.startsWith('?') || /[^\x21-\x7e]|[#\\]/.test(search)) return invalid();
-  try { decodeURIComponent(search.replace(/\+/g, ' ')); } catch { return invalid(); }
-  return new URLSearchParams(search);
 }
 function ownsValidationQuery(key: string): boolean {
   return key.startsWith('validation') || key.startsWith('baseline') || key.startsWith('comparison');
@@ -111,8 +109,9 @@ function ownsValidationQuery(key: string): boolean {
 export function validationRouteLocation(search: string): ValidationLocation | null {
   // An over-long address without validation keys is another owner's; with them it throws AddressTooLong, not invalid.
   if (search.length > MAX_ADDRESS_QUERY && ownsQuery(search, ownsValidationQuery) === null) return null;
+  checkRouteQuery(search);
   const selected = new URLSearchParams();
-  for (const [key, value] of routeQuery(search)) if (ownsValidationQuery(key)) selected.append(key, value);
+  for (const [key, value] of new URLSearchParams(search)) if (ownsValidationQuery(key)) selected.append(key, value);
   const encoded = selected.toString();
   return validationLocation(encoded ? '?' + encoded : '');
 }
@@ -120,8 +119,8 @@ export function validationRouteLocation(search: string): ValidationLocation | nu
 /** Replace only validation metadata, keeping the complete route context fenced and bounded. */
 export function validationRouteSearch(current: string, next: string): string {
   validationLocation(next);
-  routeQuery(current);
+  if (current && !current.startsWith('?')) return invalid();
   const search = replaceOwnedQuery(current, ownsValidationQuery, new URLSearchParams(next));
-  validationRouteLocation(search);
+  checkRouteQuery(search);
   return search;
 }

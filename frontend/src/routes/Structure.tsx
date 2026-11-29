@@ -3,7 +3,7 @@ import type { ComponentChildren, RefObject } from 'preact';
 import { useLocation } from 'preact-iso/router';
 import { structureCopy as copy } from '../copy/structure';
 import { ApiClientError } from '../api/errors';
-import { useTraversalFocus } from '../shared/traversalFocus';
+import { useFocusInViewAfterTraversal, useTraversalFocus } from '../shared/traversalFocus';
 import { useHeadingHandoff } from '../shared/useHeadingHandoff';
 import { message } from '../shared/messages';
 import type { EntityDetail, FunctionInventory, ModuleDetail, ModuleInventory, StructureEntity, StructureReference,
@@ -449,6 +449,7 @@ export default function Structure({ jobId, runId, revisionId, selector, view, ba
   const root = useRef<HTMLElement>(null);
   const state = useSession(session);
   const location = useLocation();
+  useFocusInViewAfterTraversal();
   const selected = { jobId, runId, revisionId };
   const search = new URL(location.url, 'https://structure.invalid').search;
   let valid = /^[0-9a-f]{32}$/.test(jobId) && [runId, revisionId, ...(selector === undefined ? [] : [selector])]
