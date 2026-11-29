@@ -124,6 +124,13 @@ it('refuses an unknown reason at the decoder, so the read fails and nothing can 
   expect(decodeResponse(raw('start-controls-active-run'), 'workflowStartControls').data.options).toHaveLength(4);
 });
 
+it('uses the server sentence for a prerequisite code this page does not recognize', () => {
+  launchForm(ready(withOption(prerequisite, 'workflow-explore-tools', {
+    prerequisite: { reasonCode: 'FUTURE_PREREQUISITE', unknown: false, message: 'A future helper is absent.' } })));
+  expect(within(facts('Exploration: local tools')).getAllByRole('listitem')[0]!.textContent)
+    .toBe('A runtime prerequisite is missing: A future helper is absent. (FUTURE_PREREQUISITE)');
+});
+
 it('names a reason this page does not recognize instead of guessing', () => {
   // Only an out-of-contract producer could deliver this; the view still degrades to the literal code.
   launchForm(ready(withOption(activeRun, 'workflow-explore-tools', { reasons: ['FUTURE_REASON' as never] })));
@@ -156,11 +163,30 @@ it('keeps a chosen option explained but not startable while its checks are read 
   fireEvent.click(radio('Reconstruction: evidence only'));
   expect(startButton()).toHaveProperty('disabled', false);
   update(ready(available, true));
+  // The previous result is labelled as such, and says it cannot start until the new read settles.
   expect(radio('Reconstruction: evidence only').checked).toBe(true);
-  expect(facts('Reconstruction: evidence only').textContent).toContain('Can start now.');
+  expect(facts('Reconstruction: evidence only').textContent).toContain('Reported state: supportedPrevious result, being read again:'
+    + 'It could start at the previous read, and can start once the new read finishes.');
+  expect(screen.queryByText('Can start now.')).toBeNull();
   expect(startButton()).toHaveProperty('disabled', true);
   submitForm();
   expect(transport.post).not.toHaveBeenCalled();
+});
+
+it('uses the re-reading state consistently in the summary, report row and form', () => {
+  overview(ready(available, true));
+  for (const name of ['Exploration', 'Reconstruction', 'Repair']) {
+    expect(workflow(name).getByText(/Reading this job's start checks again. The previous result is shown below/)).toBeTruthy();
+  }
+  expect(row('workflow-explore-tools').textContent).toBe('Previous result, being read again:'
+    + 'It could start at the previous read, and can start once the new read finishes.');
+  expect(screen.queryByText(/At least one option for this workflow can start/)).toBeNull();
+  expect(screen.queryByText('Can start now.')).toBeNull();
+  expect(screen.getAllByRole<HTMLInputElement>('radio').every(option => option.disabled)).toBe(true);
+  cleanup();
+  // A previous refusal keeps its reasons, labelled as the previous result.
+  overview(ready(prerequisite, true));
+  expect(row('workflow-reconstruct-agent').textContent).toMatch(/^Previous result, being read again:Cannot start now:/);
 });
 
 function candidateRuns(...revisions: string[]): Runs {
@@ -178,7 +204,7 @@ it('lists only the input revisions the server admits for this job', async () => 
   expect([...select.options].map(option => option.value)).toEqual(['', 'revision_accepted_1', 'revision_candidate_2']);
 });
 
-it('requires a new choice when a newer read withdraws the selected revision', async () => {
+it('keeps a withdrawn revision in a choose-again state that only a new choice clears', async () => {
   transport.get.mockImplementation(kind => kind === 'runs'
     ? Promise.resolve({ data: candidateRuns('revision_candidate_2') }) : Promise.reject(new ApiClientError('timeout')));
   const selected = { ...job, acceptedRevisionId: 'revision_accepted_1' };
@@ -190,15 +216,75 @@ it('requires a new choice when a newer read withdraws the selected revision', as
   // The same job version, read again: its retained source is gone, so the server no longer admits that revision.
   update(ready(withOption(available, 'workflow-repair-agent', { inputRevisionIds: ['revision_accepted_1'] })));
   const current = screen.getByLabelText<HTMLSelectElement>('Input revision');
-  expect(current.value).toBe('');
+  expect(current.value).toBe('#choose-again');
+  expect(current.selectedOptions[0]!.textContent).toBe('Choose an input again');
   expect(current.getAttribute('aria-invalid')).toBe('true');
-  expect(screen.getByText('The selected revision is no longer accepted for this job. Choose another revision before starting.')).toBeTruthy();
+  expect(screen.getByText('The selected revision is no longer accepted for this job. Choose an input again before starting.')).toBeTruthy();
   expect(screen.queryByRole('region', { name: 'Configuration to submit' })).toBeNull();
+  // A later read admits it again: it is not restored without the user choosing it.
+  update(ready(available));
+  expect(screen.getByLabelText<HTMLSelectElement>('Input revision').value).toBe('#choose-again');
   expect(startButton()).toHaveProperty('disabled', true);
   submitForm();
   expect(transport.post).not.toHaveBeenCalled();
-  fireEvent.change(current, { target: { value: 'revision_accepted_1' } });
+  fireEvent.change(screen.getByLabelText('Input revision'), { target: { value: 'revision_candidate_2' } });
+  expect(screen.getByLabelText('Input revision').getAttribute('aria-invalid')).toBeNull();
   expect(startButton()).toHaveProperty('disabled', false);
+});
+
+/** An option whose input is the uploaded binary or, optionally, the job's accepted revision. */
+const acceptedOptional: Capability = {
+  ...allSupported.find(capability => capability.id === 'workflow-reconstruct-evidence-only')!,
+  id: 'workflow-validate-accepted', workflows: ['validate'],
+  launch: { ...allSupported.find(capability => capability.id === 'workflow-reconstruct-evidence-only')!.launch!, input: 'accepted-optional' },
+};
+const acceptedOption: WorkflowStartOption = { capabilityId: 'workflow-validate-accepted', workflow: 'validate', harnessCapabilityId: 'evidence-only',
+  available: true, reasons: [], prerequisite: null, checkedAtStart: false, inputRevisionIds: ['revision_accepted_1'] };
+const withAccepted = (inputs: string[]): WorkflowStartControls => ({ ...available, options: [...available.options, { ...acceptedOption, inputRevisionIds: inputs }] });
+
+it('recovers a withdrawn accepted revision by an explicit choice of the uploaded binary', async () => {
+  transport.get.mockImplementation(kind => kind === 'runs' ? Promise.resolve({ data: candidateRuns() }) : Promise.reject(new ApiClientError('timeout')));
+  const selected = { ...job, acceptedRevisionId: 'revision_accepted_1' };
+  const { update } = launchForm(ready(withAccepted(['revision_accepted_1'])), selected, [...allSupported, acceptedOptional]);
+  fireEvent.click(radio('Validation: evidence only'));
+  fireEvent.change(await screen.findByLabelText('Input revision'), { target: { value: 'revision_accepted_1' } });
+  expect(startButton()).toHaveProperty('disabled', false);
+  update(ready(withAccepted([])));
+  const current = screen.getByLabelText<HTMLSelectElement>('Input revision');
+  expect(current.value).toBe('#choose-again');
+  expect([...current.options].map(option => option.textContent)).toEqual(['Choose an input again', 'The uploaded binary']);
+  expect(screen.getByText('The selected revision is no longer accepted for this job, and no other revision is. Choose the uploaded binary before starting.')).toBeTruthy();
+  expect(startButton()).toHaveProperty('disabled', true);
+  // Choosing the uploaded binary is a change from the placeholder, so it clears the error and can start.
+  fireEvent.change(current, { target: { value: '' } });
+  expect(current.getAttribute('aria-invalid')).toBeNull();
+  expect(screen.queryByText(/no longer accepted for this job/)).toBeNull();
+  expect(startButton()).toHaveProperty('disabled', false);
+});
+
+it.each<[string, StartControlsView]>([
+  ['a failed read', { state: 'failed', failureCode: null, retry: vi.fn() }],
+  ['a read for another job version', { state: 'stale', retry: vi.fn() }],
+])('says revisions await the checks after %s, never that the job has none', async (_label, view) => {
+  transport.get.mockImplementation(kind => kind === 'runs'
+    ? Promise.resolve({ data: candidateRuns('revision_candidate_2') }) : Promise.reject(new ApiClientError('timeout')));
+  const selected = { ...job, acceptedRevisionId: 'revision_accepted_1' };
+  const { update } = launchForm(ready(withAccepted(['revision_accepted_1'])), selected, [...allSupported, acceptedOptional]);
+  fireEvent.click(radio('Repair: configured agent'));
+  fireEvent.change(await screen.findByLabelText<HTMLSelectElement>('Input revision'), { target: { value: 'revision_candidate_2' } });
+  update(view);
+  expect(screen.getByText("The revisions this option can start from are listed once this job's start checks have been read.")).toBeTruthy();
+  expect(screen.queryByText(/has no recorded revision yet/)).toBeNull();
+  expect(screen.queryByText(/no longer accepted/)).toBeNull();
+  expect(document.querySelector('[aria-invalid="true"]')).toBeNull();
+  // An accepted-optional choice that is still valid is not marked invalid either.
+  update(ready(withAccepted(['revision_accepted_1'])));
+  fireEvent.click(radio('Validation: evidence only'));
+  fireEvent.change(await screen.findByLabelText('Input revision'), { target: { value: 'revision_accepted_1' } });
+  update(view);
+  expect(screen.getByText("The revisions this option can start from are listed once this job's start checks have been read.")).toBeTruthy();
+  expect(document.querySelector('[aria-invalid="true"]')).toBeNull();
+  expect(startButton()).toHaveProperty('disabled', true);
 });
 
 it('uses one decision for summary, row and form when the session reports ready but the server refuses', () => {
@@ -218,7 +304,9 @@ it('uses one decision for summary, row and form when the session report is older
   const older = /this page's runtime report is older and still says this option is not ready/;
   expect(within(row('workflow-repair-agent')).getByText(older)).toBeTruthy();
   expect(within(row('workflow-repair-agent')).queryByText('Can start now.')).toBeNull();
-  expect(workflow('Repair').getByText(/No option for this workflow can start for this job now/)).toBeTruthy();
+  // One coherent summary: the runtime report is older, not "each option below says what is missing".
+  expect(workflow('Repair').getByText(/This page's runtime report is older than the server's checks for this job/)).toBeTruthy();
+  expect(workflow('Repair').queryByText(/Each option below says what is missing/)).toBeNull();
   expect(radio('Repair: configured agent').disabled).toBe(true);
   expect(facts('Repair: configured agent').textContent).toMatch(older);
   // Options both reports admit stay startable, so the summary for that workflow agrees.
@@ -299,7 +387,7 @@ it('reads the start checks for each job observation, keeps them while re-reading
     expect(within(row('workflow-explore-tools')).getByText(ACTIVE)).toBeTruthy();
     fireEvent.click(screen.getAllByRole('button', { name: 'Refresh job' })[0]!);
     // Same job version, read again: the previous explanations stay while the new read is in flight.
-    expect(await screen.findByText(/Reading this job's start checks again/)).toBeTruthy();
+    await waitFor(() => expect(screen.getAllByRole('status').some(line => /Reading this job's start checks again/.test(line.textContent))).toBe(true));
     expect(within(row('workflow-explore-tools')).getByText(ACTIVE)).toBeTruthy();
     await waitFor(() => expect(transport.get.mock.calls.filter(call => call[0] === 'workflowStartControls')).toHaveLength(2));
     await act(async () => { answer({ data: available }); await Promise.resolve(); });
@@ -377,7 +465,8 @@ it.each([
   ['HARNESS_CONFIGURATION_INVALID', false, /An operator must correct it/],
   ['HARNESS_UNSUPPORTED', false, /select a supported harness/],
   ['AGENT_PREFLIGHT_FAILED', false, /run the inspection again on the Runtime page/],
-  ['SANDBOX_HELPER_MISSING', false, /An operator must install them/],
+  ['SANDBOX_HELPER_MISSING', false, /check that they are installed, executable and supported by this host/],
+  ['SANDBOX_HELPER_UNCHECKED', true, /The server checks them when you start this option, once its other prerequisites hold/],
 ])('explains the %s prerequisite with its own next step', (code, unknown, text) => {
   launchForm(ready(withOption(prerequisite, 'workflow-explore-tools', { prerequisite: { reasonCode: code, unknown, message: 'Server sentence.' } })));
   const item = within(facts('Exploration: local tools')).getAllByRole('listitem')[0]!.textContent;
@@ -410,7 +499,7 @@ it('clears a choice the server refuses and never restores it or an unadmitted re
   expect(startButton()).toHaveProperty('disabled', true);
   // Ready again, but without that revision: it is not restored as a submitted input.
   update(ready(withOption(available, 'workflow-repair-agent', { inputRevisionIds: ['revision_accepted_1'] })));
-  expect((await screen.findByLabelText<HTMLSelectElement>('Input revision')).value).toBe('');
+  expect((await screen.findByLabelText<HTMLSelectElement>('Input revision')).value).toBe('#choose-again');
   expect(screen.queryByRole('region', { name: 'Configuration to submit' })).toBeNull();
   // A settled refusal ends the choice; a later admitting read leaves nothing selected.
   update(ready(withOption(available, 'workflow-repair-agent', { available: false, reasons: ['CAPACITY_UNAVAILABLE'], inputRevisionIds: [] })));

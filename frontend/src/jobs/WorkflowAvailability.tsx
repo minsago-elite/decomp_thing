@@ -5,7 +5,7 @@ import type { RuntimeSnapshot } from '../session/session';
 import { message } from '../shared/messages';
 import { StateMark, capabilityTone } from '../shared/StateMark';
 import { launchStartable, reportedCapabilityFacts } from './capabilityFacts';
-import { StartCheck, StartControlsStatus, startDecision } from './startControls';
+import { StartCheck, StartControlsStatus, decisionOption, startDecision } from './startControls';
 import type { StartControlsView, StartDecision } from './startControls';
 
 import { MetadataReceipt } from '../shared/MetadataReceipt';
@@ -27,7 +27,7 @@ function CapabilityReport({ capability, job, attemptHistory, startControls }: {
 }) {
   const decision = job && capability.launch && startControls ? startDecision(capability, startControls) : null;
   // Current server facts decide the input guidance; the history-based advice stays for when they are unavailable.
-  const admitted = decision && decision.kind !== 'unchecked' && decision.kind !== 'unreported' ? decision.option.inputRevisionIds : null;
+  const admitted = decision ? decisionOption(decision)?.inputRevisionIds ?? null : null;
   return <li>
     <p class="capability-heading">{message(copy.capabilityReport, {
       identity: <code>{capability.id}</code>, state: <StateMark tone={capabilityTone(capability.state)}>{capability.state}</StateMark>,
@@ -115,7 +115,9 @@ export function WorkflowAvailability({ runtime, receipt, job, attemptHistory, st
           <h4>{labels[workflow]}</h4>
           <div>
             {launchable.length === 0 ? <p><StateMark tone="blocked">{copy.startUnavailable}</StateMark></p>
+              : decisions?.some(decision => decision.kind === 'rereading') ? <p><StateMark tone="pending">{startEligibilityCopy.workflowRereading}</StateMark></p>
               : decisions?.some(decision => decision.kind === 'ready') ? <p><StateMark tone="settled">{startEligibilityCopy.workflowReady}</StateMark></p>
+              : decisions?.some(decision => decision.kind === 'runtimeOlder') ? <p><StateMark tone="unknown">{startEligibilityCopy.workflowRuntimeOlder}</StateMark></p>
               : decisions && startControls?.state !== 'ready' ? <p><StateMark tone="unknown">{startEligibilityCopy.workflowUnchecked}</StateMark></p>
               : decisions ? <p><StateMark tone="blocked">{startEligibilityCopy.workflowBlocked}</StateMark></p>
               : launchable.some(launchStartable) ? <p><StateMark tone="settled">{copy.startReady}</StateMark></p>

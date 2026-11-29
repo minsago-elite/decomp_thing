@@ -72,15 +72,24 @@ export type StartDecision =
   | { kind: 'refused'; option: WorkflowStartOption }
   /** The server found nothing missing, but the session's runtime report still says the option is not ready. */
   | { kind: 'runtimeOlder'; option: WorkflowStartOption }
-  | { kind: 'ready'; option: WorkflowStartOption };
+  | { kind: 'ready'; option: WorkflowStartOption }
+  /** The same job version is being read again: the previous result explains, but nothing can start until it settles. */
+  | { kind: 'rereading'; previous: SettledDecision };
+
+type SettledDecision = Exclude<StartDecision, { kind: 'unchecked' | 'rereading' }>;
 
 export function startDecision(capability: Pick<Capability, 'id' | 'state' | 'reasonCode'>, view: StartControlsView | undefined): StartDecision {
   if (view?.state !== 'ready') return { kind: 'unchecked' };
   const option = view.controls.options.find(entry => entry.capabilityId === capability.id);
-  if (!option) return { kind: 'unreported' };
-  if (!option.available) return { kind: 'refused', option };
-  if (!launchStartable(capability)) return { kind: 'runtimeOlder', option };
-  return { kind: 'ready', option };
+  const settled: SettledDecision = !option ? { kind: 'unreported' } : !option.available ? { kind: 'refused', option }
+    : !launchStartable(capability) ? { kind: 'runtimeOlder', option } : { kind: 'ready', option };
+  return view.refreshing ? { kind: 'rereading', previous: settled } : settled;
+}
+
+/** The server's entry behind a decision, including the previous one while the same version is read again. */
+export function decisionOption(decision: StartDecision): WorkflowStartOption | null {
+  const settled = decision.kind === 'rereading' ? decision.previous : decision;
+  return settled.kind === 'refused' || settled.kind === 'runtimeOlder' || settled.kind === 'ready' ? settled.option : null;
 }
 
 /**
@@ -110,6 +119,11 @@ export function StartReason({ reason, option, shownCode, brief = [] }: {
 export function StartCheck({ decision, brief = [], shownCode = null }: { decision: StartDecision; brief?: readonly string[]; shownCode?: string | null }) {
   switch (decision.kind) {
     case 'unchecked': return null;
+    case 'rereading': return <div>
+      <p>{copy.previousResult}</p>
+      {decision.previous.kind === 'ready' ? <p>{copy.previousCanStart}</p>
+        : <StartCheck decision={decision.previous} brief={brief} shownCode={shownCode} />}
+    </div>;
     case 'unreported': return <p>{copy.notReported}</p>;
     case 'runtimeOlder': return <p>{copy.runtimeOlder}</p>;
     case 'ready': return <p>{decision.option.checkedAtStart ? copy.checkedAtStart : copy.canStart}</p>;
