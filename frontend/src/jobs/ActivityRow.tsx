@@ -82,7 +82,8 @@ function sessionStatus(correlation: SessionCorrelation, scope: RevisionScope): s
     case 'completion-flagged': return correlation.rowsAgree ? copy.completionFlaggedAgreeing : copy.completionFlagged;
     case 'row-differs': return correlation.completionRecorded ? copy.rowDiffers : copy.completionMissing;
     case 'turn-flagged': return correlation.recorded ? copy.turnFlagged : copy.turnFlaggedUnrecorded;
-    case 'turn-conflict': return correlation.recorded ? copy.turnConflict : copy.turnConflictUnrecorded;
+    case 'turn-conflict': return !correlation.recorded ? copy.turnConflictUnrecorded
+      : correlation.completionLoaded ? copy.turnConflict : copy.turnConflictAwaiting;
     case 'receipt-unrecorded': return copy.receiptUnrecorded;
     case 'duplicate-completion': return copy.duplicateCompletion;
   }

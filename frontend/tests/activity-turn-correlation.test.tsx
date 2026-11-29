@@ -197,7 +197,9 @@ describe('Activity session and revision correlation through the turn (#513)', ()
     const events = page('events-observation-session-conflict.json');
     expect(lines(events[3]!, events).session?.textContent).toBe('Session: Mismatch: a second session was bound during this turn.');
     cleanup();
-    expect(lines(events[1]!, events).session?.textContent).toBe('Session: Mismatch: another row of this turn reports that a second session was bound.');
+    const agreeing = lines(events[1]!, events);
+    expect(agreeing.session?.getAttribute('data-state')).toBe('flagged');
+    expect(agreeing.session?.textContent).toBe('Session: Matches the completion row, but another row of this turn reports that a second session was bound.');
   });
 
   describe('round 2 (#2055)', () => {
@@ -228,17 +230,58 @@ describe('Activity session and revision correlation through the turn (#513)', ()
 
     it('shows a conflict another row reported before any completion is loaded (A-G-J3)', () => {
       const prefix = page('events-observation-session-conflict.json').slice(0, 3);
-      expect(lines(prefix[0]!, prefix).session?.textContent)
-        .toBe('Session: Not recorded on this row; a second session was bound during this turn.');
+      const unrecorded = lines(prefix[0]!, prefix);
+      // Rows that do not themselves disagree share the quieter flagged marker, recorded or not.
+      expect(unrecorded.session?.getAttribute('data-state')).toBe('flagged');
+      expect(unrecorded.session?.textContent)
+        .toBe('Session: Not recorded on this row; another row of this turn reports that a second session was bound.');
       cleanup();
       const row = lines(prefix[1]!, prefix);
-      expect(row.session?.getAttribute('data-state')).toBe('mismatch');
-      expect(row.session?.textContent).toBe('Session: Mismatch: another row of this turn reports that a second session was bound.');
+      expect(row.session?.getAttribute('data-state')).toBe('flagged');
+      expect(row.session?.textContent).toBe('Session: Recorded; not yet confirmed, and another row of this turn reports that a second session was bound.');
+      cleanup();
+      // The reporting row itself keeps the mismatch marker.
+      expect(lines(prefix[2]!, prefix).session?.getAttribute('data-state')).toBe('mismatch');
+    });
+
+    it('claims agreement only when every earlier row agrees, naming each part any row differs in (A-J6)', () => {
+      const flagged = edit(finished, { sessionCorrelationMismatch: true, revisionCorrelationMismatch: true });
+      // Row 2 matches the flagged completion; row 3 differs in both session and canonical baseline.
+      const differing = edit(tool, { sessionIdSha256: OTHER_SESSION, baselineRevisionIdSha256: '5'.repeat(64) });
+      const events = [started, message, differing, flagged];
+      const completion = lines(flagged, events);
+      expect(completion.session?.textContent)
+        .toBe('Session: Mismatch: the receipt records a session that differs from this turn\'s earlier rows.');
+      expect(completion.revision?.textContent)
+        .toBe('Repair revisions: Mismatch: this turn recorded conflicting revision references. At completion, the canonical baseline differed from what its request named.');
+      cleanup();
+      const row = lines(differing, events);
+      expect(row.session?.textContent).toBe('Session: Mismatch: differs from the session the completion row records.');
+      expect(row.revision?.textContent)
+        .toBe('Repair revisions: Mismatch: this turn recorded conflicting revision references. The completion row records a different canonical baseline.');
+      cleanup();
+      const parentOnly = edit(tool, { provisionalParentRevisionIdSha256: '6'.repeat(64) });
+      expect(lines(flagged, [message, parentOnly, flagged]).revision?.textContent)
+        .toBe('Repair revisions: Mismatch: this turn recorded conflicting revision references. At completion, the provisional parent differed from what its request named.');
+    });
+
+    it('resolves a turn the same way whatever order the rows arrive in', () => {
+      const flagged = edit(finished, { sessionCorrelationMismatch: true });
+      const status = edit(page('events-observation-validation-status.json')[0]!, {});
+      const ordered = [started, message, flagged, status];
+      for (const row of ordered) {
+        const expected = turnCorrelation(row, turnCompletions(ordered));
+        expect(turnCorrelation(row, turnCompletions([...ordered].reverse()))).toEqual(expected);
+        expect(turnCorrelation(row, turnCompletions([status, flagged, message, started]))).toEqual(expected);
+      }
+      // The status row after the completion still never counts as an agreeing earlier row.
+      expect(turnCorrelation(flagged, turnCompletions([status, flagged]))?.session)
+        .toEqual({ state: 'completion-flagged', rowsAgree: false });
     });
 
     it('says an unflagged completion whose receipt has no session records none', () => {
       const bare = edit(finished, { sessionIdSha256: undefined, sessionCorrelationMismatch: undefined });
-      expect(lines(bare, [started, bare]).session?.textContent).toBe('Session: The receipt records no session.');
+      expect(lines(bare, [started, bare]).session?.textContent).toBe('Session: Not recorded: the receipt records no session.');
     });
 
     it('reads the unverified flag from the completion row itself', () => {

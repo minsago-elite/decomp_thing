@@ -218,6 +218,6 @@ it('keeps a conflict reported before completion visible when a messages filter h
   fireEvent.change(screen.getByLabelText('Observation category'), { target: { value: 'messages' } });
   await waitFor(() => expect(screen.queryByText('Sequence 3')).toBeNull());
   const line = screen.getByText('Sequence 2').closest('li')!.querySelector('[data-correlation="session"]');
-  expect(line?.getAttribute('data-state')).toBe('mismatch');
-  expect(line?.textContent).toBe('Session: Mismatch: another row of this turn reports that a second session was bound.');
+  expect(line?.getAttribute('data-state')).toBe('flagged');
+  expect(line?.textContent).toBe('Session: Recorded; not yet confirmed, and another row of this turn reports that a second session was bound.');
 });

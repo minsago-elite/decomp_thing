@@ -38,9 +38,10 @@ export const activityCorrelationCopy = {
       turnFlagged: 'Matches the completion row, but this turn is flagged as mismatched.',
       turnFlaggedUnrecorded: 'Not recorded on this row; this turn is flagged as mismatched.',
       duplicateCompletion: 'Mismatch: this turn has more than one completion row, and they disagree about its session correlation.',
-      turnConflict: 'Mismatch: another row of this turn reports that a second session was bound.',
-      turnConflictUnrecorded: 'Not recorded on this row; a second session was bound during this turn.',
-      receiptUnrecorded: 'The receipt records no session.',
+      turnConflict: 'Matches the completion row, but another row of this turn reports that a second session was bound.',
+      turnConflictAwaiting: 'Recorded; not yet confirmed, and another row of this turn reports that a second session was bound.',
+      turnConflictUnrecorded: 'Not recorded on this row; another row of this turn reports that a second session was bound.',
+      receiptUnrecorded: 'Not recorded: the receipt records no session.',
     },
     revisionStatus: {
       notRecorded: 'Not recorded: no repair baseline or provisional parent was named on this row.',
