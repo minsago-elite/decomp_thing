@@ -24,6 +24,7 @@ export const STRUCTURE_QUALIFICATION_SOURCE_FILES = Object.freeze([
   'scripts/test-packaged-browser-install.py',
   'scripts/packaged-browser-upload.mjs',
   'scripts/packaged-browser-scale.mjs',
+  'scripts/packaged-browser-git-scale.mjs',
   'scripts/packaged-browser-contrast.mjs',
   'scripts/packaged-browser-live.mjs',
   'scripts/packaged-browser-lifecycle.mjs',
