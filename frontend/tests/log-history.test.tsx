@@ -486,6 +486,63 @@ it.each([
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
+/**
+ * The address and the displayed lines agree: a saved position names the recording whose lines are shown, or no lines
+ * are shown and its mismatch is reported; with no saved position the address makes no claim.
+ */
+function expectAddressMatchesDisplay() {
+  const position = logLocation(location.search);
+  if (position === null) return;
+  const rows = document.querySelectorAll('.log-row').length;
+  if (rows === 0) { expect(screen.getByText(/belongs to other log bytes/u)).toBeTruthy(); return; }
+  expect(document.body.textContent).toContain(`Source SHA-256 ${position.sourceSha256}`);
+}
+
+it('drops the saved position when a whole-log search finds the recording replaced', async () => {
+  const auth = await session();
+  history.replaceState(null, '', at(42));
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(showing(32, 531));
+    const entries = history.length;
+    // The recording changes after the restore; the search sees other bytes and reads their newest lines.
+    current = other;
+    fireEvent.input(screen.getByRole('textbox', { name: 'Search the whole log' }), { target: { value: 'needle' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search the whole log' }));
+    expect(await screen.findByText('The recorded log changed. Loaded lines were replaced with the new recording.')).toBeTruthy();
+    await waitFor(() => expect(`${location.pathname}${location.search}`).toBe(logs));
+    expect(history.length).toBe(entries);
+    expect(document.body.textContent).toContain(`Source SHA-256 ${other}`);
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it.each([
+  ['Load earlier lines', () => { fireEvent.click(screen.getByRole('button', { name: 'Load earlier lines' })); }],
+  ['Load later lines', () => { fireEvent.click(screen.getByRole('button', { name: 'Load later lines' })); }],
+  ['the whole-log search', () => {
+    fireEvent.input(screen.getByRole('textbox', { name: 'Search the whole log' }), { target: { value: 'needle' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Search the whole log' }));
+  }],
+  ['Go to line', () => { fireEvent.click(screen.getByRole('button', { name: 'Go to line 5' })); }],
+  ['Go to the newest lines', () => { fireEvent.click(screen.getByRole('button', { name: 'Go to the newest lines' })); }],
+  ['Follow new lines', () => { fireEvent.click(screen.getByRole('button', { name: 'Follow new lines' })); }],
+  ['a reload of the saved address', (remount: () => void) => { remount(); }],
+])('keeps the address and the displayed recording in agreement after %s reads a replaced recording', async (_, perform: (remount: () => void) => void) => {
+  const auth = await session();
+  history.replaceState(null, '', at(42));
+  try {
+    let view = render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(showing(32, 531));
+    // Search results for Go to line belong to the saved recording, found before it changes.
+    await searchFor('needle');
+    current = other;
+    perform(() => { view.unmount(); view = render(<App basePath="/nested" session={auth} />); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)); });
+    await waitFor(() => expectAddressMatchesDisplay());
+    expect(screen.queryByRole('button', { name: 'Try reading the log again' })).toBeNull();
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
 it('parses only the closed log keys and refuses a position with no room in the address', () => {
   expect(logLocation('')).toBeNull();
   expect(logLocation(`?x=${'y'.repeat(4096)}`)).toBeNull();

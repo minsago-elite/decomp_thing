@@ -103,6 +103,8 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     setFollow(value);
   };
 
+  // Bound below, once the address helpers exist; read() calls it for every window it accepts.
+  const accepted = useRef<(data: AvailableLog) => void>(() => undefined);
   const read = useCallback(async (parameters: Record<string, string>, keep: 'start' | 'end' | 'replace',
     scroll?: () => 'end' | bigint | null, intent: { follow?: boolean; sourceSha256?: string; exact?: boolean;
       /** Decides from the response, before anything is applied, whether this range may replace the window. */
@@ -157,6 +159,9 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
       if (changedSelection) pendingScroll.current = 'end';
       else if (scroll) pendingScroll.current = scroll();
       bufferRef.current = merged.buffer; setBuffer(merged.buffer);
+      // Every accepted window passes here, whichever control asked for it: one that shows another recording than the
+      // saved position names takes that position out of the address. Only an exact restore enforces the digest instead.
+      accepted.current(data);
       // Only a different digest is a different recording; a jump also discards the window.
       const recordingChanged = previousSource !== undefined && previousSource !== data.sourceSha256;
       setNotice(recordingChanged ? copy.replaced : merged.released > 0 ? textMessage(copy.released, { count: merged.released }) : '');
@@ -258,12 +263,13 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
    * A deliberate read that now shows another recording than the saved position names leaves that position unable to
    * describe the displayed lines, so it is removed in place; reloading then shows these lines, not a mismatch.
    */
-  const forgetReplacedPosition = (data: AvailableLog | null) => {
-    if (!data || !route.url || window.location.pathname !== routePath.current) return;
+  const forgetReplacedPosition = (data: AvailableLog) => {
+    if (!route.url || !mounted.current || window.location.pathname !== routePath.current) return;
     let present: LogPosition | null;
     try { present = logLocation(window.location.search); } catch { return; }
     if (present && present.sourceSha256 !== data.sourceSha256) publish(null, true);
   };
+  accepted.current = forgetReplacedPosition;
 
   const ended = attemptState !== null && terminal.has(attemptState);
   // A terminal attempt can still have pages after the reader's current window. Keep
@@ -328,7 +334,7 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     const sourceSha256 = searchObservation.sourceSha256;
     void read({ fromLine: String(from), limit: String(LOG_PAGE_LINES) }, 'replace', () => line, { sourceSha256 }).then(data => {
       // Only the searched recording's line is saved; a changed recording already reported its replacement.
-      if (data?.sourceSha256 === sourceSha256) publish({ sourceSha256, line }); else forgetReplacedPosition(data);
+      if (data?.sourceSha256 === sourceSha256) publish({ sourceSha256, line });
     });
   };
 
@@ -410,11 +416,10 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
             // The opened earlier range is saved by its first line, so Back returns to the range it replaced.
             const loaded = bufferRef.current;
             if (data?.sourceSha256 === sourceSha256 && loaded?.sourceSha256 === sourceSha256) publish({ sourceSha256, line: BigInt(data.range.firstLine) });
-            else forgetReplacedPosition(data);
           });
         }}>{copy.loadEarlier}</button>
         <button type="button" disabled={lastLine(buffer) >= buffer.totalLines} onClick={() => {
-          void read({ fromLine: String(lastLine(buffer) + 1n), limit: String(LOG_PAGE_LINES) }, 'end').then(forgetReplacedPosition);
+          void read({ fromLine: String(lastLine(buffer) + 1n), limit: String(LOG_PAGE_LINES) }, 'end');
         }}>{copy.loadLater}</button>
         <button type="button" onClick={() => { void newest('end').then(data => { if (data) publish(null); }); }}>{copy.newest}</button>
         {!finished && <button type="button" onClick={() => {
