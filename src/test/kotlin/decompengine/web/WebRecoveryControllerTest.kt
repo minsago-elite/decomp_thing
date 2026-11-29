@@ -1,7 +1,11 @@
 package decompengine.web
 
 import com.sun.net.httpserver.*
+import decompengine.agent.AgentWorkflowProgress
 import decompengine.jobs.*
+import decompengine.project.RecoveredFunction
+import decompengine.project.RecoveredProgramModel
+import decompengine.project.sha256
 import decompengine.testing.RecoveryMatrixEvidence
 import decompengine.testing.recoveryMatrixTempDirectory as createTempDirectory
 import kotlinx.serialization.json.*
@@ -30,6 +34,7 @@ class WebRecoveryControllerTest {
         val root: Path = createTempDirectory("web-recovery-http-"),
         reuseJob: String? = null,
         registered: Boolean = true,
+        adapter: DurableWebWorkflowAdapter? = null,
         @Volatile var deferred: Boolean = false,
         val checkpoints: DurableWebWorkflowCheckpointPolicy? = null,
         val launch: DurableWebWorkflowLaunch? = null,
@@ -65,7 +70,7 @@ class WebRecoveryControllerTest {
                 JobAnalyzer { _, _ -> error("PRIVATE_RECOVERY_ANALYZER_FALLBACK") },
                 JobReconstructor { _, _ -> error("PRIVATE_RECOVERY_RECONSTRUCTOR_FALLBACK") },
                 Executor { task -> if (deferred) pending.add(task) else task.run() }, workers = 1, queueCapacity = 1,
-                durableAdapters = if (!registered) emptyList() else listOf(object : DurableWebWorkflowAdapter {
+                durableAdapters = if (!registered) emptyList() else listOf(adapter ?: object : DurableWebWorkflowAdapter {
                     override val workflow = WorkflowKind.RECONSTRUCT
                     override val limits = LIMITS
                     override val harnessCapabilityId = CAPABILITY
@@ -220,6 +225,144 @@ class WebRecoveryControllerTest {
             assertEquals(WorkflowLaunchSelection("workflow-reconstruct-agent", "agent"),
                 f.attempt(resumed.getValue("runId").jsonPrimitive.content).launchSelection)
         }
+    }
+
+    private fun evidenceRecovery(modelSize: Int? = null, changedProfile: Boolean = false,
+        verify: (Fixture, WorkflowAttempt, Path, ByteArray) -> Unit) {
+        val root = createTempDirectory("evidence-model-resume-")
+        val input = sha256(elfFixture())
+        val function = RecoveredFunction("fn_0000000000001000", "main", 0x1000uL, "int main(void)", decompiledC = "")
+        fun model(padding: Int) = RecoveredProgramModel(inputSha256 = input,
+            functions = listOf(function.copy(decompiledC = "a".repeat(padding)))).toJson().toByteArray()
+        val bytes = model(modelSize?.let { it - model(0).size } ?: 0)
+        val profile = selectWebReconstructionStrategy(mapOf("WEB_RECONSTRUCTION_MODE" to "evidence-only")).profile
+        var analyzerCalls = 0
+        val engines = object : WebWorkflowEngines by WebWorkflowEngines.production(emptyMap(), emptyList()) {
+            override fun reconstruct(binary: Path, reportsDirectory: Path, mode: WebReconstructionMode, progress: AgentWorkflowProgress,
+                published: (PublishedEvidenceModel) -> Unit) {
+                analyzerCalls++
+                error("unexpected analysis")
+            }
+        }
+        val adapter = ReconstructWorkflowAdapter(engines, BoundedWorkflowExecutor(), WebReconstructionMode.EVIDENCE_ONLY,
+            EVIDENCE_ONLY_CAPABILITY, emptyList())
+        // Keep HTTP admission deterministic without probing a bundled installation.
+        val registration = object : DurableWebWorkflowAdapter by adapter {
+            override val requirements = emptySet<WebWorkflowRequirement>()
+        }
+        Fixture(root, adapter = registration, deferred = true, seed = { store, job ->
+            val version = (store.inspect(job) as WorkflowJobInspection.Available).snapshot.version
+            val queued = store.create(job, version, NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, adapter.limits,
+                harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY)).attempt
+            val started = store.transition(job, queued.runId, queued.version, WorkflowTransition.Start).attempt
+            val file = root.resolve("$job/reports/runs/${started.runId}/${WebEvidenceModelCheckpoint.MODEL_PATH}")
+            Files.createDirectories(file.parent)
+            Files.write(file, bytes)
+            val record = WorkflowEvidenceModel(job, started.runId, input, sha256(bytes), bytes.size,
+                if (changedProfile) "f".repeat(64) else profile.sha256)
+            store.transition(job, started.runId, started.version, WorkflowTransition.Finish(WorkflowRunState.FAILED,
+                WorkflowTerminalReason.FAILED, evidenceModel = record))
+        }).use { f ->
+            val predecessor = f.snapshot().attempts.single()
+            val path = f.store.runReportsDirectory(f.job.id, predecessor.runId).resolve(WebEvidenceModelCheckpoint.MODEL_PATH)
+            verify(f, predecessor, path, bytes)
+            assertEquals(0, analyzerCalls)
+        }
+    }
+
+    @Test
+    fun `evidence resume rebuilds in its successor and keyed replay never queues another analysis`() = evidenceRecovery { f, pred, path, bytes ->
+        assertEquals(control(true, null), f.controls(pred.runId).second.getValue("resume"))
+        val resumed = run(f.recover(pred.runId, mode = "resume"))
+        val id = resumed.getValue("runId").jsonPrimitive.content
+        assertEquals(sha256(bytes), resumed.getValue("recovery").jsonObject.getValue("checkpointSha256").jsonPrimitive.content)
+        f.pending.remove().run()
+        val successor = f.attempt(id)
+        assertEquals(WorkflowRunState.COMPLETED, successor.state)
+        assertNotNull(successor.candidate)
+        assertNull(successor.acceptedRevision)
+        val reports = f.store.runReportsDirectory(f.job.id, id)
+        assertContentEquals(bytes, reports.resolve(WebEvidenceModelCheckpoint.MODEL_PATH).readBytes())
+        assertTrue(Files.isRegularFile(reports.resolve("source-tree.zip")))
+        assertContentEquals(bytes, path.readBytes())
+        val predecessorReports = f.store.runReportsDirectory(f.job.id, pred.runId)
+        assertEquals(listOf(path), Files.walk(predecessorReports).use { it.filter { file -> Files.isRegularFile(file) }.toList() })
+        val replay = f.recover(pred.runId, mode = "resume", version = pred.version)
+        assertEquals("true", replay.headers().firstValue("Idempotency-Replayed").orElseThrow())
+        assertEquals(id, run(replay).getValue("runId").jsonPrimitive.content)
+        assertTrue(f.pending.isEmpty())
+    }
+
+    @Test
+    fun `queued evidence resume refuses a same size checkpoint swap`() = evidenceRecovery { f, pred, path, bytes ->
+        val id = run(f.recover(pred.runId, mode = "resume")).getValue("runId").jsonPrimitive.content
+        Files.write(path, bytes.copyOf().apply { this[0] = 0 })
+        f.pending.remove().run()
+        assertEquals(WorkflowTerminalReason.REFUSED, f.attempt(id).terminalReason)
+        assertNull(f.attempt(id).candidate)
+        assertTrue(Files.list(f.store.runReportsDirectory(f.job.id, id)).use { it.findAny().isEmpty })
+    }
+
+    @Test
+    fun `evidence continuation refuses a prepopulated successor before opening its journal or outputs`() =
+        evidenceRecovery { f, pred, model, bytes ->
+            val id = run(f.recover(pred.runId, mode = "resume")).getValue("runId").jsonPrimitive.content
+            val reports = f.store.runReportsDirectory(f.job.id, id, create = true)
+            val link = Files.createSymbolicLink(reports.resolve("reconstruction_harness_selection.json"), model)
+            f.pending.remove().run()
+            assertEquals(WorkflowTerminalReason.REFUSED, f.attempt(id).terminalReason)
+            assertEquals(listOf(link), Files.list(reports).use { it.toList() })
+            assertContentEquals(bytes, model.readBytes())
+        }
+
+    @Test
+    fun `evidence checkpoint capture admits exactly one MiB and refuses one extra byte`() =
+        evidenceRecovery(modelSize = WorkflowEvidenceModel.MAX_BYTES) { f, pred, path, bytes ->
+            assertEquals(WorkflowEvidenceModel.MAX_BYTES, bytes.size)
+            val request = DurableWebWorkflowCheckpointRequest(f.job, pred, f.store.runReportsDirectory(f.job.id, pred.runId))
+            val policy = WebEvidenceModelCheckpoint(pred.evidenceModel!!.profileSha256)
+            assertContentEquals(bytes, assertNotNull(policy.capture(request)).bytes())
+            assertEquals(control(true, null), f.controls(pred.runId).second.getValue("resume"))
+            Files.write(path, byteArrayOf(0), java.nio.file.StandardOpenOption.APPEND)
+            error(f.recover(pred.runId, mode = "resume"), 409, "CHECKPOINT_MISMATCH")
+            assertNull(policy.capture(request))
+            assertTrue(f.pending.isEmpty())
+        }
+
+    @Test
+    fun `evidence resume refuses a different reconstruction profile`() = evidenceRecovery(changedProfile = true) { f, pred, _, _ ->
+        error(f.recover(pred.runId, mode = "resume"), 409, "CHECKPOINT_MISMATCH")
+        assertTrue(f.pending.isEmpty())
+    }
+
+    @Test
+    fun `evidence resume refuses missing model and changed upload`() = evidenceRecovery { f, pred, path, bytes ->
+        Files.delete(path)
+        error(f.recover(pred.runId, mode = "resume"), 409, "CHECKPOINT_MISSING")
+        Files.write(path, bytes)
+        val upload = f.job.binaryPath
+        Files.write(upload, upload.readBytes().apply { this[lastIndex] = (last() + 1).toByte() })
+        error(f.recover(pred.runId, mode = "resume"), 409, "WORKSPACE_UNVERIFIED")
+        assertTrue(f.pending.isEmpty())
+    }
+
+    @Test
+    fun `evidence capture binds both owner identities and refuses linked checkpoint files`() = evidenceRecovery { f, pred, path, bytes ->
+        val record = assertNotNull(pred.evidenceModel)
+        val policy = WebEvidenceModelCheckpoint(record.profileSha256)
+        val request = DurableWebWorkflowCheckpointRequest(f.job, pred, f.store.runReportsDirectory(f.job.id, pred.runId))
+        for (foreign in listOf(record.copy(runId = "another_run"), record.copy(jobId = "a".repeat(32)))) {
+            val other = request.copy(predecessor = pred.copy(evidenceModel = foreign))
+            assertEquals(DurableWebWorkflowCheckpoint.Refused(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH),
+                policy.inspect(other))
+            assertNull(policy.capture(other))
+        }
+        val captured = assertNotNull(policy.capture(request))
+        val moved = Files.move(path, path.resolveSibling("other.json"))
+        Files.createSymbolicLink(path, moved.fileName)
+        error(f.recover(pred.runId, mode = "resume"), 409, "WORKSPACE_UNVERIFIED")
+        Files.write(moved, byteArrayOf(0))
+        assertContentEquals(bytes, captured.bytes())
     }
 
     @Test
