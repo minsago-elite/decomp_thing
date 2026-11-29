@@ -188,6 +188,8 @@ class ChildJvmTest {
             "analysis/BundledGhidraTest.kt :: `installed worker initializes outside the application directory without an external installation` :: bundle.probeCommand()" to (1 to PRODUCTION),
             "analysis/BundledGhidraTest.kt :: `installed worker requires the exact parent permit before Ghidra initialization` :: command" to (1 to PRIVATE_ROOT),
             "analysis/BundledGhidraTest.kt :: `passive JVM sampler bounds transport and preserves blocked or failed worker outcomes` :: Path.of(System.getProperty(\"java.home\"),\"bin\",\"java\").toString()" to (1 to PRIVATE_ROOT),
+            "chatgpt/ChatGptAuthorizationStateTest.kt :: child :: command" to (1 to PRIVATE_ROOT),
+            "chatgpt/ChatGptPlanCredentialStoreTest.kt :: child :: command" to (1 to PRIVATE_ROOT),
             "oracle/behavior/LlvmBehaviorHostedWorkerImageLiveIntegrationTest.kt :: execute :: command" to (1 to NON_JDK),
             "oracle/behavior/LlvmBehaviorNativeHelperBuildV2Test.kt :: `compiler child environment clears inherited include and tool redirection` :: command" to (1 to PRIVATE_ROOT),
             "oracle/behavior/LlvmBehaviorNativeHelperDeploymentReferenceV1Test.kt :: probe :: command" to (1 to PRIVATE_ROOT),

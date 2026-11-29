@@ -66,6 +66,8 @@ class GhidraInvocationQualificationControlsTest {
     private class SupervisedProc(private val frames: List<Map<Long, List<String>>>) : InvocationQualification.ProcSource {
         var frame = 0
         var supervisorStart = 9L
+        var childState = "S"
+        var childParent = 201L
         val extra = mutableMapOf<Long, List<String>>()
         var hook: (String, Int) -> Unit = { _, _ -> }
         private val counts = mutableMapOf<String, Int>()
@@ -77,7 +79,7 @@ class GhidraInvocationQualificationControlsTest {
             call("stat")
             if (pid == 201L) return ScriptProc.statBytes(201, start = supervisorStart, ppid = 1)
             if (pid !in current) throw java.nio.file.NoSuchFileException("private")
-            return ScriptProc.statBytes(pid, start = pid + 10, ppid = 201)
+            return ScriptProc.statBytes(pid, start = pid + 10, ppid = childParent, state = childState)
         }
         override fun alive(pid: Long) = pid == 201L || pid in current
         override fun cmdline(pid: Long): ByteArray {
@@ -143,6 +145,19 @@ class GhidraInvocationQualificationControlsTest {
                 }
             }
             assertFails("$change during sample three was accepted") { supervisedSample(source) }
+        }
+        // Each accepted poll enumerates children twice, so read six is sample three's recheck, after which
+        // the final counted stat of the child must still show a live child of the supervisor.
+        for (change in listOf("zombie", "dead", "reparented")) {
+            val source = SupervisedProc(listOf(mapOf(301L to worker)))
+            source.hook = { name, count ->
+                if (name == "children" && count == 6) when (change) {
+                    "zombie" -> source.childState = "Z"
+                    "dead" -> source.childState = "X"
+                    else -> source.childParent = 1
+                }
+            }
+            assertFails("a $change worker on the final sample was counted") { supervisedSample(source) }
         }
         // The first child is bound before exec; a different child cannot supply the samples after it vanishes.
         assertFails {
