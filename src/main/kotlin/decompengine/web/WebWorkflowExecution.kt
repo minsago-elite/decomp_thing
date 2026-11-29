@@ -32,20 +32,37 @@ internal enum class WorkflowLimitExhaustion { WALL_CLOCK, IDLE, OUTPUT_BYTES, TO
  */
 internal class WorkflowExecutionMeter(
     private val reportsDirectory: Path,
-    val toolCallsMetered: Boolean,
+    private val toolCallsMetered: Boolean,
     private val maximumEntries: Int = 250_000,
     private val nanoTime: () -> Long = System::nanoTime,
     private val clock: Clock = Clock.systemUTC(),
 ) {
-    private val toolCalls = AtomicLong(-1)
-    private val inputTokens = AtomicLong(-1)
-    private val outputTokens = AtomicLong(-1)
-    private val cachedInputTokens = AtomicLong(-1)
+    // Missing observations and unrepresentable sums both project as unknown. Keep overflow
+    // sticky so a later small receipt cannot restart a total or bypass a tool-call limit.
+    private class ObservedCount {
+        private var sum: ULong? = null
+        private var overflow = false
+
+        @Synchronized fun add(delta: ULong) {
+            if (overflow) return
+            val previous = sum ?: 0uL
+            overflow = delta > ULong.MAX_VALUE - previous
+            sum = if (overflow) null else previous + delta
+        }
+
+        @Synchronized fun value(): ULong? = sum
+        @Synchronized fun exceeds(limit: ULong): Boolean = overflow || (sum ?: 0uL) > limit
+    }
+
+    private val toolCalls = ObservedCount()
+    private val inputTokens = ObservedCount()
+    private val outputTokens = ObservedCount()
+    private val cachedInputTokens = ObservedCount()
     private val lastActivity = AtomicLong(nanoTime())
 
     fun activity() { lastActivity.set(nanoTime()) }
     fun lastActivityNanos(): Long = lastActivity.get()
-    fun toolCalls(): Long = toolCalls.get().coerceAtLeast(0)
+    fun exceedsToolLimit(limit: ULong): Boolean = toolCallsMetered && toolCalls.exceeds(limit)
 
     /**
      * One agent invocation. Tool-call identities are unique only within an invocation, so each one
@@ -68,19 +85,14 @@ internal class WorkflowExecutionMeter(
             activity()
             val usage = (receipt.outcome as? AgentExecutionOutcome.Returned)?.result?.usage ?: return
             synchronized(this) { usage.toolCalls?.toLong()?.let { reported -> count((reported - counted).coerceAtLeast(0)) } }
-            fun add(target: AtomicLong, value: Long?) {
-                if (value == null) return
-                target.updateAndGet { current -> val base = maxOf(current, 0); if (Long.MAX_VALUE - base < value) Long.MAX_VALUE else base + value }
-            }
-            add(inputTokens, usage.inputTokens); add(outputTokens, usage.outputTokens); add(cachedInputTokens, usage.cachedInputTokens)
+            usage.inputTokens?.let { inputTokens.add(it.toULong()) }
+            usage.outputTokens?.let { outputTokens.add(it.toULong()) }
+            usage.cachedInputTokens?.let { cachedInputTokens.add(it.toULong()) }
         }
 
         private fun count(calls: Long) {
             counted += calls
-            toolCalls.updateAndGet { previous ->
-                val observed = previous.coerceAtLeast(0)
-                if (Long.MAX_VALUE - observed < calls) Long.MAX_VALUE else observed + calls
-            }
+            toolCalls.add(calls.toULong())
         }
     }
 
@@ -120,11 +132,11 @@ internal class WorkflowExecutionMeter(
     }
 
     fun usage(wallClockMillis: Long): WorkflowUsage {
-        val observedCalls = toolCalls.get().takeIf { toolCallsMetered && it >= 0 }?.toULong()
+        val observedCalls = if (toolCallsMetered) toolCalls.value() else null
         return WorkflowUsage(
-            inputTokens = inputTokens.get().takeIf { it >= 0 }?.toULong(),
-            outputTokens = outputTokens.get().takeIf { it >= 0 }?.toULong(),
-            cachedInputTokens = cachedInputTokens.get().takeIf { it >= 0 }?.toULong(),
+            inputTokens = inputTokens.value(),
+            outputTokens = outputTokens.value(),
+            cachedInputTokens = cachedInputTokens.value(),
             toolCalls = observedCalls,
             wallClockMs = wallClockMillis.coerceAtLeast(0).toULong(),
             localMeasurement = WorkflowLocalMeasurement(Instant.now(clock), if (observedCalls != null) listOf("wallClockMs", "toolCalls") else listOf("wallClockMs")),
@@ -204,7 +216,7 @@ internal class BoundedWorkflowExecutor(
                 }
                 exhausted = when {
                     elapsed(now, started) > limits.wallClockMs -> WorkflowLimitExhaustion.WALL_CLOCK
-                    meter.toolCallsMetered && meter.toolCalls().toULong() > limits.maxToolCalls -> WorkflowLimitExhaustion.TOOL_CALLS
+                    meter.exceedsToolLimit(limits.maxToolCalls) -> WorkflowLimitExhaustion.TOOL_CALLS
                     elapsed(now, meter.lastActivityNanos()) > limits.idleMs -> WorkflowLimitExhaustion.IDLE
                     else -> null
                 }
@@ -223,7 +235,7 @@ internal class BoundedWorkflowExecutor(
             val output = meter.outputBytes()
             val limit = when {
                 elapsed(finishedAt, started) > limits.wallClockMs -> BoundedWorkflowResult.Exhausted(WorkflowLimitExhaustion.WALL_CLOCK)
-                meter.toolCallsMetered && meter.toolCalls().toULong() > limits.maxToolCalls ->
+                meter.exceedsToolLimit(limits.maxToolCalls) ->
                     BoundedWorkflowResult.Exhausted(WorkflowLimitExhaustion.TOOL_CALLS)
                 output == null || output.toULong() > limits.maxOutputBytes -> BoundedWorkflowResult.Exhausted(WorkflowLimitExhaustion.OUTPUT_BYTES)
                 // Output written since the last sample is activity of unknown time, so it cannot prove idleness.

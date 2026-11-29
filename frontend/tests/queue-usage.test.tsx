@@ -132,12 +132,12 @@ it('attributes usage counters to local meter or provider without inventing sampl
     // Both local fields designated: sample time is distinct from terminal recorded time.
     let { view, source } = await show({ ...base, localMeasurement: { source: 'workflow-execution-meter', sampledAt: sampled, fields: ['wallClockMs', 'toolCalls'] } });
     for (const field of ['wallClockMs', 'toolCalls']) {
-      expect(source(field)[0]!.textContent).toMatch(/^Measured locally by the workflow execution meter, sampled at /);
+      expect(source(field)[0]!.textContent).toMatch(field === 'toolCalls' ? /^Count from available tool events and tool-count receipts\. Invocations without either are excluded\./ : /^Measured locally by the workflow execution meter, sampled at /);
       expect(source(field)[0]!.querySelector('time')!.getAttribute('dateTime')).toBe(sampled);
     }
     expect(view.container.querySelector(`time[datetime="${ended}"]`)).toBeTruthy();
     expect(source('provider').length).toBe(2);
-    for (const node of source('provider')) { expect(node.textContent).toBe('Total from available agent usage receipts. Provider measurement time not reported.'); expect(node.querySelector('time')).toBeNull(); }
+    for (const node of source('provider')) { expect(node.textContent).toBe('Sum of receipts reporting this token field. Invocations without a value are excluded. Provider measurement time not reported.'); expect(node.querySelector('time')).toBeNull(); }
     view.unmount();
     // toolCalls not designated: only wall clock carries the local sample.
     ({ view, source } = await show({ ...base, toolCalls: null, localMeasurement: { source: 'workflow-execution-meter', sampledAt: sampled, fields: ['wallClockMs'] } }));
@@ -148,7 +148,8 @@ it('attributes usage counters to local meter or provider without inventing sampl
     // Legacy usage without localMeasurement: no backfilled sample time anywhere.
     ({ view, source } = await show({ ...base }));
     expect(view.container.querySelectorAll(`time[datetime="${sampled}"]`).length).toBe(0);
-    for (const field of ['wallClockMs', 'toolCalls']) expect(source(field)[0]!.textContent).toBe('Local measurement time not recorded for this attempt.');
+    for (const field of ['wallClockMs', 'toolCalls']) expect(source(field)[0]!.textContent).toBe('Legacy receipt value. Local measurement time unknown.');
+    for (const node of source('provider')) expect(node.textContent).toBe('Legacy receipt value. Provider measurement time not reported.');
     expect(screen.getByText(/Source: the attempt's terminal receipt, recorded at/)).toBeTruthy();
     view.unmount();
   } finally { auth.dispose(); }

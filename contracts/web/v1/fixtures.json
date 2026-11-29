@@ -1574,6 +1574,10 @@
     {
       "file": "fixtures/invalid-run-measurement-long-time.json",
       "valid": false
+    },
+    {
+      "file": "fixtures/invalid-run-measurement-expanded-year.json",
+      "valid": false
     }
   ]
 }

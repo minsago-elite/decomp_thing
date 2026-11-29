@@ -75,6 +75,15 @@ data class WorkflowExecutionLimits(val wallClockMs: ULong, val idleMs: ULong, va
     init { require(wallClockMs > 0uL && idleMs > 0uL && idleMs <= wallClockMs && maxOutputBytes > 0uL) { "invalid workflow execution limits" } }
 }
 data class WorkflowLocalMeasurement(val sampledAt: Instant, val fields: List<String>) {
+    // Java Instant also represents expanded years. Only four-digit UTC years fit the web contract.
+    internal val hasWireTimestamp: Boolean
+        get() = sampledAt >= FIRST_WIRE_INSTANT && sampledAt < END_OF_WIRE_INSTANTS
+
+    private companion object {
+        val FIRST_WIRE_INSTANT: Instant = Instant.parse("0000-01-01T00:00:00Z")
+        val END_OF_WIRE_INSTANTS: Instant = Instant.parse("+10000-01-01T00:00:00Z")
+    }
+
     init {
         require(fields.size in 1..2 && fields.distinct() == fields)
         require(fields.all { it == "wallClockMs" || it == "toolCalls" })
@@ -234,7 +243,9 @@ val WorkflowAttempt.recoveryDisposition: WorkflowRecoveryDisposition get() = whe
 sealed interface WorkflowTransition {
     data object Start : WorkflowTransition
     data object RequestCancellation : WorkflowTransition
-    data class Finish(val state: WorkflowRunState, val reason: WorkflowTerminalReason, val candidate: WorkflowCandidate? = null, val usage: WorkflowUsage? = null, val repairBinding: WorkflowRepairBinding? = null) : WorkflowTransition
+    data class Finish(val state: WorkflowRunState, val reason: WorkflowTerminalReason, val candidate: WorkflowCandidate? = null, val usage: WorkflowUsage? = null, val repairBinding: WorkflowRepairBinding? = null) : WorkflowTransition {
+        init { require(usage?.localMeasurement?.hasWireTimestamp != false) { "local measurement requires a four-digit UTC year" } }
+    }
 }
 
 data class LegacyWorkflowObservation(val originalJobSha256: String, val status: String, val recoveredInterrupted: Boolean)

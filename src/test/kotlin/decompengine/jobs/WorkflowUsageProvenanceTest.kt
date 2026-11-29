@@ -1,7 +1,6 @@
 package decompengine.jobs
 
-import decompengine.agent.AgentToolEvent
-import decompengine.agent.AgentToolStatus
+import decompengine.agent.*
 import decompengine.testing.recoveryMatrixTempDirectory
 import decompengine.testing.RecoveryMatrixEvidence
 import decompengine.web.WorkflowExecutionMeter
@@ -36,8 +35,21 @@ class WorkflowUsageProvenanceTest {
                 val started = store.transition(job, created.runId, created.version, WorkflowTransition.Start).attempt
                 now = sampleTime
                 val meter = WorkflowExecutionMeter(root, toolCallsMetered = true, clock = clock)
-                meter.invocation().observe(AgentToolEvent(0, "call", "test tool", AgentToolStatus.SUCCEEDED))
+                val binding = AgentExecutionRequestBinding(AGENT_EXECUTION_CONTRACT_VERSION, "a".repeat(64), "b".repeat(64))
+                fun record(usage: AgentUsage) = meter.invocation().receipt(AgentExecutionReceipt(binding,
+                    AgentExecutionOutcome.Returned(AgentExecutionResult(AgentStopReason.COMPLETED, usage = usage))))
+                // Each field is independent: mixed availability, exact signed and unsigned boundaries,
+                // a measured zero, and a sum that no longer fits the public counter.
+                record(AgentUsage(inputTokens = Long.MAX_VALUE, outputTokens = Long.MAX_VALUE, cachedInputTokens = Long.MAX_VALUE))
+                record(AgentUsage(inputTokens = 1, outputTokens = Long.MAX_VALUE, cachedInputTokens = Long.MAX_VALUE, toolCalls = 0))
+                record(AgentUsage(outputTokens = 1, cachedInputTokens = 2))
+                record(AgentUsage(cachedInputTokens = 1))
+                meter.invocation() // An invocation without any usage observations.
                 val sampled = meter.usage(0)
+                assertEquals(Long.MAX_VALUE.toULong() + 1uL, sampled.inputTokens)
+                assertEquals(ULong.MAX_VALUE, sampled.outputTokens)
+                assertNull(sampled.cachedInputTokens)
+                assertEquals(0uL, sampled.toolCalls)
                 now = endTime
                 store.transition(job, started.runId, started.version,
                     WorkflowTransition.Finish(WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED, usage = sampled)).attempt
@@ -59,10 +71,10 @@ class WorkflowUsageProvenanceTest {
                 val api = webRun(reloaded)["usage"]!!.jsonObject
                 assertEquals("workflow-execution-meter", api["localMeasurement"]!!.jsonObject["source"]!!.jsonPrimitive.content)
                 assertEquals(setOf("source", "sampledAt", "fields"), api["localMeasurement"]!!.jsonObject.keys)
-                assertEquals("1", api["toolCalls"]!!.jsonPrimitive.content)
+                assertEquals("0", api["toolCalls"]!!.jsonPrimitive.content)
                 assertEquals("0", api["wallClockMs"]!!.jsonPrimitive.content)
-                assertEquals(JsonNull, api["inputTokens"])
-                assertEquals(JsonNull, api["outputTokens"])
+                assertEquals("9223372036854775808", api["inputTokens"]!!.jsonPrimitive.content)
+                assertEquals("18446744073709551615", api["outputTokens"]!!.jsonPrimitive.content)
                 assertEquals(JsonNull, api["cachedInputTokens"])
             }
         } finally { root.toFile().deleteRecursively() }
@@ -90,16 +102,49 @@ class WorkflowUsageProvenanceTest {
             }
             val attemptList = rootJson["attempts"]!!.jsonArray
             val oldAttempt = attemptList.single().jsonObject
-            Files.writeString(stateFile, JsonObject(rootJson + ("attempts" to JsonArray(listOf(JsonObject(oldAttempt + ("usage" to legacyUsage)))))).toString())
-            WorkflowAttemptStore.open(root).use { reopened ->
-                val usage = (reopened.inspect(job) as WorkflowJobInspection.Available).snapshot.latestRun!!.usage!!
-                assertEquals(9uL, usage.inputTokens)
-                assertNull(usage.localMeasurement)
-                assertNull(usage.toolCalls); assertNull(usage.wallClockMs)
-                val api = webRun((reopened.inspect(job) as WorkflowJobInspection.Available).snapshot.latestRun!!)["usage"]!!.jsonObject
-                assertEquals(JsonNull, api["toolCalls"]); assertEquals(JsonNull, api["wallClockMs"])
-                assertFalse("localMeasurement" in api)
+            fun seed(attempt: JsonObject) {
+                Files.writeString(stateFile, JsonObject(rootJson + ("attempts" to JsonArray(listOf(attempt)))).toString())
             }
+            val zeroUsage = JsonObject(legacyUsage + ("toolCalls" to JsonPrimitive("0")))
+            val selection = WorkflowLaunchSelection("workflow-reconstruct-evidence", "evidence-only").encode()
+            for ((identity, expected) in listOf(
+                emptyMap<String, JsonElement>() to JsonPrimitive("0"),
+                mapOf("harnessCapabilityId" to JsonPrimitive("evidence-only")) to JsonNull,
+                mapOf("launchSelection" to selection) to JsonNull,
+            )) {
+                seed(JsonObject(oldAttempt + identity + ("usage" to zeroUsage)))
+                val original = Files.readString(stateFile)
+                WorkflowAttemptStore.open(root).use { reopened ->
+                    val attempt = (reopened.inspect(job) as WorkflowJobInspection.Available).snapshot.latestRun!!
+                    assertEquals(0uL, attempt.usage!!.toolCalls)
+                    assertNull(attempt.usage!!.localMeasurement)
+                    val api = webRun(attempt)["usage"]!!.jsonObject
+                    assertEquals(expected, api["toolCalls"])
+                    assertEquals(JsonNull, api["wallClockMs"])
+                    assertFalse("localMeasurement" in api)
+                }
+                assertEquals(original, Files.readString(stateFile))
+            }
+
+            // Older stores accepted expanded years. Keep the receipt readable and intact even
+            // after an unrelated store mutation, and withhold the unsupported public timestamp.
+            val expanded = WorkflowLocalMeasurement(Instant.parse("+10000-01-01T00:00:00Z"), listOf("toolCalls"))
+            assertFailsWith<IllegalArgumentException> {
+                WorkflowTransition.Finish(WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                    usage = WorkflowUsage(toolCalls = 0u, localMeasurement = expanded))
+            }
+            val historicUsage = JsonObject(zeroUsage + ("localMeasurement" to localMeasurementJson(expanded)))
+            seed(JsonObject(oldAttempt + ("usage" to historicUsage)))
+            WorkflowAttemptStore.open(root).use { reopened ->
+                val attempt = (reopened.inspect(job) as WorkflowJobInspection.Available).snapshot.latestRun!!
+                assertEquals(expanded, attempt.usage!!.localMeasurement)
+                val api = webRun(attempt)["usage"]!!.jsonObject
+                assertEquals(JsonPrimitive("0"), api["toolCalls"])
+                assertFalse("localMeasurement" in api)
+                reopened.setProgressRetentionPinned(job, attempt.runId, attempt.version, true)
+            }
+            val rewritten = Json.parseToJsonElement(Files.readString(stateFile)).jsonObject
+            assertEquals(historicUsage, rewritten["attempts"]!!.jsonArray.single().jsonObject["usage"])
         } finally { root.toFile().deleteRecursively() }
     }
 }
