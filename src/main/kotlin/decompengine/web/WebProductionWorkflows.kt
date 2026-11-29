@@ -15,8 +15,9 @@ import decompengine.jobs.WorkflowTerminalReason
 import decompengine.oracle.core.OracleJson
 import decompengine.oracle.core.StrictJsonLimits
 import decompengine.project.ArchivalReconstructionService
-import decompengine.project.GeneratedCValidationProfile
 import decompengine.project.GhidraHeadlessProgramModelAnalyzer
+import decompengine.project.ReconstructionAdapters
+import decompengine.project.ReconstructionProfiles
 import decompengine.repair.RepairIndexProfile
 import decompengine.repair.installedRepairSourceRevisionSha256
 import decompengine.repair.ModuleRevisionStatus
@@ -51,8 +52,12 @@ internal data class WebRepairResult(val status: RepairRunStatus, val publication
  * entry points the `explore`, `reconstruct` and `repair` commands use.
  */
 internal interface WebWorkflowEngines {
-    /** Source selection used by the generated-c-make repair runtime below. */
-    val repairIndexProfile: RepairIndexProfile get() = GeneratedCValidationProfile.registeredMake.indexProfile
+    /** One registered profile selects both the pre-launch source index and the repair runtime. */
+    val repairIndexProfile: RepairIndexProfile
+        get() {
+            val profile = ReconstructionProfiles.default
+            return ReconstructionAdapters.resolve(profile).repairIndexProfile(profile)
+        }
 
     /** [activity] is called after each completed exploration sample. */
     fun explore(binary: Path, reportsDirectory: Path, activity: () -> Unit)
