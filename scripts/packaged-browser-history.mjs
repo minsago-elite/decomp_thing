@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { qualifyArtifactHistory } from './packaged-browser-artifact-history.mjs';
 import { promises as fs } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -98,7 +99,7 @@ export async function seedHistory(root, { includeAccepted = false } = {}) {
   return { jobId, directory, retained, count: attempts.length, reportPath, exploration, progressPath, progress, acceptedRevision, acceptedSources };
 }
 
-export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready, browserOrigin }) {
+export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready, waitFor, browserOrigin }) {
   const tab = await makeTarget();
   const path = `/nested/jobs/${fixture.jobId}/runs`;
   const { runId, revisionId, sourceSha256 } = fixture.acceptedRevision;
@@ -115,6 +116,9 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   assert.equal(await evaluate(tab, `(${acceptedEvidence}).getAttribute('href')`), evidencePath);
   assert.equal(await evaluate(tab, `[...${acceptedWork}.querySelectorAll('a')].find(a => a.textContent === 'Latest attempt evidence and reports').getAttribute('href')`),
     `${path}/run_fixture_54/evidence`);
+  const artifactCatalog = await qualifyArtifactHistory({ fixture, tab, cdp, evaluate, ready, waitFor, browserOrigin });
+  await cdp.call('Page.navigate', { url: browserOrigin + `/nested/jobs/${fixture.jobId}` }, tab.sessionId);
+  await ready(tab, `!!(${acceptedEvidence})`, 'return to overview for accepted evidence');
   await evaluate(tab, `(${acceptedEvidence}).click()`);
   await ready(tab, `location.pathname === '${evidencePath}' && document.querySelector('h1')?.textContent === 'Attempt evidence' && !!(${revisionSourceLink})`,
     'accepted attempt evidence with its source link');
@@ -510,7 +514,7 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   });
   for (const name of ['input.elf', 'job.json']) assert.deepEqual(await fs.readFile(join(fixture.directory, name)), Buffer.from(fixture.retained[name]));
   assert.deepEqual(tab.exceptions, []);
-  return { activityUi: { emptyCutoverSnapshotAndSseResume: true, emptyCutoverFixtureRestored: true, expiredCursorShowsGap: true, explicitGapRecovery: true, appendedObservationViaSseWithoutPolling: true, appendedFixtureRestored: true, pausedReceiptAgeAdvances: true, receiptAgeIsNotSourceAge: true, exactObservedUsage: true, explicitUsageUnitsAndProvenance: true, durationWithoutRounding: true, missingPricingBasis: true, backgroundSuspendsReads: true, offlineSuspendsReads: true, recoveryReconcilesSnapshot: true, recoveryPreservesRows: true, lastReceivedTime: true, categoryAndTaskFilters: true, filtersPreserveCursor: true, exactAttemptLinks: true, correlationReferences: true, narrowViewport: 320, firstPage: 200, continuationPage: 5, keyboardStart: true, focusPreserved: true, pauseStopsPolling: true, resumeWithoutDuplicates: true, navigationStopsPolling: true, privateTextWithheld: true, politeStatusOnly: true }, progressPolling: true, nativeEventSourceMatchesPolling: true, targetPollingQuery: true, cursorAliasPreservesPage: true, privateProseAbsentFromResponses: true, privatePathsAbsentFromResponses: true, presentationOmissionsCounted: true, progressBytesRestoredAfterControlledAppend: true, fixtureAttempts: 55, firstPage: 50, secondPage: 5, exactOrder: true, cursorReload: true, historyPageAndAttemptViewBackForward: true,
+  return { artifactCatalog, activityUi: { emptyCutoverSnapshotAndSseResume: true, emptyCutoverFixtureRestored: true, expiredCursorShowsGap: true, explicitGapRecovery: true, appendedObservationViaSseWithoutPolling: true, appendedFixtureRestored: true, pausedReceiptAgeAdvances: true, receiptAgeIsNotSourceAge: true, exactObservedUsage: true, explicitUsageUnitsAndProvenance: true, durationWithoutRounding: true, missingPricingBasis: true, backgroundSuspendsReads: true, offlineSuspendsReads: true, recoveryReconcilesSnapshot: true, recoveryPreservesRows: true, lastReceivedTime: true, categoryAndTaskFilters: true, filtersPreserveCursor: true, exactAttemptLinks: true, correlationReferences: true, narrowViewport: 320, firstPage: 200, continuationPage: 5, keyboardStart: true, focusPreserved: true, pauseStopsPolling: true, resumeWithoutDuplicates: true, navigationStopsPolling: true, privateTextWithheld: true, politeStatusOnly: true }, progressPolling: true, nativeEventSourceMatchesPolling: true, targetPollingQuery: true, cursorAliasPreservesPage: true, privateProseAbsentFromResponses: true, privatePathsAbsentFromResponses: true, presentationOmissionsCounted: true, progressBytesRestoredAfterControlledAppend: true, fixtureAttempts: 55, firstPage: 50, secondPage: 5, exactOrder: true, cursorReload: true, historyPageAndAttemptViewBackForward: true,
     acceptedEvidenceToSources: { jobId: fixture.jobId, runId, revisionId, sourceSha256, sourcesEndpoint, populatedDirectory: true },
     earlierAttemptReload: true, previousInterruptedAttempt: true, exactUnsignedUsage: true,
     unacceptedCandidate: true, explorationSummary: true, explorationChart: { accessibleName: true, reportAndRunIdentityDescribed: true,

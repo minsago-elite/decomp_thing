@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict';
+import { promises as fs } from 'node:fs';
+
+/** Exercise the job catalog through its packaged routes and the history fixture's retained files. */
+export async function qualifyArtifactHistory({ fixture, tab, cdp, evaluate, ready, waitFor, browserOrigin }) {
+  const job = `/nested/jobs/${fixture.jobId}`;
+  const catalog = job + '/artifacts';
+  const api = catalog.replace('/nested/', '/nested/api/v1/');
+  const { runId, revisionId } = fixture.acceptedRevision;
+  const listSelector = 'ul[aria-labelledby="artifact-list-title"]';
+  const rows = listSelector + ' > li';
+  const selected = 'section[aria-labelledby="selected-artifact-title"]';
+  const reads = [];
+  cdp.on('Network.responseReceived', ({ response }) => {
+    const url = new URL(response.url);
+    if (url.origin === browserOrigin && (url.pathname === api || url.pathname.startsWith(api + '/'))) {
+      reads.push([url.pathname + url.search, response.status]);
+    }
+  }, tab.sessionId);
+
+  // Check each transition's own responses, including the absence of a list re-read on inspect.
+  async function transition(action, search, visible, expectedReads, label) {
+    const before = reads.length;
+    await action();
+    await waitFor(() => reads.length >= before + expectedReads.length, label + ' HTTP response');
+    await ready(tab, `location.pathname === ${JSON.stringify(catalog)} && location.search === ${JSON.stringify(search)}
+      && (${visible})`, label);
+    assert.deepEqual(reads.slice(before).sort(), expectedReads.sort(), label);
+  }
+  const link = name => `[...document.querySelectorAll('a')].find(a => a.textContent.trim() === ${JSON.stringify(name)})`;
+  const click = name => () => evaluate(tab, link(name) + '.click()');
+  const reload = () => cdp.call('Page.reload', {}, tab.sessionId);
+  const list = (count) => `document.querySelector(${JSON.stringify(listSelector)}) !== null &&
+    document.querySelectorAll(${JSON.stringify(rows)}).length === ${count}`;
+  const first = api + '?limit=50';
+  await transition(click('Browse retained artifacts'), '', list(4), [[first, 200]], 'job catalog from overview');
+  const names = await evaluate(tab, `[...document.querySelectorAll('${rows} h3')].map(h => h.textContent)`);
+  assert.deepEqual(names, ['Source manifest', 'Build contract', 'Exploration report', 'Progress journal']);
+  assert.equal(await evaluate(tab, `document.querySelectorAll('${rows} .artifact-inventory-checked').length`), 2);
+  assert.equal(await evaluate(tab, `document.querySelectorAll('${rows} .artifact-unverified').length`), 2);
+
+  const inspect = 'Inspect exploration.json from attempt run_fixture_3';
+  const id = new URL(await evaluate(tab, link(inspect) + '.href')).searchParams.get('artifact');
+  assert.ok(id);
+  const selection = 'artifact=' + id;
+  const detail = api + '/' + id;
+  const shown = `document.querySelector('${selected} h3')?.textContent === 'Exploration report'`;
+  await transition(click(inspect), '?' + selection, shown, [[detail, 200]], 'inspect listed report');
+  const next = new URL(await evaluate(tab, link('Next artifact page') + '.href')).searchParams.get('cursor');
+  assert.ok(next);
+  const second = first + '&cursor=' + next;
+  const secondSearch = '?cursor=' + next + '&' + selection;
+  await transition(click('Next artifact page'), secondSearch, list(0) + ' && ' + shown, [[second, 200]], 'page with selected report');
+  await transition(() => evaluate(tab, 'history.back()'), '?' + selection, list(4) + ' && ' + shown, [[first, 200]], 'Back to first artifact page');
+  await transition(() => evaluate(tab, 'history.forward()'), secondSearch, list(0) + ' && ' + shown, [[second, 200]], 'Forward to saved cursor');
+  await transition(reload, secondSearch, list(0) + ' && ' + shown, [[second, 200], [detail, 200]], 'reload saved cursor and selection');
+  await transition(click('First artifact page'), '?' + selection, list(4), [[first, 200]], 'first page link');
+
+  const runSearch = '?run=' + runId;
+  const runPage = api + '?runId=' + runId;
+  await transition(click('Show only artifacts of attempt ' + runId), runSearch + '&' + selection,
+    list(2) + ` && document.querySelector('${selected} [role="note"]')?.textContent.includes('run_fixture_3')`,
+    [[runPage + '&limit=50', 200]], 'attempt filter with out-of-scope selection');
+  const revisionSearch = runSearch + '&revision=' + revisionId + '&' + selection;
+  const revisionPage = runPage + '&revisionId=' + revisionId + '&limit=50';
+  await transition(click('Show only files bound to revision ' + revisionId), revisionSearch, list(2),
+    [[revisionPage, 200]], 'revision filter');
+  assert.deepEqual(await evaluate(tab, `[...document.querySelectorAll('${rows} h3')].map(h => h.textContent)`),
+    ['Source manifest', 'Build contract']);
+
+  // Keep the saved identity in the URL while the same report has new bytes on disk.
+  try {
+    await fs.writeFile(fixture.reportPath, fixture.exploration + '\n');
+    await transition(reload, revisionSearch,
+      list(2) + ` && document.querySelector('${selected} [role="alert"]')?.textContent.includes(${JSON.stringify('The bytes of artifact ' + id + ' changed')})
+        && !document.querySelector('${selected} a[download]')`,
+      [[revisionPage, 200], [detail, 409]], 'stale identity after reload');
+  } finally {
+    await fs.writeFile(fixture.reportPath, fixture.exploration);
+  }
+  await transition(reload, revisionSearch, list(2) + ' && ' + shown,
+    [[revisionPage, 200], [detail, 200]], 'restored bytes match saved identity');
+  return { firstPageEntries: names, nextPageEntries: 0, cursorBackForwardReload: true,
+    runFilter: runId, revisionFilter: revisionId, inspectedReport: 'exploration.json', changedDetailStatus: 409 };
+}
