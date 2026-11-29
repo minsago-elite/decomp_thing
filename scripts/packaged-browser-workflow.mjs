@@ -277,7 +277,9 @@ const sourceBrowse = 'Browse recorded source inputs';
 async function verifyAndDownloadArchive(context, target, jobId, runId, expectedSha256) {
   const { cdp, evaluate, ready, waitFor } = context;
   const button = name => `[...document.querySelectorAll('.source-archive button')].find(button => button.textContent === ${JSON.stringify(name)})`;
-  await ready(target, `!!${button('Show source archive status')}`, 'source archive status control');
+  // The directory and archive status share a server-side source read lease.
+  await ready(target, `!!document.querySelector('ul[aria-label="Recorded source inputs"] a') &&
+    !!${button('Show source archive status')}`, 'source directory and archive status control');
   await evaluate(target, `${button('Show source archive status')}.click()`);
   await ready(target, `!!${button('Verify archive integrity')}`, 'source archive verification control');
   await evaluate(target, `${button('Verify archive integrity')}.click()`);
