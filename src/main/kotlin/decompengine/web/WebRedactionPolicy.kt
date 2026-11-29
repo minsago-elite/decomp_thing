@@ -42,6 +42,8 @@ internal class WebRedactionPolicy private constructor(
     private val privateRoots: List<Regex>,
     private val diagnosticRedactor: ProgressRedactor?,
 ) {
+    private val credentialBytes = literals.map { it.toByteArray(Charsets.UTF_8) }
+
     /** Replace every redactable span; stable when applied twice. */
     fun text(value: String): String = text(value, paths = true)
 
@@ -84,15 +86,14 @@ internal class WebRedactionPolicy private constructor(
         if (hex.isEmpty()) return false
         val bytes = ByteArray((hex.length + 1) / 3) { index -> hex.substring(index * 3, index * 3 + 2).toInt(16).toByte() }
         // ISO-8859-1 keeps every byte, so ASCII spans survive around malformed UTF-8; the UTF-8 reading finds
-        // non-ASCII literals. An incomplete final character decodes to U+FFFD and is not part of any literal.
-        val readings = listOf(String(bytes, Charsets.ISO_8859_1), String(bytes, Charsets.UTF_8).trimEnd('\uFFFD')).distinct()
-        return readings.any { decoded ->
-            leaks(decoded) || (truncated && literals.any { literal ->
-                // Cutting the stream at the preview boundary must not publish the head of a credential.
-                (minOf(literal.length - 1, decoded.length) downTo MINIMUM_CUT_LITERAL_CHARACTERS).any { length ->
-                    decoded.regionMatches(decoded.length - length, literal, 0, length)
-                }
-            })
+        // non-ASCII literals. Compare truncated prefixes in bytes, including a partial UTF-8 character.
+        if (leaks(String(bytes, Charsets.ISO_8859_1)) || leaks(String(bytes, Charsets.UTF_8))) return true
+        return truncated && credentialBytes.any { credential ->
+            val maximumOverlap = minOf(credential.size - 1, bytes.size)
+            (maximumOverlap downTo MINIMUM_CUT_LITERAL_BYTES).any { length ->
+                val start = bytes.size - length
+                bytes[start] == credential[0] && (1 until length).all { bytes[start + it] == credential[it] }
+            }
         }
     }
 
@@ -392,7 +393,7 @@ internal class WebRedactionPolicy private constructor(
         private const val MAXIMUM_BYTE_PREVIEW_HEX = 128 * 3 - 1
         private val BYTE_PREVIEW_HEX = Regex("(?:[0-9a-f]{2}(?:[ \\n][0-9a-f]{2})*)?")
         /** Shorter overlaps at a truncated boundary are indistinguishable from ordinary output. */
-        private const val MINIMUM_CUT_LITERAL_CHARACTERS = 4
+        private const val MINIMUM_CUT_LITERAL_BYTES = 4
         // Conservative common bounds when a name is shared by several public DTOs.
         private val PUBLIC_TEXT_BOUNDS = mapOf("displayFilename" to 255, "filename" to 255,
             "displayName" to 255, "message" to 500, "javaVersion" to 64, "gitVersion" to 64)

@@ -313,6 +313,17 @@ class WebRedactionPolicyTest {
         assertEquals(bytePreview(unrelated, total = 4096), policy.json(bytePreview(unrelated, total = 4096)))
     }
 
+    @Test fun `truncated credential overlap is measured in bytes even inside a UTF-8 character`() {
+        val secret = "日本語-canary-for-validation"
+        val active = WebRedactionPolicy.create(mapOf("DECOMP_TEST_TOKEN" to secret), emptyList(), emptyList())
+        for (count in listOf(3, 4, 6)) {
+            val bytes = ByteArray(128 - count) { 65 } + secret.toByteArray().copyOf(count)
+            val preview = bytePreview(bytes, total = 4096, text = null)
+            if (count < 4) assertSame(preview, active.json(preview))
+            else assertWithheld(preview, active.json(preview))
+        }
+    }
+
     @Test fun `objects shaped like a byte preview cannot smuggle a value past the policy`() {
         val clean = bytePreview("ok".toByteArray())
         fun with(vararg fields: Pair<String, JsonElement>) = JsonObject(clean + fields)
