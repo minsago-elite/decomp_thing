@@ -1568,6 +1568,10 @@
       "valid": true
     },
     {
+      "file": "fixtures/events-observation-mixed-task-identity.json",
+      "valid": true
+    },
+    {
       "file": "fixtures/event-observation-session-only.json",
       "valid": true
     },

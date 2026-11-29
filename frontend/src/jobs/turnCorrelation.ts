@@ -114,7 +114,7 @@ function sameRevisions(left: Revisions | undefined, right: Revisions | undefined
 function turnKey(event: WebEvent): string | undefined {
   if (event.type !== 'workflow.observation') return undefined;
   const { turnId, taskIdSha256 } = event.payload.fields;
-  return turnId ? `${event.payload.writerId}\n${turnId}\n${taskIdSha256 ?? ''}` : undefined;
+  return turnId && taskIdSha256 ? `${event.payload.writerId}\n${turnId}\n${taskIdSha256}` : undefined;
 }
 
 /** Journal order; the client delivers ascending pages, and this guard keeps the result order-independent. */
@@ -228,13 +228,17 @@ export function turnCorrelation(event: WebEvent, completions: TurnCompletions): 
     if (session.state === 'not-recorded' && revision.state === 'not-recorded') return null;
     return { session, revision, revisionScope: event.type === 'evidence.available' ? 'evidence' : 'revision' };
   }
-  const key = turnKey(event);
-  if (event.type !== 'workflow.observation' || !key) return null;
+  if (event.type !== 'workflow.observation') return null;
   const fields = event.payload.fields;
+  const ownSession = digest(fields.sessionIdSha256);
+  const separate = digest(fields.revisionIdSha256) !== undefined;
+  const key = turnKey(event);
+  if (!key) {
+    if (!ownSession) return null;
+    return { session: { state: 'recorded' }, revision: { state: 'not-recorded', separateRevision: separate }, revisionScope: 'repair' };
+  }
   const turn = completions.get(key);
   const own = revisions(fields);
-  const separate = digest(fields.revisionIdSha256) !== undefined;
-  const ownSession = digest(fields.sessionIdSha256);
   if (event.payload.observationKind === 'agent_finished') {
     return {
       session: completionSession(ownSession, turn, fields.sessionCorrelationMismatch === true),

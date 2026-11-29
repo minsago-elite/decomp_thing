@@ -205,6 +205,8 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   assert.equal(polling.first.items[0].payload.fields.inputTokens, '18446744073709551615');
   assert.equal(polling.first.items[0].runId, 'run_fixture_3');
   assert.equal(polling.first.items[0].payload.writerId, 'writer_fixture_progress');
+  assert.equal(polling.first.items[0].payload.fields.sessionIdSha256, 'a'.repeat(64));
+  assert.equal(polling.first.items[0].payload.fields.turnId, undefined);
   // The raw taskId is a private label (#472): every fixture event withholds it besides its own private fields.
   for (const event of [...polling.first.items, ...polling.second.items]) {
     assert.equal(event.payload.fields.taskId, undefined);
@@ -239,6 +241,8 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   await cdp.call('Input.dispatchKeyEvent', { type: 'keyDown', text: '\r', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, tab.sessionId);
   await cdp.call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, tab.sessionId);
   await ready(tab, `(${activityRows}).length === 200`, 'bounded activity first page');
+  const firstSession = await evaluate(tab, `document.querySelector('ol[aria-label="Activity observations"] li [data-correlation="session"]')?.textContent`);
+  assert.equal(firstSession, 'Session: Recorded.', 'A standalone session digest cannot establish a turn match');
   assert.deepEqual(await evaluate(tab, activityRows), Array.from({ length: 200 }, (_, index) => `Sequence ${index}`));
   assert.equal(await evaluate(tab, 'document.activeElement.textContent'), 'Continue activity on next page');
   assert.equal(await evaluate(tab, `document.body.innerText.includes('Synthetic private content')`), false);

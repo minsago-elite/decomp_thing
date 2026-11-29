@@ -579,8 +579,8 @@ def check_observation_correlation(event: dict) -> None:
     # A legacy session digest can stand alone. Comparisons and revision evidence identify a turn.
     requires_turn = any(key in fields for key in (
         "baselineRevisionIdSha256", "sessionCorrelationMismatch", "revisionCorrelationUnverified"))
-    if requires_turn and "turnId" not in fields:
-        raise ValueError("comparisons and revision evidence require turn identity")
+    if requires_turn and ("turnId" not in fields or "taskIdSha256" not in fields):
+        raise ValueError("comparisons and revision evidence require task and turn identity")
 
 
 def check_page_correlation(items: list) -> None:
@@ -594,16 +594,17 @@ def check_page_correlation(items: list) -> None:
         payload = event["payload"]
         if event["type"] == "workflow.observation" and payload["observationKind"] == "agent_finished":
             fields = payload["fields"]
-            if "turnId" in fields:
+            if "turnId" in fields and "taskIdSha256" in fields:
                 completions.setdefault((payload["writerId"], fields["turnId"]), []).append(fields)
     for event in items:
         payload = event["payload"]
         if event["type"] != "workflow.observation" or payload["observationKind"] == "agent_finished":
             continue
         fields = payload["fields"]
-        for completion in completions.get((payload["writerId"], fields.get("turnId")), []):
-            if "taskIdSha256" in fields and "taskIdSha256" in completion \
-                    and fields["taskIdSha256"] != completion["taskIdSha256"]:
+        if "turnId" not in fields or "taskIdSha256" not in fields:
+            continue
+        for completion in completions.get((payload["writerId"], fields["turnId"]), []):
+            if fields["taskIdSha256"] != completion["taskIdSha256"]:
                 raise ValueError("a turn's rows must name one task")
             if "sessionIdSha256" in fields and fields["sessionIdSha256"] != completion.get("sessionIdSha256"):
                 if completion.get("sessionCorrelationMismatch") is not True:

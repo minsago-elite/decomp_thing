@@ -247,7 +247,7 @@ function checkObservationCorrelation(event: WebEventDocument): void {
   // A legacy session digest can stand alone. Comparing a session or reporting revision evidence identifies a turn.
   const requiresTurn = fields.baselineRevisionIdSha256 !== undefined || fields.sessionCorrelationMismatch !== undefined
     || fields.revisionCorrelationUnverified !== undefined;
-  requireValue(!requiresTurn || fields.turnId !== undefined);
+  requireValue(!requiresTurn || (fields.turnId !== undefined && fields.taskIdSha256 !== undefined));
 }
 
 /** A turn's rows agree with its completion row on the page unless that row surfaces the mismatch. */
@@ -255,7 +255,8 @@ function checkPageCorrelation(items: readonly WebEventDocument[]): void {
   // Every completion of a turn is checked, so a later flagged duplicate cannot hide one that cleared a conflict.
   const completions = new Map<string, ObservationFields[]>();
   for (const event of items) {
-    if (event.type === 'workflow.observation' && event.payload.observationKind === 'agent_finished' && event.payload.fields.turnId) {
+    if (event.type === 'workflow.observation' && event.payload.observationKind === 'agent_finished'
+      && event.payload.fields.turnId && event.payload.fields.taskIdSha256) {
       const key = `${event.payload.writerId}\n${event.payload.fields.turnId}`;
       completions.set(key, [...completions.get(key) ?? [], event.payload.fields]);
     }
@@ -263,11 +264,9 @@ function checkPageCorrelation(items: readonly WebEventDocument[]): void {
   for (const event of items) {
     if (event.type !== 'workflow.observation' || event.payload.observationKind === 'agent_finished') continue;
     const fields = event.payload.fields;
-    for (const completion of fields.turnId ? completions.get(`${event.payload.writerId}\n${fields.turnId}`) ?? [] : []) {
-      // Legacy rows may omit task identity. Compare attribution only when both rows name it.
-      if (fields.taskIdSha256 !== undefined && completion.taskIdSha256 !== undefined) {
-        requireValue(fields.taskIdSha256 === completion.taskIdSha256);
-      }
+    if (!fields.turnId || !fields.taskIdSha256) continue;
+    for (const completion of completions.get(`${event.payload.writerId}\n${fields.turnId}`) ?? []) {
+      requireValue(fields.taskIdSha256 === completion.taskIdSha256);
       if (fields.sessionIdSha256 !== undefined && fields.sessionIdSha256 !== completion.sessionIdSha256) {
         requireValue(completion.sessionCorrelationMismatch === true);
       }

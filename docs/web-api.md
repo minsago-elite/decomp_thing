@@ -2221,7 +2221,9 @@ same records, so a page replayed without its completion row keeps its correlatio
 Each task row shows a **Session** line and a **Repair revisions** line that lead with their status;
 digests stay in the Correlation details disclosure. A row is resolved against a completion row loaded
 in the same view with the same writer, `turnId` and `taskIdSha256` (a turn identifier alone never
-links two tasks). A category filter hides rows but not their completions. States: **Matches the
+links two tasks). A historical row with a session digest and incomplete task or turn identity
+shows **Recorded** for that session. Polling, replay and live display exclude it from turn comparisons.
+A category filter hides rows but not their completions. States: **Matches the
 completion row**, **Recorded; not yet confirmed** (no completion row loaded), **Not recorded: not yet
 known when this row was recorded** (optionally noting that the completion row records it),
 **Recorded at completion**, and a mismatch that names its cause: a second session bound during the
