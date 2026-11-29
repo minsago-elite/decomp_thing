@@ -1496,8 +1496,9 @@ class WebJobService(
 
     /**
      * Read-only start eligibility for each described option on one job, from the guards [requestDurableStart]
-     * applies, in the same order: the first reason is the refusal a start with valid request fields would
-     * receive. It reserves nothing and never probes. [passive] is the last readiness snapshot; a sandbox
+     * applies, in the same order: given the same readiness observation, the first reason is the refusal a start
+     * with valid request fields would receive. A start refreshes readiness itself, so its prerequisite verdict can
+     * differ from [passive], the current cached observation or null. It reserves nothing and never probes; a sandbox
      * check that admission runs at start is reported as checked at start instead. Request-specific checks
      * (job version, key, limits, launch selection and the chosen revision) remain with the command.
      * An uncertain publication refuses this read exactly as it refuses every start: storage must be reopened.
@@ -1508,8 +1509,13 @@ class WebJobService(
         requirePublicationAvailable()
         if (!jobId.matches(Regex("[0-9a-f]{32}"))) throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
         val owner = attempts ?: throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
-        val view = inspectStoredJob(owner, jobId) as? WorkflowJobInspection.Available
-            ?: throw WebJobServiceException("JOB_RECORD_UNAVAILABLE", "The job record is unavailable; inspect its storage diagnostic.")
+        // An unavailable record keeps its sanitized store diagnostic, as the start's replay lookup reports it.
+        val view = when (val inspected = inspectStoredJob(owner, jobId)) {
+            is WorkflowJobInspection.Available -> inspected
+            is WorkflowJobInspection.Unavailable -> publicWebDiagnosticCode(inspected.diagnostic.code).let { code ->
+                throw WebJobServiceException(code, publicWebDiagnosticMessage(code))
+            }
+        }
         val stored = try { owner.admissionFacts(jobId) } catch (failure: WorkflowStoreException) {
             throw WebJobServiceException(failure.code, "The job's start checks are unavailable. Refresh its state before retrying.", failure)
         }

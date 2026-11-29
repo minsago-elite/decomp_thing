@@ -38,12 +38,17 @@ internal data class WebWorkflowPrerequisites(
     /** The secure repair runtime's contained candidate validator; part of no harness readiness. */
     val repairValidator: WebPrerequisite = WebPrerequisite.AVAILABLE,
 ) {
-    /** Static qualification gates precede runtime checks: probing cannot establish process ownership. */
+    /**
+     * Static build qualification gates precede runtime checks: probing or configuration cannot establish process
+     * ownership, contained compilation or a qualified repair validator, so they are named first. Admission, the
+     * capability report and the start-controls read all judge prerequisites through this one ordering.
+     */
     fun unmet(requirements: Set<WebWorkflowRequirement>): WebPrerequisite? = listOf(
         WebWorkflowRequirement.EXPLORATION_HELPER_OWNERSHIP to EXPLORATION_HELPERS_UNQUALIFIED,
-        WebWorkflowRequirement.AGENT_HARNESS to agent, WebWorkflowRequirement.SANDBOX to sandbox,
-        WebWorkflowRequirement.GHIDRA to ghidra, WebWorkflowRequirement.REPAIR_VALIDATOR to repairValidator,
         WebWorkflowRequirement.MODULE_COMPILATION_CONTAINMENT to MODULE_COMPILATION_UNQUALIFIED,
+        WebWorkflowRequirement.REPAIR_VALIDATOR to repairValidator,
+        WebWorkflowRequirement.AGENT_HARNESS to agent, WebWorkflowRequirement.SANDBOX to sandbox,
+        WebWorkflowRequirement.GHIDRA to ghidra,
     ).firstOrNull { (requirement, fact) -> requirement in requirements && !fact.available }?.second
 
     companion object {
@@ -153,12 +158,16 @@ internal class WebHarnessReadinessProjector(
     }
 
     /**
-     * The last passive observation, folded with a current operator inspection, without refreshing it. Reads that
-     * must never start a probe use this; null means nothing has been observed yet. An expired observation is
-     * still the last one: admission refreshes readiness itself.
+     * The cached passive observation while it is within the same TTL as [current], folded with a current operator
+     * inspection, without refreshing it. Reads that must never start a probe use this; null means nothing has been
+     * observed, or the observation expired, so prerequisites are unknown rather than reported from stale facts.
      */
     @Synchronized
-    fun lastObservation(): WebHarnessReadiness? = cached?.let { withObservation(it, nanoTime()) }
+    fun cachedObservation(): WebHarnessReadiness? {
+        val now = nanoTime()
+        val observation = cached ?: return null
+        return if (now - cachedAt < ttlNanos) withObservation(observation, now) else null
+    }
 
     /** Only an explicit operator inspection may run the existing execution-capable helper check. */
     @Synchronized

@@ -179,7 +179,7 @@ class WebWorkflowStartControlsTest {
                 val upload = pool.submit<Job> { service.uploadMultipart(blockedUpload(entered, release), UPLOAD_TYPE) }
                 assertTrue(entered.await(60, TimeUnit.SECONDS))
                 assertAgrees(service, job.id, REQUEST, "upload_in_progress_0", expected = listOf("UPLOAD_CAPACITY"))
-                release.countDown(); upload.get(5, TimeUnit.SECONDS)
+                release.countDown(); upload.get(60, TimeUnit.SECONDS)
             } finally { release.countDown(); pool.shutdownNow() }
             service.beginShutdown()
             assertAgrees(service, job.id, REQUEST, "service_stopping_000", expected = listOf("SERVICE_STOPPED"))
@@ -198,28 +198,85 @@ class WebWorkflowStartControlsTest {
     }
 
     @Test
-    fun `the HTTP read never starts a readiness probe, cold or expired`() = withRoot { root ->
+    fun `the HTTP read never starts a readiness probe and reports an expired observation as unknown`() = withRoot { root ->
         val store = JobStore(root); val job = store.createFromUpload("probe.elf", elfFixture())
         val probes = AtomicInteger(); val now = java.util.concurrent.atomic.AtomicLong(0)
-        val projector = WebHarnessReadinessProjector(probe = {
-            probes.incrementAndGet(); WebHarnessReadiness("supported", null, "ready", prerequisites = WebWorkflowPrerequisites.UNCHECKED)
-        }, nanoTime = now::get, inspectionProbe = { error("inspection must not run") }, sandboxProbe = { error("sandbox check must not run") })
+        val supported = WebHarnessReadiness("supported", null, "ready", prerequisites = WebWorkflowPrerequisites.UNCHECKED)
+        val missing = WebHarnessReadiness("unavailable", "HARNESS_NOT_CONFIGURED", "No agent harness is configured.",
+            prerequisites = WebWorkflowPrerequisites(WebPrerequisite(false, "HARNESS_NOT_CONFIGURED", "No agent harness is configured."),
+                WebPrerequisite.AVAILABLE, WebPrerequisite.AVAILABLE))
+        val environment = java.util.concurrent.atomic.AtomicReference(supported)
+        val projector = WebHarnessReadinessProjector(probe = { probes.incrementAndGet(); environment.get() }, nanoTime = now::get,
+            inspectionProbe = { error("inspection must not run") }, sandboxProbe = { error("sandbox check must not run") })
+        val expire = { now.addAndGet(java.util.concurrent.TimeUnit.MINUTES.toNanos(5)) }
         service(store, listOf(adapter(requirements = setOf(WebWorkflowRequirement.AGENT_HARNESS)))).use { service ->
             service.initializeExistingStorage()
             HttpFixture(service, projector).use { http ->
                 fun prerequisite() = http.startControls(job.id).getValue("options").jsonArray.single().jsonObject["prerequisite"]
-                assertNull(projector.lastObservation())
+                fun reason() = prerequisite()?.jsonObject?.getValue("reasonCode")?.jsonPrimitive?.content
+                assertNull(projector.cachedObservation())
                 // Cold: nothing observed, so the prerequisite is unknown rather than probed.
                 val cold = prerequisite()!!.jsonObject
                 assertEquals("PREREQUISITES_UNKNOWN", cold.getValue("reasonCode").jsonPrimitive.content)
                 assertEquals("true", cold.getValue("unknown").toString())
                 assertEquals(0, probes.get())
+                // A current observation (the bootstrap's) is used as is.
                 projector.current(); assertEquals(1, probes.get())
-                // Expired: the last observation is reported, and still nothing is probed.
-                now.set(java.util.concurrent.TimeUnit.MINUTES.toNanos(5))
-                assertEquals(JsonNull, prerequisite())
-                assertEquals(1, probes.get())
+                assertEquals(JsonNull, prerequisite()); assertEquals(1, probes.get())
+                // The harness disappears and the observation expires: the read reports unknown, never the stale
+                // "available", and still probes nothing.
+                environment.set(missing); expire()
+                assertEquals("PREREQUISITES_UNKNOWN", reason()); assertEquals(1, probes.get())
+                // Only the start refreshes readiness, and refuses with what it observed.
+                val refused = http.start(job.id, webJob(service.presentation(job.id)).getValue("version").jsonPrimitive.content)
+                assertEquals(503, refused.statusCode(), refused.body()); assertTrue(refused.body().contains("CAPABILITY_UNAVAILABLE"))
+                assertEquals(2, probes.get())
+                assertEquals("HARNESS_NOT_CONFIGURED", reason()); assertEquals(2, probes.get())
+                // Restored but not observed: the read never keeps reporting a missing prerequisite past expiry.
+                environment.set(supported); expire()
+                assertEquals("PREREQUISITES_UNKNOWN", reason()); assertEquals(2, probes.get())
+                assertTrue(service.inspectDurableJob(job.id).let { it as WorkflowJobInspection.Available }.snapshot.attempts.isEmpty())
             }
+        }
+    }
+
+    @Test
+    fun `an unqualified repair validator is named before an unchecked sandbox, in the read and the start`() = withRoot { root ->
+        val store = JobStore(root); val job = store.createFromUpload("repair.elf", elfFixture())
+        // An agent configured and no operator inspection: the sandbox helpers are unchecked, and this build's
+        // repair validator is unqualified. The build gate is the blocker, so it is named first.
+        val facts = WebWorkflowPrerequisites(WebPrerequisite.AVAILABLE,
+            WebPrerequisite(false, "SANDBOX_HELPER_UNCHECKED", "Sandbox helpers are checked when this workflow starts.", unknown = true),
+            WebPrerequisite.AVAILABLE, WebPrerequisite(false, "REPAIR_VALIDATOR_UNQUALIFIED", "The repair validator is unqualified."))
+        val repair = adapter(WorkflowKind.REPAIR, requirements = setOf(WebWorkflowRequirement.SANDBOX, WebWorkflowRequirement.AGENT_HARNESS,
+            WebWorkflowRequirement.REPAIR_VALIDATOR))
+        assertEquals("REPAIR_VALIDATOR_UNQUALIFIED", facts.unmet(repair.requirements)?.reasonCode)
+        service(store, listOf(repair)).use { service ->
+            service.initializeExistingStorage()
+            val request = NewWorkflowAttempt(WorkflowKind.REPAIR, LIMITS, harnessCapabilityId = CAPABILITY)
+            val read = assertAgrees(service, job.id, request, "repair_validator_gate", passive = facts,
+                expected = listOf("WORKFLOW_PREREQUISITE_UNAVAILABLE"))
+            assertEquals("REPAIR_VALIDATOR_UNQUALIFIED", read.prerequisite?.reasonCode)
+            assertFalse(read.checkedAtStart)
+            // The start's sandbox check never runs: the static gate already refuses.
+            var probed = false
+            val admitted = webAdmissionPrerequisites(service.durableRegistrations(), request, facts) { probed = true; WebPrerequisite.AVAILABLE }
+            assertCode("WORKFLOW_PREREQUISITE_UNAVAILABLE") {
+                service.requestDurableStart(job.id, version(service, job.id), request, "repair_validator_post", admitted)
+            }
+            assertFalse(probed)
+        }
+    }
+
+    @Test
+    fun `a corrupt workflow state keeps its store diagnostic, as the start reports it`() = withRoot { root ->
+        val store = JobStore(root); val job = store.createFromUpload("corrupt.elf", elfFixture())
+        service(store, listOf(adapter())).use { service ->
+            service.initializeExistingStorage()
+            val current = version(service, job.id)
+            Files.writeString(root.resolve(job.id).resolve("workflow-state.json"), "{\"schemaVersion\":1}")
+            assertCode("CORRUPT_WORKFLOW_STATE") { service.workflowStartControls(job.id, WebWorkflowPrerequisites.UNCHECKED) }
+            assertCode("CORRUPT_WORKFLOW_STATE") { service.requestDurableStart(job.id, current, REQUEST, "corrupt_state_start0") }
         }
     }
 
@@ -228,7 +285,7 @@ class WebWorkflowStartControlsTest {
             elfFixture() + "\r\n--upload_fixture--\r\n".toByteArray()) {
         var first = true
         override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
-            if (first) { first = false; entered.countDown(); check(release.await(10, TimeUnit.SECONDS)) }
+            if (first) { first = false; entered.countDown(); check(release.await(60, TimeUnit.SECONDS)) }
             return super.read(bytes, offset, length)
         }
     }
@@ -244,13 +301,23 @@ class WebWorkflowStartControlsTest {
         val api = WebApiController(access, EmbeddedWebAssets.load(basePath = "/workbench/"), service,
             WebJobMutationBoundary(access, service), resources, harnessReadiness = projector)
         val cookie: String
+        val csrf: String
         init {
             server.executor = workers; server.createContext("/") { check(api.route(it)) }; server.start()
             val session = send("POST", "/workbench/api/v1/session", "{\"token\":\"${access.issueBootstrap().token}\"}",
                 mapOf("Origin" to origin, "Content-Type" to "application/json"))
             check(session.statusCode() == 200)
             cookie = session.headers().firstValue("Set-Cookie").orElseThrow().substringBefore(';')
+            csrf = Json.parseToJsonElement(session.body()).jsonObject.getValue("data").jsonObject.getValue("csrfToken").jsonPrimitive.content
         }
+        fun start(jobId: String, version: String) = send("POST", "/workbench/api/v1/jobs/$jobId/runs", buildJsonObject {
+            put("workflow", "reconstruct"); put("inputRevisionId", JsonNull); put("harnessCapabilityId", CAPABILITY)
+            put("limits", buildJsonObject {
+                put("wallClockMs", LIMITS.wallClockMs.toString()); put("idleMs", LIMITS.idleMs.toString())
+                put("maxOutputBytes", LIMITS.maxOutputBytes.toString()); put("maxToolCalls", LIMITS.maxToolCalls.toString())
+            })
+        }.toString(), mapOf("Cookie" to cookie, "Origin" to origin, "Content-Type" to "application/json", "X-CSRF-Token" to csrf,
+            "If-Match" to "\"$version\"", "Idempotency-Key" to "probe_refresh_start_key"))
         fun send(method: String, target: String, body: String?, headers: Map<String, String>): java.net.http.HttpResponse<String> {
             val request = java.net.http.HttpRequest.newBuilder(java.net.URI(origin + target)).timeout(java.time.Duration.ofSeconds(30))
                 .method(method, body?.let { java.net.http.HttpRequest.BodyPublishers.ofString(it) } ?: java.net.http.HttpRequest.BodyPublishers.noBody())

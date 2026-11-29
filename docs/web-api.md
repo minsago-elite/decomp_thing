@@ -160,7 +160,7 @@ internal storage optimization and must not merge identity, permissions or histor
 | `POST J/runs` | `202 run`, `Location: R` | `workflowStart` request, explicit option, server-approved limits, input policy and fresh readiness checks, job If-Match; #163/#478 |
 | `POST R/cancel` | `202 run` or `200 run` if already terminal | Closed `workflowCancel` request, idempotent recorded intent, run If-Match; #163 |
 | `POST R/recover` | `202 run`, `Location` of a new attempt | Closed `recover` request; explicit `retry` or capability-gated `resume`; run If-Match and idempotency; #486 |
-| `GET J/start-controls` | `200 workflowStartControls`, no ETag | Read-only per-option start eligibility for this job with closed reasons in admission order; last readiness observation only, never probes; reserves nothing; #503 |
+| `GET J/start-controls` | `200 workflowStartControls`, no ETag | Read-only per-option start eligibility for this job with closed reasons in admission order; cached readiness observation only (expired is unknown), never probes; reserves nothing; #503 |
 | `GET R/controls` | `200 attemptControls`, strong run ETag | Read-only cancel/retry/resume eligibility with closed reasons; reserves nothing; #528/#529 |
 | `GET R/snapshot` | `200 snapshot`, ETag | Run state and consistent event watermark; #174 |
 | `GET R/queue-position` | `200 queuePosition` | Approximate sampled position of one queued attempt; no query, counts only; #530 |
@@ -377,15 +377,17 @@ them (`RECOVERY_REQUIRED` for job-local startup recovery, `SERVICE_STOPPED`,
 `STORE_LIMIT`), the first unmet prerequisite's reason code with its fixed server
 message, whether the sandbox helper check runs at start, and the input revisions
 the start would accept now. It shares the service's and store's admission
-predicates, so the first reason is the refusal a start with valid request fields
-would receive. Reasons are service codes: `POST J/runs` maps some of them to a
+predicates, so for the same readiness observation the first reason is the
+refusal a start with valid request fields would receive; the start refreshes
+readiness itself, so its prerequisite verdict can differ. Reasons are service codes: `POST J/runs` maps some of them to a
 different public error (for example `CAPACITY_UNAVAILABLE` and `UPLOAD_CAPACITY`
 to `429 QUOTA_EXCEEDED`, `WORKFLOW_PREREQUISITE_UNAVAILABLE` to
 `503 CAPABILITY_UNAVAILABLE`). `checkedAtStart` means the start runs the bounded
 sandbox helper check itself, which can still refuse it.
 
-The read uses only the last readiness observation and never starts a probe or
-agent; with no observation yet, prerequisites are unknown. It is not a
+The read uses only a cached readiness observation within the same TTL as the
+bootstrap's and never starts a probe or agent; with no observation, or an
+expired one, prerequisites are reported unknown (`PREREQUISITES_UNKNOWN`). It is not a
 reservation, and job version, key, limits, launch selection and the chosen
 revision are still checked by the command. It has no ETag: its reasons also
 change with other jobs' work, uploads and readiness, which the job version does
