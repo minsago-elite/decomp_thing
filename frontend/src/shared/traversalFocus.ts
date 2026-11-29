@@ -82,3 +82,43 @@ export function useTraversalFocus(root: RefObject<Element>, location: string,
     choose.current(traversal.from, location)?.focus();
   });
 }
+
+/**
+ * Back and Forward between entries of one attempt route restore each entry's scroll position, which can leave the
+ * surviving focused element, such as the route heading, off screen. Once the traversal settles this brings the focused
+ * element back into view with the least scrolling (#495). A pathname traversal keeps the shell's own heading policy.
+ */
+export function useFocusInViewAfterTraversal() {
+  useLayoutEffect(() => {
+    const mountedPath = window.location.pathname;
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    const reveal = () => {
+      const active = document.activeElement;
+      if (!(active instanceof HTMLElement) || active === document.body || !active.isConnected) return;
+      const rect = active.getBoundingClientRect();
+      if (rect.height > 0 && rect.bottom > 0 && rect.top < window.innerHeight) return;
+      active.scrollIntoView?.({ block: 'nearest' });
+    };
+    // Scroll restoration and the restored render both precede these checks.
+    const settle = () => { for (const delay of [0, 150]) { const timer = setTimeout(() => { timers.delete(timer); reveal(); }, delay); timers.add(timer); } };
+    const navigation = (window as { navigation?: EventTarget }).navigation;
+    let navigated = false;
+    const onNavigate = (event: Event) => {
+      const traversal = event as Event & { navigationType?: string; destination?: { url: string } };
+      if (traversal.navigationType !== 'traverse' || !traversal.destination) return;
+      navigated = true;
+      if (new URL(traversal.destination.url).pathname === window.location.pathname) settle();
+    };
+    const onPopstate = () => {
+      if (navigated) { navigated = false; return; }
+      if (window.location.pathname === mountedPath) settle();
+    };
+    navigation?.addEventListener('navigate', onNavigate);
+    window.addEventListener('popstate', onPopstate, true);
+    return () => {
+      navigation?.removeEventListener('navigate', onNavigate);
+      window.removeEventListener('popstate', onPopstate, true);
+      for (const timer of timers) clearTimeout(timer);
+    };
+  }, []);
+}

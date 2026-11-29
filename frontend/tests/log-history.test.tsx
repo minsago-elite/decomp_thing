@@ -307,6 +307,36 @@ it('clears the in-page find when Back restores a saved position, so the saved li
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
+it('brings the surviving focused heading back into view after a same-route Back restores a scrolled entry', async () => {
+  const auth = await session();
+  history.replaceState(null, '', logs);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(showing(801, 1000));
+    const title = screen.getByRole('heading', { level: 1, name: 'Attempt build log' });
+    await waitFor(() => expect(document.activeElement).toBe(title));
+    fireEvent.click(screen.getByRole('button', { name: 'Load earlier lines' }));
+    await waitFor(() => expect(`${location.pathname}${location.search}`).toBe(at(301)));
+    fireEvent.click(await searchFor('needle'));
+    await waitFor(() => expect(`${location.pathname}${location.search}`).toBe(at(42)));
+    // The browser restores the earlier entry scrolled past the heading that keeps focus.
+    let top = -500;
+    const rect = vi.spyOn(title, 'getBoundingClientRect').mockImplementation(() => ({ top, bottom: top + 40, height: 40, left: 0, right: 100, width: 100, x: 0, y: top, toJSON: () => ({}) }));
+    const reveal = vi.fn(); Object.defineProperty(title, 'scrollIntoView', { configurable: true, value: reveal });
+    await traverse('back', at(301));
+    await screen.findByText(showing(291, 790));
+    await waitFor(() => expect(reveal).toHaveBeenCalledWith({ block: 'nearest' }));
+    expect(document.activeElement).toBe(title);
+    // A heading already in view is not scrolled.
+    reveal.mockClear(); top = 10;
+    await traverse('forward', at(42));
+    await screen.findByText(showing(32, 531));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)); });
+    expect(reveal).not.toHaveBeenCalled();
+    rect.mockRestore();
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
 it('parses only the closed log keys and refuses a position with no room in the address', () => {
   expect(logLocation('')).toBeNull();
   expect(logLocation(`?x=${'y'.repeat(4096)}`)).toBeNull();

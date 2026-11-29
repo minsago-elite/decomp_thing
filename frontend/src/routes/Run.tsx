@@ -34,6 +34,7 @@ import { focusSurvivingNotice, restoreSettledFocus, useDepartingFocus } from '..
 import { attemptOutcomeCopy as outcomeCopy, stopOutcomeCopy } from '../copy/attemptOutcome';
 import { QueuePosition, useQueueObservation } from '../jobs/QueuePosition';
 import { jobCopy } from '../copy/job';
+import { useFocusInViewAfterTraversal } from '../shared/traversalFocus';
 
 const launchModeCopy = { tools: copy.launchModeTools, agent: copy.launchModeAgent, 'evidence-only': copy.launchModeEvidenceOnly,
 } satisfies Record<NonNullable<RunData['launchSelection']>['mode'], string>;
@@ -192,6 +193,8 @@ export default function Run({ jobId, runId, basePath, session, view = 'overview'
 }) {
   const state = useSession(session);
   const route = useLocation();
+  // Back and Forward between entries of this attempt view keep the surviving focused element in view (#495).
+  useFocusInViewAfterTraversal();
   const routedNavigation = useMemo<ValidationNavigation | undefined>(() => {
     if (!route.url) return undefined; // The legacy embedding has no router provider.
     const address = new URL(route.url, window.location.origin), pathname = address.pathname;

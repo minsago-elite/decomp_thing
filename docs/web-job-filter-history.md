@@ -101,7 +101,9 @@ survives keeps focus. In Chrome, the router's own popstate listener re-renders t
 check sees popstate. The check therefore captures at the Navigation API traverse event, and gives a surviving control
 that lost focus in that render its focus back. Focus that the reader already moved elsewhere, including by pressing
 on the page, is left alone. The check waits until the
-restored entry's own read settles. In the exploration case list, focus lands on the inspected case, the page control leading back to the
+restored entry's own read settles. Each entry's scroll position is restored by the browser, so after a Back or
+Forward between entries of one attempt route, a surviving focused element that ends up off screen is scrolled back
+into view with the least movement. In the exploration case list, focus lands on the inspected case, the page control leading back to the
 entry just left, the source filter, or Read retained case details once the list closes. In the evidence panel it
 lands on Read exploration evidence. In the build log it lands on the log lines. Between a saved Activity window and
 live activity, which swap the whole panel, it lands on the restored panel's first available control. Read and Refresh controls that a
