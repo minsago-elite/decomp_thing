@@ -448,7 +448,7 @@ class GhidraInvocationReportTest {
                 adapter.withExportBudgets(decompengine.project.GeneratedCMakeReconstructionProfile.descriptor.budgets),
                 adapter.withStreamCloseSubmitterForTests { java.util.concurrent.CompletableFuture.runAsync(it) },
                 adapter.withAnalysisTaskExecutorForTests(java.util.concurrent.ForkJoinPool.commonPool()),
-                adapter.withProcessLifecycleForTests(BoundedAnalysisProcessLaunch()) { it.tree() })
+                adapter.withProcessLifecycleForTests(BoundedAnalysisProcessLaunch()) { decompengine.project.ExportProcessTreePolicy() })
             clones.forEachIndexed { i, clone ->
                 val result = clone.analyzeWithInvocationReceipt(input, root.resolve("work-$i"),
                     AnalysisDeadline.start(TimeUnit.SECONDS.toNanos(10), "clone control"))

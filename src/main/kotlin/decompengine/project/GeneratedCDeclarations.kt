@@ -305,6 +305,8 @@ internal class GeneratedCDeclarationContext(types: List<RecoveredType>) {
         // These typedefs come from the standard headers emitted by sharedInterface; no widths are guessed.
         private val standardIntegerAliases = setOf("size_t", "ptrdiff_t", "wchar_t", "intptr_t", "uintptr_t", "intmax_t", "uintmax_t") +
             listOf(8, 16, 32, 64).flatMap { bits -> listOf("int${bits}_t", "uint${bits}_t", "int_least${bits}_t", "uint_least${bits}_t", "int_fast${bits}_t", "uint_fast${bits}_t") }
+        /** Type names that the <stddef.h> and <stdint.h> emitted by sharedInterface declare. */
+        internal val standardHeaderTypeNames: Set<String> = standardIntegerAliases + "max_align_t"
     }
 }
 
@@ -1757,8 +1759,10 @@ private class COrderInventoryBuilder(val types: List<RecoveredType>, val work: C
             work.step()
             val head = tokens.getOrNull(first)?.takeIf { first < end } ?: return null
             val at = site(owner, start + head.start, scope)
+            // A recovered alias or a standard-header type names a type unless an ordinary identifier shadows it.
             if (head.text !in kinds && head.text !in builtins && head.text !in qualifiers &&
-                (index.exports["name:${head.text}"].orEmpty().none { work.step(); !it.enumerator } || shadowed(head.text, at))) return null
+                (index.exports["name:${head.text}"].orEmpty().none { work.step(); !it.enumerator } &&
+                    head.text !in GeneratedCDeclarationContext.standardHeaderTypeNames || shadowed(head.text, at))) return null
             val text = source.cOrderSlice(head.start, tokens[end - 1].end, work = work)
             val view = aliasParsingSourceView(text, work = work)
             val parsed = try { CDeclarationParser(view.source, work = work).parse(allowAbstract = true, allowSemicolon = false) }

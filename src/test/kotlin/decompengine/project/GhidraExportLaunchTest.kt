@@ -30,6 +30,7 @@ import kotlin.io.path.writeBytes
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
@@ -52,17 +53,18 @@ class GhidraExportLaunchTest {
         val release = CountDownLatch(1)
         val process = AtomicReference<Process>()
         val callbackThread = AtomicReference<Thread>()
-        val lateTree = AtomicReference<ExportProcessTree>()
+        val latePolicy = AtomicReference<ExportProcessTreePolicy>()
+        val latePolicyUsed = AtomicBoolean()
         val observed = AtomicBoolean()
         val adapter = fixture.analyzer { command, work ->
             ProcessBuilder(command).directory(work.toFile()).start().also(process::set)
-        }.withProcessLifecycleForTests(controller) { seed ->
+        }.withProcessLifecycleForTests(controller) { view ->
             callbackThread.set(Thread.currentThread())
             entered.countDown()
             while (release.count > 0) try {
                 release.await()
             } catch (_: InterruptedException) { interrupted.countDown() }
-            seed.tree().also(lateTree::set)
+            ExportProcessTreePolicy(nanoTime = { latePolicyUsed.set(true); System.nanoTime() }).also(latePolicy::set)
         }.withPrePermitObserverForTests { observed.set(true) }
         val caller = ExportCall {
             adapter.analyzeWithDeadline(fixture.input, fixture.work, deadline(if (expire) 1000 else 30000))
@@ -92,7 +94,8 @@ class GhidraExportLaunchTest {
             process.get()?.let(::ensureStopped)
         }
         assertFalse(callbackThread.get().isAlive)
-        assertTrue(lateTree.get() != null && lateTree.get() !== owner.processTree)
+        // A late policy never replaces the fallback owner: nothing ever built a tree from it.
+        assertTrue(latePolicy.get() != null && !latePolicyUsed.get())
         assertTrue(controller.retainedQuarantineOwnerForTests(process.get()) === owner)
         assertTrue(owner.taskSettlements.all { it.get() })
         assertFalse(observed.get())
@@ -110,7 +113,7 @@ class GhidraExportLaunchTest {
             val launched = AtomicReference<Process>()
             val adapter = fixture.analyzer { command, work ->
                 ProcessBuilder(command).directory(work.toFile()).start().also(launched::set)
-            }.withProcessLifecycleForTests(controller) { it.tree() }.withPrePermitObserverForTests {
+            }.withProcessLifecycleForTests(controller) { ExportProcessTreePolicy() }.withPrePermitObserverForTests {
                 entered.countDown()
                 try {
                     while (release.count > 0) try {
@@ -154,9 +157,9 @@ class GhidraExportLaunchTest {
                     entered.countDown()
                     if (scenario == "observer") throw failure
                     CountDownLatch(1).await()
-                }.withProcessLifecycleForTests(controller) { seed ->
+                }.withProcessLifecycleForTests(controller) { view ->
                     if (scenario == "factory") throw failure
-                    seed.tree()
+                    ExportProcessTreePolicy()
                 }
                 val caller = ExportCall {
                     adapter.analyzeWithDeadline(fixture.input, fixture.work, deadline(if (scenario == "deadline") 600 else 5000))
@@ -197,8 +200,8 @@ class GhidraExportLaunchTest {
             commandFactory = { listOf("fixture-owned-export") },
             limits = GhidraProgramModelExportLimits(wallClockTimeout = Duration.ofSeconds(5), terminationGrace = Duration.ZERO),
             processStarter = { _, _ -> launches.incrementAndGet(); process },
-        ).withProcessLifecycleForTests(controller) { seed ->
-            seed.tree(
+        ).withProcessLifecycleForTests(controller) { view ->
+            ExportProcessTreePolicy(
                 nanoTime = clock::get,
                 sleepNanos = { nanos -> clock.addAndGet(nanos) },
                 descendantObservation = { _, retain -> retain(child) },
@@ -385,8 +388,8 @@ class GhidraExportLaunchTest {
                 commandFactory = { listOf("fixture-owned-export") },
                 limits = GhidraProgramModelExportLimits(wallClockTimeout = Duration.ofSeconds(5), terminationGrace = Duration.ZERO),
                 processStarter = { _, _ -> launches.incrementAndGet(); process },
-            ).withProcessLifecycleForTests(controller) { seed ->
-                seed.tree(nanoTime = clock::get,
+            ).withProcessLifecycleForTests(controller) { view ->
+                ExportProcessTreePolicy(nanoTime = clock::get,
                     sleepNanos = { nanos -> clock.addAndGet(nanos) },
                     descendantObservation = { _, retain ->
                         if (!reparented.get()) {
@@ -460,8 +463,8 @@ class GhidraExportLaunchTest {
             commandFactory = { listOf("fixture-owned-export") },
             limits = GhidraProgramModelExportLimits(wallClockTimeout = Duration.ofSeconds(5), terminationGrace = Duration.ZERO),
             processStarter = { _, _ -> process },
-        ).withProcessLifecycleForTests(controller) { seed ->
-            seed.tree(nanoTime = clock::get,
+        ).withProcessLifecycleForTests(controller) { view ->
+            ExportProcessTreePolicy(nanoTime = clock::get,
                 sleepNanos = { nanos ->
                     clock.addAndGet(nanos)
                     if (waits.incrementAndGet() == 1) throw InterruptedException("fixture cleanup wait interrupted")
@@ -586,8 +589,8 @@ class GhidraExportLaunchTest {
             commandFactory = { listOf("fixture-owned-export") },
             limits = GhidraProgramModelExportLimits(wallClockTimeout = Duration.ofSeconds(5), terminationGrace = Duration.ZERO),
             processStarter = { _, _ -> process },
-        ).withProcessLifecycleForTests(controller) { seed ->
-            seed.tree(
+        ).withProcessLifecycleForTests(controller) { view ->
+            ExportProcessTreePolicy(
                 nanoTime = clock::get,
                 sleepNanos = { nanos -> clock.addAndGet(nanos) },
                 descendantObservation = { _, retain -> retain(child) },
@@ -621,8 +624,8 @@ class GhidraExportLaunchTest {
             commandFactory = { listOf("fixture-owned-export") },
             limits = GhidraProgramModelExportLimits(wallClockTimeout = Duration.ofSeconds(5), terminationGrace = Duration.ZERO),
             processStarter = { _, _ -> launches.incrementAndGet(); process },
-        ).withProcessLifecycleForTests(controller) { seed ->
-            seed.tree(
+        ).withProcessLifecycleForTests(controller) { view ->
+            ExportProcessTreePolicy(
                 nanoTime = clock::get,
                 sleepNanos = { nanos -> clock.addAndGet(nanos) },
                 descendantObservation = { _, _ -> },
@@ -663,8 +666,8 @@ class GhidraExportLaunchTest {
                     wallClockTimeout = Duration.ofSeconds(5), terminationGrace = Duration.ZERO,
                 ),
                 processStarter = { _, _ -> launches.incrementAndGet(); process },
-            ).withProcessLifecycleForTests(controller) { seed ->
-                seed.tree(
+            ).withProcessLifecycleForTests(controller) { view ->
+                ExportProcessTreePolicy(
                     // Cleanup settlement uses real bounded sleeps; advance the injected clock
                     // on each remaining-window read so the rejected close expires deterministically.
                     nanoTime = { clock.getAndAdd(TimeUnit.SECONDS.toNanos(1)) },
@@ -720,8 +723,8 @@ class GhidraExportLaunchTest {
                     wallClockTimeout = Duration.ofSeconds(5), terminationGrace = Duration.ZERO,
                 ),
                 processStarter = { _, _ -> process },
-            ).withProcessLifecycleForTests(controller) { seed ->
-                seed.tree(
+            ).withProcessLifecycleForTests(controller) { view ->
+                ExportProcessTreePolicy(
                     // Settlement uses real bounded sleeps; this clock advances each time the
                     // existing cleanup window is read, without adding time to that window.
                     nanoTime = { clock.getAndAdd(TimeUnit.SECONDS.toNanos(1)) },
@@ -833,11 +836,11 @@ class GhidraExportLaunchTest {
                 check(bothLaunchesEntered.await(5, TimeUnit.SECONDS)) { "both owned workers did not enter the launch gate" }
                 processes[index]
             },
-        ).withProcessLifecycleForTests(controller) { seed ->
-            seed.tree(
+        ).withProcessLifecycleForTests(controller) { view ->
+            ExportProcessTreePolicy(
                 nanoTime = clock::get,
                 sleepNanos = { nanos -> clock.addAndGet(nanos) },
-                descendantObservation = { _, retain -> retain(checkNotNull(childrenByProcess[seed.view.pid()])) },
+                descendantObservation = { _, retain -> retain(checkNotNull(childrenByProcess[view.pid()])) },
             )
         }
         val outcomes = arrayOfNulls<Throwable>(processes.size)
@@ -1018,6 +1021,48 @@ class GhidraExportLaunchTest {
     }
 
     @Test
+    fun `pre permit tree policy reaches no terminate, kill, pipe or handle`(): Unit = inControlTemporaryDirectory { root ->
+        // Every value a callback receives or returns is free of process-control types.
+        val forbidden = listOf(Process::class.java, ProcessHandle::class.java, java.io.OutputStream::class.java,
+            java.io.InputStream::class.java, ExportProcessTree::class.java, SupervisedExportProcess::class.java)
+        for (type in listOf(ExportProcessView::class.java, ExportProcessSnapshot::class.java, ExportProcessTreePolicy::class.java)) {
+            assertFalse(forbidden.any { it.isAssignableFrom(type) }, "$type is a process-control type")
+            for (method in type.methods) assertTrue(forbidden.none { it.isAssignableFrom(method.returnType) },
+                "$type.${method.name} returns process control")
+            for (field in type.declaredFields) assertTrue(forbidden.none { it.isAssignableFrom(field.type) },
+                "$type.${field.name} holds process control")
+        }
+        // The owner alone builds the tree from the returned policy; its hook sees only a snapshot of the root.
+        val launched = AtomicReference<Process?>()
+        val viewed = AtomicReference<Any?>()
+        val snapshots = java.util.concurrent.ConcurrentLinkedQueue<Any>()
+        val analyzer = GhidraHeadlessProgramModelAnalyzer(
+            { listOf("/bin/sh", "-c", "exec sleep 0.3") },
+            GhidraProgramModelExportLimits(wallClockTimeout = Duration.ofSeconds(10), terminationGrace = Duration.ZERO),
+            processStarter = { command, work ->
+                startSupervisedExportProcess(ExportSupervisorHelper.command(command, 0), work).also(launched::set)
+            },
+        ).withProcessLifecycleForTests(BoundedAnalysisProcessLaunch()) { view ->
+            viewed.set(view)
+            ExportProcessTreePolicy(descendantObservation = { rootSnapshot, _ -> snapshots += rootSnapshot })
+        }
+        preserveFixtureFailure({
+            // The worker writes no model, so the export fails after a supervised run under the owner's tree.
+            assertFails { analyzer.analyzeWithDeadline(root.resolve("authored-input"), root.resolve("analysis"), deadline(8_000)) }
+            val process = assertIs<SupervisedExportProcess>(launched.get())
+            assertFalse(viewed.get() is Process)
+            assertTrue(snapshots.isNotEmpty(), "the owner never used the returned policy")
+            snapshots.forEach { assertEquals(process.pid(), assertIs<ExportProcessSnapshot>(it).pid) }
+            assertFalse(process.isAlive)
+            assertTrue(process.exitValue() < 128, "the supervised tree was not proven absent")
+        }, {
+            launched.get()?.let { if (it.isAlive) it.outputStream.close() }
+        }, {
+            awaitLaunchPoolIdle()
+        })
+    }
+
+    @Test
     fun `supervised pre permit callback failure or timeout starts no worker and confirms cleanup`(): Unit =
         inControlTemporaryDirectory { root ->
             for (scenario in listOf("observer-failure", "observer-timeout", "factory-failure", "factory-timeout")) {
@@ -1042,9 +1087,9 @@ class GhidraExportLaunchTest {
                     processStarter = { command, work ->
                         startSupervisedExportProcess(ExportSupervisorHelper.command(command, 0), work).also(launched::set)
                     },
-                ).withProcessLifecycleForTests(controller) { seed ->
-                    if (scenario.startsWith("factory")) callback(seed.view)
-                    seed.tree()
+                ).withProcessLifecycleForTests(controller) { view ->
+                    if (scenario.startsWith("factory")) callback(view)
+                    ExportProcessTreePolicy()
                 }
                 if (scenario.startsWith("observer")) analyzer = analyzer.withPrePermitObserverForTests(callback)
                 val caller = ExportCall {
@@ -1221,10 +1266,10 @@ class GhidraExportLaunchTest {
                     assertWorkerReady(process)
                     fixture.assertPriorEvidence()
                 }
-            }.withProcessLifecycleForTests(BoundedAnalysisProcessLaunch()) { seed ->
-                assertEquals(launched.get()?.pid(), seed.view.pid())
+            }.withProcessLifecycleForTests(BoundedAnalysisProcessLaunch()) { view ->
+                assertEquals(launched.get()?.pid(), view.pid())
                 factoryThread.set(Thread.currentThread())
-                seed.tree()
+                ExportProcessTreePolicy()
             }.withPrePermitObserverForTests { observed ->
                 assertFalse(factoryThread.get().isAlive)
                 assertEquals(launched.get()?.pid(), observed.pid())

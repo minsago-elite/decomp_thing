@@ -505,13 +505,17 @@ internal object InvocationQualification {
         private val workerClass: String,
         private val samples: Int = 3,
         private val pollNanos: Long = TimeUnit.MILLISECONDS.toNanos(10),
+        private val nanoTime: () -> Long = System::nanoTime,
+        private val sleepNanos: (Long) -> Unit = { TimeUnit.NANOSECONDS.sleep(it) },
     ) {
-        init { requireProof(samples in 1..16) }
+        init { requireProof(samples in 1..16 && pollNanos > 0) }
         var polls = 0L; private set
         var accepted = 0; private set
+        /** The first child the supervisor was seen with, bound before its vector is ready. */
+        var bound: Identity? = null; private set
 
         private fun vector(pid: Long): List<String>? {
-            val bytes = try { source.cmdline(pid) } catch (_: java.nio.file.NoSuchFileException) { return null }
+            val bytes = source.cmdline(pid)
             requireProof(bytes.size <= ARTIFACT_LIMIT)
             if (bytes.isEmpty() || bytes.last() != 0.toByte()) return null
             val text = Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString()
@@ -519,35 +523,56 @@ internal object InvocationQualification {
             return text.dropLast(1).split('\u0000')
         }
 
-        /** Returns three coherent samples' worker snapshot, or fails within [timeoutNanos]. */
+        // The same supervisor identity, still live.
+        private fun requireSupervisor() {
+            val now = procStat(supervisor.pid, source.stat(supervisor.pid))
+            requireProof(now.identity == supervisor && now.state !in setOf("Z", "X", "x") && source.alive(supervisor.pid))
+        }
+
+        // At most one child; once a child is bound, exactly that child.
+        private fun children(): List<Long> {
+            val children = source.workerChildren(supervisor.pid)
+            requireProof(children.size <= CHILD_LIMIT && children.distinct().size == children.size)
+            // The supervisor starts exactly one worker; a second child is never a worker of this launch.
+            requireProof(children.size <= 1)
+            bound?.let { requireProof(children == listOf(it.pid)) }
+            return children
+        }
+
+        /** Returns the worker snapshot after [samples] coherent samples, all within [timeoutNanos]. */
         fun await(timeoutNanos: Long): WorkerSnapshot {
-            val end = System.nanoTime() + timeoutNanos
+            requireProof(timeoutNanos > 0)
+            val end = nanoTime() + timeoutNanos
+            // Proof read after the budget is no proof: every count and the result recheck it.
+            fun remaining(): Long = (end - nanoTime()).also { requireProof(it > 0) }
             var worker: WorkerSnapshot? = null
             while (true) {
                 if (Thread.interrupted()) throw InterruptedException("supervised worker sampling interrupted")
-                requireProof(System.nanoTime() - end < 0)
+                remaining()
                 requireProof(polls < Long.MAX_VALUE); polls++
-                val supervisorNow = procStat(supervisor.pid, source.stat(supervisor.pid))
-                requireProof(supervisorNow.identity == supervisor && supervisorNow.state !in setOf("Z", "X", "x"))
-                val children = source.workerChildren(supervisor.pid)
-                requireProof(children.size <= CHILD_LIMIT && children.distinct().size == children.size)
-                // The supervisor starts exactly one worker; a second child is never a worker of this launch.
-                requireProof(children.size <= 1 && (worker == null || children.size == 1))
-                children.singleOrNull()?.let { child -> sample(child, worker)?.let { snapshot ->
-                    worker = snapshot
-                    accepted++
-                    if (accepted == samples) return snapshot
-                } }
-                TimeUnit.NANOSECONDS.sleep(pollNanos)
+                requireSupervisor()
+                children().singleOrNull()?.let { child ->
+                    val first = procStat(child, source.stat(child))
+                    requireProof(first.ppid == supervisor.pid)
+                    val identity = bound ?: first.identity.also { bound = it }
+                    requireProof(first.identity == identity)
+                    sample(child, first, worker)?.let { snapshot ->
+                        // Before this sample counts: the same supervisor, still with only this child.
+                        requireSupervisor()
+                        requireProof(children() == listOf(child))
+                        requireProof(procStat(child, source.stat(child)).identity == identity)
+                        remaining()
+                        worker = snapshot
+                        accepted++
+                        if (accepted == samples) { remaining(); return snapshot }
+                    }
+                }
+                sleepNanos(minOf(pollNanos, remaining()))
             }
         }
 
-        private fun sample(child: Long, prior: WorkerSnapshot?): WorkerSnapshot? {
-            val first = try { procStat(child, source.stat(child)) } catch (_: java.nio.file.NoSuchFileException) {
-                requireProof(prior == null); return null
-            }
-            requireProof(first.ppid == supervisor.pid)
-            requireProof(prior == null || prior.identity == first.identity)
+        private fun sample(child: Long, first: ProcStat, prior: WorkerSnapshot?): WorkerSnapshot? {
+            // Before exec the bound child carries the supervisor's vector; mid-exec it can read empty.
             val command = vector(child) ?: run { requireProof(prior == null); return null }
             if (command == supervisorCommand) { requireProof(prior == null); return null }
             // The real worker: the pinned Java image with the main class as one whole later argument.

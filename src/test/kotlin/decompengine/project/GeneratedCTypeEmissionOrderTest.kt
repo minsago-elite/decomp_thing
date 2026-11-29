@@ -79,6 +79,27 @@ class GeneratedCTypeEmissionOrderTest {
         assertFailsWith<IllegalArgumentException> { generatedCTypeEmissionOrder(listOf(prototypeOnly, type("z", "struct Local { int value; };"))) }
     }
 
+    @Test fun `standard header type size operands bound arrays without a recovered alias`() {
+        for (name in listOf("size_t", "uint32_t", "int64_t", "ptrdiff_t", "uintptr_t", "max_align_t")) {
+            val buffer = type("buffer", "typedef char Buffer[sizeof($name)];")
+            val record = type("record", "struct Record { unsigned char bytes[sizeof($name) * 2]; };")
+            val callback = type("fn", "typedef int (*Fn)(char values[sizeof($name)]);")
+            assertEquals(listOf(buffer, callback, record), generatedCTypeEmissionOrder(listOf(buffer, callback, record)), name)
+            val model = RecoveredProgramModel(inputSha256 = "standard-$name", functions = emptyList(),
+                types = listOf(buffer, record, callback))
+            val header = GeneratedCProjectRendering(model, ModulePlan(modules = emptyList())).sharedInterface()
+            assertTrue(header.contains("#include <stddef.h>") && header.contains("#include <stdint.h>"), header)
+            listOf(buffer, record, callback).forEach { assertTrue(header.contains(it.declaration), "$name: $header") }
+        }
+        // A parameter that shadows a standard name is an ordinary scalar operand, not the type.
+        val shadowed = type("fn", "typedef int (*Fn)(int size_t, char values[sizeof(size_t + 1)]);")
+        assertEquals(listOf(shadowed), generatedCTypeEmissionOrder(listOf(shadowed)))
+        // An unknown name is still refused rather than guessed.
+        val unknown = type("a", "typedef char Buffer[sizeof(not_standard_t)];")
+        assertTrue(assertFailsWith<IllegalArgumentException> { generatedCTypeEmissionOrder(listOf(unknown)) }
+            .message.orEmpty().contains("direct expression size operand"))
+    }
+
     @Test fun `qualified unspecified callback array bounds retain their declarations`() {
         for (bound in listOf("const", "const *", "volatile restrict *", "const volatile")) {
             val callback = type("fn", "typedef int (*Fn)(int values[$bound]);")
