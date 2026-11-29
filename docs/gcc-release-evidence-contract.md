@@ -100,10 +100,15 @@ and raw stderr of `-v`. The verifier extracts command lines and compares each
 ordered argv and pipeline connection to the corresponding planned or verbose
 invocation in the pinned #712 declarations. This includes the declared
 verbosity arguments and the observed phase prefix for each failing case.
-The verifier compares every transcript line in order against the bound
-reference. At command positions it checks indentation and decodes the argv
-declared by #712. All other lines, including headings, diagnostics, and
-blank lines, must match the reference after temporary-name normalization.
+The verifier compares every transcript line against the bound reference.
+In the verbose `compile-pipe` case, the assembler and compiler write to the
+same stderr concurrently. The exact assembler version banner must appear
+once after the assembler command and before the driver's `COMPILER_PATH`
+footer. Within that window it can appear between compiler diagnostics. All
+other lines retain their reference order. At command positions the verifier
+checks indentation and decodes the argv declared by #712. Headings,
+diagnostics and blank lines must match the reference after temporary-name
+normalization.
 An extra command or an ill-quoted command fails the mode.
 
 For these 14 cases each candidate stream contains the raw `base64`, `bytes`

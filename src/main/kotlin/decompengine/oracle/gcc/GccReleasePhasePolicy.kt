@@ -62,7 +62,11 @@ internal class GccReleasePhasePolicy(workflow: String, declaration: JsonObject, 
         for ((mode, expected) in modes) {
             val result = raw.getValue(mode).jsonObject
             require(result.keys == setOf("exitCode", "stderr") && result["exitCode"] == expected.exitCode)
-            verifyTranscript(rawStream(result.getValue("stderr").jsonObject), expected.lines)
+            val transcript = rawStream(result.getValue("stderr").jsonObject).split('\n')
+            val ordered = if (mode == "executedPhases" && id.endsWith("/compile-pipe")) {
+                orderPipedAssemblerBanner(transcript, expected.lines)
+            } else transcript
+            verifyTranscript(ordered, expected.lines)
         }
         return buildJsonObject {
             put("exitCode", raw.getValue("exitCode"))
@@ -143,10 +147,23 @@ internal class GccReleasePhasePolicy(workflow: String, declaration: JsonObject, 
         return lines
     }
 
-    private fun verifyTranscript(text: String, lines: List<TranscriptLine>) {
+    // The piped assembler and cc1 share stderr until the driver resumes after waiting for both.
+    private fun orderPipedAssemblerBanner(actual: List<String>, reference: List<TranscriptLine>): List<String> {
+        require(actual.size == reference.size) { "unexpected pipe transcript length" }
+        val first = reference.indexOfLast { it is Command } + 1
+        val footer = reference.indexOfFirst { it is Diagnostic && it.text.startsWith("COMPILER_PATH=") }
+        val banner = (reference.getOrNull(first) as? Diagnostic)?.text
+        require(first in 1 until footer && banner != null && banner.startsWith("GNU assembler version "))
+        val position = actual.indexOf(banner)
+        require(position in first until footer) { "missing or misplaced assembler banner" }
+        if (position == first) return actual
+        return actual.toMutableList().apply { add(first, removeAt(position)) }
+    }
+
+    private fun verifyTranscript(actual: List<String>, lines: List<TranscriptLine>) {
         val names = StreamNames()
         val pending = lines.iterator()
-        for (line in text.split('\n')) {
+        for (line in actual) {
             require(pending.hasNext()) { "unexpected transcript line" }
             when (val expected = pending.next()) {
                 is Diagnostic -> require(names.text(line) == expected.text) { "unexpected transcript text" }

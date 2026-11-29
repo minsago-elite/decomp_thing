@@ -352,6 +352,43 @@ class GccDriverReleaseEvidenceV1Test {
     }
 
     @Test
+    fun pipedVerboseAssemblerBannerCanMoveOnlyAmongConcurrentCompilerDiagnostics() {
+        val key = checked.expectedCases.keys.single { it.endsWith("/compile-pipe") }
+        val expected = checked.expectedCases.getValue(key)
+        val raw = driverObservation(key, expected)
+        val mode = "executedPhases"
+        val lines = streamBytes(raw.getValue(mode).jsonObject.getValue("stderr").jsonObject)
+            .toString(Charsets.ISO_8859_1).split('\n')
+        val banner = lines.single { it.startsWith("GNU assembler version ") }
+        val first = lines.indexOf(banner)
+        val footer = lines.indexOfFirst { it.startsWith("COMPILER_PATH=") }
+        val withoutBanner = lines.toMutableList().apply { removeAt(first) }
+        fun moveBanner(position: Int) = withoutBanner.toMutableList().apply { add(position, banner) }.joinToString("\n")
+        fun observation(transcript: String) = checked.candidateObservation(key, withTranscript(raw, mode) { transcript })
+
+        // Line 27 was the most frequent ordering in the 576-run pinned-toolchain capture.
+        assertEquals("df768146f56e667ffbd166c704f0300db7e44223852df7f927351bd1551e575e",
+            OracleArtifacts.sha256(moveBanner(26).toByteArray(Charsets.ISO_8859_1)))
+        for (position in first until footer) assertEquals(expected, observation(moveBanner(position)))
+        for (invalid in listOf(moveBanner(first - 1), moveBanner(footer), withoutBanner.joinToString("\n"),
+            moveBanner(first + 1).replace(banner, "$banner\n$banner"), moveBanner(first + 1).replace(banner, "$banner!"),
+            moveBanner(first + 1).replace("End of search list.", "changed diagnostic"))) {
+            assertFailsWith<IllegalArgumentException> { observation(invalid) }
+        }
+        val planWithBanner = withTranscript(raw, "plan") { it + banner + "\n" }
+        assertFailsWith<IllegalArgumentException> { checked.candidateObservation(key, planWithBanner) }
+        val sequentialKey = checked.expectedCases.keys.single { it.endsWith("/compile-to-object") }
+        val sequential = driverObservation(sequentialKey, checked.expectedCases.getValue(sequentialKey))
+        val misplaced = withTranscript(sequential, mode) {
+            val reordered = it.split('\n').toMutableList()
+            val slot = reordered.indexOf(banner)
+            reordered.add(slot - 1, reordered.removeAt(slot))
+            reordered.joinToString("\n")
+        }
+        assertFailsWith<IllegalArgumentException> { checked.candidateObservation(sequentialKey, misplaced) }
+    }
+
+    @Test
     fun extraUnindentedCommandsAndDiagnosticsFailEveryOrchestrationCase() {
         for (id in phaseCaptures.keys) {
             val key = checked.expectedCases.keys.single { it.endsWith("/$id") }
