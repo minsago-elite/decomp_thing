@@ -811,6 +811,53 @@ class RecordedRepairValidationCasesTest {
         assertEquals("mismatch", row.getValue("outcome").jsonPrimitive.content)
         assertEquals("failed", report.getValue("summary").jsonObject.getValue("result").jsonPrimitive.content)
     }
+    @Test fun `served validation reports withhold output prefixes that carry a credential or private path`() {
+        val canary = "CANARYtoken0123456789abcdef"
+        val policy = WebRedactionPolicy.create(mapOf("DECOMP_TEST_API_TOKEN" to canary), listOf(canary), listOf(Path.of("/srv/decomp-private-store")))
+        val original = "cwd=/home/someone/work token=$canary\n".toByteArray(); val rebuilt = "clean rebuilt output\n".toByteArray()
+        val f = stdoutPair(original, rebuilt); val report = apiReport(f)
+        // The producer still records the exact prefix; only the listener projection decides what is served.
+        assertTrue(canary in page(f).cases.first().originalStdoutPreview?.text.orEmpty())
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), 0), 0)
+        val context = server.createContext("/report") { exchange -> sendWebApiResponse(exchange, 200, "report", report) }
+        WebRedactionPolicy.install(context, policy)
+        server.start()
+        val served = try {
+            java.net.URI("http://127.0.0.1:${server.address.port}/report").toURL().openStream().use { it.readBytes() }.toString(Charsets.UTF_8)
+        } finally { server.stop(0) }
+        val hexadecimal = { bytes: ByteArray -> bytes.joinToString(" ") { "%02x".format(it.toInt() and 255) } }
+        // Byte runs that share one sixteen-byte row of the canonical hexadecimal spelling.
+        for (secret in listOf(canary, "/home/someone", hexadecimal("CAN".toByteArray()), hexadecimal("/home/someon".toByteArray())))
+            assertFalse(secret in served, secret)
+        val data = Json.parseToJsonElement(served).jsonObject.getValue("data").jsonObject
+        assertEquals(publicWebApiData("report", report, policy), data)
+        val row = data.getValue("validationCases").jsonObject.getValue("items").jsonArray.first().jsonObject
+        val withheld = row.getValue("originalStdoutPreview").jsonObject
+        assertEquals(JsonPrimitive(true), withheld.getValue("withheld")); assertEquals("", withheld.getValue("hex").jsonPrimitive.content)
+        assertEquals(JsonNull, withheld.getValue("text")); assertEquals(JsonNull, withheld.getValue("textBytes"))
+        assertEquals(original.size.toString(), withheld.getValue("totalBytes").jsonPrimitive.content)
+        assertEquals(original.size, withheld.getValue("prefixBytes").jsonPrimitive.intOrNull)
+        assertEquals(false, withheld.getValue("truncated").jsonPrimitive.booleanOrNull)
+        // Sizes, the full-byte comparison and every clean stream are unchanged.
+        val unredacted = report.getValue("validationCases").jsonObject.getValue("items").jsonArray.first().jsonObject
+        assertEquals(unredacted.getValue("rebuiltStdoutPreview"), row.getValue("rebuiltStdoutPreview"))
+        assertEquals(unredacted.getValue("originalStderrPreview"), row.getValue("originalStderrPreview"))
+        assertFalse("withheld" in row.getValue("rebuiltStdoutPreview").jsonObject)
+        assertEquals(JsonPrimitive(false), row.getValue("stdoutMatches")); assertEquals(original.size.toString(), row.getValue("originalStdoutBytes").jsonPrimitive.content)
+        assertEquals(JsonObject(row - "originalStdoutPreview"), JsonObject(unredacted - "originalStdoutPreview"))
+        // The legacy page reaches the same whole-prefix decision from the same listener policy.
+        val rendered = html(f, redaction = policy)
+        for (secret in listOf(canary, "/home/someone", hexadecimal("CAN".toByteArray()), hexadecimal("/home/someon".toByteArray())))
+            assertFalse(secret in rendered, secret)
+        assertTrue("Original byte preview withheld: the first ${original.size} of ${original.size} recorded bytes contain a credential or private host path." in rendered)
+        assertTrue("clean rebuilt output" in rendered)
+        // Matching streams are withheld on both sides; a policy without the credential still hides the host path.
+        val same = publicWebApiData("report", apiReport(stdoutPair(original)), WebRedactionPolicy.BASELINE).jsonObject
+            .getValue("validationCases").jsonObject.getValue("items").jsonArray.first().jsonObject
+        assertEquals(same.getValue("originalStdoutPreview"), same.getValue("rebuiltStdoutPreview"))
+        assertEquals(JsonPrimitive(true), same.getValue("originalStdoutPreview").jsonObject.getValue("withheld"))
+        assertEquals(JsonPrimitive(true), same.getValue("stdoutMatches"))
+    }
     @Test fun `unknown and unsupported producer reports do not fabricate versioned case detail`() {
         val f = fixture(); val unknown = apiReport(f, primary = null)
         val unsupported = apiReport(rebind(f, JsonObject(f.root + ("schemaVersion" to JsonPrimitive(3)))))
@@ -833,7 +880,8 @@ class RecordedRepairValidationCasesTest {
     }
 
     private fun html(f: Fixture, number: Int = 1, diffBytes: ByteArray? = f.diffBytes,
-        diffTarget: Boolean = true, ownerWithheld: Boolean = false): String {
+        diffTarget: Boolean = true, ownerWithheld: Boolean = false,
+        redaction: WebRedactionPolicy = WebRedactionPolicy.BASELINE): String {
         val corpus = f.binding.proof.regressionCorpusSha256
         val run = RepairRecordedRun(4, RepairRecordedIdentity("run_00000001", ownerWithheld), RepairRunStatus.RUNNING,
             f.binding.candidate, null, null, corpus, 2, 0, 1, 100, null, null, baselineValidationObservation = f.binding)
@@ -849,7 +897,7 @@ class RecordedRepairValidationCasesTest {
             targets = mapOf(f.binding.primary.artifact to target) + listOfNotNull(f.binding.diff?.takeIf { diffTarget }?.let {
                 it.artifact to "reports/runs/run_selected/source-tree/" + repairValidationDiffPath(it.sha256) }).toMap(),
             page = selected, runId = "run_selected",
-            validationObservations = mapOf(run.identity to checkedRecordedRepairValidationObservation(f.binding, f.bytes, diffBytes, number)), validationCasePageNumber = number))
+            validationObservations = mapOf(run.identity to checkedRecordedRepairValidationObservation(f.binding, f.bytes, diffBytes, number)), validationCasePageNumber = number), redaction)
     }
     @Test fun `accessible comparison table uses opaque case IDs exact flags and finite byte counts`() {
         val rendered = html(fixture(mismatch = true))

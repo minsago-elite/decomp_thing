@@ -255,7 +255,8 @@ internal fun renderJobDocument(job: Job, reportContext: WebReportContext? = null
     repairEvidenceArtifactStates: Map<String, RepairEvidenceArtifactState>? = null,
     repairReceiptBindingStates: Map<RepairReceiptBindingIdentity, RepairEvidenceArtifactState>? = null,
     recordedRepairHistory: RecordedRepairHistoryView? = null,
-    explorationClassification: WebExplorationClassification? = null): WebApplicationDocument {
+    explorationClassification: WebExplorationClassification? = null,
+    redaction: WebRedactionPolicy = WebRedactionPolicy.BASELINE): WebApplicationDocument {
     requirePublicElfCategories(job.metadata)
     val reports = reportsFor(job, reportContext)
     val active = job.status in setOf("queued", "analyzing")
@@ -368,7 +369,7 @@ internal fun renderJobDocument(job: Job, reportContext: WebReportContext? = null
             ${renderAgentProgress(progressSnapshot)}
             ${sourceTree?.let { renderSourceTree(job, it, reports) }.orEmpty()}
             ${if (sourceTreeUnavailable) "<section class=\"panel\"><p>Source-tree evidence is unavailable or has not been generated for this revision.</p></section>" else ""}
-            ${runCatching { recordedRepairHistory?.let { renderRecordedRepairHistory(job, it) }
+            ${runCatching { recordedRepairHistory?.let { renderRecordedRepairHistory(job, it, redaction) }
                 ?: renderRepairHistory(job, reports, repairHistory, artifacts, repairEvidenceArtifactStates, repairReceiptBindingStates) }
                 .getOrElse { renderRepairHistory(job, reports, null, artifacts, null) }}
             ${renderArtifacts(job, artifacts)}
@@ -631,7 +632,8 @@ private fun renderExploration(job: Job, reports: WebReportContext, classificatio
 }
 
 /** Canonical captured metadata only. Arbitrary history/peer text is never a presentation input. */
-internal fun renderRecordedRepairHistory(job: Job, view: RecordedRepairHistoryView): String {
+internal fun renderRecordedRepairHistory(job: Job, view: RecordedRepairHistoryView,
+    redaction: WebRedactionPolicy = WebRedactionPolicy.BASELINE): String {
     val snapshot = view.recorded.snapshot?.takeIf { view.recorded.status == decompengine.repair.RepairHistoryReadStatus.RECORDED }
     if (snapshot == null) return if (view.recorded.status == decompengine.repair.RepairHistoryReadStatus.NOT_RECORDED)
         "<section class=\"panel history-panel\"><h2>Repair history</h2><p>No canonical repair history is recorded.</p></section>"
@@ -685,6 +687,10 @@ internal fun renderRecordedRepairHistory(job: Job, view: RecordedRepairHistoryVi
         fun preview(label: String, value: RecordedRepairValidationPreview?): String {
             if (value == null) return ""
             if (value.totalBytes == 0L) return "<p>$label: empty output (0 bytes).</p>"
+            // The same whole-prefix decision as the versioned report: neither spelling is shown.
+            if (redaction.withholdsBytePreview(value.hex, value.text, value.truncated))
+                return "<p>$label byte preview withheld: the first ${value.prefixBytes} of ${value.totalBytes} recorded bytes " +
+                    "contain a credential or private host path.</p>"
             val bound = if (value.truncated) "Showing first ${value.prefixBytes} of ${value.totalBytes} bytes; preview truncated."
                 else "Showing all ${value.totalBytes} bytes; preview complete."
             val text = value.text?.let { "<p>Escaped UTF-8 prefix (${value.textBytes} bytes).</p><pre>${it.escapeHtml()}</pre>" }

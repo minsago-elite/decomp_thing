@@ -2213,8 +2213,10 @@ rather than silently losing one property. A configured literal still present in 
 the whole download to be withheld as JSON `null`. A download is byte-identical when nothing needs redaction. Versioned artifact content
 (`GET J/artifacts/{artifactId}/content`) applies the same report projection to the exploration report and progress
 journal families, with validators over the projected bytes and the stored digest in `X-Decomp-Artifact-SHA256`;
-source manifest, build contract and archive families remain verbatim digest-bound streams of the stored bytes. Committed job content (`sourceChunk`, the committed source-tree names in `revisionDirectory`, `revisionSources`, `revisionFile` and `sourceCatalog`, source-file downloads and the exact-byte
-validation output previews in reports) is digest-bound user data, not server configuration, and is served verbatim under job authorization. Progress events
+source manifest, build contract and archive families remain verbatim digest-bound streams of the stored bytes. Committed job content (`sourceChunk`, the committed source-tree names in `revisionDirectory`, `revisionSources`, `revisionFile` and `sourceCatalog` and source-file downloads) is digest-bound user data, not server configuration, and is served verbatim under job authorization.
+Recorded validation output previews are program output, not committed source, and pass through the listener policy as whole prefixes: a prefix
+whose bytes carry a configured credential, credential syntax or a private host path is served with `withheld: true`, an empty `hex` and null
+`text`/`textBytes` (see "Withheld output previews" below). Progress events
 remain allowlisted projections: journal prose, paths, usage that was not reported and any agent reasoning are never
 requested or displayed (the activity view shows "Not reported").
 
@@ -2570,7 +2572,8 @@ and reference, source and corpus digests, exact comparison policy, global input/
 counts, window/continuation numbers and stable case identities. At most20 rows retain
 four128-byte output prefixes each. Exact byte counts remain decimal strings. Each
 preview carries canonical hex, strict escaped UTF-8 when available, consumed/prefix
-byte counts and a truncation flag. Identical truncated prefixes can still belong to
+byte counts and a truncation flag, or is withheld by the redaction policy with its size
+facts only. Identical truncated prefixes can still belong to
 different full outputs. Compile-failed and compile-only rows retain null comparison,
 byte-count and preview fields; they are not skipped or successful behavior executions.
 
@@ -2714,11 +2717,32 @@ A normal selected validation result additionally checks the retained source inve
 
 Failed-operation reports recompute the retained source manifest and revision before attributing a diagnostic to the selected source. A failure before source capture, or a missing bound profile, leaves the report partial with no source-attributed failure detail. Such a report still provides neither per-case failure outcomes nor cleanup qualification.
 
+#### Withheld output previews
+
+A preview shows the same recorded bytes twice, as canonical hexadecimal and as escaped text, and both consumers
+recompute one spelling from the other. The listener redaction policy therefore never substitutes a span inside a
+preview. It evaluates the whole prefix: the decoded bytes (read both as ISO-8859-1, which keeps every byte of
+output that is not UTF-8 text, and as UTF-8), both spellings as written, and, for a truncated prefix, whether its
+final four or more bytes begin a configured credential that the 128-byte boundary cut. A prefix that matches is
+withheld whole; anything shaped like a preview that is not canonical is withheld too.
+
+A withheld preview keeps `totalBytes`, `prefixBytes` and `truncated` and carries `withheld: true`, `hex: ""`,
+`text: null` and `textBytes: null`. `withheld` is absent from every other preview, and an empty stream is never
+withheld. Byte counts, comparison flags, the case outcome, the summary and the complete-corpus comparison index are
+unchanged: they describe the retained full-byte observation, which the policy does not alter. Streams recorded as
+equal hold equal bytes, so both of their previews are withheld or neither is; consumers reject a report where they
+differ, and they do not check a withheld prefix against the comparison flag.
+
+The decision is made when a representation is served, from the retained receipt, so reading the same observation
+again, restoring it from a saved location and the legacy job page all reach it. The legacy page states that the
+prefix is withheld instead of showing either spelling. The retained receipt itself is unchanged; this section does
+not describe raw receipt downloads.
+
 Server-rendered history withholds case rows and output previews when required diff evidence or owner/candidate identity is unavailable or corrupt. Both the SPA decoder and Python wire verifier independently derive escaped text from the exact hexadecimal preview, including strict UTF-8, incomplete suffixes, BOM and control/format escaping. Partial selected validation reports cannot carry a result summary or case detail.
 
 ### Save a selected validation observation
 
-The recorded-validation consumer offers an explicit JSON download only for an available observation bound to its selected job/run/revision, graph, owner, source and corpus. A normal export contains the currently inspected case page, including exact string counts, comparison flags and bounded previews. A failure export contains only the selected enclosing producer diagnostic, with no inferred case rows. The versioned export identifies its limited scope and preserves report identity; it is not a complete receipt, a full multi-page export, source content or an acceptance decision.
+The recorded-validation consumer offers an explicit JSON download only for an available observation bound to its selected job/run/revision, graph, owner, source and corpus. A normal export contains the currently inspected case page, including exact string counts, comparison flags and bounded previews. A preview the server withheld is exported as that same withheld preview: the export is built from the redacted observation already in memory and has no other source for the bytes. A failure export contains only the selected enclosing producer diagnostic, with no inferred case rows. The versioned export identifies its limited scope and preserves report identity; it is not a complete receipt, a full multi-page export, source content or an acceptance decision.
 
 Export uses the already-read observation, rechecks the shared closed wire projection and presentation semantics, strips additive private fields, and imposes a 192 KiB UTF-8 limit before producing a JSON data download. It makes no additional request or execution admission. Loading another page, refreshing, a denied read or a changed attempt removes the prior download with its prior observation. This does not qualify actual browser/download behavior, full validation export or physical D0 resource limits.
 
