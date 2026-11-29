@@ -369,7 +369,7 @@ async function qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, bro
   const issued = tab.requests.slice(firstRequest);
   assert.ok(issued.every(request => ['GET', 'HEAD'].includes(request.method)), 'URL-state navigation only reads');
   assert.deepEqual(tab.exceptions, []);
-  return { keyboardOnly: true, browserHistoryEntries: true, caseListPageFilterInspect: true, inspectReplaces: true,
+  return { focusedControlsReceiveKeyboardActivation: true, cdpHistoryTraversal: true, browserHistoryEntries: true, caseListPageFilterInspect: true, inspectReplaces: true,
     pagingFocusHeading: true, removedFocusToSurvivingControl: true, focusedControlInView: true, settledReadFocus: true,
     artifactListBackForwardFocus: true, overviewCategoryBackForwardReload: true, logRangeAndSearchLineBackForwardReload: true, logLineInViewport: true,
     searchTextNotInAddress: true, savedAndLiveActivityFocus: true, focusCheckedAfterEveryTraversal: true,

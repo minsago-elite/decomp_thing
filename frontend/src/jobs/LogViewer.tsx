@@ -313,7 +313,11 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     return () => { if (timer !== undefined) clearTimeout(timer); };
   }, [follow, availability.visible, availability.online, status.state, finished, followTick, read]);
 
-  const lines = buffer?.lines ?? [];
+  // Route state changes render before the restore effect runs. Never paint the prior entry's
+  // lines beneath a different saved position while that exact recording is being read.
+  const selectionCurrent = installed.current?.key === savedKey;
+  const visibleBuffer = selectionCurrent ? buffer : null;
+  const lines = visibleBuffer?.lines ?? [];
   const displayed = find ? lines.filter(line => line.text.includes(find)) : lines;
   useLayoutEffect(() => {
     const element = viewport.current;
@@ -443,7 +447,7 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
         <button type="button" disabled={lastLine(buffer) >= buffer.totalLines} onClick={() => {
           void read({ fromLine: String(lastLine(buffer) + 1n), limit: String(LOG_PAGE_LINES) }, 'end');
         }}>{copy.loadLater}</button>
-        <button type="button" onClick={() => { void newest('end').then(data => { if (data) publish(null); }); }}>{copy.newest}</button>
+        <button type="button" onClick={() => { void newest('end').finally(() => publish(null)); }}>{copy.newest}</button>
         {!finished && <button type="button" onClick={() => {
           if (follow === 'on') { pause(); return; }
           // Following moves to the newest lines; the entry no longer names a saved position.
