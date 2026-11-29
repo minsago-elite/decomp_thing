@@ -173,7 +173,14 @@ credentials outside the agent, analyzed program, candidate build and terminal
 children. The agent receives an admitted invocation/session-bound model channel;
 its channel identity, destination policy, bounds, cancellation and revocation
 must be qualified together. Authentication and session lifecycle remain with
-[#70](https://github.com/minsago-elite/decomp_thing/issues/70).
+[#70](https://github.com/minsago-elite/decomp_thing/issues/70). The typed
+destination, operation, authentication and limit policy that the transport will
+enforce is described in
+[the provider transport policy](acp-provider-transport-policy.md). Nothing in
+this document can select it yet. The host broker that holds the credential and
+issues the invocation-bound channel is described in
+[the provider credential broker](acp-provider-credential-broker.md). No factory
+path opens it yet.
 
 The explicit `provenance: "secret"` environment binding above forwards the named
 value to the agent during initialize. It therefore cannot carry a provider
@@ -795,6 +802,9 @@ construction. Environment, argv, runtime-mount, staging-root, empty-anchor, comm
 canonical-metadata collections also have explicit aggregate count and byte ceilings before materialization. A checkpoint failure
 enters the same proven cleanup path; cleanup itself is intentionally non-cancellable and retains resources if absence
 cannot be proved.
+Each runtime manifest and snapshot copy refuses on any host mount event in its own window. Before a boundary's first
+authorization commit, and during trusted provisioning, a refused unit may be rebuilt from a fresh scope at most twice;
+see [host mount churn during ACP sandbox setup](acp-host-mount-churn.md).
 If cancellation wins immediately after `systemd-run` starts but before it publishes `ControlGroup`, cleanup first
 terminates the still-unreleased process and accepts success only when the exact unit is `not-found` and a bounded,
 exhaustive cgroup-v2 hierarchy walk proves that no directory bearing that random unit name remains. A discovered path
