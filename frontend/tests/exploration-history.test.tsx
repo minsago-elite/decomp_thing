@@ -319,6 +319,30 @@ it('handles a control the browser unfocused before Back or Forward, as Chrome do
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
+it('captures focus at the Navigation API traverse event when the browser renders the entry before popstate', async () => {
+  const auth = await session();
+  // Packaged Chrome dispatches navigate (traverse), renders the restored entry, then dispatches popstate.
+  const navigation = new EventTarget();
+  Object.defineProperty(window, 'navigation', { configurable: true, value: navigation });
+  history.replaceState(null, '', `${overview}?${opened}`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(pageText(20, 23, 1));
+    fireEvent.click(screen.getByRole('button', { name: 'Next cases' }));
+    const inspect = await screen.findByRole('button', { name: 'Inspect case "case_21"' });
+    inspect.focus(); fireEvent.click(inspect);
+    await waitFor(() => expect(location.search).toBe(`?${opened}&explorationPage=2&explorationCase=21`));
+    navigation.dispatchEvent(Object.assign(new Event('navigate'), { navigationType: 'traverse' }));
+    // The router renders the first page before any popstate, as Chrome does for a restored entry.
+    const restored = document.createElement('a');
+    restored.href = `${overview}?${opened}`; document.body.append(restored);
+    fireEvent.click(restored); restored.remove();
+    await screen.findByText(pageText(20, 23, 1));
+    await act(() => { window.dispatchEvent(new PopStateEvent('popstate')); });
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Next cases' })));
+  } finally { Reflect.deleteProperty(window, 'navigation'); auth.dispose(); cleanup(); }
+}, 15000);
+
 it('treats an over-long address without exploration keys as absent, and explains one that carries them', async () => {
   const auth = await session();
   history.replaceState(null, '', `${overview}?x=${'y'.repeat(4100)}`);

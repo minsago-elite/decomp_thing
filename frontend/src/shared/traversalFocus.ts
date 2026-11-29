@@ -26,18 +26,29 @@ export function useTraversalFocus(root: RefObject<Element>, location: string,
       unfocused.current = event.relatedTarget === null && target instanceof Element && root.current?.contains(target) ? target : null;
     };
     // Capture before the router renders the restored entry, while the departing control is still in the document.
-    const traversed = () => {
+    const capture = () => {
       const active = document.activeElement;
       const focused = active instanceof Element && active !== document.body ? active : unfocused.current;
       pending.current = focused && root.current?.contains(focused) ? { from: rendered.current, focused } : null;
     };
+    // Chrome renders the restored entry before popstate, so its Navigation API traverse event, which precedes that
+    // render, is the capture point where available; popstate is the fallback and is then skipped for that traversal.
+    const navigation = (window as { navigation?: EventTarget }).navigation;
+    let navigated = false;
+    const onNavigate = (event: Event) => {
+      if ((event as Event & { navigationType?: string }).navigationType !== 'traverse') return;
+      navigated = true; capture();
+    };
+    const onPopstate = () => { if (navigated) { navigated = false; return; } capture(); };
     document.addEventListener('focusin', into, true);
     document.addEventListener('focusout', out, true);
-    window.addEventListener('popstate', traversed, true);
+    navigation?.addEventListener('navigate', onNavigate);
+    window.addEventListener('popstate', onPopstate, true);
     return () => {
       document.removeEventListener('focusin', into, true);
       document.removeEventListener('focusout', out, true);
-      window.removeEventListener('popstate', traversed, true);
+      navigation?.removeEventListener('navigate', onNavigate);
+      window.removeEventListener('popstate', onPopstate, true);
     };
   }, [root]);
   useLayoutEffect(() => {
