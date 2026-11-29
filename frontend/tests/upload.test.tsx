@@ -57,7 +57,10 @@ it('retries an ambiguous result with the same file and key, and prevents replace
   expect(transport.upload.mock.calls[1]?.[0]).toBe(file);
   expect(transport.upload.mock.calls[1]?.[1].idempotencyKey).toBe(transport.upload.mock.calls[0]?.[1].idempotencyKey);
   expect(transport.route).not.toHaveBeenCalled();
-  await act(async () => { await Promise.resolve(); });
+  await waitFor(() => {
+    expect(screen.queryByRole('button', { name: 'Stop transfer' })).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Retry this upload' }).disabled).toBe(false);
+  });
   fireEvent.click(screen.getByRole('button', { name: 'Choose another file' }));
   expect(document.activeElement).toBe(screen.getByLabelText('Binary file'));
   select(); fireEvent.click(screen.getByRole('button', { name: 'Upload binary' }));
@@ -89,7 +92,11 @@ it('keeps server validation beside the control and aborts pending work on unmoun
   transport.upload.mockRejectedValueOnce(new ApiClientError('http_error', { serverCode: 'INVALID_ELF', status: 422, requestId }));
   const { view } = await mount(); select(); fireEvent.click(screen.getByRole('button', { name: 'Upload binary' }));
   expect((await screen.findByText(/The server rejected this file/)).textContent).toContain(`Reference ID: ${requestId}.`);
-  transport.upload.mockImplementation(() => new Promise(() => undefined));
+  // Like the real client, reject on abort: an upload that never settles would skip submit's cleanup and
+  // leave its real-time poll timer to call the shared transport.get during a later test.
+  transport.upload.mockImplementation((_file: File, { signal }: MutationOptions) => new Promise((_resolve, reject) => {
+    signal?.addEventListener('abort', () => { reject(new ApiClientError('aborted')); });
+  }));
   fireEvent.click(screen.getByRole('button', { name: 'Retry this upload' }));
   await waitFor(() => expect(transport.upload).toHaveBeenCalledTimes(2));
   const signal = transport.upload.mock.calls[1]?.[1].signal as AbortSignal;
@@ -383,7 +390,9 @@ it('shows measured bytes separately from publication and stops progress polling 
   expect(screen.getByText(/Received bytes do not confirm job publication/)).toBeTruthy();
   expect(transport.route).not.toHaveBeenCalled();
   const signal = transport.get.mock.calls[0]?.[2].signal;
-  await act(async () => { finish(fixture<ResponseOf<'job'>>('job-lossless')); await Promise.resolve(); });
+  // Navigation is admission's last step, in the same turn as its cleanup; await it instead of one microtask.
+  const routed = new Promise<void>(resolve => { transport.route.mockImplementation(() => { resolve(); }); });
+  await act(async () => { finish(fixture<ResponseOf<'job'>>('job-lossless')); await routed; });
   expect(signal?.aborted).toBe(true);
   const pollsAtAdmission = transport.get.mock.calls.length;
   expect(pollsAtAdmission).toBeGreaterThan(0);
@@ -500,7 +509,8 @@ it.each(['INVALID_ELF', 'UPLOAD_TOO_LARGE'] as const)('retains authoritative %s 
   expect(picker.getAttribute('aria-invalid')).toBe('true');
   expect(picker.getAttribute('aria-errormessage')).toBe(error.id);
   expect(screen.getByRole('alert').textContent).toBe(authoritativeMessage);
-  await act(async () => { rejectRetry!(new ApiClientError('network_error')); await Promise.resolve(); });
+  await act(() => { rejectRetry!(new ApiClientError('network_error')); });
+  await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Upload was not confirmed'));
   expect(screen.getByRole('alert').textContent).toContain(authoritativeMessage);
   expect(screen.getByRole('alert').textContent).toContain('Upload was not confirmed');
   expect(screen.getByRole('alert').textContent?.split(authoritativeMessage)).toHaveLength(2);
