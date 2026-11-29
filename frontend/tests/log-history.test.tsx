@@ -237,6 +237,26 @@ it('clears the previous window when Back restores another position, so a failed 
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
+it('clears the in-page find when Back restores a saved position, so the saved line is shown and scrolled to', async () => {
+  const auth = await session();
+  history.replaceState(null, '', logs);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(showing(801, 1000));
+    fireEvent.click(screen.getByRole('button', { name: 'Load earlier lines' }));
+    await screen.findByText(showing(301, 1000));
+    fireEvent.click(await searchFor('needle'));
+    await screen.findByText(showing(32, 531));
+    // Filtering the loaded lines hides line 301's range; Back must not keep that filter.
+    fireEvent.input(screen.getByRole('textbox', { name: 'Find in loaded lines' }), { target: { value: 'line 5' } });
+    await traverse('back', at(301));
+    expect(await screen.findByText(showing(291, 790))).toBeTruthy();
+    expect(screen.getByRole<HTMLInputElement>('textbox', { name: 'Find in loaded lines' }).value).toBe('');
+    await waitFor(() => expect(viewport().scrollTop).toBe(10 * 20));
+    expect([...document.querySelectorAll('.log-number')].some(number => number.textContent === '301')).toBe(true);
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
 it('parses only the closed log keys and refuses a position with no room in the address', () => {
   expect(logLocation('')).toBeNull();
   expect(logLocation(`?x=${'y'.repeat(4096)}`)).toBeNull();

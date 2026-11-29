@@ -191,7 +191,9 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
 
   /** Read a saved position from its exact recording, then check that the line is one this recording has. */
   const restore = useCallback((position: LogPosition) => {
-    pause();
+    // As for a search-result jump, the in-page find is cleared: a filtered window could hide the saved line, and its
+    // scroll position counts every loaded line.
+    pause(); setFind('');
     const from = position.line > 10n ? position.line - 10n : 1n;
     void read({ fromLine: String(from), limit: String(LOG_PAGE_LINES) }, 'replace', () => position.line,
       { sourceSha256: position.sourceSha256, exact: true }).then(data => {
