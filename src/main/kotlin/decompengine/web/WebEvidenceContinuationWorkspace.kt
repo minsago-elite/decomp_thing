@@ -3,6 +3,7 @@ package decompengine.web
 import decompengine.acp.LinuxDescriptor
 import decompengine.acp.LinuxFilesystemSyscalls as Fs
 import decompengine.acp.LinuxSyscallException
+import decompengine.jobs.evidenceContinuationStagePrefix
 import decompengine.jobs.WorkflowTerminalReason
 import java.nio.file.Files
 import java.nio.file.Path
@@ -43,7 +44,7 @@ internal fun publishEvidenceContinuation(
         if (Fs.openPathAtOrNull(runs.fd, run)?.use { true } == true) return refused
 
         val privateMode = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
-        val staging = Files.createTempDirectory(Fs.descriptorPath(parents[1]), ".resume-$run-", privateMode)
+        val staging = Files.createTempDirectory(Fs.descriptorPath(parents[1]), evidenceContinuationStagePrefix(run), privateMode)
         try {
             Fs.openRoot(staging).use { owner ->
                 val workspace = Files.createDirectory(Fs.descriptorPath(owner).resolve("output"), privateMode)

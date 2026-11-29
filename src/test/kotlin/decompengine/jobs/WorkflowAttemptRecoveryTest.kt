@@ -3,6 +3,8 @@ package decompengine.jobs
 import decompengine.testing.RecoveryMatrixEvidence
 import decompengine.testing.recoveryMatrixTempDirectory as createTempDirectory
 import org.junit.jupiter.api.extension.ExtendWith
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 import java.nio.file.Path
 import java.time.Clock
 import java.time.Instant
@@ -183,6 +185,57 @@ class WorkflowAttemptRecoveryTest {
         }
         state(root, job).writeText(original)
         WorkflowAttemptStore.open(root, CLOCK).use { store -> assertTrue(store.inspect(job) is WorkflowJobInspection.Available) }
+    }
+
+    @Test
+    fun `fresh startup admits bounded cleanup of only the interrupted evidence resume stage`() = withRoot { root ->
+        val job = upload(root)
+        val directory = root.resolve(job)
+        val successor = WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val request = NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, LIMITS, harnessCapabilityId = "evidence-only")
+            val queued = store.create(job, store.available(job).snapshot.version, request).attempt
+            val started = store.transition(job, queued.runId, queued.version, WorkflowTransition.Start).attempt
+            val failed = store.transition(job, started.runId, started.version, WorkflowTransition.Finish(
+                WorkflowRunState.FAILED, WorkflowTerminalReason.FAILED,
+                evidenceModel = WorkflowEvidenceModel(job, started.runId, SHA, SHA, 1, SHA))).attempt
+            val resume = request.copy(previousRunId = failed.runId, recovery = WorkflowAttemptRecovery(
+                WorkflowRecoveryMode.RESUME, WorkflowResumeRestoration.PROJECT_EVIDENCE, SHA))
+            val next = store.createIdempotent(job, store.available(job).snapshot.version, resume, KEY, failed.version).attempt
+            store.transition(job, next.runId, next.version, WorkflowTransition.Start).attempt
+        }
+        val mode = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+        val stage = Files.createTempDirectory(directory, evidenceContinuationStagePrefix(successor.runId), mode)
+        val output = Files.createDirectory(stage.resolve("output"), mode)
+        val partial = Files.createDirectories(output.resolve("source-tree/src")).resolve("partial.c")
+        partial.writeText("private unfinished output")
+        val preserved = listOf(
+            directory.resolve(".resume-${successor.previousRunId}-12345"),
+            directory.resolve(".resume-${successor.runId}-notes"),
+            directory.resolve("reports/runs/${successor.previousRunId}"),
+            directory.resolve("reports/runs/${successor.runId}"),
+        ).map { Files.createDirectories(it).resolve("keep").also { file -> file.writeText("retained") } }
+        val before = state(root, job).readBytes()
+        WorkflowAttemptStore.open(root, CLOCK).use { reopened ->
+            assertCode("STORE_LIMIT") { reopened.recoverForStartup(WorkflowStartupRecoveryLimits(maximumPlanBytes = 1)) }
+            assertContentEquals(before, state(root, job).readBytes())
+            assertEquals("private unfinished output", partial.readText())
+            Files.setPosixFilePermissions(stage, PosixFilePermissions.fromString("rwxr-x---"))
+            assertCode("STARTUP_RECOVERY_INCOMPLETE") { reopened.recoverForStartup() }
+            Files.setPosixFilePermissions(stage, PosixFilePermissions.fromString("rwx------"))
+            val deep = output.resolve("deep")
+            Files.createDirectories((1..64).fold(deep) { path, _ -> path.resolve("d") })
+            assertCode("STORE_LIMIT") { reopened.recoverForStartup() }
+            assertContentEquals(before, state(root, job).readBytes())
+            assertEquals("private unfinished output", partial.readText())
+            assertTrue(deep.toFile().deleteRecursively())
+            reopened.recoverForStartup()
+            assertEquals(WorkflowRunState.INTERRUPTED, reopened.available(job).snapshot.latestRun!!.state)
+            assertTrue(Files.notExists(stage))
+            preserved.forEach { assertEquals("retained", it.readText()) }
+            val reconciled = state(root, job).readBytes()
+            reopened.recoverForStartup()
+            assertContentEquals(reconciled, state(root, job).readBytes())
+        }
     }
 
     private fun failedAttempt(store: WorkflowAttemptStore, job: String): WorkflowAttempt {

@@ -507,6 +507,12 @@ test controls) share the recovery operation's admitted inventory, aggregate read
 and retention allowances, and cancellation checkpoints, including final mutation
 rechecks. A limit or cancellation after recovery changes began retains outcome
 uncertainty; an earlier durable acceptance is not rolled back or repeated.
+For an interrupted evidence-only resume, startup checks the latest successor and its predecessor’s
+recorded model digest before reclaiming the private staging directory. Under the exclusive store
+lease it inventories at most 4,096 entries per eligible job directory and 200,000 entries across
+all staging scans, with a maximum tree depth of 64. Inventory also consumes the startup plan-byte
+budget. A stage that fails this inventory is preserved for inspection. Published successor reports
+remain available.
 Reconciliation never executes a binary, model or adapter body.
 
 ### Admission and overload
