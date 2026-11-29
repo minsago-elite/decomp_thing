@@ -1333,6 +1333,9 @@ class WebJobService(
             if (failure.status == 404 && failure.code in setOf("NOT_FOUND", "RUN_NOT_FOUND", "REVISION_NOT_FOUND") ||
                 failure.status == 410 && failure.code == "RESOURCE_GONE") revisionSourceChanged()
             throw failure
+        } catch (_: decompengine.jobs.ArtifactAbsentException) {
+            // Subsequent metadata passes already translate disappearance into a revision conflict.
+            throw WebAccessDenied(404, "NOT_FOUND", "The requested source evidence is unavailable.")
         } catch (_: decompengine.jobs.ArtifactChangedException) {
             revisionSourceChanged()
         } catch (failure: Exception) {

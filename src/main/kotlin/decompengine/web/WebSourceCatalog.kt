@@ -127,9 +127,7 @@ internal class WebSourceCatalogEvidence(
             throw WebAccessDenied(429, "SOURCE_SEARCH_BUSY", "Another source search is in progress. Try this search again later.")
         }
         try {
-            val before = try { readRevision(reference) } catch (_: decompengine.jobs.ArtifactAbsentException) {
-                throw WebAccessDenied(404, "NOT_FOUND", "The requested source evidence is unavailable.")
-            }
+            val before = readRevision(reference)
             val members = Collections.newSetFromMap(java.util.IdentityHashMap<WebRevisionSourceFile, Boolean>()).apply { addAll(before.files) }
             val result = scan(before) { file ->
                 check(file in members)
