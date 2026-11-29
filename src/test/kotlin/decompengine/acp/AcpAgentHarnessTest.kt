@@ -1270,6 +1270,8 @@ class AcpAgentHarnessTest {
             val task = journal.beginTask("module", fixture.request, "workflow-run")
             val receipt = harness.executeReceipt(fixture.request, task::event)
             task.complete(receipt)
+            assertTrue(receipt.outcome is AgentExecutionOutcome.Returned,
+                "scripted ACP run failed: ${receipt.outcome}; diagnostics=${harness.latestDiagnostics()}")
         }
         assertEquals("fixture-session", fixture.request.sessionBinding.session?.sessionId)
         val session = MessageDigest.getInstance("SHA-256").digest("fixture-session".toByteArray())
