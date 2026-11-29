@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { D0_BUDGETS } from './packaged-browser-scale.mjs';
-import { assertBudgets, createPeakTracker, createTransferLedger, evaluateBudgets, measureDashboardTransfers,
+import { SCALE_MEASUREMENT_VERSION, assertBudgets, baselineFromPassingReport, createPeakTracker, createTransferLedger, evaluateBudgets, measureDashboardTransfers,
   measureWorkflowTransfers, parseBaselineReport, recordWorkflowResponses, validateBudgets } from './web-scale-budgets.mjs';
 
 const checked = JSON.parse(readFileSync(new URL('../contracts/web/scale-budgets-v1.json', import.meta.url)));
@@ -178,6 +179,25 @@ test('baselines must contain each declared unit and one finite, non-negative val
     assert.throws(() => parse(invalid), /baseline measurement/);
   }
   assert.throws(() => evaluateBudgets(document(), 'large-fixture', {}, {}), /Invalid baseline/);
+});
+
+test('reference generation pins a passing corrected report and rejects stale or incomplete inputs', () => {
+  const report = { status: 'passed', mode: 'scale', profile: 'loopback', driverCommit: 'a'.repeat(40),
+    archiveSha256: 'b'.repeat(64), browser: { product: 'Chrome/test' }, driverNode: '24',
+    scaleBudgetGate: { passed: true }, budgets: { fixture: 'large-fixture', mode: 'scale',
+      violations: [], measurementVersion: SCALE_MEASUREMENT_VERSION, comparisons: [
+        { metric: 'payloadBytes', unit: 'bytes', measured: 500 }, { metric: 'latencyMs', unit: 'milliseconds', measured: 0 },
+      ] } };
+  const source = Buffer.from(JSON.stringify(report));
+  const reference = baselineFromPassingReport(source, document());
+  assert.equal(reference.reference.reportSha256, createHash('sha256').update(source).digest('hex'));
+  assert.equal(reference.reference.measurementVersion, SCALE_MEASUREMENT_VERSION);
+  assert.deepEqual(reference.budgets.comparisons, report.budgets.comparisons);
+  for (const invalid of [
+    { status: 'failed' }, { scaleBudgetGate: { passed: false } }, { profile: 'constrained' },
+    { budgets: { ...report.budgets, measurementVersion: 'old' } },
+    { budgets: { ...report.budgets, comparisons: [] } },
+  ]) assert.throws(() => baselineFromPassingReport(Buffer.from(JSON.stringify({ ...report, ...invalid })), document()));
 });
 
 test('both packaged CI budget lanes use comparable checked-in reference measurements', () => {

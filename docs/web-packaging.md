@@ -270,7 +270,10 @@ Limits of this lane:
 [`contracts/web/scale-budgets-v1.json`](../contracts/web/scale-budgets-v1.json) names
 two fixtures, `dashboard-10000-jobs` (`--mode scale`) and `fake-engine-workflow`
 (`--mode workflow`). Each has ceilings for payload bytes, browser heap, render
-latency and DOM size, and for server peak RSS, threads and descriptors. Both
+latency and DOM size, and for server peak RSS, threads and descriptors.
+Workflow API transfer measurements cover browser-target requests. The native
+archive download independently checks the completed file bytes and digest.
+Both
 modes run the JVM with a 512 MiB maximum heap, so memory reflects the application
 rather than host ergonomics.
 
@@ -279,7 +282,16 @@ table of measured value, ceiling and unit. A missing measurement also fails.
 `--budget-baseline /absolute/previous/report.json` compares each metric with the
 same fixture's earlier report. CI uses the checked-in measurements under
 [`contracts/web/scale-baselines/`](../contracts/web/scale-baselines), which record
-the source revision, distribution digest, and tool versions. A baseline must
+the source revision, distribution digest, and tool versions. Current references
+also record the SHA-256 of their source report. The dashboard reference remains
+provisional until a passing loopback report with exact request accounting is
+available. Its comparison and all D0 and named ceilings stay active.
+
+To refresh a reference, use a complete passing `report.json` from the corrected
+fixture run, then run
+`node scripts/generate-web-scale-baseline.mjs path/to/report.json` and save its
+output under `contracts/web/scale-baselines/`. For a split report, first verify the
+part digests and concatenate the parts in manifest order. A baseline must
 include every metric once, in its declared unit. A run fails if a metric grew beyond
 `regressionTolerance` and is above half its ceiling. An exemption must give its
 fixture, metric, scope, a linked follow-up issue and a bounded higher ceiling. It

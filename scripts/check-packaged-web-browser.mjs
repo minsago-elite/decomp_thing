@@ -28,7 +28,7 @@ import { compareArchiveAssets, fetchArchiveAssets } from './packaged-browser-ass
 import { qualifyWorkflow } from './packaged-browser-workflow.mjs';
 import { completeProcessTail, createArtifactSanitizer, createCredentialObserver, libraryLoadDiagnosticExpression, publishCredentialFailure, screenshotGuardExpression } from './packaged-browser-artifacts.mjs';
 import { createServerCanaryLatch, observeRawBrowserCanary } from './packaged-browser-canary.mjs';
-import { assertBudgets, createPeakTracker, createTransferLedger, evaluateBudgets, measureWorkflowTransfers, processResources, readBaseline } from './web-scale-budgets.mjs';
+import { SCALE_MEASUREMENT_VERSION, assertBudgets, createPeakTracker, createTransferLedger, evaluateBudgets, measureWorkflowTransfers, processResources, readBaseline } from './web-scale-budgets.mjs';
 
 // Test driver only: the application is launched with a separate Node-free PATH.
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -366,7 +366,7 @@ async function makeTarget({ cspProbe = false, cacheEnabled = false, newWindow = 
 
 async function setupTarget({ targetId, sessionId, step, initialization, cspProbe, cacheEnabled }) {
   const state = { targetId, sessionId, cspProbe, cacheEnabled, requests: [], responses: [], exceptions: [], requestUrls: new Map(),
-    requestMethods: new Map(), listingRequestUrls: new Map(), wireStatuses: new Map(),
+    requestMethods: new Map(), listingRequestUrls: new Map(),
     initializationComplete: false,
     cacheRequests: [], cacheResponses: [], cacheRequestIds: new Set(),
     documentRequests: [], pendingDocumentRequests: new Map(), orphanDocumentResponses: [],
@@ -389,7 +389,6 @@ async function setupTarget({ targetId, sessionId, step, initialization, cspProbe
   cdp.on('Network.requestWillBeSentExtraInfo', observeExtraHeaders, sessionId);
   cdp.on('Network.responseReceivedExtraInfo', event => {
     observeExtraHeaders(event);
-    state.wireStatuses.set(event.requestId, event.statusCode);
     state.transfers.headers(event.requestId, state.requestUrls.get(event.requestId), event.headersText);
   }, sessionId);
   cdp.on('Network.requestWillBeSent', (event) => {
@@ -817,7 +816,7 @@ async function samplePeaks() {
 
 async function qualifyBudgets(measurements) {
   const baseline = values['budget-baseline'] ? await readBaseline(values['budget-baseline'], budgetFixture, budgetDocument) : null;
-  report.budgets = { ...evaluateBudgets(budgetDocument, budgetFixture, measurements, baseline), jvmOptions: BUDGET_HEAP };
+  report.budgets = { ...evaluateBudgets(budgetDocument, budgetFixture, measurements, baseline), jvmOptions: BUDGET_HEAP, measurementVersion: SCALE_MEASUREMENT_VERSION };
   assertBudgets(report.budgets);
 }
 

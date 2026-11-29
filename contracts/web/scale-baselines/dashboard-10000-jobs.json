@@ -1,5 +1,6 @@
 {
   "reference": {
+    "status": "provisional-pre-exact-accounting",
     "driverCommit": "7756d51492bcea12166f77b1b1b89c9b7703c297",
     "archiveSha256": "e75b4fad3b2314b926d482126c8b44f54e7d60a4356eb154c09ec4031d890212",
     "chrome": "Chrome/149.0.7827.55",

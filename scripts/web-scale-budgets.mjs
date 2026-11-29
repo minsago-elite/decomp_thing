@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 
 /**
@@ -5,6 +6,7 @@ import { promises as fs } from 'node:fs';
  * and, when a previous report is supplied, with its comparable measurement. An exemption converts one
  * exceeded metric into a recorded exception only when it names its scope and a tracked follow-up issue.
  */
+export const SCALE_MEASUREMENT_VERSION = 'exact-requests-v1';
 const METRIC = /^[a-z][A-Za-z0-9]{0,63}$/;
 const FIXTURE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const UNITS = new Set(['bytes', 'milliseconds', 'count']);
@@ -101,6 +103,35 @@ export function parseBaselineReport(report, fixture, document) {
   }
   if (measurements.size !== Object.keys(declared.budgets).length) throw new Error(`Incomplete baseline measurements for ${fixture}`);
   return Object.fromEntries(measurements);
+}
+
+/** Derive a reference only from a full passing report produced by the current measurement. */
+export function baselineFromPassingReport(bytes, document) {
+  const report = JSON.parse(bytes);
+  const { budgets } = report;
+  if (report.status !== 'passed' || budgets?.measurementVersion !== SCALE_MEASUREMENT_VERSION ||
+      !Array.isArray(budgets.violations) || budgets.violations.length ||
+      (report.mode === 'scale' && (report.profile !== 'loopback' || report.scaleBudgetGate?.passed !== true)) ||
+      report.mode !== budgets.mode || !/^[a-f0-9]{40}$/.test(report.driverCommit ?? '') ||
+      !/^[a-f0-9]{64}$/.test(report.archiveSha256 ?? '') || !report.browser?.product || !report.driverNode) {
+    throw new Error('A comparable baseline requires a passing current-measurement report and source provenance');
+  }
+  parseBaselineReport(report, budgets.fixture, document);
+  return {
+    reference: {
+      measurementVersion: SCALE_MEASUREMENT_VERSION,
+      reportSha256: createHash('sha256').update(bytes).digest('hex'),
+      driverCommit: report.driverCommit,
+      driverTree: report.sourceIdentity?.treeSha,
+      archiveSha256: report.archiveSha256,
+      chrome: report.browser.product,
+      node: report.driverNode,
+      jvmOptions: budgets.jvmOptions,
+      ...(report.profile ? { profile: report.profile } : {}),
+    },
+    budgets: { fixture: budgets.fixture, mode: budgets.mode,
+      comparisons: budgets.comparisons.map(({ metric, unit, measured }) => ({ metric, unit, measured })) },
+  };
 }
 
 /**
@@ -204,20 +235,16 @@ export function measureDashboardTransfers(ledger, pageIds, expectedPages = 50) {
 
 /** Bind a demonstrated journey step to its own target and request IDs, never to a URL timing entry. */
 export function recordWorkflowResponses(required, target, requestFrom,
-  { label, origin, method, path, status, streaming = false, optional = false, nativeDownload = false }) {
+  { label, origin, method, path, status, streaming = false, optional = false }) {
   const candidates = target.requests.slice(requestFrom).filter(request => {
     const url = new URL(request.url);
     return (!origin || url.origin === origin) && url.pathname.startsWith('/nested/api/v1/') &&
       request.method === method && path.test(url.pathname);
   });
   const matched = candidates.filter(request => target.responses.some(response =>
-    response.requestId === request.requestId && response.status === status) ||
-    (nativeDownload && target.wireStatuses.get(request.requestId) === status));
-  if ((!optional && !matched.length) || (nativeDownload && candidates.length !== 1)) {
-    throw new Error(`Missing or ambiguous workflow API response for ${label}`);
-  }
+    response.requestId === request.requestId && response.status === status));
+  if (!matched.length && (!optional || candidates.length)) throw new Error(`Missing workflow API response for ${label}`);
   for (const { requestId } of matched) required.push({ target, requestId, label, streaming });
-  return matched;
 }
 
 export function measureWorkflowTransfers(targets, required) {

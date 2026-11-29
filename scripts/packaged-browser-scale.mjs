@@ -478,7 +478,9 @@ async function coldLoads({ fixture, makeTarget, cdp, evaluate, ready, restartSer
     const requestDeadline = performance.now() + 2000;
     let page;
     while (!page && performance.now() < requestDeadline) {
-      page = tabRecords.find(record => record.class === '/nested/api/v1/jobs' && record.responseStatus === 200);
+      const matches = tabRecords.filter(record => record.class === '/nested/api/v1/jobs' && record.responseStatus === 200);
+      assert.ok(matches.length <= 1, 'Cold load observed ambiguous first job page responses');
+      [page] = matches;
       if (!page) await new Promise(resolve => setTimeout(resolve, 20));
     }
     assert.ok(page, `Cold load must observe its first job page response; completed API events: ${JSON.stringify(
@@ -584,7 +586,8 @@ async function coldLoads({ fixture, makeTarget, cdp, evaluate, ready, restartSer
       sampleEvidence.cdpAbortAfterCapturedBody = response?.networkFailed === true &&
         response?.errorText === 'net::ERR_ABORTED' && response?.bodyCaptureSource === 'Fetch.getResponseBody' &&
         Number.isSafeInteger(response?.bodyBytes) && response.bodyBytes > 0;
-      if (sampleEvidence.cdpAbortAfterCapturedBody && sampleEvidence.responseBytes === 0 && page.length === 1) {
+      if (sampleEvidence.cdpAbortAfterCapturedBody && page.length === 1) {
+        sampleEvidence.responseBytes = null;
         tab.transfers.capturedBody(response.requestId, activeServer.browserOrigin + response.path, response.bodyBytes);
         const exactTransfer = tab.transfers.get(response.requestId);
         if (exactTransfer?.finished && page[0].requestId === response.requestId) {

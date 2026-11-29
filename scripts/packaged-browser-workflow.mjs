@@ -336,13 +336,9 @@ async function verifyAndDownloadArchive(context, target, jobId, runId, expectedS
   'verified source archive download link');
   const expected = await fs.readFile(join(context.installation.data, jobId, 'reports', 'runs', runId, 'source-tree.zip'));
   need(target, verifyFrom, 'verified archive status', 'GET', /\/source-archive$/);
-  const downloadFrom = target.requests.length;
   const result = await nativeDownloadByClick({ cdp, tab: target, evaluate, waitFor, directory: join(context.installation.work, 'workflow-download'),
     text, expected, expectedFilename: 'source-tree.zip', activation: 'keyboard' });
   assert.equal(result.sha256, expectedSha256, 'The browser archive differs from the independently verified ZIP');
-  const [archive] = need(target, downloadFrom, 'verified archive download', 'GET', /\/artifacts\/[^/]+\/content$/, 200,
-    { nativeDownload: true });
-  target.transfers.capturedBody(archive.requestId, archive.url, result.bytes);
   return result;
 }
 
