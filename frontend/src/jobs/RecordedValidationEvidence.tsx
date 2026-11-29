@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useTraversalFocus } from '../shared/traversalFocus';
 import { AddressTooLong } from '../shared/addressLength';
 import type { Report, ValidationBytePreview, ValidationHistory, ValidationOwner } from '../api/generated';
 import { withApiFailureReference } from '../api/errors';
@@ -105,7 +106,8 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
     catch {
       // Other attempt query state leaves no room for this selection: keep the address, end the read and explain.
       binding.active = null;
-      setStored(previous => previous ? { ...previous, loading: false, error: copy.addressTooLong } : previous);
+      setStored({ binding, locationKey: requested.key, history: view?.history ?? null, selected: view?.selected ?? null,
+        report: view?.report ?? null, loading: false, error: copy.addressTooLong });
       return null;
     }
     installed.current = { binding, key: selectedSearch }; binding.requestSearch = selectedSearch;
@@ -146,8 +148,6 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
   async function readHistory(page?: number, graph?: string) {
     if (!atRequestedLocation()) return;
     const saved = page === undefined ? null : baseline;
-    if (page === undefined) setSavedBaseline(null);
-    setComparisonPage(1);
     const controller = begin();
     try {
       const data = await loadHistory(controller, page, graph);
@@ -155,7 +155,7 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
       const retained = saved?.snapshot.graphSha256 === data.graphSha256 ? saved : null;
       const locationKey = publish(data, null, null, retained);
       if (locationKey === null) return;
-      setSavedBaseline(retained);
+      setSavedBaseline(retained); setComparisonPage(1);
       setStored({ binding, locationKey, history: data, selected: null, report: null, loading: false, error: '' });
     } catch (failure: unknown) { failed(controller, failure); }
   }
@@ -163,7 +163,6 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
     if (!atRequestedLocation()) return;
     if (!owner.canInspect || history.graphSha256 === null || history.page === null) return;
     const retained = nextBaseline?.snapshot.graphSha256 === history.graphSha256 ? nextBaseline : null;
-    if (!retained) setSavedBaseline(null);
     const controller = begin(history, owner);
     try {
       const data = await loadReport(controller, history, owner, page, reportId);
@@ -232,11 +231,16 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
     ? validationComparisonSnapshot(report, { jobId, runId, graphSha256: history.graphSha256, owner: selected }) : null,
   [report, history, selected, jobId, runId]);
   const loading = view?.loading ?? false;
+  const section = useRef<HTMLElement>(null);
+  const casesRegion = useRef<HTMLDivElement>(null);
+  const readButton = useRef<HTMLButtonElement>(null);
+  useTraversalFocus(section, navigation?.search ?? '', () => casesRegion.current ?? readButton.current,
+    !loading && (view !== null || (!requested.location && !requested.invalid)));
   const flag = (value: boolean | null) => value === null ? copy.notCompared : value ? copy.matches : copy.differs;
-  return <section class="retained-cases" aria-labelledby="recorded-validation-title">
+  return <section ref={section} class="retained-cases" aria-labelledby="recorded-validation-title">
     <h2 id="recorded-validation-title">{copy.title}</h2>
     <p>{copy.scope}</p>
-    <button type="button" disabled={loading} onClick={() => { void readHistory(); }}>{copy.read}</button>
+    <button type="button" ref={readButton} disabled={loading} onClick={() => { void readHistory(); }}>{copy.read}</button>
     {loading && <p role="status">{copy.loading}</p>}
     {view?.error && <p role="alert">{view.error}</p>}
     {history && <>
@@ -330,7 +334,6 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
                 if (!atRequestedLocation()) return;
                 if (history && selected) {
                   const saved = { binding, snapshot: comparisonSnapshot, history, owner: selected, page: cases.page, receipt: receiptOf(report) };
-                  setSavedBaseline(saved); setComparisonPage(1);
                   void readCases(baseline.history, baseline.owner, baseline.page, baseline.snapshot.reportId, saved);
                 }
               }} />}
@@ -339,7 +342,7 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
         <dl><dt>{copy.source}</dt><dd><code>{cases.sourceSha256}</code></dd><dt>{copy.corpus}</dt><dd><code>{cases.corpusSha256}</code></dd>
           <dt>{copy.inputs}</dt><dd>{cases.totalInputs}</dd><dt>{copy.matched}</dt><dd>{cases.matchedInputs ?? copy.notCompared}</dd></dl>
         <p>{copy.casePage} {cases.page} / {cases.totalPages}</p>
-        <div class="retained-case-table" role="region" aria-label={copy.cases} tabIndex={0}>
+        <div ref={casesRegion} class="retained-case-table" role="region" aria-label={copy.cases} tabIndex={0}>
           <table><caption>{copy.cases}</caption><thead><tr><th scope="col">{copy.case}</th><th scope="col">{copy.outcome}</th>
             <th scope="col">{copy.exit}</th><th scope="col">{copy.stdout}</th><th scope="col">{copy.stderr}</th><th scope="col">{copy.previews}</th>
           </tr></thead><tbody>{cases.items.map(item => <tr key={item.caseId}>

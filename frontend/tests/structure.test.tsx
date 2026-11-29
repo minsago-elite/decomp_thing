@@ -454,15 +454,19 @@ it('restores the function filters, sort and page cursor through Back, Forward an
     await waitFor(() => expect(location.search).toBe(paged));
     await screen.findByText('Showing 4–5 of 5 matching functions (5 recorded).');
 
+    screen.getByRole('button', { name: copy.first }).focus();
     await traverse('back', filters);
     await screen.findByText('Showing 1–3 of 5 matching functions (5 recorded).');
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: copy.results }));
     expect(form()).toEqual({ search: 'help', evidence: 'unresolved', sort: 'name' });
     await traverse('back', '');
     await waitFor(() => expect(form()).toEqual(initial));
     await traverse('forward', filters);
     await waitFor(() => expect(form()).toEqual({ search: 'help', evidence: 'unresolved', sort: 'name' }));
+    screen.getByRole('button', { name: copy.next }).focus();
     await traverse('forward', paged);
     await screen.findByText('Showing 4–5 of 5 matching functions (5 recorded).');
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: copy.results }));
     view.unmount(); transport.get.mockClear();
     render(<App basePath="/nested" session={auth} />);
     await screen.findByText('Showing 4–5 of 5 matching functions (5 recorded).');
@@ -501,3 +505,41 @@ it('restores the module detail owned-kind selection through Back, Forward and re
     expect(transport.get.mock.calls.every(([, path]) => path.includes('kind=globals'))).toBe(true);
   } finally { auth.dispose(); }
 }, 15000);
+
+it.each(['modules', 'modules/extra'])('hands pagination focus to restored %s results and respects a move during Forward', async path => {
+  const auth = await session();
+  const owned = path === 'modules/extra';
+  const module = fixture<ModuleDetail>('module-detail'), modules = fixture<ModuleInventory>('module-inventory');
+  const cursor = inventory.page.nextCursor!;
+  if (owned) module.owned!.page.nextCursor = cursor;
+  else modules.page.nextCursor = cursor;
+  const first = owned ? module : modules;
+  const last = owned ? { ...module, owned: { ...module.owned!, page: { ...module.owned!.page, nextCursor: null } } }
+    : { ...modules, page: { ...modules.page, nextCursor: null } };
+  transport.get.mockImplementation((_kind, route) => Promise.resolve({ data: route.includes('cursor=') ? last : first }));
+  history.replaceState(null, '', revision + '/' + path);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    fireEvent.click(await screen.findByRole('button', { name: copy.next }));
+    const start = await screen.findByRole('button', { name: copy.first });
+    await waitFor(() => expect(start).toHaveProperty('disabled', false));
+    start.focus();
+    await act(() => { history.back(); });
+    const title = owned ? copy.ownedTitle : copy.moduleResults;
+    await waitFor(() => {
+      expect(location.search).toBe('');
+      expect(document.activeElement).toBe(screen.getByRole('heading', { name: title }));
+    });
+
+    let finish: (() => void) | undefined;
+    transport.get.mockImplementation(() => new Promise(resolve => { finish = () => resolve({ data: last }); }));
+    screen.getByRole('button', { name: copy.next }).focus();
+    await act(() => { history.forward(); });
+    await waitFor(() => expect(finish).toBeDefined());
+    const link = screen.getByRole('link', { name: copy.returnAttempt });
+    link.focus();
+    await act(() => { finish!(); });
+    await screen.findByRole('heading', { name: title });
+    expect(document.activeElement).toBe(link);
+  } finally { auth.dispose(); }
+});

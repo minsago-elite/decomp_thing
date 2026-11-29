@@ -41,6 +41,7 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
   const availability = useBrowserAvailability();
   const [buffer, setBuffer] = useState<LogBuffer | null>(null);
   const [status, setStatus] = useState<Status>({ state: 'loading' });
+  const loading = useRef(false); loading.current = status.state === 'loading';
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [follow, setFollow] = useState<Follow>('off');
@@ -197,8 +198,11 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     const active = requests.current;
     // A traversal ends every outstanding read at once, before the restored entry renders or reads.
     const onTraversal = () => {
+      // An identical entry can reuse the displayed window and its focused controls. If the
+      // entry was still loading, restart its read even when the URL did not change.
+      const needsRead = loading.current || (requests.current.size > 0 && !bufferRef.current);
       cancelReads();
-      setTraversal(value => value + 1);
+      if (needsRead) setTraversal(value => value + 1);
     };
     window.addEventListener('popstate', onTraversal, true);
     return () => {

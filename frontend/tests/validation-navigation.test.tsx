@@ -298,3 +298,54 @@ it('keeps the address and explains when a validation selection has no room in it
     expect(screen.queryByText(/could not be read/u)).toBeNull();
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
+
+it('keeps the applied validation report, baseline and comparison window after an oversized case selection', async () => {
+  respondRouted(); const auth = await routedSession();
+  const selection = { ...saved('after', 2), baseline: selected('before'), comparisonPage: 2 };
+  // A literal tilde takes three characters when the new combined query is serialized.
+  const crowded = (validationSearch(selection) + '&other=').padEnd(4096, '~');
+  install(crowded);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText('case_21');
+    const entries = history.length;
+    fireEvent.click(screen.getByRole('button', { name: 'Next validation cases' }));
+    await screen.findByText(/^The address is too long to also save this validation selection/u);
+    expect(screen.getByText('case_21')).toBeTruthy();
+    expect(screen.queryByText('case_41')).toBeNull();
+    expect(screen.getByRole('link', { name: 'Download this validation page JSON' }).getAttribute('href')).toContain('validation_after');
+    expect(screen.getByRole('table', { name: 'Complete-corpus mismatch changes' }).querySelectorAll('tbody tr')).toHaveLength(7);
+    expect(location.search).toBe(crowded);
+    expect(history.length).toBe(entries);
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it('moves focus to restored validation cases and respects a focus change during the next traversal', async () => {
+  respondRouted(); const auth = await routedSession();
+  const first = validationSearch(saved());
+  install(first);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Next validation cases' }));
+    await screen.findByText('case_21');
+    const second = location.search;
+    screen.getByRole('button', { name: 'Previous validation cases' }).focus();
+    await traverse('back', first);
+    await screen.findByText('case_1');
+    expect(document.activeElement).toBe(screen.getByRole('region', { name: 'Recorded validation cases' }));
+
+    const serve = transport.get.getMockImplementation()!;
+    let finish: (() => void) | undefined;
+    transport.get.mockImplementation((kind, path, options) => kind === 'report'
+      ? new Promise(resolve => { finish = () => resolve(serve(kind, path, options)); }) : serve(kind, path, options));
+    screen.getByRole('button', { name: 'Next validation cases' }).focus();
+    await traverse('forward', second);
+    await waitFor(() => expect(finish).toBeDefined());
+    const link = screen.getAllByRole('link')[0]!;
+    link.focus();
+    link.blur();
+    await act(() => { finish!(); });
+    await screen.findByText('case_21');
+    expect(document.activeElement).toBe(document.body);
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);

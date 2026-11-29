@@ -156,7 +156,13 @@ export function ArtifactCatalog({ jobId, runId, revisionId, basePath, onDeleted 
     {invalid && <p role="alert">{copy.invalidSaved}</p>}
     {tooLong && <p role="alert">{copy.addressTooLong}</p>}
     {revisionId !== null && <label><input type="checkbox" checked={selection.revisionOnly} disabled={current.loading}
-      onChange={event => { select({ request: selection.request || 1, revisionOnly: (event.target as HTMLInputElement).checked, cursor: null }); }} /> {copy.revisionOnly}</label>}
+      onChange={event => {
+        const checkbox = event.currentTarget, revisionOnly = checkbox.checked;
+        // The browser toggled this control before the event. Keep it at the applied value
+        // until selection succeeds, including repeat refusals that cause no render.
+        checkbox.checked = selection.revisionOnly;
+        select({ request: selection.request || 1, revisionOnly, cursor: null });
+      }} /> {copy.revisionOnly}</label>}
     <button type="button" disabled={current.loading} onClick={() => { select({ ...selection, request: selection.request + 1, cursor: null }, selection.request > 0); }}>
       {selection.request ? copy.refresh : copy.read}</button>
     {current.loading && <p role="status">{copy.loading}</p>}

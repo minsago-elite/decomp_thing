@@ -263,6 +263,26 @@ it('settles the initial log read after Back between identical entries', async ()
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
+it('keeps the loaded log and focused search input on Back and Forward through duplicate entries', async () => {
+  const auth = await session();
+  history.replaceState(null, '', logs);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(showing(801, 1000));
+    const field = screen.getByRole('textbox', { name: 'Search the whole log' });
+    fireEvent.input(field, { target: { value: 'needle' } });
+    field.focus();
+    history.pushState(null, '', logs);
+    for (const direction of ['back', 'forward'] as const) {
+      const popped = new Promise(resolve => window.addEventListener('popstate', resolve, { once: true }));
+      await act(async () => { history[direction](); await popped; });
+      expect(screen.getByText(showing(801, 1000))).toBeTruthy();
+      expect(document.activeElement).toBe(field);
+      expect(logReads()).toEqual(['?tail=true&limit=200']);
+    }
+  } finally { auth.dispose(); cleanup(); }
+});
+
 it('ignores a range response once the browser address changes before the traversal listener runs', async () => {
   const auth = await session();
   history.replaceState(null, '', logs);

@@ -3,6 +3,7 @@ import type { ComponentChildren } from 'preact';
 import { useLocation } from 'preact-iso/router';
 import { structureCopy as copy } from '../copy/structure';
 import { ApiClientError } from '../api/errors';
+import { useTraversalFocus } from '../shared/traversalFocus';
 import { useHeadingHandoff } from '../shared/useHeadingHandoff';
 import { message } from '../shared/messages';
 import type { EntityDetail, FunctionInventory, ModuleDetail, ModuleInventory, StructureEntity, StructureReference,
@@ -139,20 +140,28 @@ function EvidenceMeanings() {
   </details>;
 }
 
+/** A chosen page or a traversal that loses its paging control lands on the restored results. */
+function useInventoryFocus(search: string, state: SourceReadState<unknown>['state']) {
+  const results = useRef<HTMLHeadingElement>(null);
+  const pages = useRef<HTMLElement>(null);
+  const moveFocus = useHeadingHandoff(results, false);
+  useTraversalFocus(pages, search, () => results.current ?? document.getElementById('structure-title'), state !== 'loading');
+  useLayoutEffect(() => {
+    if (state !== 'loading' && moveFocus.current) { moveFocus.current = false; results.current?.focus(); }
+  }, [state, search, moveFocus]);
+  return { pages, results, moveFocus };
+}
+
 function Functions({ selected, basePath, search }: { selected: SourceSelection; basePath: string; search: string }) {
   const location = useLocation();
   const { client } = usePrivateTransport(basePath);
   const query = functionLocation(search);
   const [draft, setDraft] = useState<FunctionQuery>(() => withField(query, 'cursor', ''));
-  const results = useRef<HTMLHeadingElement>(null);
-  const moveFocus = useHeadingHandoff(results, false);
   const key = [selected.jobId, selected.runId, selected.revisionId, search].join('/');
   const [read, refresh] = useStructureRead<FunctionInventory>(key, async signal =>
     bindStructure((await client.get('functionInventory', functionReadRoute(selected, query), { signal })).data, selected));
+  const { pages, results, moveFocus } = useInventoryFocus(search, read.state);
   useEffect(() => { setDraft(withField(query, 'cursor', '')); }, [search]);
-  useLayoutEffect(() => {
-    if (read.state !== 'loading' && moveFocus.current) { moveFocus.current = false; results.current?.focus(); }
-  }, [read]);
   const data = read.state === 'ready' ? read.value : null;
   const go = (next: FunctionQuery, cursor?: string) => {
     const nextSearch = functionSearch(withField(next, 'cursor', cursor ?? ''));
@@ -200,7 +209,7 @@ function Functions({ selected, basePath, search }: { selected: SourceSelection; 
           matched: data.matchedFunctions, total: data.totalFunctions })}</p>
       {data.items.length > 0 && <EntityTable items={data.items} basePath={basePath} selected={selected} version={data.structureVersion} caption={copy.functionsTitle} />}
     </>}
-    <nav class="job-actions" aria-label={copy.pages}>
+    <nav ref={pages} class="job-actions" aria-label={copy.pages}>
       <button type="button" disabled={read.state === 'loading' || query.cursor === undefined} onClick={() => go(query)}>{copy.first}</button>
       <button type="button" disabled={read.state === 'loading' || !data?.page.nextCursor} onClick={() => {
         if (data?.page.nextCursor) go(query, data.page.nextCursor);
@@ -213,12 +222,10 @@ function Modules({ selected, basePath, search }: { selected: SourceSelection; ba
   const location = useLocation();
   const { client } = usePrivateTransport(basePath);
   const { cursor, version } = listLocation(search);
-  const results = useRef<HTMLHeadingElement>(null);
-  const moveFocus = useRef(false);
   const key = [selected.jobId, selected.runId, selected.revisionId, search].join('/');
   const [read, refresh] = useStructureRead<ModuleInventory>(key, async signal => bindStructure((await client.get('moduleInventory',
     structureReadRoute(selected, 'modules', null, { limit: MODULE_PAGE_LIMIT, ...(cursor ? { cursor } : {}), ...(version ? { version } : {}) }), { signal })).data, selected, version));
-  useEffect(() => { if (read.state !== 'loading' && moveFocus.current) { moveFocus.current = false; results.current?.focus(); } }, [read]);
+  const { pages, results, moveFocus } = useInventoryFocus(search, read.state);
   const data = read.state === 'ready' ? read.value : null;
   const offset = cursor ? Number(cursor.split('_')[1]) : 0;
   const summary = data?.summary;
@@ -264,7 +271,7 @@ function Modules({ selected, basePath, search }: { selected: SourceSelection; ba
         </tr>)}</tbody>
       </table></div>
     </>)}
-    <nav class="job-actions" aria-label={copy.modulePages}>
+    <nav ref={pages} class="job-actions" aria-label={copy.modulePages}>
       <button type="button" disabled={read.state === 'loading' || cursor === undefined} onClick={() => { moveFocus.current = true; location.route(structureListPath(basePath, selected, 'modules')); }}>{copy.first}</button>
       <button type="button" disabled={read.state === 'loading' || !data?.page.nextCursor} onClick={() => {
         if (data?.page.nextCursor) { moveFocus.current = true; location.route(structureListPath(basePath, selected, 'modules', `?cursor=${data.page.nextCursor}`)); }
@@ -285,12 +292,10 @@ function Module({ selected, basePath, selector, search }: { selected: SourceSele
   const location = useLocation();
   const { client } = usePrivateTransport(basePath);
   const { cursor, version, kind = 'functions' } = listLocation(search, ['kind']);
-  const results = useRef<HTMLHeadingElement>(null);
-  const moveFocus = useRef(false);
   const key = [selected.jobId, selected.runId, selected.revisionId, selector, search].join('/');
   const [read, refresh] = useStructureRead<ModuleDetail>(key, async signal => bindStructure((await client.get('moduleDetail',
     structureReadRoute(selected, 'modules', selector, { kind, limit: OWNED_PAGE_LIMIT, ...(cursor ? { cursor } : {}), ...(version ? { version } : {}) }), { signal })).data, selected, version));
-  useEffect(() => { if (read.state !== 'loading' && moveFocus.current) { moveFocus.current = false; results.current?.focus(); } }, [read]);
+  const { pages, results, moveFocus } = useInventoryFocus(search, read.state);
   const data = read.state === 'ready' ? read.value : null;
   const module = data?.module, owned = data?.owned;
   const base = structureItemPath(basePath, selected, 'modules', selector);
@@ -331,7 +336,7 @@ function Module({ selected, basePath, selector, search }: { selected: SourceSele
     {owned && data && (owned.total === 0 ? <p role="status">{message(copy.noOwned, { kind: kindLabel.toLowerCase() })}</p> : <>
       <p role="status">{message(copy.ownedRange, { first: offset + 1, last: offset + owned.items.length, total: owned.total, kind: kindLabel.toLowerCase() })}</p>
       <EntityTable items={owned.items} basePath={basePath} selected={selected} version={data.structureVersion} caption={kindLabel} />
-      <nav class="job-actions" aria-label={copy.pages}>
+      <nav ref={pages} class="job-actions" aria-label={copy.pages}>
         <button type="button" disabled={read.state === 'loading' || cursor === undefined} onClick={() => route({ kind })}>{copy.first}</button>
         <button type="button" disabled={read.state === 'loading' || !owned.page.nextCursor} onClick={() => {
           if (owned.page.nextCursor) route({ kind, cursor: owned.page.nextCursor });
@@ -456,7 +461,7 @@ export default function Structure({ jobId, runId, revisionId, selector, view, ba
   const generation = state?.status === 'authenticated' ? state.generation : 0;
   const keyed = `${generation}/${jobId}/${runId}/${revisionId}/${view}/${selector ?? ''}`;
   return <section class="source-navigation structure-view" aria-labelledby="structure-title">
-    <h1 id="structure-title">{TITLES[view]}</h1>
+    <h1 id="structure-title" tabIndex={-1}>{TITLES[view]}</h1>
     {valid ? <>
       <p><a href={runPath(basePath, jobId, runId)}>{copy.returnAttempt}</a></p>
       {session && state?.status === 'authenticated'

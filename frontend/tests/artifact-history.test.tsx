@@ -197,6 +197,25 @@ it('explains when other attempt query state leaves no room for the catalog in th
   } finally { auth.dispose(); cleanup(); }
 });
 
+it('restores the applied artifact checkbox after each refused filter change', async () => {
+  const auth = await session();
+  const search = '?artifacts=run&note='.padEnd(4096, 'a');
+  history.replaceState(null, '', overview + search);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText('Showing 3 artifacts on this page.');
+    const entries = history.length;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      fireEvent.click(revisionFilter());
+      await screen.findByText(/^The address is too long to also save the artifact list/u);
+      expect(revisionFilter()).toHaveProperty('checked', false);
+      expect(location.search).toBe(search);
+      expect(history.length).toBe(entries);
+      expect(artifactReads()).toEqual([catalog('')]);
+    }
+  } finally { auth.dispose(); cleanup(); }
+});
+
 it('keeps the browser scroll position when a restored list takes focus, but not after an explicit read', async () => {
   const auth = await session();
   const focus = vi.spyOn(HTMLElement.prototype, 'focus');

@@ -25,7 +25,11 @@ export function useTraversalFocus(root: RefObject<Element>, location: string,
     // A deliberate press on the page decides where focus goes; it is never remembered as focus to restore.
     let pressing = false;
     const press = () => { pressing = true; pending.current = null; unfocused.current = null; setTimeout(() => { pressing = false; }, 0); };
-    const into = () => { unfocused.current = null; };
+    const into = () => {
+      // A reader can move to another control and blur it again before a slow read settles.
+      pending.current = null;
+      unfocused.current = null;
+    };
     const out = (event: FocusEvent) => {
       const target = event.target;
       unfocused.current = !pressing && event.relatedTarget === null && target instanceof Element && root.current?.contains(target)
