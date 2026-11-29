@@ -124,11 +124,15 @@ type CatalogArtifact = Artifacts['items'][number];
  * One server-authorized catalog entry. The availability line is the only place a digest state is named: an available
  * file has an observed digest; an inventory-checked file is still observed, never validated or accepted (#551).
  */
-export function ArtifactEntry({ item, heading: Heading = 'h3', changed = false }: { item: CatalogArtifact; changed?: boolean; heading?: 'h3' | 'h4' }) {
+export function ArtifactEntry({ item, heading: Heading = 'h3', withdrawn }: { item: CatalogArtifact; withdrawn?: 'changed' | 'missing' | undefined; heading?: 'h3' | 'h4' }) {
+  const availability = withdrawn === 'missing' ? copy.missingSinceListing
+    : withdrawn === 'changed' ? copy.changedSinceListing
+    : item.verification === 'source-inventory-checked' ? copy.inventoryChecked : copy.available;
   return <>
     <Heading>{copy.family[item.family!]}</Heading>
-    <p class={!changed && item.verification === 'source-inventory-checked' ? 'artifact-inventory-checked' : 'artifact-unverified'}>
-      <strong>{changed ? copy.changedSinceListing : item.verification === 'source-inventory-checked' ? copy.inventoryChecked : copy.available}</strong></p>
+    <p class={!withdrawn && item.verification === 'source-inventory-checked' ? 'artifact-inventory-checked' : 'artifact-unverified'}>
+      <strong>{availability}</strong></p>
+    {!withdrawn && item.family === 'source-archive' && item.binding.revisionId !== null && <p>{copy.archiveVerification}</p>}
     <dl class="job-facts">
       <dt>{copy.size}</dt><dd>{formatExactBytes(item.sizeBytes)}</dd>
       <dt>{copy.digest}</dt><dd><code>{item.sha256}</code></dd>
@@ -136,7 +140,7 @@ export function ArtifactEntry({ item, heading: Heading = 'h3', changed = false }
       <dt>{copy.role}</dt><dd>{item.role}</dd>
       <dt>{copy.revision}</dt><dd>{item.binding.revisionId === null ? copy.noRevision : <code>{item.binding.revisionId}</code>}</dd>
     </dl>
-    {!changed && (item.content?.projection === 'unavailable'
+    {!withdrawn && (item.content?.projection === 'unavailable'
       ? <p class="artifact-projection-unavailable"><strong>{copy.projectionUnavailable}</strong></p>
       : <>
         <p>{item.content?.projection === 'redacted' ? copy.projectionRedacted : copy.downloadCheck}</p>

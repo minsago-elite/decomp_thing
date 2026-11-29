@@ -51,13 +51,6 @@ function AttemptFact({ basePath, jobId, runId }: { basePath: string; jobId: stri
 
 type Read<T, F> = { key: string; loading: boolean; data: T | null; failure: F | null; error: unknown };
 
-/** Keep a failed byte check with this listed row until a new page or a successful detail read replaces it. */
-function ListedArtifact({ item, changed }: { item: Artifact; changed: boolean | null }) {
-  const [withdrawn, setWithdrawn] = useState(false);
-  useLayoutEffect(() => { if (changed !== null) setWithdrawn(changed); }, [changed]);
-  return <ArtifactEntry item={item} changed={changed ?? withdrawn} />;
-}
-
 /**
  * Job Artifacts (#551): one bounded, server-authorized catalog page for every attempt or one attempt/revision, with
  * the filter, page and inspected artifact kept in the address (#495). Links push deliberate navigation; Refresh and
@@ -100,6 +93,19 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
   useEffect(() => onLibraryChange(basePath, () => setRefresh(value => value + 1)), [basePath]);
 
   const run = saved?.run ?? null, revision = saved?.revision ?? null, cursor = saved?.cursor ?? null, artifact = saved?.artifact ?? null;
+  const selection = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    if (!artifact) return undefined;
+    const onHistory = () => {
+      const from = document.activeElement;
+      if (!from || !selection.current?.contains(from) || window.location.pathname !== jobArtifactsPath(basePath, jobId)) return;
+      if (!new URLSearchParams(window.location.search).has('artifact')) {
+        moveFocus.current = { from, to: 'inspect', inspectId: artifact };
+      }
+    };
+    window.addEventListener('popstate', onHistory, true);
+    return () => { window.removeEventListener('popstate', onHistory, true); };
+  }, [artifact, basePath, jobId]);
   const listKey = saved === null ? '' : [jobId, run, revision, cursor, refresh].join('/');
   const [list, setList] = useState<Read<ArtifactPage, CatalogFailure>>({ key: '', loading: false, data: null, failure: null, error: null });
   useEffect(() => {
@@ -139,6 +145,23 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
 
   const page = list.key === listKey ? list : { key: listKey, loading: !!listKey, data: null, failure: null, error: null };
   const selected = detail.key === detailKey ? detail : { key: detailKey, loading: !!detailKey, data: null, failure: null, error: null };
+  // A detail read can finish before the list response that still contains the old descriptor.
+  const [withdrawn, setWithdrawn] = useState<ReadonlyMap<string, 'changed' | 'missing'>>(new Map());
+  useLayoutEffect(() => { setWithdrawn(new Map()); }, [listKey]);
+  useLayoutEffect(() => {
+    setWithdrawn(previous => {
+      const next = new Map(previous);
+      if (page.data) {
+        const listed = new Set(page.data.items.map(item => item.artifactId));
+        for (const id of next.keys()) if (!listed.has(id)) next.delete(id);
+      }
+      if (artifact && (!page.data || page.data.items.some(item => item.artifactId === artifact))) {
+        if (selected.failure === 'changed' || selected.failure === 'missing') next.set(artifact, selected.failure);
+        else if (selected.data) next.delete(artifact);
+      }
+      return next;
+    });
+  }, [listKey, page.data, artifact, selected.data, selected.failure]);
   useLayoutEffect(() => {
     if (artifact && inspectedByControl.current === artifact && selected.failure && document.activeElement === detailHeading.current) {
       detailError.current?.focus();
@@ -179,7 +202,7 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
     {run !== null && <p><a href={href({ run: null, revision: null, cursor: null })} onClick={event => { focusLink(event, 'list'); }}>{copy.showAllAttempts}</a></p>}
     <button type="button" disabled={page.loading} onClick={event => { replace({ cursor: null }, event.currentTarget); }}>{copy.refresh}</button>
 
-    {artifact !== null && <section aria-labelledby="selected-artifact-title" class="artifact-selected">
+    {artifact !== null && <section ref={selection} aria-labelledby="selected-artifact-title" class="artifact-selected">
       <h2 id="selected-artifact-title" ref={detailHeading} tabIndex={-1}>{copy.selectedTitle}</h2>
       <p>{message(copy.selectedIdentity, { id: <code>{artifact}</code> })}</p>
       {selected.loading && <p role="status">{copy.detailLoading}</p>}
@@ -203,8 +226,7 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
       <p>{artifactCopy.acceptance}</p>
       <ul ref={listRows} class="job-list" aria-labelledby="artifact-list-title">
         {data.items.map(item => item.binding.runId !== null && <li key={item.artifactId}>
-          <ListedArtifact item={item} changed={item.artifactId !== artifact ? null
-            : selected.failure === 'changed' ? true : selected.data ? false : null} />
+          <ArtifactEntry item={item} withdrawn={withdrawn.get(item.artifactId)} />
           <AttemptFact basePath={basePath} jobId={jobId} runId={item.binding.runId} />
           <p class="job-actions">
             {item.artifactId === artifact ? <strong aria-current="true">{copy.inspected}</strong>

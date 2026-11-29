@@ -90,7 +90,7 @@ it('keeps the job catalog filter, page and inspected artifact in the address thr
     expect(screen.getByText('Showing artifacts from every recorded attempt.')).toBeTruthy();
     expect(catalogReads()).toEqual([`${api}?limit=50`]);
     // The available file and its observed digest stay distinct from a validated artifact.
-    expect(within(list()).getAllByText(/^Available file, digest not validated/u)).toHaveLength(2);
+    expect(within(list()).getAllByText(/^Available file\. The catalog computed/u)).toHaveLength(2);
     const entries = history.length;
 
     // Inspecting pushes one entry and reads only that artifact's detail, never the list again.
@@ -205,8 +205,15 @@ it('explains a stale saved attempt or revision with its identity and never widen
   } finally { auth.dispose(); }
 });
 
+function serveDownloadableProgress() {
+  const item = { ...progress, content: { projection: 'redacted' } };
+  replies.set(`${api}?limit=50`, ok({ ...jobPage, data: { ...jobPage.data, items: [exploration, item] } }));
+  return ok({ apiVersion: 1, kind: 'artifact', requestId: 'request_detail_2', data: item });
+}
+
 it('explains a missing or changed saved artifact by its identity and never shows other bytes for it', async () => {
   const auth = await session();
+  serveDownloadableProgress();
   const gone = `exploration_${'0'.repeat(32)}_${'0'.repeat(64)}`;
   replies.set(`${api}/${gone}`, problem(404, 'NOT_FOUND'));
   replies.set(`${api}/${progress.artifactId}`, problem(409, 'ARTIFACT_CHANGED'));
@@ -222,6 +229,7 @@ it('explains a missing or changed saved artifact by its identity and never shows
 
     const inspectName = 'Inspect agent-progress.json from attempt run_example_2';
     const inspect = within(list()).getByRole('link', { name: inspectName });
+    expect(within(list()).getByRole('link', { name: 'Download agent-progress.json' })).toBeTruthy();
     const otherDownload = within(list()).getByRole('link', { name: 'Download exploration.json' });
     inspect.focus();
     fireEvent.click(inspect);
@@ -237,6 +245,58 @@ it('explains a missing or changed saved artifact by its identity and never shows
     expect(screen.queryByRole('link', { name: 'Download agent-progress.json' })).toBeNull();
     await waitFor(() => expect(here()).toBe(catalog()));
     expect(screen.queryByRole('heading', { name: 'Selected artifact' })).toBeNull();
+  } finally { auth.dispose(); }
+});
+
+it.each([[404, 'NOT_FOUND'], [409, 'ARTIFACT_CHANGED']] as const)(
+  'keeps a detail %s with the listed identity when the list arrives after close', async (status, code) => {
+    const auth = await session();
+    const detailPath = `${api}/${progress.artifactId}`;
+    const success = serveDownloadableProgress();
+    replies.set(detailPath, problem(status, code));
+    const fetchNow = vi.mocked(fetch).getMockImplementation()!;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(fetch).mockImplementation(async (...args) => {
+      const result = await fetchNow(...args);
+      if (typeof args[0] === 'string' && args[0].endsWith('?limit=50')) await held;
+      return result;
+    });
+    history.replaceState(null, '', catalog({ artifact: progress.artifactId }));
+    try {
+      render(<App basePath="/nested" session={auth} />);
+      await screen.findByRole('alert');
+      fireEvent.click(screen.getByRole('link', { name: 'Close the selected artifact' }));
+      await waitFor(() => expect(here()).toBe(catalog()));
+      release();
+      await screen.findByText('Showing 2 artifacts on this page.');
+      expect(within(list()).queryByRole('link', { name: 'Download agent-progress.json' })).toBeNull();
+      expect(within(list()).getByRole('link', { name: 'Download exploration.json' })).toBeTruthy();
+      expect(within(list()).getByText(status === 404 ? /^This file is no longer available/u : /^This file changed after listing/u)).toBeTruthy();
+      replies.set(detailPath, success);
+      fireEvent.click(within(list()).getByRole('link', { name: 'Inspect agent-progress.json from attempt run_example_2' }));
+      expect(await within(list()).findByRole('link', { name: 'Download agent-progress.json' })).toBeTruthy();
+    } finally { release(); auth.dispose(); }
+  },
+);
+
+it('restores focus after Back closes a focused detail and preserves focus moved outside it', async () => {
+  const auth = await session();
+  history.replaceState(null, '', catalog());
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const name = `Inspect exploration.json from attempt ${runId}`;
+    const inspect = await screen.findByRole('link', { name });
+    inspect.focus();
+    fireEvent.click(inspect);
+    await waitFor(() => expect(document.activeElement?.id).toBe('selected-artifact-title'));
+    await traverse('back', catalog());
+    expect(document.activeElement).toBe(within(list()).getByRole('link', { name }));
+    await traverse('forward', catalog({ artifact: exploration.artifactId }));
+    const elsewhere = screen.getByRole('link', { name: 'Return to job overview' });
+    elsewhere.focus();
+    await traverse('back', catalog());
+    expect(document.activeElement).toBe(elsewhere);
   } finally { auth.dispose(); }
 });
 
