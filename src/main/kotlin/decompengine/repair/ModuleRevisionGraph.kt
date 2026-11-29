@@ -1446,6 +1446,9 @@ data class RepairRollbackRecord(
     }
 }
 
+/** The canonical head and, when one exists, the unaccepted provisional head. */
+internal data class RevisionHeads(val canonicalHeadId: String, val provisionalHeadId: String?)
+
 data class ModuleRevisionGraphSnapshot(
     val profileId: String,
     val profileSha256: String,
@@ -2313,6 +2316,13 @@ internal class ModuleRevisionGraph private constructor(
                 immutableList(state.runs),
             )
         }
+
+    /**
+     * Constant-size display read of the canonical and provisional heads. It copies no nodes, so a
+     * progress projection can sample them without the cost of a full [snapshot].
+     */
+    internal val headIdentities: RevisionHeads
+        @Synchronized get() = graphOperation { RevisionHeads(state.headId, state.provisionalHeadId) }
 
     /** The immutable source-tree contract admitted by this graph's repair index, when present. */
     internal val declaredRoleProfile: ReconstructionProfile?

@@ -4,6 +4,7 @@ import java.nio.file.Path
 import java.time.Duration
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 const val AGENT_EXECUTION_CONTRACT_VERSION: Int = 1
 
@@ -277,54 +278,33 @@ data class AgentSessionReference(
 /**
  * Request-scoped observation that a harness bound its provider session before running the prompt.
  * It lets display observers correlate live events with the session that the terminal receipt
- * later records. It grants no authority: the receipt stays the session record of evidence, and a
- * conflicting second binding is retained as a conflict instead of replacing the first session.
- * Observer failures are contained so a display projection cannot fail the protocol.
+ * later records. It grants no authority: the receipt stays the session record of evidence.
+ *
+ * Binding runs no caller code: it publishes one immutable snapshot through a single atomic update,
+ * so nothing slow, throwing or interrupting can reach the protocol thread. The first session is
+ * never replaced, and the conflict flag only moves from false to true. Observers sample the
+ * snapshot when they need it.
  */
 class AgentSessionBinding internal constructor() {
-    private val monitor = Any()
-    private var bound: AgentSessionReference? = null
-    private var conflicted = false
-    private val observers = mutableListOf<(AgentSessionReference, Boolean) -> Unit>()
+    /** The first bound session and whether a different session was later bound. */
+    data class Snapshot(val session: AgentSessionReference, val conflict: Boolean)
 
-    val session: AgentSessionReference? get() = synchronized(monitor) { bound }
-    val conflict: Boolean get() = synchronized(monitor) { conflicted }
+    private val state = AtomicReference<Snapshot?>(null)
+
+    val snapshot: Snapshot? get() = state.get()
+    val session: AgentSessionReference? get() = state.get()?.session
+    val conflict: Boolean get() = state.get()?.conflict == true
 
     /** Record the provider session. Rebinding the same session is idempotent. */
     fun bind(session: AgentSessionReference) {
-        val notify = synchronized(monitor) {
-            val previous = bound
+        state.updateAndGet { current ->
             when {
-                previous == null -> bound = session
-                previous.harnessId == session.harnessId && previous.sessionId == session.sessionId -> return
-                conflicted -> return
-                else -> conflicted = true
+                current == null -> Snapshot(session, false)
+                current.conflict -> current
+                current.session.harnessId == session.harnessId && current.session.sessionId == session.sessionId -> current
+                else -> current.copy(conflict = true)
             }
-            requireNotNull(bound) to observers.toList()
         }
-        notify.second.forEach { observer -> contain { observer(notify.first, conflict) } }
-    }
-
-    /** The observer runs immediately when a session is already bound, then once per later change. */
-    fun observe(observer: (session: AgentSessionReference, conflict: Boolean) -> Unit) {
-        val current = synchronized(monitor) {
-            require(observers.size < MAXIMUM_OBSERVERS) { "too many session binding observers" }
-            observers += observer
-            bound?.let { it to conflicted }
-        }
-        current?.let { (session, conflict) -> contain { observer(session, conflict) } }
-    }
-
-    private inline fun contain(action: () -> Unit) {
-        try {
-            action()
-        } catch (failure: Exception) {
-            if (failure is InterruptedException) Thread.currentThread().interrupt()
-        }
-    }
-
-    private companion object {
-        const val MAXIMUM_OBSERVERS = 16
     }
 }
 

@@ -105,10 +105,10 @@ class AgentProgressCorrelationTest {
         AgentProgressJournal(root, "repair", listOf("baseline-1"), maximumQueuedEvents = 1024).use { journal ->
             val first = journal.beginTask("attempt-1", agreeing, "run", AgentTaskRevisionCorrelation("baseline-1", "parent-1"))
             events(first, firstSequence = 0)
-            first.complete(receipt(agreeing, null), AgentTaskRevisionCorrelation("baseline-1", "parent-1"))
+            first.complete(receipt(agreeing, null), AgentTaskCompletionRevisions.Observed(AgentTaskRevisionCorrelation("baseline-1", "parent-1")))
             val second = journal.beginTask("attempt-2", moved, "run", AgentTaskRevisionCorrelation("baseline-1"))
             second.event(AgentMessageEvent(0, "message", AgentMessageRole.ASSISTANT, "text", true))
-            second.complete(receipt(moved, null), AgentTaskRevisionCorrelation("baseline-2"))
+            second.complete(receipt(moved, null), AgentTaskCompletionRevisions.Observed(AgentTaskRevisionCorrelation("baseline-2")))
         }
         val text = rows(root).toString()
         assertFalse(text.contains("baseline-1"))
@@ -160,15 +160,117 @@ class AgentProgressCorrelationTest {
     }
 
     @Test
-    fun `session binding contains observer failures and bounds observers`() {
-        val request = request(createTempDirectory("progress-session-observer-"))
-        var observed = 0
-        request.sessionBinding.observe { _, _ -> throw IllegalStateException("display failure") }
-        request.sessionBinding.observe { _, _ -> observed++ }
-        request.sessionBinding.bind(AgentSessionReference("acp", "session"))
-        assertEquals(1, observed)
-        repeat(14) { request.sessionBinding.observe { _, _ -> } }
-        assertFailsWith<IllegalArgumentException> { request.sessionBinding.observe { _, _ -> } }
+    fun `session binding runs no caller code on the protocol thread`() {
+        // Binding publishes one immutable snapshot; it accepts no callback that could be slow,
+        // throw or interrupt the harness while a session is created or loaded.
+        val callbackTypes = AgentSessionBinding::class.java.methods.flatMap { it.parameterTypes.toList() }.filter {
+            kotlin.Function::class.java.isAssignableFrom(it) || it.isAnnotationPresent(FunctionalInterface::class.java)
+        }
+        assertEquals(emptyList(), callbackTypes)
+        val binding = request(createTempDirectory("progress-binding-")).sessionBinding
+        assertNull(binding.snapshot)
+        binding.bind(AgentSessionReference("acp", "first"))
+        binding.bind(AgentSessionReference("acp", "first"))
+        assertEquals(AgentSessionBinding.Snapshot(AgentSessionReference("acp", "first"), false), binding.snapshot)
+        binding.bind(AgentSessionReference("acp", "second"))
+        binding.bind(AgentSessionReference("acp", "first"))
+        assertEquals(AgentSessionBinding.Snapshot(AgentSessionReference("acp", "first"), true), binding.snapshot)
+    }
+
+    @Test
+    fun `concurrent bindings keep the first session and never clear a conflict`() {
+        val binding = request(createTempDirectory("progress-binding-race-")).sessionBinding
+        val start = java.util.concurrent.CountDownLatch(1)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
+        try {
+            val binders = (0 until 8).map { index ->
+                pool.submit<Unit> { start.await(); repeat(500) { binding.bind(AgentSessionReference("acp", "session-${(index + it) % 3}")) } }
+            }
+            val observed = mutableListOf<AgentSessionBinding.Snapshot>()
+            start.countDown()
+            while (binders.any { !it.isDone }) binding.snapshot?.let(observed::add)
+            binders.forEach { it.get() }
+            observed += binding.snapshot!!
+            assertEquals(1, observed.map { it.session }.distinct().size)
+            val firstConflict = observed.indexOfFirst { it.conflict }
+            assertTrue(firstConflict >= 0)
+            assertTrue(observed.drop(firstConflict).all { it.conflict }, "a conflict was cleared")
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `tasks begun after a conflict, and rows after it, all carry the conflict`() {
+        val root = createTempDirectory("progress-conflict-order-")
+        val request = request(root)
+        AgentProgressJournal(root, "reconstruction", maximumQueuedEvents = 1024).use { journal ->
+            val early = journal.beginTask("early", request)
+            request.sessionBinding.bind(AgentSessionReference("acp", "first"))
+            request.sessionBinding.bind(AgentSessionReference("acp", "second"))
+            // A task observed only after the conflict, and a later rebinding to the first session,
+            // can never present the conflict as resolved.
+            val late = journal.beginTask("late", request)
+            request.sessionBinding.bind(AgentSessionReference("acp", "first"))
+            early.event(AgentMessageEvent(0, "message", AgentMessageRole.ASSISTANT, "early", true))
+            late.event(AgentMessageEvent(0, "message", AgentMessageRole.ASSISTANT, "late", true))
+            early.complete(receipt(request, "first"))
+            late.complete(receipt(request, "first"))
+        }
+        // Only the early task's first row predates binding; every later row of both tasks is correlated.
+        val rows = rows(root).filter { "turnId" in it && "sessionIdSha256" in it }
+        assertEquals(listOf("task_started", "message", "message", "agent_finished", "agent_finished"), rows.map { it.kind })
+        rows.forEach { assertTrue(it.getValue("sessionCorrelationMismatch").jsonPrimitive.boolean, it.toString()) }
+        rows.forEach { assertEquals(sha256("first"), it.getValue("sessionIdSha256").jsonPrimitive.content) }
+    }
+
+    @Test
+    fun `a repair completion without a completion-time read is unverified, never agreement`() {
+        val root = createTempDirectory("progress-revision-unknown-")
+        val implicit = request(root)
+        val unknown = request(root)
+        AgentProgressJournal(root, "repair").use { journal ->
+            journal.beginTask("implicit", implicit, "run", AgentTaskRevisionCorrelation("baseline")).complete(receipt(implicit, null))
+            journal.beginTask("unknown", unknown, "run", AgentTaskRevisionCorrelation("baseline"))
+                .complete(receipt(unknown, null), AgentTaskCompletionRevisions.Unknown)
+        }
+        val finished = rows(root).filter { it.kind == "agent_finished" }
+        assertEquals(2, finished.size)
+        finished.forEach {
+            assertTrue(it.getValue("revisionCorrelationUnverified").jsonPrimitive.boolean)
+            assertFalse("revisionCorrelationMismatch" in it, it.toString())
+            assertFalse("baselineRevisionIdSha256" in it, it.toString())
+        }
+    }
+
+    @Test
+    fun `a page beginning at the attempt's validation status row keeps its turn's session and revisions`() {
+        val root = createTempDirectory("progress-status-")
+        val request = request(root)
+        AgentProgressJournal(root, "repair", maximumQueuedEvents = 1024).use { journal ->
+            val task = journal.beginTask("attempt-1", request, "run", AgentTaskRevisionCorrelation("baseline", "parent"))
+            request.sessionBinding.bind(AgentSessionReference("acp", "bound"))
+            task.event(AgentMessageEvent(0, "message", AgentMessageRole.ASSISTANT, "text", true))
+            task.complete(receipt(request, "receipt"),
+                AgentTaskCompletionRevisions.Observed(AgentTaskRevisionCorrelation("baseline", "parent")))
+            journal.runState(AgentWorkflowRunObservation("run", AgentWorkflowPhase.POLICY_CHECKING, "attempt-1", "attempt-1"))
+            journal.phase(AgentWorkflowPhase.BUILD_VALIDATING, "attempt-1")
+            journal.runState(AgentWorkflowRunObservation("run", AgentWorkflowPhase.UNRESOLVED, "other", "other-attempt"))
+        }
+        val all = rows(root)
+        val turn = all.first { it.kind == "task_started" }.getValue("turnId")
+        val validation = all.dropWhile { it.kind != "workflow_run_state" }
+        val (policy, building, other) = validation
+        for (row in listOf(policy, building)) {
+            val observation = webProgressObservation("job_fixture", "attempt_fixture", "cursor_fixture", row)
+            val fields = observation.getValue("payload").jsonObject.getValue("fields").jsonObject
+            assertEquals(turn, fields.getValue("turnId"))
+            // The status follows the receipt, the session record of evidence for the completed turn.
+            assertEquals(sha256("receipt"), fields.getValue("sessionIdSha256").jsonPrimitive.content)
+            assertEquals(sha256("baseline"), fields.getValue("baselineRevisionIdSha256").jsonPrimitive.content)
+            assertEquals(sha256("parent"), fields.getValue("provisionalParentRevisionIdSha256").jsonPrimitive.content)
+        }
+        listOf("turnId", "sessionIdSha256", "baselineRevisionIdSha256").forEach { assertFalse(it in other, other.toString()) }
     }
 
     private val JsonObject.kind get() = getValue("kind").jsonPrimitive.content

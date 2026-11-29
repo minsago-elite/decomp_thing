@@ -168,10 +168,16 @@ class AgentProgressJournal private constructor(
         val workflowRun = workflowRunId?.let { redactor.text(it) to digest(it) }
         val revisionCommitments = revisions?.let(::RevisionCommitments)
         val turnId = UUID.randomUUID().toString()
-        // The harness binds its provider session before the prompt; later rows carry that commitment.
-        val session = AtomicReference<SessionCorrelation?>()
-        request.sessionBinding.observe { bound, conflict ->
-            session.set(SessionCorrelation(digest(bound.sessionId), conflict))
+        // The harness binds its provider session before the prompt. Each row samples the request's
+        // immutable binding snapshot, so no observer runs on the protocol thread and a recorded
+        // conflict can never be cleared by a later or reordered observation.
+        val sampled = AtomicReference<Pair<AgentSessionBinding.Snapshot, SessionCorrelation>?>()
+        fun sessionSample(): SessionCorrelation? {
+            val snapshot = request.sessionBinding.snapshot ?: return null
+            sampled.get()?.let { (cached, correlation) -> if (cached === snapshot) return correlation }
+            return SessionCorrelation(digest(snapshot.session.sessionId), snapshot.conflict).also {
+                sampled.set(snapshot to it)
+            }
         }
         fun post(
             kind: String,
@@ -187,7 +193,7 @@ class AgentProgressJournal private constructor(
                 put("workflowRunIdSha256", commitment)
             }
             if (stampCorrelation) {
-                session.get()?.let {
+                sessionSample()?.let {
                     put("sessionIdSha256", it.commitment)
                     if (it.conflict) put("sessionCorrelationMismatch", true)
                 }
@@ -294,10 +300,11 @@ class AgentProgressJournal private constructor(
                 }
             }
 
-            override fun complete(receipt: AgentExecutionReceipt) = complete(receipt, null)
+            // Without an explicit completion-time read, revision agreement is unknown, never assumed.
+            override fun complete(receipt: AgentExecutionReceipt) = complete(receipt, AgentTaskCompletionRevisions.Unknown)
 
             @Synchronized
-            override fun complete(receipt: AgentExecutionReceipt, revisions: AgentTaskRevisionCorrelation?) {
+            override fun complete(receipt: AgentExecutionReceipt, revisions: AgentTaskCompletionRevisions) {
                 check(!finished) { "progress task already completed" }
                 require(receipt.requestBinding == binding) { "progress receipt belongs to another request" }
                 finished = true
@@ -306,8 +313,8 @@ class AgentProgressJournal private constructor(
                     is AgentExecutionOutcome.Returned -> outcome.result.session
                     is AgentExecutionOutcome.Failed -> outcome.failure.session
                 }?.let { digest(it.sessionId) }
-                val boundSession = session.get()
-                val completionRevisions = revisions?.let(::RevisionCommitments) ?: revisionCommitments
+                val boundSession = sessionSample()
+                val completionRevisions = (revisions as? AgentTaskCompletionRevisions.Observed)?.let { RevisionCommitments(it.revisions) }
                 // The completion row states the receipt's session and the completion-time revisions.
                 // Every earlier row of this turn carried the bound values; disagreement is surfaced here.
                 post("agent_finished", stampCorrelation = false) {
@@ -316,8 +323,10 @@ class AgentProgressJournal private constructor(
                         put("sessionCorrelationMismatch", boundSession.conflict || boundSession.commitment != receiptSession)
                     }
                     completionRevisions?.stamp(this)
-                    if (revisionCommitments != null && completionRevisions != null) {
-                        put("revisionCorrelationMismatch", !revisionCommitments.agrees(completionRevisions))
+                    if (revisionCommitments != null) {
+                        if (completionRevisions != null) {
+                            put("revisionCorrelationMismatch", !revisionCommitments.agrees(completionRevisions))
+                        } else put("revisionCorrelationUnverified", true)
                     }
                     put("validationPending", true)
                     when (val outcome = receipt.outcome) {
@@ -337,8 +346,27 @@ class AgentProgressJournal private constructor(
                         }
                     }
                 }
+                rememberCompletedTurn(taskIdSha256, CompletedTurn(turnId, receiptSession, completionRevisions))
             }
         }
+    }
+
+    /** Display commitments a completed turn established, for later status rows about the same attempt. */
+    private class CompletedTurn(val turnId: String, val session: String?, val revisions: RevisionCommitments?)
+
+    private val completedTurns = object : LinkedHashMap<String, CompletedTurn>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CompletedTurn>) = size > MAXIMUM_REMEMBERED_TURNS
+    }
+
+    private fun rememberCompletedTurn(taskIdSha256: String, turn: CompletedTurn) =
+        synchronized(completedTurns) { completedTurns[taskIdSha256] = turn }
+
+    /** A status row about a completed attempt repeats that turn's receipt session and completion revisions. */
+    private fun JsonObjectBuilder.stampCompletedTurn(taskIdSha256: String) {
+        val turn = synchronized(completedTurns) { completedTurns[taskIdSha256] } ?: return
+        put("turnId", turn.turnId)
+        turn.session?.let { put("sessionIdSha256", it) }
+        turn.revisions?.stamp(this)
     }
 
     override fun phase(phase: AgentWorkflowPhase, taskId: String?, acceptedRevisionSha256: String?) {
@@ -346,7 +374,7 @@ class AgentProgressJournal private constructor(
         require(acceptedRevisionSha256 == null || phase == AgentWorkflowPhase.ACCEPTED)
         enqueue("workflow_phase", preserveTerminal = phase in TERMINAL_PHASES) {
             put("phase", phase.name.lowercase())
-            taskId?.let { put("taskId", redactor.text(it)); put("taskIdSha256", digest(it)) }
+            taskId?.let { put("taskId", redactor.text(it)); put("taskIdSha256", digest(it)); stampCompletedTurn(digest(it)) }
             acceptedRevisionSha256?.let { put("acceptedRevisionSha256", it) }
         }
         onPhase(phase)
@@ -358,7 +386,7 @@ class AgentProgressJournal private constructor(
             put("workflowRunId", redactor.text(observation.workflowRunId))
             put("workflowRunIdSha256", digest(observation.workflowRunId))
             observation.revisionId?.let { put("revisionId", redactor.text(it)); put("revisionIdSha256", digest(it)) }
-            observation.taskId?.let { put("taskId", redactor.text(it)); put("taskIdSha256", digest(it)) }
+            observation.taskId?.let { put("taskId", redactor.text(it)); put("taskIdSha256", digest(it)); stampCompletedTurn(digest(it)) }
             observation.acceptedRevisionSha256?.let { put("acceptedRevisionSha256", it) }
         }
         onPhase(observation.phase)
@@ -551,6 +579,7 @@ class AgentProgressJournal private constructor(
         const val FILE_NAME = "agent-progress.json"
         internal const val MAXIMUM_READ_BYTES = 2 * 1024 * 1024
         private const val MAXIMUM_MESSAGE_CHARACTERS = 8192
+        private const val MAXIMUM_REMEMBERED_TURNS = 64
         private val TERMINAL_PHASES = setOf(
             AgentWorkflowPhase.COMPLETED, AgentWorkflowPhase.UNRESOLVED, AgentWorkflowPhase.FAILED,
             AgentWorkflowPhase.ACCEPTED, AgentWorkflowPhase.ROLLED_BACK, AgentWorkflowPhase.COMPILE_VALID,

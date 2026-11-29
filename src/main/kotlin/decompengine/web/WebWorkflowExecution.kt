@@ -4,6 +4,7 @@ import decompengine.agent.AgentExecutionEvent
 import decompengine.agent.AgentExecutionOutcome
 import decompengine.agent.AgentExecutionReceipt
 import decompengine.agent.AgentExecutionRequest
+import decompengine.agent.AgentTaskCompletionRevisions
 import decompengine.agent.AgentTaskProgress
 import decompengine.agent.AgentTaskRevisionCorrelation
 import decompengine.agent.AgentToolEvent
@@ -154,7 +155,7 @@ internal class MeteredWorkflowProgress(
         return object : AgentTaskProgress {
             override fun event(event: AgentExecutionEvent) { invocation.observe(event); task.event(event) }
             override fun complete(receipt: AgentExecutionReceipt) { invocation.receipt(receipt); task.complete(receipt) }
-            override fun complete(receipt: AgentExecutionReceipt, revisions: AgentTaskRevisionCorrelation?) {
+            override fun complete(receipt: AgentExecutionReceipt, revisions: AgentTaskCompletionRevisions) {
                 invocation.receipt(receipt); task.complete(receipt, revisions)
             }
         }

@@ -29,14 +29,22 @@ keep display meanings distinct; they do not validate a graph or confer acceptanc
 
 Task rows carry the session and revision correlation that is available when they are recorded.
 `AgentExecutionRequest.sessionBinding` is a request-scoped, display-only signal: the ACP translator
-binds the provider session as soon as session creation or load returns, before any prompt update,
-and the journal then stamps `sessionIdSha256` on every later row of that task. A repair task begins
-with an `AgentTaskRevisionCorrelation` naming the same canonical baseline and provisional parent as
-the request's attempt authority; every row carries their commitments. On completion the journal
-compares the bound session with the receipt's and the starting revisions with those observed at
-completion, and the `agent_finished` row reports `sessionCorrelationMismatch` and
-`revisionCorrelationMismatch`. The receipt stays the session record of evidence; neither signal
-grants authority, and observer failures are contained so a display projection cannot fail a run.
+binds the provider session as soon as session creation or load returns, before any prompt update.
+Binding runs no caller code; it publishes one immutable snapshot (first session, conflict flag)
+through a single atomic update, and the conflict flag only moves from false to true. The journal
+samples that snapshot as it writes each row of the task and stamps `sessionIdSha256` (plus
+`sessionCorrelationMismatch: true` after a second, different binding). A repair task begins with an
+`AgentTaskRevisionCorrelation` naming the same canonical baseline and provisional parent as the
+request's attempt authority; every row carries their commitments. At completion the repair
+projection reads only the graph's two head identities, and skips the read when its journal is
+unavailable. The `agent_finished` row compares the bound session with the receipt's and the starting
+revisions with those read at completion, and reports `sessionCorrelationMismatch` and
+`revisionCorrelationMismatch`. When the completion-time revisions could not be read it reports
+`revisionCorrelationUnverified: true` and names no revisions, never agreement. Later
+`workflow_phase` and `workflow_run_state` rows about the same attempt (for example validation)
+repeat that turn's `turnId`, receipt session and completion revisions, so a page that begins at
+validation keeps them. The receipt stays the session record of evidence; none of these signals
+grants authority.
 
 One journal writer owns a filesystem lock. Producers normalize and enqueue without disk I/O;
 the writer forces a temporary file, atomically replaces the snapshot, and forces its directory.

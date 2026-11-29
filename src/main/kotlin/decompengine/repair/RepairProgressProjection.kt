@@ -20,29 +20,51 @@ internal class RepairProgressProjection(
     }
 
     fun task(id: String, request: AgentExecutionRequest, graph: ModuleRevisionGraph): AgentTaskProgress {
+        var workflowRun: String? = null
+        var start: RevisionHeads? = null
+        observe {
+            if (journal == null) return@observe
+            workflowRun = graph.snapshot.runs.last().id
+            start = graph.headIdentities
+        }
+        return task(id, request, workflowRun, start) { graph.headIdentities }
+    }
+
+    /**
+     * Correlate one repair task with the same canonical baseline and provisional parent named by
+     * its request's attempt authority. At completion only the two head identities are read again;
+     * a failed read leaves revision agreement unverified rather than assuming it.
+     */
+    internal fun task(
+        id: String,
+        request: AgentExecutionRequest,
+        workflowRunId: String?,
+        start: RevisionHeads?,
+        completionHeads: () -> RevisionHeads,
+    ): AgentTaskProgress {
         var task: AgentTaskProgress = AgentTaskProgress.NONE
         observe {
-            val snapshot = graph.snapshot
-            task = journal?.beginTask(id, request, snapshot.runs.last().id, revisions(snapshot)) ?: AgentTaskProgress.NONE
+            val owner = journal ?: return@observe
+            task = if (workflowRunId != null && start != null) owner.beginTask(id, request, workflowRunId, start.correlation())
+                else AgentTaskProgress.NONE
         }
         return object : AgentTaskProgress {
             override fun event(event: AgentExecutionEvent) = observe { task.event(event) }
             override fun complete(receipt: AgentExecutionReceipt) = observe {
-                // An unreadable graph leaves completion revisions unknown rather than disabling the view.
+                // An unavailable projection performs no graph read at all.
+                if (task === AgentTaskProgress.NONE) return@observe
                 val completion = try {
-                    revisions(graph.snapshot)
+                    AgentTaskCompletionRevisions.Observed(completionHeads().correlation())
                 } catch (failure: Exception) {
                     if (failure is InterruptedException) Thread.currentThread().interrupt()
-                    null
+                    AgentTaskCompletionRevisions.Unknown
                 }
                 task.complete(receipt, completion)
             }
         }
     }
 
-    /** The same canonical baseline and provisional parent named by the request's attempt authority. */
-    private fun revisions(snapshot: ModuleRevisionGraphSnapshot) =
-        AgentTaskRevisionCorrelation(snapshot.headId, snapshot.provisionalHeadId)
+    private fun RevisionHeads.correlation() = AgentTaskRevisionCorrelation(canonicalHeadId, provisionalHeadId)
 
     fun state(graph: ModuleRevisionGraph, phase: AgentWorkflowPhase? = null, revisionId: String? = null) = observe {
         val snapshot = graph.snapshot

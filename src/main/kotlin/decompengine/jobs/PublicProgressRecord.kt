@@ -72,7 +72,7 @@ internal fun publicProgressRecord(record: JsonObject, allowMissingKind: Boolean 
         "baselineRevisionIdSha256", "provisionalParentRevisionIdSha256")
     val counts = setOf("inputTokens", "outputTokens", "cachedInputTokens", "toolCalls", "contextUsedTokens", "contextWindowTokens", "chunkCharacters", "entryCount")
     val booleans = setOf("completed", "validationPending", "sourceSequenceGap", "textOmitted", "messageTrackingExhausted", "entriesTruncated",
-        "sessionCorrelationMismatch", "revisionCorrelationMismatch")
+        "sessionCorrelationMismatch", "revisionCorrelationMismatch", "revisionCorrelationUnverified")
     var omitted = 0
     fun omit() { omitted = Math.addExact(omitted, 1) }
     var withheldText = false

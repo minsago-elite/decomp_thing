@@ -37,9 +37,10 @@ interface AgentTaskProgress {
 
     /**
      * Complete with the revision correlation observed at completion. A display observer compares
-     * it with the correlation recorded when the task began and surfaces any disagreement.
+     * an observed value with the correlation recorded when the task began and surfaces any
+     * disagreement; an unknown value is reported as unverified, never as agreement.
      */
-    fun complete(receipt: AgentExecutionReceipt, revisions: AgentTaskRevisionCorrelation?) = complete(receipt)
+    fun complete(receipt: AgentExecutionReceipt, revisions: AgentTaskCompletionRevisions) = complete(receipt)
 
     companion object {
         val NONE = object : AgentTaskProgress {
@@ -68,6 +69,14 @@ data class AgentTaskRevisionCorrelation(
             it.isNotBlank() && it.length <= 4096
         })
     }
+}
+
+/** What a workflow could establish about a task's revisions when the task completed. */
+sealed interface AgentTaskCompletionRevisions {
+    data class Observed(val revisions: AgentTaskRevisionCorrelation) : AgentTaskCompletionRevisions
+
+    /** The completion-time revisions could not be read; agreement is not established. */
+    data object Unknown : AgentTaskCompletionRevisions
 }
 
 /** Correlation with durable workflow state, distinct from the display writer's own run UUID. */

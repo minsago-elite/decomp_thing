@@ -81,7 +81,7 @@ internal class BestEffortProgressJournal(
         return object : AgentTaskProgress {
             override fun event(event: AgentExecutionEvent) = observe { progress.event(event) }
             override fun complete(receipt: AgentExecutionReceipt) = observe { progress.complete(receipt) }
-            override fun complete(receipt: AgentExecutionReceipt, revisions: AgentTaskRevisionCorrelation?) =
+            override fun complete(receipt: AgentExecutionReceipt, revisions: AgentTaskCompletionRevisions) =
                 observe { progress.complete(receipt, revisions) }
         }
     }
