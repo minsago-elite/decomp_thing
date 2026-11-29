@@ -180,18 +180,27 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   const [startedPath, setStartedPath] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
   // A settled read that refuses the chosen option ends that choice, so a later read can never re-select it silently.
+  // The refusal is recorded at once; it ends the choice when no request is outstanding, even if a later read admits it.
   const refusedChoice = checked && selectedId !== null && options.some(option => option.id === selectedId && decide(option).kind !== 'ready');
+  const [refusedId, setRefusedId] = useState<string | null>(null);
+  useLayoutEffect(() => { if (refusedChoice) setRefusedId(selectedId); }, [refusedChoice, selectedId]);
   useLayoutEffect(() => {
-    if (!refusedChoice || pending) return;
+    if (refusedId === null || pending) return;
+    setRefusedId(null);
+    if (refusedId !== selectedId) return;
     settle('heading');
     setSelectedId(null); setLimits(null); setInputRevisionId(''); setChooseAgain(false);
-  }, [refusedChoice, pending]);
+  }, [refusedId, pending, selectedId]);
   // The server's ACTIVE_RUN guard when its checks were read; the job's reported status only describes it otherwise.
   const checks = startControls?.state === 'ready' && startControls.controls.options.length > 0 ? startControls.controls : null;
   const jobBusy = checks ? checks.options.some(option => option.reasons.includes('ACTIVE_RUN'))
     : job.status === 'queued' || job.status === 'running';
   const selectedDecision = selected ? decide(selected) : null;
-  const admittedInputs = selectedDecision?.kind === 'ready' ? selectedDecision.option.inputRevisionIds : [];
+  // A settled read decides the inputs; while the same version is read again, the previous ones stay listed.
+  const settledInputs = selectedDecision?.kind === 'ready';
+  const listingOption = selectedDecision?.kind === 'ready' ? selectedDecision.option
+    : selectedDecision?.kind === 'rereading' && selectedDecision.previous.kind === 'ready' ? selectedDecision.previous.option : null;
+  const admittedInputs = listingOption?.inputRevisionIds ?? [];
   const { revisions, failed: revisionsFailed, retry: retryRevisions } = useRevisions(basePath, job, selected?.launch.input === 'recorded-required'
     || selected?.launch.input === 'accepted-optional', onDeleted);
   useEffect(() => () => { active.current?.abort(); active.current = null; }, []);
@@ -236,14 +245,17 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
     [key, limitProblem(key, values[key], selected.limits[key], values)])) as Record<LimitKey, string | null> : null;
   // Revisions this form can offer now: recorded by this job, of the option's kind, and admitted by a settled read.
   // Without one nothing is listed or judged, so an unread state never reads as "no revision" or "withdrawn".
-  const listed = selected && revisions && selectedDecision?.kind === 'ready' ? revisions.filter(revision =>
+  const listed = selected && revisions && listingOption ? revisions.filter(revision =>
     (selected.launch.input === 'recorded-required' || revision.id === job.acceptedRevisionId) && admittedInputs.includes(revision.id)) : null;
-  const withdrawnNow = listed !== null && inputRevisionId !== '' && !listed.some(revision => revision.id === inputRevisionId);
+  // A settled withdrawal is recorded at once, even while a start is outstanding: that command keeps its own body.
+  const withdrawnNow = settledInputs && listed !== null && inputRevisionId !== '' && !listed.some(revision => revision.id === inputRevisionId);
   useLayoutEffect(() => {
-    if (!withdrawnNow || pending) return;
+    if (!withdrawnNow) return;
     setInputRevisionId(''); setChooseAgain(true);
-  }, [withdrawnNow, pending]);
-  const inputValid = !chooseAgain && listed !== null && (inputRevisionId === '' || listed.some(revision => revision.id === inputRevisionId));
+  }, [withdrawnNow]);
+  // The uploaded binary needs no revision list: a settled admitting read is enough, even if history failed to load.
+  const inputValid = !chooseAgain && settledInputs
+    && (inputRevisionId === '' || (listed?.some(revision => revision.id === inputRevisionId) ?? false));
   const inputMissing = selected?.launch.input === 'recorded-required' && inputRevisionId === '';
   const body: WorkflowStart | null = selected && values && problems && limitKeys.every(key => problems[key] === null)
     && (selected.launch.input === 'none' || (!inputMissing && inputValid)) ? {

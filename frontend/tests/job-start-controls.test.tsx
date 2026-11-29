@@ -29,7 +29,8 @@ const emptyRuns: Runs = { ...fixture<Runs>('runs-page'), items: [], page: { limi
 const ACTIVE = 'This job already has an active attempt. Wait for it to finish, or cancel it, before starting another.';
 const QUEUE = "The server's workflow workers and queue are full. Try again after current work finishes.";
 const BRIEF = 'This job already has an active attempt; see the note above.';
-const HARNESS = 'No agent harness is configured on the server. An operator must configure one, then reload this page.';
+const COMPILATION = 'This server build cannot run this option: compiling generated C is not yet contained and qualified for production agent reconstruction. No setting on this server enables it.';
+const VALIDATOR = 'This server build cannot run repair: its contained candidate validator is not yet qualified for production use. No setting on this server enables it.';
 const HELPERS = 'This server build cannot run exploration: ownership and cancellation of its helper processes are not yet qualified for production use. No setting on this server enables it.';
 
 /** Every launch option reported supported, so only the server's job checks can withhold one. */
@@ -166,7 +167,7 @@ it('keeps a chosen option explained but not startable while its checks are read 
   // The previous result is labelled as such, and says it cannot start until the new read settles.
   expect(radio('Reconstruction: evidence only').checked).toBe(true);
   expect(facts('Reconstruction: evidence only').textContent).toContain('Reported state: supportedPrevious result, being read again:'
-    + 'It could start at the previous read, and can start once the new read finishes.');
+    + 'The previous check allowed this option. Waiting for the new result.');
   expect(screen.queryByText('Can start now.')).toBeNull();
   expect(startButton()).toHaveProperty('disabled', true);
   submitForm();
@@ -179,7 +180,7 @@ it('uses the re-reading state consistently in the summary, report row and form',
     expect(workflow(name).getByText(/Reading this job's start checks again. The previous result is shown below/)).toBeTruthy();
   }
   expect(row('workflow-explore-tools').textContent).toBe('Previous result, being read again:'
-    + 'It could start at the previous read, and can start once the new read finishes.');
+    + 'The previous check allowed this option. Waiting for the new result.');
   expect(screen.queryByText(/At least one option for this workflow can start/)).toBeNull();
   expect(screen.queryByText('Can start now.')).toBeNull();
   expect(screen.getAllByRole<HTMLInputElement>('radio').every(option => option.disabled)).toBe(true);
@@ -291,11 +292,11 @@ it('uses one decision for summary, row and form when the session reports ready b
   overview(ready(prerequisite));
   expect(workflow('Reconstruction').getByText(/No option for this workflow can start for this job now/)).toBeTruthy();
   expect(within(row('workflow-reconstruct-agent')).getAllByRole('listitem').map(item => item.textContent)).toEqual([
-    `${HARNESS} (HARNESS_NOT_CONFIGURED)`, QUEUE,
+    `${COMPILATION} (MODULE_COMPILATION_UNQUALIFIED)`, QUEUE,
   ]);
   expect(radio('Reconstruction: configured agent').disabled).toBe(true);
   expect(within(facts('Reconstruction: configured agent')).getAllByRole('listitem')[0]!.textContent)
-    .toBe(`${HARNESS} (HARNESS_NOT_CONFIGURED)`);
+    .toBe(`${COMPILATION} (MODULE_COMPILATION_UNQUALIFIED)`);
 });
 
 it('uses one decision for summary, row and form when the session report is older than the server checks', () => {
@@ -314,10 +315,10 @@ it('uses one decision for summary, row and form when the session report is older
   expect(radio('Exploration: local tools').disabled).toBe(false);
   // The session report's own code is shown once, not repeated by the server's matching prerequisite.
   const refused = withOption(available, 'workflow-repair-agent', { available: false, reasons: ['WORKFLOW_PREREQUISITE_UNAVAILABLE'],
-    prerequisite: { reasonCode: 'HARNESS_NOT_CONFIGURED', unknown: false, message: 'No agent harness is configured.' }, inputRevisionIds: [] });
+    prerequisite: { reasonCode: 'REPAIR_VALIDATOR_UNQUALIFIED', unknown: false, message: 'The repair validator is unqualified.' }, inputRevisionIds: [] });
   cleanup();
   overview(ready(refused), launch.capabilities);
-  expect(row('workflow-repair-agent').textContent).toBe(`Cannot start now:${HARNESS}`);
+  expect(row('workflow-repair-agent').textContent).toBe(`Cannot start now:${VALIDATOR}`);
 });
 
 it('bases input guidance on the revisions the server admits', () => {
@@ -510,4 +511,72 @@ it('clears a choice the server refuses and never restores it or an unadmitted re
   expect(screen.getByText('Select a workflow option to review its settings.')).toBeTruthy();
   submitForm();
   expect(transport.post).not.toHaveBeenCalled();
+});
+
+it('records a withdrawal while a start is outstanding, so a later readmission never restores the choice', async () => {
+  transport.get.mockImplementation(kind => kind === 'runs'
+    ? Promise.resolve({ data: candidateRuns('revision_candidate_2') }) : Promise.reject(new ApiClientError('timeout')));
+  let refuse!: (failure: unknown) => void;
+  transport.post.mockImplementation(() => new Promise((_, reject) => { refuse = reject; }));
+  const { update } = launchForm(ready(available), { ...job, acceptedRevisionId: 'revision_accepted_1' });
+  fireEvent.click(radio('Repair: configured agent'));
+  fireEvent.change(await screen.findByLabelText<HTMLSelectElement>('Input revision'), { target: { value: 'revision_candidate_2' } });
+  fireEvent.click(startButton());
+  expect(transport.post).toHaveBeenCalledOnce();
+  // Both reads settle while the start is outstanding: one withdraws the revision, the next admits it again.
+  update(ready(withOption(available, 'workflow-repair-agent', { inputRevisionIds: ['revision_accepted_1'] })));
+  update(ready(available));
+  await act(async () => { refuse(new ApiClientError('http_error', { status: 409 })); await Promise.resolve(); });
+  await waitFor(() => expect(screen.getByRole('alert')).toBeTruthy());
+  const current = screen.getByLabelText<HTMLSelectElement>('Input revision');
+  expect(current.value).toBe('#choose-again');
+  expect(screen.getByText('The selected revision is no longer accepted for this job. Choose an input again before starting.')).toBeTruthy();
+  expect(startButton()).toHaveProperty('disabled', true);
+  expect(transport.post).toHaveBeenCalledOnce();
+});
+
+it('starts from the uploaded binary when the history read fails but the start checks admit the option', async () => {
+  transport.get.mockImplementation(() => Promise.reject(new ApiClientError('timeout')));
+  transport.post.mockImplementation(() => new Promise(() => undefined));
+  launchForm(ready(withAccepted(['revision_accepted_1'])), { ...job, acceptedRevisionId: 'revision_accepted_1' }, [...allSupported, acceptedOptional]);
+  fireEvent.click(radio('Validation: evidence only'));
+  expect(await screen.findByText(/The revisions recorded by this job could not be loaded/)).toBeTruthy();
+  expect(screen.getByRole('region', { name: 'Configuration to submit' }).textContent).toContain('The uploaded binary');
+  expect(startButton()).toHaveProperty('disabled', false);
+  fireEvent.click(startButton());
+  expect(transport.post.mock.calls[0]![3]).toMatchObject({ workflow: 'validate', inputRevisionId: null });
+});
+
+it('keeps the revision list visible while the same job version is read again', async () => {
+  transport.get.mockImplementation(kind => kind === 'runs'
+    ? Promise.resolve({ data: candidateRuns('revision_candidate_2') }) : Promise.reject(new ApiClientError('timeout')));
+  const { update } = launchForm(ready(available), { ...job, acceptedRevisionId: 'revision_accepted_1' });
+  fireEvent.click(radio('Repair: configured agent'));
+  const select = await screen.findByLabelText<HTMLSelectElement>('Input revision');
+  fireEvent.change(select, { target: { value: 'revision_candidate_2' } });
+  select.focus();
+  update(ready(available, true));
+  expect(screen.getByLabelText('Input revision')).toBe(select);
+  expect(select.value).toBe('revision_candidate_2');
+  expect(document.activeElement).toBe(select);
+  expect(screen.queryByText(/listed once this job's start checks have been read/)).toBeNull();
+  expect(startButton()).toHaveProperty('disabled', true);
+});
+
+it('leaves runtime prerequisites to the start when the server has no current readiness observation', () => {
+  const unobserved = fixture<WorkflowStartControls>('start-controls-unobserved');
+  overview(ready(unobserved));
+  expect(screen.getByRole('status').textContent).toMatch(/It had no current readiness observation, so it checks each option's runtime prerequisites when you start it/);
+  const checkedAtStart = "Can start now. The server checks this option's runtime prerequisites when you start it.";
+  expect(row('workflow-reconstruct-agent').textContent).toBe(checkedAtStart);
+  expect(radio('Reconstruction: configured agent').disabled).toBe(false);
+  expect(facts('Reconstruction: configured agent').textContent).toContain(checkedAtStart);
+  // Build gates stay definite without an observation.
+  expect(row('workflow-repair-agent').textContent).toBe(`Cannot start now:${VALIDATOR} (REPAIR_VALIDATOR_UNQUALIFIED)`);
+  expect(radio('Repair: configured agent').disabled).toBe(true);
+  cleanup();
+  // A session report that says not ready is not overridden by an unobserved read, and the copy says so.
+  overview(ready(unobserved), launch.capabilities);
+  expect(row('workflow-reconstruct-agent').textContent).toMatch(/the server has no current readiness observation to confirm or replace it/);
+  expect(workflow('Reconstruction').queryByText(/older than the server's checks/)).toBeNull();
 });

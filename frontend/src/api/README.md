@@ -135,7 +135,8 @@ observation (#503). It is read-only and never probes. Controls naming another jo
 start needs a settled read for the current version that admits the option. The summary, report row and start
 form share one decision per option, and only revisions the read admits can be selected or sent. While a read
 of the same version is in flight, its last facts stay visible but admit nothing. A reading, failed or stale
-read admits nothing either. Each reason and known prerequisite code is explained from the copy catalogs.
+read admits nothing either. Without a current readiness observation the read reports `readinessObserved: false`
+and runtime prerequisites as checked at start; the view says so rather than claiming them current. Each reason and known prerequisite code is explained from the copy catalogs.
 
 Attempt controls read `attemptControls` from `GET R/controls` only on an explicit click. Cancel
 (`workflowCancelRequest`) and recovery (`recoverRequest`) send that read's run version as If-Match

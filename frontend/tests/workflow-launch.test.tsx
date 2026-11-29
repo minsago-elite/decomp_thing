@@ -56,7 +56,7 @@ function checksFor(capabilities: Capability[], selected: Job): StartControlsView
     return { capabilityId: capability.id, workflow: capability.workflows[0]!, harnessCapabilityId: launch.harnessCapabilityId,
       available: reasons.length === 0, reasons, prerequisite, checkedAtStart: prerequisite === null && capability.state !== 'supported', inputRevisionIds: inputs };
   });
-  return { state: 'ready', controls: { jobId: selected.jobId, jobVersion: selected.version, options }, refreshing: false, retry: vi.fn() };
+  return { state: 'ready', controls: { jobId: selected.jobId, jobVersion: selected.version, readinessObserved: true, options }, refreshing: false, retry: vi.fn() };
 }
 function mount(options: { capabilities?: Capability[]; selected?: Job; onDeleted?: (failure: unknown) => void } = {}) {
   const onStarted = vi.fn<(path: string) => void>(); const onRefresh = vi.fn();
@@ -81,7 +81,7 @@ it('describes every server option and allows an explicit choice only among suppo
   expect(start()).toHaveProperty('disabled', true);
   const agent = screen.getByLabelText('Reconstruction: configured agent');
   const facts = document.getElementById(agent.getAttribute('aria-describedby')!)!;
-  expect(facts.textContent).toContain('HARNESS_NOT_CONFIGURED');
+  expect(facts.textContent).toContain('MODULE_COMPILATION_UNQUALIFIED');
   expect(facts.textContent).toContain('Contacts the configured agent (agent contract 1)');
   expect(facts.textContent).toContain('a configured agent harness');
   const explore = document.getElementById(screen.getByLabelText('Exploration: local tools').getAttribute('aria-describedby')!)!;

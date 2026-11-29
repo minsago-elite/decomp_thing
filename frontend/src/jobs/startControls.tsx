@@ -71,8 +71,9 @@ export type StartDecision =
   | { kind: 'unreported' }
   | { kind: 'refused'; option: WorkflowStartOption }
   /** The server found nothing missing, but the session's runtime report still says the option is not ready. */
-  | { kind: 'runtimeOlder'; option: WorkflowStartOption }
-  | { kind: 'ready'; option: WorkflowStartOption }
+  | { kind: 'runtimeOlder'; option: WorkflowStartOption; observed: boolean }
+  /** [observed] is false when the server had no current readiness observation and checks runtime prerequisites at start. */
+  | { kind: 'ready'; option: WorkflowStartOption; observed: boolean }
   /** The same job version is being read again: the previous result explains, but nothing can start until it settles. */
   | { kind: 'rereading'; previous: SettledDecision };
 
@@ -82,7 +83,8 @@ export function startDecision(capability: Pick<Capability, 'id' | 'state' | 'rea
   if (view?.state !== 'ready') return { kind: 'unchecked' };
   const option = view.controls.options.find(entry => entry.capabilityId === capability.id);
   const settled: SettledDecision = !option ? { kind: 'unreported' } : !option.available ? { kind: 'refused', option }
-    : !launchStartable(capability) ? { kind: 'runtimeOlder', option } : { kind: 'ready', option };
+    : !launchStartable(capability) ? { kind: 'runtimeOlder', option, observed: view.controls.readinessObserved }
+    : { kind: 'ready', option, observed: view.controls.readinessObserved };
   return view.refreshing ? { kind: 'rereading', previous: settled } : settled;
 }
 
@@ -125,8 +127,8 @@ export function StartCheck({ decision, brief = [], shownCode = null }: { decisio
         : <StartCheck decision={decision.previous} brief={brief} shownCode={shownCode} />}
     </div>;
     case 'unreported': return <p>{copy.notReported}</p>;
-    case 'runtimeOlder': return <p>{copy.runtimeOlder}</p>;
-    case 'ready': return <p>{decision.option.checkedAtStart ? copy.checkedAtStart : copy.canStart}</p>;
+    case 'runtimeOlder': return <p>{decision.observed ? copy.runtimeOlder : copy.runtimeUnobserved}</p>;
+    case 'ready': return <p>{!decision.option.checkedAtStart ? copy.canStart : decision.observed ? copy.checkedAtStart : copy.checkedAtStartRuntime}</p>;
     case 'refused': return <div>
       <p>{copy.cannotStart}</p>
       <ul>
@@ -141,7 +143,7 @@ export function StartCheck({ decision, brief = [], shownCode = null }: { decisio
 function statusText(view: StartControlsView): string {
   switch (view.state) {
     case 'reading': return copy.reading;
-    case 'ready': return view.refreshing ? copy.refreshing : copy.read;
+    case 'ready': return view.refreshing ? copy.refreshing : view.controls.readinessObserved ? copy.read : copy.readUnobserved;
     case 'stale': return copy.stale;
     case 'failed': {
       const reason = view.failureCode ? startReasonCopy[view.failureCode] : undefined;

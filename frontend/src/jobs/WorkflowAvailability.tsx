@@ -117,7 +117,9 @@ export function WorkflowAvailability({ runtime, receipt, job, attemptHistory, st
             {launchable.length === 0 ? <p><StateMark tone="blocked">{copy.startUnavailable}</StateMark></p>
               : decisions?.some(decision => decision.kind === 'rereading') ? <p><StateMark tone="pending">{startEligibilityCopy.workflowRereading}</StateMark></p>
               : decisions?.some(decision => decision.kind === 'ready') ? <p><StateMark tone="settled">{startEligibilityCopy.workflowReady}</StateMark></p>
-              : decisions?.some(decision => decision.kind === 'runtimeOlder') ? <p><StateMark tone="unknown">{startEligibilityCopy.workflowRuntimeOlder}</StateMark></p>
+              : decisions?.some(decision => decision.kind === 'runtimeOlder') ? <p><StateMark tone="unknown">{
+                decisions.some(decision => decision.kind === 'runtimeOlder' && decision.observed)
+                  ? startEligibilityCopy.workflowRuntimeOlder : startEligibilityCopy.workflowRuntimeUnobserved}</StateMark></p>
               : decisions && startControls?.state !== 'ready' ? <p><StateMark tone="unknown">{startEligibilityCopy.workflowUnchecked}</StateMark></p>
               : decisions ? <p><StateMark tone="blocked">{startEligibilityCopy.workflowBlocked}</StateMark></p>
               : launchable.some(launchStartable) ? <p><StateMark tone="settled">{copy.startReady}</StateMark></p>
