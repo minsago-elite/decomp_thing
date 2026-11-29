@@ -100,12 +100,21 @@ and raw stderr of `-v`. The verifier extracts command lines and compares each
 ordered argv and pipeline connection to the corresponding planned or verbose
 invocation in the pinned #712 declarations. This includes the declared
 verbosity arguments and the observed phase prefix for each failing case.
+The verifier reads the sequence of indented command and diagnostic lines from
+the bound reference and reconciles its command positions with #712. Candidate
+commands must parse at those positions. Indented include directories, source
+excerpts, and compiler banners must match their recorded text, preceding
+heading, and position among indented lines.
+An extra command or an ill-quoted command fails the mode.
 
 For these 14 cases each candidate stream contains the raw `base64`, `bytes`
 and `sha256`. After checking those bytes, the verifier applies the inventory's
 `temporary-file-names` rule independently to each stream. A stem matching
 `/tmp/cc[A-Za-z0-9]{6}` gets its first-seen number, and any original suffix
-is preserved. Literal normalized tokens in raw evidence fail verification.
+is preserved. The verifier first decodes quotes and escapes in command arguments. It rejects
+reserved placeholders in both raw bytes and decoded argv. Only a complete
+temporary path operand or option value receives a number in argv. The same
+stem table spans all lines of one transcript and resets for the next stream.
 The verifier compares normalized plain streams byte for byte and compares
 artifact paths, presence, modes, and contents exactly. The separate four
 produced-program observations and the base corpus retain exact stream comparison.

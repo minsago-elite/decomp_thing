@@ -11,6 +11,7 @@ import java.nio.file.Path
 import java.util.Base64
 import kotlin.test.Test
 import kotlin.test.assertTrue
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertEquals
 
@@ -295,6 +296,58 @@ class GccDriverReleaseEvidenceV1Test {
             val altered = JsonObject(original + ("stderr" to rawStream(changed)))
             run("run-2", cases + (key to JsonObject(correct + (mode to altered))))
             assertEquals("failed", evaluate().checks["run-2/case/$key"], "wrong $mode arguments")
+        }
+    }
+
+    private fun withTranscript(raw: JsonObject, mode: String, change: (String) -> String): JsonObject {
+        val result = raw.getValue(mode).jsonObject
+        val text = streamBytes(result.getValue("stderr").jsonObject).toString(Charsets.ISO_8859_1)
+        val changed = JsonObject(result + ("stderr" to rawStream(change(text))))
+        return JsonObject(raw + (mode to changed))
+    }
+
+    @Test
+    fun decodedPhaseOperandsRequireRealTemporaryPathsAndShareOneStemTablePerStream() {
+        val key = checked.expectedCases.keys.single { it.endsWith("/link-multiple-sources") }
+        val raw = driverObservation(key, checked.expectedCases.getValue(key))
+        val expected = checked.candidateObservation(key, raw)
+        for (mode in listOf("plan", "executedPhases")) {
+            val quoted = withTranscript(raw, mode) {
+                it.replace("/tmp/cc000001.s", "/tmp/c\"\"cAb123Z.s")
+                    .replace("/tmp/cc000004.res", "/tmp/ccAb12\"\"3Y.res")
+            }
+            assertEquals(expected, checked.candidateObservation(key, quoted), mode)
+            for (forged in listOf("<tm\"\"p-1>.s", "<tmp-\\1>.s")) {
+                val bad = withTranscript(raw, mode) { it.replace("/tmp/cc000001.s", forged) }
+                assertFailsWith<IllegalArgumentException>(mode) { checked.candidateObservation(key, bad) }
+            }
+            val earlierStem = withTranscript(raw, mode) { "temporary: /tmp/cc000002.o\n$it" }
+            assertFailsWith<IllegalArgumentException>(mode) { checked.candidateObservation(key, earlierStem) }
+            val swapped = withTranscript(raw, mode) { it.replaceFirst("/tmp/cc000001.s", "/tmp/ccOther1.s") }
+            assertFailsWith<IllegalArgumentException>(mode) { checked.candidateObservation(key, swapped) }
+        }
+    }
+
+    @Test
+    fun indentedDiagnosticsAndCommandsAreBoundToTheirPinnedTranscriptPositions() {
+        val key = checked.expectedCases.keys.single { it.endsWith("/failure-compile") }
+        val raw = driverObservation(key, checked.expectedCases.getValue(key))
+        val verbose = streamBytes(raw.getValue("executedPhases").jsonObject.getValue("stderr").jsonObject).toString(Charsets.ISO_8859_1)
+        assertTrue("\n /usr/include\n" in verbose && "\n    1 | int main" in verbose && "\n\tcompiled by " in verbose)
+        assertEquals(checked.expectedCases.getValue(key), checked.candidateObservation(key, raw))
+        for (mode in listOf("plan", "executedPhases")) {
+            for (line in listOf(" /unlisted/cc1 -E file.c", " mysterytool", "\t/unlisted/as", " '/unterminated")) {
+                val extra = withTranscript(raw, mode) { it.trimEnd('\n') + "\n$line\n" }
+                assertFailsWith<IllegalArgumentException>("$mode $line") { checked.candidateObservation(key, extra) }
+            }
+            val malformed = withTranscript(raw, mode) { it.replaceFirst(" -quiet", " '-quiet") }
+            assertFailsWith<IllegalArgumentException>(mode) { checked.candidateObservation(key, malformed) }
+        }
+        val outsideSearchList = withTranscript(raw, "executedPhases") { it.replace("#include <...> search starts here:", "finished searching") }
+        assertFailsWith<IllegalArgumentException> { checked.candidateObservation(key, outsideSearchList) }
+        for (unexpected in listOf("/unexpected/tool", "'/unclosed")) {
+            val bad = withTranscript(raw, "executedPhases") { it.replace("\n /usr/include\n", "\n $unexpected\n") }
+            assertFailsWith<IllegalArgumentException> { checked.candidateObservation(key, bad) }
         }
     }
 

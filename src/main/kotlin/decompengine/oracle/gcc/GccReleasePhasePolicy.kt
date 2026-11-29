@@ -19,8 +19,10 @@ internal class GccReleasePhasePolicy(workflow: String, declaration: JsonObject, 
             tool["invokedAs"]?.let { add(it.jsonPrimitive.content) }
         }
     }
-    private data class Mode(val exitCode: JsonElement, val commands: List<Command>)
-    private data class Command(val argv: List<String>, val piped: Boolean)
+    private data class Mode(val exitCode: JsonElement, val indentedLines: List<IndentedLine>)
+    private sealed interface IndentedLine
+    private data class Command(val argv: List<String>, val piped: Boolean) : IndentedLine
+    private data class Diagnostic(val heading: String?, val text: String) : IndentedLine
     private val cases: Map<String, Map<String, Mode>>
 
     init {
@@ -46,7 +48,9 @@ internal class GccReleasePhasePolicy(workflow: String, declaration: JsonObject, 
                         fields.getValue("stdoutPipedToNextPhase").jsonPrimitive.boolean)
                 }
                 require(commands.isNotEmpty())
-                Mode(observed.getValue(name).jsonObject.getValue("exitCode"), commands)
+                val result = observed.getValue(name).jsonObject
+                val bytes = authenticatedBytes(result.getValue("stderr").jsonObject)
+                Mode(result.getValue("exitCode"), referenceLines(bytes, commands, verbose = name == "executedPhases"))
             }
             "$workflow/$id" to modes
         }
@@ -58,14 +62,13 @@ internal class GccReleasePhasePolicy(workflow: String, declaration: JsonObject, 
         for ((mode, expected) in modes) {
             val result = raw.getValue(mode).jsonObject
             require(result.keys == setOf("exitCode", "stderr") && result["exitCode"] == expected.exitCode)
-            val transcript = normalizedStream(result.getValue("stderr").jsonObject)
-            require(commands(transcript, strict = mode == "plan") == expected.commands)
+            verifyTranscript(rawStream(result.getValue("stderr").jsonObject), expected.indentedLines)
         }
         return buildJsonObject {
             put("exitCode", raw.getValue("exitCode"))
             put("artifacts", raw.getValue("artifacts"))
             for (stream in listOf("stdout", "stderr")) {
-                val bytes = normalizedStream(raw.getValue(stream).jsonObject).toByteArray(Charsets.ISO_8859_1)
+                val bytes = StreamNames().text(rawStream(raw.getValue(stream).jsonObject)).toByteArray(Charsets.ISO_8859_1)
                 putJsonObject(stream) {
                     put("bytes", bytes.size)
                     put("sha256", OracleArtifacts.sha256(bytes))
@@ -76,35 +79,104 @@ internal class GccReleasePhasePolicy(workflow: String, declaration: JsonObject, 
         }
     }
 
-    // Latin-1 provides a reversible byte view. Number complete mkstemp stems independently for each stream.
-    private fun normalizedStream(raw: JsonObject): String {
+    // Latin-1 is a reversible view of the authenticated bytes, including non-UTF-8 diagnostics.
+    private fun authenticatedBytes(stream: JsonObject): String {
+        val bytes = Base64.getDecoder().decode(stream.string("base64"))
+        require(stream["bytes"] == JsonPrimitive(bytes.size) && stream.string("sha256") == OracleArtifacts.sha256(bytes))
+        return bytes.toString(Charsets.ISO_8859_1)
+    }
+
+    private fun rawStream(raw: JsonObject): String {
         require(raw.keys == setOf("bytes", "sha256", "base64"))
-        val bytes = Base64.getDecoder().decode(raw.string("base64"))
-        require(raw["bytes"] == JsonPrimitive(bytes.size) && raw.string("sha256") == OracleArtifacts.sha256(bytes))
-        val text = bytes.toString(Charsets.ISO_8859_1)
-        require(!reservedName.containsMatchIn(text)) { "raw stream contains a reserved normalized name" }
-        val names = mutableMapOf<String, Int>()
-        return temporaryName.replace(text) { match ->
+        return authenticatedBytes(raw).also(::rejectPlaceholder)
+    }
+
+    private fun rejectPlaceholder(text: String) {
+        require(!reservedName.containsMatchIn(text)) { "candidate supplied a reserved normalized name" }
+    }
+
+    private inner class StreamNames {
+        private val stems = mutableMapOf<String, Int>()
+
+        private fun replace(match: MatchResult): String {
             val suffix = match.groupValues[1]
-            val number = names.getOrPut(match.value.removeSuffix(suffix)) { names.size + 1 }
-            "<tmp-$number>$suffix"
+            val ordinal = stems.getOrPut(match.value.removeSuffix(suffix)) { stems.size + 1 }
+            return "<tmp-$ordinal>$suffix"
+        }
+
+        fun text(value: String) = temporaryName.replace(value, ::replace)
+
+        fun argument(decoded: String): String {
+            rejectPlaceholder(decoded)
+            // A phase operand may also be the value of an option, e.g. -plugin-opt=-fresolution=/tmp/ccXXXXXX.res.
+            val start = decoded.lastIndexOf('=') + 1
+            val path = temporaryName.matchEntire(decoded.substring(start)) ?: return decoded
+            return decoded.take(start) + replace(path)
         }
     }
 
-    // #712 treats indented -### lines as commands; verbose output also contains indented diagnostics.
-    private fun commands(text: String, strict: Boolean): List<Command> = buildList {
+    private fun indented(line: String) = line.startsWith(' ') || line.startsWith('\t')
+
+    // Only the authenticated reference can designate an indented line as diagnostic text.
+    // Reconcile its command slots with the independently pinned #712 argument vectors.
+    private fun referenceLines(text: String, commands: List<Command>, verbose: Boolean): List<IndentedLine> {
+        var heading: String? = null
+        val lines = buildList {
+            for (line in text.lineSequence()) {
+                if (line.isBlank()) continue
+                if (!indented(line)) {
+                    heading = line
+                    continue
+                }
+                val command = try {
+                    command(line)
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
+                if (command != null && command.argv.firstOrNull() in tools) {
+                    add(command)
+                    heading = null
+                } else {
+                    require(verbose)
+                    add(Diagnostic(heading, line))
+                }
+            }
+        }
+        require(lines.filterIsInstance<Command>() == commands)
+        return lines
+    }
+
+    private fun verifyTranscript(text: String, lines: List<IndentedLine>) {
+        val names = StreamNames()
+        val pending = lines.iterator()
+        var heading: String? = null
         for (line in text.lineSequence()) {
-            if (!line.startsWith(' ') || line.isBlank()) continue
-            val piped = line.endsWith(" |")
-            val argv = try {
-                words(if (piped) line.dropLast(2) else line)
-            } catch (failure: IllegalArgumentException) {
-                if (strict) throw failure
+            if (line.isBlank()) continue
+            if (!indented(line)) {
+                // Non-command output can be the first occurrence of a real temporary in this stream.
+                heading = names.text(line)
                 continue
             }
-            if (argv.firstOrNull() in tools) add(Command(argv, piped))
-            else require(!strict) { "undeclared planned phase" }
+            require(pending.hasNext()) { "unexpected indented transcript line" }
+            when (val expected = pending.next()) {
+                is Diagnostic -> require(heading == expected.heading && names.text(line) == expected.text) {
+                    "unexpected verbose diagnostic or command"
+                }
+                is Command -> {
+                    heading = null
+                    val parsed = command(line)
+                    require(parsed.piped == expected.piped && parsed.argv.map(names::argument) == expected.argv) {
+                        "phase invocation differs from the declared command"
+                    }
+                }
+            }
         }
+        require(!pending.hasNext()) { "incomplete phase transcript" }
+    }
+
+    private fun command(line: String): Command {
+        val piped = line.endsWith(" |")
+        return Command(words(if (piped) line.dropLast(2) else line), piped)
     }
 
     /** Decode quoted argv without shell expansion or execution, as in the #712 transcript reader. */
