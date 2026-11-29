@@ -522,12 +522,13 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
 
 /** Correlate the single foreground read with fixed, credential-free UI and network observations. */
 export async function checkForegroundPinRejection({ cdp, evaluate, ready, tab, pinUrl, trace }) {
+  const pinButton = `[...document.querySelectorAll('section[aria-label="Progress retention"] button')]
+    .find(button => button.textContent === 'Read progress pin')`;
   const pinState = `(() => {
-    const section = document.querySelector('section[aria-label="Progress retention"]');
-    const button = section?.querySelector('button');
+    const button = ${pinButton};
     const text = document.body.innerText;
     return {
-      visible: document.visibilityState === 'visible', focused: document.hasFocus(),
+      hidden: document.visibilityState === 'hidden', visible: document.visibilityState === 'visible', focused: document.hasFocus(),
       connected: !!document.querySelector('.session-notice.is-connected'),
       signInRequired: text.includes('To access private work, open the sign-in link'),
       attemptLocked: text.includes('Connect a local session to view this attempt.'),
@@ -535,7 +536,7 @@ export async function checkForegroundPinRejection({ cdp, evaluate, ready, tab, p
       activityPresent: !!document.querySelector('ol[aria-label="Activity observations"]'),
     };
   })()`;
-  Object.assign(trace, { background: await evaluate(tab, pinState),
+  Object.assign(trace, { activationSource: null,
     pinGets: 0, status: null, networkError: null, completed: false });
   const initialExceptions = tab.exceptions.length;
   let pinRequestId;
@@ -560,21 +561,27 @@ export async function checkForegroundPinRejection({ cdp, evaluate, ready, tab, p
   try {
     // Exercise the first enabled foreground commit, even when the next browser paint is delayed.
     // Observing this specific button avoids a CDP round trip between enabling it and clicking.
-    await evaluate(tab, `(() => {
-      const button = [...document.querySelectorAll('button')].find(button => button.textContent === 'Read progress pin');
-      const clickWhenReady = () => {
-        if (document.hidden || button.disabled || window.__pinBeforeClick) return;
+    trace.background = await evaluate(tab, `(() => {
+      const background = ${pinState};
+      window.__pinActivation = null;
+      if (!background.hidden || background.pinControl !== 'disabled') return background;
+      const button = ${pinButton};
+      const observer = new MutationObserver(() => {
+        if (document.visibilityState !== 'visible' || !button.isConnected || button.disabled) return;
         observer.disconnect();
-        window.__pinBeforeClick = ${pinState};
+        window.__pinActivation = { source: 'disabled-attribute-observer', beforeClick: ${pinState} };
         button.click();
-      };
-      const observer = new MutationObserver(clickWhenReady);
+      });
       observer.observe(button, { attributes: true, attributeFilter: ['disabled'] });
-      window.__clickForegroundPin = clickWhenReady;
+      return background;
     })()`);
+    assert.ok(trace.background.hidden && trace.background.pinControl === 'disabled',
+      'Foreground pin observer requires a hidden tab with the read control disabled');
     await cdp.call('Page.bringToFront', {}, tab.sessionId);
-    await evaluate(tab, 'window.__clickForegroundPin()');
-    trace.beforeClick = await ready(tab, 'window.__pinBeforeClick', 'unnotified tab foreground controls');
+    const activation = await ready(tab, 'window.__pinActivation', 'unnotified tab foreground controls');
+    assert.equal(activation.source, 'disabled-attribute-observer');
+    trace.activationSource = activation.source;
+    trace.beforeClick = activation.beforeClick;
     await ready(tab, `document.body.innerText.includes('To access private work, open the sign-in link') && document.body.innerText.includes('Connect a local session to view this attempt.')`, 'server rejection clears shared attempt state');
   } finally {
     trace.after = await evaluate(tab, pinState).catch(() => null);
