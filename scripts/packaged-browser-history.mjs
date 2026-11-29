@@ -254,7 +254,10 @@ async function qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, bro
     'The Overview entry must be left scrolled below its heading');
   const lowLink = await evaluate(tab, `(${lowest}).getAttribute('href')`);
   await press('Enter');
-  await ready(tab, `location.pathname === ${JSON.stringify(lowLink.split('?')[0])}`, 'keyboard link from low on the Overview');
+  // Wait for the linked route to render and focus its own heading, as a reader would before going Back.
+  await ready(tab, `location.pathname === ${JSON.stringify(lowLink.split('?')[0])} && !!document.querySelector('main h1')
+    && document.querySelector('main h1')?.textContent !== 'Workflow attempt' && document.activeElement === document.querySelector('main h1')`,
+    'keyboard link from low on the Overview, with its heading focused');
   await traverse(-1);
   await ready(tab, `${at(attempt, '?activityCategory=plans')} && document.querySelector('h1')?.textContent === 'Workflow attempt'`, 'Back to the scrolled Overview entry');
   await expectFocus(heading, 'Back to a scrolled entry focuses and reveals the Overview heading, in view');
