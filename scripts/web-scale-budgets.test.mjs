@@ -133,7 +133,8 @@ test('an aborted response needs its own complete body and the real HTTP headers,
   assert.equal(observed.listingPayloadBytesPerPage, Buffer.byteLength(head) + 3);
   const fixture = 'dashboard-10000-jobs';
   assert.ok(evaluateBudgets(checked, fixture, observed).violations.includes('listingPayloadBytesPerPage'));
-  for (const [id, raw] of [['unavailable', undefined], ['compressed', head.replace('X-Filler', 'Content-Encoding')]]) {
+  for (const [id, raw] of [['unavailable', undefined], ['compressed', head.replace('X-Filler', 'Content-Encoding')],
+    ['duplicate', head.replace('X-Filler:', 'Content-Length: 3\r\nX-Filler:')]]) {
     ledger.headers(id, url, raw);
     ledger.capturedBody(id, url, 3);
     ledger.aborted(id, url);
@@ -200,7 +201,7 @@ test('reference generation pins a passing corrected report and rejects stale or 
   ]) assert.throws(() => baselineFromPassingReport(Buffer.from(JSON.stringify({ ...report, ...invalid })), document()));
 });
 
-test('both packaged CI budget lanes use comparable checked-in reference measurements', () => {
+test('both packaged CI budget lanes pass complete checked-in references to the comparator', () => {
   const ci = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
   for (const [fixture, { mode, budgets }] of Object.entries(checked.fixtures)) {
     const relative = `contracts/web/scale-baselines/${fixture}.json`;

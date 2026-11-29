@@ -1799,12 +1799,16 @@ try {
   if (values.mode === 'logs') report.serverDownloadPhases = serverPhaseReport(applicationPhases);
   if (values.mode === 'workflow') {
     if (serverCanary.leaked) {
+      report.serverCanaryLeak = true;
       report.status = 'failed';
       recordPrimaryError(report, 'The server secret canary escaped through server output');
       delete report.applicationError;
       process.exitCode = 1;
     }
-    if (report.workflow?.canary) report.workflow.canary.serverLog = !serverCanary.leaked;
+    if (report.workflow?.canary) {
+      report.workflow.canary.serverLog = !serverCanary.leaked;
+      if (serverCanary.leaked) report.workflow.canary.leaks += 1;
+    }
   }
   if (values.mode === 'restart' && application && forcedKill.has(application)) {
     report.status = 'failed'; report.forcedShutdown = true; process.exitCode = 1;

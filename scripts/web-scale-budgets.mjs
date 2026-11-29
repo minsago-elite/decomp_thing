@@ -157,8 +157,9 @@ export function createPeakTracker() {
 function fixedLengthWireHead(headersText) {
   if (typeof headersText !== 'string' || !/^HTTP\/1\.[01] [1-5][0-9]{2} /.test(headersText) ||
       !headersText.endsWith('\r\n\r\n') || /\r\n(?:transfer-encoding|content-encoding):/i.test(headersText)) return null;
-  const lengths = [...headersText.matchAll(/\r\ncontent-length:[ \t]*([0-9]+)[ \t]*\r\n/gi)];
-  const bodyBytes = lengths.length === 1 && Number(lengths[0][1]);
+  const lengths = headersText.split('\r\n').filter(line => /^content-length:/i.test(line));
+  const match = lengths.length === 1 && /^content-length:[ \t]*([0-9]+)[ \t]*$/i.exec(lengths[0]);
+  const bodyBytes = match && Number(match[1]);
   if (!Number.isSafeInteger(bodyBytes) || bodyBytes <= 0) return null;
   return { bodyBytes, headBytes: Buffer.byteLength(headersText, 'latin1') };
 }

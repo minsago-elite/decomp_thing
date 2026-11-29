@@ -715,7 +715,7 @@ test('a partial failed part write is retained as an unverified attempted file', 
 }));
 
 test('actual driver finalization fails a workflow when shutdown emits a canary', () => scratch(async root => {
-  const report = { status: 'passed', mode: 'workflow', workflow: { canary: {} } };
+  const report = { status: 'passed', mode: 'workflow', workflow: { canary: { leaks: 0 } } };
   const { failure, process } = await runDriverFinalizer({
     report, root, sensitiveValues: [token], values: { mode: 'workflow' }, shutdownLeak: true,
   });
@@ -724,6 +724,7 @@ test('actual driver finalization fails a workflow when shutdown emits a canary',
   const published = JSON.parse(await readFile(join(root, 'report.json'), 'utf8'));
   assert.equal(published.status, 'failed');
   assert.equal(published.workflow.canary.serverLog, false);
+  assert.equal(published.workflow.canary.leaks, 1);
   assert.equal(published.shutdownConfirmed, true);
   assert.match(published.error, /escaped through server output/);
 }));
