@@ -8522,7 +8522,7 @@
           "$ref": "#/definitions/binding"
         },
         "catalogedFamilies": {
-          "description": "Families inspected for this selection. Includes validation-receipt only when at least one selected repair has a durable binding to its own job, run and candidate revision.",
+          "description": "Families inspected for this selection. Includes validation-receipt only with include=validation-receipt and when at least one selected repair has a durable binding to its own job, run and candidate revision.",
           "type": "array",
           "items": {
             "enum": [

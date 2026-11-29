@@ -14,6 +14,7 @@ const ARTIFACT_PAGE_LIMIT = 50;
 export function artifactCatalogRoute(jobId: string, runId: string, revisionId: string | null, cursor: string | null): string {
   const query = new URLSearchParams({ runId });
   if (revisionId !== null) query.set('revisionId', revisionId);
+  query.set('include', 'validation-receipt');
   query.set('limit', String(ARTIFACT_PAGE_LIMIT));
   if (cursor !== null) query.set('cursor', cursor);
   return `/jobs/${jobId}/artifacts?${query.toString()}`;

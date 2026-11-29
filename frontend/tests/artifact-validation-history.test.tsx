@@ -34,7 +34,7 @@ firstPage.page.nextCursor = 'cursor_artifacts_2';
 const secondPage = fixture<Artifacts>('artifacts-run');
 secondPage.items = secondPage.items.slice(0, 1);
 const revisionPage = fixture<Artifacts>('artifacts-revision');
-const catalog = (query: string) => `/jobs/${run.jobId}/artifacts?runId=${run.runId}${query}&limit=50`;
+const catalog = (query: string) => `/jobs/${run.jobId}/artifacts?runId=${run.runId}${query}&include=validation-receipt&limit=50`;
 const reads = (...kinds: string[]) => transport.get.mock.calls.filter(([kind]) => kinds.includes(kind)).map(([, path]) => path);
 beforeEach(() => {
   transport.get.mockReset();

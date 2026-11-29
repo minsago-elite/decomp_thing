@@ -142,11 +142,11 @@ internal class WebArtifactCatalog(
 ) {
     private val secret = ByteArray(32).also(SecureRandom()::nextBytes)
 
-    private data class Filter(val runId: String?, val revisionId: String?, val limit: Int, val cursor: String?)
+    private data class Filter(val runId: String?, val revisionId: String?, val limit: Int, val cursor: String?, val includeReceipts: Boolean)
 
     private fun parse(rawQuery: String?): Filter {
         fun invalid(): Nothing = throw WebAccessDenied(422, "VALIDATION_FAILED",
-            "Artifact catalogs accept an optional runId, a revisionId only together with runId, limit from 1 to 200 and a cursor.")
+            "Artifact catalogs accept an optional runId, a revisionId only together with runId, limit from 1 to 200, a cursor and include=validation-receipt.")
         val fields = linkedMapOf<String, String>()
         if (!rawQuery.isNullOrEmpty()) {
             if (rawQuery.length > 1024) invalid()
@@ -154,7 +154,7 @@ internal class WebArtifactCatalog(
                 val split = part.indexOf('=')
                 if (split < 1) invalid()
                 val key = part.substring(0, split)
-                if (key !in setOf("runId", "revisionId", "limit", "cursor") || key in fields) invalid()
+                if (key !in setOf("runId", "revisionId", "limit", "cursor", "include") || key in fields) invalid()
                 val value = part.substring(split + 1)
                 if (!value.matches(Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,127}"))) invalid()
                 fields[key] = value
@@ -163,7 +163,9 @@ internal class WebArtifactCatalog(
         if (fields.containsKey("revisionId") && !fields.containsKey("runId")) invalid()
         val limit = fields["limit"]?.let { if (!it.matches(Regex("[1-9][0-9]{0,2}"))) invalid(); it.toInt() } ?: 50
         if (limit !in 1..200) invalid()
-        return Filter(fields["runId"], fields["revisionId"], limit, fields["cursor"])
+        val include = fields["include"]
+        if (include != null && include != "validation-receipt") invalid()
+        return Filter(fields["runId"], fields["revisionId"], limit, fields["cursor"], include != null)
     }
 
     fun page(owner: String, jobId: String, rawQuery: String?, basePath: String, cancellationCheck: () -> Unit = {}): JsonObject {
@@ -174,19 +176,20 @@ internal class WebArtifactCatalog(
         if (filter.revisionId != null && selected.single().candidate?.revisionId != filter.revisionId) {
             throw WebAccessDenied(404, "REVISION_NOT_FOUND", "The requested revision is not registered for this attempt.")
         }
-        val receiptEligible = selected.any { webReceiptBinding(jobId, it) != null }
+        val receiptEligible = filter.includeReceipts && selected.any { webReceiptBinding(jobId, it) != null }
         val families = WebArtifactFamily.entries.filter {
             (filter.revisionId == null || it.revisionBound) && (it != WebArtifactFamily.RECEIPT || receiptEligible)
         }
         val candidates = selected.flatMap { attempt -> families.map { attempt to it } }
         // Changes to the attempt set or a candidate revision expire continuations explicitly.
-        val version = WebExplorationArtifact.sha256(("artifact-catalog-v1\u0000" + selected.joinToString("\u0000") {
+        val catalogVersion = if (receiptEligible) "artifact-catalog-v1+validation-receipt" else "artifact-catalog-v1"
+        val version = WebExplorationArtifact.sha256((catalogVersion + "\u0000" + selected.joinToString("\u0000") {
             "${it.runId}\u0001${it.candidate?.revisionId.orEmpty()}" }).toByteArray())
         val offset = filter.cursor?.let { cursor ->
             val parts = cursor.split('_')
             if (parts.size != 3 || !parts[0].matches(Regex("[a-f0-9]{64}")) || !parts[1].matches(Regex("[1-9][0-9]{0,5}")) ||
                 !parts[2].matches(Regex("[a-f0-9]{32}")) ||
-                !MessageDigest.isEqual(signature(owner, jobId, filter.runId.orEmpty(), filter.revisionId.orEmpty(), filter.limit, parts[0], parts[1]).toByteArray(),
+                !MessageDigest.isEqual(signature(owner, jobId, filter.includeReceipts, filter.runId.orEmpty(), filter.revisionId.orEmpty(), filter.limit, parts[0], parts[1]).toByteArray(),
                     parts[2].toByteArray())) invalidCursor()
             if (parts[0] != version) throw WebAccessDenied(410, "CURSOR_EXPIRED", "The attempt set changed. Refresh the artifact catalog.")
             parts[1].toInt().also { if (it >= candidates.size) invalidCursor() }
@@ -237,7 +240,7 @@ internal class WebArtifactCatalog(
             items += webArtifactDescriptor(selection, digest.size, verified, basePath, read.receiptSummary)
         }
         val next = if (position < candidates.size) "${version}_${position}_" +
-            signature(owner, jobId, filter.runId.orEmpty(), filter.revisionId.orEmpty(), filter.limit, version, position) else null
+            signature(owner, jobId, filter.includeReceipts, filter.runId.orEmpty(), filter.revisionId.orEmpty(), filter.limit, version, position) else null
         return buildJsonObject {
             put("binding", buildJsonObject {
                 put("jobId", jobId); put("runId", filter.runId?.let(::JsonPrimitive) ?: JsonNull)

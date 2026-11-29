@@ -14,8 +14,8 @@ function response(document: { requestId: string }) {
 }
 
 it('builds canonical catalog routes and withholds pages for another selection', () => {
-  expect(artifactCatalogRoute(jobId, runId, null, null)).toBe(`/jobs/${jobId}/artifacts?runId=${runId}&limit=50`);
-  expect(artifactCatalogRoute(jobId, runId, revisionId, 'cursor_1')).toBe(`/jobs/${jobId}/artifacts?runId=${runId}&revisionId=${revisionId}&limit=50&cursor=cursor_1`);
+  expect(artifactCatalogRoute(jobId, runId, null, null)).toBe(`/jobs/${jobId}/artifacts?runId=${runId}&include=validation-receipt&limit=50`);
+  expect(artifactCatalogRoute(jobId, runId, revisionId, 'cursor_1')).toBe(`/jobs/${jobId}/artifacts?runId=${runId}&revisionId=${revisionId}&include=validation-receipt&limit=50&cursor=cursor_1`);
   const page = fixture('artifacts-run').data;
   expect(bindArtifactCatalog(page, jobId, runId, null)).toBe(page);
   expect(() => bindArtifactCatalog(page, jobId, 'run_other', null)).toThrow(ApiClientError);
@@ -54,7 +54,7 @@ it('lists artifacts explicitly and distinguishes checked inventories from unvali
   expect(fetcher).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: 'List retained artifacts' }));
   expect(await screen.findByText('Showing 3 artifacts on this page.')).toBeTruthy();
-  expect(fetcher.mock.calls[0]![0] as string).toBe(`/api/v1/jobs/${jobId}/artifacts?runId=${runId}&limit=50`);
+  expect(fetcher.mock.calls[0]![0] as string).toBe(`/api/v1/jobs/${jobId}/artifacts?runId=${runId}&include=validation-receipt&limit=50`);
   expect(screen.getAllByText(/^Digest not validated; source inventory checked:/u)).toHaveLength(1);
   expect(screen.getAllByText(/^Available file, digest not validated:/u)).toHaveLength(2);
   expect(screen.queryByText(/^Verified/u)).toBeNull();
@@ -64,13 +64,13 @@ it('lists artifacts explicitly and distinguishes checked inventories from unvali
   expect(screen.getByText(/^26214400 /u)).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Next artifact page' }));
   const unavailable = await screen.findByText(/2 retained files could not be read consistently/u);
-  expect(unavailable.textContent).toContain('512 MiB per-file catalog ceiling');
-  expect(unavailable.textContent).toContain('Detail reads and downloads have a separate 4 GiB ceiling');
+  expect(unavailable.textContent).toContain('up to and including 64 MiB');
+  expect(unavailable.textContent).toContain('up to 512 MiB for listing and 4 GiB for detail reads and downloads');
   expect(unavailable.textContent).not.toContain('4 GiB catalog limit');
   expect(fetcher.mock.calls[1]![0] as string).toContain('cursor=cursor_artifacts_2');
   fireEvent.click(screen.getByRole('checkbox', { name: 'Show only files bound to the result revision' }));
   await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3));
-  expect(fetcher.mock.calls[2]![0] as string).toBe(`/api/v1/jobs/${jobId}/artifacts?runId=${runId}&revisionId=${revisionId}&limit=50`);
+  expect(fetcher.mock.calls[2]![0] as string).toBe(`/api/v1/jobs/${jobId}/artifacts?runId=${runId}&revisionId=${revisionId}&include=validation-receipt&limit=50`);
   expect(await screen.findByText('Build contract')).toBeTruthy();
   expect(screen.getByText('Validation receipt')).toBeTruthy();
   expect(screen.getByText(/It omits process inputs, outputs, commands and host details/u)).toBeTruthy();

@@ -1281,6 +1281,12 @@ class UploadServer(
             (name.toString().startsWith(".") && name.toString().contains(".validation.json")) ||
             (sourcePath.startsWith(decompengine.repair.REPAIR_VALIDATION_RECEIPT_PREFIX) &&
                 !decompengine.repair.validationObservationReceiptPath(sourcePath))) webArtifactUnavailable()
+        if (decompengine.repair.validationObservationReceiptPath(sourcePath)) {
+            val bytes = jobs.readPublishedValidationPrimary(jobId, relativePath, sourcePath)
+            val summary = WebValidationReceiptProjection.project(bytes) ?: webArtifactProjectionUnavailable()
+            exchange.sendUntrustedAttachment(200, summary, contentType(name), name.toString())
+            return
+        }
         if (relativePath.endsWith("/source-tree.zip")) {
             val expected = exchange.requestURI.rawQuery?.let { query ->
                 require(query.startsWith("sha256=") && '&' !in query) { "archive query must contain only one SHA-256 digest" }
@@ -1311,8 +1317,6 @@ class UploadServer(
         // under reports must pass the report projection rather than the source exemption.
         val committedSource = sourcePath.isNotEmpty() && (!sourcePath.startsWith("reports/") || sourcePath == "reports/build_contract.json")
         val public = when {
-            decompengine.repair.validationObservationReceiptPath(sourcePath) ->
-                WebValidationReceiptProjection.project(artifact.bytes) ?: webArtifactProjectionUnavailable()
             !committedSource && name.toString().endsWith(".validation.json") ->
                 // Older producers also used this suffix. Return just the file identity for unknown formats.
                 WebValidationReceiptProjection.project(artifact.bytes) ?: buildJsonObject {
