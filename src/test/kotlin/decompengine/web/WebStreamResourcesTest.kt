@@ -36,7 +36,7 @@ class WebStreamResourcesTest {
         try {
             var now = 0L
             var deliveries = 0
-            val deadline = WebRequestDeadline(scheduler, AutoCloseable { deliveries++ }, 1_000, nanoTime = { now })
+            val deadline = WebRequestDeadline(scheduler, Runnable::run, AutoCloseable { deliveries++ }, 1_000, nanoTime = { now })
             now = TimeUnit.SECONDS.toNanos(2)
             deadline.renew()
             assertEquals(2, callbacks.size)
@@ -47,6 +47,95 @@ class WebStreamResourcesTest {
             assertFalse(deadline.expired)
             assertEquals(0, deliveries)
         } finally { scheduler.shutdownNow() }
+    }
+
+    @Test fun `blocked interrupt delivery leaves the shared timer and an independent expiry running`() {
+        val timer = ScheduledThreadPoolExecutor(1)
+        val deliveries = deadlineDeliveries(2, "test-interrupt-")
+        val blocked = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val second = CountDownLatch(1)
+        try {
+            val first = WebRequestDeadline(timer, deliveries, AutoCloseable {
+                blocked.countDown()
+                uninterruptible(release)
+            }, 0)
+            await(blocked)
+            val other = WebRequestDeadline(timer, deliveries, AutoCloseable { second.countDown() }, 0)
+            await(second)
+            timer.submit {}.get(5, TimeUnit.SECONDS)
+            assertTrue(first.expired && other.expired)
+            assertFalse(first.cancelIfLive())
+            other.cancel()
+            release.countDown()
+            first.cancel()
+        } finally {
+            release.countDown()
+            timer.shutdownNow()
+            deliveries.shutdown()
+            assertTrue(deliveries.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
+    @Test fun `retirement fences queued delivery before the worker can be reused`() {
+        val retired = CountDownLatch(1)
+        fun <T> observeCancel(future: ScheduledFuture<T>) = object : ScheduledFuture<T> by future {
+            override fun cancel(mayInterruptIfRunning: Boolean): Boolean =
+                future.cancel(mayInterruptIfRunning).also { retired.countDown() }
+        }
+        val timer = object : ScheduledThreadPoolExecutor(1) {
+            override fun schedule(command: Runnable, delay: Long, unit: TimeUnit): ScheduledFuture<*> =
+                observeCancel(super.schedule(command, delay, unit))
+        }
+        val queued = java.util.concurrent.LinkedBlockingQueue<Runnable>()
+        val owner = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val interrupts = AtomicInteger()
+        try {
+            val cancelled = owner.submit {
+                val worker = Thread.currentThread()
+                val deadline = WebRequestDeadline(timer, queued::add, AutoCloseable {
+                    interrupts.incrementAndGet()
+                    worker.interrupt()
+                }, 0)
+                // Fence the zero-delay callback so its delivery is already queued.
+                timer.submit {}.get(5, TimeUnit.SECONDS)
+                assertTrue(deadline.expired)
+                deadline.cancel()
+                assertFalse(worker.isInterrupted)
+            }
+            await(retired)
+            assertFalse(cancelled.isDone)
+            queued.remove().run()
+            cancelled.get(5, TimeUnit.SECONDS)
+            assertEquals(0, interrupts.get())
+            assertFalse(owner.submit<Boolean> { Thread.currentThread().isInterrupted }.get(5, TimeUnit.SECONDS))
+        } finally {
+            queued.poll()?.run()
+            timer.shutdownNow()
+            owner.shutdownNow()
+        }
+    }
+
+    @Test fun `expiry during a durable append is delivered once on release`() {
+        val timer = ScheduledThreadPoolExecutor(1)
+        val deliveries = deadlineDeliveries(1, "test-interrupt-")
+        val calls = AtomicInteger()
+        try {
+            val deadline = WebRequestDeadline(timer, deliveries, AutoCloseable { calls.incrementAndGet() }, 60_000)
+            deadline.beginAuditAppend()
+            val expiry = timer.queue.element()
+            assertTrue(timer.queue.remove(expiry))
+            timer.submit(expiry).get(5, TimeUnit.SECONDS)
+            assertTrue(deadline.expired)
+            assertEquals(0, calls.get())
+            deadline.endAuditAppend()
+            deadline.cancel()
+            assertEquals(1, calls.get())
+        } finally {
+            timer.shutdownNow()
+            deliveries.shutdown()
+            assertTrue(deliveries.awaitTermination(5, TimeUnit.SECONDS))
+        }
     }
 
     @Test fun `global and session admission limits leave rejected connections with the caller`() {
@@ -139,6 +228,39 @@ class WebStreamResourcesTest {
             repeat(5) { lease.close() }
             assertEquals(1, closed.get())
         } finally { assertTrue(resources.shutdown()) }
+    }
+
+    @Test fun `blocked stream interrupt retains its lease through cleanup and bounded shutdown`() {
+        val delivering = CountDownLatch(1)
+        val releaseDelivery = CountDownLatch(1)
+        val finishWork = CountDownLatch(1)
+        val started = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        val resources = WebStreamResources(maximumConnections = 1, shutdownTimeoutMs = 20, interruptWorker = {
+            delivering.countDown()
+            uninterruptible(releaseDelivery)
+            it.interrupt()
+        })
+        try {
+            val lease = resources.submit(session("a"), AutoCloseable { closed.countDown() }) {
+                started.countDown()
+                await(finishWork)
+            }
+            await(started)
+            lease.close()
+            await(delivering)
+            await(closed)
+            finishWork.countDown()
+            assertFalse(resources.shutdown())
+            assertEquals(1, resources.snapshot().active)
+            releaseDelivery.countDown()
+            released(resources)
+            assertTrue(resources.shutdown())
+        } finally {
+            finishWork.countDown()
+            releaseDelivery.countDown()
+            resources.shutdown()
+        }
     }
 
     @Test fun `work failure closes once and permits replacement without exposing diagnostics`() {
