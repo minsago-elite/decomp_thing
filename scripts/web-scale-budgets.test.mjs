@@ -142,6 +142,19 @@ test('an aborted response needs its own complete body and the real HTTP headers,
   }
 });
 
+test('a refused dashboard read with no CDP transfer bytes can use the same request’s captured body', () => {
+  const ledger = createTransferLedger();
+  const url = 'http://127.0.0.1:1234/nested/api/v1/jobs';
+  const head = 'HTTP/1.1 503 Service Unavailable\r\nContent-Length: 228\r\n\r\n';
+  ledger.headers('refusal', url, head);
+  ledger.aborted('refusal', url);
+  ledger.capturedBody('other', url, 228);
+  assert.equal(ledger.get('refusal').finished, false);
+  ledger.capturedBody('refusal', url, 228);
+  assert.equal(ledger.get('refusal').finished, true);
+  assert.equal(ledger.get('refusal').bytes, Buffer.byteLength(head) + 228);
+});
+
 test('a HEAD response can prove exact headers without counting its declared representation length', () => {
   const ledger = createTransferLedger();
   const url = 'http://127.0.0.1:1234/nested/api/v1/source/content';
