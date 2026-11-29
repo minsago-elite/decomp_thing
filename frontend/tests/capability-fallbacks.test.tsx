@@ -146,6 +146,29 @@ describe('feature detection (#631)', () => {
     expect(writeText).toHaveBeenCalledWith('int main(void) { return 0; }\n');
   });
 
+  it('keeps focus on Copy and suppresses repeat writes until the clipboard settles', async () => {
+    let settle!: () => void;
+    const writeText = vi.fn(() => new Promise<void>(resolve => { settle = resolve; }));
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    preview(sourceFixtures());
+    const copy = await screen.findByRole('button', { name: 'Copy displayed text range' });
+    await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Source range preview' })));
+    copy.focus();
+    copy.click();
+    copy.click();
+    await vi.waitFor(() => expect(copy.getAttribute('aria-disabled')).toBe('true'));
+    expect(copy.hasAttribute('disabled')).toBe(false);
+    expect(document.activeElement).toBe(copy);
+    copy.click();
+    await act(() => { settle(); });
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(copy);
+    await vi.waitFor(() => expect(copy.getAttribute('aria-disabled')).toBe('false'));
+    copy.click();
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+    await act(() => { settle(); });
+  });
+
   it('copies immediately after the next row window renders', async () => {
     const writeText = vi.fn(() => Promise.resolve());
     vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });

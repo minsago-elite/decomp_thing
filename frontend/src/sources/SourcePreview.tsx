@@ -112,9 +112,13 @@ export function SourcePreview({ selected, metadata, basePath, maximumChunkBytes,
       </nav>
       {view.originalText !== null && <>
         <p>{message(copy.copyRange, { offset: view.offset, length: view.length })}</p>
-        {!clipboardWrite ? <p>{copy.clipboardUnavailable}</p> : <><button type="button" disabled={copying?.state === 'loading'} onClick={() => {
-          const text = view.originalText!; stopCopy.current?.();
-          stopCopy.current = beginSourceRead(copyKey, async () => { await navigator.clipboard.writeText(text); return null; }, setCopied);
+        {!clipboardWrite ? <p>{copy.clipboardUnavailable}</p> : <><button type="button" aria-disabled={copying?.state === 'loading'} onClick={() => {
+          if (stopCopy.current) return;
+          const text = view.originalText!;
+          stopCopy.current = beginSourceRead(copyKey, async () => { await navigator.clipboard.writeText(text); return null; }, state => {
+            if (state.state !== 'loading') stopCopy.current = null;
+            setCopied(state);
+          });
         }}>{copy.copyText}</button>
         <p role="status">{copying?.state === 'ready' ? copy.copied : copying?.state === 'failed' ? copy.copyFailed : copy.clipboardNotice}</p></>}
       </>}

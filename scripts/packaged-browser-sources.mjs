@@ -390,6 +390,7 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
     assert.equal(await evaluate(tab, 'document.activeElement.textContent'), 'Copy displayed text range');
     await press(cdp, tab);
     await ready(tab, text('Copied only the displayed text range. Use the complete download to preserve original bytes.'), 'clipboard copy');
+    assert.equal(await evaluate(tab, 'document.activeElement.textContent'), 'Copy displayed text range', 'Copy must retain keyboard focus through clipboard settlement');
     const copied = await clipboard('navigator.clipboard.readText()');
     assert.equal(copied, expected, `Clipboard differs from the historical rows starting at line ${firstLine}`);
     return { offset, bytes: Buffer.byteLength(copied), firstLine, rows: count };
