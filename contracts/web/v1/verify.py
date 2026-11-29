@@ -278,7 +278,8 @@ WORKFLOW_START_REASONS = ("RECOVERY_REQUIRED", "SERVICE_STOPPED", "UPLOAD_CAPACI
 def check_workflow_start_controls(data: dict) -> None:
     """Start eligibility lists every unmet guard in admission order; it never implies a reservation."""
     build_gates = ("EXPLORATION_HELPERS_UNQUALIFIED", "MODULE_COMPILATION_UNQUALIFIED", "REPAIR_VALIDATOR_UNQUALIFIED")
-    if not data["readinessObserved"] and any(option["prerequisite"] is not None and option["prerequisite"]["reasonCode"] not in build_gates
+    # An older v1 producer omits readinessObserved; its facts are definite, so only an explicit false restricts them.
+    if data.get("readinessObserved") is False and any(option["prerequisite"] is not None and option["prerequisite"]["reasonCode"] not in build_gates
                                              for option in data["options"]):
         raise ValueError("without a readiness observation only build gates are judged")
     identities = [option["capabilityId"] for option in data["options"]]

@@ -460,7 +460,7 @@ it('explains every start reason the contract defines', () => {
 });
 
 it.each([
-  ['PREREQUISITES_UNKNOWN', true, /whether it can run is unknown. Reload the page to read readiness again; starting the option also checks them/],
+  ['PREREQUISITES_UNKNOWN', true, /whether it can run is unknown. Reload the page to read readiness again\. \(PREREQUISITES_UNKNOWN\)$/],
   ['MODULE_COMPILATION_UNQUALIFIED', false, /This server build cannot run this option/],
   ['REPAIR_VALIDATOR_UNQUALIFIED', false, /This server build cannot run repair/],
   ['HARNESS_CONFIGURATION_INVALID', false, /An operator must correct it/],
@@ -587,6 +587,19 @@ it('never points to a readiness or inspection control the page does not have', a
   expect(texts.filter(text => /Runtime page/.test(text))).toEqual([]);
 });
 
+/** Chrome blurs a focused control when its fieldset is disabled, without moving focus anywhere (as in workflow-launch). */
+const chromeBlurIfDisabled = (control: HTMLElement) => {
+  if (!control.matches(':disabled') || document.activeElement !== control) return;
+  const actual = Object.getOwnPropertyDescriptor(Document.prototype, 'activeElement')!;
+  let blurred = true;
+  Object.defineProperty(document, 'activeElement', { configurable: true,
+    get(this: Document) { const focused = actual.get!.call(this) as Element | null; return blurred && focused === control ? this.body : focused; } });
+  const focus = control.focus.bind(control);
+  control.focus = (options?: FocusOptions) => { blurred = false; focus(options); };
+  control.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+  control.dispatchEvent(new FocusEvent('blur'));
+};
+
 const refuseEvidence = (controls: WorkflowStartControls) =>
   withOption(controls, 'workflow-reconstruct-evidence-only', { available: false, reasons: ['CAPACITY_UNAVAILABLE'] });
 
@@ -618,4 +631,102 @@ it('keeps the start answer focus target when a refusal arrives while the start i
   const notice = screen.getByRole('alert');
   expect(notice.textContent).toMatch(/workflow capacity/);
   expect(document.activeElement).toBe(notice);
+});
+
+it('accepts an older v1 response without readinessObserved and treats its facts as definite', () => {
+  // The prior v1 shape names a runtime prerequisite without the field; only an explicit false restricts that.
+  const legacy = decodeResponse(raw('start-controls-legacy-observation-omitted'), 'workflowStartControls').data;
+  expect('readinessObserved' in legacy).toBe(false);
+  expect(legacy.options.find(option => option.capabilityId === 'workflow-reconstruct-agent')!.prerequisite!.reasonCode).toBe('HARNESS_NOT_CONFIGURED');
+  // An explicit false still allows only build gates.
+  const unobserved = JSON.parse(raw('start-controls-legacy-observation-omitted')) as { data: WorkflowStartControls };
+  unobserved.data.readinessObserved = false;
+  expect(() => decodeResponse(JSON.stringify(unobserved), 'workflowStartControls')).toThrow(ApiClientError);
+  overview(ready(legacy));
+  expect(screen.getByRole('status').textContent).toMatch(/against its current readiness observation/);
+  expect(within(row('workflow-reconstruct-agent')).getAllByRole('listitem')[0]!.textContent)
+    .toBe('No agent harness is configured on the server. An operator must configure one, then reload this page. (HARNESS_NOT_CONFIGURED)');
+  expect(screen.queryByText(/checks this option's runtime prerequisites when you start it/)).toBeNull();
+});
+
+it('records a withdrawal from the settled inputs while a version change reloads the history', async () => {
+  let historyReads = 0;
+  let history!: (value: unknown) => void;
+  transport.get.mockImplementation(kind => {
+    if (kind !== 'runs') return Promise.reject(new ApiClientError('timeout'));
+    // The newer version's history arrives only after both of its checks settled, so the form had no list meanwhile.
+    return historyReads++ === 0 ? Promise.resolve({ data: candidateRuns('revision_candidate_2') }) : new Promise(resolve => { history = resolve; });
+  });
+  let refuse!: (failure: unknown) => void;
+  transport.post.mockImplementation(() => new Promise((_, reject) => { refuse = reject; }));
+  const first = { ...job, acceptedRevisionId: 'revision_accepted_1' };
+  const second = { ...first, version: 'job_version_2' };
+  const element = (selected: Job, view: StartControlsView) => <WorkflowLaunch job={selected} runtime={runtime()} basePath="/nested/"
+    session={{ csrf: () => 'a'.repeat(43) }} onRefresh={vi.fn()} onStarted={vi.fn()} startControls={view} />;
+  const at = (version: string, controls: WorkflowStartControls) => ready({ ...controls, jobVersion: version });
+  const view = render(element(first, at(first.version, available)));
+  fireEvent.click(radio('Repair: configured agent'));
+  fireEvent.change(await screen.findByLabelText<HTMLSelectElement>('Input revision'), { target: { value: 'revision_candidate_2' } });
+  fireEvent.click(startButton());
+  // The start is outstanding, so the newer version keeps the selection; its checks withdraw, then readmit, the revision.
+  view.rerender(element(second, at(second.version, withOption(available, 'workflow-repair-agent', { inputRevisionIds: ['revision_accepted_1'] }))));
+  view.rerender(element(second, at(second.version, available)));
+  await act(async () => { refuse(new ApiClientError('http_error', { status: 409 })); await Promise.resolve(); });
+  await waitFor(() => expect(screen.getByRole('alert')).toBeTruthy());
+  await act(async () => { history({ data: { ...candidateRuns('revision_candidate_2'), page: { ...emptyRuns.page, snapshotVersion: second.version } } }); await Promise.resolve(); });
+  const select = await screen.findByLabelText<HTMLSelectElement>('Input revision');
+  // The withdrawal was recorded from the settled inputs: the readmitted revision is not restored.
+  expect(select.value).toBe('#choose-again');
+  expect(screen.queryByRole('region', { name: 'Configuration to submit' })).toBeNull();
+  expect(startButton()).toHaveProperty('disabled', true);
+  expect(transport.post).toHaveBeenCalledOnce();
+});
+
+it('moves focus from the revision selector to the heading when a re-read refuses the option', async () => {
+  transport.get.mockImplementation(kind => kind === 'runs'
+    ? Promise.resolve({ data: candidateRuns('revision_candidate_2') }) : Promise.reject(new ApiClientError('timeout')));
+  const { update } = launchForm(ready(available), { ...job, acceptedRevisionId: 'revision_accepted_1' });
+  fireEvent.click(radio('Repair: configured agent'));
+  const select = await screen.findByLabelText<HTMLSelectElement>('Input revision');
+  select.focus();
+  update(ready(available, true));
+  expect(document.activeElement).toBe(select);
+  update(ready(withOption(available, 'workflow-repair-agent', { available: false, reasons: ['CAPACITY_UNAVAILABLE'], inputRevisionIds: [] })));
+  await waitFor(() => expect(screen.queryByLabelText('Input revision')).toBeNull());
+  expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Start a workflow' }));
+});
+
+it('lands on the refusal notice when the browser blurred the focused limit while the start was pending', async () => {
+  let refuse!: (failure: unknown) => void;
+  transport.post.mockImplementation(() => new Promise((_, reject) => { refuse = reject; }));
+  const { update } = launchForm(ready(available));
+  fireEvent.click(radio('Reconstruction: evidence only'));
+  const limit = screen.getByLabelText<HTMLInputElement>('Wall-clock limit (ms)');
+  limit.focus();
+  fireEvent.submit(startButton().closest('form')!);
+  // Chrome blurs a control its disabled fieldset contains; jsdom keeps focus, so blur it as the browser would.
+  try {
+    chromeBlurIfDisabled(limit);
+    expect(document.activeElement).toBe(document.body);
+    update(ready(refuseEvidence(available)));
+    await act(async () => { refuse(new ApiClientError('http_error', { status: 429 })); await Promise.resolve(); });
+    await waitFor(() => expect(screen.queryByLabelText('Wall-clock limit (ms)')).toBeNull());
+    expect(document.activeElement).toBe(screen.getByRole('alert'));
+  } finally { Reflect.deleteProperty(document, 'activeElement'); }
+});
+
+it('never pulls focus back to a control that stayed mounted after its settlement', async () => {
+  transport.post.mockImplementation(() => Promise.reject(new ApiClientError('http_error', { status: 429 })));
+  const { update } = launchForm(ready(available));
+  fireEvent.click(radio('Reconstruction: evidence only'));
+  const start = startButton();
+  start.focus();
+  fireEvent.click(start);
+  await waitFor(() => expect(screen.getByRole('alert')).toBeTruthy());
+  expect(document.activeElement).toBe(start);
+  // The user clicks blank page space; later renders leave focus where the user put it.
+  start.blur();
+  update(ready(available, true));
+  update(ready(available));
+  expect(document.activeElement).toBe(document.body);
 });

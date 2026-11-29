@@ -5347,7 +5347,6 @@
       "required": [
         "jobId",
         "jobVersion",
-        "readinessObserved",
         "options"
       ],
       "additionalProperties": false

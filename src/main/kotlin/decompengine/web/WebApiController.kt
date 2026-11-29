@@ -457,8 +457,9 @@ internal class WebApiController(
                 resource.matches(Regex("jobs/[^/]+/start-controls")) -> {
                     access.authorize(exchange, WebEndpointPolicy.privateRead())
                     requireNoWebApiQuery(exchange); requireJsonAccept(exchange)
-                    // A current cached observation only: reading eligibility never starts a probe or an agent, and an
-                    // expired one is unknown. No ETag: the reasons also change with other jobs' work and readiness.
+                    // A current cached observation only: reading eligibility never starts a probe or an agent. Without
+                    // one (absent or expired), runtime prerequisites are reported checked at start and the start
+                    // refreshes readiness. No ETag: the reasons also change with other jobs' work and readiness.
                     val passive = harnessReadiness.cachedObservation()?.withAgentInspection(agentPreflight.snapshot())
                     val controls = jobs.workflowStartControls(resource.split('/')[1], passive?.prerequisites)
                     sendWebApiResponse(exchange, 200, "workflowStartControls", controls.toJson())

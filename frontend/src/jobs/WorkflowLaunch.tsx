@@ -201,8 +201,13 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   const selectedDecision = selected ? decide(selected) : null;
   // A settled read decides the inputs; while the same version is read again, the previous ones stay listed.
   const settledInputs = selectedDecision?.kind === 'ready';
-  const listingOption = selectedDecision?.kind === 'ready' ? selectedDecision.option
+  const currentListing = selectedDecision?.kind === 'ready' ? selectedDecision.option
     : selectedDecision?.kind === 'rereading' && selectedDecision.previous.kind === 'ready' ? selectedDecision.previous.option : null;
+  // A refused choice keeps its last listing mounted until the refusal clears it, so focus can leave the selector first.
+  const lastListing = useRef<typeof currentListing>(null);
+  if (currentListing) lastListing.current = currentListing;
+  const refusalComing = refusedChoice || (refusedId !== null && refusedId === selectedId);
+  const listingOption = currentListing ?? (refusalComing ? lastListing.current : null);
   const admittedInputs = listingOption?.inputRevisionIds ?? [];
   const { revisions, failed: revisionsFailed, retry: retryRevisions } = useRevisions(basePath, job, selected?.launch.input === 'recorded-required'
     || selected?.launch.input === 'accepted-optional', onDeleted);
@@ -224,9 +229,11 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   useLayoutEffect(() => {
     const settled = settledFrom.current;
     if (!settled) return;
-    // The transition has not applied yet: its control still holds focus, so keep the settlement for the next render.
-    if (document.activeElement === settled.from && settled.from.isConnected && !settled.from.matches(':disabled')) return;
+    // A refusal is about to clear the settings: restoring focus into them now would only lose it when they go.
+    if (selectedId !== null && (refusedChoice || refusedId === selectedId)) return;
     settledFrom.current = null;
+    // The control stayed mounted and focused: nothing to recover, and the settlement must not pull focus back later.
+    if (document.activeElement === settled.from && settled.from.isConnected && !settled.from.matches(':disabled')) return;
     const fallback = { heading: heading.current, input: inputHeading.current, notice: noticeLine.current }[settled.fallback];
     restoreSettledFocus(settled.from, fallback);
     if (!document.activeElement || document.activeElement === document.body) fallback?.focus();
@@ -253,8 +260,9 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   // Without one nothing is listed or judged, so an unread state never reads as "no revision" or "withdrawn".
   const listed = selected && revisions && listingOption ? revisions.filter(revision =>
     (selected.launch.input === 'recorded-required' || revision.id === job.acceptedRevisionId) && admittedInputs.includes(revision.id)) : null;
-  // A settled withdrawal is recorded at once, even while a start is outstanding: that command keeps its own body.
-  const withdrawnNow = settledInputs && listed !== null && inputRevisionId !== '' && !listed.some(revision => revision.id === inputRevisionId);
+  // A settled withdrawal is recorded at once, even while a start is outstanding (that command keeps its own body), and
+  // from the settled option's admitted inputs alone, so a history still loading after a version change cannot hide it.
+  const withdrawnNow = settledInputs && inputRevisionId !== '' && !admittedInputs.includes(inputRevisionId);
   useLayoutEffect(() => {
     if (!withdrawnNow) return;
     setInputRevisionId(''); setChooseAgain(true);

@@ -194,8 +194,9 @@ const START_REASON_ORDER = ['RECOVERY_REQUIRED', 'SERVICE_STOPPED', 'UPLOAD_CAPA
 /** Start eligibility per option, in admission order; never a reservation or authorization. */
 function checkWorkflowStartControls(value: WorkflowStartControls): void {
   const buildGates = ['EXPLORATION_HELPERS_UNQUALIFIED', 'MODULE_COMPILATION_UNQUALIFIED', 'REPAIR_VALIDATOR_UNQUALIFIED'];
-  // Without a readiness observation, only build gates are judged; runtime prerequisites are checked at start.
-  if (!value.readinessObserved) requireValue(value.options.every(option => option.prerequisite === null || buildGates.includes(option.prerequisite.reasonCode)));
+  // Without a readiness observation, only build gates are judged; runtime prerequisites are checked at start. An older
+  // v1 producer omits the field: its facts are definite, so only an explicit false restricts them.
+  if (value.readinessObserved === false) requireValue(value.options.every(option => option.prerequisite === null || buildGates.includes(option.prerequisite.reasonCode)));
   requireValue(new Set(value.options.map(option => option.capabilityId)).size === value.options.length);
   for (const option of value.options) {
     const order = option.reasons.map(reason => START_REASON_ORDER.indexOf(reason));

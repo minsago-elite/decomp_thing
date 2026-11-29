@@ -79,12 +79,13 @@ export type StartDecision =
 
 type SettledDecision = Exclude<StartDecision, { kind: 'unchecked' | 'rereading' }>;
 
+/** An omitted readinessObserved (an older v1 server) means definite facts, as before the field existed. */
 export function startDecision(capability: Pick<Capability, 'id' | 'state' | 'reasonCode'>, view: StartControlsView | undefined): StartDecision {
   if (view?.state !== 'ready') return { kind: 'unchecked' };
   const option = view.controls.options.find(entry => entry.capabilityId === capability.id);
   const settled: SettledDecision = !option ? { kind: 'unreported' } : !option.available ? { kind: 'refused', option }
-    : !launchStartable(capability) ? { kind: 'runtimeOlder', option, observed: view.controls.readinessObserved }
-    : { kind: 'ready', option, observed: view.controls.readinessObserved };
+    : !launchStartable(capability) ? { kind: 'runtimeOlder', option, observed: view.controls.readinessObserved !== false }
+    : { kind: 'ready', option, observed: view.controls.readinessObserved !== false };
   return view.refreshing ? { kind: 'rereading', previous: settled } : settled;
 }
 
@@ -143,7 +144,7 @@ export function StartCheck({ decision, brief = [], shownCode = null }: { decisio
 function statusText(view: StartControlsView): string {
   switch (view.state) {
     case 'reading': return copy.reading;
-    case 'ready': return view.refreshing ? copy.refreshing : view.controls.readinessObserved ? copy.read : copy.readUnobserved;
+    case 'ready': return view.refreshing ? copy.refreshing : view.controls.readinessObserved !== false ? copy.read : copy.readUnobserved;
     case 'stale': return copy.stale;
     case 'failed': {
       const reason = view.failureCode ? startReasonCopy[view.failureCode] : undefined;

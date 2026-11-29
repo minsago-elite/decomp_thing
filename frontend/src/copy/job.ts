@@ -233,7 +233,8 @@ export const prerequisiteCopy: Readonly<Record<string, string>> = {
   EXPLORATION_HELPERS_UNQUALIFIED: "This server build cannot run exploration: ownership and cancellation of its helper processes are not yet qualified for production use. No setting on this server enables it.",
   MODULE_COMPILATION_UNQUALIFIED: "This server build cannot run this option: compiling generated C is not yet contained and qualified for production agent reconstruction. No setting on this server enables it.",
   REPAIR_VALIDATOR_UNQUALIFIED: "This server build cannot run repair: its contained candidate validator is not yet qualified for production use. No setting on this server enables it.",
-  PREREQUISITES_UNKNOWN: "The server could not determine this option's runtime prerequisites, so whether it can run is unknown. Reload the page to read readiness again; starting the option also checks them.",
+  // Current servers report an unobserved readiness as checkedAtStart instead; kept for older v1 servers that send it.
+  PREREQUISITES_UNKNOWN: "The server could not determine this option's runtime prerequisites, so whether it can run is unknown. Reload the page to read readiness again.",
   HARNESS_NOT_CONFIGURED: "No agent harness is configured on the server. An operator must configure one, then reload this page.",
   HARNESS_CONFIGURATION_INVALID: "The server's agent harness configuration is invalid. An operator must correct it, then reload this page.",
   HARNESS_UNSUPPORTED: "The configured agent harness is not supported by this server. An operator must select a supported harness, then reload this page.",
