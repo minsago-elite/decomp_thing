@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
-import { beforeEach, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as ClientModule from '../src/api/client';
 import type { Bootstrap, LogLine, Run } from '../src/api/generated';
 import { App } from '../src/app/App';
@@ -542,6 +542,55 @@ it.each([
     expect(screen.queryByRole('button', { name: 'Try reading the log again' })).toBeNull();
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
+
+describe.each([
+  ['during popstate', (finish: () => void) => { window.addEventListener('popstate', finish, { capture: true, once: true }); }],
+  ['in the next task', (finish: () => void) => { window.addEventListener('popstate', () => { setTimeout(finish, 0); }, { capture: true, once: true }); }],
+])('a Load earlier response arriving %s after Back', (_, arrive) => {
+  it.each([
+    ['another recording', true],
+    ['the same recording', false],
+  ])('is never applied when it shows %s, and the restored address survives', async (__, replaced) => {
+    const auth = await session();
+    const serve = transport.get.getMockImplementation()!;
+    let finishEarlier!: () => void;
+    transport.get.mockImplementation((kind, path, options) => {
+      if (kind === 'logRange' && path.includes('beforeLine')) {
+        const late = range(301, 500, replaced ? other : recorded);
+        return new Promise(resolve => { finishEarlier = () => resolve({ data: late }); });
+      }
+      return serve(kind, path, options);
+    });
+    history.replaceState(null, '', at(42));
+    try {
+      render(<App basePath="/nested" session={auth} />);
+      await screen.findByText(showing(32, 531));
+      fireEvent.click(screen.getByRole('button', { name: 'Go to the newest lines' }));
+      await waitFor(() => expect(`${location.pathname}${location.search}`).toBe(logs));
+      await screen.findByText(showing(801, 1000));
+      fireEvent.click(screen.getByRole('button', { name: 'Load earlier lines' }));
+      await waitFor(() => expect(logReads().some(read => read.includes('beforeLine=801'))).toBe(true));
+      const entries = history.length;
+      // The restored entry's own read sees the replaced recording when the late response does.
+      if (replaced) current = other;
+      arrive(() => { finishEarlier(); });
+      await traverse('back', at(42));
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)); });
+      if (replaced) {
+        expect(await screen.findByText(/belongs to other log bytes/u)).toBeTruthy();
+        expect(document.querySelectorAll('.log-row')).toHaveLength(0);
+      } else {
+        expect(await screen.findByText(showing(32, 531))).toBeTruthy();
+      }
+      // The late page was neither applied nor published: the restored address and its history are intact.
+      expect(`${location.pathname}${location.search}`).toBe(at(42));
+      expect(history.length).toBe(entries);
+      expect(screen.queryByText(showing(301, 1000))).toBeNull();
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)); });
+      expect(`${location.pathname}${location.search}`).toBe(at(42));
+    } finally { auth.dispose(); cleanup(); }
+  }, 15000);
+});
 
 it('parses only the closed log keys and refuses a position with no room in the address', () => {
   expect(logLocation('')).toBeNull();

@@ -114,7 +114,11 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     const previousSource = bufferRef.current?.sourceSha256;
     const controller = new AbortController();
     requests.current.add(controller);
-    const current = () => !controller.signal.aborted && mounted.current && generation.current === ownGeneration;
+    // A read belongs to the address it started at. Back, Forward or any navigation supersedes it before the restored
+    // entry's own read starts, so a late response is never applied or published under another entry.
+    const address = window.location.pathname + window.location.search;
+    const current = () => !controller.signal.aborted && mounted.current && generation.current === ownGeneration
+      && window.location.pathname + window.location.search === address;
     const fetchRange = async (selection: Record<string, string>) => {
       const { data } = await client.get('logRange', `/jobs/${jobId}/runs/${runId}/logs/build?${new URLSearchParams(selection)}`, { signal: controller.signal });
       if (!current()) return null;
@@ -190,7 +194,10 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
   useEffect(() => {
     mounted.current = true;
     const active = requests.current;
+    // A traversal ends every outstanding read at once, before the restored entry renders or reads.
+    window.addEventListener('popstate', cancelReads, true);
     return () => {
+      window.removeEventListener('popstate', cancelReads, true);
       mounted.current = false;
       installed.current = null;
       for (const controller of active) controller.abort();
