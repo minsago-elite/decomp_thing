@@ -239,6 +239,8 @@ it('keeps a 24,623-file tree within the 500-row D0 budget with one bounded reque
   expect(server.requests).toHaveLength(18);
   const limitedRegion = document.getElementById(toggle('module é 17').getAttribute('aria-controls')!)!;
   expect(limitedRegion.textContent).toContain(textMessage(sourceCopy.treeRowLimit, { limit: SOURCE_TREE_ROW_LIMIT }));
+  // The polite region states the refusal instead of keeping module é 16's "Loaded …" message.
+  expect(status().textContent).toBe(textMessage(sourceCopy.treeAnnounceLimited, { name: 'module é 17' }));
   const ownPage = within(limitedRegion).getByRole('link', { name: textMessage(sourceCopy.treeOpenDirectory, { name: 'module é 17' }) });
   expect(ownPage.getAttribute('href')).toBe(`${revisionPath('revision_1')}/sources/${server.directories.get('module é 17')}?${pinned}`);
   expect(within(limitedRegion).queryByRole('button')).toBeNull();
@@ -325,6 +327,12 @@ it('reloads a deep direct link to the same job, attempt, revision and directory 
   expect(crumbs.textContent).toContain(textMessage(sourceCopy.omitted, { count: 10 }));
   expect(within(crumbs).getByText('deep space é 40').closest('[aria-current]')?.getAttribute('aria-current')).toBe('page');
   expect(screen.getByText(sourceCopy.emptyDirectories)).toBeTruthy();
+  // From this depth-41 page, seven nested expansions reach a capped branch whose level counts from the revision root.
+  for (let depth = 41; depth < 48; depth++) { fireEvent.click(toggle(`deep space é ${depth}`)); await settle(); }
+  const capped = document.querySelector<HTMLElement>('.source-tree-branch-capped')!;
+  expect(capped.dataset.depth).toBe(String(SOURCE_TREE_INDENT_LEVELS + 1));
+  expect(capped.querySelector(':scope > .source-tree-depth')!.textContent)
+    .toBe(textMessage(sourceCopy.treeDepth, { depth: 48, name: 'deep space é 47' }));
 }, LARGE_TREE_MS);
 
 it('explains files that cannot be previewed and a runtime without previews once', async () => {

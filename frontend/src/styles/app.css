@@ -451,7 +451,8 @@ main .source-tree-row > * { margin-inline-start: 0; }
 .source-tree-facts > span + span::before { content: "·"; margin-inline-end: 0.35rem; }
 /* Each level indents by at most about 1.5rem, and only SOURCE_TREE_INDENT_LEVELS levels indent at all. */
 .source-tree-branch { margin-block-start: 0.5rem; margin-inline-start: clamp(0.4rem, 2vw, 0.85rem); padding-inline-start: clamp(0.35rem, 1.5vw, 0.65rem); border-inline-start: 1px solid var(--line); }
-.source-tree-branch-capped { margin-inline-start: 0; padding-inline-start: 0; border-inline-start: 0; }
+/* Capped levels add no width; a faint closing rule marks where each deep branch ends. */
+.source-tree-branch-capped { margin-inline-start: 0; padding-inline-start: 0; border-inline-start: 0; padding-block-end: 0.35rem; border-block-end: 1px dashed var(--line); }
 .source-tree-depth { color: var(--muted); font-size: 0.875rem; }
 .source-tree-branch > p { margin: 0.5rem 0; }
 .source-tree-children { list-style: none; margin: 0; padding: 0; }

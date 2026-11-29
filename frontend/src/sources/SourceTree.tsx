@@ -25,6 +25,7 @@ type Props = {
 function announcementText(announcement: SourceTreeAnnouncement): string {
   if (announcement === null) return '';
   if (announcement.kind === 'loading') return textMessage(copy.treeAnnounceLoading, { name: announcement.name });
+  if (announcement.kind === 'limited') return textMessage(copy.treeAnnounceLimited, { name: announcement.name });
   const { name, count, total } = announcement;
   if (count === total) return textMessage(pluralForm(total, { one: copy.treeAnnounceCompleteOne, other: copy.treeAnnounceComplete }), { name, total });
   const remaining = total - count;
@@ -190,7 +191,8 @@ export function SourceTree({ selected, page, basePath, pin, maximumChunkBytes, o
       </div>
       <p class="source-tree-facts"><span>{copy.directory}</span>{' '}<span>{message(copy.descendants, { count: item.sourceFileCount })}</span></p>
       {open && <div id={region} class={capped ? 'source-tree-branch source-tree-branch-capped' : 'source-tree-branch'} data-depth={depth + 1}>
-        {capped && <p class="source-tree-depth">{message(copy.treeDepth, { depth: depth + 1, name: <bdi>{item.displayName}</bdi> })}</p>}
+        {/* The stated level counts from the revision root, as the breadcrumbs do, even on a subdirectory's own page. */}
+        {capped && <p class="source-tree-depth">{message(copy.treeDepth, { depth: page.depth + depth + 1, name: <bdi>{item.displayName}</bdi> })}</p>}
         {branch ? renderBranch(branch, depth + 1) : <>
           {ownPage(item.directoryId, item.displayName)}
           {withinRowLimit(pageRows, state, expansionCost(item)) && <button type="button"

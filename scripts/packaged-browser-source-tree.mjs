@@ -95,7 +95,7 @@ export function percentile(values, fraction) {
 }
 
 /** Budget verdicts over the recorded samples; returns failure strings rather than throwing so evidence is kept. */
-export function sourceTreeBudgetFailures({ actions, maximumMountedRows, peakHeapBytes, retainedGrowthBytes }, budgets = SOURCE_TREE_BUDGETS) {
+export function sourceTreeBudgetFailures({ actions, maximumMountedRows, peakHeapBytes, peakRowsHeapBytes, retainedGrowthBytes }, budgets = SOURCE_TREE_BUDGETS) {
   const failures = [];
   if (!Array.isArray(actions) || actions.length < 20) failures.push(`expected at least 20 measured actions, found ${actions?.length}`);
   else {
@@ -107,11 +107,16 @@ export function sourceTreeBudgetFailures({ actions, maximumMountedRows, peakHeap
     const data = percentile(actions.map(action => action.dataMs), 0.95);
     const task = percentile(actions.map(action => action.longestTaskMs), 0.95);
     if (feedback > budgets.feedbackP95Ms) failures.push(`feedback p95 ${feedback} ms exceeds ${budgets.feedbackP95Ms} ms`);
-    if (data > budgets.firstDataP95Ms) failures.push(`data p95 ${data} ms exceeds ${budgets.firstDataP95Ms} ms`);
+    if (data > budgets.firstDataP95Ms) {
+      // Name which side used the budget: the JVM's time to first byte or the page's own download, decode and render.
+      const split = (key) => actions.every(action => Number.isFinite(action[key])) ? `${percentile(actions.map(action => action[key]), 0.95)} ms` : 'not recorded';
+      failures.push(`data p95 ${data} ms exceeds ${budgets.firstDataP95Ms} ms (server time-to-first-byte p95 ${split('serverMs')}, page p95 ${split('pageMs')})`);
+    }
     if (task > budgets.appendTaskP95Ms) failures.push(`append task p95 ${task} ms exceeds ${budgets.appendTaskP95Ms} ms`);
   }
   if (!(maximumMountedRows <= budgets.mountedRows)) failures.push(`mounted rows ${maximumMountedRows} exceed ${budgets.mountedRows}`);
   if (!(peakHeapBytes <= budgets.heapBytes)) failures.push(`post-GC heap ${peakHeapBytes} exceeds ${budgets.heapBytes}`);
+  if (!(peakRowsHeapBytes <= budgets.heapBytes)) failures.push(`post-GC heap at peak mounted rows ${peakRowsHeapBytes} exceeds ${budgets.heapBytes}`);
   if (!(retainedGrowthBytes <= budgets.retainedGrowthBytes)) failures.push(`retained heap growth ${retainedGrowthBytes} exceeds ${budgets.retainedGrowthBytes}`);
   return failures;
 }
@@ -241,6 +246,8 @@ export async function qualifySourceTree({ fixture, makeTarget, cdp, evaluate, re
     .querySelector(':scope > p a[href*="/sources/dir_"]')`);
 
   /** One full browsing pass: each wide directory is expanded and paged to the row budget, then collapsed. */
+  // Post-GC heap is sampled with the widest branch set still open, at peak mounted rows, as well as after collapsing.
+  const peakRowSamples = [];
   const pass = async () => {
     for (const [top, wide, size] of [['src', 'modules', 2], ['include', 'modules', 2], ['reports', 'modules', 2]]) {
       await expand(top, 5 + size);
@@ -249,6 +256,8 @@ export async function qualifySourceTree({ fixture, makeTarget, cdp, evaluate, re
       await expand(wide, mounted);
       while (mounted + 50 <= SOURCE_TREE_BUDGETS.mountedRows) { mounted += 50; await more(wide, mounted); }
       assert.ok(await ownPageShown(wide), `${top}/${wide}: the row-limit fallback must link to the directory's own page`);
+      const heapBytes = await heap();
+      peakRowSamples.push({ branch: `${top}/${wide}`, mountedRows: await evaluate(tab, rows), heapBytes });
       await collapse(top);
     }
   };
@@ -265,11 +274,14 @@ export async function qualifySourceTree({ fixture, makeTarget, cdp, evaluate, re
     delete action.requestId;
   }
   const unaccounted = actions.filter((action) => !(action.responseBytes > 0)).map((action) => action.label);
-  const peakHeapBytes = Math.max(baselineHeap, ...heapCheckpoints);
+  const peakRowsHeapBytes = Math.max(...peakRowSamples.map((sample) => sample.heapBytes));
+  assert.ok(peakRowSamples.length === 9 && peakRowSamples.every((sample) => sample.mountedRows === maximumMountedRows),
+    `Heap must be sampled at peak mounted rows: ${JSON.stringify(peakRowSamples)}`);
+  const peakHeapBytes = Math.max(baselineHeap, peakRowsHeapBytes, ...heapCheckpoints);
   const retainedGrowthBytes = Math.max(0, heapCheckpoints.at(-1) - firstPassHeap);
   assert.ok(reads.every((read) => read.revisionId === fixture.revisionId));
   assert.ok(reads.every((read) => read.limit === '50'), 'Every directory read must request one bounded page');
-  const failures = sourceTreeBudgetFailures({ actions, maximumMountedRows, peakHeapBytes, retainedGrowthBytes });
+  const failures = sourceTreeBudgetFailures({ actions, maximumMountedRows, peakHeapBytes, peakRowsHeapBytes, retainedGrowthBytes });
   if (unaccounted.length > 0) failures.push(`response bytes were not reported for: ${unaccounted.join(', ')}`);
 
   const layout = await qualifyLayout({ fixture, tab, cdp, evaluate, ready, browserOrigin });
@@ -282,7 +294,7 @@ export async function qualifySourceTree({ fixture, makeTarget, cdp, evaluate, re
     serverP95Ms: actions.every(a => a.serverMs !== null) ? percentile(actions.map(a => a.serverMs), 0.95) : null,
     pageP95Ms: actions.every(a => a.pageMs !== null) ? percentile(actions.map(a => a.pageMs), 0.95) : null,
     dataP50Ms: percentile(actions.map(a => a.dataMs), 0.5), serverP50Ms: actions.every(a => a.serverMs !== null) ? percentile(actions.map(a => a.serverMs), 0.5) : null,
-    maximumMountedRows, baselineHeapBytes: baselineHeap, heapCheckpoints, peakHeapBytes, retainedGrowthBytes,
+    maximumMountedRows, baselineHeapBytes: baselineHeap, peakRowsHeapBytes, peakRowSamples, heapCheckpoints, peakHeapBytes, retainedGrowthBytes,
     directoryReads: reads.filter(read => read.revisionId === fixture.revisionId).length, actions, layout, failures,
   };
   // A failure carries its measurements, so the report keeps the evidence that failed.
@@ -352,11 +364,15 @@ async function qualifyLayout({ fixture, tab, cdp, evaluate, ready, browserOrigin
         const rows = [...document.querySelectorAll('ul[aria-label="Recorded source inputs"] > li > .source-tree-row > a')];
         const directoryLeft = rows.find(a => a.closest('li').querySelector(':scope > .source-tree-row > button'))?.getBoundingClientRect().left;
         const fileLeft = rows.find(a => !a.closest('li').querySelector(':scope > .source-tree-row > button'))?.getBoundingClientRect().left;
-        const capped = [...document.querySelectorAll('.source-tree-branch-capped')].length;
+        const cappedBranches = [...document.querySelectorAll('.source-tree-branch-capped')];
+        const capped = cappedBranches.length;
+        // Capped levels add no indentation, so each one's closing rule must show where it ends.
+        const cappedEndsMarked = cappedBranches.every(node => { const s = getComputedStyle(node);
+          return s.borderBottomStyle !== 'none' && parseFloat(s.borderBottomWidth) >= 1 && node.getBoundingClientRect().width > 0; });
         return { width, scrollWidth: document.documentElement.scrollWidth,
           focusIsDeepestToggle: focused === deepestToggle, focusVisible: focused.matches(':focus-visible'), outlineWidth: parseFloat(style.outlineWidth),
           deepestToggleVisible: visible(deepestToggle, 0), deepestLinkVisible: visible(deepestLink, 0) && visible(deepestFile, 0), focusRingVisible: visible(focused, ring),
-          deepestLinkWidth: Math.round(Math.min(box(deepestLink).width, box(deepestFile).width)), linkAlignmentPx: Math.abs((directoryLeft ?? 0) - (fileLeft ?? 0)), cappedBranches: capped,
+          deepestLinkWidth: Math.round(Math.min(box(deepestLink).width, box(deepestFile).width)), linkAlignmentPx: Math.abs((directoryLeft ?? 0) - (fileLeft ?? 0)), cappedBranches: capped, cappedEndsMarked,
           deepestDepthLabel: document.querySelector('[data-depth="${chain.levels}"] > .source-tree-depth')?.textContent ?? null };
       })()`);
       results.push({ viewport: viewport.name, ...measured });
@@ -366,6 +382,7 @@ async function qualifyLayout({ fixture, tab, cdp, evaluate, ready, browserOrigin
       assert.ok(measured.deepestLinkWidth >= 48, `${viewport.name}: the deepest name has only ${measured.deepestLinkWidth}px`);
       assert.ok(measured.linkAlignmentPx <= 0.5, `${viewport.name}: directory and file links are misaligned by ${measured.linkAlignmentPx}px`);
       assert.ok(measured.cappedBranches > 0 && measured.deepestDepthLabel?.startsWith(`Level ${chain.levels}:`), `${viewport.name}: deep levels must state their depth`);
+      assert.ok(measured.cappedEndsMarked, `${viewport.name}: a capped branch has no visible closing rule`);
     }
     // The stroked chevron keeps a visible system-colour mark when forced colours replace author colours.
     await cdp.call('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] }, tab.sessionId);

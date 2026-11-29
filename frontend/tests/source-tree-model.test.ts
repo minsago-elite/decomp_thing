@@ -90,6 +90,8 @@ it('keeps mounted rows and in-flight reservations within the D0 row budget and f
   expect(expanded).toBe(9);
   expect(mountedRows(50, state)).toBe(SOURCE_TREE_ROW_LIMIT);
   expect([...state.limited]).toEqual([[owners[9]!.directoryId, 'root']]);
+  // The refusal replaces the previous "Loaded …" announcement with its reason.
+  expect(state.announcement).toEqual({ kind: 'limited', directoryId: owners[9]!.directoryId, name: 'module 9' });
   const { state: collapsed, discarded } = collapseBranch(state, owners[0]!.directoryId);
   expect(discarded).toEqual([owners[0]!.directoryId]);
   expect(mountedRows(50, collapsed)).toBe(SOURCE_TREE_ROW_LIMIT - 50);

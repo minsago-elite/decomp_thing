@@ -30,6 +30,7 @@ export interface SourceBranch {
 /** What the tree's one persistent polite status region last reported. */
 export type SourceTreeAnnouncement =
   | { kind: 'loading'; directoryId: string; name: string }
+  | { kind: 'limited'; directoryId: string; name: string }
   | { kind: 'loaded'; name: string; count: number; total: number }
   | null;
 
@@ -80,7 +81,8 @@ export function expandBranch(state: SourceTreeState, pageRows: number, child: Re
   const cost = expansionCost(child);
   if (!withinRowLimit(pageRows, state, cost)) {
     limited.set(child.directoryId, parentId);
-    return { state: { ...state, limited }, read: false };
+    // The refusal is announced too, so an earlier "Loaded …" message never stands in for it.
+    return { state: { ...state, limited, announcement: { kind: 'limited', directoryId: child.directoryId, name: child.displayName } }, read: false };
   }
   limited.delete(child.directoryId);
   const branches = new Map(state.branches);

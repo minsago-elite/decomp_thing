@@ -149,6 +149,7 @@ export const sourceCopy = {
   treePreviewDisabled: 'The reported runtime does not enable source text previews, so no listed file can be previewed. Listed files can still be opened for their metadata, and downloaded where their declarations allow it.',
   treeDepth: 'Level {depth}: contents of {name}',
   treeAnnounceLoading: 'Loading contents of {name}…',
+  treeAnnounceLimited: '{name} not loaded: view row limit',
   treeAnnounceComplete: 'Loaded all {total} entries of {name}.',
   treeAnnounceCompleteOne: 'Loaded the only entry of {name}.',
   treeAnnouncePartial: 'Loaded {count} of {total} entries of {name}. {remaining} more are not loaded.',

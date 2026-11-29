@@ -6,7 +6,7 @@ import { SOURCE_TREE_BUDGETS, SOURCE_TREE_MODULES, layoutChainPages, percentile,
 
 // Pure controls for the packaged source-tree D0 measurement (#188). No browser, JVM or network is started.
 const action = (overrides = {}) => ({ label: 'expand', feedbackMs: 16, dataMs: 120, longestTaskMs: 0, directoryReads: 1, limit: '50', ...overrides });
-const passing = () => ({ actions: Array.from({ length: 40 }, () => action()), maximumMountedRows: 457, peakHeapBytes: 40e6, retainedGrowthBytes: 1e6 });
+const passing = () => ({ actions: Array.from({ length: 40 }, () => action()), maximumMountedRows: 457, peakHeapBytes: 40e6, peakRowsHeapBytes: 40e6, retainedGrowthBytes: 1e6 });
 
 test('the seeded revision stays within the 25,000-record catalogue and uses only profile templates', () => {
   const paths = sourceTreePaths();
@@ -55,12 +55,20 @@ test('budget verdicts name each exceeded D0 budget and accept a passing run', ()
   assert.deepEqual(sourceTreeBudgetFailures(passing()), []);
   const slow = passing(); slow.actions[0] = action({ feedbackMs: 400 }); slow.actions[1] = action({ feedbackMs: 400 }); slow.actions[2] = action({ feedbackMs: 400 });
   assert.match(sourceTreeBudgetFailures(slow).join('\n'), /feedback p95 400 ms exceeds 100 ms/);
+  // A red data budget names whether the server's time to first byte or the page used it.
+  const server = passing(); for (let index = 0; index < 3; index++) server.actions[index] = action({ dataMs: 900, serverMs: 850, pageMs: 50 });
+  for (let index = 3; index < 40; index++) server.actions[index] = action({ serverMs: 100, pageMs: 20 });
+  assert.match(sourceTreeBudgetFailures(server).join('\n'), /data p95 900 ms exceeds 500 ms \(server time-to-first-byte p95 850 ms, page p95 50 ms\)/);
+  const unsplit = passing(); for (let index = 0; index < 3; index++) unsplit.actions[index] = action({ dataMs: 900 });
+  assert.match(sourceTreeBudgetFailures(unsplit).join('\n'), /server time-to-first-byte p95 not recorded, page p95 not recorded/);
   const oneSlow = passing(); oneSlow.actions[0] = action({ dataMs: 4000 });
   assert.deepEqual(sourceTreeBudgetFailures(oneSlow), [], 'a single outlier in 40 samples is within p95');
   const tasks = passing(); for (let index = 0; index < 3; index++) tasks.actions[index] = action({ longestTaskMs: 80 });
   assert.match(sourceTreeBudgetFailures(tasks).join('\n'), /append task p95 80 ms exceeds 50 ms/);
   assert.match(sourceTreeBudgetFailures({ ...passing(), maximumMountedRows: 501 }).join('\n'), /mounted rows 501 exceed 500/);
   assert.match(sourceTreeBudgetFailures({ ...passing(), peakHeapBytes: SOURCE_TREE_BUDGETS.heapBytes + 1 }).join('\n'), /post-GC heap/);
+  assert.match(sourceTreeBudgetFailures({ ...passing(), peakRowsHeapBytes: SOURCE_TREE_BUDGETS.heapBytes + 1 }).join('\n'), /post-GC heap at peak mounted rows/);
+  assert.match(sourceTreeBudgetFailures({ ...passing(), peakRowsHeapBytes: undefined }).join('\n'), /post-GC heap at peak mounted rows undefined/);
   assert.match(sourceTreeBudgetFailures({ ...passing(), retainedGrowthBytes: SOURCE_TREE_BUDGETS.retainedGrowthBytes + 1 }).join('\n'), /retained heap growth/);
   const doubled = passing(); doubled.actions[4] = action({ directoryReads: 2 });
   assert.match(sourceTreeBudgetFailures(doubled).join('\n'), /2 directory reads instead of exactly one/);
