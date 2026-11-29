@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { assertBudgets, createPeakTracker, createTransferLedger, evaluateBudgets, measureDashboardTransfers,
-  measureWorkflowTransfers, parseBaselineReport, validateBudgets } from './web-scale-budgets.mjs';
+  measureWorkflowTransfers, parseBaselineReport, recordWorkflowSessionTransfer, validateBudgets } from './web-scale-budgets.mjs';
 
 const checked = JSON.parse(readFileSync(new URL('../contracts/web/scale-budgets-v1.json', import.meta.url)));
 const document = () => ({ schemaVersion: 1, regressionTolerance: 1.5, exemptions: [], fixtures: {
@@ -129,6 +129,27 @@ test('workflow budgets reject empty, incomplete and overflowing API ledgers', ()
   bounded.finished('first', '/nested/api/v1/session', 10);
   bounded.finished('omitted', '/nested/api/v1/jobs', 10);
   assert.throws(() => measureWorkflowTransfers([{ ...target, transfers: bounded }]), /ledger overflowed/);
+});
+
+test('a rendered session accounts for its consumed POST response even after a CDP loader abort', () => {
+  const url = 'http://127.0.0.1:1234/nested/api/v1/session';
+  const transfers = createTransferLedger();
+  const responses = [
+    { requestId: 'prior', url, status: 200 },
+    { requestId: 'get', url, status: 200 },
+    { requestId: 'refused', url, status: 503 },
+  ];
+  const requestMethods = new Map([['prior', 'POST'], ['get', 'GET'], ['refused', 'POST'], ['current', 'POST']]);
+  const target = { responses, requestMethods, transfers };
+  recordWorkflowSessionTransfer(target, url, 1, 500);
+  assert.deepEqual(transfers.entries(), []);
+  responses.push({ requestId: 'current', url, status: 200 });
+  recordWorkflowSessionTransfer(target, url, 1, 0);
+  assert.deepEqual(transfers.entries(), []);
+  recordWorkflowSessionTransfer(target, url, 1, 500);
+  assert.deepEqual(transfers.entries(), [{ requestId: 'current', url, bytes: 500, finished: true }]);
+  transfers.finished('current', url, 520);
+  assert.equal(transfers.total(route => route === url), 520);
 });
 
 test('baselines must contain each declared unit and one finite, non-negative value per metric', () => {

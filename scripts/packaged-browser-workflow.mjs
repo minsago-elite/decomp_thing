@@ -5,6 +5,7 @@ import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { createCanaryTracker, WORKFLOW_CANARY_VIEWS } from './packaged-browser-canary.mjs';
 import { nativeDownloadByClick } from './packaged-browser-native-download.mjs';
+import { recordWorkflowSessionTransfer, transferTimingExpression } from './web-scale-budgets.mjs';
 
 // Kept identical to PackagedFakeReconstruction.LIMITS.
 const LIMITS = { wallClockMs: '180000', idleMs: '180000', maxOutputBytes: '16777216', maxToolCalls: '0' };
@@ -49,9 +50,12 @@ export async function qualifyWorkflow(context) {
   const signIn = async (target) => {
     const url = await waitFor(context.bootstrapUrl, 'fixture bootstrap handoff');
     context.sensitiveValues.push(new URL(url).hash.slice('#bootstrap='.length));
+    const responseFrom = target.responses.length;
     await front(target);
     await cdp.call('Page.navigate', { url }, target.sessionId);
     await ready(target, `document.body.innerText.includes('Local session connected.')`, 'fixture session');
+    const sessionUrl = origin + '/nested/api/v1/session';
+    recordWorkflowSessionTransfer(target, sessionUrl, responseFrom, await evaluate(target, transferTimingExpression(sessionUrl)));
   };
   // The adapter's marker precedes the service's terminal record; wait for the recorded state itself.
   const settled = (run, state) => waitFor(async () => {

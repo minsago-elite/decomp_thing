@@ -1,6 +1,6 @@
 import { qualifyFilterContrast } from './packaged-browser-contrast.mjs';
 import assert from 'node:assert/strict';
-import { measureDashboardTransfers } from './web-scale-budgets.mjs';
+import { measureDashboardTransfers, transferTimingExpression } from './web-scale-budgets.mjs';
 import { promises as fs } from 'node:fs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -797,10 +797,7 @@ async function scaleJourney({ fixture, makeTarget, cdp, evaluate, ready, waitFor
     })?.requestId, `payload response for dashboard page ${page + 1}`);
     // Chrome can signal an abort on effect cleanup after the UI consumed the complete response.
     const requestUrl = tab.listingRequestUrls.get(pageId).href;
-    const consumedBytes = await evaluate(tab, `(() => {
-      const entry = performance.getEntriesByName(${JSON.stringify(requestUrl)}, 'resource').at(-1);
-      return entry?.encodedBodySize > 0 && entry.responseEnd > entry.requestStart ? entry.transferSize : null;
-    })()`);
+    const consumedBytes = await evaluate(tab, transferTimingExpression(requestUrl));
     pageTransfers.set(pageId, consumedBytes);
     if (page) assert.equal(await evaluate(tab, 'document.activeElement.textContent'), 'Job results');
     peakBrowserHeapBytes = Math.max(peakBrowserHeapBytes, await heap(cdp, tab));

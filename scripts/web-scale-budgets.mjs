@@ -178,6 +178,21 @@ export function measureDashboardTransfers(ledger, pageTransfers, expectedPages =
     listingPayloadBytesTotal: bytes.reduce((sum, value) => sum + value, 0) };
 }
 
+/** The exact resource consumed by the UI can complete before CDP finishes its loader. */
+export function transferTimingExpression(url) {
+  return `(() => {
+    const entry = performance.getEntriesByName(${JSON.stringify(url)}, 'resource').at(-1);
+    return entry?.encodedBodySize > 0 && entry.responseEnd > entry.requestStart ? entry.transferSize : null;
+  })()`;
+}
+
+export function recordWorkflowSessionTransfer(target, url, responseFrom, consumedBytes) {
+  if (!Number.isFinite(consumedBytes) || consumedBytes <= 0) return;
+  const response = target.responses.slice(responseFrom).findLast(entry => entry.url === url &&
+    entry.status === 200 && target.requestMethods.get(entry.requestId) === 'POST');
+  if (response) target.transfers.finished(response.requestId, url, consumedBytes);
+}
+
 export function measureWorkflowTransfers(targets) {
   const api = targets.flatMap(target => {
     const requests = new Map(target.requests.map(request => [request.requestId, request.method]));
