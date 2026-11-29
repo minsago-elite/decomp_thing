@@ -154,9 +154,13 @@ function Shell({ basePath, guard, identity, recovery, reload, session }: ShellPr
     }
   }
 
+  const lastRoutePath = useRef<string | null>(null);
   useLayoutEffect(() => {
     document.title = textMessage(copy.documentTitle, { page: pageTitle });
     setNavigationOpen(false);
+    // A new route has not had its heading focused yet, even when a quick Back returns to the path focused before it
+    // and the route in between never rendered its heading (#495).
+    if (lastRoutePath.current !== location.path) { focusedPath.current = null; lastRoutePath.current = location.path; }
     focusRouteHeading(location.url);
   }, [pageTitle, location.path]);
 

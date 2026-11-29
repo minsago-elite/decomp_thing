@@ -308,6 +308,23 @@ it('reveals the route heading a pathname Back focuses when the restored entry wa
   }
 }, 15000);
 
+it('focuses the heading after a quick Back from a route that never rendered its own heading', async () => {
+  const auth = await session();
+  history.replaceState(null, '', at('overview'));
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await shows('overview');
+    const heading = screen.getByRole('heading', { level: 1, name: 'Workflow attempt' });
+    await waitFor(() => expect(document.activeElement).toBe(heading));
+    // Attempt history loads on demand; going Back before it renders returns to a path focused earlier.
+    fireEvent.click(screen.getByRole('link', { name: 'Browse attempt history' }));
+    await act(() => { history.back(); });
+    await waitFor(() => expect(`${location.pathname}${location.search}`).toBe(at('overview')));
+    await shows('overview');
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { level: 1, name: 'Workflow attempt' })));
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
 it('parses only the closed category vocabulary and keeps other attempt query state', () => {
   expect(activityCategoryLocation('')).toEqual({ group: 'all', invalid: false, tooLong: false });
   expect(activityCategoryLocation('?after=a&through=b&activityCategory=usage')).toEqual({ group: 'usage', invalid: false, tooLong: false });
