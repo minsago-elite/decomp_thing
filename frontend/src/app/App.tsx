@@ -47,6 +47,14 @@ function ConnectionNotice({ availability }: { availability: ReturnType<typeof us
   </section>;
 }
 
+/** Scroll a still-focused heading into view only when the restored viewport left it off screen. */
+function revealIfHidden(heading: HTMLElement) {
+  if (document.activeElement !== heading || !heading.isConnected) return;
+  const rect = heading.getBoundingClientRect();
+  if (rect.height > 0 && rect.bottom > 0 && rect.top < window.innerHeight) return;
+  heading.scrollIntoView?.({ block: 'nearest' });
+}
+
 function Shell({ basePath, guard, identity, recovery, reload, session }: ShellProps) {
   const sessionState = useSession(session);
   const availability = useBrowserAvailability();
@@ -78,6 +86,9 @@ function Shell({ basePath, guard, identity, recovery, reload, session }: ShellPr
   const navigationToggle = useRef<HTMLButtonElement>(null);
   const pendingNavigationFocus = useRef<'toggle' | 'link' | null>(null);
   const focusedPath = useRef<string | null>(null);
+  // One re-check after the traversal's task, for a viewport the browser restores after this render.
+  const revealTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useLayoutEffect(() => () => { if (revealTimer.current !== null) clearTimeout(revealTimer.current); }, []);
   // A history traversal keeps the viewport restored by the browser. Route focus
   // still announces its heading, without scrolling that heading into view again.
   const historyFocusPath = useRef<string | null>(null);
@@ -130,9 +141,17 @@ function Shell({ basePath, guard, identity, recovery, reload, session }: ShellPr
     const heading = main.current?.querySelector('h1');
     if (!heading) return; // A lazy route will call viewReady after its heading commits.
     if (!heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1');
-    heading.focus({ preventScroll: historyFocusPath.current === path || recovery.snapshot() !== 'ready' });
+    const traversed = historyFocusPath.current === path;
+    heading.focus({ preventScroll: traversed || recovery.snapshot() !== 'ready' });
     historyFocusPath.current = null;
     focusedPath.current = path;
+    // The browser's restored viewport is kept when the heading is visible in it. An entry saved scrolled below its
+    // heading would otherwise leave the focused heading off screen, so it is revealed with the least scrolling (#495).
+    if (traversed) {
+      revealIfHidden(heading);
+      if (revealTimer.current !== null) clearTimeout(revealTimer.current);
+      revealTimer.current = setTimeout(() => { revealTimer.current = null; revealIfHidden(heading); }, 0);
+    }
   }
 
   useLayoutEffect(() => {

@@ -273,6 +273,41 @@ it('moves focus across Back and Forward between a saved Activity window and live
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
+it('reveals the route heading a pathname Back focuses when the restored entry was scrolled below it', async () => {
+  const auth = await session();
+  const focus = vi.spyOn(HTMLElement.prototype, 'focus');
+  let top = -600;
+  const rect = vi.spyOn(HTMLHeadingElement.prototype, 'getBoundingClientRect').mockImplementation(() =>
+    ({ top, bottom: top + 40, height: 40, left: 0, right: 100, width: 100, x: 0, y: top, toJSON: () => ({}) }));
+  const reveal = vi.fn();
+  Object.defineProperty(HTMLElement.prototype, 'scrollIntoView', { configurable: true, value: reveal });
+  history.replaceState(null, '', at('overview'));
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await shows('overview');
+    fireEvent.click(screen.getByRole('link', { name: 'Evidence' }));
+    await shows('evidence');
+    reveal.mockClear();
+    await traverse('back', at('overview'));
+    await shows('overview');
+    const heading = screen.getByRole('heading', { level: 1, name: 'Workflow attempt' });
+    // The heading takes focus without scrolling over the restored viewport, then is revealed because it is off screen.
+    await waitFor(() => expect(focus).toHaveBeenLastCalledWith({ preventScroll: true }));
+    await waitFor(() => expect(reveal).toHaveBeenCalledWith({ block: 'nearest' }));
+    expect(reveal.mock.contexts.at(-1)).toBe(heading);
+    expect(document.activeElement).toBe(heading);
+    // A heading the restored viewport already shows is left where the browser put it.
+    reveal.mockClear(); top = 20;
+    await traverse('forward', at('evidence'));
+    await shows('evidence');
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)); });
+    expect(reveal).not.toHaveBeenCalled();
+  } finally {
+    focus.mockRestore(); rect.mockRestore(); Reflect.deleteProperty(HTMLElement.prototype, 'scrollIntoView');
+    auth.dispose(); cleanup();
+  }
+}, 15000);
+
 it('parses only the closed category vocabulary and keeps other attempt query state', () => {
   expect(activityCategoryLocation('')).toEqual({ group: 'all', invalid: false, tooLong: false });
   expect(activityCategoryLocation('?after=a&through=b&activityCategory=usage')).toEqual({ group: 'usage', invalid: false, tooLong: false });
