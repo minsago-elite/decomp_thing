@@ -390,17 +390,11 @@ it('shows measured bytes separately from publication and stops progress polling 
   expect(screen.getByText(/Received bytes do not confirm job publication/)).toBeTruthy();
   expect(transport.route).not.toHaveBeenCalled();
   const signal = transport.get.mock.calls[0]?.[2].signal;
-<<<<<<< HEAD
   if (!signal) throw new Error('The progress read did not receive an abort signal');
-  const pollingStopped = new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
-  await act(async () => { finish(fixture<ResponseOf<'job'>>('job-lossless')); await pollingStopped; });
-  expect(signal.aborted).toBe(true);
-=======
   // Navigation is admission's last step, in the same turn as its cleanup; await it instead of one microtask.
   const routed = new Promise<void>(resolve => { transport.route.mockImplementation(() => { resolve(); }); });
   await act(async () => { finish(fixture<ResponseOf<'job'>>('job-lossless')); await routed; });
-  expect(signal?.aborted).toBe(true);
->>>>>>> refs/remotes/origin/master
+  expect(signal.aborted).toBe(true);
   const pollsAtAdmission = transport.get.mock.calls.length;
   expect(pollsAtAdmission).toBeGreaterThan(0);
   await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
