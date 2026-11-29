@@ -23,8 +23,11 @@ dependencies. Their own SHA-256 pins in `ghidra-bridge/build.gradle.kts` and
   elements, attributes and their order. It rejects any prefixed or
   differently namespaced element, an unexpected root namespace, a repeated
   `<configuration>` or `<components>` section, an unknown element or attribute
-  anywhere, stray text, comments and document type declarations. That way no
-  component can hide from the check while Gradle still reads it.
+  anywhere, stray text, comments, CDATA sections and document type declarations.
+  That way no component can hide from the check while Gradle still reads it.
+  Gradle reads each text callback of a setting on its own, so a setting's source
+  must be one literal, such as `true`. A CDATA boundary, entity or character
+  reference would split it.
 - **Independently verified supplements.** On a clean Gradle home, Gradle reads
   some BOM, parent POM and `.module` files that its metadata generator records
   only in some runs. Most belong to versions that conflict resolution evicts
@@ -57,7 +60,8 @@ dependencies. Their own SHA-256 pins in `ghidra-bridge/build.gradle.kts` and
   detached signature. It also turns each artifact-level `<pgp>` entry that Gradle
   writes, such as those for `airbase-112.pom` and `apache-35.pom`, into an
   exact-file trusted-key rule, and committed metadata may not keep one. `finalize`
-  fails rather than drop a signature that the committed list already requires. [`gradle/verification-signatures.tsv`](../gradle/verification-signatures.tsv)
+  fails rather than drop a signature that Gradle recorded for an artifact, or one
+  that the committed list already requires. [`gradle/verification-signatures.tsv`](../gradle/verification-signatures.tsv)
   pins the SHA-256 of each of those `.asc` files, so a repository can't drop or
   replace a signature that a rule relies on. The file has no `<trust>` entries and
   no wildcard or regular-expression trust.
@@ -242,5 +246,7 @@ its own Gradle home there:
 | An alternate checksum in a prefixed component, a component in another namespace or a second `<components>` section; a second `<configuration>`; a prefixed root; an unknown attribute; a comment; stray text | `check` failed on each |
 | An artifact-level `<pgp>` entry in Gradle's output | `finalize` made it an exact-file rule with a pinned signature. A repository without that `.asc` failed `validate-repository`, and a committed file that kept the `<pgp>` failed `check`. |
 | `finalize` when the cache lacks a signature the committed list requires | Failed instead of dropping it |
+| `finalize` on a generated artifact-level `<pgp>` entry whose `.asc` isn't in the cache | Failed without writing either file |
+| `verify-signatures` split by CDATA, a character reference or an entity, padded, empty or wrapped in CDATA | `check` failed on each |
 | Strict `test --tests decompengine.builtin.BuiltinJournalTest` from an empty Gradle home | Passed: 11 tests, no skips |
 | A dropped or substituted `.asc`, or an extra one, in a repository whose own manifest was rewritten to match | `validate-repository` failed |

@@ -167,6 +167,41 @@ class Tool(unittest.TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertIn("unsupported element <pgp>", result.stderr)
 
+    def test_settings_must_be_single_literal_text(self):
+        committed = self.finalized()
+        regenerated = self.write("regenerated.xml", metadata("", COMPONENTS))
+        tool = (self.supplement, self.signatures, self.keyring)
+        text = committed.read_text()
+        literal = "<verify-signatures>true</verify-signatures>"
+        self.assertEqual(1, text.count(literal))
+        variants = {
+            "CDATA split": "<verify-signatures>tr<![CDATA[ue]]></verify-signatures>",
+            "whole CDATA": "<verify-signatures><![CDATA[true]]></verify-signatures>",
+            "character reference split": "<verify-signatures>tr&#117;e</verify-signatures>",
+            "leading character reference": "<verify-signatures>&#116;rue</verify-signatures>",
+            "entity split": "<verify-signatures>tru&#x65;</verify-signatures>",
+            "padded": "<verify-signatures> true </verify-signatures>",
+            "empty element": "<verify-signatures/>",
+        }
+        for label, replacement in variants.items():
+            path = self.write(f"setting-{label.replace(' ', '-')}.xml", text.replace(literal, replacement))
+            result = self.run_tool("check", path, regenerated, *tool)
+            self.assertNotEqual(0, result.returncode, label)
+        cdata = self.write("cdata.xml", text.replace("<components>", "<components><![CDATA[ ]]>", 1))
+        self.assertNotEqual(0, self.run_tool("check", cdata, regenerated, *tool).returncode)
+        self.assertEqual(0, self.run_tool("check", committed, regenerated, *tool).returncode)
+
+    def test_finalize_refuses_a_generated_pgp_entry_without_its_signature(self):
+        generated = COMPONENTS.replace(f'<sha256 value="{sha(POM)}"/>',
+                                       f'<pgp value="{KEY}"/><sha256 value="{sha(POM)}"/>')
+        path = self.write("pgp-unsigned.xml", metadata("", generated))
+        before = path.read_text()
+        result = self.run_tool("finalize", path, self.supplement, self.cache(), self.signatures)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("no detached signature", result.stderr)
+        self.assertEqual(before, path.read_text())
+        self.assertFalse(self.signatures.exists())
+
     def test_finalize_keeps_committed_signature_requirements(self):
         self.finalized()
         files = self.cache()

@@ -66,6 +66,11 @@ XSI = "http://www.w3.org/2001/XMLSchema-instance"
 ROOT_ATTRIBUTES = {"xmlns": NS, "xmlns:xsi": XSI,
                    "xsi:schemaLocation": f"{NS} {NS}/dependency-verification-1.3.xsd"}
 RULE = ("group", "name", "version", "file", "regex")
+# Gradle reads each SAX text callback of a setting on its own, so the source of a
+# setting must be one literal: no CDATA, entity or character reference that would
+# split it into several callbacks.
+SETTING_LITERALS = {"verify-metadata": {b"true", b"false"}, "verify-signatures": {b"true", b"false"},
+                    "keyring-format": {b"armored", b"binary"}}
 # Every element Gradle reads, as (allowed attributes, required attributes,
 # allowed children in order, children that may appear more than once, holds text).
 SCHEMA = {
@@ -115,7 +120,7 @@ def structure(path, generated):
         if set(attributes) - allowed or required - set(attributes):
             refuse(f"<{name}> has unsupported or missing attributes {sorted(attributes)}")
         if stack:
-            parent, seen, _ = stack[-1]
+            parent, seen, _, _ = stack[-1]
             order = SCHEMA[parent][2]
             if name not in order:
                 refuse(f"<{name}> isn't allowed in <{parent}>")
@@ -130,10 +135,21 @@ def structure(path, generated):
             for attribute, value in attributes.items():
                 if ROOT_ATTRIBUTES[attribute] != value:
                     refuse(f"unexpected root {attribute}")
-        stack.append((name, [], []))
+        if name in SETTING_LITERALS:
+            # Remember where the start tag ends, to read the raw source text.
+            opened = parser.CurrentByteIndex
+            stack.append((name, [], [], data.index(b">", opened) + 1))
+            return
+        stack.append((name, [], [], None))
 
     def end(name):
-        element, seen, text = stack.pop()
+        element, seen, text, source_start = stack.pop()
+        if source_start is not None:
+            source = data[source_start:parser.CurrentByteIndex] if data[parser.CurrentByteIndex:].startswith(
+                b"</" + name.encode()) else b""
+            if source not in SETTING_LITERALS[element]:
+                refuse(f"<{element}> must contain exactly one of "
+                       f"{sorted(v.decode() for v in SETTING_LITERALS[element])} as literal text")
         if element == "verification-metadata" and seen != ["configuration", "components"]:
             refuse("the document needs exactly one <configuration> and one <components>")
         if "".join(text).strip() and not SCHEMA[element][4]:
@@ -151,6 +167,7 @@ def structure(path, generated):
     parser.StartElementHandler, parser.EndElementHandler = start, end
     parser.CharacterDataHandler = characters
     parser.CommentHandler = forbidden("a comment")
+    parser.StartCdataSectionHandler = forbidden("a CDATA section")
     parser.ProcessingInstructionHandler = forbidden("a processing instruction")
     parser.StartDoctypeDeclHandler = forbidden("a document type declaration")
     parser.EntityDeclHandler = forbidden("an entity declaration")
@@ -375,6 +392,11 @@ def finalize(metadata, supplement_path, files, signatures_path):
     for key, (_, signer, _) in extra.items():
         if signer is not None and key not in signed:
             fail(f"{':'.join(key)}: no signature for supplement signer {signer} in {files}")
+    # A signature Gradle recorded for one artifact must be pinned, never dropped.
+    unsigned = sorted({key for _, key in artifact_keys if key not in signed})
+    if unsigned:
+        fail(f"{len(unsigned)} artifact-level <pgp> entr(ies) have no detached signature in {files}, "
+             f"for example {unsigned[:3]}")
     # Never drop a committed signature requirement silently, for example when a
     # key server or the cache didn't supply something this run.
     lost = sorted(k for k in prior if k in pinned and k not in signed)
