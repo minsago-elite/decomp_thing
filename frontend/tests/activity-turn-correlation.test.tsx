@@ -62,14 +62,14 @@ describe('Activity session and revision correlation through the turn (#513)', ()
   it('says a row recorded before binding did not know the session the completion row records', () => {
     const { session, revision } = lines(started, [started, message, finished]);
     expect(session?.getAttribute('data-state')).toBe('known-at-completion');
-    expect(session?.textContent).toBe('Session: Not recorded: not yet known when this row was recorded. The completion row records it.');
+    expect(session?.textContent).toBe('Session: Not recorded: not yet known when this row was written. The completion row records it.');
     expect(revision?.textContent).toBe('Repair revisions: Match the completion row.');
   });
 
   it('never presents a flagged completion as plain fact to a row recorded before binding (G-J3)', () => {
     const flagged = edit(finished, { sessionIdSha256: OTHER_SESSION, sessionCorrelationMismatch: true });
     const { session } = lines(started, [started, flagged]);
-    expect(session?.getAttribute('data-state')).toBe('mismatch');
+    expect(session?.getAttribute('data-state')).toBe('flagged');
     expect(session?.textContent).toBe('Session: Not recorded on this row; this turn is flagged as mismatched.');
   });
 
@@ -90,7 +90,7 @@ describe('Activity session and revision correlation through the turn (#513)', ()
   it('shows an explicit not recorded label when a task row has no commitment and no completion', () => {
     const { session } = lines(started, [started]);
     expect(session?.getAttribute('data-state')).toBe('not-recorded');
-    expect(session?.textContent).toBe('Session: Not recorded: not yet known when this row was recorded.');
+    expect(session?.textContent).toBe('Session: Not recorded: not yet known when this row was written.');
   });
 
   describe('session mismatch causes (J1)', () => {
@@ -131,7 +131,8 @@ describe('Activity session and revision correlation through the turn (#513)', ()
     it('never claims an equal-digest row disagrees when the turn is flagged', () => {
       const flagged = edit(finished, { sessionCorrelationMismatch: true });
       const row = lines(message, [message, flagged]);
-      expect(row.session?.getAttribute('data-state')).toBe('mismatch');
+      // A row that agrees within a flagged turn gets the quieter flagged marker, not the mismatch one.
+      expect(row.session?.getAttribute('data-state')).toBe('flagged');
       expect(row.session?.textContent).toBe('Session: Matches the completion row, but this turn is flagged as mismatched.');
       cleanup();
       expect(lines(flagged, [message, flagged]).session?.textContent)
@@ -196,13 +197,60 @@ describe('Activity session and revision correlation through the turn (#513)', ()
     const events = page('events-observation-session-conflict.json');
     expect(lines(events[3]!, events).session?.textContent).toBe('Session: Mismatch: a second session was bound during this turn.');
     cleanup();
-    expect(lines(events[1]!, events).session?.textContent).toBe('Session: Matches the completion row, but this turn is flagged as mismatched.');
+    expect(lines(events[1]!, events).session?.textContent).toBe('Session: Mismatch: another row of this turn reports that a second session was bound.');
+  });
+
+  describe('round 2 (#2055)', () => {
+    const [status] = page('events-observation-validation-status.json') as [Observation];
+    const flaggedFinished = edit(finished, { sessionCorrelationMismatch: true });
+
+    it('never counts status rows written after the completion as agreeing earlier rows (O-J5)', () => {
+      for (const events of [[flaggedFinished, status], [started, flaggedFinished, status]]) {
+        expect(lines(flaggedFinished, events).session?.textContent)
+          .toBe('Session: Mismatch: this turn is flagged as mismatched; no earlier row with a session is loaded.');
+        cleanup();
+        const row = lines(status, events);
+        expect(row.session?.getAttribute('data-state')).toBe('flagged');
+        expect(row.session?.textContent).toBe('Session: Matches the completion row, but this turn is flagged as mismatched.');
+        cleanup();
+      }
+    });
+
+    it('describes duplicate completions with identical digests and opposite flags as a disagreement (A-J1)', () => {
+      const opposite = edit(finished, { sessionCorrelationMismatch: true }, 9);
+      expect(lines(message, [message, finished, opposite]).session?.textContent)
+        .toBe('Session: Mismatch: this turn has more than one completion row, and they disagree about its session correlation.');
+      cleanup();
+      const revisionFlag = edit(finished, { revisionCorrelationMismatch: true }, 9);
+      expect(lines(finished, [message, finished, revisionFlag]).revision?.textContent)
+        .toBe('Repair revisions: Mismatch: this turn has more than one completion row, and they disagree about its revision correlation.');
+    });
+
+    it('shows a conflict another row reported before any completion is loaded (A-G-J3)', () => {
+      const prefix = page('events-observation-session-conflict.json').slice(0, 3);
+      expect(lines(prefix[0]!, prefix).session?.textContent)
+        .toBe('Session: Not recorded on this row; a second session was bound during this turn.');
+      cleanup();
+      const row = lines(prefix[1]!, prefix);
+      expect(row.session?.getAttribute('data-state')).toBe('mismatch');
+      expect(row.session?.textContent).toBe('Session: Mismatch: another row of this turn reports that a second session was bound.');
+    });
+
+    it('says an unflagged completion whose receipt has no session records none', () => {
+      const bare = edit(finished, { sessionIdSha256: undefined, sessionCorrelationMismatch: undefined });
+      expect(lines(bare, [started, bare]).session?.textContent).toBe('Session: The receipt records no session.');
+    });
+
+    it('reads the unverified flag from the completion row itself', () => {
+      const [, , , unverified] = page('events-observation-revision-unverified.json');
+      expect(lines(unverified!, []).revision?.textContent).toBe('Repair revisions: Not verified: the completion-time revisions could not be read.');
+    });
   });
 
   it('scopes the revisions line to repair revisions and points to the separately recorded revision digest (J3)', async () => {
     const runState = page('events-observation-poll.json')[0]!;
     const { session, revision } = lines(runState, [runState]);
-    expect(session?.textContent).toBe('Session: Not recorded: not yet known when this row was recorded.');
+    expect(session?.textContent).toBe('Session: Not recorded: not yet known when this row was written.');
     expect(revision?.textContent).toBe('Repair revisions: Not recorded: no repair baseline or provisional parent was named on this row. Its revision digest is listed under Correlation details.');
     fireEvent.click(screen.getByText('Correlation details for sequence 9007199254740993'));
     await screen.findByText('Revision digest');
@@ -247,13 +295,13 @@ describe('Activity session and revision correlation through the turn (#513)', ()
       for (const row of [message, finished, session]) {
         const line = lines(row, [message, finished, session]);
         expect(line.session?.getAttribute('data-state')).toBe('mismatch');
-        expect(line.session?.textContent).toBe('Session: Mismatch: this turn has more than one completion row, and they record different sessions.');
+        expect(line.session?.textContent).toBe('Session: Mismatch: this turn has more than one completion row, and they disagree about its session correlation.');
         expect(line.revision?.textContent).not.toContain('Mismatch');
         cleanup();
       }
       const revision = edit(finished, { baselineRevisionIdSha256: '5'.repeat(64) }, 9);
       expect(lines(message, [message, finished, revision]).revision?.textContent)
-        .toBe('Repair revisions: Mismatch: this turn has more than one completion row, and they record different revisions.');
+        .toBe('Repair revisions: Mismatch: this turn has more than one completion row, and they disagree about its revision correlation.');
     });
   });
 
@@ -271,7 +319,8 @@ describe('Activity session and revision correlation through the turn (#513)', ()
       const { session, revision } = lines(event('event-message-correlated.json'), []);
       expect(session?.textContent).toBe('Session: Recorded.');
       expect(revision?.textContent).toBe('Revision: Not recorded.');
-      fireEvent.click(screen.getByText('Correlation details'));
+      // The summary carries the sequence, so each row's disclosure has a unique accessible name.
+      fireEvent.click(screen.getByText('Correlation details for sequence 9007199254740993'));
       await screen.findByText('Session digest');
       const facts = [...document.querySelectorAll('dt')].map(term => [term.textContent, term.nextElementSibling?.textContent]);
       expect(facts).toEqual([['Session digest', SESSION]]);

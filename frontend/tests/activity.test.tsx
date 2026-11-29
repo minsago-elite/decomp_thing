@@ -207,3 +207,17 @@ it('resolves row correlation through Activity from every retained row, including
   expect(filtered.querySelector('[data-correlation="session"]')?.textContent).toBe('Session: Matches the completion row.');
   expect(filtered.querySelector('[data-correlation="revision"]')?.textContent).toBe('Repair revisions: Match the completion row.');
 });
+
+it('keeps a conflict reported before completion visible when a messages filter hides the reporting row (#513 A-G-J3)', async () => {
+  const conflicted = fixture<typeof events>('events-observation-session-conflict');
+  conflicted.data.items = conflicted.data.items.slice(0, 3);
+  conflicted.data.nextCursor = conflicted.data.items.at(-1)!.cursor!;
+  transport.get.mockResolvedValueOnce(snapshot).mockResolvedValueOnce(conflicted);
+  mount(); fireEvent.click(screen.getByRole('button', { name: 'Follow activity' }));
+  await screen.findByText('Sequence 3');
+  fireEvent.change(screen.getByLabelText('Observation category'), { target: { value: 'messages' } });
+  await waitFor(() => expect(screen.queryByText('Sequence 3')).toBeNull());
+  const line = screen.getByText('Sequence 2').closest('li')!.querySelector('[data-correlation="session"]');
+  expect(line?.getAttribute('data-state')).toBe('mismatch');
+  expect(line?.textContent).toBe('Session: Mismatch: another row of this turn reports that a second session was bound.');
+});

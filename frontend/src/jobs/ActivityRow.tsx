@@ -9,7 +9,7 @@ import { runPath, sourceDirectoryPath } from '../app/paths';
 import { additionalProgressReferences } from './progressReferences';
 import { activityCorrelationCopy as correlationCopy } from '../copy/activityCorrelation';
 import { correlate, type IdentityDigests, type KnownIdentityKind } from './activityCorrelation';
-import { isMismatch, turnCorrelation, type RevisionCorrelation, type RevisionScope, type SessionCorrelation, type TurnCompletions } from './turnCorrelation';
+import { isFlagged, isMismatch, turnCorrelation, type RevisionCorrelation, type RevisionScope, type SessionCorrelation, type TurnCompletions } from './turnCorrelation';
 
 export type ActivityGroup = 'stages' | 'messages' | 'plans' | 'tools' | 'usage' | 'other';
 export function activityGroup(event: WebEvent): ActivityGroup {
@@ -82,6 +82,8 @@ function sessionStatus(correlation: SessionCorrelation, scope: RevisionScope): s
     case 'completion-flagged': return correlation.rowsAgree ? copy.completionFlaggedAgreeing : copy.completionFlagged;
     case 'row-differs': return correlation.completionRecorded ? copy.rowDiffers : copy.completionMissing;
     case 'turn-flagged': return correlation.recorded ? copy.turnFlagged : copy.turnFlaggedUnrecorded;
+    case 'turn-conflict': return correlation.recorded ? copy.turnConflict : copy.turnConflictUnrecorded;
+    case 'receipt-unrecorded': return copy.receiptUnrecorded;
     case 'duplicate-completion': return copy.duplicateCompletion;
   }
 }
@@ -111,10 +113,14 @@ const revisionLabel = {
   repair: correlationCopy.turn.repairRevisions, revision: correlationCopy.turn.revision, evidence: correlationCopy.turn.evidenceRevision,
 } as const;
 
-/** One status line. Mismatch causes share data-state="mismatch" for presentation; the cause is in the text. */
+/**
+ * One status line. Mismatch causes share data-state="mismatch" and a row that agrees within a
+ * flagged turn uses data-state="flagged", for presentation only; the cause is always in the text.
+ */
 function CorrelationLine({ kind, correlation, text }: { kind: 'session' | 'revision'; correlation: SessionCorrelation | RevisionCorrelation; text: string }) {
-  return <p class="activity-correlation" data-correlation={kind} data-state={isMismatch(correlation) ? 'mismatch' : correlation.state}
-    data-cause={isMismatch(correlation) ? correlation.state : undefined}>{text}</p>;
+  const state = isMismatch(correlation) ? 'mismatch' : isFlagged(correlation) ? 'flagged' : correlation.state;
+  return <p class="activity-correlation" data-correlation={kind} data-state={state}
+    data-cause={state === 'mismatch' || state === 'flagged' ? correlation.state : undefined}>{text}</p>;
 }
 
 /** Session and revision correlation resolved through the row's turn. Digests stay in the details disclosure. */
@@ -135,7 +141,7 @@ function VariantCommitments({ event }: { event: WebEvent }) {
   const payload: { sessionIdSha256?: string | null; revisionIdSha256?: string | null } = event.payload;
   if (!payload.sessionIdSha256 && !payload.revisionIdSha256) return null;
   return <details>
-    <summary>{correlationCopy.turn.commitments}</summary>
+    <summary>{displayMessage(copy.correlation, { sequence: event.sequence })}</summary>
     <dl class="job-facts">
       {payload.sessionIdSha256 && <><dt>{correlationCopy.turn.sessionCommitment}</dt><dd><code>{payload.sessionIdSha256}</code></dd></>}
       {payload.revisionIdSha256 && <><dt>{correlationCopy.turn.revisionCommitment}</dt><dd><code>{payload.revisionIdSha256}</code></dd></>}

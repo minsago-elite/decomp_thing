@@ -27,6 +27,10 @@ export type SessionCorrelation =
   | { state: 'row-differs'; completionRecorded: boolean }
   /** A row that does not itself disagree, in a turn its completion row flags. */
   | { state: 'turn-flagged'; recorded: boolean }
+  /** An earlier row of this turn reported a second session binding; this row did not itself. */
+  | { state: 'turn-conflict'; recorded: boolean }
+  /** The unflagged completion row's receipt records no session. */
+  | { state: 'receipt-unrecorded' }
   /** The turn has more than one completion row and they disagree about the session. */
   | { state: 'duplicate-completion' };
 
@@ -51,8 +55,12 @@ export type RevisionScope = 'repair' | 'revision' | 'evidence';
 
 export interface TurnCorrelation { session: SessionCorrelation; revision: RevisionCorrelation; revisionScope: RevisionScope }
 
-const mismatchStates = new Set(['session-conflict', 'receipt-differs', 'completion-flagged', 'row-differs', 'completion-differs', 'turn-flagged',
-  'duplicate-completion']);
+const mismatchStates = new Set(['session-conflict', 'receipt-differs', 'completion-flagged', 'row-differs', 'completion-differs',
+  'turn-conflict', 'duplicate-completion']);
+/** A row that agrees itself but belongs to a turn flagged as mismatched. */
+export function isFlagged(correlation: SessionCorrelation | RevisionCorrelation): boolean {
+  return correlation.state === 'turn-flagged';
+}
 /** Every mismatch cause shares one presentation state; the cause stays in the copy. */
 export function isMismatch(correlation: SessionCorrelation | RevisionCorrelation): boolean {
   return mismatchStates.has(correlation.state);
@@ -67,10 +75,10 @@ interface Turn {
     /** Another completion row for this turn disagreed; its value is never silently replaced. */
     sessionDuplicate: boolean; revisionDuplicate: boolean;
   };
-  /** The session carried by the turn's earlier rows, and whether any of them reported a second binding. */
+  /** The session carried by rows written before the turn's completion, and whether any reported a second binding. */
   rowSession?: string | undefined;
   conflictSeen: boolean;
-  /** The revisions the request named, as carried by the turn's earlier rows. */
+  /** The revisions the request named, as carried by rows written before the turn's completion. */
   requested?: Revisions | undefined;
 }
 
@@ -131,6 +139,9 @@ export function turnCompletions(events: readonly WebEvent[]): TurnCompletions {
       }
       continue;
     }
+    // Pages ascend. Rows after the completion (validation status rows) copy its values, so they
+    // never count as independent evidence that earlier rows agree with it.
+    if (turn.completion) continue;
     turn.rowSession ??= digest(fields.sessionIdSha256);
     turn.requested ??= revisions(fields);
     if (fields.sessionCorrelationMismatch === true) turn.conflictSeen = true;
@@ -140,7 +151,7 @@ export function turnCompletions(events: readonly WebEvent[]): TurnCompletions {
 
 function completionSession(own: string | undefined, turn: Turn | undefined, flagged: boolean): SessionCorrelation {
   if (turn?.completion?.sessionDuplicate) return { state: 'duplicate-completion' };
-  if (!flagged) return own ? { state: 'completion' } : { state: 'not-recorded' };
+  if (!flagged) return own ? { state: 'completion' } : { state: 'receipt-unrecorded' };
   if (turn?.conflictSeen) return { state: 'session-conflict' };
   if (turn?.rowSession !== undefined && turn.rowSession !== own) return { state: 'receipt-differs', receiptRecorded: own !== undefined };
   return { state: 'completion-flagged', rowsAgree: turn?.rowSession !== undefined };
@@ -150,6 +161,8 @@ function rowSession(own: string | undefined, turn: Turn | undefined, flagged: bo
   if (flagged) return { state: 'session-conflict' };
   const completion = turn?.completion;
   if (completion?.sessionDuplicate) return { state: 'duplicate-completion' };
+  // A conflict another row already reported is shown even before any completion is loaded.
+  if (turn?.conflictSeen) return { state: 'turn-conflict', recorded: own !== undefined };
   if (!completion) return own ? { state: 'awaiting-completion' } : { state: 'not-recorded' };
   if (own && own !== completion.session) return { state: 'row-differs', completionRecorded: completion.session !== undefined };
   if (completion.sessionFlagged) return { state: 'turn-flagged', recorded: own !== undefined };
@@ -157,9 +170,10 @@ function rowSession(own: string | undefined, turn: Turn | undefined, flagged: bo
   return { state: 'confirmed' };
 }
 
-function completionRevision(own: Revisions | undefined, turn: Turn | undefined, flagged: boolean, separate: boolean): RevisionCorrelation {
+function completionRevision(own: Revisions | undefined, turn: Turn | undefined, flagged: boolean, unverified: boolean,
+  separate: boolean): RevisionCorrelation {
   if (turn?.completion?.revisionDuplicate) return { state: 'duplicate-completion' };
-  if (turn?.completion?.revisionUnverified) return { state: 'unverified' };
+  if (unverified) return { state: 'unverified' };
   if (!flagged) return own ? { state: 'completion' } : { state: 'not-recorded', separateRevision: separate };
   const part = own && turn?.requested ? differingPart(turn.requested, own) : null;
   return { state: 'completion-differs', part, rowsAgree: part === null && own !== undefined && turn?.requested !== undefined };
@@ -200,7 +214,8 @@ export function turnCorrelation(event: WebEvent, completions: TurnCompletions): 
   if (event.payload.observationKind === 'agent_finished') {
     return {
       session: completionSession(ownSession, turn, fields.sessionCorrelationMismatch === true),
-      revision: completionRevision(own, turn, fields.revisionCorrelationMismatch === true, separate),
+      revision: completionRevision(own, turn, fields.revisionCorrelationMismatch === true,
+        fields.revisionCorrelationUnverified === true, separate),
       revisionScope: 'repair',
     };
   }
