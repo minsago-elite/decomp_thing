@@ -221,6 +221,43 @@ class AgentSessionCheckpointPolicyTest {
     }
 
     @Test
+    fun `two owner publications while another journal is hashed cannot recycle the verified record`() {
+        val (first, second) = listOf("module-a", "module-b").sortedBy { sha(it) }
+        val journal = module(first); module(second)
+        val record = journal.resolve("session.json")
+        val verifiedInode = Files.getAttribute(record, "unix:ino")
+        val observed = mutableListOf<Any>()
+        val outcome = AgentSessionCheckpointPolicy().inspect(request()) { event ->
+            if (event == "${AgentSessionInspectionProbe.MEMBER_PINNED}$second.c") {
+                // Two ordinary publications: the first frees nothing while the verified inode is retained; the
+                // second records unverified cleanup. Without the retained descriptor the number could repeat.
+                publish(journal, completedState(first, mapOf("$first.c" to sha("/* $first */\n"))))
+                observed += Files.getAttribute(record, "unix:ino")
+                publish(journal, completedState(first, mapOf("$first.c" to sha("/* $first */\n")),
+                    overrides = mapOf("cleanupVerified" to JsonPrimitive(false))))
+                observed += Files.getAttribute(record, "unix:ino")
+            }
+        }
+        assertEquals(2, observed.size)
+        assertTrue(observed.none { it == verifiedInode }, "the retained descriptor keeps the verified inode number allocated")
+        assertEquals(DurableWebWorkflowCheckpoint.Refused(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH), outcome)
+        // The same journals verify when nothing is published, and no descriptor outlives the call.
+        temporary.resolve("reports").toFile().deleteRecursively()
+        module(first); module(second)
+        val before = openDescriptors()
+        assertIs<DurableWebWorkflowCheckpoint.Verified>(AgentSessionCheckpointPolicy().inspect(request()))
+        refusedWithEdit(second)
+        assertEquals(before, openDescriptors(), "retained record descriptors must be closed on every exit path")
+    }
+
+    private fun refusedWithEdit(task: String) {
+        Files.writeString(sourceTree.resolve("$task.c"), "unexplained edit\n")
+        refused(DurableWebWorkflowCheckpointRefusal.WORKSPACE_UNVERIFIED)
+    }
+
+    private fun openDescriptors(): Int = Files.list(Path.of("/proc/self/fd")).use { it.count().toInt() }
+
+    @Test
     fun `the deadline is checked before refusal and verified returns, after the last operation`() {
         var expired = false
         val policy = AgentSessionCheckpointPolicy(deadlineNanos = 1_000, clock = { if (expired) 10_000L else 0L })

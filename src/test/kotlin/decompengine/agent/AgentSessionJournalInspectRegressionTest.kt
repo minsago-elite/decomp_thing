@@ -210,6 +210,32 @@ class AgentSessionJournalInspectRegressionTest {
         }
     }
 
+    @Test
+    fun `a replacement seen after the workspace bound expired is a deadline, not a refusal`() {
+        fixture()
+        var expired = false
+        assertFailsWith<AgentSessionInspectionDeadlineException> {
+            inspectPinned(clock = { if (expired) 11_000_000_000L else 0L }, probe = { event ->
+                if (event == "${AgentSessionInspectionProbe.MEMBER_HASHED}module.c") {
+                    // The bound expires during the final lookup, which also observes a replacement.
+                    expired = true
+                    val replacement = source.resolve("module.c.new")
+                    Files.writeString(replacement, content)
+                    Files.move(replacement, source.resolve("module.c"), ATOMIC_MOVE, REPLACE_EXISTING)
+                }
+            })
+        }
+        // Within the bound, the same replacement is an ordinary refusal.
+        fixture()
+        assertEquals(refusal(AgentSessionInspectionRefusal.WORKSPACE_UNVERIFIED), inspectPinned(probe = { event ->
+            if (event == "${AgentSessionInspectionProbe.MEMBER_HASHED}module.c") {
+                val replacement = source.resolve("module.c.new")
+                Files.writeString(replacement, content)
+                Files.move(replacement, source.resolve("module.c"), ATOMIC_MOVE, REPLACE_EXISTING)
+            }
+        }))
+    }
+
     // Blocker 3: a resumable journal needs a completed turn of its current session.
 
     @Test

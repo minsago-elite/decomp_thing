@@ -1,7 +1,6 @@
 package decompengine.web
 
 import decompengine.acp.LinuxDescriptor
-import decompengine.acp.LinuxFileKey
 import decompengine.acp.LinuxFilesystemSyscalls
 import decompengine.acp.LinuxSyscallException
 import decompengine.agent.AgentSessionInspection
@@ -80,7 +79,9 @@ internal class AgentSessionCheckpointPolicy(
         }
         val verified = mutableListOf<Pair<String, AgentSessionInspection.Resumable>>()
         val membership = linkedMapOf<String, List<String>>()
-        val records = mutableMapOf<String, LinuxFileKey>()
+        // Each verified record's O_PATH descriptor stays open until the final pass, so its inode cannot be recycled.
+        // The journal cap bounds how many are held; every exit path closes them.
+        val records = mutableMapOf<String, LinuxDescriptor>()
         var worst: DurableWebWorkflowCheckpointRefusal? = null
         var discovered = 0
         try {
@@ -98,12 +99,14 @@ internal class AgentSessionCheckpointPolicy(
                                 AgentSessionInspector.inspectRecord(journal, roots, checkActive,
                                     AgentSessionJournalBinding(workflow, module), probe)
                             }
+                            // Own the retained descriptor before anything else can throw.
+                            record?.let { records["$module/$workflow"] = it }
                             probe.event("$JOURNAL_INSPECTED$module/$workflow")
                             val refusal = when (inspection) {
                                 is AgentSessionInspection.Refused -> refusalFor(inspection.reason)
                                 is AgentSessionInspection.Resumable -> {
+                                    checkNotNull(records["$module/$workflow"])
                                     verified.add("$module/$workflow" to inspection)
-                                    records["$module/$workflow"] = checkNotNull(record)
                                     null
                                 }
                             }
@@ -124,6 +127,8 @@ internal class AgentSessionCheckpointPolicy(
             return refuse(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH)
         } catch (_: IllegalArgumentException) {
             return refuse(DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH)
+        } finally {
+            records.values.forEach(LinuxDescriptor::close)
         }
         checkActive()
         val identity = OracleJson.canonicalBytes(buildJsonObject {
@@ -142,11 +147,12 @@ internal class AgentSessionCheckpointPolicy(
 
     /**
      * One bounded pass over every journal inspected: the same module and workflow membership, no pending or
-     * quarantine marker, and each record name still denoting the inode that verified. It cannot make the result
+     * quarantine marker, and each record name still denoting the inode that verified, compared against
+     * that inode's retained descriptor so a recycled inode number cannot match. It cannot make the result
      * more than point-in-time; it only refuses a change made while another journal was being inspected.
      */
     private fun finalPassRefusal(sessions: LinuxDescriptor, membership: Map<String, List<String>>,
-        records: Map<String, LinuxFileKey>, checkActive: () -> Unit): DurableWebWorkflowCheckpointRefusal? {
+        records: Map<String, LinuxDescriptor>, checkActive: () -> Unit): DurableWebWorkflowCheckpointRefusal? {
         val mismatch = DurableWebWorkflowCheckpointRefusal.CHECKPOINT_MISMATCH
         if (digestNames(sessions, maximumJournals, checkActive) != membership.keys.sorted()) return mismatch
         for ((module, workflows) in membership) {
@@ -160,7 +166,7 @@ internal class AgentSessionCheckpointPolicy(
                             AgentSessionInspector.pendingPublication(journal) -> mismatch
                             AgentSessionInspector.namedKey(journal, "quarantine.json") != null ->
                                 DurableWebWorkflowCheckpointRefusal.SESSION_QUARANTINED
-                            AgentSessionInspector.namedKey(journal, "session.json") != records["$module/$workflow"] -> mismatch
+                            !AgentSessionInspector.stillNamesRetainedRecord(journal, checkNotNull(records["$module/$workflow"])) -> mismatch
                             else -> null
                         }
                     }
