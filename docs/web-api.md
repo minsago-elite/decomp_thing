@@ -481,7 +481,8 @@ dispatch persisted with completion. Under one read allowance, the verifier check
 that the graph bytes, every installed source, each source's retained blob and the
 validation receipt body hash to that binding. The receipt's source, profile,
 index and corpus, and the graph observation's invocation and candidate, must also
-match it. The receipt must pass the same bounded case checker as the recorded
+match it. The catalog's bounded parser must be able to produce the public summary from
+these same committed receipt bytes. The receipt must pass the same bounded case checker as the recorded
 history view. That requires a successful build scope and a reference/candidate
 pair for every retained input with equal exit codes and outputs. The nested
 runtime, sandbox and quota records must be valid, and the reference outputs must
@@ -527,9 +528,9 @@ retained, retry is refused with `INPUT_UNVERIFIED`.
 Startup recovery keeps its existing transitions and then reconciles. Queued
 attempts become `interrupted` with no `startedAt`: they never executed. Active
 attempts become `interrupted` with their `startedAt` and partial evidence. Neither
-is resumed or re-executed. Completed production repair candidates remain
-unpublished until qualified attestation exists; existing acceptances are never
-repeated or replaced. The initial recovery scan counts the resulting dispositions and
+is resumed or re-executed. Startup attests eligible completed production repairs and publishes
+a receipt reference when verification succeeds. A refused candidate stays unpublished.
+Startup preserves existing acceptances. The initial recovery scan counts the resulting dispositions and
 retains job IDs whose latest candidate is eligible for its registered publisher.
 The production repair publisher requires a persisted repair binding. Other publishers
 determine eligibility from their own evidence. Mandatory recovery, optional attestation

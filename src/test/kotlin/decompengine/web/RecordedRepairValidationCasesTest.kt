@@ -71,9 +71,9 @@ internal object AuthoredValidationReceiptMetadata {
         put("maximumEntries", 20); put("mountPathSha256", sha256("/PRIVATE-output".toByteArray(Charsets.UTF_8)))
     }
     fun scope(role: String, id: String?, exit: Int = 0, stdout: ByteArray = byteArrayOf(0, -1),
-        stderr: ByteArray = byteArrayOf(10)): JsonObject = buildJsonObject {
+        stderr: ByteArray = byteArrayOf(10), command: List<String> = listOf("PRIVATE-command"),
+        extraSandboxFields: Map<String, String> = emptyMap()): JsonObject = buildJsonObject {
         put("role", role); put("inputId", id?.let(::JsonPrimitive) ?: JsonNull)
-        val command = listOf("PRIVATE-command")
         put("output", buildJsonObject {
             put("command", JsonArray(command.map(::JsonPrimitive)))
             put("exitCode", exit); put("stdoutBase64", encoded(stdout)); put("stderrBase64", encoded(stderr)); put("networkIsolated", true)
@@ -93,6 +93,7 @@ internal object AuthoredValidationReceiptMetadata {
         for ((field, key) in mapOf("provider" to "provider", "mount" to "mountId", "bytes" to "maximumBytes",
                 "entries" to "maximumEntries", "path" to "mountPathSha256"))
             fields["authority[0].quota.$field"] = quota.getValue(key).jsonPrimitive.content
+        fields.putAll(extraSandboxFields)
         put("sandboxSha256", sandboxDigest(fields.toList())); put("sandboxFields", sandboxFields(fields.toList()))
         put("cleanupVerified", true)
     }

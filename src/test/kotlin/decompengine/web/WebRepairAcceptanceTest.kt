@@ -16,6 +16,7 @@ import decompengine.jobs.WorkflowTransition
 import decompengine.jobs.elfFixture
 import decompengine.jobs.recoveryDisposition
 import decompengine.oracle.core.OracleJson
+import decompengine.oracle.core.StrictJsonLimits
 import decompengine.project.GeneratedCValidationBudgetPolicy
 import decompengine.project.sha256
 import decompengine.repair.DeclarativeRepairIndexProfile
@@ -123,7 +124,7 @@ internal object ReleaseAcceptanceFixture {
             "caseCount" to JsonPrimitive(inputs.size), "matches" to JsonPrimitive(true),
             "cleanupVerified" to JsonPrimitive(true), "assurance" to JsonPrimitive("strict-contained"),
         )
-        return OracleJson.canonicalBytes(JsonObject(edit(fields)))
+        return OracleJson.canonicalBytes(JsonObject(edit(fields)), StrictJsonLimits(maximumNodes = 1_000_000))
     }
 
     /**
@@ -193,21 +194,23 @@ internal object ReleaseAcceptanceFixture {
             """{"schemaVersion":3,"sourceRevisionSha256":"${sha256(content.toByteArray())}"}""")
     }
 
-    fun completedRepairFixture(store: JobStore, job: Job, harness: String = "agent-acp"): WorkflowAttempt =
+    fun completedRepairFixture(store: JobStore, job: Job, harness: String = "agent-acp",
+        editReceipt: (Map<String, JsonElement>) -> Map<String, JsonElement> = { it }): WorkflowAttempt =
         WorkflowAttemptStore.open(store.storageRoot).use { owner ->
             val snapshot = (owner.inspect(job.id) as WorkflowJobInspection.Available).snapshot
             val queued = owner.create(job.id, snapshot.version, NewWorkflowAttempt(WorkflowKind.REPAIR,
                 WebWorkflowDefaults.REPAIR, "source_input", harness)).attempt
             val started = owner.transition(job.id, queued.runId, queued.version, WorkflowTransition.Start).attempt
             val project = store.runReportsDirectory(job.id, started.runId, create = true).resolve("source-tree")
-            finishReleaseRepair(owner, job.id, started, project)
+            finishReleaseRepair(owner, job.id, started, project, editReceipt)
         }
 
     /** Commits release evidence through the started attempt's own dispatch and persists its binding with completion. */
-    fun finishReleaseRepair(owner: WorkflowAttemptStore, jobId: String, started: WorkflowAttempt, project: Path): WorkflowAttempt {
+    fun finishReleaseRepair(owner: WorkflowAttemptStore, jobId: String, started: WorkflowAttempt, project: Path,
+        editReceipt: (Map<String, JsonElement>) -> Map<String, JsonElement> = { it }): WorkflowAttempt {
         writeSourceTree(project, "base")
         val dispatch = RepairPublicationOwner(jobId, started.runId, assertNotNull(started.repairPublicationNonce))
-        val binding = assertNotNull(WorkflowRepairBinding.from(started, assertNotNull(commit(project, dispatch).publication)))
+        val binding = assertNotNull(WorkflowRepairBinding.from(started, assertNotNull(commit(project, dispatch, editReceipt = editReceipt).publication)))
         return owner.transition(jobId, started.runId, started.version, WorkflowTransition.Finish(WorkflowRunState.COMPLETED,
             WorkflowTerminalReason.COMPLETED, WorkflowCandidate(webSourceRevisionId(binding.sourceSha256), binding.sourceSha256),
             repairBinding = binding)).attempt

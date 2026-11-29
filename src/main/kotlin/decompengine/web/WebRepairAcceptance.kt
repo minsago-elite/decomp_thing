@@ -158,6 +158,8 @@ private fun attestRepairAcceptance(
     val primary = requireNotNull(facts.observation).primary
     val receipt = budget.read(project, primary.path, primary.bytes)
     if (receipt.bytes.size.toLong() != primary.bytes || receipt.sha256 != binding.receiptSha256) return null
+    // Publish only a receipt whose committed bytes can be downloaded through its public ID.
+    if (WebValidationReceiptProjection.project(receipt.bytes) == null) return null
     if (!releaseReceiptMatches(receipt.bytes, binding, facts)) return null
     if (!everyCaseMatched(receipt.bytes, facts)) return null
 

@@ -1,5 +1,6 @@
 package decompengine.web
 
+import com.fasterxml.jackson.core.JsonFactory
 import decompengine.jobs.*
 import decompengine.repair.RepairPublicationCommitment
 import decompengine.repair.RepairPublicationOwner
@@ -112,8 +113,43 @@ class WebValidationReceiptHttpTest {
         }
     }
 
-    @Test fun `startup verifier persists the receipt served by catalog detail and content after restart`() {
-        val pending = ReleaseAcceptanceFixture.completedRepairFixture(jobs, upload, WebHarnessReadinessProjector.agentHarnessCapabilityId())
+    /** Pad one build scope with inert metadata. Each sandbox pair contributes four JSON tokens. */
+    private fun pendingWithReceiptTokens(tokens: Int): WorkflowAttempt =
+        ReleaseAcceptanceFixture.completedRepairFixture(jobs, upload, WebHarnessReadinessProjector.agentHarnessCapabilityId()) { fields ->
+            val initial = JsonFactory().createParser(JsonObject(fields).toString()).use { parser ->
+                generateSequence { parser.nextToken() }.count()
+            }
+            val scopes = fields.getValue("scopes").jsonArray
+            val additional = tokens - initial
+            val build = AuthoredValidationReceiptMetadata.scope("build", null,
+                command = List(1 + additional % 4) { "x" },
+                extraSandboxFields = (0 until additional / 4).associate { "fixture$it" to "x" })
+            fields + ("scopes" to JsonArray(listOf(build) + scopes.drop(1)))
+        }
+
+    @Test fun `startup leaves an over-token receipt unpublished across restart`() {
+        val pending = pendingWithReceiptTokens(250_001)
+        val id = webValidationReceiptArtifactId(assertNotNull(pending.repairBinding))
+        repeat(2) {
+            withBrowser { browser ->
+                val run = browser.get("/w/api/v1/jobs/$job/runs/${pending.runId}").ok()
+                assertEquals("not-evaluated", run.getValue("acceptance").jsonPrimitive.content)
+                val detail = "${artifacts(job)}/$id"
+                assertEquals("unavailable", browser.get(detail).ok().getValue("content").jsonObject.getValue("projection").jsonPrimitive.content)
+                val content = browser.get("$detail/content", octets)
+                assertEquals(409, content.statusCode())
+                assertEquals("ARTIFACT_PROJECTION_UNAVAILABLE", content.errorCode())
+            }
+        }
+        WorkflowAttemptStore.open(root).use { owner ->
+            val snapshot = (owner.inspect(job) as WorkflowJobInspection.Available).snapshot
+            assertNull(snapshot.acceptedRevision)
+            assertNull(snapshot.latestRun?.acceptedRevision)
+        }
+    }
+
+    @Test fun `startup publishes and serves the receipt at the catalog token limit after restart`() {
+        val pending = pendingWithReceiptTokens(250_000)
         assertTrue(pending.publicationPending)
         val binding = assertNotNull(pending.repairBinding)
         withBrowser { browser ->
