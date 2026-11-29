@@ -76,6 +76,29 @@ used test-only --no-sandbox; no fixture execution or acceptance attestation occu
 
 ## Observation failures
 
+Repair CLI exploration can also emit success schema `decomp-exploration` version 2.
+It keeps generated candidates and their observations in the existing fields and adds a
+separate `retainedInputs` list for the graph-bound regression inputs that were available
+before exploration. These rows have no observation in this exploration and are never
+added to the candidate set, mutation expansion, coverage counts or confidence score.
+The producer retains at most 1,000 rows and 256 KiB of estimated display data; the
+`retainedInputsOmitted` count makes any remainder explicit. The viewer assigns stable
+`retained:<input-id>` display identities, filters them under the separate
+`RETAINED_REGRESSION` source, and continues to expose only a deliberate read of the
+same attempt-bound artifact. This is input inspection, not execution or validation.
+
+The web adapter recognizes version 2 by `schema` and `schemaVersion` alone. A report
+without `state` is `partial` with `producerSchemaVersion: 2` and no summary, and the SPA
+does not offer retained cases for it. `state: "complete"` with every field and consistent
+values is `available`. Any other `state`, `"complete"` with a missing field, an unknown
+field, a mistyped `schema`/`schemaVersion` or any present field of the wrong producer
+type (for example `angr: false`, or a numeric retained-input `id`) is `invalid` with
+`producerSchemaVersion: null`. Partial and complete reports share the same per-field
+type checks, including every candidate and observation field the SPA's retained-case
+reader requires (for example `args: false` or a quoted `exitCode` is `invalid`).
+[The web API reference](web-api.md#evidence-and-revision-adapters) lists the full state
+mapping and the row rules.
+
 When candidate observation throws an exception, automatic exploration can retain
 `schema: "decomp-exploration-failure"`, `schemaVersion: 1` at its existing
 `exploration.json` path. The original exception is rethrown immediately: no later
@@ -91,9 +114,10 @@ during retention remains set; a failed write is suppressed without retrying.
 
 The record identifies the baseline or expanded sample and the zero-based failed
 input position. Planned and completed sample counts remain separate. Fixed reason
-codes distinguish a typed deadline, unavailable sandbox, output limit, unverified
-completion, interruption, I/O failure and an unclassified exception. Exit codes
-and arbitrary exception messages are never used to infer these categories.
+codes distinguish a typed deadline, unavailable sandbox, sandbox invocation wrapper
+process start failure, output limit, unverified completion, interruption, I/O failure
+and an unclassified exception. Exit codes and arbitrary exception messages are never
+used to infer these categories.
 The record does not claim whether an ambiguous I/O error occurred before launch,
 inside the program or during cleanup.
 

@@ -2,17 +2,32 @@ package decompengine.web
 
 import decompengine.testing.RecoveryMatrixEvidence
 import decompengine.testing.recoveryMatrixTempDirectory as createTempDirectory
+import kotlinx.serialization.json.*
 import org.junit.jupiter.api.extension.ExtendWith
 import decompengine.jobs.JobStore
+import decompengine.jobs.JobOrganization
 import decompengine.jobs.AtomicUploadPublisher
 import decompengine.jobs.JobStoreDirectories
 import decompengine.jobs.WorkflowAttemptStore
 import decompengine.jobs.WorkflowStoreException
+import decompengine.jobs.WorkflowKind
+import decompengine.jobs.WorkflowExecutionLimits
+import decompengine.jobs.NewWorkflowAttempt
+import decompengine.jobs.WorkflowTransition
+import decompengine.jobs.WorkflowRunState
+import decompengine.jobs.WorkflowTerminalReason
+import decompengine.jobs.WorkflowCancellationActor
 import decompengine.jobs.forceJobStoreDirectory
 import decompengine.jobs.prepareJobStoreDirectories
 import decompengine.jobs.elfFixture
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneOffset
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
@@ -25,10 +40,332 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 @ExtendWith(RecoveryMatrixEvidence::class)
 class WebJobServiceTest {
+    private class RetentionClock(var now: Instant) : Clock() {
+        override fun instant(): Instant = now
+        override fun getZone() = ZoneOffset.UTC
+        override fun withZone(zone: java.time.ZoneId): Clock = this
+    }
+
+
+    @Test fun `startup recovery produces a one-shot cache seed only when it performs no mutation`() = withStore { store, _ ->
+        val completedJob = store.createFromUpload("fixture.elf", elfFixture())
+        val service = WebJobService(store, JobAnalyzer { _, _ -> }, inertReconstructor)
+        try {
+            // The timestamp guard is tested independently by dashboardStorageStamp; make this
+            // observer-handoff test deterministic without sleeping for filesystem timestamp ticks.
+            service.dashboardFreshnessClock = { Long.MAX_VALUE }
+            service.initializeExistingStorage()
+            val seed = assertNotNull(service.takeDashboardCollectionSeed())
+            assertEquals(listOf(completedJob.id), seed.rows.map { it.jobId })
+            assertEquals(seed.rows.sumOf { it.bytes.toLong() } + seed.stamp.retainedBytes, seed.bytes)
+            assertEquals(null, service.takeDashboardCollectionSeed(), "Startup observations may be handed off once")
+        } finally { service.close() }
+    }
+
+    @Test fun `cold start without an audit directory reuses the startup seed after the first audited sign-in`() = withStore { store, root ->
+        val jobs = (1..3).map { store.createFromUpload("fixture-$it.elf", elfFixture()) }
+        val auditDirectory = root.resolve(WebAuditLog.DIRECTORY)
+        assertFalse(Files.exists(auditDirectory, java.nio.file.LinkOption.NOFOLLOW_LINKS), "The cold root starts without audit storage")
+        val service = WebJobService(store, JobAnalyzer { _, _ -> }, inertReconstructor)
+        try {
+            service.dashboardFreshnessClock = { Long.MAX_VALUE }
+            service.initializeExistingStorage()
+            val scans = AtomicInteger()
+            val pages = WebJobPages({ scans.incrementAndGet(); service.collectionRecords() },
+                checkpointedSource = { checkpoint -> scans.incrementAndGet(); service.collectionRecordsWithProgress(checkpoint) },
+                collectionVersion = service::dashboardCollectionVersion,
+                collectionStamp = { _, checkpoint -> service.dashboardStorageStamp(Long.MAX_VALUE, checkpoint) },
+                collectionSeed = service::takeDashboardCollectionSeed)
+            fun ids(page: JsonObject) = page.getValue("items").jsonArray.map { it.jsonObject.getValue("jobId").jsonPrimitive.content }.toSet()
+
+            // The first audited sign-in lazily creates `.web-audit`, changing the root after the seed was stamped.
+            assertNotNull(WebAuditLog(root).record(WebAuditActor.browserSession("a".repeat(64)), WebAuditAction.SESSION_START,
+                WebAuditTarget(), WebAuditOutcome.ACCEPTED, 200, null, null))
+            assertTrue(Files.isDirectory(auditDirectory, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+            val started = System.nanoTime()
+            val first = pages.page("owner", WebJobQuery(), null)
+            val firstPageMicros = (System.nanoTime() - started) / 1_000
+            assertEquals(jobs.map { it.id }.toSet(), ids(first))
+            assertEquals(0, scans.get(), "The first page after the first audited sign-in must reuse the startup seed")
+            println("cold-first-audited-sign-in firstPageMicros=$firstPageMicros collectionScans=${scans.get()}")
+
+            // Job changes remain visible after audit storage exists.
+            val external = JobStore(root).createFromUpload("external.elf", elfFixture())
+            assertEquals(jobs.map { it.id }.toSet() + external.id, ids(pages.page("owner", WebJobQuery(), null)))
+            assertEquals(1, scans.get(), "An external job addition must invalidate the reused image")
+        } finally { service.close() }
+    }
+
+    @Test fun `a job published while the dashboard stamp is taken is listed by that page`() = withStore { store, root ->
+        val existing = store.createFromUpload("fixture.elf", elfFixture())
+        val service = WebJobService(store, JobAnalyzer { _, _ -> }, inertReconstructor)
+        try {
+            service.dashboardFreshnessClock = { Long.MAX_VALUE }
+            service.initializeExistingStorage()
+            val scans = AtomicInteger()
+            val pages = WebJobPages({ scans.incrementAndGet(); service.collectionRecords() },
+                checkpointedSource = { checkpoint -> scans.incrementAndGet(); service.collectionRecordsWithProgress(checkpoint) },
+                collectionVersion = service::dashboardCollectionVersion,
+                collectionStamp = { _, checkpoint -> service.dashboardStorageStamp(Long.MAX_VALUE, checkpoint) })
+            fun ids() = pages.page("owner", WebJobQuery(), null).getValue("items").jsonArray
+                .map { it.jsonObject.getValue("jobId").jsonPrimitive.content }.toSet()
+            assertEquals(setOf(existing.id), ids())
+            assertEquals(setOf(existing.id), ids())
+            assertEquals(1, scans.get(), "The second page reuses the cached image")
+
+            var published: String? = null
+            service.dashboardStampBeforeRootRecheck = {
+                if (published == null) published = JobStore(root).createFromUpload("raced.elf", elfFixture()).id
+            }
+            val listed = ids()
+            assertEquals(setOf(existing.id, checkNotNull(published)), listed)
+            assertEquals(2, scans.get(), "A root change after enumeration must force a rescan")
+        } finally { service.dashboardStampBeforeRootRecheck = null; service.close() }
+    }
+
+    @Test fun `a job renamed into the root with identical root metadata is listed by that page`() = withStore { store, root ->
+        val existing = store.createFromUpload("fixture.elf", elfFixture())
+        val service = WebJobService(store, JobAnalyzer { _, _ -> }, inertReconstructor)
+        try {
+            service.dashboardFreshnessClock = { Long.MAX_VALUE }
+            service.initializeExistingStorage()
+            val scans = AtomicInteger()
+            val pages = WebJobPages({ scans.incrementAndGet(); service.collectionRecords() },
+                checkpointedSource = { checkpoint -> scans.incrementAndGet(); service.collectionRecordsWithProgress(checkpoint) },
+                collectionVersion = service::dashboardCollectionVersion,
+                collectionStamp = { _, checkpoint -> service.dashboardStorageStamp(Long.MAX_VALUE, checkpoint) })
+            fun ids() = pages.page("owner", WebJobQuery(), null).getValue("items").jsonArray
+                .map { it.jsonObject.getValue("jobId").jsonPrimitive.content }.toSet()
+            assertEquals(setOf(existing.id), ids())
+            assertEquals(1, scans.get())
+
+            // Same-tick rename of an in-root staging directory: the root's link count and size
+            // may not change and its times may stay in one tick, so the root stamps compare equal.
+            service.dashboardRootStampsEqual = { true }
+            assertEquals(setOf(existing.id), ids())
+            assertEquals(1, scans.get(), "Identical root metadata with an unchanged inventory still reuses the image")
+
+            var published: String? = null
+            service.dashboardStampBeforeRootRecheck = {
+                if (published == null) published = JobStore(root).createFromUpload("renamed.elf", elfFixture()).id
+            }
+            val listed = ids()
+            assertEquals(setOf(existing.id, checkNotNull(published)), listed,
+                "A job published by rename while root metadata stays identical must be listed")
+            assertEquals(2, scans.get(), "The job-id inventory recheck must force a rescan")
+        } finally {
+            service.dashboardStampBeforeRootRecheck = null
+            service.dashboardRootStampsEqual = null
+            service.close()
+        }
+    }
+
+    @Test fun `startup seed preserves the workflow and organization presentation`() = withStore { store, root ->
+        val job = store.createFromUpload("fixture.elf", elfFixture())
+        val completed = WorkflowAttemptStore.open(root).use { attempts ->
+            val current = attempts.inspect(job.id) as decompengine.jobs.WorkflowJobInspection.Available
+            val queued = attempts.create(job.id, current.snapshot.version,
+                NewWorkflowAttempt(WorkflowKind.EXPLORE, WorkflowExecutionLimits(60_000uL, 10_000uL, 1024uL, 10uL))).attempt
+            val running = attempts.transition(job.id, queued.runId, queued.version, WorkflowTransition.Start).attempt
+            attempts.transition(job.id, running.runId, running.version,
+                WorkflowTransition.Finish(WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED)).attempt
+        }
+        Files.writeString(root.resolve(job.id).resolve(JobOrganization.FILE_NAME),
+            JobOrganization("release review", archived = true).toJson().toString())
+
+        val service = WebJobService(store, JobAnalyzer { _, _ -> }, inertReconstructor)
+        try {
+            service.dashboardFreshnessClock = { Long.MAX_VALUE }
+            service.initializeExistingStorage()
+            val seed = assertNotNull(service.takeDashboardCollectionSeed())
+            val item = seed.rows.single().item
+            assertEquals(webJob(service.presentation(job.id)), item,
+                "The startup seed must match the ordinary presentation projection")
+            assertEquals("completed", item.getValue("status").jsonPrimitive.content)
+            assertEquals(completed.runId, item.getValue("latestRunId").jsonPrimitive.content)
+            assertEquals("release review", item.getValue("label").jsonPrimitive.content)
+            assertEquals("true", item.getValue("archived").jsonPrimitive.content)
+            assertEquals(kotlinx.serialization.json.JsonNull, item.getValue("acceptedRevisionId"))
+        } finally { service.close() }
+    }
+
+    @Test fun `optional organization seed reads have an independent recovery byte allowance`() = withStore { store, root ->
+        val job = store.createFromUpload("fixture.elf", elfFixture())
+        val receipts = (0 until JobOrganization.MAX_RECEIPTS).map { index ->
+            val digest = (index + 1).toString(16).padStart(64, '0')
+            decompengine.jobs.JobOrganizationReceipt(digest, digest.reversed(), java.time.Instant.parse("2026-11-08T00:00:00Z"))
+        }
+        val organization = JobOrganization("organization receipts", archived = true, receipts = receipts).toJson().toString().toByteArray()
+        Files.write(root.resolve(job.id).resolve(JobOrganization.FILE_NAME), organization)
+        val jobBytes = Files.size(root.resolve(job.id).resolve("job.json"))
+        val readLimit = jobBytes + organization.size - 1L
+        assertTrue(readLimit > jobBytes && readLimit > organization.size && jobBytes + organization.size > readLimit)
+
+        val service = WebJobService(store, JobAnalyzer { _, _ -> }, inertReconstructor)
+        try {
+            service.dashboardFreshnessClock = { Long.MAX_VALUE }
+            service.initializeExistingStorage(decompengine.jobs.WorkflowStartupRecoveryLimits(maximumReadBytes = readLimit)) { false }
+            val seed = assertNotNull(service.takeDashboardCollectionSeed())
+            assertEquals("organization receipts", seed.rows.single().item.getValue("label").jsonPrimitive.content)
+            assertEquals("true", seed.rows.single().item.getValue("archived").jsonPrimitive.content)
+        } finally { service.close() }
+    }
+
+    @Test fun `startup recovery mutation prevents publishing a pre-recovery collection seed`() = withStore { store, _ ->
+        val job = store.createFromUpload("fixture.elf", elfFixture())
+        WorkflowAttemptStore.open(store.storageRoot).use { attempts ->
+            val current = attempts.inspect(job.id) as decompengine.jobs.WorkflowJobInspection.Available
+            val queued = attempts.create(job.id, current.snapshot.version,
+                NewWorkflowAttempt(WorkflowKind.EXPLORE, WorkflowExecutionLimits(60_000uL, 10_000uL, 1024uL, 10uL))).attempt
+            attempts.transition(job.id, queued.runId, queued.version, WorkflowTransition.Start)
+        }
+        val service = WebJobService(store, JobAnalyzer { _, _ -> }, inertReconstructor)
+        try {
+            service.dashboardFreshnessClock = { Long.MAX_VALUE }
+            service.initializeExistingStorage()
+            assertEquals(null, service.takeDashboardCollectionSeed(), "The startup scan planned an interruption write")
+            val inspection = service.inspect(job.id) as WebJobInspection.Available
+            assertEquals(WorkflowRunState.INTERRUPTED, inspection.presentation.snapshot?.latestRun?.state)
+        } finally { service.close() }
+    }
+
+    @Test fun `dashboard image revalidates direct job status writes and persisted corruption`() = withStore { store, _ ->
+        val service = WebJobService(store, JobAnalyzer { _, _ -> }, inertReconstructor)
+        try {
+            service.initializeExistingStorage()
+            val job = service.upload("fixture.elf", elfFixture())
+            val pages = WebJobPages(service::collectionRecords,
+                checkpointedSource = service::collectionRecordsWithProgress,
+                collectionVersion = service::dashboardCollectionVersion,
+                // A distant freshness watermark makes this deterministic without sleeping for ctime quiet.
+                collectionStamp = { _, checkpoint -> service.dashboardStorageStamp(Long.MAX_VALUE, checkpoint) })
+            fun status(page: kotlinx.serialization.json.JsonObject): String = page.getValue("items").jsonArray.single()
+                .jsonObject.getValue("status").jsonPrimitive.content
+            assertEquals("uploaded", status(pages.page("owner", WebJobQuery(), null)))
+            val externalStore = JobStore(store.storageRoot)
+            externalStore.updateStatus(job.id, "failed", "external update")
+            assertEquals("failed", status(pages.page("owner", WebJobQuery(), null)))
+
+            val jobDirectory = store.storageRoot.resolve(job.id)
+            val statePath = jobDirectory.resolve(WorkflowAttemptStore.LISTING_STATE_FILE)
+            Files.writeString(statePath, "{")
+            val stateFailure = assertFailsWith<WebJobServiceException> { pages.page("owner", WebJobQuery(), null) }
+            assertEquals("CORRUPT_WORKFLOW_STATE", stateFailure.code)
+            Files.delete(statePath)
+
+            val beforePending = service.dashboardStorageStamp(Long.MAX_VALUE) { }
+            val pendingPath = jobDirectory.resolve(WorkflowAttemptStore.LISTING_PENDING_FILE)
+            Files.writeString(pendingPath, "{}")
+            val afterPending = service.dashboardStorageStamp(Long.MAX_VALUE) { }
+            assertTrue(beforePending.digest != afterPending.digest)
+            Files.delete(pendingPath)
+
+            Files.writeString(store.storageRoot.resolve(job.id).resolve("job.json"), "{")
+            val failure = assertFailsWith<WebJobServiceException> { pages.page("owner", WebJobQuery(), null) }
+            assertEquals("CORRUPT_LEGACY_JOB", failure.code)
+        } finally { service.close() }
+    }
+
+    @Test fun `dashboard image revalidates organization changes and corruption`() = withStore { store, _ ->
+        val service = WebJobService(store, JobAnalyzer { _, _ -> }, inertReconstructor)
+        try {
+            service.dashboardFreshnessClock = { Long.MAX_VALUE }
+            service.initializeExistingStorage()
+            val job = service.upload("fixture.elf", elfFixture())
+            val pages = WebJobPages(service::collectionRecords,
+                checkpointedSource = service::collectionRecordsWithProgress,
+                collectionVersion = service::dashboardCollectionVersion,
+                collectionStamp = { _, checkpoint -> service.dashboardStorageStamp(Long.MAX_VALUE, checkpoint) })
+            fun items(query: WebJobQuery = WebJobQuery()) = pages.page("owner", query, null).getValue("items").jsonArray
+            assertEquals(1, items().size)
+
+            val organizationPath = store.storageRoot.resolve(job.id).resolve(JobOrganization.FILE_NAME)
+            Files.writeString(organizationPath, JobOrganization("triage", archived = true).toJson().toString())
+            assertTrue(items().isEmpty(), "A direct archive edit must invalidate the cached default view")
+            val archived = items(WebJobQuery(archived = "only")).single().jsonObject
+            assertEquals("triage", archived.getValue("label").jsonPrimitive.content)
+            assertEquals("true", archived.getValue("archived").jsonPrimitive.content)
+
+            Files.writeString(organizationPath, "{")
+            val failure = assertFailsWith<WebJobServiceException> { items() }
+            assertEquals("JOB_RECORD_UNAVAILABLE", failure.code)
+        } finally { service.close() }
+    }
+
+    @Test fun `terminal cancellation receipt invalidates the dashboard generation`() = withStore { store, _ ->
+        val job = store.createFromUpload("fixture.elf", elfFixture())
+        val limits = WorkflowExecutionLimits(60_000uL, 10_000uL, 1024uL, 10uL)
+        val terminal = WorkflowAttemptStore.open(store.storageRoot).use { attempts ->
+            val current = attempts.inspect(job.id) as decompengine.jobs.WorkflowJobInspection.Available
+            val queued = attempts.create(job.id, current.snapshot.version,
+                NewWorkflowAttempt(WorkflowKind.EXPLORE, limits)).attempt
+            val running = attempts.transition(job.id, queued.runId, queued.version, WorkflowTransition.Start).attempt
+            attempts.transition(job.id, running.runId, running.version,
+                WorkflowTransition.Finish(WorkflowRunState.FAILED, WorkflowTerminalReason.FAILED)).attempt
+        }
+        val service = WebJobService(store, JobAnalyzer { _, _ -> }, inertReconstructor)
+        try {
+            service.initializeExistingStorage()
+            val before = checkNotNull(service.dashboardCollectionVersion())
+            val stampBefore = service.dashboardStorageStamp(Long.MAX_VALUE) { }
+            val result = service.requestDurableCancellation(job.id, terminal.runId, terminal.version,
+                WorkflowCancellationActor.browserSession("a".repeat(64)), "terminal-cancel-key-0001")
+            assertEquals(terminal.state, result.attempt.state)
+            assertTrue(checkNotNull(service.dashboardCollectionVersion()) > before)
+            assertTrue(stampBefore.digest != service.dashboardStorageStamp(Long.MAX_VALUE) { }.digest)
+        } finally { service.close() }
+    }
+
+    @Test fun `dashboard collection version changes around uploads and is unavailable during owned workflows`() = withStore { store, _ ->
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val service = WebJobService(store, JobAnalyzer { _, _ ->
+            entered.countDown()
+            check(release.await(5, TimeUnit.SECONDS))
+        }, inertReconstructor, Executor { command -> Thread(command, "dashboard-version-test").start() })
+        try {
+            service.initializeExistingStorage()
+            val beforeUpload = checkNotNull(service.dashboardCollectionVersion())
+            val job = service.upload("fixture.elf", elfFixture())
+            val afterUpload = checkNotNull(service.dashboardCollectionVersion())
+            assertTrue(afterUpload > beforeUpload)
+
+            assertIs<WebWorkflowAdmission.Started>(service.start(job.id, WebWorkflow.EXPLORE))
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertEquals(null, service.dashboardCollectionVersion())
+            release.countDown()
+            await { service.dashboardCollectionVersion() != null }
+            assertTrue(checkNotNull(service.dashboardCollectionVersion()) > afterUpload)
+        } finally {
+            release.countDown()
+            service.close()
+        }
+    }
+
+    @Test fun `listing reuses authenticated job JSON bytes only when the later bound permits it`() {
+        val id = "a".repeat(32)
+        val path = "$id/job.json"
+        val payload = "{\"id\":\"fixture\"}".toByteArray()
+        var reads = 0
+        val reader = memoizeJobJsonListingRead(id) { relative, maximum ->
+            reads++
+            require(payload.size <= maximum)
+            assertEquals(path, relative)
+            payload
+        }
+
+        val first = reader(path, 1024 * 1024)
+        val second = reader(path, 256 * 1024)
+        kotlin.test.assertSame(first, second)
+        assertEquals(1, reads)
+    }
+
     @Test fun `startup durability refusal preserves its public type and the full private recovery context`() {
         val original = UnsupportedOperationException("PRIVATE directory provider")
         val maintenance = WebJobServiceException("STORE_DURABILITY_UNAVAILABLE", "PRIVATE directory failure", original)
@@ -426,6 +763,53 @@ class WebJobServiceTest {
         assertFalse(stopper.isAlive)
     }
 
+    @Test fun `launch permits are bounded and a shutdown signal either refuses a grant or interrupts its holder`() {
+        val stopping = java.util.concurrent.atomic.AtomicBoolean(false)
+        val fence = WebCompletionPublicationFence(1) { stopping.set(true) }
+        val held = assertNotNull(fence.grantLaunch { "first" })
+        assertNull(fence.grantLaunch { error("a permit beyond capacity must not prepare") })
+        fence.releaseLaunch(held)
+
+        val preparing = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val interrupted = java.util.concurrent.atomic.AtomicBoolean(false)
+        val launch = java.util.concurrent.FutureTask {
+            val permit = checkNotNull(fence.grantLaunch {
+                preparing.countDown()
+                check(release.await(15, TimeUnit.SECONDS))
+                assertFalse(stopping.get(), "shutdown cannot publish while a grant is being prepared")
+                "prepared"
+            })
+            try { Thread.sleep(15_000) } catch (_: InterruptedException) { interrupted.set(true) }
+            finally { fence.releaseLaunch(permit) }
+            permit.prepared
+        }
+        val launcher = Thread(launch, "pure-launch-permit-holder").apply { isDaemon = true }
+        val stopper = Thread({ fence.signalShutdown() }, "pure-launch-permit-shutdown").apply { isDaemon = true }
+        try {
+            launcher.start()
+            assertTrue(preparing.await(15, TimeUnit.SECONDS))
+            stopper.start()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15)
+            while (stopper.state != Thread.State.WAITING && stopper.isAlive && System.nanoTime() < deadline) Thread.yield()
+            assertEquals(Thread.State.WAITING, stopper.state)
+            assertFalse(stopping.get())
+            release.countDown()
+            assertEquals("prepared", launch.get(15, TimeUnit.SECONDS))
+            stopper.join(15_000)
+            assertTrue(interrupted.get(), "shutdown must interrupt the holder of a permit granted before its signal")
+            assertTrue(stopping.get())
+            assertNull(fence.grantLaunch { error("no permit may be prepared after the shutdown signal") })
+        } finally {
+            release.countDown()
+            launcher.interrupt()
+            launcher.join(5000)
+            stopper.join(5000)
+        }
+        assertFalse(launcher.isAlive)
+        assertFalse(stopper.isAlive)
+    }
+
     @Test fun `shutdown first makes the fenced legacy terminal decision fail without changing prior failures`() {
         var stopping = false
         var writes = 0
@@ -656,6 +1040,364 @@ class WebJobServiceTest {
             assertEquals(job.id, service.get(job.id).id)
             assertEquals(listOf(job.id), service.list().map { it.id })
             assertTrue(Files.exists(retained))
+        }
+    }
+
+    @Test fun `stalled listings cannot convoy same-job or colliding-stripe contenders onto unrelated requests`() = withStore { _, root ->
+        fun stripe(id: String) = (id.hashCode() and Int.MAX_VALUE) % 64
+        val ids = (1..1024).map { it.toString(16).padStart(32, '0') }
+        val stalledId = ids.first()
+        val collidingId = ids.drop(1).first { stripe(it) == stripe(stalledId) }
+        val otherId = ids.first { stripe(it) != stripe(stalledId) }
+        val nextIds = (listOf(stalledId, collidingId, otherId) + ids.filter {
+            it !in setOf(stalledId, collidingId, otherId)
+        }).iterator()
+        val store = JobStore(root, AtomicUploadPublisher, newJobId = { nextIds.next() })
+        val stalled = store.createFromUpload("stalled.elf", elfFixture())
+        val colliding = store.createFromUpload("colliding.elf", elfFixture())
+        val other = store.createFromUpload("other.elf", elfFixture())
+        assertEquals(stripe(stalled.id), stripe(colliding.id))
+        assertTrue(stripe(stalled.id) != stripe(other.id))
+        WebJobService(store, JobAnalyzer { _, _ -> error("Unexpected execution") }, inertReconstructor).use { service ->
+            service.initializeExistingStorage()
+            val listings = listOf<(WebJobService) -> List<String>>(
+                { value -> value.dashboardRows().jobs.map { it.id } },
+                { value -> value.collectionRecords().map { (it.getValue("jobId") as kotlinx.serialization.json.JsonPrimitive).content }.toList() },
+            )
+            // Count the stalled record's physical reads: workflow inspection, then legacy presentation.
+            val recordReads = mutableListOf<String>()
+            service.listingReadObserver = { relative -> if (relative.startsWith("${stalled.id}/")) recordReads += relative }
+            service.dashboardRows()
+            assertTrue(recordReads.size >= 2, "Expected separate workflow and presentation reads: $recordReads")
+            val scenarios = listings.flatMap { listing -> listOf(1, recordReads.size).flatMap { readNumber ->
+                listOf(null, stalled.id, colliding.id).map { contender -> Triple(listing, readNumber, contender) }
+            } }
+            for ((listing, stalledRead, contender) in scenarios) {
+                val expected = store.jobIds().sorted()
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                val reads = AtomicInteger()
+                service.listingReadObserver = { relative ->
+                    if (relative.startsWith("${stalled.id}/") && reads.incrementAndGet() == stalledRead) {
+                        entered.countDown()
+                        check(release.await(20, TimeUnit.SECONDS))
+                    }
+                }
+                val callers = Executors.newFixedThreadPool(2)
+                try {
+                    val pending = callers.submit<List<String>> { listing(service) }
+                    assertTrue(entered.await(5, TimeUnit.SECONDS), "The listing did not reach its stalled record read")
+                    // Exercise the monitor-to-stripe path before the third job's requests. These
+                    // detail and command-admission reads must finish while the listing stays parked.
+                    // The old listing-held stripe deterministically times out here for both contenders.
+                    if (contender != null) callers.submit<Unit> {
+                        assertEquals(contender, service.get(contender).id)
+                        assertIs<decompengine.jobs.WorkflowJobInspection.Available>(service.inspectDurableJob(contender))
+                        assertFalse(service.durableStartRouteAvailable(contender))
+                    }.get(5, TimeUnit.SECONDS)
+                    // The listing is parked inside a physical record read; unrelated work must not wait for it.
+                    val status = callers.submit<Pair<String, String>> {
+                        service.get(other.id).id to (service.inspect(other.id) as WebJobInspection.Available).presentation.job.id
+                    }.get(5, TimeUnit.SECONDS)
+                    assertEquals(other.id to other.id, status)
+                    callers.submit<WebSchedulerSnapshot> { service.schedulerSnapshot() }.get(5, TimeUnit.SECONDS)
+                    val uploaded = callers.submit<String> { service.upload("concurrent.elf", elfFixture()).id }.get(5, TimeUnit.SECONDS)
+                    assertEquals(uploaded, service.get(uploaded).id)
+                    assertFalse(pending.isDone, "The stalled listing must still be in progress")
+                    release.countDown()
+                    // The listing enumerated its library before the upload; it neither fails nor invents rows.
+                    assertEquals(expected, pending.get(5, TimeUnit.SECONDS).sorted())
+                } finally {
+                    release.countDown()
+                    service.listingReadObserver = {}
+                    callers.shutdownNow()
+                    assertTrue(callers.awaitTermination(5, TimeUnit.SECONDS))
+                }
+            }
+        }
+    }
+
+    @Test fun `large nested build recordings do not make the seeded job library unavailable`() = withStore { store, root ->
+        val job = store.createFromUpload("synthetic-history.elf", elfFixture())
+        val limits = decompengine.jobs.WorkflowExecutionLimits(60_000uL, 15_000uL, 1_048_576uL, 16uL)
+        val history = mutableListOf<decompengine.jobs.WorkflowAttempt>()
+        var previous: String? = null
+        decompengine.jobs.WorkflowAttemptStore.open(root).use { owner ->
+            var snapshot = assertIs<decompengine.jobs.WorkflowJobInspection.Available>(owner.inspect(job.id)).snapshot
+            repeat(55) { index ->
+                val queued = owner.create(job.id, snapshot.version,
+                    decompengine.jobs.NewWorkflowAttempt(decompengine.jobs.WorkflowKind.RECONSTRUCT, limits, previousRunId = previous))
+                val running = owner.transition(job.id, queued.attempt.runId, queued.attempt.version,
+                    decompengine.jobs.WorkflowTransition.Start)
+                val state = when (index % 3) {
+                    0 -> decompengine.jobs.WorkflowRunState.COMPLETED
+                    1 -> decompengine.jobs.WorkflowRunState.FAILED
+                    else -> decompengine.jobs.WorkflowRunState.INTERRUPTED
+                }
+                val reason = when (state) {
+                    decompengine.jobs.WorkflowRunState.COMPLETED -> decompengine.jobs.WorkflowTerminalReason.COMPLETED
+                    decompengine.jobs.WorkflowRunState.FAILED -> decompengine.jobs.WorkflowTerminalReason.FAILED
+                    else -> decompengine.jobs.WorkflowTerminalReason.PROCESS_INTERRUPTED
+                }
+                val candidate = if (state == decompengine.jobs.WorkflowRunState.COMPLETED)
+                    decompengine.jobs.WorkflowCandidate("revision_fixture_$index", "a".repeat(64)) else null
+                val finished = owner.transition(job.id, running.attempt.runId, running.attempt.version,
+                    decompengine.jobs.WorkflowTransition.Finish(state, reason, candidate,
+                        decompengine.jobs.WorkflowUsage(inputTokens = ULong.MAX_VALUE)))
+                snapshot = finished.snapshot
+                previous = finished.attempt.runId
+                history += finished.attempt
+            }
+        }
+        assertEquals(55, history.size)
+        val log = root.resolve(job.id).resolve("reports/runs/${history[3].runId}/source-tree/reports/build.log")
+        Files.createDirectories(log.parent)
+        Files.write(log, ByteArray(2_000_000) { 'x'.code.toByte() } + byteArrayOf(0xff.toByte(), 0x0a))
+
+        WebJobService(store, JobAnalyzer { _, _ -> error("Unexpected execution") }, inertReconstructor).use { service ->
+            service.initializeExistingStorage()
+            val rows = service.collectionRecords().toList()
+            assertEquals(1, rows.size)
+            assertEquals(job.id, rows.single().getValue("jobId").toString().trim('"'))
+            assertTrue(rows.single().toString().toByteArray(Charsets.UTF_8).size <= 4096)
+            val page = WebJobPages(service::collectionRecords).page("fixture-owner", WebJobQuery(), null)
+            assertEquals(job.id, page.getValue("items").jsonArray.single().jsonObject.getValue("jobId").jsonPrimitive.content)
+            assertEquals(listOf(job.id), service.dashboardRows().jobs.map { it.id })
+        }
+    }
+
+    @Test fun `listings remain available across retained progress cleanup`() {
+        for (api in listOf(false, true)) for (mode in listOf("recent", "active", "pinned", "protected", "publication-pending", "invalid-duration")) withStore { store, _ ->
+        val job = store.createFromUpload("retained.elf", elfFixture())
+        lateinit var owner: WorkflowAttemptStore
+        val clock = RetentionClock(Instant.parse("2026-09-05T00:00:00Z"))
+        WebJobService(store, JobAnalyzer { _, _ -> error("Unexpected execution") }, inertReconstructor,
+            attemptStoreFactory = { path -> WorkflowAttemptStore.open(path, clock).also { owner = it } }).use { service ->
+            service.initializeExistingStorage()
+            val version = (service.inspectDurableJob(job.id) as decompengine.jobs.WorkflowJobInspection.Available).snapshot.version
+            val queued = owner.create(job.id, version, decompengine.jobs.NewWorkflowAttempt(
+                decompengine.jobs.WorkflowKind.EXPLORE,
+                decompengine.jobs.WorkflowExecutionLimits(60000u, 15000u, 1048576u, 16u))).attempt
+            val running = owner.transition(job.id, queued.runId, queued.version, decompengine.jobs.WorkflowTransition.Start).attempt
+            val finished = if (mode == "active") running else owner.transition(job.id, running.runId, running.version,
+                decompengine.jobs.WorkflowTransition.Finish(decompengine.jobs.WorkflowRunState.COMPLETED,
+                    decompengine.jobs.WorkflowTerminalReason.NO_CHANGES,
+                    candidate = if (mode == "publication-pending") decompengine.jobs.WorkflowCandidate("revision_candidate", "ab".repeat(32)) else null)).attempt
+            if (mode == "pinned") owner.setProgressRetentionPinned(job.id, finished.runId, finished.version, true)
+            if (mode in setOf("pinned", "protected", "publication-pending")) {
+                clock.now = clock.now.plus(java.time.Duration.ofDays(2))
+            }
+            var cleanups = 0
+            service.listingReadObserver = { relative ->
+                if (relative == "${job.id}/workflow-state.json") {
+                    if (mode == "invalid-duration") assertFailsWith<decompengine.jobs.WorkflowStoreException> {
+                        owner.expireProgressJournal(job.id, finished.runId, false, java.time.Duration.ZERO)
+                    } else assertEquals(decompengine.jobs.ProgressRetentionResult.RETAINED,
+                        owner.expireProgressJournal(job.id, finished.runId, mode == "protected"))
+                    cleanups++
+                }
+            }
+            if (mode == "invalid-duration") {
+                if (api) assertEquals("JOB_RECORD_UNAVAILABLE", assertFailsWith<WebJobServiceException> {
+                    service.collectionRecords().toList()
+                }.code) else {
+                    val rows = service.dashboardRows()
+                    assertTrue(rows.jobs.isEmpty())
+                    assertEquals(listOf(job.id), rows.unavailable.map { it.jobId })
+                    assertEquals(listOf("JOB_RECORD_UNAVAILABLE"), rows.unavailable.map { it.code })
+                }
+            } else if (api) assertEquals(1, service.collectionRecords().count())
+            else assertEquals(listOf(job.id), service.dashboardRows().jobs.map { it.id })
+            assertEquals(1, cleanups)
+        }
+    }
+
+    }
+
+    @Test fun `listings refuse durable commands crossing either workflow or presentation metadata capture`() {
+        for (api in listOf(false, true)) for (lastRead in listOf(false, true)) withStore { store, _ ->
+            val job = store.createFromUpload("durable.elf", elfFixture())
+            lateinit var owner: WorkflowAttemptStore
+            WebJobService(store, JobAnalyzer { _, _ -> error("Unexpected execution") }, inertReconstructor,
+                attemptStoreFactory = { path -> WorkflowAttemptStore.open(path).also { owner = it } }).use { service ->
+                service.initializeExistingStorage()
+                val version = (service.inspectDurableJob(job.id) as decompengine.jobs.WorkflowJobInspection.Available).snapshot.version
+                var physicalReads = 0
+                service.listingReadObserver = { relative -> if (relative.startsWith("${job.id}/")) physicalReads++ }
+                service.dashboardRows()
+                val crossedRead = if (lastRead) physicalReads else 1
+                assertTrue(physicalReads >= 2)
+                physicalReads = 0
+                service.listingReadObserver = { relative ->
+                    if (relative.startsWith("${job.id}/") && ++physicalReads == crossedRead) {
+                        owner.create(job.id, version, decompengine.jobs.NewWorkflowAttempt(
+                            decompengine.jobs.WorkflowKind.EXPLORE,
+                            decompengine.jobs.WorkflowExecutionLimits(60000u, 15000u, 1048576u, 16u)))
+                    }
+                }
+                if (api) {
+                    assertEquals("JOB_RECORD_UNAVAILABLE", assertFailsWith<WebJobServiceException> {
+                        service.collectionRecords().toList()
+                    }.code)
+                } else {
+                    val rows = service.dashboardRows()
+                    assertTrue(rows.jobs.isEmpty())
+                    assertEquals(listOf(job.id), rows.unavailable.map { it.jobId })
+                    assertEquals(listOf("JOB_RECORD_UNAVAILABLE"), rows.unavailable.map { it.code })
+                }
+                service.listingReadObserver = {}
+                assertEquals(listOf("queued"), service.dashboardRows().jobs.map { it.status })
+                assertEquals(listOf("queued"), service.collectionRecords().map {
+                    it.getValue("status").toString().trim('"')
+                }.toList())
+            }
+        }
+    }
+
+    @Test fun `workflow epoch refusal emits only its fixed bounded diagnostic and sink failure preserves listing result`() {
+        for (throwingSink in listOf(false, true)) withStore { store, _ ->
+            val job = store.createFromUpload("epoch-diagnostic.elf", elfFixture())
+            lateinit var owner: WorkflowAttemptStore
+            val emitted = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val received = CountDownLatch(1)
+            val secret = "PRIVATE_DIAGNOSTIC_CANARY"
+            WebJobService(store, JobAnalyzer { _, _ -> error("Unexpected execution") }, inertReconstructor,
+                attemptStoreFactory = { path -> WorkflowAttemptStore.open(path).also { owner = it } },
+                listingRefusalDiagnosticOutput = { line ->
+                    if (throwingSink) error(secret)
+                    emitted += line
+                    received.countDown()
+                }).use { service ->
+                service.initializeExistingStorage()
+                var changed = false
+                service.listingReadObserver = { relative ->
+                    if (!changed && relative.startsWith("${job.id}/")) {
+                        changed = true
+                        val version = (owner.inspect(job.id) as decompengine.jobs.WorkflowJobInspection.Available).snapshot.version
+                        owner.create(job.id, version, decompengine.jobs.NewWorkflowAttempt(
+                            decompengine.jobs.WorkflowKind.EXPLORE,
+                            decompengine.jobs.WorkflowExecutionLimits(60000u, 15000u, 1048576u, 16u)))
+                    }
+                }
+                val rows = service.dashboardRows()
+                assertTrue(rows.jobs.isEmpty())
+                assertEquals(listOf("JOB_RECORD_UNAVAILABLE"), rows.unavailable.map { it.code })
+                if (!throwingSink) {
+                    assertTrue(received.await(5, TimeUnit.SECONDS), "Workflow epoch refusal diagnostic was not delivered")
+                    assertEquals(listOf("web-listing-refusal boundary=workflow_epoch"), emitted)
+                    assertTrue(emitted.single().length <= 160)
+                    assertFalse(emitted.single().contains(secret))
+                    assertFalse(emitted.single().contains(job.id))
+                }
+            }
+        }
+    }
+
+    @Test fun `record inspection refusal attributes only the finite organization stage`() = withStore { store, root ->
+        val job = store.createFromUpload("organization-diagnostic.elf", elfFixture())
+        val emitted = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val received = CountDownLatch(1)
+        Files.writeString(root.resolve(job.id).resolve(decompengine.jobs.JobOrganization.FILE_NAME),
+            "{\"privateCanary\":\"/private/path\"}")
+        WebJobService(store, JobAnalyzer { _, _ -> error("Unexpected execution") }, inertReconstructor,
+            listingRefusalDiagnosticOutput = { line -> emitted += line; received.countDown() }).use { service ->
+            service.initializeExistingStorage()
+            val result = service.dashboardRows()
+            assertTrue(result.jobs.isEmpty())
+            assertEquals(listOf("JOB_RECORD_UNAVAILABLE"), result.unavailable.map { it.code })
+            assertTrue(received.await(5, TimeUnit.SECONDS), "record refusal diagnostic was not delivered")
+            assertEquals(listOf("web-listing-refusal boundary=organization"), emitted)
+            assertFalse(emitted.single().contains("privateCanary"))
+            assertFalse(emitted.single().contains("/private/path"))
+            assertFalse(emitted.single().contains(job.id))
+        }
+    }
+
+    @Test fun `successful recent retention no-op emits no listing refusal diagnostic`() = withStore { store, _ ->
+        val job = store.createFromUpload("recent-retention.elf", elfFixture())
+        lateinit var owner: WorkflowAttemptStore
+        val lines = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val barrier = CountDownLatch(1)
+        WebJobService(store, JobAnalyzer { _, _ -> error("Unexpected execution") }, inertReconstructor,
+            attemptStoreFactory = { path -> WorkflowAttemptStore.open(path).also { owner = it } },
+            listingRefusalDiagnosticOutput = { lines += it }).use { service ->
+            service.initializeExistingStorage()
+            val queued = owner.create(job.id, (owner.inspect(job.id) as decompengine.jobs.WorkflowJobInspection.Available).snapshot.version,
+                decompengine.jobs.NewWorkflowAttempt(decompengine.jobs.WorkflowKind.EXPLORE,
+                    decompengine.jobs.WorkflowExecutionLimits(60000u, 15000u, 1048576u, 16u))).attempt
+            val running = owner.transition(job.id, queued.runId, queued.version, decompengine.jobs.WorkflowTransition.Start).attempt
+            val terminal = owner.transition(job.id, running.runId, running.version,
+                decompengine.jobs.WorkflowTransition.Finish(decompengine.jobs.WorkflowRunState.COMPLETED,
+                    decompengine.jobs.WorkflowTerminalReason.NO_CHANGES)).attempt
+            assertEquals(decompengine.jobs.ProgressRetentionResult.RETAINED,
+                service.expireProgressJournal(job.id, terminal.runId, protectedFromRetention = false))
+            assertEquals(listOf(job.id), service.dashboardRows().jobs.map { it.id })
+            // A fixed event on the same FIFO executor drains any earlier work before asserting absence.
+            recordWebListingRefusal(WebListingRefusalBoundary.SERVICE_EPOCH) { line -> lines += line; barrier.countDown() }
+            assertTrue(barrier.await(5, TimeUnit.SECONDS), "diagnostic queue barrier was not delivered")
+            assertEquals(listOf("web-listing-refusal boundary=service_epoch"), lines)
+        }
+    }
+
+    @Test fun `listings refuse recovered legacy rows crossed by admission even when the task has already finished`() {
+        for (api in listOf(false, true)) for (completeBeforeResume in listOf(false, true)) withStore { store, _ ->
+            val job = store.createFromUpload("recovered.elf", elfFixture())
+            store.updateStatus(job.id, "analyzing", "Historical legacy work")
+            val tasks = ConcurrentLinkedQueue<Runnable>()
+            WebJobService(store, JobAnalyzer { _, _ -> }, inertReconstructor, Executor { tasks.add(it) }).use { service ->
+                service.initializeExistingStorage()
+                assertTrue(service.presentation(job.id).legacyInterrupted)
+                val physicalReads = AtomicInteger()
+                service.listingReadObserver = { relative -> if (relative.startsWith("${job.id}/")) physicalReads.incrementAndGet() }
+                service.dashboardRows()
+                val finalRead = physicalReads.get()
+                assertTrue(finalRead >= 2, "Expected workflow and presentation reads")
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                physicalReads.set(0)
+                service.listingReadObserver = { relative ->
+                    if (relative.startsWith("${job.id}/") && physicalReads.incrementAndGet() == finalRead) {
+                        entered.countDown()
+                        check(release.await(20, TimeUnit.SECONDS))
+                    }
+                }
+                val callers = Executors.newFixedThreadPool(2)
+                try {
+                    val pending = callers.submit<Unit> {
+                        if (api) {
+                            assertEquals("JOB_RECORD_UNAVAILABLE", assertFailsWith<WebJobServiceException> {
+                                service.collectionRecords().toList()
+                            }.code)
+                        } else {
+                            val rows = service.dashboardRows()
+                            assertTrue(rows.jobs.isEmpty(), "A crossed row must not be presented as failed or interrupted")
+                            assertEquals(listOf(job.id), rows.unavailable.map { it.jobId })
+                            assertEquals(listOf("JOB_RECORD_UNAVAILABLE"), rows.unavailable.map { it.code })
+                        }
+                    }
+                    assertTrue(entered.await(5, TimeUnit.SECONDS), "Listing did not reach its final presentation read")
+                    assertIs<WebWorkflowAdmission.Started>(callers.submit<WebWorkflowAdmission> {
+                        service.start(job.id, WebWorkflow.EXPLORE)
+                    }.get(5, TimeUnit.SECONDS))
+                    if (completeBeforeResume) tasks.remove().run()
+                    assertFalse(pending.isDone)
+                    release.countDown()
+                    pending.get(5, TimeUnit.SECONDS)
+                    // Refusal is per observation, not a latched service failure. A fresh listing
+                    // sees the live queued task (or its completion), never a recovered interruption.
+                    service.listingReadObserver = {}
+                    assertEquals(listOf(if (completeBeforeResume) "complete" else "queued"),
+                        service.dashboardRows().jobs.map { it.status })
+                    assertEquals(listOf(if (completeBeforeResume) "completed" else "queued"),
+                        service.collectionRecords().map { it.getValue("status").toString().trim('"') }.toList())
+                    assertFalse(service.presentation(job.id).legacyInterrupted)
+                } finally {
+                    release.countDown()
+                    service.listingReadObserver = {}
+                    callers.shutdownNow()
+                    assertTrue(callers.awaitTermination(5, TimeUnit.SECONDS))
+                }
+            }
         }
     }
 
@@ -991,6 +1733,44 @@ class WebJobServiceTest {
                 assertTrue(callers.awaitTermination(10, TimeUnit.SECONDS))
             }
         }
+    }
+
+    @Test fun `upload admission refuses the job beyond library capacity but replays an admitted key`() = withStore { store, root ->
+        val service = WebJobService(store, JobAnalyzer { _, _ -> }, inertReconstructor)
+        val type = "multipart/form-data; boundary=capacity_fixture"
+        fun body(name: String = "fixture.elf") = ("--capacity_fixture\r\nContent-Disposition: form-data; name=\"binary\"; filename=\"$name\"\r\n\r\n").toByteArray() +
+            elfFixture() + "\r\n--capacity_fixture--\r\n".toByteArray()
+        fun jobEntries() = Files.list(root).use { entries -> entries.filter { it.fileName.toString().matches(Regex("[0-9a-f]{32}")) }.count() }
+        try {
+            service.initializeExistingStorage()
+            val limit = WebJobLibraryEntryLimits().maximumJobs
+            // Admission counts root identities only, so placeholder identities model a full library cheaply.
+            repeat(limit - 1) { index -> Files.createDirectory(root.resolve("%032x".format(index + 1))) }
+            assertEquals(limit - 1L, jobEntries())
+
+            val admitted = service.uploadMultipartReceipt(body().inputStream(), type, "capacity-key-admitted-0001")
+            assertFalse(admitted.replayed)
+            assertEquals(limit.toLong(), jobEntries(), "The upload reaching exactly the capacity is admitted")
+
+            val refused = assertFailsWith<WebJobServiceException> {
+                service.uploadMultipartReceipt(body("other.elf").inputStream(), type, "capacity-key-refused-00002")
+            }
+            assertEquals("JOB_LIBRARY_FULL", refused.code)
+            assertEquals(JOB_LIBRARY_FULL_MESSAGE, refused.message)
+            assertTrue(refused.message!!.contains("Delete jobs"), "The refusal names the recovery action")
+            assertEquals("JOB_LIBRARY_FULL", assertFailsWith<WebJobServiceException> { service.upload("legacy.elf", elfFixture()) }.code)
+            assertEquals("JOB_LIBRARY_FULL", assertFailsWith<WebJobServiceException> { service.uploadMultipart(body().inputStream(), type) }.code)
+            assertEquals(limit.toLong(), jobEntries(), "Capacity plus one never publishes a job")
+            assertFalse(Files.list(root).use { it.anyMatch { path -> path.fileName.toString().startsWith(".upload-") } })
+            assertEquals("JOB_LIBRARY_FULL", publicWebDiagnosticCode("JOB_LIBRARY_FULL"))
+            assertEquals(JOB_LIBRARY_FULL_MESSAGE, publicWebDiagnosticMessage("JOB_LIBRARY_FULL"))
+            assertEquals("JOB_LIBRARY_FULL", publicWebFailureCode("JOB_LIBRARY_FULL"))
+
+            val replay = service.uploadMultipartReceipt(body().inputStream(), type, "capacity-key-admitted-0001")
+            assertTrue(replay.replayed, "An idempotent retry of an admitted upload replays at capacity")
+            assertEquals(admitted.job.id, replay.job.id)
+            assertEquals(limit.toLong(), jobEntries())
+        } finally { service.close() }
     }
 
     private fun await(condition: () -> Boolean) {
