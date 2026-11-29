@@ -19,6 +19,7 @@ import { useIdentityDigests } from './activityCorrelation';
 import { activityCategoryLocation, activityCategorySearch, activityWindowLocation, activityWindowSearch,
   type ActivityNavigation } from './activityNavigation';
 import { AddressTooLong } from '../shared/addressLength';
+import { useTraversalFocus } from '../shared/traversalFocus';
 import { appPath, runViewPath } from '../app/paths';
 import { isDeletedJob } from '../shared/retainMetadata';
 import { jobCopy } from '../copy/job';
@@ -27,12 +28,23 @@ const capacity = 200;
 type ActivityPosition = { initialized: boolean; cursor: string | null; rows: WebEvent[]; last: WebEvent | null };
 type ActivityDisplay = { position: ActivityPosition; receipt: ActivityReceiptTime };
 
-/** Retained journal observations are display evidence, never acceptance receipts. */
-export function Activity({ jobId, runId, basePath, navigation, onDeleted }: {
+type ActivityProps = {
   jobId: string; runId: string; basePath: string; navigation?: ActivityNavigation;
   /** A confirmed RESOURCE_GONE tombstone (never an ordinary EVENT_GAP) ends the whole routed attempt. */
   onDeleted?: (failure: unknown) => void;
-}) {
+};
+
+/** Retained journal observations are display evidence, never acceptance receipts. */
+export function Activity(props: ActivityProps) {
+  // Back or Forward between a saved window and live activity swaps the whole panel; this root survives the swap, so
+  // focus removed with one panel lands on the first available control of the panel restored (#495).
+  const root = useRef<HTMLDivElement>(null);
+  useTraversalFocus(root, props.navigation?.search ?? '',
+    () => root.current?.querySelector<HTMLElement>('button:not(:disabled), a[href]'));
+  return <div ref={root}><ActivityPanel {...props} /></div>;
+}
+
+function ActivityPanel({ jobId, runId, basePath, navigation, onDeleted }: ActivityProps) {
   let window: ReturnType<typeof activityWindowLocation>;
   try { window = activityWindowLocation(navigation?.search ?? ''); }
   catch (failure: unknown) {
@@ -74,15 +86,17 @@ function LiveActivity({ jobId, runId, basePath, windowLinks, onDeleted }: { jobI
   // A category that would make the address too long is refused in place; the filter and address stay as they were.
   const [overflow, setOverflow] = useState<string | null>(null);
   const group = savedCategory ? savedCategory.group : localGroup;
-  const setGroup = (next: 'all' | ActivityGroup) => {
-    if (!routedAddress) { setLocalGroup(next); return; }
+  /** Applies the category, or refuses it in place and returns false so the control shows the applied one again. */
+  const setGroup = (next: 'all' | ActivityGroup): boolean => {
+    if (!routedAddress) { setLocalGroup(next); return true; }
     // A late change from a view the user already left must not rewrite another address.
-    if (window.location.pathname !== routedAddress.pathname) return;
+    if (window.location.pathname !== routedAddress.pathname) return false;
     let search: string;
     try { search = activityCategorySearch(window.location.search, next); }
-    catch { setOverflow(window.location.search); return; }
+    catch { setOverflow(window.location.search); return false; }
     setOverflow(null);
     if (search !== window.location.search) route.route(`${routedAddress.pathname}${search}`, true);
+    return true;
   };
   const [taskDigest, setTaskDigest] = useState('');
   const [reset, setReset] = useState(0);
@@ -256,7 +270,11 @@ function LiveActivity({ jobId, runId, basePath, windowLinks, onDeleted }: { jobI
       {savedCategory?.invalid && <p role="alert">{copy.savedCategoryInvalid}</p>}
       {savedCategory?.tooLong && <p role="alert">{copy.savedCategoryTooLong}</p>}
       {overflow !== null && overflow === routedAddress?.search && <p role="alert">{copy.categoryAddressTooLong}</p>}
-      <label>{copy.observationCategory}<select value={group} onChange={event => setGroup(event.currentTarget.value as 'all' | ActivityGroup)}>
+      <label>{copy.observationCategory}<select value={group} onChange={event => {
+        // A refused change leaves no state change to re-render, so the control is reset to the applied category here.
+        const control = event.currentTarget;
+        if (!setGroup(control.value as 'all' | ActivityGroup)) control.value = group;
+      }}>
           <option value="all">{copy.allObservations}</option><option value="stages">{copy.stages}</option>
           <option value="messages">{copy.messageMetadata}</option><option value="plans">{copy.planMetadata}</option>
           <option value="usage">{copy.usageAndAgentOutcomes}</option><option value="tools">{copy.toolsAndChanges}</option><option value="other">{copy.otherObservations}</option>

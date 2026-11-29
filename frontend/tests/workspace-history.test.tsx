@@ -222,6 +222,10 @@ it.each(['overview', 'activity'] as const)('refuses a %s category that would mak
     expect(location.search).toBe(crowded);
     expect(history.length).toBe(entries);
     await waitFor(() => expect(category().value).toBe('all'));
+    // A second refused change leaves no state change to re-render; the control still shows the applied category.
+    fireEvent.change(category(), { target: { value: 'other' } });
+    expect(category().value).toBe('all');
+    expect(location.search).toBe(crowded);
     // The live panel stays: no saved-window error replaces it.
     expect(screen.getByRole('button', { name: 'Follow activity' })).toBeTruthy();
     expect(screen.queryByText(/saved activity window is invalid/u)).toBeNull();
@@ -247,6 +251,25 @@ it('treats an over-long Activity address without its keys as absent and explains
     expect(await screen.findByText(/so the activity window saved in it is not read/u)).toBeTruthy();
     expect(screen.queryByText(/saved activity window is invalid/u)).toBeNull();
     expect(transport.get.mock.calls.every(([kind]) => kind === 'run')).toBe(true);
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it('moves focus across Back and Forward between a saved Activity window and live activity', async () => {
+  const auth = await session();
+  const saved = `${at('activity')}?after=cursor_a&through=cursor_b`;
+  history.replaceState(null, '', saved);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const live = await screen.findByRole('link', { name: 'Open live activity explicitly' });
+    fireEvent.click(live);
+    await waitFor(() => expect(`${location.pathname}${location.search}`).toBe(at('activity')));
+    const follow = await screen.findByRole('button', { name: 'Follow activity' });
+    follow.focus();
+    // Back swaps live activity for the saved window: focus lands on that panel's first available control.
+    await traverse('back', saved);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('link', { name: 'Open live activity explicitly' })));
+    await traverse('forward', at('activity'));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Follow activity' })));
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 

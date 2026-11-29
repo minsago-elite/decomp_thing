@@ -165,9 +165,8 @@ function CaseReader({ artifact, jobId, runId, basePath, producerSchemaVersion = 
    * Filtering and paging push history. Inspecting another case on the same page and filter replaces the entry, so a
    * run of inspections takes one Back. A mismatched saved selection is replaced instead of kept as a Back destination.
    */
-  const choose = (next: Omit<ExplorationCaseLocation, 'artifactSha256'>, inspect = false) => {
+  const choose = (next: Omit<ExplorationCaseLocation, 'artifactSha256'>, inspect = false) =>
     selection.select({ cases: { artifactSha256: artifact.sha256, ...next } }, { replace: view.mismatch || inspect });
-  };
   const heading = useRef<HTMLHeadingElement>(null);
   // A page control disabled by its own page change (Next on the last page) hands focus to the case-list heading.
   const pagedFrom = useRef<HTMLButtonElement | null>(null);
@@ -240,8 +239,10 @@ function CaseReader({ artifact, jobId, runId, basePath, producerSchemaVersion = 
         : message(copy.observationCount, { count: data.observationCount, total: data.cases.length })}</p>
       {view.mismatch && <p role="alert">{copy.mismatchedSaved}</p>}
       <label>{copy.filter} <select ref={sourceControl} value={view.sourceIndex === null ? '' : String(view.sourceIndex)} onChange={event => {
-        const value = event.currentTarget.value, index = Number(value);
-        choose({ source: value === '' || data.sources[index] === undefined ? null : index, page: 1, selected: null });
+        const control = event.currentTarget, value = control.value, index = Number(value);
+        // A refused filter leaves no state change to re-render, so the control shows the applied source again here.
+        if (!choose({ source: value === '' || data.sources[index] === undefined ? null : index, page: 1, selected: null }))
+          control.value = view.sourceIndex === null ? '' : String(view.sourceIndex);
       }}>
         <option value="">{copy.allSources}</option>
         {data.sources.map((value, index) => <option key={value} value={String(index)}>{textPreview(value).text}</option>)}

@@ -78,8 +78,11 @@ export type ExplorationSelection = {
   search: string;
   /** Increments on every explicit read, so Refresh reads again even when the address already holds its selection. */
   refresh: number;
-  /** Selecting pushes history; `replace` keeps the current entry. Only `reread` (Read or Refresh) repeats a read. */
-  select: (next: ExplorationLocation, options?: { replace?: boolean; reread?: boolean }) => void;
+  /**
+   * Selecting pushes history; `replace` keeps the current entry. Only `reread` (Read or Refresh) repeats a read.
+   * Returns false when the selection was refused, so a control can show the applied selection again.
+   */
+  select: (next: ExplorationLocation, options?: { replace?: boolean; reread?: boolean }) => boolean;
 };
 
 /**
@@ -94,6 +97,7 @@ export function useExplorationSelection(): ExplorationSelection {
   if (!route.url) {
     return { routed: false, saved: local, invalid: false, tooLong: false, savedTooLong: false, search: '', refresh, select: (next, options = {}) => {
       setLocal(next); if (options.reread) setRefresh(value => value + 1);
+      return true;
     } };
   }
   const address = new URL(route.url, window.location.origin);
@@ -102,20 +106,21 @@ export function useExplorationSelection(): ExplorationSelection {
   catch (failure: unknown) { if (failure instanceof AddressTooLong) savedTooLong = true; else invalid = true; }
   return { routed: true, saved, invalid, tooLong: overflow === address.search, savedTooLong, search: address.search, refresh, select: (next, options = {}) => {
     // A late activation from a view the user already left must not rewrite another address.
-    if (window.location.pathname !== address.pathname) return;
+    if (window.location.pathname !== address.pathname) return false;
     const current = window.location.search;
     let present: ExplorationLocation = null, broken = false;
     try { present = explorationLocation(current); } catch { broken = true; }
     // Compare the parsed selection, not the raw query, whose key order other owners may change.
     if (!broken && sameLocation(present, next)) {
-      setOverflow(null); if (options.reread) setRefresh(value => value + 1); return;
+      setOverflow(null); if (options.reread) setRefresh(value => value + 1); return true;
     }
     let search: string;
     // Other attempt query state can leave no room for these keys; explain it rather than drop that state.
-    try { search = explorationRouteSearch(current, next); } catch { setOverflow(current); return; }
+    try { search = explorationRouteSearch(current, next); } catch { setOverflow(current); return false; }
     setOverflow(null);
     if (options.reread) setRefresh(value => value + 1);
     // An invalid saved selection is replaced rather than kept as a Back destination.
     route.route(`${address.pathname}${search}`, options.replace === true || broken);
+    return true;
   } };
 }
