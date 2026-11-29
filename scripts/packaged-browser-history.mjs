@@ -301,7 +301,7 @@ async function qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, bro
   await activate(button('Follow activity'));
   await ready(tab, `!!(${link('Open this paused activity window')})`, 'a bounded activity page with its saved-window link');
   await activate(link('Open this paused activity window'));
-  await ready(tab, `location.pathname === ${JSON.stringify(activity)} && /^\?after=[A-Za-z0-9_-]+&through=[A-Za-z0-9_-]+$/.test(location.search)
+  await ready(tab, `location.pathname === ${JSON.stringify(activity)} && /^\\?after=[A-Za-z0-9_-]+&through=[A-Za-z0-9_-]+$/.test(location.search)
     && !!(${link('Open live activity explicitly')})`, 'keyboard-opened saved activity window');
   const window = await evaluate(tab, 'location.search');
   await activate(link('Open live activity explicitly'));
