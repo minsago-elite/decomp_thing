@@ -10,7 +10,7 @@ const href = 'http://127.0.0.1:1/nested/api/v1/patch';
 const page = 'http://127.0.0.1:1/nested/jobs/j/compare';
 
 /** Simulated browser: `onClick` decides what the pointer click does. */
-function browser(onClick) {
+function browser(onClick, target = { hit: true, x: 5, y: 5 }) {
   const listeners = new Map(); const calls = [];
   const state = { url: page, history: 3, dir: null };
   const emit = (method, event) => (listeners.get(method) ?? []).forEach((listener) => listener(event));
@@ -29,7 +29,7 @@ function browser(onClick) {
     },
   };
   const evaluate = async (_tab, expression) => expression.includes('scrollIntoView')
-    ? { count: 1, href, focused: true, x: 5, y: 5, url: page, history: 3 } : { url: state.url, history: state.history };
+    ? { count: 1, href, focused: true, ...target, url: page, history: 3 } : { url: state.url, history: state.history };
   const waitFor = async (check, label) => { for (let i = 0; i < 20; i++) { const v = await check(); if (v) return v; await new Promise((r) => setTimeout(r, 5)); } throw new Error(`Timed out waiting for ${label}`); };
   return { cdp, evaluate, waitFor, calls, listeners, state, tab: { sessionId: 's', targetId: 'target' } };
 }
@@ -90,4 +90,12 @@ test('Enter on the focused link completes a native download', async () => {
 test('a completed download with a different suggested filename fails qualification', async () => {
   const { result } = await run(download(expected, { suggestedFilename: 'wrong.patch' }), 'filename');
   await assert.rejects(result, /suggested download filename/);
+});
+test('a link with no point that receives the pointer fails before any click', async () => {
+  await fs.mkdir(root, { recursive: true });
+  // A wrapped link whose line boxes are all covered: the driver must not click the centre of their union instead.
+  const b = browser(download(expected), { hit: false, x: null, y: null });
+  await assert.rejects(nativeDownloadByClick({ ...b, directory: join(root, 'covered'), text: 'Download', expected, expectedFilename: 'x.patch' }),
+    /No visible point of Download receives the pointer/);
+  assert.ok(!b.calls.some(([method]) => method === 'Input.dispatchMouseEvent' || method === 'Browser.setDownloadBehavior'));
 });
