@@ -51,6 +51,8 @@ class VerifiedWebCheckpoint(bytes: ByteArray, val restores: WorkflowResumeRestor
 }
 
 interface DurableWebWorkflowContinuation {
+    /** The continuation exclusively installs the successor directory after its private writers stop. */
+    val publishesReportsDirectory: Boolean get() = false
     /** Read only the workflow's fixed, bounded checkpoint files and return a detached capture. */
     fun capture(request: DurableWebWorkflowCheckpointRequest): VerifiedWebCheckpoint?
     /**

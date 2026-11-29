@@ -1930,6 +1930,10 @@ class WebJobService(
             ?: sole?.takeIf { mode == WorkflowRecoveryMode.RESUME || it.adapter.launch?.contactsAgent != true }
             ?: return refuse(if (mode == WorkflowRecoveryMode.RESUME && registrations.keys.any { it.first == predecessor.workflow })
                 "HARNESS_CHANGED" else "WORKFLOW_UNAVAILABLE")
+        val policy = if (mode == WorkflowRecoveryMode.RESUME) {
+            if (registration.adapter.continuation == null) return refuse("RESUME_UNSUPPORTED")
+            registration.adapter.checkpoints ?: return refuse("RESUME_UNSUPPORTED")
+        } else null
         // Never silently substitute another workspace: the recorded input must still be trusted evidence.
         // An option that starts from a recorded revision re-resolves that revision's retained source here.
         val inputSourceTree = if (registration.adapter.input == DurableWebWorkflowInput.RECORDED_REQUIRED) {
@@ -1941,11 +1945,9 @@ class WebJobService(
             }
             null
         }
-        val decision = if (mode == WorkflowRecoveryMode.RETRY) {
+        val decision = if (policy == null) {
             RecoveryDecision.Admissible(registration, WorkflowAttemptRecovery(WorkflowRecoveryMode.RETRY), inputSourceTree)
         } else {
-            if (registration.adapter.continuation == null) return refuse("RESUME_UNSUPPORTED")
-            val policy = registration.adapter.checkpoints ?: return refuse("RESUME_UNSUPPORTED")
             if (predecessor.harnessCapabilityId != registration.harnessCapabilityId) return refuse("HARNESS_CHANGED")
             val directory = try { store.runReportsDirectory(jobId, predecessor.runId) } catch (_: Exception) { return refuse("CHECKPOINT_MISSING") }
             val pending = PendingInspection(checkNotNull(attempts), snapshot.version, registration, policy,
@@ -2476,8 +2478,10 @@ class WebJobService(
                     started = true
                     worker = Thread.currentThread()
                     attempt = checkNotNull(attempts).transition(jobId, attempt.runId, attempt.version, WorkflowTransition.Start).attempt
-                    val reports = store.runReportsDirectory(jobId, attempt.runId, create = true,
-                        forceParents = adapter.launch?.mode == DurableWebWorkflowMode.EVIDENCE_ONLY)
+                    val publishesReports = admitted.recovery?.mode == WorkflowRecoveryMode.RESUME &&
+                        adapter.continuation?.publishesReportsDirectory == true
+                    val reports = store.runReportsDirectory(jobId, attempt.runId, create = !publishesReports,
+                        forceParents = !publishesReports && adapter.launch?.mode == DurableWebWorkflowMode.EVIDENCE_ONLY)
                     DurableWebWorkflowContext(job, attempt, reports, inputSourceTree = inputSourceTree)
                 }
                 val outcome = when {

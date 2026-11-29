@@ -486,7 +486,9 @@ that the attempt is still the latest before recording any trusted reference.
 For evidence-only reconstruction, `GET R/controls` and `POST R/recover` verify the recorded
 job, run, upload SHA-256, reconstruction profile SHA-256, and the exact length and SHA-256
 of `analysis/reports/program_model.json` (at most 1 MiB). At dispatch, the successor captures
-the verified model and rebuilds its own output without launching Ghidra. An explicit retry starts a
+the verified model and rebuilds in a private workspace without launching Ghidra. The successor’s
+reports become visible together after its writers stop. A successor records a checkpoint only after
+the verified model and its destination directories have been synchronized. An explicit retry starts a
 fresh linked attempt with the predecessor's own option and recorded (possibly
 lowered) limits; recovery never raises them. A new recovery command passes the same
 runtime-prerequisite admission as a fresh start, including the bounded sandbox check

@@ -22,6 +22,7 @@ import decompengine.jobs.WorkflowTerminalReason
 import decompengine.oracle.core.OracleJson
 import decompengine.oracle.core.StrictJsonLimits
 import decompengine.project.ArchivalModelGeneration
+import decompengine.project.publishVerifiedModel
 import decompengine.project.ProgramModelJson
 import decompengine.project.ArchivalReconstructionService
 import decompengine.project.ProgramModelAnalyzer
@@ -211,26 +212,23 @@ internal class ReconstructWorkflowAdapter(
     override val checkpoints = evidenceStrategy?.let { WebEvidenceModelCheckpoint(it.profile.sha256) }
     override val continuation = evidenceStrategy?.let { strategy ->
         object : DurableWebWorkflowContinuation {
+            override val publishesReportsDirectory = true
             override fun capture(request: DurableWebWorkflowCheckpointRequest) = checkNotNull(checkpoints).capture(request)
 
             override fun continueFrom(context: DurableWebWorkflowContext, checkpoint: VerifiedWebCheckpoint,
                 fence: DurableWebWorkflowContinuationFence): DurableWebWorkflowOutcome = fence.launch({ Unit }) {
-                val directory = context.reportsDirectory
-                if (Files.newDirectoryStream(directory).use { it.iterator().hasNext() }) {
-                    return@launch DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.REFUSED)
-                }
-                runReconstruction(context) { progress, published ->
-                    val bytes = checkpoint.bytes()
-                    val model = ProgramModelJson.readCanonical(bytes) {
-                        if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                publishEvidenceContinuation(context) { directory ->
+                    runReconstruction(context.copy(reportsDirectory = directory)) { progress, published ->
+                        val bytes = checkpoint.bytes()
+                        val model = ProgramModelJson.readCanonical(bytes, ::checkEvidenceContinuation)
+                        val path = directory.resolve(WebEvidenceModelCheckpoint.MODEL_PATH)
+                        Files.createDirectories(path.parent)
+                        publishVerifiedModel(bytes, path, directory.resolve("analysis"), ::checkEvidenceContinuation)
+                        published(WorkflowEvidenceModel(context.job.id, context.attempt.runId, model.inputSha256,
+                            checkpoint.sha256, bytes.size, strategy.profile.sha256))
+                        Files.writeString(directory.resolve("reconstruction_harness_selection.json"), renderWebReconstructionHarnessSelection(strategy))
+                        ArchivalModelGeneration(strategy.reconstructor, strategy.profile, progress = progress).reconstruct(directory) { model }
                     }
-                    val path = directory.resolve(WebEvidenceModelCheckpoint.MODEL_PATH)
-                    Files.createDirectories(path.parent)
-                    Files.write(path, bytes, StandardOpenOption.CREATE_NEW)
-                    published(WorkflowEvidenceModel(context.job.id, context.attempt.runId, model.inputSha256,
-                        checkpoint.sha256, bytes.size, strategy.profile.sha256))
-                    Files.writeString(directory.resolve("reconstruction_harness_selection.json"), renderWebReconstructionHarnessSelection(strategy))
-                    ArchivalModelGeneration(strategy.reconstructor, strategy.profile, progress = progress).reconstruct(directory) { model }
                 }
             }
         }
