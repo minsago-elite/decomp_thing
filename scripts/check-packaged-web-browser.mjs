@@ -1292,18 +1292,62 @@ try {
     if (unnotified) {
       assert.equal(await evaluate(unnotified, `document.querySelector('section[aria-label="Progress retention"]') !== null`), true,
         'The test tab unexpectedly received a peer invalidation');
-      await cdp.call('Page.bringToFront', {}, unnotified.sessionId);
-      await ready(unnotified, `[...document.querySelectorAll('button')].some(button => button.textContent === 'Read progress pin' && !button.disabled)`, 'unnotified tab foreground controls');
+      const pinUrl = browserOrigin + `/nested/api/v1/jobs/${historyFixture.jobId}/runs/run_fixture_3/progress-pin`;
+      const pinState = `(() => {
+        const section = document.querySelector('section[aria-label="Progress retention"]');
+        const button = section?.querySelector('button');
+        const text = document.body.innerText;
+        return {
+          visible: document.visibilityState === 'visible', focused: document.hasFocus(),
+          connected: !!document.querySelector('.session-notice.is-connected'),
+          signInRequired: text.includes('To access private work, open the sign-in link'),
+          attemptLocked: text.includes('Connect a local session to view this attempt.'),
+          pinControl: button ? (button.disabled ? 'disabled' : 'enabled') : 'absent',
+          activityPresent: !!document.querySelector('ol[aria-label="Activity observations"]'),
+        };
+      })()`;
+      const trace = report.pinRejection = { background: await evaluate(unnotified, pinState),
+        status: null, networkError: null, completed: false };
+      let pinRequestId;
+      const listen = (event, listener) => cdp.on('Network.' + event, listener, unnotified.sessionId);
+      const listeners = [
+        listen('requestWillBeSent', ({ requestId, request }) => {
+          if (!pinRequestId && request.method === 'GET' && request.url === pinUrl) pinRequestId = requestId;
+        }),
+        listen('responseReceived', ({ requestId, response }) => {
+          if (requestId === pinRequestId) trace.status = response.status;
+        }),
+        listen('loadingFailed', ({ requestId, canceled, errorText }) => {
+          if (requestId === pinRequestId) trace.networkError = canceled ? 'canceled'
+            : errorText === 'net::ERR_ABORTED' ? 'aborted' : 'other';
+        }),
+        listen('loadingFinished', ({ requestId }) => {
+          if (requestId === pinRequestId) trace.completed = true;
+        }),
+      ];
       const before = unnotified.requests.length;
-      await evaluate(unnotified, `[...document.querySelectorAll('button')].find(button => button.textContent === 'Read progress pin').click()`);
-      await ready(unnotified, `document.body.innerText.includes('To access private work, open the sign-in link') && document.body.innerText.includes('Connect a local session to view this attempt.')`, 'server rejection clears shared attempt state');
+      try {
+        await cdp.call('Page.bringToFront', {}, unnotified.sessionId);
+        trace.beforeClick = await ready(unnotified, `(() => {
+          const button = [...document.querySelectorAll('button')].find(button => button.textContent === 'Read progress pin');
+          if (!button || button.disabled) return false;
+          const state = ${pinState};
+          button.click();
+          return state;
+        })()`, 'unnotified tab foreground controls');
+        await ready(unnotified, `document.body.innerText.includes('To access private work, open the sign-in link') && document.body.innerText.includes('Connect a local session to view this attempt.')`, 'server rejection clears shared attempt state');
+      } finally {
+        trace.after = await evaluate(unnotified, pinState).catch(() => null);
+        trace.requestObserved = pinRequestId !== undefined;
+        for (const remove of listeners) remove();
+      }
       assert.equal(await evaluate(unnotified, `document.querySelector('section[aria-label="Progress retention"]') === null && document.querySelector('ol[aria-label="Activity observations"]') === null`), true);
       await delay(3000);
       const requests = unnotified.requests.slice(before);
       assert.equal(requests.length, 1, 'Session rejection must not trigger automatic probes or retries');
       assert.equal(requests[0].method, 'GET');
-      assert.equal(requests[0].url, browserOrigin + `/nested/api/v1/jobs/${historyFixture.jobId}/runs/run_fixture_3/progress-pin`);
-      assert.ok(unnotified.responses.some(response => response.url === requests[0].url && response.status === 401), 'Expected an actual server HTTP 401');
+      assert.equal(requests[0].url, pinUrl);
+      assert.ok(trace.status === 401 && pinRequestId === requests[0].requestId, 'Expected an actual server HTTP 401');
       assert.ok(unnotified.requests.every(request => ['GET', 'HEAD'].includes(request.method)));
       assert.equal(await evaluate(unnotified, 'localStorage.length + sessionStorage.length'), 0);
       assert.deepEqual(unnotified.exceptions, []);
