@@ -19,10 +19,10 @@ internal class GccReleasePhasePolicy(workflow: String, declaration: JsonObject, 
             tool["invokedAs"]?.let { add(it.jsonPrimitive.content) }
         }
     }
-    private data class Mode(val exitCode: JsonElement, val indentedLines: List<IndentedLine>)
-    private sealed interface IndentedLine
-    private data class Command(val argv: List<String>, val piped: Boolean) : IndentedLine
-    private data class Diagnostic(val heading: String?, val text: String) : IndentedLine
+    private data class Mode(val exitCode: JsonElement, val lines: List<TranscriptLine>)
+    private sealed interface TranscriptLine
+    private data class Command(val argv: List<String>, val piped: Boolean) : TranscriptLine
+    private data class Diagnostic(val text: String) : TranscriptLine
     private val cases: Map<String, Map<String, Mode>>
 
     init {
@@ -62,7 +62,7 @@ internal class GccReleasePhasePolicy(workflow: String, declaration: JsonObject, 
         for ((mode, expected) in modes) {
             val result = raw.getValue(mode).jsonObject
             require(result.keys == setOf("exitCode", "stderr") && result["exitCode"] == expected.exitCode)
-            verifyTranscript(rawStream(result.getValue("stderr").jsonObject), expected.indentedLines)
+            verifyTranscript(rawStream(result.getValue("stderr").jsonObject), expected.lines)
         }
         return buildJsonObject {
             put("exitCode", raw.getValue("exitCode"))
@@ -119,13 +119,11 @@ internal class GccReleasePhasePolicy(workflow: String, declaration: JsonObject, 
 
     // Only the authenticated reference can designate an indented line as diagnostic text.
     // Reconcile its command slots with the independently pinned #712 argument vectors.
-    private fun referenceLines(text: String, commands: List<Command>, verbose: Boolean): List<IndentedLine> {
-        var heading: String? = null
+    private fun referenceLines(text: String, commands: List<Command>, verbose: Boolean): List<TranscriptLine> {
         val lines = buildList {
-            for (line in text.lineSequence()) {
-                if (line.isBlank()) continue
-                if (!indented(line)) {
-                    heading = line
+            for (line in text.split('\n')) {
+                if (!indented(line) || line.isBlank()) {
+                    add(Diagnostic(line))
                     continue
                 }
                 val command = try {
@@ -135,10 +133,9 @@ internal class GccReleasePhasePolicy(workflow: String, declaration: JsonObject, 
                 }
                 if (command != null && command.argv.firstOrNull() in tools) {
                     add(command)
-                    heading = null
                 } else {
                     require(verbose)
-                    add(Diagnostic(heading, line))
+                    add(Diagnostic(line))
                 }
             }
         }
@@ -146,24 +143,15 @@ internal class GccReleasePhasePolicy(workflow: String, declaration: JsonObject, 
         return lines
     }
 
-    private fun verifyTranscript(text: String, lines: List<IndentedLine>) {
+    private fun verifyTranscript(text: String, lines: List<TranscriptLine>) {
         val names = StreamNames()
         val pending = lines.iterator()
-        var heading: String? = null
-        for (line in text.lineSequence()) {
-            if (line.isBlank()) continue
-            if (!indented(line)) {
-                // Non-command output can be the first occurrence of a real temporary in this stream.
-                heading = names.text(line)
-                continue
-            }
-            require(pending.hasNext()) { "unexpected indented transcript line" }
+        for (line in text.split('\n')) {
+            require(pending.hasNext()) { "unexpected transcript line" }
             when (val expected = pending.next()) {
-                is Diagnostic -> require(heading == expected.heading && names.text(line) == expected.text) {
-                    "unexpected verbose diagnostic or command"
-                }
+                is Diagnostic -> require(names.text(line) == expected.text) { "unexpected transcript text" }
                 is Command -> {
-                    heading = null
+                    require(indented(line)) { "missing phase command indentation" }
                     val parsed = command(line)
                     require(parsed.piped == expected.piped && parsed.argv.map(names::argument) == expected.argv) {
                         "phase invocation differs from the declared command"

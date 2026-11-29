@@ -352,6 +352,20 @@ class GccDriverReleaseEvidenceV1Test {
     }
 
     @Test
+    fun extraUnindentedCommandsAndDiagnosticsFailEveryOrchestrationCase() {
+        for (id in phaseCaptures.keys) {
+            val key = checked.expectedCases.keys.single { it.endsWith("/$id") }
+            val raw = driverObservation(key, checked.expectedCases.getValue(key))
+            for (mode in listOf("plan", "executedPhases")) {
+                for (line in listOf("/usr/bin/as --extra", "fatal error: unexpected diagnostic")) {
+                    val extra = withTranscript(raw, mode) { it.trimEnd('\n') + "\n$line\n" }
+                    assertFailsWith<IllegalArgumentException>("$key $mode $line") { checked.candidateObservation(key, extra) }
+                }
+            }
+        }
+    }
+
+    @Test
     fun onlyPinnedTemporaryNamesNormalizeInAuthenticatedRawDriverDiagnostics() {
         setupEvidence()
         val cases = qualifyWorkflows()

@@ -100,11 +100,10 @@ and raw stderr of `-v`. The verifier extracts command lines and compares each
 ordered argv and pipeline connection to the corresponding planned or verbose
 invocation in the pinned #712 declarations. This includes the declared
 verbosity arguments and the observed phase prefix for each failing case.
-The verifier reads the sequence of indented command and diagnostic lines from
-the bound reference and reconciles its command positions with #712. Candidate
-commands must parse at those positions. Indented include directories, source
-excerpts, and compiler banners must match their recorded text, preceding
-heading, and position among indented lines.
+The verifier compares every transcript line in order against the bound
+reference. At command positions it checks indentation and decodes the argv
+declared by #712. All other lines, including headings, diagnostics, and
+blank lines, must match the reference after temporary-name normalization.
 An extra command or an ill-quoted command fails the mode.
 
 For these 14 cases each candidate stream contains the raw `base64`, `bytes`
