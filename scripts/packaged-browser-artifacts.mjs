@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
+import { promises as fs } from 'node:fs';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { publishReport } from './packaged-browser-restart.mjs';
 
 const token = /^[A-Za-z0-9_-]{32,128}$/;
 const credentialRoute = /^(?:\/nested)?\/api\/v1\/(?:session(?:\/csrf)?|bootstrap)$/;
@@ -118,6 +121,28 @@ export function createCredentialObserver(sensitiveValues, recoverCsrf) {
     },
     flush,
   };
+}
+
+/** Preserve cleanup evidence even if credentials could not be verified. */
+export async function publishCredentialFailure(root, report, flush) {
+  try {
+    await flush();
+    return null;
+  } catch {
+    const entries = await fs.readdir(root, { withFileTypes: true });
+    // Root files are evidence. Owned working directories are handled by cleanup.
+    for (const entry of entries.filter(item => !item.isDirectory())) {
+      await fs.rm(join(root, entry.name), { force: true });
+    }
+    return publishReport(root, {
+      status: 'failed', mode: report.mode, driverCommit: report.driverCommit,
+      error: 'Owned session credential observation is incomplete. Browser and server artifacts were withheld.',
+      credentialObservationFailed: true,
+      shutdownConfirmed: report.shutdownConfirmed, workCleanupConfirmed: report.workCleanupConfirmed,
+      workRetained: report.workRetained, residualProcessCount: report.residualProcesses.length,
+      artifacts: ['report.json'],
+    }, []);
+  }
 }
 
 // Artifact-only redaction. Product canary checks must continue to inspect raw observations.

@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { recordCleanupTruth } from './packaged-browser-capture.mjs';
+import { publishCredentialFailure } from './packaged-browser-artifacts.mjs';
 import { assertGracefulShutdown, bootstrapHashExpression, assertOnlyPinWrites, boundReport, findBootstrap, hasOpenEventStream, isProgressReadUrl, matchingResponse, publishAtomically, publishReport, scrubTokens, summarizeRequests, MAX_REPORT_BYTES, MAX_REPORT_PARTS, REPORT_PART_BYTES } from './packaged-browser-restart.mjs';
 
 const origin = 'http://127.0.0.1:4000';
@@ -590,7 +591,7 @@ async function runDriverFinalizer({ report, root, sensitiveValues, values = { mo
     browser: 'browser', application: 'application', vite: null, forcedKill: new Set(), profile: '/fake/profile', browserTmp: null,
     safeDiagnostic: value => scrubTokens(String(value), sensitiveValues),
     safeEvidence: value => scrubTokens(value, sensitiveValues), targets: [], trace: [], serverLog: '',
-    credentials: { flush: async () => {} }, completeProcessTail: String, safeText: String,
+    credentials: { flush: async () => {} }, publishCredentialFailure, completeProcessTail: String, safeText: String,
     writeArtifact: async () => {}, residualProcesses: async () => [],
     cdpDiagnostics: { snapshot: () => ({ calls: calls.length }) },
     removeOwnedWork: async () => { calls.push('remove work'); },

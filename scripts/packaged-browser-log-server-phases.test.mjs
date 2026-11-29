@@ -8,6 +8,7 @@ import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { recordCleanupTruth } from './packaged-browser-capture.mjs';
+import { publishCredentialFailure } from './packaged-browser-artifacts.mjs';
 import {
   createServerPhaseCollector, serverPhaseReport, UNAVAILABLE_NO_RECORD, COLLECTOR_ERROR_RESULT,
   MAX_LINE_BYTES, MAX_SCANNED_BYTES,
@@ -440,7 +441,7 @@ async function runFinalizer(body, { mode = 'logs', collector = null, rejectAppli
     browser: { name: 'browser' }, application, vite: undefined, values: { mode, 'keep-workdir': false }, forcedKill: new Set(), report,
     safeDiagnostic: (value) => String(value), process: processFake,
     safeEvidence: value => value, targets: [], trace: [], serverLog: '',
-    credentials: { flush: async () => {} }, completeProcessTail: String, safeText: String,
+    credentials: { flush: async () => {} }, publishCredentialFailure, completeProcessTail: String, safeText: String,
     writeArtifact: async name => { log.push(`artifact:${name}`); },
     residualProcesses: async () => [],
     cdpDiagnostics: { snapshot: () => { log.push('cdpDiagnostics'); return { targets: 0 }; } },

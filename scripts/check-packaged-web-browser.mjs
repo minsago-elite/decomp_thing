@@ -26,7 +26,7 @@ import { CdpProtocol, createCapture, assertCaptureLedger, recordPrimaryError, ca
 import { sessionSemanticsGate, statusRecorderSource, assertStatusObservations } from './packaged-browser-session-semantics.mjs';
 import { compareArchiveAssets, fetchArchiveAssets } from './packaged-browser-assets.mjs';
 import { qualifyWorkflow } from './packaged-browser-workflow.mjs';
-import { completeProcessTail, createArtifactSanitizer, createCredentialObserver, screenshotGuardExpression } from './packaged-browser-artifacts.mjs';
+import { completeProcessTail, createArtifactSanitizer, createCredentialObserver, publishCredentialFailure, screenshotGuardExpression } from './packaged-browser-artifacts.mjs';
 import { observeRawBrowserCanary } from './packaged-browser-canary.mjs';
 import { assertBudgets, createPeakTracker, createTransferLedger, evaluateBudgets, measureWorkflowTransfers, processResources, readBaseline } from './web-scale-budgets.mjs';
 
@@ -1804,37 +1804,41 @@ try {
     report.status = 'failed';
     process.exitCode = 1;
   }
-  await credentials.flush();
-  const browserText = entries => entries.map(entry => ({ ...entry, text: safeText(entry.text, 2000) }));
-  await writeArtifact('console.json', JSON.stringify(safeEvidence(targets.filter(target => !target.cspProbe).map((target, index) =>
-    ({ target: index, console: browserText(target.console), log: browserText(target.log), exceptions: target.exceptions }))), null, 2) + '\n');
-  await writeArtifact('server.log', safeDiagnostic(completeProcessTail(serverLog, 2097152)));
-  const safeTrace = trace.map(step => ({ ...step, label: safeText(step.label, 200) }));
-  await writeArtifact('trace.json', JSON.stringify(safeTrace, null, 2) + '\n');
-  report.artifacts = ['report.json', 'console.json', 'server.log', 'trace.json', ...(report.failureScreenshots ?? [])];
-  report.lastTraceStep = safeTrace.at(-1) ?? null;
-  if (values.mode === 'workflow' && targets.some(target => target.rawCanarySeen)) {
-    report.status = 'failed';
-    recordPrimaryError(report, 'The server secret canary escaped through a raw browser event');
+  let publication = await publishCredentialFailure(root, report, credentials.flush);
+  if (publication) {
     process.exitCode = 1;
-  }
-  if (report.error) console.error(safeDiagnostic(report.error));
-  if (values.mode === 'failure') await verifyFailureControl();
-  report.cdpLateSettlements = cdp ? cdp.lateEvidence() : { settlements: [], dropped: 0 };
-  // Scrubbed, bounded and lossless (#1882): report.json stays within 512 KiB, with any larger
-  // evidence in digest-referenced parts; a failed publication leaves a failure record and throws.
-  const { primaryText } = await publishReport(root, safeEvidence(report), sensitiveValues);
-  if (values.mode === 'failure' && failureCredentials.every(Boolean) && failureCredentials.length === 2) {
-    const retained = await fs.readdir(root, { withFileTypes: true });
-    for (const artifact of retained.filter(entry => entry.isFile())) {
-      const path = join(root, artifact.name);
-      const bytes = await fs.readFile(path);
-      if (failureCredentials.some(value => bytes.includes(value.slice(0, 15)) || bytes.includes(value.slice(-15)))) {
-        await fs.rm(path);
-        throw new Error('A retained failure artifact contained a session credential or fragment');
+  } else {
+    const browserText = entries => entries.map(entry => ({ ...entry, text: safeText(entry.text, 2000) }));
+    await writeArtifact('console.json', JSON.stringify(safeEvidence(targets.filter(target => !target.cspProbe).map((target, index) =>
+      ({ target: index, console: browserText(target.console), log: browserText(target.log), exceptions: target.exceptions }))), null, 2) + '\n');
+    await writeArtifact('server.log', safeDiagnostic(completeProcessTail(serverLog, 2097152)));
+    const safeTrace = trace.map(step => ({ ...step, label: safeText(step.label, 200) }));
+    await writeArtifact('trace.json', JSON.stringify(safeTrace, null, 2) + '\n');
+    report.artifacts = ['report.json', 'console.json', 'server.log', 'trace.json', ...(report.failureScreenshots ?? [])];
+    report.lastTraceStep = safeTrace.at(-1) ?? null;
+    if (values.mode === 'workflow' && targets.some(target => target.rawCanarySeen)) {
+      report.status = 'failed';
+      recordPrimaryError(report, 'The server secret canary escaped through a raw browser event');
+      process.exitCode = 1;
+    }
+    if (report.error) console.error(safeDiagnostic(report.error));
+    if (values.mode === 'failure') await verifyFailureControl();
+    report.cdpLateSettlements = cdp ? cdp.lateEvidence() : { settlements: [], dropped: 0 };
+    // Scrubbed, bounded and lossless (#1882): report.json stays within 512 KiB, with any larger
+    // evidence in digest-referenced parts; a failed publication leaves a failure record and throws.
+    publication = await publishReport(root, safeEvidence(report), sensitiveValues);
+    if (values.mode === 'failure' && failureCredentials.every(Boolean) && failureCredentials.length === 2) {
+      const retained = await fs.readdir(root, { withFileTypes: true });
+      for (const artifact of retained.filter(entry => entry.isFile())) {
+        const path = join(root, artifact.name);
+        const bytes = await fs.readFile(path);
+        if (failureCredentials.some(value => bytes.includes(value.slice(0, 15)) || bytes.includes(value.slice(-15)))) {
+          await fs.rm(path);
+          throw new Error('A retained failure artifact contained a session credential or fragment');
+        }
       }
     }
   }
-  console.log(primaryText.trimEnd());
+  console.log(publication.primaryText.trimEnd());
   console.log(`Shutdown ${report.shutdownConfirmed ? 'confirmed' : 'UNCONFIRMED'}. Report: ${join(root, 'report.json')}`);
 }

@@ -2,10 +2,38 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { createHash } from 'node:crypto';
-import { completeProcessTail, createArtifactSanitizer, createCredentialObserver, screenshotGuardExpression } from './packaged-browser-artifacts.mjs';
+import { promises as fs } from 'node:fs';
+import { join } from 'node:path';
+import { completeProcessTail, createArtifactSanitizer, createCredentialObserver, publishCredentialFailure, screenshotGuardExpression } from './packaged-browser-artifacts.mjs';
 import { createCanaryTracker } from './packaged-browser-canary.mjs';
 
 const canary = 'synthetic-fixture-secret-negative-control';
+
+test('incomplete credential capture publishes cleanup facts and discards earlier evidence', async t => {
+  const build = new URL('../build/', import.meta.url).pathname;
+  await fs.mkdir(build, { recursive: true });
+  const root = await fs.mkdtemp(join(build, 'credential-failure-test-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.writeFile(join(root, 'failure.png'), canary);
+  await fs.writeFile(join(root, 'console.json'), canary);
+  const origin = 'http://127.0.0.1:1234';
+  const observer = createCredentialObserver([]);
+  observer.addOrigin(origin, '/nested/');
+  observer.response('exchange', { url: origin + '/nested/api/v1/session', status: 200 }, 'POST');
+  const report = { mode: 'workflow', driverCommit: 'test-head', shutdownConfirmed: true, workCleanupConfirmed: false,
+    workRetained: true, residualProcesses: [{ detail: canary }], error: canary };
+  const { primaryText } = await publishCredentialFailure(root, report, () => observer.flush(0));
+  assert.deepEqual(await fs.readdir(root), ['report.json']);
+  assert.equal(await fs.readFile(join(root, 'report.json'), 'utf8'), primaryText);
+  assert.ok(!primaryText.includes(canary));
+  const result = JSON.parse(primaryText);
+  assert.deepEqual({ status: result.status, credentialObservationFailed: result.credentialObservationFailed,
+    shutdownConfirmed: result.shutdownConfirmed, workCleanupConfirmed: result.workCleanupConfirmed,
+    residualProcessCount: result.residualProcessCount, artifacts: result.artifacts }, {
+    status: 'failed', credentialObservationFailed: true, shutdownConfirmed: true, workCleanupConfirmed: false,
+    residualProcessCount: 1, artifacts: ['report.json'],
+  });
+});
 
 function page({ html = '<html>safe</html>', text = 'safe', fields = [], hash = '' } = {}) {
   return { location: { hash }, document: {
