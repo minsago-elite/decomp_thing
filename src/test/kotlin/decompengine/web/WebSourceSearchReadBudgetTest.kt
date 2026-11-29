@@ -77,10 +77,12 @@ class WebSourceSearchReadBudgetTest {
                         }
                     }, scan)
                 }, deadlineNanos = 60_000_000_000)
-                if (mode == "store-conflict") {
+                if (mode == "store-conflict" || mode == "replacement") {
                     val conflict = assertFailsWith<WebAccessDenied> { engine.search("owner", job.id, run, "revision_1", "q=absent") }
                     assertEquals(409, conflict.status)
                     assertEquals("SOURCE_REVISION_CHANGED", conflict.code)
+                    assertEquals(2L, authorizedWork, "a conflict stops the scan at the first admitted file")
+                    assertEquals(if (mode == "replacement") 1 else 0, completedReads)
                     evidence.readRevision(reference)
                     continue
                 }
@@ -93,8 +95,7 @@ class WebSourceSearchReadBudgetTest {
                 val valid = mode == "valid"
                 assertEquals(if (valid) 6 else 0, progress.getValue("scannedFiles").jsonPrimitive.int)
                 assertEquals(if (valid) 0 else 6, progress.getValue("unavailableFiles").jsonPrimitive.int)
-                assertEquals(if (mode == "replacement") 6 else 0, completedReads,
-                    "growth must be refused before body completion; replacement must fail after the real read")
+                assertEquals(0, completedReads, "growth must be refused before body completion")
                 evidence.readRevision(reference) // Both capture and search admissions were released.
             }
         } finally { root.toFile().deleteRecursively() }

@@ -106,6 +106,16 @@ class WebArtifactCatalogTest {
         assertTrue(items(reads.admit("session") { catalog.page("session", jobId, null, "/") }).isEmpty())
     }
 
+    @Test fun `revision publication during a catalog page conflicts even when artifact bytes remain unchanged`() {
+        val store = Store(listOf(attempt("run_a", 1, "old")), mutableMapOf(("run_a" to "source-tree.zip") to "owned".toByteArray()))
+        val catalog = WebArtifactCatalog(store)
+        store.beforeStream = { store.attempts = listOf(attempt("run_a", 1, "new")) }
+        val conflict = assertFailsWith<WebAccessDenied> { catalog.page("owner", jobId, "runId=run_a&revisionId=old", "/") }
+        assertEquals(409, conflict.status)
+        assertEquals("ARTIFACT_CHANGED", conflict.code)
+        assertEquals(1, items(catalog.page("owner", jobId, "runId=run_a&revisionId=new", "/")).size)
+    }
+
     @Test fun `run and revision filters are validated together and restrict the families`() {
         val store = Store(listOf(attempt("run_a", 1), attempt("run_b", 2, "revision_b")), mutableMapOf(
             ("run_a" to "exploration.json") to "{}".toByteArray(), ("run_b" to "exploration.json") to "{}".toByteArray(),

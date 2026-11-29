@@ -1472,7 +1472,7 @@ class WebJobService(
         } catch (_: decompengine.repair.StableRegularFileAbsentException) {
             Triple(attempt, null, false)
         } catch (failure: Exception) {
-            if (failure is InterruptedException || failure is WebJobServiceException) throw failure
+            if (failure is InterruptedException || failure is WebJobServiceException || failure is decompengine.jobs.ArtifactChangedException) throw failure
             throw WebJobServiceException("JOB_STORAGE_UNAVAILABLE",
                 "The recorded build log could not be read safely. Refresh before retrying.", failure)
         }

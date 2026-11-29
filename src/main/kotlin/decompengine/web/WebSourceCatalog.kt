@@ -132,6 +132,8 @@ internal class WebSourceCatalogEvidence(
                     readSource(reference.jobId, reference.runId, file.evidence.path, sourceSearchReadReservation(file) - 1)
                 } catch (_: ArtifactChangedException) {
                     revisionSourceChanged()
+                } catch (_: decompengine.repair.StableFileChangedException) {
+                    revisionSourceChanged()
                 } catch (failure: Exception) {
                     if (failure is WebAccessDenied || failure is java.util.concurrent.CancellationException || failure is InterruptedException) throw failure
                     null

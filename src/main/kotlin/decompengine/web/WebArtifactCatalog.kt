@@ -132,11 +132,16 @@ internal class WebArtifactCatalog(
         return Filter(fields["runId"], fields["revisionId"], limit, fields["cursor"])
     }
 
+    private fun selectedAttempts(jobId: String, runId: String?): List<WorkflowAttempt> =
+        store.attempts(jobId).filter { runId == null || runId == it.runId }
+            .sortedWith(compareBy<WorkflowAttempt> { it.createdAt }.thenBy { it.runId })
+
     fun page(owner: String, jobId: String, rawQuery: String?, basePath: String, cancellationCheck: () -> Unit = {}): JsonObject {
         val filter = parse(rawQuery)
-        val attempts = store.attempts(jobId).sortedWith(compareBy<WorkflowAttempt> { it.createdAt }.thenBy { it.runId })
-        val selected = if (filter.runId == null) attempts else listOf(attempts.singleOrNull { it.runId == filter.runId }
-            ?: throw WebAccessDenied(404, "RUN_NOT_FOUND", "The requested attempt is unavailable."))
+        val selected = selectedAttempts(jobId, filter.runId)
+        if (filter.runId != null && selected.size != 1) {
+            throw WebAccessDenied(404, "RUN_NOT_FOUND", "The requested attempt is unavailable.")
+        }
         if (filter.revisionId != null && selected.single().candidate?.revisionId != filter.revisionId) {
             throw WebAccessDenied(404, "REVISION_NOT_FOUND", "The requested revision is not registered for this attempt.")
         }
@@ -172,19 +177,14 @@ internal class WebArtifactCatalog(
                 position++
                 continue
             }
-            var size = -1L
             val digest = try {
-                store.streamAdmitted(jobId, attempt.runId, family.path, metadata, { declared ->
-                    budget.reserve(declared)
-                    size = declared
-                }, { _, _ -> }, cancellationCheck)
+                store.streamAdmitted(jobId, attempt.runId, family.path, metadata, budget::reserve, { _, _ -> }, cancellationCheck)
             } catch (_: WebArtifactBudgetExceeded) { break }
             catch (failure: Exception) {
                 if (failure is WebAccessDenied || failure is java.util.concurrent.CancellationException || failure is InterruptedException) throw failure
                 // The complete declared size remains reserved even when the read fails late.
                 unavailable++; position++; continue
             }
-            check(digest.size == size)
             position++
             val selection = WebArtifactSelection(jobId, attempt, family, digest.sha256)
             val verified = selection.revisionId?.takeIf { family == WebArtifactFamily.MANIFEST || family == WebArtifactFamily.CONTRACT }?.let { revision ->
@@ -206,6 +206,8 @@ internal class WebArtifactCatalog(
             cancellationCheck()
             if (store.metadata(jobId, key.first, key.second, cancellationCheck) != expected) webArtifactChanged()
         }
+        val current = selectedAttempts(jobId, filter.runId)
+        if (selected.map { it.runId to it.candidate } != current.map { it.runId to it.candidate }) webArtifactChanged()
         val next = if (position < candidates.size) "${version}_${position}_" +
             signature(owner, jobId, filter.runId.orEmpty(), filter.revisionId.orEmpty(), filter.limit, version, position) else null
         return buildJsonObject {
@@ -244,6 +246,8 @@ internal class WebArtifactCatalog(
                 (selection.family == WebArtifactFamily.CONTRACT && recorded?.second == digest.sha256)
         } ?: false
         if (store.metadata(jobId, selection.attempt.runId, selection.family.path, cancellationCheck) != metadata) webArtifactChanged()
+        val current = selectedAttempts(jobId, selection.attempt.runId).singleOrNull() ?: webArtifactChanged()
+        if (current.candidate != selection.attempt.candidate) webArtifactChanged()
         return webArtifactDescriptor(selection, digest.size, verified, basePath)
     }
 
