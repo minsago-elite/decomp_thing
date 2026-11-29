@@ -43,7 +43,11 @@ export type RevisionCorrelation =
   | { state: 'recorded' }
   | { state: 'evidence-revision'; revisionId: string }
   /** The completion row's revisions differ from those the request named (part known when loaded). */
-  | { state: 'completion-differs'; part: RevisionPart | null; rowsAgree: boolean }
+  /**
+   * `split`: different earlier rows each differ from the completion on a different reference, and no
+   * single row differs on both, so no one request is said to differ on both.
+   */
+  | { state: 'completion-differs'; part: RevisionPart | 'split' | null; rowsAgree: boolean }
   | { state: 'row-differs'; part: RevisionPart }
   | { state: 'turn-flagged'; recorded: boolean }
   | { state: 'duplicate-completion' }
@@ -194,7 +198,8 @@ function completionRevision(own: Revisions | undefined, turn: Turn | undefined, 
   const requested = [...turn?.requested.values() ?? []];
   const parts = own ? requested.map(named => differingPart(named, own)).filter(part => part !== null) : [];
   const baseline = parts.some(part => part !== 'parent'), parent = parts.some(part => part !== 'baseline');
-  const part: RevisionPart | null = baseline && parent ? 'both' : baseline ? 'baseline' : parent ? 'parent' : null;
+  const part: RevisionPart | 'split' | null = baseline && parent ? parts.includes('both') ? 'both' : 'split'
+    : baseline ? 'baseline' : parent ? 'parent' : null;
   return { state: 'completion-differs', part, rowsAgree: part === null && own !== undefined && requested.length > 0 };
 }
 

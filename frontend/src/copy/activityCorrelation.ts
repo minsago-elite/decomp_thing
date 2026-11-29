@@ -53,6 +53,7 @@ export const activityCorrelationCopy = {
       recorded: 'Recorded.',
       evidenceRevision: 'Names revision ID {revisionId}.',
       completionDiffers: 'Mismatch: this turn recorded conflicting revision references. At completion, {part} differed from what its request named.',
+      completionDiffersSplit: 'Mismatch: this turn recorded conflicting revision references. The canonical baseline differs from one earlier row, and the provisional parent differs from another.',
       completionDiffersUnloaded: 'Mismatch: this turn recorded conflicting revision references; its earlier rows are not loaded.',
       completionDiffersAgreeing: 'Mismatch: this turn is flagged as mismatched, although its loaded rows name the same revisions as the completion row.',
       notRecordedPlain: 'Not recorded.',

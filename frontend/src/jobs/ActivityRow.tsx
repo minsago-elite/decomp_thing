@@ -101,6 +101,7 @@ function revisionStatus(correlation: RevisionCorrelation, scope: RevisionScope):
     case 'recorded': return copy.recorded;
     case 'evidence-revision': return textMessage(copy.evidenceRevision, { revisionId: correlation.revisionId });
     case 'completion-differs': return correlation.rowsAgree ? copy.completionDiffersAgreeing : correlation.part === null ? copy.completionDiffersUnloaded
+      : correlation.part === 'split' ? copy.completionDiffersSplit
       : textMessage(copy.completionDiffers, { part: parts.completion[correlation.part] });
     case 'row-differs': return textMessage(copy.rowDiffers, { part: parts.row[correlation.part] });
     case 'turn-flagged': return correlation.recorded ? copy.turnFlagged : copy.turnFlaggedUnrecorded;

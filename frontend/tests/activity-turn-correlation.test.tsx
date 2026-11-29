@@ -265,6 +265,29 @@ describe('Activity session and revision correlation through the turn (#513)', ()
         .toBe('Repair revisions: Mismatch: this turn recorded conflicting revision references. At completion, the provisional parent differed from what its request named.');
     });
 
+    it('describes split differences row by row instead of attributing both to one request (A-J7)', () => {
+      const A = '3'.repeat(64), B = '5'.repeat(64), X = '4'.repeat(64), Y = '6'.repeat(64);
+      // Earlier pairs (A, Y) and (B, X); the flagged completion (A, X) matches each on one reference.
+      const first = edit(message, { baselineRevisionIdSha256: A, provisionalParentRevisionIdSha256: Y });
+      const second = edit(tool, { baselineRevisionIdSha256: B, provisionalParentRevisionIdSha256: X });
+      const flagged = edit(finished, { baselineRevisionIdSha256: A, provisionalParentRevisionIdSha256: X, revisionCorrelationMismatch: true });
+      const split = lines(flagged, [first, second, flagged]);
+      expect(split.revision?.getAttribute('data-state')).toBe('mismatch');
+      expect(split.revision?.textContent)
+        .toBe('Repair revisions: Mismatch: this turn recorded conflicting revision references. The canonical baseline differs from one earlier row, and the provisional parent differs from another.');
+      cleanup();
+      expect(lines(first, [first, second, flagged]).revision?.textContent)
+        .toBe('Repair revisions: Mismatch: this turn recorded conflicting revision references. The completion row records a different provisional parent.');
+      cleanup();
+      expect(lines(second, [first, second, flagged]).revision?.textContent)
+        .toBe('Repair revisions: Mismatch: this turn recorded conflicting revision references. The completion row records a different canonical baseline.');
+      cleanup();
+      // When one earlier row differs on both references, the request wording stays.
+      const both = edit(tool, { baselineRevisionIdSha256: B, provisionalParentRevisionIdSha256: Y });
+      expect(lines(flagged, [first, both, flagged]).revision?.textContent)
+        .toBe('Repair revisions: Mismatch: this turn recorded conflicting revision references. At completion, the canonical baseline and provisional parent differed from what its request named.');
+    });
+
     it('resolves a turn the same way whatever order the rows arrive in', () => {
       const flagged = edit(finished, { sessionCorrelationMismatch: true });
       const status = edit(page('events-observation-validation-status.json')[0]!, {});
