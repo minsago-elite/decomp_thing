@@ -120,6 +120,50 @@ it('keeps an opened earlier range and a searched line, bound to the log digest, 
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
+it.each(['changed', 'missing', 'oversized'] as const)('Go to newest pushes once and preserves Back when the tail is %s', async outcome => {
+  const auth = await session();
+  history.pushState(null, '', at(42));
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(showing(32, 531));
+    const serve = transport.get.getMockImplementation()!;
+    transport.get.mockImplementation((kind, path, options) => {
+      if (kind !== 'logRange' || !path.includes('tail=true')) return serve(kind, path, options);
+      const data = outcome === 'changed' ? range(801, 200, other) : { ...logFixture, state: outcome, maximumBytes: '8388608' };
+      return Promise.resolve({ data: { ...data, jobId: run.jobId, runId: run.runId } });
+    });
+    const entries = history.length;
+    fireEvent.click(screen.getByRole('button', { name: 'Go to the newest lines' }));
+    await waitFor(() => expect(location.pathname + location.search).toBe(logs));
+    expect(history.length).toBe(entries + 1);
+    expect(logReads().filter(read => read.includes('tail=true'))).toHaveLength(1);
+    await traverse('back', at(42));
+    expect(await screen.findByText(showing(32, 531))).toBeTruthy();
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it('a pending newest read cannot publish over a different restored position', async () => {
+  const auth = await session();
+  history.replaceState(null, '', at(5));
+  history.pushState(null, '', at(42));
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(showing(32, 531));
+    let finish!: () => void;
+    const serve = transport.get.getMockImplementation()!;
+    transport.get.mockImplementation((kind, path, options) => kind === 'logRange' && path.includes('tail=true')
+      ? new Promise(resolve => { finish = () => resolve({ data: range(801, 200) }); })
+      : serve(kind, path, options));
+    fireEvent.click(screen.getByRole('button', { name: 'Go to the newest lines' }));
+    await waitFor(() => expect(finish).toBeDefined());
+    await traverse('back', at(5));
+    await screen.findByText(showing(1, 500));
+    await act(async () => { finish(); await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect(location.pathname + location.search).toBe(at(5));
+    expect(screen.getByText(showing(1, 500))).toBeTruthy();
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
 it('reports a saved position whose log bytes changed and never shows the other recording in its place', async () => {
   const auth = await session();
   current = other;
@@ -360,11 +404,17 @@ it('respects a page press while a restored log range is pending', async () => {
     screen.getByRole('button', { name: 'Load earlier lines' }).focus();
     const serve = transport.get.getMockImplementation()!;
     let finish: (() => void) | undefined;
+    let departingRowsAtRestore: number | undefined;
     transport.get.mockImplementation((kind, path, options) => kind === 'logRange'
-      ? new Promise(resolve => { finish = () => resolve({ data: range(1, 500) }); })
+      ? new Promise(resolve => {
+        departingRowsAtRestore = document.querySelectorAll('.log-row').length;
+        finish = () => resolve({ data: range(1, 500) });
+      })
       : serve(kind, path, options));
     await traverse('back', at(5));
     await waitFor(() => expect(finish).toBeDefined());
+    expect(departingRowsAtRestore).toBe(0);
+    expect(document.querySelectorAll('.log-row')).toHaveLength(0);
     fireEvent.mouseDown(document.body);
     await act(() => { finish!(); });
     await screen.findByText(showing(1, 500));

@@ -128,8 +128,8 @@ const navigationKeys = {
 };
 
 /**
- * Workspace URL state in pinned Chrome (#495), driven by keyboard input and browser history only: the exploration case
- * list, its source filter, page and inspected case, the Activity category and the build-log position. After every
+ * The driver focuses controls, activates them with key events, and traverses real browser history through CDP (#495).
+ * It covers the exploration case list, its source filter, page and inspected case, the Activity category and the build-log position. After every
  * Back and Forward it checks the address, the restored content and where focus landed, including that a control
  * focused by the page is in view.
  */

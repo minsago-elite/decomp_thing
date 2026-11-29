@@ -40,7 +40,7 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
   // The latest route handler, so a long-lived read callback never reports a tombstone to a superseded view (#512).
   const deletedHandler = useRef(onDeleted); deletedHandler.current = onDeleted;
   const availability = useBrowserAvailability();
-  const [buffer, setBuffer] = useState<LogBuffer | null>(null);
+  const [loadedBuffer, setBuffer] = useState<LogBuffer | null>(null);
   const [status, setStatus] = useState<Status>({ state: 'loading' });
   const loading = useRef(false); loading.current = status.state === 'loading';
   const [error, setError] = useState('');
@@ -113,7 +113,9 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
   const read = useCallback(async (parameters: Record<string, string>, keep: 'start' | 'end' | 'replace',
     scroll?: () => 'end' | bigint | null, intent: { follow?: boolean; sourceSha256?: string; exact?: boolean;
       /** Decides from the response, before anything is applied, whether this range may replace the window. */
-      accept?: (data: AvailableLog) => boolean } = {}): Promise<AvailableLog | null> => {
+      accept?: (data: AvailableLog) => boolean;
+      /** An explicit newest selection owns its history push for any verified tail response. */
+      selectNewest?: () => void } = {}): Promise<AvailableLog | null> => {
     cancelReads();
     const ownGeneration = generation.current;
     const previousSource = bufferRef.current?.sourceSha256;
@@ -159,6 +161,7 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
         setSearchObservation(null);
         bufferRef.current = null; setBuffer(null);
         setStatus(data.state === 'oversized' ? { state: 'oversized', limit: data.maximumBytes } : { state: 'missing' });
+        intent.selectNewest?.();
         return null;
       }
       if (previousSource !== data.sourceSha256) setSearchObservation(null);
@@ -168,9 +171,8 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
       if (changedSelection) pendingScroll.current = 'end';
       else if (scroll) pendingScroll.current = scroll();
       bufferRef.current = merged.buffer; setBuffer(merged.buffer);
-      // Every accepted window passes here, whichever control asked for it: one that shows another recording than the
-      // saved position names takes that position out of the address. Only an exact restore enforces the digest instead.
-      accepted.current(data);
+      if (intent.selectNewest) intent.selectNewest();
+      else accepted.current(data);
       // Only a different digest is a different recording; a jump also discards the window.
       const recordingChanged = previousSource !== undefined && previousSource !== data.sourceSha256;
       setNotice(recordingChanged ? copy.replaced : merged.released > 0 ? textMessage(copy.released, { count: merged.released }) : '');
@@ -237,7 +239,8 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
       }
     });
   }, [read]);
-  const newest = useCallback((keep: 'end' | 'replace') => read({ tail: 'true', limit: '200' }, keep, () => 'end'), [read]);
+  const newest = useCallback((keep: 'end' | 'replace', selectNewest?: () => void) =>
+    read({ tail: 'true', limit: '200' }, keep, () => 'end', selectNewest ? { selectNewest } : {}), [read]);
   // Opening the view, and Back, Forward or reload to another saved position, reads what that address names.
   const savedKey = savedInvalid || savedTooLong ? 'newest' : positionKey(saved);
   useEffect(() => {
@@ -297,6 +300,8 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
   // A terminal attempt can still have pages after the reader's current window. Keep
   // following until the recorded tail has been fetched; terminal only means no more
   // lines will be produced, not that this client already has them.
+  // A history traversal renders before the effect starts its read. Hide the departing window on that first render.
+  const buffer = installed.current?.key === savedKey ? loadedBuffer : null;
   const caughtUp = !buffer || lastLine(buffer) >= buffer.totalLines;
   const finished = ended && (status.state !== 'ready' || caughtUp);
   useEffect(() => {
@@ -313,11 +318,7 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     return () => { if (timer !== undefined) clearTimeout(timer); };
   }, [follow, availability.visible, availability.online, status.state, finished, followTick, read]);
 
-  // Route state changes render before the restore effect runs. Never paint the prior entry's
-  // lines beneath a different saved position while that exact recording is being read.
-  const selectionCurrent = installed.current?.key === savedKey;
-  const visibleBuffer = selectionCurrent ? buffer : null;
-  const lines = visibleBuffer?.lines ?? [];
+  const lines = buffer?.lines ?? [];
   const displayed = find ? lines.filter(line => line.text.includes(find)) : lines;
   useLayoutEffect(() => {
     const element = viewport.current;
@@ -447,7 +448,7 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
         <button type="button" disabled={lastLine(buffer) >= buffer.totalLines} onClick={() => {
           void read({ fromLine: String(lastLine(buffer) + 1n), limit: String(LOG_PAGE_LINES) }, 'end');
         }}>{copy.loadLater}</button>
-        <button type="button" onClick={() => { void newest('end').finally(() => publish(null)); }}>{copy.newest}</button>
+        <button type="button" onClick={() => { void newest('end', () => publish(null)); }}>{copy.newest}</button>
         {!finished && <button type="button" onClick={() => {
           if (follow === 'on') { pause(); return; }
           // Following moves to the newest lines; the entry no longer names a saved position.

@@ -72,8 +72,9 @@ On the Build log route, a deliberately opened position is `log={sha256}` (the re
 result saves that line; both push history. A position the address has no room for is refused before any lines are
 read, so the visible range, find and scroll stay as they were. An earlier range is refused only when none of its
 possible first lines would fit; when only some would, the first line returned decides before the window changes. A
-search-result line beyond the server's range is refused with that reason. Going to the newest lines pushes an entry without a
-position, and following new lines, including while the log is still missing, replaces the entry without one, removing
+search-result line beyond the server's range is refused with that reason. Going to the newest lines from a saved
+position pushes one entry after the tail read, including when the recording changed or the log is missing or oversized.
+Back can then reopen the saved position. Following new lines, including while the log is still missing, replaces the entry without a position, removing
 malformed log keys as well and keeping every other query key. Loading later lines and scrolling do not add entries. The whole-log
 search text and the in-page find never enter the address.
 
