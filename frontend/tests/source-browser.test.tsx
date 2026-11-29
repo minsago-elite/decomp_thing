@@ -158,6 +158,26 @@ it('shows binary input through the hexadecimal fallback with byte offsets instea
   } finally { auth.dispose(); }
 });
 
+it.each([
+  ['malformed UTF-8', 'invalid-utf8', 'c0af'],
+  ['an oversized line', 'line-too-long', '616263'],
+] as const)('shows %s through a hexadecimal fallback without invented line links', async (_label, reason, hex) => {
+  const auth = await session();
+  const file = metadata(`data/${reason}.bin`, '', 'source-input', true);
+  file.item.sizeBytes = String(hex.length / 2);
+  const body = chunk(file, hex, 'hex');
+  body.fallbackReason = reason;
+  serve(file, body);
+  history.replaceState(null, '', `${revision}/source-files/${file.item.fileId}`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    fireEvent.click(await screen.findByRole('button', { name: sourceCopy.openPreview }));
+    await screen.findByText(sourceCopy.hexFallback[reason]);
+    expect(screen.getByRole('region', { name: sourceCopy.rangeContent }).textContent).toContain(hex.match(/../gu)!.join(' '));
+    expect(screen.queryByRole('link', { name: /Open revision line/u })).toBeNull();
+  } finally { auth.dispose(); }
+});
+
 it('terminates the highlighting worker and clears its deadline when the viewer is left', async () => {
   const auth = await session();
   const text = 'int main(void) { return 0; }\n';
