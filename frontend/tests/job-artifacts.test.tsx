@@ -380,6 +380,14 @@ it('keeps continuation usable on an empty page and focuses the list after cleari
     expect(await screen.findByText('Showing 1 artifacts on this page.')).toBeTruthy();
     expect(here()).toBe(catalog({ cursor: 'cursor_artifacts_2' }));
     expect(document.activeElement?.id).toBe('artifact-list-title');
+    screen.getByRole('link', { name: 'First artifact page' }).focus();
+    await traverse('back', catalog());
+    await screen.findByText('No retained artifacts on this page.');
+    expect(document.activeElement?.id).toBe('artifact-list-title');
+    screen.getByRole('link', { name: 'Next artifact page' }).focus();
+    await traverse('forward', catalog({ cursor: 'cursor_artifacts_2' }));
+    await screen.findByText('Showing 1 artifacts on this page.');
+    expect(document.activeElement?.id).toBe('artifact-list-title');
   } finally { auth.dispose(); }
 });
 

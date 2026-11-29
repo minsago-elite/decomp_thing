@@ -103,8 +103,13 @@ export async function qualifyArtifactHistory({ fixture, tab, cdp, evaluate, read
   const secondSearch = '?cursor=' + next + '&' + selection;
   await transition(click('Next artifact page'), secondSearch, list(0) + ' && ' + shown +
     ` && document.body.innerText.includes('No retained artifacts on this page.') && !!${link('First artifact page')}`, [[second, 200]], 'page with selected report');
-  await transition(() => evaluate(tab, 'history.back()'), '?' + selection, list(4) + ' && ' + shown, [[first, 200]], 'Back to first artifact page');
-  await transition(() => evaluate(tab, 'history.forward()'), secondSearch, list(0) + ' && ' + shown, [[second, 200]], 'Forward to saved cursor');
+  const listFocused = " && document.activeElement?.id === 'artifact-list-title'";
+  await evaluate(tab, link('First artifact page') + '.focus()');
+  await transition(() => evaluate(tab, 'history.back()'), '?' + selection, list(4) + ' && ' + shown + listFocused,
+    [[first, 200]], 'Back from focused first-page link restores list focus');
+  await evaluate(tab, link('Next artifact page') + '.focus()');
+  await transition(() => evaluate(tab, 'history.forward()'), secondSearch, list(0) + ' && ' + shown + listFocused,
+    [[second, 200]], 'Forward from focused next-page link restores list focus');
   await transition(reload, secondSearch, list(0) + ' && ' + shown, [[second, 200], [detail, 200]], 'reload saved cursor and selection');
   await transition(click('First artifact page'), '?' + selection, list(4), [[first, 200]], 'first page link');
 
@@ -132,7 +137,7 @@ export async function qualifyArtifactHistory({ fixture, tab, cdp, evaluate, read
   }
   await transition(reload, revisionSearch, list(2) + ' && ' + shown,
     [[revisionPage, 200], [detail, 200]], 'restored bytes match saved identity');
-  return { firstPageEntries: names, nextPageEntries: 0, cursorBackForwardReload: true,
+  return { firstPageEntries: names, nextPageEntries: 0, cursorBackForwardReload: true, pagerTraversalRestoresListFocus: true,
     runFilter: runId, revisionFilter: revisionId, inspectedReport: 'exploration.json', changedDetailStatus: 409, staleRowDownloadWithdrawn: true, unrelatedDownloadsPreserved: true, closeRestoresInspectFocus: true, backRestoresInspectFocus: true, forwardFocusesDetail: true,
     selectedArtifactTraversalRestoresFocus: true, selectedArtifactTraversalPreservesCloseFocus: true };
 }

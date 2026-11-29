@@ -74,6 +74,7 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
   };
   const listHeading = useRef<HTMLHeadingElement>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
+  const pager = useRef<HTMLElement>(null);
   const listRows = useRef<HTMLUListElement>(null);
   const detailError = useRef<HTMLParagraphElement>(null);
   const inspectedByControl = useRef<string | null>(null);
@@ -101,6 +102,7 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
     const onHistory = () => {
       const from = document.activeElement;
       if (!from || window.location.pathname !== jobArtifactsPath(basePath, jobId)) return;
+      if (window.location.search === search) return;
       const next = new URLSearchParams(window.location.search).get('artifact');
       if (next && listRows.current?.contains(from) && from.getAttribute('data-inspect') === next) {
         moveFocus.current = { from, to: 'detail', inspectId: next };
@@ -108,10 +110,12 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
         moveFocus.current = next === null
           ? { from, to: 'inspect', inspectId: artifact }
           : { from, to: 'detail', inspectId: next, onlyIfRemoved: true };
+      } else if (pager.current?.contains(from) || listRows.current?.contains(from)) {
+        moveFocus.current = { from, to: 'list', onlyIfRemoved: true };
       }
     };
     return onRouteTraversal(onHistory);
-  }, [artifact, basePath, jobId]);
+  }, [artifact, basePath, jobId, search]);
   const listKey = saved === null ? '' : [jobId, run, revision, cursor, refresh].join('/');
   const [list, setList] = useState<Read<ArtifactPage, CatalogFailure>>({ key: '', loading: false, data: null, failure: null, error: null });
   useEffect(() => {
@@ -251,7 +255,7 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
           </p>
         </li>)}
       </ul>
-      <nav aria-label={artifactCopy.title}>
+      <nav ref={pager} aria-label={artifactCopy.title}>
         {cursor !== null && <a href={href({ cursor: null })} onClick={event => { focusLink(event, 'list'); }}>{artifactCopy.first}</a>}
         {data.page.nextCursor !== null && <a href={href({ cursor: data.page.nextCursor })}
           onClick={event => { focusLink(event, 'list'); }}>{artifactCopy.next}</a>}
