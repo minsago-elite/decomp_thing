@@ -549,6 +549,7 @@ class WorkflowAttemptStore private constructor(
     ) = lifetime.write {
         ensureOpen()
         try {
+            val continuations = EvidenceContinuationRecovery(root, budget)
             Files.newDirectoryStream(root).use { entries ->
                 executeWorkflowStartupRecovery(entries.asSequence().map { it.fileName.toString() }, budget,
                     prepare = { jobId ->
@@ -577,12 +578,15 @@ class WorkflowAttemptStore private constructor(
                         }
                         budget.checkpoint()
                         val replacement = recoveredWorkflowSnapshot(inspected.snapshot, clock::instant, newId)?.let(::encodeSnapshot)
-                        try { observe?.invoke(jobId, inspected, checkNotNull(legacyBytes), replacement != null || hasPending) }
+                        val cleanup = continuations.prepare(inspected.snapshot)
+                        val mutationPlanned = replacement != null || hasPending || cleanup != null
+                        try { observe?.invoke(jobId, inspected, checkNotNull(legacyBytes), mutationPlanned) }
                         catch (_: Exception) { /* Optional read-only cache observation never changes recovery. */ }
-                        if (replacement == null && !hasPending) null else WorkflowStartupRecoveryMutation(
+                        if (!mutationPlanned) null else WorkflowStartupRecoveryMutation(
                             replacement?.size?.toLong() ?: 0L,
                         ) {
                             budget.checkpoint()
+                            cleanup?.invoke()
                             removePending(directory)
                             replacement?.let { persistPrepared(directory, it, budget::checkpoint) }
                         }

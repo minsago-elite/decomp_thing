@@ -1,5 +1,6 @@
 package decompengine.analysis
 
+import decompengine.acp.LinuxFileKey
 import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.LinkOption
@@ -33,18 +34,23 @@ internal object ExportSupervisorHelper {
     /** The pinned supervisor command for [worker]; see [AnalysisNativeIoHelper.beforeLaunch] for its lifecycle. */
     fun command(worker: List<String>, leftoverGraceMillis: Long): List<String> = commandAt(null, worker, leftoverGraceMillis)
 
+    fun continuationBuildCommand(worker: List<String>, stage: LinuxFileKey): List<String> =
+        commandAt(null, worker, 0, stage)
+
     /** Fixed verification seam: an alternate path is still checked against this application's reference. */
-    internal fun commandAt(override: Path?, worker: List<String>, leftoverGraceMillis: Long): List<String> {
+    internal fun commandAt(override: Path?, worker: List<String>, leftoverGraceMillis: Long,
+        stage: LinuxFileKey? = null): List<String> {
         AnalysisNativeIoHelper.requireSupportedHost()
         require(leftoverGraceMillis in 0..MAXIMUM_LEFTOVER_GRACE_MILLIS) { "export supervisor leftover grace is out of range" }
-        require(worker.isNotEmpty() && worker.all { it.isNotEmpty() && '\u0000' !in it } && Path.of(worker.first()).isAbsolute) {
-            "export supervisor requires an absolute worker executable"
+        require(worker.isNotEmpty() && worker.all { it.isNotEmpty() && '\u0000' !in it } && (stage != null || Path.of(worker.first()).isAbsolute)) {
+            "invalid supervised worker command"
         }
         val origin = codeOrigin()
         val reference = readReference(origin)
         val helper = override ?: selectedHelper(origin)
+        val ownership = stage?.let { listOf("--continuation-build", "${it.device.toULong()}:${it.inode.toULong()}") }.orEmpty()
         return AnalysisNativeIoHelper.pinExecutable(helper, "export supervisor", MAXIMUM_HELPER_BYTES, pins,
-            listOf(leftoverGraceMillis.toString()) + worker) { bytes, opened -> verifyArtifact(helper, reference, bytes, opened) }
+            listOf(leftoverGraceMillis.toString()) + ownership + worker) { bytes, opened -> verifyArtifact(helper, reference, bytes, opened) }
     }
 
     /** Read-only installed-artifact seam; no descriptor or execution permission is transferred. */
