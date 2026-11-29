@@ -214,13 +214,31 @@ export function instrumentRequests(cdp, tab, records, currentPhase = () => 'uncl
     const entry = live.get(event.requestId);
     if (!entry) return;
     live.delete(event.requestId);
-    records.push({ phase: entry.phase, class: entry.class, method: entry.method, responseStatus: entry.responseStatus ?? null,
+    records.push({ requestId: event.requestId, phase: entry.phase, class: entry.class, method: entry.method, responseStatus: entry.responseStatus ?? null,
       failed, ...(failed ? { errorText: event.errorText ?? null, canceled: event.canceled ?? false, blockedReason: event.blockedReason ?? null } : {}),
       requestBytes: requestHeadBytes(entry.method, entry.url, entry.headers) + entry.postBytes,
       responseBytes: failed ? entry.responseBytes : event.encodedDataLength, latencyMs: (event.timestamp - entry.start) * 1000 });
   };
   cdp.on('Network.loadingFinished', (event) => finish(event, false), tab.sessionId);
   cdp.on('Network.loadingFailed', (event) => finish(event, true), tab.sessionId);
+}
+
+// Retain byte counts only. Recovery requires a single unencoded, fixed-length HTTP/1 refusal.
+export function refusalWireHead(headersText) {
+  if (typeof headersText !== 'string' || !/^HTTP\/1\.[01] 503 /.test(headersText) ||
+      !headersText.endsWith('\r\n\r\n') || /[^\x09\x0a\x0d\x20-\x7e]/.test(headersText) ||
+      /\r\n(?:transfer-encoding|content-encoding):/i.test(headersText)) return null;
+  const lengths = headersText.split('\r\n').filter(line => /^content-length:/i.test(line));
+  const match = lengths.length === 1 && /^content-length:[ \t]*([0-9]+)[ \t]*$/i.exec(lengths[0]);
+  const bodyBytes = match && Number(match[1]);
+  if (!Number.isSafeInteger(bodyBytes) || bodyBytes <= 0) return null;
+  return { headBytes: Buffer.byteLength(headersText), bodyBytes };
+}
+
+export function capturedRefusalBytes(response, page) {
+  if (!response.wireHead || response.redirected || response.requestId !== page?.requestId ||
+      response.wireHead.bodyBytes !== response.bodyBytes) return null;
+  return response.wireHead.headBytes + response.bodyBytes;
 }
 
 /** Captures the body of one exact cursor-free dashboard response through CDP, without refetching it. */
@@ -254,14 +272,20 @@ async function captureDashboardResponseBodies(cdp, tab, browserOrigin) {
   cdp.on('Network.requestWillBeSent', (event) => {
     const url = new URL(event.request.url);
     if (url.pathname.includes('/api/')) apiRequests.push({ method: event.request.method, path: url.pathname });
-    if (url.pathname !== '/nested/api/v1/jobs' || event.request.method !== 'GET' || url.searchParams.has('cursor')) return;
-    requests.set(event.requestId, { requestId: event.requestId, method: event.request.method,
+    if (event.redirectResponse && requests.has(event.requestId)) requests.get(event.requestId).redirected = true;
+    if (url.origin !== browserOrigin || url.pathname !== '/nested/api/v1/jobs' ||
+        event.request.method !== 'GET' || url.searchParams.has('cursor')) return;
+    requests.set(event.requestId, { requestId: event.requestId, method: event.request.method, redirected: !!event.redirectResponse,
       path: url.pathname, queryKeys: [...url.searchParams.keys()].sort(), limitValues: url.searchParams.getAll('limit'),
       startedAt: event.timestamp, status: null, completed: false, networkFailed: false, encodedDataBytes: 0 });
   }, tab.sessionId);
   cdp.on('Network.responseReceived', (event) => {
     const request = requests.get(event.requestId);
     if (request) request.status = event.response.status;
+  }, tab.sessionId);
+  cdp.on('Network.responseReceivedExtraInfo', (event) => {
+    const request = requests.get(event.requestId);
+    if (request) request.wireHead = request.wireHead === undefined ? refusalWireHead(event.headersText) : null;
   }, tab.sessionId);
   cdp.on('Network.dataReceived', (event) => {
     const request = requests.get(event.requestId);
@@ -582,6 +606,15 @@ async function coldLoads({ fixture, makeTarget, cdp, evaluate, ready, restartSer
       sampleEvidence.cdpAbortAfterCapturedBody = response?.networkFailed === true &&
         response?.errorText === 'net::ERR_ABORTED' && response?.bodyCaptureSource === 'Fetch.getResponseBody' &&
         Number.isSafeInteger(response?.bodyBytes) && response.bodyBytes > 0;
+      if (sampleEvidence.cdpAbortAfterCapturedBody) {
+        const bytes = capturedRefusalBytes(response, page.length === 1 ? page[0] : null);
+        sampleEvidence.responseBytes = bytes;
+        if (bytes !== null) {
+          page[0].responseBytes = bytes;
+          page[0].consumedResponse = true;
+          sampleEvidence.transferSource = 'wire-head-and-captured-body';
+        }
+      }
       sampleEvidence.renderedRowCount = Array.isArray(renderedRows) ? renderedRows.length : null;
       sampleEvidence.alertPresent = typeof alertText === 'string';
       sampleEvidence.listingLimitCopy = typeof alertText === 'string' && alertText.toLowerCase().includes('listing limit');
