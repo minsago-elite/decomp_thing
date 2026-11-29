@@ -542,7 +542,7 @@ class WebProductionWorkflowsTest {
         val committed = assertNotNull(execute("snapshot").evidenceModel)
         val (path, bytes) = consumed.single()
         assertNotEquals(job.binaryPath, path)
-        assertEquals(root.resolve("snapshot"), path.parent.parent)
+        assertEquals(job.binaryPath.parent, path.parent.parent)
         assertTrue(path.parent.fileName.toString().startsWith("input-snapshot-"))
         assertContentEquals(original, bytes, "the importer consumed the owner's snapshot, not the replaced upload")
         assertEquals(sha256(bytes), committed.inputSha256)
@@ -556,6 +556,67 @@ class WebProductionWorkflowsTest {
 
         forgeAfterTamper = true
         assertNull(execute("snapshot-changed").evidenceModel, "a changed snapshot is refused even when the importer agrees")
+    }
+
+    @Test
+    fun `active input snapshot is excluded from report accounting and removed on engine failure`() = withRoot { root ->
+        val bytes = elfFixture().copyOf(256 * 1024)
+        val store = JobStore(root)
+        val job = store.createFromUpload("accounting.elf", bytes)
+        val reports = store.runReportsDirectory(job.id, "run_fixture", create = true)
+        var snapshot: Path? = null
+        val engines = FakeEngines().apply {
+            importer = { path, _, _ ->
+                snapshot = path
+                assertFalse(path.startsWith(reports))
+                assertEquals(bytes.size.toLong(), Files.size(path))
+                Files.write(reports.resolve("report"), byteArrayOf(42))
+                assertTrue(assertNotNull(WorkflowExecutionMeter(reports, false).outputBytes()) in 1L..32768L)
+                throw java.io.IOException("fixture import failed")
+            }
+        }
+        val adapter = ReconstructWorkflowAdapter(engines, FAST, WebReconstructionMode.EVIDENCE_ONLY, EVIDENCE_ONLY_CAPABILITY, emptyList())
+        val outcome = adapter.execute(context(root, reports, adapter.limits.copy(maxOutputBytes = 32768uL)).copy(job = job))
+        val failed = assertIs<DurableWebWorkflowOutcome.Failed>(outcome)
+        assertNotEquals(WorkflowTerminalReason.LIMIT_EXHAUSTED, failed.reason)
+        assertNull(failed.evidenceModel)
+        assertFalse(Files.exists(assertNotNull(snapshot).parent))
+    }
+
+    @Test
+    fun `snapshot recheck rejects replacement and growth and cancels between chunks`() = withRoot { root ->
+        val bytes = elfFixture().copyOf(256 * 1024)
+        val job = JobStore(root).createFromUpload("bounded.elf", bytes)
+        val directory = assertNotNull(WebInputSnapshot.create(job, root.resolve("reports"))).use { snapshot ->
+            var checks = 0
+            assertFailsWith<InterruptedException> {
+                snapshot.unchanged { if (++checks == 3) throw InterruptedException("cancel recheck") }
+            }
+            assertTrue(snapshot.unchanged())
+            val readOnly = Files.getPosixFilePermissions(snapshot.path)
+            Files.setPosixFilePermissions(snapshot.path, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
+            Files.write(snapshot.path, byteArrayOf(0), java.nio.file.StandardOpenOption.APPEND)
+            Files.setPosixFilePermissions(snapshot.path, readOnly)
+            checks = 0
+            assertFalse(snapshot.unchanged { check(++checks == 1) { "oversized snapshot reached the read loop" } })
+            assertEquals(1, checks)
+            Files.setPosixFilePermissions(snapshot.path, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
+            Files.write(snapshot.path, bytes)
+            Files.setPosixFilePermissions(snapshot.path, readOnly)
+            assertTrue(snapshot.unchanged())
+            // Rebind the name to an identical file while the original descriptor is being hashed.
+            checks = 0
+            assertFalse(snapshot.unchanged {
+                if (++checks == 3) {
+                    replaceUpload(snapshot.path, bytes)
+                    Files.setPosixFilePermissions(snapshot.path, readOnly)
+                }
+            })
+            assertTrue(checks >= 3)
+            assertFalse(snapshot.unchanged())
+            snapshot.path.parent
+        }
+        assertFalse(Files.exists(directory))
     }
 
     @Test
@@ -643,6 +704,7 @@ class WebProductionWorkflowsTest {
                 #!/bin/sh
                 for last do :; done
                 cp '$written' "${'$'}last"
+                ln "${'$'}last" "${'$'}PWD/worker-link"
                 imported=${'$'}(sha256sum "${'$'}4" | cut -d' ' -f1)
                 printf '\n${decompengine.project.IMPORTED_PROGRAM_FRAME} %s %s %s\n' "${'$'}{last##*/}" "${'$'}imported" '${sha256(Files.readAllBytes(written))}'
                 if [ -e '$replace' ]; then cp '$replacement' "${'$'}last.next" && mv -f "${'$'}last.next" "${'$'}last"; fi
@@ -668,6 +730,9 @@ class WebProductionWorkflowsTest {
         assertEquals(sha256(elfFixture()), committed.inputSha256)
         assertEquals(sha256(Files.readAllBytes(written)), committed.modelSha256)
 
+        val analysis = root.resolve("attested/analysis")
+        Files.writeString(analysis.resolve("worker-link"), "changed after publication")
+        assertEquals(committed.modelSha256, sha256(Files.readAllBytes(analysis.resolve("reports/program_model.json"))))
         Files.createFile(replace)
         assertNull(execute("replaced").evidenceModel, "a candidate replaced after attestation is refused")
         assertContentEquals(Files.readAllBytes(replacement), Files.readAllBytes(root.resolve("replaced/analysis/reports/program_model.json")),

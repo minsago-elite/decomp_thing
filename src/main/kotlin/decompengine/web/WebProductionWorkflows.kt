@@ -1,5 +1,8 @@
 package decompengine.web
 
+import decompengine.acp.LinuxDescriptor
+import decompengine.acp.LinuxFilesystemSyscalls
+import decompengine.acp.permissions
 import decompengine.agent.AGENT_EXECUTION_CONTRACT_VERSION
 import decompengine.agent.AgentWorkflowPhase
 import decompengine.agent.AgentWorkflowProgress
@@ -320,17 +323,23 @@ internal fun evidenceModelCommitment(jobId: String, runId: String, snapshot: Web
  * file is read-only (0400), so a later change to the upload path cannot reach the importer. [close] removes it.
  */
 internal class WebInputSnapshot private constructor(private val directory: Path, val path: Path, val sha256: String,
-    private val identity: Any) : AutoCloseable {
-    /** Rechecked after import: the same read-only regular file, still holding the hashed bytes. */
-    fun unchanged(): Boolean = try {
-        val attributes = Files.readAttributes(path, PosixFileAttributes::class.java, NOFOLLOW_LINKS)
-        attributes.isRegularFile && attributes.fileKey() == identity && attributes.permissions() == READ_ONLY &&
-            streamSha256(path) == sha256
-    } catch (_: java.io.IOException) {
+    private val pinned: LinuxDescriptor, private val size: Long) : AutoCloseable {
+    /** Recheck both ends of a pinned, bounded read against the identity captured at creation. */
+    fun unchanged(cancellationCheck: () -> Unit = ::checkSnapshotCancellation): Boolean = try {
+        hashStableRegularFile(directory, path.fileName.toString(),
+            declaredSize = { require(it == size) },
+            readBytes = { _, total -> require(total <= size) },
+            cancellationCheck = cancellationCheck,
+            validateMetadata = { require(it.identity == pinned.identity) },
+        ).sha256 == sha256
+    } catch (failure: Exception) {
+        if (failure is InterruptedException) throw failure
+        checkSnapshotCancellation()
         false
     }
 
     override fun close() {
+        pinned.close()
         try { Files.deleteIfExists(path) } catch (_: java.io.IOException) { }
         try { Files.deleteIfExists(directory) } catch (_: java.io.IOException) { }
     }
@@ -341,16 +350,16 @@ internal class WebInputSnapshot private constructor(private val directory: Path,
         private val READ_ONLY = PosixFilePermissions.fromString("r--------")
 
         /** Null when the selected upload has no stable, bounded identity; the attempt then commits nothing. */
-        fun create(job: Job, workDirectory: Path): WebInputSnapshot? {
+        fun create(job: Job, reportsDirectory: Path): WebInputSnapshot? {
             val upload = job.binaryPath.parent ?: return null
             if (upload.fileName.toString() != job.id || job.binaryPath.fileName.toString() != "input.elf" ||
                 job.sizeBytes !in 1..MAX_JOB_INPUT_BYTES) return null
+            if (upload.toAbsolutePath().normalize().startsWith(reportsDirectory.toAbsolutePath().normalize())) return null
             val storageRoot = upload.parent ?: return null
             var directory: Path? = null
             var target: Path? = null
             try {
-                Files.createDirectories(workDirectory)
-                val created = Files.createDirectory(workDirectory.resolve("input-snapshot-${randomToken()}"),
+                val created = Files.createDirectory(upload.resolve("input-snapshot-${randomToken()}"),
                     PosixFilePermissions.asFileAttribute(PRIVATE_DIRECTORY)).also { directory = it }
                 val owner = Files.readAttributes(created, PosixFileAttributes::class.java, NOFOLLOW_LINKS)
                 require(owner.isDirectory && owner.permissions() == PRIVATE_DIRECTORY) { "snapshot directory is not owner-private" }
@@ -362,7 +371,7 @@ internal class WebInputSnapshot private constructor(private val directory: Path,
                     hashStableRegularFile(storageRoot, "${job.id}/input.elf",
                         declaredSize = { require(it == job.sizeBytes.toLong()) },
                         readBytes = { _, read -> require(read <= job.sizeBytes.toLong()) },
-                        cancellationCheck = { if (Thread.currentThread().isInterrupted) throw InterruptedException() },
+                        cancellationCheck = ::checkSnapshotCancellation,
                         consumeBytes = { buffer, count ->
                             val chunk = java.nio.ByteBuffer.wrap(buffer, 0, count)
                             while (chunk.hasRemaining()) channel.write(chunk)
@@ -375,13 +384,20 @@ internal class WebInputSnapshot private constructor(private val directory: Path,
                 val digest = written.digest().joinToString("") { "%02x".format(it) }
                 require(digest == stable.sha256 && total == job.sizeBytes.toLong()) { "snapshot differs from the stable read" }
                 Files.setPosixFilePermissions(file, READ_ONLY)
-                val identity = Files.readAttributes(file, PosixFileAttributes::class.java, NOFOLLOW_LINKS).fileKey()
-                    ?: error("snapshot has no file identity")
-                return WebInputSnapshot(created, file, digest, identity)
+                // Retain the inode through import so unlink/recreate cannot recycle its identity.
+                val pinned = LinuxFilesystemSyscalls.openRoot(created).use { parent ->
+                    checkNotNull(LinuxFilesystemSyscalls.openRegularFileAtOrNull(parent.fd, file.fileName.toString()))
+                }
+                if (pinned.identity.mode.permissions != 0x100) { // owner read (0400)
+                    pinned.close()
+                    error("snapshot is not read-only")
+                }
+                return WebInputSnapshot(created, file, digest, pinned, total)
             } catch (failure: Exception) {
                 target?.let { try { Files.deleteIfExists(it) } catch (_: java.io.IOException) { } }
                 directory?.let { try { Files.deleteIfExists(it) } catch (_: java.io.IOException) { } }
                 if (failure is InterruptedException) throw failure
+                checkSnapshotCancellation()
                 // The optional checkpoint needs a verified snapshot; evidence-only analysis still runs without one.
                 return null
             }
@@ -392,17 +408,8 @@ internal class WebInputSnapshot private constructor(private val directory: Path,
             return bytes.joinToString("") { "%02x".format(it) }
         }
 
-        private fun streamSha256(path: Path): String {
-            val digest = java.security.MessageDigest.getInstance("SHA-256")
-            Files.newInputStream(path, NOFOLLOW_LINKS).use { input ->
-                val buffer = ByteArray(64 * 1024)
-                while (true) {
-                    val count = input.read(buffer)
-                    if (count < 0) break
-                    digest.update(buffer, 0, count)
-                }
-            }
-            return digest.digest().joinToString("") { "%02x".format(it) }
+        private fun checkSnapshotCancellation() {
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
         }
     }
 }

@@ -11,10 +11,14 @@ import decompengine.analysis.ExportSupervisorHelper
 import decompengine.analysis.GhidraAnalysisException
 import decompengine.analysis.GhidraInvocation
 import decompengine.analysis.GhidraPostScript
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.time.Duration
 import java.util.LinkedHashSet
@@ -293,7 +297,13 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
             }
             deadline.checkpoint("before publishing validated export candidates")
             deadline.checkpoint("before publishing validated program model")
-            moveExportCandidate(modelCandidate, output)
+            if (published == null) {
+                moveExportCandidate(modelCandidate, output)
+            } else {
+                // Only detached bytes from the validated read may back the publication callback.
+                Files.deleteIfExists(modelCandidate)
+                publishVerifiedModel(modelBytes, output, workDir, deadline::checkpoint)
+            }
             if (callCandidate != null) {
                 deadline.checkpoint("before publishing validated call-site evidence")
                 moveExportCandidate(callCandidate, callOutput)
@@ -746,6 +756,44 @@ internal fun importedProgramAttestation(stdout: ByteArray, candidateName: String
     val fields = frames.singleOrNull()?.split(' ') ?: return null
     if (fields.size != 4 || fields[0] != IMPORTED_PROGRAM_FRAME || fields[1] != candidateName || fields[3] != modelSha256) return null
     return fields[2].takeIf { it.matches(Regex("[0-9a-f]{64}")) }
+}
+
+/** Publish independently of the worker inode. The enclosing run directory already has a durable name. */
+internal fun publishVerifiedModel(
+    bytes: ByteArray,
+    target: Path,
+    workDirectory: Path,
+    checkpoint: (String) -> Unit,
+    forceDirectory: (Path) -> Unit = { dir ->
+        FileChannel.open(dir, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { it.force(true) }
+    },
+) {
+    val work = workDirectory.toAbsolutePath().normalize()
+    val destination = target.toAbsolutePath().normalize()
+    require(destination.parent.parent == work)
+    val staging = Files.createTempDirectory(work, "model-publication-",
+        PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+    val file = staging.resolve("model")
+    try {
+        FileChannel.open(file, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { channel ->
+            val buffer = ByteBuffer.wrap(bytes)
+            while (buffer.hasRemaining()) {
+                checkpoint("while staging verified program model")
+                buffer.limit(buffer.position() + minOf(bytes.size - buffer.position(), 64 * 1024))
+                channel.write(buffer)
+                buffer.limit(bytes.size)
+            }
+            channel.force(true)
+        }
+        checkpoint("before installing verified program model")
+        Files.move(file, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    } finally {
+        Files.deleteIfExists(file)
+        Files.deleteIfExists(staging)
+    }
+    forceDirectory(destination.parent)
+    forceDirectory(work)
+    forceDirectory(work.parent)
 }
 
 private fun moveExportCandidate(candidate: Path, target: Path) {

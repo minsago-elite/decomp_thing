@@ -257,7 +257,7 @@ class JobStore internal constructor(
     fun reportsDirectory(jobId: String): Path = jobDirectory(jobId).resolve("reports").createDirectories()
 
     /** The caller first verifies run ownership through the durable attempt store. Reads never create directories. */
-    internal fun runReportsDirectory(jobId: String, runId: String, create: Boolean = false): Path {
+    internal fun runReportsDirectory(jobId: String, runId: String, create: Boolean = false, forceParents: Boolean = false): Path {
         require(runId.matches(Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,127}"))) { "invalid workflow report identity" }
         val job = jobDirectory(jobId)
         if (!Files.isDirectory(job, java.nio.file.LinkOption.NOFOLLOW_LINKS)) throw JobStoreException("job storage is unavailable")
@@ -267,6 +267,8 @@ class JobStore internal constructor(
             if (Files.exists(current, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
                 if (!Files.isDirectory(current, java.nio.file.LinkOption.NOFOLLOW_LINKS)) throw JobStoreException("workflow report storage is invalid")
             } else if (create) Files.createDirectory(current)
+            // An existing entry may have survived a failed or interrupted directory publication.
+            if (forceParents) forceJobStoreDirectory(current.parent)
         }
         return current
     }
