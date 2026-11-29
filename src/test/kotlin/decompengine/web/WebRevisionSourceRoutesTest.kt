@@ -207,6 +207,59 @@ class WebRevisionSourceRoutesTest {
         } finally { root.toFile().deleteRecursively() }
     }
 
+    @Test fun `source search recapture preserves actual required file permission failures`() {
+        val parent = Files.createDirectories(Path.of("build/test-tmp/web-revision-routes").toAbsolutePath())
+        val root = createTempDirectory(parent, "search-recapture-")
+        try {
+            val store = JobStore(root)
+            val input = elfFixture()
+            val job = store.createFromUpload("search.elf", input)
+            val attempt = generate(root, job.id, input, "revision_selected", listOf(
+                RecoveredFunction("fn_1000", "core", 0x1000uL, "int core(void)")))
+            WebJobService(store, JobAnalyzer { _, _ -> error("unexpected analysis") },
+                JobReconstructor { _, _ -> error("unexpected reconstruction") }).use { service ->
+                service.initializeExistingStorage()
+                fun search(change: () -> Unit) = service.searchRevisionSources(job.id, attempt.runId, attempt.revisionId) { _, _ ->
+                    change()
+                    JsonObject(emptyMap())
+                }
+                for (path in listOf(job.binaryPath, attempt.tree.resolve("source_tree_manifest.json"),
+                    attempt.tree.resolve("reports/build_contract.json"))) {
+                    val permissions = Files.getPosixFilePermissions(path)
+                    try {
+                        val refused = runCatching { search { Files.setPosixFilePermissions(path, emptySet()) } }
+                        if (Files.isReadable(path)) {
+                            org.junit.jupiter.api.Assumptions.assumeTrue(false, "process can read mode-000 fixture files")
+                        }
+                        // Exercise the same pinned readable-open syscall independently of HTTP mapping.
+                        requireNotNull(decompengine.acp.LinuxFilesystemSyscalls.openAbsolutePathOrNull(path)).use { descriptor ->
+                            val native = assertFailsWith<decompengine.acp.LinuxSyscallException> {
+                                decompengine.acp.LinuxFilesystemSyscalls.openReadableFrom(descriptor).close()
+                            }
+                            assertEquals(decompengine.acp.LinuxFilesystemSyscalls.EACCES, native.errno)
+                        }
+                        assertFailsWith<ArtifactAccessUnavailableException> {
+                            if (path == job.binaryPath) store.readInput(job.id)
+                            else store.readArtifact(job.id, root.resolve(job.id).relativize(path).toString(), 1024 * 1024)
+                        }
+                        val denial = assertIs<WebAccessDenied>(refused.exceptionOrNull())
+                        assertEquals(503, denial.status, path.fileName.toString())
+                        assertEquals("SOURCE_SEARCH_UNAVAILABLE", denial.code)
+                    } finally { Files.setPosixFilePermissions(path, permissions) }
+                    val retained = path.resolveSibling("saved-${path.fileName}")
+                    try {
+                        val missing = assertFailsWith<WebAccessDenied> { search { Files.move(path, retained) } }
+                        assertEquals(409, missing.status)
+                        assertEquals("SOURCE_REVISION_CHANGED", missing.code)
+                        val initial = assertFailsWith<WebAccessDenied> { search { fail("missing evidence entered scan") } }
+                        assertEquals(404, initial.status)
+                    } finally { if (Files.exists(retained)) Files.move(retained, path) }
+                }
+                search {}
+            }
+        } finally { root.toFile().deleteRecursively() }
+    }
+
     @Test fun `initial search distinguishes missing and unreadable workflow records over HTTP`() = withFixture { fixture ->
         val url = "${fixture.revision(fixture.first)}/source-search?q=core"
         val directory = fixture.root.resolve(fixture.jobId)

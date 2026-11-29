@@ -6,8 +6,8 @@ import decompengine.repair.RepairBudgetExceededException
 import decompengine.repair.StableFileChangedException
 import decompengine.repair.StableRegularFileAbsentException
 import decompengine.repair.StableRevalidationUnavailableException
-import decompengine.repair.inspectStableRegularFile
-import decompengine.repair.readStableSingleNameRegularFile
+import decompengine.repair.inspectStableWorkflowMetadataFile
+import decompengine.repair.readStableWorkflowMetadataFile
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -633,11 +633,11 @@ class WorkflowAttemptStore private constructor(
         val relative = root.relativize(path).joinToString("/")
         beforeRecordOpen(path)
         try {
-            readStableSingleNameRegularFile(root, relative, maximum.toLong()).bytes
+            readStableWorkflowMetadataFile(root, relative, maximum.toLong()).bytes
         } catch (changed: StableFileChangedException) {
             // A lost binding during authentication can mean deletion or replacement. Confirm absence
             // without a second body read. A failed I/O operation alone supplies no evidence of deletion.
-            if (changed !is StableRevalidationUnavailableException) inspectStableRegularFile(root, relative) {}
+            if (changed !is StableRevalidationUnavailableException) inspectStableWorkflowMetadataFile(root, relative)
             throw changed
         }
     } catch (_: StableRegularFileAbsentException) {

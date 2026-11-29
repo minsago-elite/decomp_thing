@@ -7427,13 +7427,45 @@ internal fun readStableRegularFile(
     cancellationCheck: () -> Unit = {},
 ): StableRegularFile = readStableRegularFileInternal(
     root, relative, maximumBytes, afterAuthorization, afterRead, cancellationCheck,
-    allowFinalDirectoryLinkCountChange = false,
+    directoryPolicy = DirectoryLinkCountPolicy.STRICT,
 )
 
 /** Web-visible storage requires a single filesystem name before size admission or body access. */
 internal fun readStableSingleNameRegularFile(root: Path, relative: String, maximumBytes: Long): StableRegularFile =
     readStableRegularFileInternal(root, relative, maximumBytes, null, null, {},
-        allowFinalDirectoryLinkCountChange = false, requireSingleName = true)
+        directoryPolicy = DirectoryLinkCountPolicy.STRICT, requireSingleName = true)
+
+/** Only workflow records tolerate sibling-directory churn at both the store and job levels. */
+internal enum class DirectoryLinkCountPolicy {
+    STRICT, FINAL_PARENT, WORKFLOW_RECORD;
+
+    fun matches(expected: LinuxFileIdentity, current: LinuxFileIdentity, depth: Int, lastParent: Int): Boolean {
+        if (expected == current) return true
+        val allowLinkChange = when (this) {
+            STRICT -> false
+            FINAL_PARENT -> depth > 0 && depth == lastParent
+            WORKFLOW_RECORD -> lastParent == 1 && depth in 0..1
+        }
+        return allowLinkChange && expected.isDirectory && expected.copy(linkCount = current.linkCount) == current
+    }
+}
+
+private val WORKFLOW_METADATA_PATH = Regex("[0-9a-f]{32}/(?:job\\.json|workflow-state\\.json)")
+
+private fun workflowMetadataPath(relative: String): String {
+    require(WORKFLOW_METADATA_PATH.matches(relative)) { "invalid workflow metadata path" }
+    return relative
+}
+
+internal fun readStableWorkflowMetadataFile(root: Path, relative: String, maximumBytes: Long,
+    afterAuthorization: (() -> Unit)? = null,
+): StableRegularFile = readStableRegularFileInternal(root, workflowMetadataPath(relative), maximumBytes,
+    afterAuthorization, null, {}, DirectoryLinkCountPolicy.WORKFLOW_RECORD, requireSingleName = true)
+
+internal fun inspectStableWorkflowMetadataFile(root: Path, relative: String): StableFileMetadata =
+    withPinnedRegularFile(root, workflowMetadataPath(relative), {}, directoryPolicy = DirectoryLinkCountPolicy.WORKFLOW_RECORD) {
+        _, metadata, _ -> metadata
+    }
 
 /** Job metadata alone tolerates job-directory link-count changes while every other binding remains pinned. */
 internal fun readStableJobMetadataFile(
@@ -7449,7 +7481,7 @@ internal fun readStableJobMetadataFile(
     }
     return readStableRegularFileInternal(
         root, relative, maximumBytes, afterAuthorization, null, {},
-        allowFinalDirectoryLinkCountChange = true,
+        directoryPolicy = DirectoryLinkCountPolicy.FINAL_PARENT,
     )
 }
 
@@ -7461,7 +7493,7 @@ internal fun readBudgetedStableRegularFile(
     admitSize: (Long) -> Unit,
     chargeBytes: (Int) -> Unit,
 ): StableRegularFile = readStableRegularFileInternal(
-    root, relative, maximumBytes, null, null, cancellationCheck, false,
+    root, relative, maximumBytes, null, null, cancellationCheck, DirectoryLinkCountPolicy.STRICT,
 ) { descriptorPath, size ->
     admitSize(size.toLong())
     cancellationCheck()
@@ -7490,7 +7522,7 @@ private fun readStableRegularFileInternal(
     afterAuthorization: (() -> Unit)?,
     afterRead: (() -> Unit)?,
     cancellationCheck: () -> Unit,
-    allowFinalDirectoryLinkCountChange: Boolean,
+    directoryPolicy: DirectoryLinkCountPolicy,
     requireSingleName: Boolean = false,
     admittedRead: ((Path, Int) -> ByteArray)? = null,
 ): StableRegularFile {
@@ -7498,7 +7530,7 @@ private fun readStableRegularFileInternal(
     val minimumLimit = if (admittedRead == null) 1L else 0L
     require(maximumBytes in minimumLimit until Int.MAX_VALUE.toLong()) { "stable file-read limit is invalid" }
     return withPinnedRegularFile(root, normalizedRelative(relative), cancellationCheck, afterAuthorization,
-        allowFinalDirectoryLinkCountChange) { descriptorPath, metadata, descriptor ->
+        directoryPolicy) { descriptorPath, metadata, descriptor ->
         if (requireSingleName && metadata.identity.linkCount != 1) {
             throw StableFileUnavailableException("stable file-read target has more than one filesystem name")
         }
@@ -7524,7 +7556,7 @@ private fun <T> withPinnedRegularFile(
     normalized: String,
     cancellationCheck: () -> Unit,
     afterAuthorization: (() -> Unit)? = null,
-    allowFinalDirectoryLinkCountChange: Boolean = false,
+    directoryPolicy: DirectoryLinkCountPolicy = DirectoryLinkCountPolicy.STRICT,
     validateMetadata: (LinuxDescriptor) -> Unit = {},
     inspect: (Path, StableFileMetadata, LinuxDescriptor) -> T,
 ): T {
@@ -7538,16 +7570,22 @@ private fun <T> withPinnedRegularFile(
         cancellationCheck()
         // ENOENT under a detached/replaced pinned directory does not prove absence at the
         // selected path. Reopen and authenticate every traversed prefix before reporting it.
+        val absencePolicy = if (directoryPolicy == DirectoryLinkCountPolicy.WORKFLOW_RECORD) directoryPolicy
+            else DirectoryLinkCountPolicy.STRICT
         val opened = mutableListOf<LinuxDescriptor>()
         var target: LinuxDescriptor? = null
         try {
             var parent = openRepairRootDirectory(base)
             opened += parent
-            requireUnchanged(parent.identity == pinnedDirectories.first().identity) { "stable absent-read root binding changed" }
+            requireUnchanged(absencePolicy.matches(pinnedDirectories.first().identity, parent.identity, 0, parts.lastIndex)) {
+                "stable absent-read root binding changed"
+            }
             parts.take(pinnedDirectories.size - 1).forEachIndexed { index, segment ->
                 parent = LinuxFilesystemSyscalls.openDirectoryAt(parent.fd, segment)
                 opened += parent
-                requireUnchanged(parent.identity == pinnedDirectories[index + 1].identity) { "stable absent-read directory binding changed" }
+                requireUnchanged(absencePolicy.matches(pinnedDirectories[index + 1].identity, parent.identity, index + 1, parts.lastIndex)) {
+                    "stable absent-read directory binding changed"
+                }
             }
             target = LinuxFilesystemSyscalls.openPathAtOrNull(parent.fd, parts[pinnedDirectories.size - 1])
             requireUnchanged(target == null) { "stable absent-read target appeared during revalidation" }
@@ -7608,7 +7646,7 @@ private fun <T> withPinnedRegularFile(
         ) { "stable file-read descriptor changed while it was read: $normalized" }
         revalidateDescriptorPath(
             base, parts, metadata.directories, authorized.identity,
-            allowFinalDirectoryLinkCountChange,
+            directoryPolicy,
         )
         cancellationCheck()
         return result
@@ -7633,23 +7671,19 @@ private fun revalidateDescriptorPath(
     parts: List<String>,
     expectedDirectories: List<LinuxFileIdentity>,
     expectedFile: LinuxFileIdentity,
-    allowFinalDirectoryLinkCountChange: Boolean = false,
+    directoryPolicy: DirectoryLinkCountPolicy = DirectoryLinkCountPolicy.STRICT,
 ) {
     val opened = mutableListOf<decompengine.acp.LinuxDescriptor>()
     var target: decompengine.acp.LinuxDescriptor? = null
     try {
         var parent = openRepairRootDirectory(base)
         opened += parent
-        requireUnchanged(parent.identity == expectedDirectories.first()) { "stable file-read root binding changed" }
+        requireUnchanged(directoryPolicy.matches(expectedDirectories.first(), parent.identity, 0, expectedDirectories.lastIndex)) { "stable file-read root binding changed" }
         parts.dropLast(1).forEachIndexed { index, segment ->
             parent = LinuxFilesystemSyscalls.openDirectoryAt(parent.fd, segment)
             opened += parent
             val expected = expectedDirectories[index + 1]
-            val allowLinkCountChange = allowFinalDirectoryLinkCountChange && index + 1 == expectedDirectories.lastIndex
-            val sameBinding = if (allowLinkCountChange) {
-                expected.copy(linkCount = parent.identity.linkCount) == parent.identity
-            } else expected == parent.identity
-            requireUnchanged(sameBinding) { "stable file-read directory binding changed" }
+            requireUnchanged(directoryPolicy.matches(expected, parent.identity, index + 1, expectedDirectories.lastIndex)) { "stable file-read directory binding changed" }
         }
         target = LinuxFilesystemSyscalls.openPathAtOrNull(parent.fd, parts.last())
             ?: throw StableFileChangedException("stable file-read target disappeared during revalidation")

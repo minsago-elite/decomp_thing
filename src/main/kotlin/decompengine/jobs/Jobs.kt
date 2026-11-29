@@ -35,8 +35,25 @@ import kotlin.io.path.isRegularFile
 
 open class JobStoreException(message: String) : RuntimeException(message)
 
+/** Match legacy store refusals while preserving what an evidence recapture actually observed. */
+internal class ArtifactAccessUnavailableException(message: String) : JobStoreException(message)
+internal class ArtifactAbsentException(message: String) : JobStoreException(message)
+
 /** I/O failed without evidence that the admitted artifact changed. */
 internal class ArtifactRevalidationUnavailableException(message: String) : IOException(message)
+
+/** Classify native open/read failures before callers decide whether an observation was admitted. */
+internal fun classifyJobReadIo(subject: String, failure: IOException): Exception {
+    if (failure is decompengine.acp.LinuxSyscallException) {
+        when (failure.errno) {
+            LinuxFilesystemSyscalls.EACCES, LinuxFilesystemSyscalls.EPERM ->
+                return ArtifactAccessUnavailableException("$subject could not be accessed")
+            LinuxFilesystemSyscalls.ENOENT, LinuxFilesystemSyscalls.ENOTDIR, LinuxFilesystemSyscalls.ELOOP ->
+                return JobStoreException("$subject is unavailable or its path changed")
+        }
+    }
+    return ArtifactRevalidationUnavailableException("$subject could not be read consistently")
+}
 
 /** A contained read saw its file or a path binding change (concurrent publication or deletion). */
 class ArtifactChangedException(message: String) : JobStoreException(message)
@@ -316,7 +333,7 @@ class JobStore internal constructor(
         throw cancelled
     } catch (missing: decompengine.repair.StableRegularFileAbsentException) {
         if (preserveInitialAbsence) throw missing
-        throw JobStoreException("$subject is unavailable or its path changed")
+        throw ArtifactAbsentException("$subject is unavailable or its path changed")
     } catch (_: decompengine.repair.StableRevalidationUnavailableException) {
         throw ArtifactRevalidationUnavailableException("$subject could not be revalidated")
     } catch (_: decompengine.acp.LinuxRegularFileChangedException) {
@@ -326,12 +343,7 @@ class JobStore internal constructor(
     } catch (_: decompengine.repair.StableFileUnavailableException) {
         throw JobStoreException("$subject is unavailable")
     } catch (failure: IOException) {
-        if (failure is decompengine.acp.LinuxSyscallException && failure.errno in setOf(
-                LinuxFilesystemSyscalls.ENOENT, LinuxFilesystemSyscalls.ENOTDIR, LinuxFilesystemSyscalls.ELOOP,
-                LinuxFilesystemSyscalls.EACCES, LinuxFilesystemSyscalls.EPERM)) {
-            throw JobStoreException("$subject is unavailable or its path changed")
-        }
-        throw ArtifactRevalidationUnavailableException("$subject could not be read consistently")
+        throw classifyJobReadIo(subject, failure)
     }
 
     /** Stream one canonical report file through the pinned descriptor to a size/digest receipt. */
