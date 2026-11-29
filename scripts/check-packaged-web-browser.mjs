@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { qualifyUpload, qualifyUploadFailures, qualifyMeasuredUpload } from './packaged-browser-upload.mjs';
 import { seedScale, qualifyScale, dashboardFiltersWithSnapshot, evaluateBudgetGate, evaluateApiRequestBudgetGate } from './packaged-browser-scale.mjs';
+import { prepareTrustedProxy, qualifyTrustedProxy } from './packaged-browser-trusted-proxy.mjs';
 import { seedStructure, qualifyStructure, structureFailureEvidence } from './packaged-browser-structure.mjs';
 import { seedLive, qualifyLive } from './packaged-browser-live.mjs';
 import { qualifyLifecycle } from './packaged-browser-lifecycle.mjs';
@@ -29,6 +30,7 @@ import { sessionSemanticsGate, statusRecorderSource, assertStatusObservations } 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { values } = parseArgs({ options: {
   archive: { type: 'string' },
+  nginx: { type: 'string' },
   'previous-archive': { type: 'string' },
   mode: { type: 'string', default: 'public' },
   profile: { type: 'string' },
@@ -41,7 +43,8 @@ const { values } = parseArgs({ options: {
   help: { type: 'boolean', default: false },
 } });
 if (values.help) {
-  console.log('Usage: node scripts/check-packaged-web-browser.mjs --archive /absolute/distribution.zip --chrome /absolute/chrome --java-home /absolute/jdk [--mode public|session|upload|metadata|history|restart|logs|sources|scale|git-scale|structure|live|proxy|upgrade|legacy|audit] [--profile loopback|constrained (scale) | reference|constrained (audit)] [--previous-archive /absolute/previous.zip] [--work-parent /absolute/scratch] [--keep-workdir] [--python /absolute/python3] [--no-sandbox]');
+  console.log('Usage: node scripts/check-packaged-web-browser.mjs --archive /absolute/distribution.zip --chrome /absolute/chrome --java-home /absolute/jdk [--mode public|session|upload|metadata|history|restart|logs|sources|scale|git-scale|structure|live|proxy|trusted-proxy|upgrade|legacy|audit] [--profile loopback|constrained (scale) | reference|constrained (audit)] [--previous-archive /absolute/previous.zip] [--work-parent /absolute/scratch] [--keep-workdir] [--python /absolute/python3] [--no-sandbox]');
+  console.log('trusted-proxy: requires --nginx /absolute/nginx (1.30.8); verifies TLS, one Basic operator, proxied browser login and CSRF/logout.');
   console.log('profile scale: loopback (default) enforces D0 loopback budgets; constrained enforces the constrained-profile budgets.');
   console.log('restart: seeded history on one JVM, graceful SIGTERM-only restart on the same installation/data/port, fresh bootstrap and serverInstanceId, then two tabs with a progress-pin stale If-Match 412. No live worker, no restart-while-running, one Chromium only.');
   console.log('public: packaged home/Runtime/recovery; session: public plus local session journey; upload: session plus inert upload and lost-response retry; history: session plus preseeded inert multi-page attempts; sources: session plus two preseeded retained candidates browsed, previewed, highlighted and compared by keyboard; scale: exactly D0 persisted jobs, full keyboard pagination, 20 fresh-process cold loads and enforced loopback or constrained-profile budgets; structure: session plus a 100,000-function recorded revision; proxy: real Vite HMR and session journey against packaged JVM; upgrade: previous JVM to current JVM on one origin with an old tab.');
@@ -56,7 +59,11 @@ if (values.help) {
   console.log('Reports/screenshots stay in build/. Owned extraction/profile/socket directories are removed after confirmed shutdown unless --keep-workdir is set. Proxy requires npm ci --ignore-scripts under the pinned Node beforehand.');
   process.exit(0);
 }
-assert.ok(['public', 'session', 'upload', 'metadata', 'history', 'restart', 'logs', 'sources', 'scale', 'git-scale', 'structure', 'live', 'proxy', 'upgrade', 'legacy', 'audit'].includes(values.mode), '--mode must be public, session, upload, metadata, history, restart, logs, sources, scale, git-scale, structure, live, proxy, upgrade, legacy or audit');
+assert.ok(['public', 'session', 'upload', 'metadata', 'history', 'restart', 'logs', 'sources', 'scale', 'git-scale', 'structure', 'live', 'proxy', 'trusted-proxy', 'upgrade', 'legacy', 'audit'].includes(values.mode), '--mode must be public, session, upload, metadata, history, restart, logs, sources, scale, git-scale, structure, live, proxy, trusted-proxy, upgrade, legacy or audit');
+if (values.mode === 'trusted-proxy') {
+  assert.ok(values.nginx && isAbsolute(values.nginx), 'trusted-proxy requires --nginx /absolute/nginx');
+  assert.ok(!values['keep-workdir'], 'the temporary proxy credentials must be removed');
+}
 const profileChoices = { scale: ['loopback', 'constrained'], audit: ['reference', 'constrained'] };
 if (values.mode in profileChoices) {
   values.profile ??= profileChoices[values.mode][0];
@@ -162,6 +169,7 @@ let application;
 let applicationPhases = null;
 let browser;
 let vite;
+let nginx;
 let work;
 let browserTmp;
 let lastTarget;
@@ -547,14 +555,14 @@ function recordInstallation(installation) {
   });
 }
 
-async function launchApplication(installation, port = '0', frontendOrigin, gitImportRoot) {
+async function launchApplication(installation, port = '0', frontendOrigin, gitImportRoot, proxyArgs = []) {
   applicationOutput = '';
   applicationError = '';
   const phases = values.mode === 'logs' ? createServerPhaseCollector() : null;
   applicationPhases = phases;
   application = startOwned(join(installation.app, 'bin/llm_bin_patch'), ['web', '--ui', values.mode === 'legacy' ? 'legacy' : 'spa', '--host', '127.0.0.1', '--port', port,
     '--base-path', values.mode === 'legacy' ? '/' : '/nested/', '--data-dir', installation.data,
-    ...(frontendOrigin ? ['--dev-frontend-origin', frontendOrigin] : []), ...(gitImportRoot ? ['--git-import-root', gitImportRoot] : [])], {
+    ...proxyArgs, ...(frontendOrigin ? ['--dev-frontend-origin', frontendOrigin] : []), ...(gitImportRoot ? ['--git-import-root', gitImportRoot] : [])], {
     cwd: installation.working, env: installation.environment, stdio: ['ignore', 'pipe', 'pipe'],
   });
   application.stdout.on('data', (chunk) => { applicationOutput = (applicationOutput + chunk).slice(-1048576); });
@@ -664,7 +672,8 @@ try {
     : liveFixture ? 'live-dashboard-2.elf' : 'No uploaded jobs yet.';
   let developmentPort;
   let browserOrigin;
-  if (values.mode === 'proxy') {
+  let edge;
+  if (values.mode === 'proxy' || values.mode === 'trusted-proxy') {
     const reservation = createHttpServer();
     await new Promise((resolve, reject) => {
       reservation.once('error', reject);
@@ -674,7 +683,13 @@ try {
     await new Promise((resolve, reject) => reservation.close((error) => error ? reject(error) : resolve()));
     browserOrigin = `http://127.0.0.1:${developmentPort}`;
   }
-  const origin = await launchApplication(installation, '0', values.mode === 'proxy' ? browserOrigin : undefined, gitScaleFixture?.importRoot);
+  if (values.mode === 'trusted-proxy') {
+    edge = await prepareTrustedProxy({ binary: values.nginx, work, repo, edgePort: developmentPort });
+    browserOrigin = edge.origin;
+    sensitiveValues.push(...edge.secrets);
+  }
+  const origin = await launchApplication(installation, '0', values.mode === 'proxy' ? browserOrigin : undefined, gitScaleFixture?.importRoot, edge?.jvmArgs);
+  if (edge) nginx = await edge.launch(origin, startOwned);
   report.origin = origin;
   browserOrigin ??= origin;
   const observeNativeVisibility = values.mode === 'restart';
@@ -691,7 +706,7 @@ try {
     'Browser temporary directory must remain inside the repository');
   report.browserTempDirectory = browserTmp;
   await fs.mkdir(profile);
-  browser = startOwned(chromeBinary, [...(observeNativeVisibility ? [] : ['--headless=new']), '--disable-gpu', ...(values['no-sandbox'] ? ['--no-sandbox'] : []), '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-extensions', '--disable-default-apps', '--disable-sync', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', `--user-data-dir=${profile}`, 'about:blank'], {
+  browser = startOwned(chromeBinary, [...(edge ? [edge.chromePin] : []), ...(observeNativeVisibility ? [] : ['--headless=new']), '--disable-gpu', ...(values['no-sandbox'] ? ['--no-sandbox'] : []), '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-extensions', '--disable-default-apps', '--disable-sync', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', `--user-data-dir=${profile}`, 'about:blank'], {
     cwd: repo, env: { ...process.env, TMPDIR: browserTmpForProcess }, stdio: ['ignore', 'ignore', 'pipe'],
   });
   browser.stderr.on('data', (chunk) => { browserError = (browserError + chunk).slice(-1048576); });
@@ -723,6 +738,12 @@ try {
   report.browser = await cdp.call('Browser.getVersion');
   report.browserSandboxDisabled = values['no-sandbox'];
   report.cspDetectorProbe = await qualifyCspDetector();
+  if (edge) {
+    const bootstrapUrl = await waitFor(() => applicationOutput.split(/\s+/).find(part => part.startsWith(edge.origin + '/nested/#bootstrap=')), 'public bootstrap handoff');
+    sensitiveValues.push(new URL(bootstrapUrl).hash.slice('#bootstrap='.length));
+    const tab = await makeTarget({ stage: 'trusted-proxy' });
+    report.trustedProxy = await qualifyTrustedProxy({ edge, child: nginx, bootstrapUrl, cdp, tab, ready, evaluate, waitFor });
+  }
   if (legacyFixture) {
     const tab = await makeTarget({ stage: 'legacy' });
     const bootstrapUrl = await waitFor(() => applicationOutput.split(/\s+/).find(part => part.startsWith(origin + '/login#bootstrap=')), 'legacy local bootstrap handoff');
@@ -1480,7 +1501,7 @@ try {
   } else if (lastTarget && !lastTarget.initializationComplete) report.failureScreenshotSkipped = 'Target initialization failed before page commands completed';
 } finally {
   if (cdp) await cdp.call('Browser.close').catch(() => {});
-  const cleanup = await Promise.allSettled([stop(browser), stop(application), stop(vite)]);
+  const cleanup = await Promise.allSettled([stop(browser), stop(application), stop(vite), stop(nginx)]);
   if (values.mode === 'logs') report.serverDownloadPhases = serverPhaseReport(applicationPhases);
   if (values.mode === 'restart' && application && forcedKill.has(application)) {
     report.status = 'failed'; report.forcedShutdown = true; process.exitCode = 1;

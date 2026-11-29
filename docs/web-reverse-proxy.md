@@ -12,9 +12,15 @@ reverse proxy that runs **on the same host** as the JVM. It is not a multi-user 
 
 ## Proposed topology (qualification pending)
 
-These adapters and the test-owned fixture are a proposal for review under #613, not an approved
-production topology. #216/#613/#614/#480/#161 remain open for acceptance and prerequisite #174;
-HTTP fixture coverage does not complete real-proxy/TLS/browser qualification.
+The proposed reference adapter is **nginx 1.30.8**, built with the bundled
+`ngx_http_auth_basic_module` and `ngx_http_ssl_module`. Its password file contains one
+operator. The [versioned fixture](../scripts/fixtures/nginx-single-operator.conf.in) preserves
+the public prefix, terminates TLS, strips Authorization, and replaces the upstream credential.
+The JVM requires both the listed loopback peer and that credential on every routed request.
+Service-private files and separate service identities protect production credentials.
+
+Review this fixture under #613. Accepting a production topology remains an operator/product
+decision. #174 remains the event and resource prerequisite for #216/#614 closeout.
 
 ```mermaid
 flowchart LR
@@ -68,14 +74,17 @@ protocol, exact Host and Origin, and the base path. Browsers send `Origin: https
 HTTPS, so the exact-origin check and the cookie attributes are what bind the session to TLS; the
 forwarded protocol is a consistency check that catches a misconfigured hop.
 
-The proposed reference fixture is the test-owned, basic-authenticating nginx-like hop in
-`src/test/kotlin/decompengine/web/WebReverseProxyProfileTest.kt`: it refuses unauthenticated
-requests itself, strips the operator credential, overwrites the private upstream credential and
-forwarding headers, enforces the declared Content-Length edge ceiling, and buffers responses
-unless they carry `X-Accel-Buffering: no`. Login traverses this hop; direct token/cookie replay
-from the proxy's own source address without the upstream secret is a negative control. The nginx (1.25.1 or later,
-`auth_basic`) and Caddy (2.8 or later, `basic_auth`) configurations below are maintained examples
-of that topology; this repository has not qualified those products' binaries.
+The packaged driver exercises the real nginx fixture with a fresh certificate, operator
+password and upstream secret per run. Its Node TLS client trusts the fixture certificate.
+Chromium trusts the fixture public key for this run, answers the Basic challenge, exchanges
+the bootstrap fragment and exercises CSRF and revocation. Credentials are removed with the
+owned work directory. Run `node scripts/check-packaged-web-browser.mjs --mode trusted-proxy
+--archive /absolute/distribution.zip --chrome /absolute/chrome --java-home /absolute/jdk
+--nginx /absolute/nginx` under the pinned Node.
+
+`WebReverseProxyProfileTest` separately covers direct JVM clients, invalid profiles, and
+streaming/upload behavior through a test-owned buffering HTTP hop. The Caddy configuration
+below is an unqualified example.
 
 ## Forwarded-header allowlist
 
@@ -249,5 +258,5 @@ access and environment; it holds this credential. Run the JVM with `--trusted-pr
   users leaves only the workbench bootstrap/session protecting those users.
 - Session records, CSRF keys and bootstrap tokens are process-local; restarting the JVM signs out
   every browser, as it does locally.
-- Qualification here is HTTP-level, against the real listener and the test-owned hop above. It does
-  not cover a particular proxy build, certificate management or a browser behind a real proxy.
+- The TLS fixture uses an ephemeral certificate and a loopback edge. Production certificate issuance,
+  renewal, public network deployment and edge streaming/resource qualification remain separate.

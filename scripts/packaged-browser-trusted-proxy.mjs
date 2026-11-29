@@ -1,0 +1,91 @@
+// Test-only loopback TLS edge. Runtime credentials live in the owned private work directory.
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash, randomBytes, X509Certificate } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { get } from 'node:https';
+import { join } from 'node:path';
+
+export async function prepareTrustedProxy({ binary, work, repo, edgePort }) {
+  const version = spawnSync(binary, ['-v'], { encoding: 'utf8' });
+  assert.equal(version.status, 0, 'nginx -v failed');
+  assert.equal(version.stderr.trim(), 'nginx version: nginx/1.30.8');
+  const dir = join(work, 'nginx');
+  await mkdir(dir, { mode: 0o700 });
+  const secret = randomBytes(32).toString('hex');
+  const password = randomBytes(24).toString('hex');
+  const hashed = execFileSync('openssl', ['passwd', '-6', '-stdin'], { input: password + '\n', encoding: 'utf8' }).trim();
+  const writePrivate = (name, value) => writeFile(join(dir, name), value, { mode: 0o600, flag: 'wx' });
+  await writePrivate('operator.htpasswd', `operator:${hashed}\n`);
+  await writePrivate('upstream-secret.conf', `proxy_set_header X-Decomp-Proxy-Secret "${secret}";\n`);
+  await writePrivate('jvm.secret', secret);
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=127.0.0.1',
+    '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', 'key.pem', '-out', 'cert.pem'], { cwd: dir, stdio: 'ignore' });
+  const ca = await readFile(join(dir, 'cert.pem'));
+  const spki = new X509Certificate(ca).publicKey.export({ type: 'spki', format: 'der' });
+  const origin = `https://127.0.0.1:${edgePort}`;
+  const authorization = 'Basic ' + Buffer.from('operator:' + password).toString('base64');
+  return {
+    origin, password, secrets: [secret, password, authorization], ca, authorization,
+    chromePin: '--ignore-certificate-errors-spki-list=' + createHash('sha256').update(spki).digest('base64'),
+    jvmArgs: ['--public-origin', origin, '--trusted-proxy', '127.0.0.1', '--proxy-secret-file', join(dir, 'jvm.secret')],
+    async launch(upstream, startOwned) {
+      const template = await readFile(join(repo, 'scripts/fixtures/nginx-single-operator.conf.in'), 'utf8');
+      await writePrivate('nginx.conf', template.replace('@EDGE_PORT@', String(edgePort)).replace('@JVM_PORT@', new URL(upstream).port));
+      return startOwned(binary, ['-e', 'stderr', '-p', dir, '-c', 'nginx.conf'], { cwd: dir, stdio: 'ignore' });
+    },
+  };
+}
+
+function edgeStatus(edge, headers) {
+  return new Promise((resolve, reject) => {
+    const request = get(edge.origin + '/nested/api/v1/bootstrap', { ca: edge.ca, headers, agent: false }, response => {
+      response.resume();
+      resolve(response.statusCode);
+    });
+    request.setTimeout(5000, () => request.destroy(new Error('nginx TLS response deadline')));
+    request.on('error', reject);
+  });
+}
+
+export async function qualifyTrustedProxy({ edge, child, bootstrapUrl, cdp, tab, ready, evaluate, waitFor }) {
+  await waitFor(async () => {
+    if (child.exitCode !== null || child.signalCode !== null) throw new Error('nginx exited before TLS readiness');
+    try { return await edgeStatus(edge, {}) === 401; }
+    catch (error) { if (error.code !== 'ECONNREFUSED') throw error; return false; }
+  }, 'nginx Basic authentication challenge');
+  const auth = { Authorization: edge.authorization, Accept: 'application/json' };
+  assert.equal(await edgeStatus(edge, { ...auth, 'X-Forwarded-User': 'fixture' }), 403);
+  assert.equal(await edgeStatus(edge, { ...auth, Origin: 'https://other.invalid' }), 403);
+  assert.equal(await edgeStatus(edge, { ...auth, 'X-Decomp-Proxy-Secret': 'discard-at-edge' }), 401);
+  const { sessionId } = tab;
+  cdp.on('Fetch.requestPaused', event => {
+    void cdp.call('Fetch.continueRequest', { requestId: event.requestId }, sessionId).catch(() => {});
+  }, sessionId);
+  cdp.on('Fetch.authRequired', event => {
+    const allowed = event.authChallenge.origin === edge.origin && event.authChallenge.source === 'Server' &&
+      event.authChallenge.scheme === 'basic' && event.authChallenge.realm === 'workbench';
+    void cdp.call('Fetch.continueWithAuth', { requestId: event.requestId, authChallengeResponse: allowed
+      ? { response: 'ProvideCredentials', username: 'operator', password: edge.password }
+      : { response: 'CancelAuth' } }, sessionId).catch(() => {});
+  }, sessionId);
+  await cdp.call('Fetch.enable', { handleAuthRequests: true }, sessionId);
+  await cdp.call('Page.navigate', { url: bootstrapUrl }, sessionId);
+  await ready(tab, "document.body.innerText.includes('Local session connected.') && location.hash === ''", 'TLS session exchange');
+  const { cookies } = await cdp.call('Network.getCookies', { urls: [edge.origin + '/nested/'] }, sessionId);
+  const session = cookies.filter(cookie => cookie.name.startsWith('__Secure-decomp_session_'));
+  assert.equal(session.length, 1);
+  const { secure, httpOnly, sameSite, path, domain } = session[0];
+  assert.deepEqual({ secure, httpOnly, sameSite, path, domain }, { secure: true, httpOnly: true, sameSite: 'Strict', path: '/nested/', domain: '127.0.0.1' });
+  const statuses = await evaluate(tab, `(async () => {
+    const read = () => fetch('/nested/api/v1/bootstrap', { headers: { Accept: 'application/json' } });
+    const first = await read();
+    const csrf = (await first.json()).data.csrfToken;
+    const logout = headers => fetch('/nested/api/v1/session', { method: 'DELETE',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...headers } });
+    return [first.status, (await logout({})).status, (await logout({ 'X-CSRF-Token': csrf })).status, (await read()).status];
+  })()`);
+  assert.deepEqual(statuses, [200, 403, 204, 401]);
+  return { adapter: 'nginx/1.30.8 auth_basic', singleOperator: true, certificateTrust: 'fixture SPKI pin in Chromium, fixture CA in Node',
+    secure, httpOnly, sameSite, path, domain, readMissingCsrfLogoutRevoked: statuses };
+}
