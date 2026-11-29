@@ -296,9 +296,9 @@ function once(text, anchor) {
   return index;
 }
 const IMPORT = "import { createServerPhaseCollector, serverPhaseReport } from './packaged-browser-log-server-phases.mjs';\n";
-const LAUNCH = "async function launchApplication(installation, port = '0', frontendOrigin, gitImportRoot) {";
+const LAUNCH = 'async function launchApplication(';
 const RING_CALLBACK = "  application.stderr.on('data', (chunk) => { applicationError = (applicationError + chunk).slice(-1048576); phases?.push(chunk); });\n";
-const ALL_SETTLED = '  const cleanup = await Promise.allSettled([stop(browser), stop(application), stop(vite)]);\n';
+const ALL_SETTLED = '  const cleanup = await Promise.allSettled([stop(browser), stop(application), stop(vite), stop(nginx)]);\n';
 const FIELD = "  if (values.mode === 'logs') report.serverDownloadPhases = serverPhaseReport(applicationPhases);\n";
 const FINALLY = "} finally {\n  if (cdp) await cdp.call('Browser.close').catch(() => {});";
 const FINALLY_END = "console.log(`Shutdown ${report.shutdownConfirmed ? 'confirmed' : 'UNCONFIRMED'}. Report: ${join(root, 'report.json')}`);\n}";
@@ -349,7 +349,7 @@ function launchContext(mode, factory, { failAt = 0, failure = new Error('synthet
     },
     waitFor: async (check) => { children.at(-1).stdout.emit('data', Buffer.from('ready http://127.0.0.1:4000\n')); return check(); },
     createServerPhaseCollector: factory,
-    application: undefined, applicationOutput: '', applicationError: '', applicationPhases: null,
+    application: undefined, nginx: undefined, applicationOutput: '', applicationError: '', applicationPhases: null,
   });
   vm.runInContext(launchSlice(), context);
   return { context, children };
@@ -436,7 +436,7 @@ async function runFinalizer(body, { mode = 'logs', collector = null, rejectAppli
       if (child === application && recordDuringStop) collector.push(Buffer.from(recordDuringStop));
       if (child === application && rejectApplication) throw new Error('stop failed');
     },
-    browser: { name: 'browser' }, application, vite: undefined, values: { mode, 'keep-workdir': false }, forcedKill: new Set(), report,
+    browser: { name: 'browser' }, application, vite: undefined, nginx: undefined, values: { mode, 'keep-workdir': false }, forcedKill: new Set(), report,
     safeDiagnostic: (value) => String(value), process: processFake,
     cdpDiagnostics: { snapshot: () => { log.push('cdpDiagnostics'); return { targets: 0 }; } },
     removeOwnedWork: async () => { log.push('removeOwnedWork'); },
