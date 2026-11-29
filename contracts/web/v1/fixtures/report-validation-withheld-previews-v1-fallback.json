@@ -1,0 +1,29 @@
+{
+  "apiVersion": 1,
+  "kind": "report",
+  "requestId": "request_withheld_previews",
+  "data": {
+    "reportId": "validation_0ed4f98b17c76359a75f146470ced2c734a25e8972b4acc3e436caeb81f2f1f6",
+    "binding": {
+      "jobId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "runId": "run_selected",
+      "revisionId": "root_111111111111111111111111"
+    },
+    "reportType": "revision-validation",
+    "adapterVersion": 1,
+    "producerSchemaVersion": 2,
+    "state": "partial",
+    "authority": "observations",
+    "sourceArtifact": null,
+    "acceptance": "not-evaluated",
+    "acceptanceArtifactId": null,
+    "limitations": [
+      "Preview withheld by the server’s privacy policy: this case page contains output previews that this client version cannot display. Reload the workbench to read the page’s remaining case facts. No output bytes are served and no case result is inferred from this response.",
+      "Recorded operation observations bound to this source and corpus; not an acceptance or equivalence decision.",
+      "Integrity checks do not qualify independent containment, physical resource bounds, authentication or ACP decompilation effectiveness."
+    ],
+    "summary": null,
+    "validationCases": null,
+    "validationFailure": null
+  }
+}

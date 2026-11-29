@@ -314,9 +314,21 @@ private fun recordedValidationOutputSha256(encoded: String): String {
 
 /** Decode only bounded complete base64 groups; full-byte comparison above never uses this prefix. */
 private fun recordedValidationPreview(encoded: Pair<String, Long>): RecordedRepairValidationPreview {
-    val count = minOf(encoded.second, 128L).toInt()
+    val count = minOf(encoded.second, MAXIMUM_RECORDED_VALIDATION_PREVIEW_BYTES.toLong()).toInt()
     val characters = minOf(encoded.first.length, ((count + 2) / 3) * 4)
     val bytes = java.util.Base64.getDecoder().decode(encoded.first.substring(0, characters)).copyOf(count)
+    return canonicalRecordedValidationPreview(bytes, encoded.second)
+}
+
+internal const val MAXIMUM_RECORDED_VALIDATION_PREVIEW_BYTES = 128
+
+/**
+ * The one spelling of a recorded output prefix: sixteen lowercase hexadecimal bytes per line, and escaped
+ * strict UTF-8 when the prefix decodes. The redaction policy recomputes it to recognize a preview it may serve.
+ */
+internal fun canonicalRecordedValidationPreview(bytes: ByteArray, totalBytes: Long): RecordedRepairValidationPreview {
+    require(bytes.size <= MAXIMUM_RECORDED_VALIDATION_PREVIEW_BYTES && bytes.size.toLong() == minOf(totalBytes, MAXIMUM_RECORDED_VALIDATION_PREVIEW_BYTES.toLong()))
+    val count = bytes.size
     val hexadecimal = "0123456789abcdef"
     val hex = buildString {
         bytes.forEachIndexed { index, byte ->
@@ -331,7 +343,7 @@ private fun recordedValidationPreview(encoded: Pair<String, Long>): RecordedRepa
         .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
         .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
     // A truncated UTF-8 suffix stays undecoded; malformed bytes are never replaced or dropped.
-    val result = decoder.decode(input, output, encoded.second == count.toLong())
+    val result = decoder.decode(input, output, totalBytes == count.toLong())
     val textBytes = input.position().takeIf { result.isUnderflow }
     val text = textBytes?.let {
         output.flip()
@@ -360,7 +372,7 @@ private fun recordedValidationPreview(encoded: Pair<String, Long>): RecordedRepa
             }
         }
     }
-    return RecordedRepairValidationPreview(encoded.second, count, hex, text, textBytes)
+    return RecordedRepairValidationPreview(totalBytes, count, hex, text, textBytes)
 }
 
 /** Canonical base64 has one spelling per byte sequence, so equality needs no decoded payload copy. */

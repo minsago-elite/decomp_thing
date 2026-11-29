@@ -688,9 +688,8 @@ internal fun renderRecordedRepairHistory(job: Job, view: RecordedRepairHistoryVi
             if (value == null) return ""
             if (value.totalBytes == 0L) return "<p>$label: empty output (0 bytes).</p>"
             // The same whole-prefix decision as the versioned report: neither spelling is shown.
-            if (redaction.withholdsBytePreview(value.hex, value.text, value.truncated))
-                return "<p>$label byte preview withheld: the first ${value.prefixBytes} of ${value.totalBytes} recorded bytes " +
-                    "contain a credential or private host path.</p>"
+            if (redaction.withholdsBytePreview(value))
+                return "<p>$label: $RECORDED_VALIDATION_PREVIEW_WITHHELD (${value.totalBytes} recorded bytes).</p>"
             val bound = if (value.truncated) "Showing first ${value.prefixBytes} of ${value.totalBytes} bytes; preview truncated."
                 else "Showing all ${value.totalBytes} bytes; preview complete."
             val text = value.text?.let { "<p>Escaped UTF-8 prefix (${value.textBytes} bytes).</p><pre>${it.escapeHtml()}</pre>" }

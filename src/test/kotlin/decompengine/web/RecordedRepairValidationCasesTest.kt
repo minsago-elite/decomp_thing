@@ -849,7 +849,7 @@ class RecordedRepairValidationCasesTest {
         val rendered = html(f, redaction = policy)
         for (secret in listOf(canary, "/home/someone", hexadecimal("CAN".toByteArray()), hexadecimal("/home/someon".toByteArray())))
             assertFalse(secret in rendered, secret)
-        assertTrue("Original byte preview withheld: the first ${original.size} of ${original.size} recorded bytes contain a credential or private host path." in rendered)
+        assertTrue("<p>Original: Preview withheld by the server’s privacy policy (${original.size} recorded bytes).</p>" in rendered)
         assertTrue("clean rebuilt output" in rendered)
         // Matching streams are withheld on both sides; a policy without the credential still hides the host path.
         val same = publicWebApiData("report", apiReport(stdoutPair(original)), WebRedactionPolicy.BASELINE).jsonObject
@@ -857,6 +857,132 @@ class RecordedRepairValidationCasesTest {
         assertEquals(same.getValue("originalStdoutPreview"), same.getValue("rebuiltStdoutPreview"))
         assertEquals(JsonPrimitive(true), same.getValue("originalStdoutPreview").jsonObject.getValue("withheld"))
         assertEquals(JsonPrimitive(true), same.getValue("stdoutMatches"))
+    }
+    /** One request to the versioned route's own response function, with the listener policy installed. */
+    private class ServedReport(val status: Int, val body: String)
+    private fun serveValidationReport(policy: WebRedactionPolicy, report: JsonObject, method: String = "GET",
+        previews: List<String> = emptyList()): ServedReport {
+        var reads = 0
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress(java.net.InetAddress.getLoopbackAddress(), 0), 0)
+        val context = server.createContext("/report") { exchange ->
+            try { sendRecordedValidationReport(exchange) { reads++; report } }
+            catch (denied: WebAccessDenied) { exchange.sendResponseHeaders(denied.status, -1); exchange.close() }
+        }
+        WebRedactionPolicy.install(context, policy)
+        server.start()
+        try {
+            val connection = java.net.URI("http://127.0.0.1:${server.address.port}/report").toURL().openConnection() as java.net.HttpURLConnection
+            connection.requestMethod = method
+            for (value in previews) connection.addRequestProperty(VALIDATION_PREVIEWS_HEADER, value)
+            val status = connection.responseCode
+            val body = (if (status < 400) connection.inputStream else connection.errorStream)?.use { it.readBytes() }?.toString(Charsets.UTF_8).orEmpty()
+            // A refused header is decided before the receipt is read.
+            assertEquals(if (status == 200) 1 else 0, reads)
+            return ServedReport(status, body)
+        } finally { server.stop(0) }
+    }
+
+    /**
+     * The served `data` must equal the committed contract fixture that the SPA, export and packaged checks consume.
+     * Every differing document is written under build/ before the test fails, so they can be reviewed together.
+     */
+    private val changedContractFixtures = mutableListOf<String>()
+    private fun checkContractFixture(name: String, kind: String, data: JsonElement) {
+        val path = Path.of("contracts/web/v1/fixtures/$name.json")
+        val document = buildJsonObject { put("apiVersion", 1); put("kind", kind); put("requestId", "request_withheld_previews"); put("data", data) }
+        val committed = runCatching { Json.parseToJsonElement(java.nio.file.Files.readString(path)) }.getOrNull()
+        if (committed != document) {
+            val actual = Path.of("build/contract-fixtures/$name.json")
+            java.nio.file.Files.createDirectories(actual.parent)
+            java.nio.file.Files.writeString(actual, Json { prettyPrint = true; prettyPrintIndent = "  " }.encodeToString(JsonElement.serializer(), document) + "\n")
+            changedContractFixtures += "$path is not what the server serves for this receipt; the served document was written to $actual"
+        }
+    }
+
+    @Test fun `a receipt cut inside a UTF-8 credential is withheld for declaring clients and has no case detail for original v1 clients`() {
+        val secret = "日本語-canary-for-validation"
+        val policy = WebRedactionPolicy.create(mapOf("DECOMP_TEST_TOKEN" to secret), emptyList(), emptyList())
+        // The 128-byte prefix ends with the credential's first character and one byte of its second:
+        // four bytes, the smallest overlap that is withheld, split inside a UTF-8 character.
+        val cut = secret.toByteArray().copyOf(4)
+        val original = ByteArray(124) { 65 } + secret.toByteArray() + " tail\n".toByteArray()
+        val rebuilt = "clean rebuilt output\n".toByteArray()
+        assertContentEquals(original.copyOf(128), ByteArray(124) { 65 } + cut); assertEquals(3, "日".toByteArray().size)
+        // Case 1 records equal streams; case 2 records the same original against a different rebuilt stream.
+        var f = fixture()
+        for ((scope, bytes) in listOf(1 to original, 2 to original, 3 to original, 4 to rebuilt))
+            f = output(f, scope, mapOf("stdoutBase64" to encoded(bytes)))
+        f = rebind(f, JsonObject(f.root + ("matches" to JsonPrimitive(false))))
+        // The retained receipt is the unchanged record: the producer reads the exact prefix from it.
+        val recorded = requireNotNull(page(f).cases.first().originalStdoutPreview)
+        assertEquals(161L, recorded.totalBytes); assertEquals(128, recorded.prefixBytes); assertEquals(127, recorded.textBytes)
+        assertEquals("A".repeat(124) + "日", recorded.text); assertTrue(recorded.hex.endsWith("41 41 41 41 e6 97 a5 e6"))
+        assertTrue(policy.withholdsBytePreview(recorded)); assertFalse(WebRedactionPolicy.BASELINE.withholdsBytePreview(recorded))
+        val report = apiReport(f)
+        val history = WebRevisionValidationReports { _, _, _ -> error("receipt must not be read") }
+            .history(apiJob, apiRun, null) { _, _, _ -> discoveryCapture(apiSnapshot(f)) }
+        val hidden = listOf(secret, "日", "e6 97 a5", "41 41", "AAAA")
+
+        // A client that declares withheld previews keeps every other fact of the page.
+        val declared = serveValidationReport(policy, report, previews = listOf("withheld"))
+        assertEquals(200, declared.status); for (value in hidden) assertFalse(value in declared.body, value)
+        val data = Json.parseToJsonElement(declared.body).jsonObject.getValue("data").jsonObject
+        assertEquals("available", data.getValue("state").jsonPrimitive.content)
+        assertEquals(report.getValue("summary"), data.getValue("summary"))
+        val rows = data.getValue("validationCases").jsonObject.getValue("items").jsonArray.map { it.jsonObject }
+        val unredacted = report.getValue("validationCases").jsonObject.getValue("items").jsonArray.map { it.jsonObject }
+        val withheld = buildJsonObject {
+            put("totalBytes", "161"); put("prefixBytes", 128); put("hex", ""); put("text", JsonNull); put("textBytes", JsonNull)
+            put("truncated", true); put("withheld", true)
+        }
+        assertEquals(JsonObject(unredacted[0] + mapOf("originalStdoutPreview" to withheld, "rebuiltStdoutPreview" to withheld)), rows[0])
+        assertEquals(JsonObject(unredacted[1] + ("originalStdoutPreview" to withheld)), rows[1])
+        assertEquals(listOf("matched", "mismatch"), rows.map { it.getValue("outcome").jsonPrimitive.content })
+        assertEquals("clean rebuilt output\\n\n", rows[1].getValue("rebuiltStdoutPreview").jsonObject.getValue("text").jsonPrimitive.content)
+        assertEquals(JsonObject(report - "validationCases"), JsonObject(data - "validationCases"))
+
+        // A client that does not declare them is an original v1 decoder: no row can omit a prefix there, so
+        // the same redacted report is served without case detail rather than as an undecodable page.
+        for (method in listOf("GET", "HEAD")) {
+            val undeclared = serveValidationReport(policy, report, method)
+            assertEquals(200, undeclared.status)
+            if (method == "HEAD") { assertEquals("", undeclared.body); continue }
+            for (value in hidden + listOf("withheld\":", "clean rebuilt")) assertFalse(value in undeclared.body, value)
+            val fallback = Json.parseToJsonElement(undeclared.body).jsonObject.getValue("data").jsonObject
+            assertEquals(publicRecordedValidationReport(report, policy, withheldAccepted = false), fallback)
+            assertEquals("partial", fallback.getValue("state").jsonPrimitive.content)
+            for (name in listOf("summary", "validationCases", "validationFailure")) assertEquals(JsonNull, fallback.getValue(name), name)
+            assertEquals(listOf(JsonPrimitive(VALIDATION_PREVIEWS_UNSUPPORTED_LIMITATION)) + report.getValue("limitations").jsonArray,
+                fallback.getValue("limitations").jsonArray.toList())
+            assertTrue(RECORDED_VALIDATION_PREVIEW_WITHHELD in VALIDATION_PREVIEWS_UNSUPPORTED_LIMITATION)
+            assertTrue(VALIDATION_PREVIEWS_UNSUPPORTED_LIMITATION.length <= 500)
+            // Identity, binding and every authority field are the declared report's: only the detail is absent.
+            val detail = setOf("state", "summary", "validationCases", "limitations")
+            assertEquals(JsonObject(data - detail), JsonObject(fallback - detail))
+            checkContractFixture("report-validation-withheld-previews-v1-fallback", "report", fallback)
+        }
+        checkContractFixture("report-validation-withheld-previews", "report", data)
+        checkContractFixture("validation-history-withheld-previews", "validationHistory", history)
+
+        // The header is an explicit closed opt-in, refused before any receipt is read.
+        for (values in listOf(listOf("Withheld"), listOf("verbatim"), listOf(""), listOf("withheld", "withheld"), listOf("withheld, withheld")))
+            assertEquals(422, serveValidationReport(policy, report, previews = values).status, values.toString())
+        // A page with nothing to withhold is the same document for both kinds of client, as is the failure report.
+        val clean = apiReport(fixture(mismatch = true))
+        assertEquals(serveValidationReport(policy, clean).body.substringAfter("\"data\":"),
+            serveValidationReport(policy, clean, previews = listOf("withheld")).body.substringAfter("\"data\":"))
+        assertEquals(clean, publicRecordedValidationReport(clean, policy, withheldAccepted = false))
+
+        // The legacy page takes the same decision from the same policy and shows neither spelling.
+        val rendered = html(f, redaction = policy)
+        for (value in hidden) assertFalse(value in rendered, value)
+        assertEquals(3, Regex(Regex.escape("Preview withheld by the server’s privacy policy (161 recorded bytes).")).findAll(rendered).count())
+        assertTrue("<p>Original: Preview withheld by the server’s privacy policy (161 recorded bytes).</p>" in rendered)
+        assertTrue("<p>Rebuilt: Preview withheld by the server’s privacy policy (161 recorded bytes).</p>" in rendered)
+        assertTrue("clean rebuilt output" in rendered); assertTrue("Different" in rendered)
+        // Without the configured credential nothing here is redactable: the same receipt is shown in full.
+        assertTrue("41 41 41 41 e6 97 a5 e6" in html(f))
+        assertEquals(emptyList(), changedContractFixtures.distinct())
     }
     @Test fun `unknown and unsupported producer reports do not fabricate versioned case detail`() {
         val f = fixture(); val unknown = apiReport(f, primary = null)
