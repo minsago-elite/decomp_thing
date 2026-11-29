@@ -1,0 +1,25 @@
+{
+  "apiVersion": 1,
+  "kind": "artifact",
+  "requestId": "request_artifact_receipt",
+  "data": {
+    "artifactId": "receipt_0123456789abcdef0123456789abcdef_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "binding": {
+      "jobId": "1234567890abcdef1234567890abcdef",
+      "runId": "run_example_1",
+      "revisionId": "revision_example_1"
+    },
+    "displayName": "validation_receipt.json",
+    "mediaType": "application/json",
+    "sizeBytes": "4096",
+    "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "contentHref": "/api/v1/jobs/1234567890abcdef1234567890abcdef/artifacts/receipt_0123456789abcdef0123456789abcdef_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/content",
+    "role": "raw-evidence",
+    "derivedFromArtifactId": null,
+    "family": "validation-receipt",
+    "verification": "attempt-commitment-checked",
+    "content": {
+      "projection": "redacted"
+    }
+  }
+}
