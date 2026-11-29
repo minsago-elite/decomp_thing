@@ -1,0 +1,730 @@
+{
+  "$defs": {
+    "candidate": {
+      "additionalProperties": false,
+      "properties": {
+        "executable": {
+          "$ref": "#/$defs/executable"
+        },
+        "modules": {
+          "items": {
+            "$ref": "#/$defs/moduleRevision"
+          },
+          "maxItems": 4096,
+          "minItems": 1,
+          "type": "array"
+        },
+        "sourceRevisionSha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "required": [
+        "sourceRevisionSha256",
+        "executable",
+        "modules"
+      ],
+      "type": "object"
+    },
+    "event": {
+      "additionalProperties": false,
+      "properties": {
+        "candidate": {
+          "$ref": "#/$defs/candidate"
+        },
+        "mismatches": {
+          "items": {
+            "$ref": "#/$defs/mismatch"
+          },
+          "maxItems": 1048576,
+          "type": "array"
+        },
+        "moduleChanges": {
+          "additionalProperties": false,
+          "properties": {
+            "added": {
+              "items": {
+                "$ref": "#/$defs/moduleId"
+              },
+              "maxItems": 4096,
+              "type": "array"
+            },
+            "previousSequence": {
+              "oneOf": [
+                {
+                  "maximum": 64,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "removed": {
+              "items": {
+                "$ref": "#/$defs/moduleId"
+              },
+              "maxItems": 4096,
+              "type": "array"
+            },
+            "revised": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "moduleId": {
+                    "$ref": "#/$defs/moduleId"
+                  },
+                  "previousSourceRevisionSha256": {
+                    "$ref": "#/$defs/sha256"
+                  },
+                  "sourceRevisionSha256": {
+                    "$ref": "#/$defs/sha256"
+                  }
+                },
+                "required": [
+                  "moduleId",
+                  "previousSourceRevisionSha256",
+                  "sourceRevisionSha256"
+                ],
+                "type": "object"
+              },
+              "maxItems": 4096,
+              "type": "array"
+            },
+            "unchanged": {
+              "maximum": 4096,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "previousSequence",
+            "added",
+            "removed",
+            "revised",
+            "unchanged"
+          ],
+          "type": "object"
+        },
+        "observationBase64": {
+          "maxLength": 89478488,
+          "minLength": 4,
+          "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
+        "observationBytes": {
+          "maximum": 67108864,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "observationSha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "previousLedgerSha256": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "runId": {
+          "$ref": "#/$defs/id"
+        },
+        "sequence": {
+          "maximum": 64,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "summary": {
+          "additionalProperties": false,
+          "properties": {
+            "cases": {
+              "maximum": 1048576,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "infrastructureFailed": {
+              "maximum": 1048576,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "matchingObserved": {
+              "maximum": 1048576,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "mismatchRecords": {
+              "maximum": 1048576,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "mismatchingObserved": {
+              "maximum": 1048576,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "notRun": {
+              "maximum": 1048576,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "observed": {
+              "maximum": 1048576,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "cases",
+            "observed",
+            "notRun",
+            "infrastructureFailed",
+            "matchingObserved",
+            "mismatchingObserved",
+            "mismatchRecords"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "sequence",
+        "previousLedgerSha256",
+        "runId",
+        "observationSha256",
+        "observationBytes",
+        "observationBase64",
+        "candidate",
+        "moduleChanges",
+        "summary",
+        "mismatches"
+      ],
+      "type": "object"
+    },
+    "executable": {
+      "additionalProperties": false,
+      "properties": {
+        "bytes": {
+          "maximum": 134217728,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "required": [
+        "bytes",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "id": {
+      "maxLength": 128,
+      "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$",
+      "type": "string"
+    },
+    "indexEntry": {
+      "additionalProperties": false,
+      "properties": {
+        "artifactPath": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/path"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "candidateSourceRevisions": {
+          "items": {
+            "$ref": "#/$defs/sha256"
+          },
+          "maxItems": 64,
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "caseId": {
+          "$ref": "#/$defs/id"
+        },
+        "dimension": {
+          "maxLength": 4128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "execution",
+            "exit-code",
+            "stdout",
+            "stderr",
+            "artifact-presence",
+            "artifact-content",
+            "artifact-mode"
+          ]
+        },
+        "mismatchId": {
+          "$ref": "#/$defs/mismatchId"
+        },
+        "module": {
+          "$ref": "#/$defs/id"
+        },
+        "sequences": {
+          "items": {
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "maxItems": 64,
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "state": {
+          "enum": [
+            "open",
+            "absent-at-latest-event"
+          ]
+        }
+      },
+      "required": [
+        "mismatchId",
+        "caseId",
+        "kind",
+        "dimension",
+        "artifactPath",
+        "module",
+        "state",
+        "sequences",
+        "candidateSourceRevisions"
+      ],
+      "type": "object"
+    },
+    "mismatch": {
+      "additionalProperties": false,
+      "properties": {
+        "artifactPath": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/path"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "caseId": {
+          "$ref": "#/$defs/id"
+        },
+        "dimension": {
+          "maxLength": 4128,
+          "minLength": 1,
+          "type": "string"
+        },
+        "expected": {
+          "$ref": "#/$defs/value"
+        },
+        "failureCode": {
+          "oneOf": [
+            {
+              "enum": [
+                "blocked-by-infrastructure-failure",
+                "not-requested",
+                "candidate-unexecutable",
+                "collection-failed",
+                "process-launch-failed",
+                "resource-limit",
+                "runner-failed",
+                "sandbox-failed",
+                "timeout"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "enum": [
+            "execution",
+            "exit-code",
+            "stdout",
+            "stderr",
+            "artifact-presence",
+            "artifact-content",
+            "artifact-mode"
+          ]
+        },
+        "mismatchId": {
+          "$ref": "#/$defs/mismatchId"
+        },
+        "module": {
+          "$ref": "#/$defs/id"
+        },
+        "observed": {
+          "$ref": "#/$defs/value"
+        }
+      },
+      "required": [
+        "mismatchId",
+        "caseId",
+        "kind",
+        "dimension",
+        "artifactPath",
+        "module",
+        "expected",
+        "observed",
+        "failureCode"
+      ],
+      "type": "object"
+    },
+    "mismatchId": {
+      "maxLength": 256,
+      "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*-[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "moduleId": {
+      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$",
+      "type": "string"
+    },
+    "moduleRevision": {
+      "additionalProperties": false,
+      "properties": {
+        "moduleId": {
+          "$ref": "#/$defs/moduleId"
+        },
+        "sourceRevisionSha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "required": [
+        "moduleId",
+        "sourceRevisionSha256"
+      ],
+      "type": "object"
+    },
+    "path": {
+      "maxLength": 4096,
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.{1,2}(?:/|$))(?!.*//)(?!.*\\\\)[^/\\u0000-\\u001f]+(?:/[^/\\u0000-\\u001f]+)*$",
+      "type": "string"
+    },
+    "scope": {
+      "additionalProperties": false,
+      "properties": {
+        "archivedInputs": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "role": {
+                "$ref": "#/$defs/id"
+              },
+              "sha256": {
+                "$ref": "#/$defs/sha256"
+              }
+            },
+            "required": [
+              "role",
+              "sha256"
+            ],
+            "type": "object"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "type": "array"
+        },
+        "caseIds": {
+          "items": {
+            "$ref": "#/$defs/id"
+          },
+          "maxItems": 256,
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "mismatchIdentity": {
+          "additionalProperties": false,
+          "properties": {
+            "domain": {
+              "$ref": "#/$defs/id"
+            },
+            "prefix": {
+              "maxLength": 129,
+              "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*-$",
+              "type": "string"
+            },
+            "rule": {
+              "const": "sha256(domain + newline + profileId + newline + caseSet + newline + dimension + newline + module)"
+            }
+          },
+          "required": [
+            "domain",
+            "prefix",
+            "rule"
+          ],
+          "type": "object"
+        },
+        "module": {
+          "$ref": "#/$defs/id"
+        },
+        "oracle": {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "maxLength": 128,
+              "pattern": "^[a-z][a-z0-9.]*(?:-[a-z0-9.]+)*$",
+              "type": "string"
+            },
+            "sourceRevision": {
+              "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "sourceRevision"
+          ],
+          "type": "object"
+        },
+        "profileId": {
+          "$ref": "#/$defs/id"
+        },
+        "referenceObservation": {
+          "additionalProperties": false,
+          "properties": {
+            "cases": {
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "passed": {
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "role": {
+              "const": "reference-report"
+            },
+            "sha256": {
+              "$ref": "#/$defs/sha256"
+            }
+          },
+          "required": [
+            "role",
+            "sha256",
+            "cases",
+            "passed"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [
+        "profileId",
+        "module",
+        "mismatchIdentity",
+        "oracle",
+        "archivedInputs",
+        "referenceObservation",
+        "caseIds"
+      ],
+      "type": "object"
+    },
+    "sha256": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "value": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "exitCode": {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "exitCode"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "bytes": {
+              "maximum": 16777216,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "sha256": {
+              "$ref": "#/$defs/sha256"
+            }
+          },
+          "required": [
+            "bytes",
+            "sha256"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "present": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "present"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "pattern": "^0o[4-7][0-7]{2}$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "mode"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "status": {
+              "enum": [
+                "observed",
+                "not-run",
+                "infrastructure-failed"
+              ]
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$id": "https://github.com/minsago-elite/decomp_thing/oracle/behavior-revision-mismatch-ledger-v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "authority": {
+      "const": "integrity-only-replayable-candidate-observations-v1"
+    },
+    "events": {
+      "items": {
+        "$ref": "#/$defs/event"
+      },
+      "maxItems": 64,
+      "minItems": 1,
+      "type": "array"
+    },
+    "mismatchIndex": {
+      "items": {
+        "$ref": "#/$defs/indexEntry"
+      },
+      "maxItems": 1048576,
+      "type": "array"
+    },
+    "observationAuthority": {
+      "const": "untrusted-caller-supplied"
+    },
+    "previousLedgerSha256": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/sha256"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "releaseEligible": {
+      "const": false
+    },
+    "schemaVersion": {
+      "const": 1
+    },
+    "scope": {
+      "$ref": "#/$defs/scope"
+    },
+    "scoringAuthority": {
+      "const": false
+    },
+    "summary": {
+      "additionalProperties": false,
+      "properties": {
+        "distinctCandidateExecutables": {
+          "maximum": 64,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "distinctCandidateSourceRevisions": {
+          "maximum": 64,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "distinctMismatchIds": {
+          "maximum": 1048576,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "events": {
+          "maximum": 64,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "mismatchOccurrences": {
+          "maximum": 67108864,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "openMismatchIds": {
+          "maximum": 1048576,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "retainedObservationBytes": {
+          "maximum": 67108864,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "events",
+        "distinctCandidateSourceRevisions",
+        "distinctCandidateExecutables",
+        "distinctMismatchIds",
+        "openMismatchIds",
+        "mismatchOccurrences",
+        "retainedObservationBytes"
+      ],
+      "type": "object"
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "authority",
+    "releaseEligible",
+    "scoringAuthority",
+    "observationAuthority",
+    "scope",
+    "previousLedgerSha256",
+    "summary",
+    "mismatchIndex",
+    "events"
+  ],
+  "title": "Replayable behavior mismatch ledger across candidate source revisions",
+  "type": "object"
+}
