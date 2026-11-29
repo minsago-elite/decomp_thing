@@ -536,12 +536,15 @@ export async function checkForegroundPinRejection({ cdp, evaluate, ready, tab, p
     };
   })()`;
   Object.assign(trace, { background: await evaluate(tab, pinState),
-    status: null, networkError: null, completed: false });
+    pinGets: 0, status: null, networkError: null, completed: false });
+  const initialExceptions = tab.exceptions.length;
   let pinRequestId;
   const listen = (event, listener) => cdp.on('Network.' + event, listener, tab.sessionId);
   const listeners = [
     listen('requestWillBeSent', ({ requestId, request }) => {
-      if (!pinRequestId && request.method === 'GET' && request.url === pinUrl) pinRequestId = requestId;
+      if (request.method !== 'GET' || request.url !== pinUrl) return;
+      trace.pinGets++;
+      pinRequestId ??= requestId;
     }),
     listen('responseReceived', ({ requestId, response }) => {
       if (requestId === pinRequestId) trace.status = response.status;
@@ -575,7 +578,7 @@ export async function checkForegroundPinRejection({ cdp, evaluate, ready, tab, p
     await ready(tab, `document.body.innerText.includes('To access private work, open the sign-in link') && document.body.innerText.includes('Connect a local session to view this attempt.')`, 'server rejection clears shared attempt state');
   } finally {
     trace.after = await evaluate(tab, pinState).catch(() => null);
-    trace.requestObserved = pinRequestId !== undefined;
+    trace.targetExceptions = tab.exceptions.length - initialExceptions;
     for (const remove of listeners) remove();
   }
   return pinRequestId;
