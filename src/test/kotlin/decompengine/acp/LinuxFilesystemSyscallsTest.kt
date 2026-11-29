@@ -461,6 +461,44 @@ class LinuxFilesystemSyscallsTest {
     }
 
     @Test
+    fun `path metadata probe matches no-follow unix metadata and distinguishes missing entries`() {
+        val root = createTempDirectory(Files.createDirectories(Path.of("build")).toAbsolutePath(),
+            "statx-path-metadata-").normalize()
+        try {
+            LinuxFilesystemSyscalls.requireSupported(root)
+            val file = root.resolve("record")
+            Files.writeString(file, "bounded metadata probe")
+            val link = root.resolve("record-link")
+            Files.createSymbolicLink(link, file.fileName)
+            LinuxFilesystemSyscalls.pathMetadataProbe().use { probe ->
+                fun assertMatches(path: Path) {
+                    val actual = requireNotNull(probe.stat(path))
+                    val attrs = Files.readAttributes(path,
+                        "unix:dev,ino,mode,nlink,size,lastModifiedTime,ctime", java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                    assertTrue(actual.complete)
+                    assertEquals((attrs["dev"] as Number).toLong(), actual.device)
+                    assertEquals((attrs["ino"] as Number).toLong(), actual.inode)
+                    assertEquals((attrs["mode"] as Number).toInt(), actual.mode)
+                    assertEquals((attrs["nlink"] as Number).toInt(), actual.linkCount)
+                    assertEquals((attrs["size"] as Number).toLong(), actual.size)
+                    val modified = (attrs["lastModifiedTime"] as java.nio.file.attribute.FileTime).toInstant()
+                    val changed = (attrs["ctime"] as java.nio.file.attribute.FileTime).toInstant()
+                    assertEquals(modified.epochSecond, actual.modifiedSeconds)
+                    assertEquals(modified.nano, actual.modifiedNanoseconds)
+                    assertEquals(changed.epochSecond, actual.changedSeconds)
+                    assertEquals(changed.nano, actual.changedNanoseconds)
+                }
+                assertMatches(file)
+                assertMatches(link) // AT_SYMLINK_NOFOLLOW preserves the entry, not target, identity.
+                assertTrue(probe.stat(link)!!.mode and 0xf000 == 0xa000)
+                assertNull(probe.stat(root.resolve("missing")))
+            }
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun `owned statx bulk decoding matches native field decoding with one reusable snapshot per scope`() {
         LinuxFilesystemSyscalls.StatxIdentityScratch().use { scratch ->
             val memory = BulkStatxMemory(scratch)
@@ -914,6 +952,7 @@ class LinuxFilesystemSyscallsTest {
     @Test
     fun `filesystem capacity is read through the pinned directory descriptor`() {
         withLinuxDirectory("linux-syscall-capacity-") { path, directory ->
+            requireInodeCounters(path)
             val capacity = LinuxFilesystemSyscalls.filesystemCapacity(directory)
             val store = Files.getFileStore(path)
 
@@ -1106,6 +1145,32 @@ class LinuxFilesystemSyscallsTest {
         } finally {
             path.toFile().deleteRecursively()
         }
+    }
+
+    private interface TestStatVfsLibrary : com.sun.jna.Library {
+        fun statvfs(path: String, statistics: LinuxFilesystemSyscalls.LinuxStatVfs): Int
+    }
+
+    private val testStatVfs: TestStatVfsLibrary by lazy {
+        com.sun.jna.Native.load(com.sun.jna.Platform.C_LIBRARY_NAME, TestStatVfsLibrary::class.java)
+    }
+
+    /**
+     * Production refuses filesystems without inode counters, so the capacity test needs a test root that has them.
+     * Some local filesystems (btrfs) report `statvfs` `f_files == 0`; skip there, but never in CI, where the
+     * repository-local test root must be on a filesystem that reports inodes.
+     */
+    private fun requireInodeCounters(path: Path) {
+        val statistics = LinuxFilesystemSyscalls.LinuxStatVfs()
+        assertEquals(0, testStatVfs.statvfs(path.toString(), statistics), "statvfs failed for the test root $path")
+        statistics.read()
+        if (statistics.totalInodes.toLong() != 0L) return
+        val message = "test root $path is on a filesystem that reports zero total inodes (statvfs f_files == 0, " +
+            "as btrfs does); production filesystem capacity reads refuse such counters"
+        if (System.getenv("CI") == "true" || System.getenv("GITHUB_ACTIONS") == "true") {
+            kotlin.test.fail("$message. CI must run this test on a filesystem that reports inode counters.")
+        }
+        org.junit.jupiter.api.Assumptions.assumeTrue(false, "$message; skipped outside CI (CI=true fails instead).")
     }
 
     @Test
