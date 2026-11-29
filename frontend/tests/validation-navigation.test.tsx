@@ -299,7 +299,7 @@ it('keeps the address and explains when a validation selection has no room in it
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
-it('keeps the applied validation report, baseline and comparison window after an oversized case selection', async () => {
+it('keeps the applied validation report, baseline and comparison window while an oversized case selection is pending and after refusal', async () => {
   respondRouted(); const auth = await routedSession();
   const selection = { ...saved('after', 2), baseline: selected('before'), comparisonPage: 2 };
   // A literal tilde takes three characters when the new combined query is serialized.
@@ -309,14 +309,38 @@ it('keeps the applied validation report, baseline and comparison window after an
     render(<App basePath="/nested" session={auth} />);
     await screen.findByText('case_21');
     const entries = history.length;
-    fireEvent.click(screen.getByRole('button', { name: 'Next validation cases' }));
+    const next = screen.getByRole('button', { name: 'Next validation cases' });
+    const comparison = screen.getByRole('table', { name: 'Complete-corpus mismatch changes' });
+    const appliedCase = screen.getByText('case_21');
+    const serve = transport.get.getMockImplementation()!;
+    let finish: (() => void) | undefined;
+    transport.get.mockImplementation((kind, path, options) => new Promise(resolve => {
+      finish = () => resolve(serve(kind, path, options));
+    }));
+    next.focus();
+    fireEvent.click(next);
+    await waitFor(() => expect(finish).toBeDefined());
+    const pendingReads = validationReads();
+    expect(next.getAttribute('aria-disabled')).toBe('true');
+    expect(next).toHaveProperty('disabled', false);
+    fireEvent.click(next);
+    fireEvent.click(screen.getByRole('button', { name: 'Clear comparison baseline' }));
+    expect(validationReads()).toBe(pendingReads);
+    const expectApplied = () => {
+      expect(document.activeElement).toBe(next);
+      expect(screen.getByText('case_21')).toBe(appliedCase);
+      expect(screen.getByRole('table', { name: 'Complete-corpus mismatch changes' })).toBe(comparison);
+      expect(comparison.querySelectorAll('tbody tr')).toHaveLength(7);
+      expect(location.search).toBe(crowded);
+      expect(history.length).toBe(entries);
+    };
+    expectApplied();
+    await act(() => { finish!(); });
     await screen.findByText(/^The address is too long to also save this validation selection/u);
-    expect(screen.getByText('case_21')).toBeTruthy();
+    expectApplied();
+    expect(next.hasAttribute('aria-disabled')).toBe(false);
     expect(screen.queryByText('case_41')).toBeNull();
     expect(screen.getByRole('link', { name: 'Download this validation page JSON' }).getAttribute('href')).toContain('validation_after');
-    expect(screen.getByRole('table', { name: 'Complete-corpus mismatch changes' }).querySelectorAll('tbody tr')).toHaveLength(7);
-    expect(location.search).toBe(crowded);
-    expect(history.length).toBe(entries);
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 

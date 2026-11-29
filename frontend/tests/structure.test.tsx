@@ -543,3 +543,39 @@ it.each(['modules', 'modules/extra'])('hands pagination focus to restored %s res
     expect(document.activeElement).toBe(link);
   } finally { auth.dispose(); }
 });
+
+it.each(['functions', 'modules', 'modules/extra'])('restores focus from a removed %s link after a held Back read', async path => {
+  const auth = await session();
+  const owned = path === 'modules/extra';
+  const data = owned ? fixture<ModuleDetail>('module-detail') : path === 'modules' ? fixture<ModuleInventory>('module-inventory') : inventory;
+  const title = owned ? copy.ownedTitle : path === 'modules' ? copy.moduleResults : copy.results;
+  history.replaceState(null, '', revision + '/' + path);
+  history.pushState(null, '', revision + '/' + path + (owned ? '?kind=functions' : '?cursor=' + inventory.page.nextCursor!));
+  transport.get.mockResolvedValue({ data });
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const tableName = owned ? copy.ownedKinds.functions : path === 'modules' ? copy.modulesTitle : copy.functionsTitle;
+    const resultLink = () => owned ? screen.getByRole('link', { name: copy.ownedKinds.globals })
+      : within(screen.getByRole('table', { name: tableName })).getAllByRole('link')[0]!;
+    await screen.findByRole('table', { name: tableName });
+    const link = resultLink();
+    link.focus();
+    let finish: (() => void) | undefined;
+    transport.get.mockImplementation(() => new Promise(resolve => { finish = () => resolve({ data }); }));
+    await act(() => { history.back(); });
+    await waitFor(() => expect(finish).toBeDefined());
+    expect(link.isConnected).toBe(false);
+    await act(() => { finish!(); });
+    const restored = await screen.findByRole('heading', { name: title });
+    await waitFor(() => expect(document.activeElement).toBe(restored));
+    resultLink().focus();
+    finish = undefined;
+    await act(() => { history.forward(); });
+    await waitFor(() => expect(finish).toBeDefined());
+    const elsewhere = screen.getByRole('link', { name: copy.returnAttempt });
+    elsewhere.focus();
+    await act(() => { finish!(); });
+    await screen.findByRole('table', { name: tableName });
+    expect(document.activeElement).toBe(elsewhere);
+  } finally { auth.dispose(); }
+});

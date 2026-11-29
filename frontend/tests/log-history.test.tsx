@@ -265,6 +265,8 @@ it('settles the initial log read after Back between identical entries', async ()
 
 it('keeps the loaded log and focused search input on Back and Forward through duplicate entries', async () => {
   const auth = await session();
+  const navigation = new EventTarget();
+  vi.stubGlobal('navigation', navigation);
   history.replaceState(null, '', logs);
   try {
     render(<App basePath="/nested" session={auth} />);
@@ -272,15 +274,24 @@ it('keeps the loaded log and focused search input on Back and Forward through du
     const field = screen.getByRole('textbox', { name: 'Search the whole log' });
     fireEvent.input(field, { target: { value: 'needle' } });
     field.focus();
+    let top = -500;
+    vi.spyOn(field, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, top, 100, 30));
+    const reveal = vi.fn(() => { top = 10; });
+    Object.defineProperty(field, 'scrollIntoView', { configurable: true, value: reveal });
     history.pushState(null, '', logs);
     for (const direction of ['back', 'forward'] as const) {
+      navigation.dispatchEvent(Object.assign(new Event('navigate'), { navigationType: 'traverse', destination: { url: location.href } }));
       const popped = new Promise(resolve => window.addEventListener('popstate', resolve, { once: true }));
       await act(async () => { history[direction](); await popped; });
+      navigation.dispatchEvent(new Event('navigatesuccess'));
+      await waitFor(() => expect(top).toBe(10));
+      expect(reveal).toHaveBeenCalledTimes(1); // Forward already has the focused field in view.
+      expect(reveal).toHaveBeenCalledWith({ block: 'nearest' });
       expect(screen.getByText(showing(801, 1000))).toBeTruthy();
       expect(document.activeElement).toBe(field);
       expect(logReads()).toEqual(['?tail=true&limit=200']);
     }
-  } finally { auth.dispose(); cleanup(); }
+  } finally { auth.dispose(); cleanup(); vi.unstubAllGlobals(); }
 });
 
 it('ignores a range response once the browser address changes before the traversal listener runs', async () => {

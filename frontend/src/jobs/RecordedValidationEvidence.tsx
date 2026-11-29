@@ -1,3 +1,4 @@
+import type { ComponentChildren, RefObject } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTraversalFocus } from '../shared/traversalFocus';
 import { AddressTooLong } from '../shared/addressLength';
@@ -17,6 +18,15 @@ import { acceptReceipt, receiptOf } from '../shared/receiptTime';
 import type { ReceiptTime } from '../shared/receiptTime';
 import { MetadataReceipt } from '../shared/MetadataReceipt';
 import { message, textMessage } from '../shared/messages';
+
+/** Keep the focused action mounted and focusable while its read is pending. */
+function ValidationAction({ busy, disabled, onClick, buttonRef, children, ...label }: {
+  busy: boolean; disabled?: boolean; onClick: () => void; buttonRef?: RefObject<HTMLButtonElement>;
+  children: ComponentChildren; 'aria-label'?: string;
+}) {
+  return <button type="button" ref={buttonRef ?? null} disabled={disabled ?? false} aria-disabled={busy || undefined}
+    onClick={() => { if (!busy) onClick(); }} {...label}>{children}</button>;
+}
 
 function requestedValidation(search: string, preserveRouteContext = false) {
   try {
@@ -74,7 +84,10 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
     const controller = new AbortController(); binding.active = controller;
     binding.requestSearch = liveNavigation.current ? requested.key : null;
     if (liveNavigation.current) installed.current = { binding, key: requested.key };
-    setStored({ binding, locationKey: requested.key, history, selected, report: null, loading: true, error: '' });
+    // An explicit routed read is a proposal until its result fits the current address.
+    // A route restore has no matching applied view and starts empty.
+    const applied = navigation && view ? view : { binding, locationKey: requested.key, history, selected, report: null };
+    setStored({ ...applied, loading: true, error: '' });
     return controller;
   }
   function failed(controller: AbortController, failure: unknown, restoring = false) {
@@ -240,7 +253,7 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
   return <section ref={section} class="retained-cases" aria-labelledby="recorded-validation-title">
     <h2 id="recorded-validation-title">{copy.title}</h2>
     <p>{copy.scope}</p>
-    <button type="button" ref={readButton} disabled={loading} onClick={() => { void readHistory(); }}>{copy.read}</button>
+    <ValidationAction busy={loading} buttonRef={readButton} onClick={() => { void readHistory(); }}>{copy.read}</ValidationAction>
     {loading && <p role="status">{copy.loading}</p>}
     {view?.error && <p role="alert">{view.error}</p>}
     {history && <>
@@ -255,19 +268,19 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
           </tr></thead><tbody>{history.items.map(owner => <tr key={`${owner.ownerKind}:${owner.ownerId}`}>
             <th scope="row">{message(commonCopy.labeledValue, { label: owner.ownerKind, value: <code>{owner.ownerId}</code> })}</th>
             <td><code>{owner.candidateId ?? copy.withheld}</code></td><td><code>{owner.sourceSha256 ?? copy.withheld}</code></td>
-            <td>{owner.normalOutcome ?? owner.failureKind ?? copy.notRecorded} <button type="button" disabled={loading || !owner.canInspect}
+            <td>{owner.normalOutcome ?? owner.failureKind ?? copy.notRecorded} <ValidationAction busy={loading} disabled={!owner.canInspect}
               aria-label={textMessage(copy.ownerAction, { action: owner.ownerKind === 'run-failure' ? copy.inspectFailure : copy.inspect, kind: owner.ownerKind, owner: owner.ownerId })}
-              onClick={() => { void readCases(history, owner); }}>{owner.ownerKind === 'run-failure' ? copy.inspectFailure : copy.inspect}</button></td>
+              onClick={() => { void readCases(history, owner); }}>{owner.ownerKind === 'run-failure' ? copy.inspectFailure : copy.inspect}</ValidationAction></td>
           </tr>)}</tbody></table>
         </div>
         {history.items.length === 0 && <p>{copy.noOwners}</p>}
         <nav aria-label={copy.historyNavigation}>
-          <button type="button" disabled={loading || history.previousPage === null} onClick={() => {
+          <ValidationAction busy={loading} disabled={history.previousPage === null} onClick={() => {
             if (history.previousPage !== null && history.graphSha256 !== null) void readHistory(history.previousPage, history.graphSha256);
-          }}>{copy.previousHistory}</button>
-          <button type="button" disabled={loading || history.nextPage === null} onClick={() => {
+          }}>{copy.previousHistory}</ValidationAction>
+          <ValidationAction busy={loading} disabled={history.nextPage === null} onClick={() => {
             if (history.nextPage !== null && history.graphSha256 !== null) void readHistory(history.nextPage, history.graphSha256);
-          }}>{copy.nextHistory}</button>
+          }}>{copy.nextHistory}</ValidationAction>
         </nav>
       </>}
     </>}
@@ -299,7 +312,7 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
       {cases ? <>
         <section aria-labelledby="validation-comparison-title">
           <h3 id="validation-comparison-title">{copy.comparisonTitle}</h3><p>{copy.comparisonScope}</p>
-          {comparisonSnapshot ? <button type="button" disabled={loading} onClick={() => {
+          {comparisonSnapshot ? <ValidationAction busy={loading} onClick={() => {
             if (history && selected) {
               const saved = { binding, snapshot: comparisonSnapshot, history, owner: selected, page: cases.page, receipt: receiptOf(report) };
               const locationKey = publish(history, selected, report, saved);
@@ -307,21 +320,21 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
               setSavedBaseline(saved); setComparisonPage(1);
               setStored(previous => previous ? { ...previous, locationKey } : previous);
             }
-          }}>{copy.setComparisonBaseline}</button> : <p>{copy.comparisonUnavailable}</p>}
+          }}>{copy.setComparisonBaseline}</ValidationAction> : <p>{copy.comparisonUnavailable}</p>}
           {baseline && <>
             <MetadataReceipt kind="baseline" receipt={baseline.receipt} />
             <dl><dt>{copy.comparisonBaseline}</dt><dd><code>{textMessage(commonCopy.labeledValue, { label: baseline.snapshot.ownerKind, value: baseline.snapshot.ownerId })}</code></dd>
               <dt>{copy.candidate}</dt><dd><code>{baseline.snapshot.candidateId}</code></dd>
               <dt>{copy.source}</dt><dd><code>{baseline.snapshot.sourceSha256}</code></dd></dl>
-            <button type="button" onClick={() => {
+            <ValidationAction busy={loading} onClick={() => {
               if (history && selected) {
                 const locationKey = publish(history, selected, report, null);
                 if (locationKey === null) return;
                 setSavedBaseline(null); setComparisonPage(1);
                 setStored(previous => previous ? { ...previous, locationKey } : previous);
               }
-            }}>{copy.clearComparisonBaseline}</button>
-            {comparisonSnapshot && <MismatchComparison key={`${baseline.snapshot.reportId}:${comparisonSnapshot.reportId}`}
+            }}>{copy.clearComparisonBaseline}</ValidationAction>
+            {comparisonSnapshot && <MismatchComparison loading={loading} key={`${baseline.snapshot.reportId}:${comparisonSnapshot.reportId}`}
               first={baseline.snapshot} second={comparisonSnapshot} page={comparisonPage} onPageChange={page => {
                 if (history && selected) {
                   const locationKey = publish(history, selected, report, baseline, page);
@@ -358,31 +371,31 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
         {cases.normalOutcome === 'behavior-checked' && cases.matchedInputs !== cases.totalInputs && <>
           <p>{copy.mismatchScope}</p>
           {cases.firstMismatchPage === undefined ? <p>{copy.mismatchUnavailable}</p> : <nav aria-label={copy.mismatchNavigation}>
-            <button type="button" disabled={loading || cases.firstMismatchPage == null || cases.firstMismatchPage === cases.page} onClick={() => {
+            <ValidationAction busy={loading} disabled={cases.firstMismatchPage == null || cases.firstMismatchPage === cases.page} onClick={() => {
               if (history && selected && cases.firstMismatchPage != null) void readCases(history, selected, cases.firstMismatchPage, report.reportId);
-            }}>{copy.firstMismatch}</button>
-            <button type="button" disabled={loading || cases.previousMismatchPage == null} onClick={() => {
+            }}>{copy.firstMismatch}</ValidationAction>
+            <ValidationAction busy={loading} disabled={cases.previousMismatchPage == null} onClick={() => {
               if (history && selected && cases.previousMismatchPage != null) void readCases(history, selected, cases.previousMismatchPage, report.reportId);
-            }}>{copy.previousMismatch}</button>
-            <button type="button" disabled={loading || cases.nextMismatchPage == null} onClick={() => {
+            }}>{copy.previousMismatch}</ValidationAction>
+            <ValidationAction busy={loading} disabled={cases.nextMismatchPage == null} onClick={() => {
               if (history && selected && cases.nextMismatchPage != null) void readCases(history, selected, cases.nextMismatchPage, report.reportId);
-            }}>{copy.nextMismatch}</button>
+            }}>{copy.nextMismatch}</ValidationAction>
           </nav>}
         </>}
         <nav aria-label={copy.caseNavigation}>
-          <button type="button" disabled={loading || cases.previousPage === null} onClick={() => {
+          <ValidationAction busy={loading} disabled={cases.previousPage === null} onClick={() => {
             if (history && selected && cases.previousPage !== null) void readCases(history, selected, cases.previousPage, report.reportId);
-          }}>{copy.previousCases}</button>
-          <button type="button" disabled={loading || cases.nextPage === null} onClick={() => {
+          }}>{copy.previousCases}</ValidationAction>
+          <ValidationAction busy={loading} disabled={cases.nextPage === null} onClick={() => {
             if (history && selected && cases.nextPage !== null) void readCases(history, selected, cases.nextPage, report.reportId);
-          }}>{copy.nextCases}</button>
+          }}>{copy.nextCases}</ValidationAction>
         </nav>
       </> : !failure && <p>{copy.noCases}</p>}
     </>}
   </section>;
 }
 
-function MismatchComparison({ first, second, page, onPageChange, onInspectPage, onSwap }: { first: ValidationComparisonSnapshot;
+function MismatchComparison({ loading, first, second, page, onPageChange, onInspectPage, onSwap }: { loading: boolean; first: ValidationComparisonSnapshot;
   second: ValidationComparisonSnapshot; page: number; onPageChange: (page: number) => void;
   onInspectPage: (page: number) => void; onSwap: () => void }) {
   const result = useMemo(() => compareValidationSnapshots(first, second), [first, second]);
@@ -399,17 +412,17 @@ function MismatchComparison({ first, second, page, onPageChange, onInspectPage, 
       <table><caption>{copy.comparisonDifferences}</caption><thead><tr><th scope="col">{copy.outcome}</th>
         <th scope="col">{copy.caseOrdinal}</th><th scope="col">{copy.inspectSelected}</th></tr></thead><tbody>
         {groups.flatMap(([label, ordinals]) => ordinals.slice((page - 1) * 20, page * 20).map(ordinal => <tr key={`${label}:${ordinal}`}>
-          <th scope="row">{label}</th><td>{ordinal}</td><td><button type="button" onClick={() => { onInspectPage(Math.floor((ordinal - 1) / 20) + 1); }}
-            aria-label={textMessage(copy.ordinalAction, { action: copy.inspectSelected, ordinal })}>{copy.inspectSelected}</button></td>
+          <th scope="row">{label}</th><td>{ordinal}</td><td><ValidationAction busy={loading} onClick={() => { onInspectPage(Math.floor((ordinal - 1) / 20) + 1); }}
+            aria-label={textMessage(copy.ordinalAction, { action: copy.inspectSelected, ordinal })}>{copy.inspectSelected}</ValidationAction></td>
         </tr>))}
       </tbody></table>
     </div>
     {groups.every(([, ordinals]) => ordinals.length === 0) && <p>{copy.noComparisonDifferences}</p>}
     <nav aria-label={copy.comparisonNavigation}>
-      <button type="button" disabled={page === 1} onClick={() => { onPageChange(page - 1); }}>{copy.previousComparison}</button>
-      <button type="button" disabled={page === pages} onClick={() => { onPageChange(page + 1); }}>{copy.nextComparison}</button>
+      <ValidationAction busy={loading} disabled={page === 1} onClick={() => { onPageChange(page - 1); }}>{copy.previousComparison}</ValidationAction>
+      <ValidationAction busy={loading} disabled={page === pages} onClick={() => { onPageChange(page + 1); }}>{copy.nextComparison}</ValidationAction>
     </nav>
-    <button type="button" onClick={onSwap}>{copy.swapComparison}</button>
+    <ValidationAction busy={loading} onClick={onSwap}>{copy.swapComparison}</ValidationAction>
   </>;
 }
 

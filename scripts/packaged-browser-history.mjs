@@ -309,6 +309,26 @@ async function qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, bro
   await cdp.call('Page.reload', {}, tab.sessionId);
   await ready(tab, `${at(logs, position(5))} && ${lines(1, 500)} && ${rowInView(5)}`, 'reload restores the saved log line');
 
+  // Seed two entries with the same address and different scroll positions. The focused
+  // search input and the loaded window must survive Back, including native scroll restoration.
+  const searchInput = "document.querySelector('.log-search form input')";
+  await cdp.call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 360, deviceScaleFactor: 1, mobile: false }, tab.sessionId);
+  await evaluate(tab, `window.scrollTo(0, 0); (${searchInput}).focus({ preventScroll: true })`);
+  assert.equal(await evaluate(tab, focused(searchInput, false)), true);
+  assert.equal(await evaluate(tab, focused(searchInput)), false, 'The first entry has the focused input outside the viewport');
+  await evaluate(tab, `history.pushState({ duplicateLog: true }, '', location.href); (${searchInput}).scrollIntoView({ block: 'center' })`);
+  await cdp.call('Input.insertText', { text: 'keep my search' }, tab.sessionId);
+  const duplicateReads = reads(logEndpoint);
+  await traverse(-1);
+  await ready(tab, `!history.state?.duplicateLog && ${at(logs, position(5))} && ${lines(1, 500)} && (${searchInput})?.value === 'keep my search'`,
+    'Back between duplicate log entries keeps the loaded window and draft');
+  await expectFocus(searchInput, 'Back reveals the surviving search input after duplicate-entry scroll restoration');
+  await traverse(1);
+  await ready(tab, 'history.state?.duplicateLog', 'Forward restores the duplicate entry');
+  await expectFocus(searchInput, 'Forward keeps the surviving search input visible');
+  assert.equal(reads(logEndpoint), duplicateReads, 'Traversing duplicate log entries reuses the loaded window');
+  await cdp.call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false }, tab.sessionId);
+
   // A saved Activity window and live activity swap the whole panel; focus follows into the restored panel.
   const activity = `/nested/jobs/${fixture.jobId}/runs/run_fixture_3/activity`;
   const link = text => `[...document.querySelectorAll('a')].find(a => a.textContent === ${JSON.stringify(text)})`;
@@ -337,7 +357,7 @@ async function qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, bro
     pagingFocusHeading: true, removedFocusToSurvivingControl: true, focusedControlInView: true, settledReadFocus: true,
     overviewCategoryBackForwardReload: true, logRangeAndSearchLineBackForwardReload: true, logLineInViewport: true,
     searchTextNotInAddress: true, savedAndLiveActivityFocus: true, focusCheckedAfterEveryTraversal: true,
-    scrolledPathnameEntryHeadingRevealed: true, readOnly: true };
+    scrolledPathnameEntryHeadingRevealed: true, duplicateLogFocusInView: true, readOnly: true };
 }
 
 export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready, browserOrigin }) {

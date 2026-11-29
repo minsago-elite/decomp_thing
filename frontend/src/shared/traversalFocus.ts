@@ -124,17 +124,32 @@ export function useFocusInViewAfterTraversal() {
       // The destination is known before the router renders it; the check runs once that render commits.
       if ((new URL(traversal.destination.url).pathname.replace(/\/+$/g, '') || '/') === here()) pending.current = true;
     };
+    const settleIfRendered = () => {
+      if (rendered.current.url !== window.location.pathname + window.location.search) return;
+      pending.current = false;
+      settleRef.current();
+    };
     const onPopstate = () => {
-      if (navigated) { navigated = false; return; }
+      if (navigated) {
+        navigated = false;
+        if (!pending.current) return;
+      }
       if (here() !== rendered.current.path) return;
-      // Without the Navigation API the router may already have rendered the restored entry; check now if so.
-      if (rendered.current.url === window.location.pathname + window.location.search) settleRef.current();
-      else pending.current = true;
+      pending.current = true;
+      settleIfRendered();
+    };
+    // A duplicate entry need not change router state or dispatch popstate. Its committed
+    // navigation still restores scroll, so check the existing focused element afterwards.
+    const onSuccess = () => {
+      navigated = false;
+      if (pending.current && here() === rendered.current.path) settleIfRendered();
     };
     navigation?.addEventListener('navigate', onNavigate);
+    navigation?.addEventListener('navigatesuccess', onSuccess);
     window.addEventListener('popstate', onPopstate, true);
     return () => {
       navigation?.removeEventListener('navigate', onNavigate);
+      navigation?.removeEventListener('navigatesuccess', onSuccess);
       window.removeEventListener('popstate', onPopstate, true);
       if (timer.current !== null) clearTimeout(timer.current);
     };
