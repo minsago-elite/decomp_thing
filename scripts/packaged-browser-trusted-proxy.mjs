@@ -2,11 +2,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, randomBytes, X509Certificate } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readlink, writeFile } from 'node:fs/promises';
 import { get } from 'node:https';
 import { join } from 'node:path';
 
-export async function prepareTrustedProxy({ binary, work, repo, edgePort }) {
+export async function prepareTrustedProxy({ binary, work, repo, edgePort, python }) {
   const version = spawnSync(binary, ['-v'], { encoding: 'utf8' });
   assert.equal(version.status, 0, 'nginx -v failed');
   assert.equal(version.stderr.trim(), 'nginx version: nginx/1.30.8');
@@ -26,13 +26,14 @@ export async function prepareTrustedProxy({ binary, work, repo, edgePort }) {
   const origin = `https://127.0.0.1:${edgePort}`;
   const authorization = 'Basic ' + Buffer.from('operator:' + password).toString('base64');
   return {
-    origin, password, secrets: [secret, password, authorization], ca, authorization,
+    upstreamPort: '8000', origin, password, secrets: [secret, password, authorization], ca, authorization,
     chromePin: '--ignore-certificate-errors-spki-list=' + createHash('sha256').update(spki).digest('base64'),
     jvmArgs: ['--public-origin', origin, '--trusted-proxy', '127.0.0.1', '--proxy-secret-file', join(dir, 'jvm.secret')],
-    async launch(upstream, startOwned) {
+    async launch(startOwned) {
       const template = await readFile(join(repo, 'scripts/fixtures/nginx-single-operator.conf.in'), 'utf8');
-      await writePrivate('nginx.conf', template.replace('@EDGE_PORT@', String(edgePort)).replace('@JVM_PORT@', new URL(upstream).port));
-      return startOwned(binary, ['-e', 'stderr', '-p', dir, '-c', 'nginx.conf'], { cwd: dir, stdio: 'ignore' });
+      await writePrivate('nginx.conf', template.replace('@EDGE_PORT@', String(edgePort)).replace('@JVM_PORT@', this.upstreamPort));
+      return startOwned(python, ['-B', join(repo, 'scripts/fixtures/nginx-private-network.py'), String(edgePort), binary, dir],
+        { cwd: dir, stdio: 'ignore' });
     },
   };
 }
@@ -60,7 +61,7 @@ function probeEdge(edge, headers) {
   });
 }
 
-export async function qualifyTrustedProxy({ edge, child, bootstrapUrl, cdp, tab, ready, evaluate, waitFor }) {
+export async function waitForPrivateEdge(edge, child, waitFor) {
   await waitFor(async () => {
     if (child.exitCode !== null || child.signalCode !== null) throw new Error('nginx exited before TLS readiness');
     try {
@@ -70,6 +71,20 @@ export async function qualifyTrustedProxy({ edge, child, bootstrapUrl, cdp, tab,
     }
     catch (error) { if (error.code !== 'ECONNREFUSED') throw error; return false; }
   }, 'nginx Basic authentication challenge');
+  const privateNetwork = await readlink(`/proc/${child.pid}/ns/net`);
+  assert.notEqual(privateNetwork, await readlink('/proc/self/ns/net'), 'nginx requires a dedicated network namespace');
+  const devices = await readFile(`/proc/${child.pid}/net/dev`, 'utf8');
+  assert.deepEqual(devices.trim().split('\n').slice(2).map(line => line.split(':')[0].trim()), ['lo']);
+  return privateNetwork;
+}
+
+export async function checkUpstream(edge, status) {
+  const response = await probeEdge(edge, { Authorization: edge.authorization, Accept: 'application/json' });
+  assert.deepEqual(response, { status, code: status === 401 ? 'SESSION_REQUIRED' : null, challenge: null });
+  return response.status;
+}
+
+export async function qualifyTrustedProxy({ edge, bootstrapUrl, cdp, tab, ready, evaluate }) {
   const auth = { Authorization: edge.authorization, Accept: 'application/json' };
   for (const [headers, status, code] of [
     [{ 'X-Forwarded-User': 'fixture' }, 403, 'FORWARDED_HEADERS_DENIED'],

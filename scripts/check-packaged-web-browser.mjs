@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { qualifyUpload, qualifyUploadFailures, qualifyMeasuredUpload } from './packaged-browser-upload.mjs';
 import { seedScale, qualifyScale, dashboardFiltersWithSnapshot, evaluateBudgetGate, evaluateApiRequestBudgetGate } from './packaged-browser-scale.mjs';
-import { prepareTrustedProxy, qualifyTrustedProxy } from './packaged-browser-trusted-proxy.mjs';
+import { prepareTrustedProxy, qualifyTrustedProxy, waitForPrivateEdge, checkUpstream } from './packaged-browser-trusted-proxy.mjs';
 import { seedStructure, qualifyStructure, structureFailureEvidence } from './packaged-browser-structure.mjs';
 import { seedLive, qualifyLive } from './packaged-browser-live.mjs';
 import { qualifyLifecycle } from './packaged-browser-lifecycle.mjs';
@@ -44,7 +44,7 @@ const { values } = parseArgs({ options: {
 } });
 if (values.help) {
   console.log('Usage: node scripts/check-packaged-web-browser.mjs --archive /absolute/distribution.zip --chrome /absolute/chrome --java-home /absolute/jdk [--mode public|session|upload|metadata|history|restart|logs|sources|scale|git-scale|structure|live|proxy|trusted-proxy|upgrade|legacy|audit] [--profile loopback|constrained (scale) | reference|constrained (audit)] [--previous-archive /absolute/previous.zip] [--work-parent /absolute/scratch] [--keep-workdir] [--python /absolute/python3] [--no-sandbox]');
-  console.log('trusted-proxy: requires --nginx /absolute/nginx (1.30.8); verifies TLS, one Basic operator, proxied browser login and CSRF/logout.');
+  console.log('trusted-proxy: requires --nginx /absolute/nginx (1.30.8); requires Linux user/network namespaces, util-linux and iproute2; verifies JVM restart isolation, TLS, one Basic operator, proxied browser login and CSRF/logout.');
   console.log('profile scale: loopback (default) enforces D0 loopback budgets; constrained enforces the constrained-profile budgets.');
   console.log('restart: seeded history on one JVM, graceful SIGTERM-only restart on the same installation/data/port, fresh bootstrap and serverInstanceId, then two tabs with a progress-pin stale If-Match 412. No live worker, no restart-while-running, one Chromium only.');
   console.log('public: packaged home/Runtime/recovery; session: public plus local session journey; upload: session plus inert upload and lost-response retry; history: session plus preseeded inert multi-page attempts; sources: session plus two preseeded retained candidates browsed, previewed, highlighted and compared by keyboard; scale: exactly D0 persisted jobs, full keyboard pagination, 20 fresh-process cold loads and enforced loopback or constrained-profile budgets; structure: session plus a 100,000-function recorded revision; proxy: real Vite HMR and session journey against packaged JVM; upgrade: previous JVM to current JVM on one origin with an old tab.');
@@ -201,7 +201,7 @@ function startOwned(command, args, options) {
 async function waitFor(check, label, timeout = 20000) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
-    for (const child of [application, browser, vite]) {
+    for (const child of [application, browser, vite, nginx]) {
       if (child && launchErrors.has(child)) throw launchErrors.get(child);
     }
     const value = await check();
@@ -560,7 +560,10 @@ async function launchApplication(installation, port = '0', frontendOrigin, gitIm
   applicationError = '';
   const phases = values.mode === 'logs' ? createServerPhaseCollector() : null;
   applicationPhases = phases;
-  application = startOwned(join(installation.app, 'bin/llm_bin_patch'), ['web', '--ui', values.mode === 'legacy' ? 'legacy' : 'spa', '--host', '127.0.0.1', '--port', port,
+  const launcher = join(installation.app, 'bin/llm_bin_patch');
+  const command = nginx ? '/usr/bin/nsenter' : launcher;
+  const namespaceArgs = nginx ? ['--target', String(nginx.pid), '--user', '--net', '--preserve-credentials', '--', launcher] : [];
+  application = startOwned(command, [...namespaceArgs, 'web', '--ui', values.mode === 'legacy' ? 'legacy' : 'spa', '--host', '127.0.0.1', '--port', port,
     '--base-path', values.mode === 'legacy' ? '/' : '/nested/', '--data-dir', installation.data,
     ...proxyArgs, ...(frontendOrigin ? ['--dev-frontend-origin', frontendOrigin] : []), ...(gitImportRoot ? ['--git-import-root', gitImportRoot] : [])], {
     cwd: installation.working, env: installation.environment, stdio: ['ignore', 'pipe', 'pipe'],
@@ -684,14 +687,31 @@ try {
     browserOrigin = `http://127.0.0.1:${developmentPort}`;
   }
   if (values.mode === 'trusted-proxy') {
-    edge = await prepareTrustedProxy({ binary: values.nginx, work, repo, edgePort: developmentPort });
+    edge = await prepareTrustedProxy({ binary: values.nginx, work, repo, edgePort: developmentPort, python: values.python });
     browserOrigin = edge.origin;
     installation.environment.TMPDIR = installation.working;
     installation.environment.JAVA_OPTS = '-XX:-UsePerfData -Djava.io.tmpdir=. -Djna.tmpdir=. -Duser.home=.';
     sensitiveValues.push(...edge.secrets);
   }
-  const origin = await launchApplication(installation, '0', values.mode === 'proxy' ? browserOrigin : undefined, gitScaleFixture?.importRoot, edge?.jvmArgs);
-  if (edge) nginx = await edge.launch(origin, startOwned);
+  let privateNetwork;
+  if (edge) {
+    nginx = await edge.launch(startOwned);
+    privateNetwork = await waitForPrivateEdge(edge, nginx, waitFor);
+  }
+  const origin = await launchApplication(installation, edge?.upstreamPort ?? '0', values.mode === 'proxy' ? browserOrigin : undefined, gitScaleFixture?.importRoot, edge?.jvmArgs);
+  if (edge) {
+    assert.equal(await fs.readlink(`/proc/${application.pid}/ns/net`), privateNetwork);
+    const beforeStop = await checkUpstream(edge, 401);
+    application.kill('SIGTERM');
+    await waitFor(() => application.exitCode !== null || application.signalCode !== null, 'graceful proxied JVM exit', 30000);
+    const exit = assertGracefulShutdown({ signalsSent: ['SIGTERM'], exitCode: application.exitCode, signalCode: application.signalCode });
+    const whileStopped = await checkUpstream(edge, 502);
+    assert.equal(await fs.readlink(`/proc/${nginx.pid}/ns/net`), privateNetwork);
+    assert.equal(await launchApplication(installation, new URL(origin).port, undefined, undefined, edge.jvmArgs), origin);
+    assert.equal(await fs.readlink(`/proc/${application.pid}/ns/net`), privateNetwork);
+    const afterRestart = await checkUpstream(edge, 401);
+    report.proxyLifecycle = { privateLoopbackOnly: true, sameNamespaceAfterRestart: true, beforeStop, exit, whileStopped, afterRestart };
+  }
   report.origin = origin;
   browserOrigin ??= origin;
   const observeNativeVisibility = values.mode === 'restart';
@@ -744,7 +764,7 @@ try {
     const bootstrapUrl = await waitFor(() => applicationOutput.split(/\s+/).find(part => part.startsWith(edge.origin + '/nested/#bootstrap=')), 'public bootstrap handoff');
     sensitiveValues.push(new URL(bootstrapUrl).hash.slice('#bootstrap='.length));
     const tab = await makeTarget({ stage: 'authenticated' });
-    report.trustedProxy = await qualifyTrustedProxy({ edge, child: nginx, bootstrapUrl, cdp, tab, ready, evaluate, waitFor });
+    report.trustedProxy = await qualifyTrustedProxy({ edge, bootstrapUrl, cdp, tab, ready, evaluate });
   }
   if (legacyFixture) {
     const tab = await makeTarget({ stage: 'legacy' });

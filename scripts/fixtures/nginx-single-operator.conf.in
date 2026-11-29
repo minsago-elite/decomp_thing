@@ -1,5 +1,7 @@
 # nginx 1.30.8 with ngx_http_auth_basic_module and ngx_http_ssl_module.
 # The driver supplies only numeric ports and a service-private credential include.
+# Namespace UID 0 maps to the unprivileged runner UID (the only mapped identity).
+user root root;
 daemon off;
 master_process off;
 pid nginx.pid;

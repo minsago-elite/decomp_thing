@@ -8,7 +8,7 @@ The default local profile in [browser trust](web-trust.md) is unchanged: loopbac
 configured loopback origin and aliases only, and every forwarding header refused.
 
 This profile lets one operator reach the SPA workbench through a TLS-terminating, authenticating
-reverse proxy that runs **on the same host** as the JVM. It is not a multi-user service.
+reverse proxy that shares a **dedicated Linux network namespace** with the JVM. It is not a multi-user service.
 
 ## Proposed topology (qualification pending)
 
@@ -17,6 +17,8 @@ The proposed reference adapter is **nginx 1.30.8**, built with the bundled
 operator. The [versioned fixture](../scripts/fixtures/nginx-single-operator.conf.in) preserves
 the public prefix, terminates TLS, strips Authorization, and replaces the upstream credential.
 The JVM requires both the listed loopback peer and that credential on every routed request.
+Only the nginx TLS listener is published to the host network. The JVM listener and nginx
+upstream connections use the namespace's own loopback interface throughout JVM restarts.
 Service-private files and separate service identities protect production credentials.
 
 Review this fixture under #613. Accepting a production topology remains an operator/product
@@ -25,8 +27,9 @@ decision. #174 remains the event and resource prerequisite for #216/#614 closeou
 ```mermaid
 flowchart LR
   B[Operator browser] -->|HTTPS to the exact public origin| P[Reverse proxy: TLS + single-user auth]
-  P -->|loopback HTTP + private upstream credential, from a listed address| J[JVM listener on 127.0.0.1]
-  X[Client without the upstream credential] -.->|refused: PROXY_PEER_DENIED| J
+  subgraph N[Private service network namespace]
+    P -->|private loopback and upstream credential| J[JVM listener on 127.0.0.1]
+  end
 ```
 
 | Element | Requirement |
@@ -38,6 +41,23 @@ flowchart LR
 | TLS | Terminated at the proxy. The proxy declares it with `X-Forwarded-Proto: https` (or RFC 7239 `proto=https`); without it the request fails with `403 PROXY_FORWARDING_INVALID`. |
 | User authentication | Performed by the proxy for a single operator (examples use HTTP basic authentication). The workbench additionally requires its own one-use bootstrap session; proxy authentication is not a substitute and cannot be asserted through headers. |
 | UI | `--ui spa` only. `--dev-frontend-origin` cannot be combined with the profile. |
+
+### Namespace and service lifecycle
+
+Provision the network namespace as part of the service deployment. Admit only trusted nginx
+and JVM service processes. Place browsers, other host users, unrelated services and untrusted
+jobs outside it. Any worker that runs untrusted code needs its own isolation before enabling
+those jobs. Restrict namespace handles and the ability to enter it to the service manager and
+trusted service identities. The JVM checks incoming requests. Its command-line flags cannot
+verify namespace membership or exclusive endpoint ownership.
+
+The packaged Linux fixture opens one host TCP socket for TLS, inherits that descriptor into
+nginx using its `NGINX` listening-socket convention, and brings up only `lo` in the new
+network namespace. The packaged JVM enters nginx's namespace before binding its private port.
+On JVM restart the service manager must enter that same namespace again. When replacing the
+namespace, stop both services and recreate them together. Fail startup if namespace creation
+or entry fails. Keep the JVM port private for the entire outage. The host loopback alone
+cannot reserve that endpoint for the JVM while it is stopped.
 
 Declare the base path explicitly (including `--base-path /` for the root) and supply all three proxy options; any incomplete combination exits before storage or a
 listener is created. Provision a random secret (for example `umask 077; openssl rand -hex 32 >
@@ -52,7 +72,7 @@ llm_bin_patch web --ui spa --host 127.0.0.1 --port 8000 --base-path /decomp/ \
   --proxy-secret-file /etc/decomp/decomp-proxy.secret
 ```
 
-Run the JVM and proxy under dedicated service identities. Keep each service's secret copy/config
+Run the JVM command above inside the service namespace and run the proxy there under its own service identity. Keep each service's secret copy/config
 owner-readable only (for example mode `0600`), outside job storage, source control and web roots;
 never log the header, put its value in a URL, send it to the browser or reuse the operator's Basic
 credential. The JVM retains only its digest and compares credential digests in constant time.
@@ -78,7 +98,13 @@ The packaged driver exercises the real nginx fixture with a fresh certificate, o
 password and upstream secret per run. Its Node TLS client trusts the fixture certificate.
 Chromium trusts the fixture public key for this run, answers the Basic challenge, exchanges
 the bootstrap fragment and exercises CSRF and revocation. Credentials are removed with the
-owned work directory. Run `node scripts/check-packaged-web-browser.mjs --mode trusted-proxy
+owned work directory. The fixture requires a non-root Linux runner with unprivileged user
+and network namespaces enabled, util-linux `unshare` and `/usr/bin/nsenter`, iproute2 `ip`,
+and readable procfs namespace links. It maps only the runner identity to namespace UID/GID 0.
+The driver verifies that the browser-side namespace differs from nginx's, only loopback is
+present inside, and both JVM instances join nginx's namespace. It probes the authenticated
+TLS edge before SIGTERM, during the outage (502), and after restart on the same port
+(typed `SESSION_REQUIRED`), then signs in with the fresh bootstrap. Run `node scripts/check-packaged-web-browser.mjs --mode trusted-proxy
 --archive /absolute/distribution.zip --chrome /absolute/chrome --java-home /absolute/jdk
 --nginx /absolute/nginx` under the pinned Node.
 
@@ -140,6 +166,9 @@ same request is prompt through a hop that honours `X-Accel-Buffering: no` and is
 that buffers regardless.
 
 ## nginx example
+
+Run this configuration inside the dedicated service namespace. Supply the matching host TLS
+listening socket to nginx at startup, as the fixture does for its test port.
 
 ```nginx
 server {
@@ -207,6 +236,9 @@ isolation control. The private credential, not the source-IP alias, authenticate
 
 ## Caddy example
 
+These directives illustrate HTTP settings only. The proposed namespace fixture and inherited
+TLS socket apply to nginx. Caddy deployment and endpoint isolation remain unqualified.
+
 ```caddyfile
 decomp.example {
     @decomp path /decomp /decomp/*
@@ -240,6 +272,7 @@ access and environment; it holds this credential. Run the JVM with `--trusted-pr
 | Topology | Result |
 | --- | --- |
 | Binding the JVM to a non-loopback address, or a proxy on another host or container network | refused at startup (`loopback`); the private credential is not encrypted transport and does not authorize a remote upstream hop |
+| nginx and JVM using shared host loopback | outside the proposed profile even with a valid private credential. The deployer must enforce namespace membership. |
 | Prefix stripping (`proxy_pass http://127.0.0.1:8000/;`, `handle_path`) | `404 PROXY_BASE_PATH_MISMATCH` |
 | Plain-HTTP public origin, or a hop without `X-Forwarded-Proto: https` | startup refusal, or `403 PROXY_FORWARDING_INVALID` |
 | Rewriting Host to the upstream address (nginx's default `$proxy_host`) | `403 HOST_DENIED` |

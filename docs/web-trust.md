@@ -218,7 +218,9 @@ Remote use is the explicit optional [reverse-proxy profile](web-reverse-proxy.md
 It requires `--ui spa`, an exact HTTPS `--public-origin`, a declared base path, one or
 more loopback `--trusted-proxy` peers and a private 256-bit upstream credential loaded from
 `--proxy-secret-file`; an incomplete profile is refused at startup. The JVM listener stays
-loopback-only; a source IP is not process isolation. Only listed peers presenting the private
+on loopback inside a dedicated network namespace shared only by the trusted services.
+Only the nginx TLS socket is exposed on the host network. The deployment manager enforces
+namespace membership across restarts. Only listed peers presenting the private
 `X-Decomp-Proxy-Secret` credential are admitted. The proxy overwrites that header after TLS
 termination and single-operator authentication. Protect the credential with dedicated service
 identities and private configuration as described in the guide; processes able to read those
