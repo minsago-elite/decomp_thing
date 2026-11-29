@@ -261,9 +261,10 @@ internal object WebStructureProjectionCodec {
             if (orderSize != 0 && orderSize != rows) refused("order")
             charge(16L + 4L * orderSize)
             val order = IntArray(orderSize) { tableSection.int().also { if (it !in 0 until rows) refused("order index") } }
-            charge(16L + rows * 48L + 4L * Integer.highestOneBit(maxOf(1, rows * 2)) * 2) // The table's identity map.
+            // Reserve the identity map even when sorted IDs allow construction to wait for a lookup.
+            charge(16L + rows * 48L + 4L * Integer.highestOneBit(maxOf(1, rows * 2)) * 2)
             WebStructureTable(kind, ids, names, addresses, hasAddress, status, offsets, owners, implementation, recovery, calls, globals,
-                stringCounts, presetAddressOrder = order.takeIf { orderSize == rows })
+                stringCounts, presetAddressOrder = order.takeIf { orderSize == rows }, deferSortedIdIndex = true)
         }
         tableSection.end()
 

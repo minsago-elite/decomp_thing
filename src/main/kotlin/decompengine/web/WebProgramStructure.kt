@@ -61,12 +61,23 @@ internal class WebStructureTable(
     val stringCounts: IntArray,
     /** A stored default order, adopted only when it is exactly this table's address order. */
     private val presetAddressOrder: IntArray? = null,
-    /** Recorded identity to row; the model reader builds it while it checks identity uniqueness. */
-    val index: Map<String, Int> = HashMap<String, Int>(ids.size * 2).also { map ->
-        ids.forEachIndexed { i, id -> check(map.put(id, i) == null) { "Recorded entity ID is duplicated." } }
-    },
+    /** The canonical reader builds this map while admitting distinct row IDs. */
+    admittedIdIndex: Map<String, Int>? = null,
+    deferSortedIdIndex: Boolean = false,
 ) {
     val size: Int get() = ids.size
+    private fun buildIdIndex(): Map<String, Int> = HashMap<String, Int>(ids.size * 2).also { map ->
+        ids.forEachIndexed { i, id -> check(map.put(id, i) == null) { "Recorded entity ID is duplicated." } }
+    }
+
+    private val idIndex = when {
+        admittedIdIndex != null -> lazyOf(admittedIdIndex)
+        // Strict order of the decoded strings proves uniqueness even if the wire string table repeats a value.
+        deferSortedIdIndex && (1 until size).all { ids[it - 1] < ids[it] } -> lazy(::buildIdIndex)
+        else -> lazyOf(buildIdIndex())
+    }
+    val index: Map<String, Int> by idIndex
+    internal val idIndexInitialized: Boolean get() = idIndex.isInitialized()
 
     /** Model admission enforces unique IDs within each kind, so equal size and membership are exact. */
     fun samePopulation(other: WebStructureTable): Boolean {
@@ -896,7 +907,7 @@ internal object WebProgramStructureBuilder {
             return WebStructureTable(kind, ids.toTypedArray(), names.toTypedArray(), addresses.toArray(),
                 hasAddress.toArray(), status.toTypedArray(), offsets.toArray(), IntArray(size) { OWNER_UNOWNED },
                 BooleanArray(size), BooleanArray(size),
-                calls.toTypedArray(), globals.toTypedArray(), strings.toArray(), index = index)
+                calls.toTypedArray(), globals.toTypedArray(), strings.toArray(), admittedIdIndex = index)
         }
 
         private class LongColumn(initialCapacity: Int = 16) {
