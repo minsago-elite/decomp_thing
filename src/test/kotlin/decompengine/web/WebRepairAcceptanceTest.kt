@@ -73,8 +73,9 @@ import org.junit.jupiter.api.extension.ExtendWith
  */
 internal object ReleaseAcceptanceFixture {
     // The receipt checker resolves the graph's profile as a built-in reconstruction profile.
-    val PROFILE = DeclarativeRepairIndexProfile(AuthoredValidationReceiptMetadata.profileId, RepairIndexLayout(listOf("code.c"),
-        listOf("code.c"), modules = listOf(RepairModuleEvidence("fixture-module", listOf("code.c")))))
+    private fun profile(paths: List<String>) = DeclarativeRepairIndexProfile(AuthoredValidationReceiptMetadata.profileId,
+        RepairIndexLayout(paths, listOf("code.c"), modules = listOf(RepairModuleEvidence("fixture-module", paths))))
+    val PROFILE = profile(listOf("code.c"))
     val INPUTS = listOf(ProcessInput("fixture-case"))
     val REPAIRED: ByteArray = "repaired release".toByteArray()
     private val ORIGINAL = sha256("reference".toByteArray())
@@ -132,8 +133,9 @@ internal object ReleaseAcceptanceFixture {
      */
     fun commit(project: Path, owner: RepairPublicationOwner?, mode: RepairPublicationMode = RepairPublicationMode.ACP_RELEASE,
         editReceipt: (Map<String, JsonElement>) -> Map<String, JsonElement> = { it },
-        expectedObservations: String = expectedObservations(INPUTS)): Committed =
-        ModuleRevisionGraph.open(project, PROFILE).use { graph ->
+        expectedObservations: String = expectedObservations(INPUTS),
+        acceptedSources: Map<String, ByteArray> = mapOf("code.c" to REPAIRED)): Committed =
+        ModuleRevisionGraph.open(project, profile(acceptedSources.keys.sorted())).use { graph ->
             val original = project.resolve("code.c").readBytes()
             graph.enableRunContract()
             graph.retainRegressionInputs(INPUTS)
@@ -149,8 +151,8 @@ internal object ReleaseAcceptanceFixture {
             if (release) graph.persistAndBindAgentInvocation(attempt,
                 ModuleRevisionGraphTest().completeAcpReceiptDocument(project, attempt, "code.c", original, REPAIRED))
             val invocation = graph.validationInvocation(attempt)
-            assertEquals(repairCandidateSourceSha256(mapOf("code.c" to REPAIRED)), invocation.sourceRevisionSha256)
-            val receipt = receipt(invocation, corpus.inputs, mapOf("code.c" to REPAIRED), editReceipt)
+            assertEquals(repairCandidateSourceSha256(acceptedSources), invocation.sourceRevisionSha256)
+            val receipt = receipt(invocation, corpus.inputs, acceptedSources, editReceipt)
             val path = project.resolve("reports/fixture.validation.json")
             path.writeBytes(receipt)
             val artifact = repairValidationPublishedTextArtifact(path, receipt.toString(Charsets.UTF_8))
@@ -210,6 +212,7 @@ class WebRepairAcceptanceTest {
     private fun completed(root: Path, mode: RepairPublicationMode = RepairPublicationMode.ACP_RELEASE,
         editReceipt: (Map<String, JsonElement>) -> Map<String, JsonElement> = { it },
         editBinding: ((JsonObject) -> JsonObject)? = null,
+        extraSources: Map<String, ByteArray> = emptyMap(),
         expectedObservations: String = ReleaseAcceptanceFixture.expectedObservations(ReleaseAcceptanceFixture.INPUTS)): Fixture {
         val store = JobStore(root)
         val job = store.createFromUpload("release.elf", elfFixture())
@@ -220,9 +223,10 @@ class WebRepairAcceptanceTest {
             val started = owner.transition(job.id, queued.runId, queued.version, WorkflowTransition.Start).attempt
             val project = store.runReportsDirectory(job.id, started.runId, create = true).resolve("source-tree")
             ReleaseAcceptanceFixture.writeSourceTree(project, "base")
+            extraSources.forEach { (path, bytes) -> project.resolve(path).writeBytes(bytes) }
             val dispatch = RepairPublicationOwner(job.id, started.runId, assertNotNull(started.repairPublicationNonce))
             val committed = ReleaseAcceptanceFixture.commit(project, dispatch.takeIf { mode == RepairPublicationMode.ACP_RELEASE },
-                mode, editReceipt, expectedObservations)
+                mode, editReceipt, expectedObservations, extraSources + ("code.c" to ReleaseAcceptanceFixture.REPAIRED))
             val binding = ReleaseAcceptanceFixture.binding(started, committed, editBinding)
             val finished = owner.transition(job.id, started.runId, started.version, WorkflowTransition.Finish(
                 WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
@@ -446,12 +450,14 @@ class WebRepairAcceptanceTest {
             }, "in-place change during capture $capture")
             source.writeBytes(ReleaseAcceptanceFixture.REPAIRED)
             assertNotNull(verifyRepairAcceptance(f.context()))
-            // Identical bytes in a replacement file: the recaptured descriptor identity differs.
+            // Republish identical bytes twice, allowing the allocator to reuse the first inode.
             assertNull(duringLaterCapture(capture) {
-                val replacement = f.project.resolve("code.c.replacement")
-                replacement.writeBytes(ReleaseAcceptanceFixture.REPAIRED)
-                Files.move(replacement, source, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                    java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                repeat(2) {
+                    val replacement = f.project.resolve("code.c.replacement")
+                    replacement.writeBytes(ReleaseAcceptanceFixture.REPAIRED)
+                    Files.move(replacement, source, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                }
             }, "replacement during capture $capture")
             assertNotNull(verifyRepairAcceptance(f.context()), "the replaced but identical tree no longer verifies afresh")
         }
@@ -466,29 +472,40 @@ class WebRepairAcceptanceTest {
     }
 
     @Test
-    fun `republishing twice cannot recycle the captured inode and refusal releases its pin`() = withRoot { root ->
-        val f = completed(root)
-        val source = f.project.resolve("code.c")
-        val key = Files.getAttribute(source, "unix:ino")
-        val device = Files.getAttribute(source, "unix:dev")
-        fun hasOriginalDescriptor() = Files.newDirectoryStream(Path.of("/proc/self/fd")).use { entries ->
-            entries.any { fd ->
-                try { Files.getAttribute(fd, "unix:dev") == device && Files.getAttribute(fd, "unix:ino") == key }
+    fun `attesting more sources than the descriptor allowance releases handles between files`() = withRoot { root ->
+        val descriptorBudget = 12
+        val extras = (1..18).associate { "extra$it.c" to "fixture".toByteArray() }
+        val f = completed(root, extraSources = extras)
+        fun projectHandles(): Int = Files.newDirectoryStream(Path.of("/proc/self/fd")).use { descriptors ->
+            descriptors.count { descriptor ->
+                try { Files.readSymbolicLink(descriptor).startsWith(f.project) }
                 catch (_: java.nio.file.NoSuchFileException) { false }
             }
         }
-        var reads = 0
+        var peak = 0
+        val reference = verifyRepairAcceptance(f.context(checkpoint = {
+            peak = maxOf(peak, projectHandles())
+            assertTrue(peak <= descriptorBudget, "observed $peak open handles for the release project")
+        }, entry = {
+            assertEquals(0, projectHandles(), "the prior capture retained a descriptor")
+        }))
+        assertNotNull(reference)
+        assertTrue(peak > 0)
+        assertEquals(0, projectHandles())
+    }
+
+    @Test
+    fun `identical bytes rewritten with restored mtime are detected by ctime`() = withRoot { root ->
+        val f = completed(root)
+        val source = f.project.resolve("code.c")
+        val mtime = Files.getLastModifiedTime(source)
+        var captures = 0
         assertNull(verifyRepairAcceptance(f.context(reserve = {
-            if (++reads == 5) {
-                repeat(2) {
-                    val replacement = f.project.resolve("replacement")
-                    replacement.writeBytes(ReleaseAcceptanceFixture.REPAIRED)
-                    Files.move(replacement, source, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
-                    assertTrue(hasOriginalDescriptor(), "the original file must stay pinned after unlink")
-                }
+            if (++captures == 5) {
+                source.writeBytes(ReleaseAcceptanceFixture.REPAIRED)
+                Files.setLastModifiedTime(source, mtime)
             }
         })))
-        assertEquals(false, hasOriginalDescriptor(), "the refused verification leaked its source pin")
         assertNotNull(verifyRepairAcceptance(f.context()))
     }
 

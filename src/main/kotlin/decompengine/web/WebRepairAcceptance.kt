@@ -1,6 +1,6 @@
 package decompengine.web
 
-import decompengine.acp.LinuxDescriptor
+import decompengine.repair.StableFileTimes
 import decompengine.jobs.WorkflowAcceptanceReference
 import decompengine.jobs.WorkflowCandidate
 import decompengine.jobs.WorkflowKind
@@ -40,9 +40,9 @@ internal data class RepairAcceptanceReadLimits(
     init { require(maximumBytes >= 0 && maximumEntries >= 0) }
 }
 
-/** What one capture observed: enough to prove a later capture is the same file with the same bytes. */
+/** Content commitment and descriptor metadata observed during one capture. */
 internal data class RepairAcceptanceCapture(val relativePath: String, val bytes: Long, val sha256: String,
-    val identity: decompengine.acp.LinuxFileIdentity)
+    val identity: decompengine.acp.LinuxFileIdentity, val times: StableFileTimes)
 
 /**
  * Reserves each file with the caller before opening it and each size before reading its body, then
@@ -53,16 +53,12 @@ internal class RepairAcceptanceReadBudget(
     private val checkpoint: () -> Unit,
     private val reserve: (Long) -> Unit,
     private val reserveEntry: () -> Unit = {},
-) : AutoCloseable {
-    private val identityPins = mutableListOf<LinuxDescriptor>()
-
-    override fun close() = identityPins.forEach { it.close() }
-
+) {
     var admittedBytes = 0L; private set
     var entries = 0; private set
 
     /** Pinned, nofollow descriptor read of exactly one regular file; no directory is listed or created. */
-    fun read(root: Path, relative: String, maximumFileBytes: Long, pinIdentity: Boolean = false): decompengine.repair.StableRegularFile {
+    fun read(root: Path, relative: String, maximumFileBytes: Long): decompengine.repair.StableRegularFile {
         checkpoint()
         require(entries < limits.maximumEntries) { "repair acceptance entry budget exhausted" }
         reserveEntry()
@@ -71,19 +67,16 @@ internal class RepairAcceptanceReadBudget(
             require(size <= limits.maximumBytes - admittedBytes) { "repair acceptance byte budget exhausted" }
             admittedBytes += size
             reserve(size)
-        }, { _ -> }, retainIdentity = if (pinIdentity) { descriptor -> identityPins.add(descriptor) } else null)
+        }, { _ -> })
     }
 
     fun capture(root: Path, relative: String, maximumFileBytes: Long): Pair<ByteArray, RepairAcceptanceCapture> {
-        val file = read(root, relative, maximumFileBytes, pinIdentity = true)
-        return file.bytes to RepairAcceptanceCapture(relative, file.bytes.size.toLong(), file.sha256, file.identity)
+        val file = read(root, relative, maximumFileBytes)
+        return file.bytes to RepairAcceptanceCapture(relative, file.bytes.size.toLong(), file.sha256, file.identity, checkNotNull(file.times))
     }
 
-    /** Recapture at exactly the first size; the same descriptor identity and digest, or a refusal. */
-    fun same(root: Path, first: RepairAcceptanceCapture): Boolean {
-        val again = read(root, first.relativePath, first.bytes)
-        return again.identity == first.identity && again.bytes.size.toLong() == first.bytes && again.sha256 == first.sha256
-    }
+    fun same(root: Path, first: RepairAcceptanceCapture): Boolean =
+        capture(root, first.relativePath, first.bytes).second == first
 }
 
 /**
@@ -99,7 +92,10 @@ internal class RepairAcceptanceReadBudget(
  * accepted, release-mode head validated under strict containment is published.
  *
  * At the publication boundary the installed sources, graph and recovery binding are captured again
- * and compared by identity, size and digest while the original descriptors remain pinned.
+ * and compared by device/inode, size, nanosecond change/modification times and digest.
+ * Metadata detects observable replacement. The accepted identity is the content digest, so
+ * an indistinguishable replacement with identical bytes satisfies the commitment. Each read
+ * releases its descriptors before the next file, independent of the number of indexed sources.
  * The run directory and evidence are owner-private. Independent same-uid writers are outside
  * the threat model. Production repair writes only its own run's private copy and joins its worker
  * before verification. The terminal task holds the job's admission slot through the acceptance
@@ -114,9 +110,7 @@ internal fun verifyRepairAcceptance(
 ): WorkflowAcceptanceReference? {
     context.checkpoint()
     val reference = try {
-        RepairAcceptanceReadBudget(limits, context.checkpoint, context.reserveCapture, context.reserveEntry).use { budget ->
-            attestRepairAcceptance(context, budget)
-        }
+        attestRepairAcceptance(context, RepairAcceptanceReadBudget(limits, context.checkpoint, context.reserveCapture, context.reserveEntry))
     } catch (failure: Exception) {
         if (failure is InterruptedException) throw failure
         null
@@ -167,7 +161,7 @@ private fun attestRepairAcceptance(
     if (!releaseReceiptMatches(receipt.bytes, binding, facts)) return null
     if (!everyCaseMatched(receipt.bytes, facts)) return null
 
-    // Recheck the pinned files while the service excludes production writers.
+    // Recheck the captured files while the service excludes production writers.
     context.checkpoint()
     if (!installed.all { budget.same(project, it) } || !budget.same(project, graph) || !budget.same(project, recovery)) return null
     context.checkpoint()

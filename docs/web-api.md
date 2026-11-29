@@ -490,7 +490,9 @@ release mode, validated under strict containment, is published. A ROOT baseline
 or a test-only node is never published. The verifier decodes captured bytes and
 never opens the graph, takes its lock or runs recovery. Just before it returns,
 it captures the installed sources, graph and recovery binding again, and each
-must have the same bytes and identity as its still-open original descriptor.
+must match its first digest, size, device/inode and nanosecond modification and
+change times. The digest identifies the accepted bytes. Metadata detects observable
+changes, and each read releases its descriptors before the next file.
 Publication assumes that the job's source tree and evidence are private to the
 service owner. Independent same-uid edits are outside this threat model. Production repair writes
 only its attempt's private copy. The service waits for that worker to exit and

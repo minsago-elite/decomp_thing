@@ -42,6 +42,7 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
@@ -7404,10 +7405,13 @@ internal fun openRepairRootDirectory(path: Path): LinuxDescriptor {
     }
 }
 
+internal data class StableFileTimes(val modified: FileTime, val changed: FileTime)
+
 internal data class StableRegularFile(
     val bytes: ByteArray,
     val sha256: String,
     val identity: LinuxFileIdentity,
+    val times: StableFileTimes? = null,
 )
 
 internal data class StableFileDigest(val sha256: String, val size: Long, val identity: LinuxFileIdentity, val validUtf8: Boolean)
@@ -7566,9 +7570,8 @@ internal fun readBudgetedStableRegularFile(
     cancellationCheck: () -> Unit,
     admitSize: (Long) -> Unit,
     chargeBytes: (Int) -> Unit,
-    retainIdentity: ((LinuxDescriptor) -> Unit)? = null,
 ): StableRegularFile = readStableRegularFileInternal(
-    root, relative, maximumBytes, null, null, cancellationCheck, false, retainIdentity,
+    root, relative, maximumBytes, null, null, cancellationCheck, false,
 ) { descriptorPath, size ->
     admitSize(size.toLong())
     cancellationCheck()
@@ -7598,7 +7601,6 @@ private fun readStableRegularFileInternal(
     afterRead: (() -> Unit)?,
     cancellationCheck: () -> Unit,
     allowFinalDirectoryLinkCountChange: Boolean,
-    retainIdentity: ((LinuxDescriptor) -> Unit)? = null,
     admittedRead: ((Path, Int) -> ByteArray)? = null,
 ): StableRegularFile {
     cancellationCheck()
@@ -7685,13 +7687,10 @@ private fun readStableRegularFileInternal(
             allowFinalDirectoryLinkCountChange,
         )
         cancellationCheck()
-        val result = StableRegularFile(bytes, sha256(bytes), authorized.identity)
-        if (retainIdentity != null) {
-            // Transfer the already authenticated O_PATH handle only after a successful read.
-            retainIdentity(authorized)
-            authorized = null
-        }
-        return result
+        // Budgeted callers compare second-pass metadata after this descriptor has closed.
+        val times = if (admittedRead == null) null else StableFileTimes(after.lastModifiedTime(),
+            Files.getAttribute(descriptorPath, "unix:ctime") as FileTime)
+        return StableRegularFile(bytes, sha256(bytes), authorized.identity, times)
     } finally {
         readable?.close()
         authorized?.close()
