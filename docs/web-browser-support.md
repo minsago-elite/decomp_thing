@@ -166,9 +166,17 @@ tab shows "Reconnecting activity" and two real reads have failed. Every progress
 until private state clears must fit the four-retry, ±20%-jittered doubling schedule
 (`assertBoundedJitteredBackoff`), and no mutation may be sent. The offline, reconnecting and
 restarted conditions must each show their own notice and none of the others'. The report records
-the measured gaps in `restart.reconnect` and the notices in `restart.conditions`. Session expiry
-is not part of this journey: the packaged server's fixed 30-minute idle and 8-hour lifetimes have
-no test clock.
+the measured gaps in `restart.reconnect` and the notices in `restart.conditions`.
+
+Just before the stop, DevTools holds the first process's 200 answer to one explicit pin read. It is
+released only after the page has cleared that process's private state, and must not be applied:
+no pin policy or retention section may reappear. `restart.lateResponse` records whether the page had
+already abandoned the request. If private state is not cleared automatically, the answer is released
+before the explicit fallback read and the check is recorded as not exercised.
+
+Session expiry is not part of this journey. Sign-out and revocation erase the session, so a later
+request reports a missing session, not an expired one. Only the server's monotonic 30-minute idle
+and 8-hour limits produce `SESSION_EXPIRED`, and production has no test clock for them.
 
 Restart mode runs pinned Chrome headfully on an Xvfb display so foregrounding the peer can create a
 real page visibility transition. The mode refuses to start without `DISPLAY`; it does not override

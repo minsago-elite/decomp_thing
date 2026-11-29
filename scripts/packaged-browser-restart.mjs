@@ -488,6 +488,10 @@ export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluat
     tab.streams = 0;
     tab.eventStreams = new Map();
     tab.timed = [];
+    tab.failed = new Map();
+    cdp.on('Network.loadingFailed', event => {
+      tab.failed.set(event.requestId, { canceled: event.canceled === true, errorText: event.errorText ?? null });
+    }, tab.sessionId);
     cdp.on('Network.requestWillBeSent', event => {
       // Start times of every progress and bootstrap read, from the browser's monotonic network clock (#525).
       const path = new URL(event.request.url).pathname;
@@ -591,6 +595,35 @@ export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluat
   if (sessionSemantics) await sessionSemantics.prepareAnnouncement(old);
   // #525 reconnecting: hold the server stopped long enough to observe the visible reconnect state and the jittered
   // backoff of real failed reads. Only reads are sent; nothing is resubmitted.
+  // #525 late response: hold the first process's answer to one explicit pin read across the restart. It is released
+  // only after the page has cleared that process's private state, and must never be applied.
+  const held = { paused: null, open: true, released: false };
+  cdp.on('Fetch.requestPaused', event => { if (held.open && held.paused === null) held.paused = event; }, old.sessionId);
+  await cdp.call('Fetch.enable', { patterns: [{ urlPattern: '*/progress-pin', requestStage: 'Response' }] }, old.sessionId);
+  const releaseHeld = async () => {
+    if (held.released) return null;
+    held.released = true; held.open = false;
+    let delivered = false;
+    try {
+      await cdp.call('Fetch.continueResponse', { requestId: held.paused.requestId }, old.sessionId);
+      delivered = true;
+    } catch {
+      // The page already abandoned the request, so the interception no longer exists.
+    }
+    await cdp.call('Fetch.disable', {}, old.sessionId);
+    return delivered;
+  };
+  try {
+    await ready(old, `[...document.querySelectorAll('button')].some(b => b.textContent === 'Read progress pin' && !b.disabled)`,
+      'pin read control before the held response');
+    await evaluate(old, `${button('Read progress pin')}.click()`);
+    await waitFor(() => held.paused, 'held first-process progress-pin response');
+    assert.equal(held.paused.request.method, 'GET', 'The held response must answer the explicit pin read');
+    assert.equal(held.paused.responseStatusCode, 200, 'The held first-process pin response must be a real 200');
+  } catch (error) {
+    held.paused ? await releaseHeld() : await cdp.call('Fetch.disable', {}, old.sessionId);
+    throw error;
+  }
   const stoppedFrom = old.timed.length;
   const stoppedRequestsFrom = old.requests.length;
   const restarted = await restartApplication({ whileStopped: async () => {
@@ -616,8 +649,26 @@ export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluat
       return !retained && notice ? 'cleared' : retained ? 'private' : 'unknown';
     })()`);
     if (state === 'cleared') { privateClearPath = 'automatic-server-rejection'; break; }
+    if (state !== 'private') await releaseHeld();
     assert.equal(state, 'private', 'Old attempt page became indeterminate before session invalidation');
     await delay(75);
+  }
+  if (privateClearPath === 'automatic-server-rejection') {
+    // The newer state is established; now deliver the obsolete answer if the page still wants it.
+    const delivered = await releaseHeld();
+    await delay(1000);
+    assert.equal(await evaluate(old, `document.querySelector('section[aria-label="Progress retention"]') === null
+      && !document.body.innerText.includes('Progress history is not pinned.')
+      && document.body.innerText.includes(${JSON.stringify(signInNotice)})`), true,
+    'An obsolete first-process pin response was applied after private state was cleared');
+    const failure = old.failed.get(held.paused.networkId) ?? null;
+    evidence.lateResponse = { heldFrom: 'first-process', heldStatus: 200, releasedAfter: 'private-state-cleared',
+      pageAbandonedRequest: failure?.canceled === true, deliveredToPage: delivered, applied: false };
+  } else {
+    // The explicit fallback read needs the pin control, so the held answer is released first; the check is not
+    // claimed on this path.
+    await releaseHeld();
+    evidence.lateResponse = { exercised: false, reason: 'private state was not cleared automatically' };
   }
   if (privateClearPath === null) {
     const readStart = old.requests.length;
