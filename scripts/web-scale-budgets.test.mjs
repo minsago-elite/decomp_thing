@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { D0_BUDGETS } from './packaged-browser-scale.mjs';
 import { assertBudgets, createPeakTracker, createTransferLedger, evaluateBudgets, measureDashboardTransfers,
   measureWorkflowTransfers, parseBaselineReport, recordWorkflowSessionTransfer, transferTimingExpression, validateBudgets } from './web-scale-budgets.mjs';
 
@@ -9,6 +10,16 @@ const checked = JSON.parse(readFileSync(new URL('../contracts/web/scale-budgets-
 const document = () => ({ schemaVersion: 1, regressionTolerance: 1.5, exemptions: [], fixtures: {
   'large-fixture': { mode: 'scale', description: 'Synthetic fixture', budgets: {
     payloadBytes: { max: 1000, unit: 'bytes' }, latencyMs: { max: 100, unit: 'milliseconds' } } } } });
+
+test('a browser heap sample within D0 still fails the stricter named dashboard ceiling', () => {
+  const fixture = 'dashboard-10000-jobs';
+  const peakBrowserHeapBytes = 70 * 1024 * 1024;
+  assert.ok(peakBrowserHeapBytes < D0_BUDGETS.browserHeapBytes);
+  const measurements = Object.fromEntries(Object.keys(checked.fixtures[fixture].budgets).map(metric => [metric, 1]));
+  const budgets = evaluateBudgets(checked, fixture, { ...measurements, peakBrowserHeapBytes });
+  assert.deepEqual(budgets.violations, ['peakBrowserHeapBytes']);
+  assert.throws(() => assertBudgets(budgets), /peakBrowserHeapBytes: exceeded/);
+});
 
 test('the checked-in budget document names every fixture and metric with bounded ceilings', () => {
   validateBudgets(checked);

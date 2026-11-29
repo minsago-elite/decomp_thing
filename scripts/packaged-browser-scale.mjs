@@ -933,13 +933,12 @@ async function scaleJourney({ fixture, makeTarget, cdp, evaluate, ready, waitFor
   await evaluate(tab, `[...document.querySelectorAll('button')].find(b => b.textContent === 'Reset filters').click()`);
   await ready(tab, `!document.querySelector('#job-filter-error') && document.activeElement.textContent === 'Job results'`, 'invalid date reset recovery');
   const filterContrast = await qualifyFilterContrast({ tab, cdp, evaluate });
-  // Comparable #648 measurements for the named dashboard-10000-jobs budget.
+  peakBrowserHeapBytes = Math.max(peakBrowserHeapBytes, cold.peakBrowserHeapBytes, await heap(cdp, tab));
   const measurements = { peakBrowserHeapBytes: Math.round(peakBrowserHeapBytes), maxPageLatencyMs: Math.round(Math.max(...timings)),
     ...measureDashboardTransfers(tab.transfers, pageTransfers, pages),
     peakDomNodes };
   assert.deepEqual(tab.exceptions, []);
   assert.ok(tab.requests.every(request => ['GET', 'HEAD'].includes(request.method)));
-  peakBrowserHeapBytes = Math.max(peakBrowserHeapBytes, cold.peakBrowserHeapBytes, await heap(cdp, tab));
   const controls = await qualifyControls({ fixture, makeTarget, cdp, evaluate, ready, browserOrigin, sessionCookie, profile });
   records.push(...controls.records);
   const requestBudgetGate = evaluateApiRequestBudgetGate(records, {
