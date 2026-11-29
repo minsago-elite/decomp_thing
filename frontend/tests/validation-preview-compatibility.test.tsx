@@ -81,6 +81,7 @@ describe('withheld validation previews across client versions', () => {
     expect(fallback.state).toBe('partial');
     expect(fallback.summary).toBeNull(); expect(fallback.validationCases).toBeNull(); expect(fallback.validationFailure).toBeNull();
     expect(fallback.limitations[0]).toContain(withheldText);
+    expect(fallback.limitations[0]).toContain('forward the X-Decomp-Validation-Previews request header');
     expect(fallback.limitations[0]).toContain('No output bytes are served and no case result is inferred');
     expect(fallback.limitations.slice(1)).toEqual(declared.limitations);
     // Identity, binding and authority are those of the report a declaring client reads.
@@ -95,7 +96,7 @@ describe('withheld validation previews across client versions', () => {
     // The consumer's admission of a report is unchanged since the original client; only the decoder differs.
     const { view } = await inspect(JSON.stringify(originalDecode(fallbackWire)));
     expect(screen.getByText('Report state: partial')).toBeTruthy();
-    expect(screen.getByText(new RegExp(`^${withheldText}: this case page contains output previews that this client version cannot display`))).toBeTruthy();
+    expect(screen.getByText(new RegExp(`^${withheldText}: the server did not receive a request for withheld previews`))).toBeTruthy();
     expect(screen.getByText('Verified case details are unavailable for this receipt. No case result is inferred.')).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.queryByRole('table', { name: 'Recorded validation cases' })).toBeNull();
@@ -125,7 +126,7 @@ describe('withheld validation previews across client versions', () => {
     // Case 1 recorded equal streams (both withheld); case 2 a withheld original against a clean rebuilt stream.
     expect(screen.getAllByText(`${withheldText}.`)).toHaveLength(3);
     expect(cases.items.map(item => [item.outcome, item.stdoutMatches])).toEqual([['matched', true], ['mismatch', false]]);
-    expect(screen.getAllByText(/Observed bytes: 161\. Prefix bytes: 128\. Prefix truncated\./)).toHaveLength(3);
+    expect(screen.getAllByText(/Observed bytes: 161\. Recorded prefix: 128 bytes\. Visible bytes: 0\. Prefix truncated\./)).toHaveLength(3);
     expect(screen.queryAllByLabelText('Original standard output: Hexadecimal prefix')).toHaveLength(0);
     expect(screen.getAllByLabelText('Rebuilt standard output: Escaped UTF-8 prefix').map(element => element.textContent))
       .toEqual(['clean rebuilt output\\n\n']);

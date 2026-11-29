@@ -52,8 +52,8 @@ internal fun validationPreviewsMayBeWithheld(values: List<String>?): Boolean {
 private val validationPreviewFields = listOf("originalStdoutPreview", "rebuiltStdoutPreview", "originalStderrPreview", "rebuiltStderrPreview")
 
 internal const val VALIDATION_PREVIEWS_UNSUPPORTED_LIMITATION =
-    "$RECORDED_VALIDATION_PREVIEW_WITHHELD: this case page contains output previews that this client version cannot display. " +
-        "Reload the workbench to read the page’s remaining case facts. No output bytes are served and no case result is inferred from this response."
+    "$RECORDED_VALIDATION_PREVIEW_WITHHELD: the server did not receive a request for withheld previews. " +
+        "Use a current workbench to read the remaining case facts. If this persists, ask your administrator to forward the X-Decomp-Validation-Previews request header. No output bytes are served and no case result is inferred from this response."
 
 /**
  * The redacted report a client receives. Redaction is unconditional; negotiation only selects how a withheld

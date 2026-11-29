@@ -534,7 +534,7 @@ it('shows a redacted output prefix without bytes and keeps it withheld in the JS
     expect(screen.queryByLabelText(`${stream}: Escaped UTF-8 prefix`)).toBeNull();
   }
   // Size facts and the recorded full-byte comparison are still shown; clean streams keep both spellings.
-  expect(screen.getAllByText(/Observed bytes: 3\. Prefix bytes: 3\. Complete output prefix\./)).toHaveLength(2);
+  expect(screen.getAllByText(/Observed bytes: 3\. Recorded prefix: 3 bytes\. Visible bytes: 0\. Complete output prefix\./)).toHaveLength(2);
   expect(screen.getByLabelText('Original standard error: Hexadecimal prefix')).toBeTruthy();
   expect(view.container.textContent).not.toContain(recorded.hex);
   // The export is the already-redacted observation: it cannot restore a prefix the server withheld.

@@ -2733,8 +2733,13 @@ not decode). An object with the preview's field names that differs in any of the
 
 A canonical prefix is withheld when its decoded bytes carry a configured credential, credential syntax or a private
 host path. The bytes are read both as ISO-8859-1, which keeps every byte of output that is not UTF-8 text, and as
-UTF-8. A truncated prefix is also withheld when its final four or more bytes are the first bytes of a configured
-credential's UTF-8 encoding, including a cut inside a multi-byte character; overlaps of one to three bytes are not.
+UTF-8. For configured credentials and private roots, the policy also matches their exact UTF-8, UTF-16LE and
+UTF-16BE byte sequences at any byte offset. Roots use the normalized absolute path and, when available, its
+resolved real path. Even a literal embedded in binary data or another word withholds the whole preview.
+When the stream is truncated, a suffix of four or more bytes matching the beginning of one of those sequences
+also withholds it, including cuts inside a character. A one- to three-byte overlap alone leaves the preview
+visible. The byte matcher compares literal encodings directly, without Unicode normalization, alternative
+separator expansion or decoding of transformed output such as compressed data.
 
 A withheld preview keeps `totalBytes`, `prefixBytes` and `truncated` and carries `withheld: true`, `hex: ""`,
 `text: null` and `textBytes: null`. `withheld` is absent from every other preview, and an empty stream is never
@@ -2748,7 +2753,8 @@ Redaction is unconditional. How a withheld prefix is represented is negotiated, 
 withheld previews cannot read one: its decoder drops the unknown `withheld` property and then rejects the whole
 report for a compared stream without prefix bytes. `GET`/`HEAD R/reports/revision-validation` accepts
 the request header `X-Decomp-Validation-Previews: withheld`, which the SPA sends on that read. Any other or repeated
-value is refused as `422 VALIDATION_FAILED` before a receipt is read. An older server ignores the header.
+value is refused as `422 VALIDATION_FAILED` before a receipt is read. An older server ignores the header. A proxy serving a
+current workbench must forward this header for the client to receive the remaining case facts on an affected page.
 
 | Request | A page with a withheld prefix | A page without one |
 |---|---|---|

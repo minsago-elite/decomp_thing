@@ -327,6 +327,39 @@ class WebRedactionPolicyTest {
         }
     }
 
+    @Test fun `configured roots and credentials are withheld across byte encodings and cut positions`() {
+        val root = Path.of("/設備", "unused", "..", "store")
+        val credential = "仮想🔑example-value"
+        val active = WebRedactionPolicy.create(mapOf("EXAMPLE_TOKEN" to credential), emptyList(), listOf(root))
+        for (literal in listOf(root.normalize().toString(), credential)) {
+            for (charset in listOf(Charsets.UTF_8, Charsets.UTF_16LE, Charsets.UTF_16BE)) {
+                val encoded = literal.toByteArray(charset)
+                val full = bytePreview(byteArrayOf(-1) + encoded + byteArrayOf(42))
+                assertWithheld(full, active.json(full), active)
+                for (count in 1 until encoded.size) {
+                    val bytes = ByteArray(128 - count) { 65 } + encoded.copyOf(count)
+                    val cut = bytePreview(bytes, total = 300)
+                    if (count >= 4) assertWithheld(cut, active.json(cut), active)
+                    else assertSame(cut, active.json(cut))
+                    val complete = bytePreview(bytes)
+                    assertSame(complete, active.json(complete))
+                }
+            }
+        }
+    }
+
+    @Test fun `a root longer than the entire preview is only a match at a truncated boundary`() {
+        val prefix = "/store/" + "p".repeat(121)
+        val active = WebRedactionPolicy.create(emptyMap(), emptyList(), listOf(Path.of("$prefix/private")))
+        val bytes = prefix.toByteArray()
+        val complete = bytePreview(bytes)
+        assertSame(complete, active.json(complete))
+        val cut = bytePreview(bytes, total = 160)
+        assertWithheld(cut, active.json(cut), active)
+        val different = bytePreview(bytes.copyOf().also { it[127] = 42 }, total = 160)
+        assertSame(different, active.json(different))
+    }
+
     @Test fun `only the producer's canonical spelling of a preview is served`() {
         // Harmless bytes throughout: each object is withheld only because it is not what the producer writes.
         val bytes = ("ok\n" + "x".repeat(21)).toByteArray(); val clean = bytePreview(bytes)

@@ -18,7 +18,7 @@
     "acceptance": "not-evaluated",
     "acceptanceArtifactId": null,
     "limitations": [
-      "Preview withheld by the server’s privacy policy: this case page contains output previews that this client version cannot display. Reload the workbench to read the page’s remaining case facts. No output bytes are served and no case result is inferred from this response.",
+      "Preview withheld by the server’s privacy policy: the server did not receive a request for withheld previews. Use a current workbench to read the remaining case facts. If this persists, ask your administrator to forward the X-Decomp-Validation-Previews request header. No output bytes are served and no case result is inferred from this response.",
       "Recorded operation observations bound to this source and corpus; not an acceptance or equivalence decision.",
       "Integrity checks do not qualify independent containment, physical resource bounds, authentication or ACP decompilation effectiveness."
     ],

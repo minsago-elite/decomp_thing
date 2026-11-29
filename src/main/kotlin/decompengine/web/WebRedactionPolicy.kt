@@ -40,10 +40,19 @@ import java.nio.file.Path
  */
 internal class WebRedactionPolicy private constructor(
     private val literals: List<String>,
-    private val privateRoots: List<Regex>,
+    rootNames: List<String>,
     private val diagnosticRedactor: ProgressRedactor?,
 ) {
-    private val credentialBytes = literals.map { it.toByteArray(Charsets.UTF_8) }
+    private val privateRoots = rootNames.map { Regex(PATH_START + Regex.escape(it) + PATH_END + "(?:[/\\\\]" + PATH_TAIL + ")?") }
+    // One byte beyond the preview distinguishes a longer literal from a complete 128-byte match.
+    // Keep only the portion that can affect this decision, indexed once per listener.
+    private val previewLiterals = (literals + rootNames).flatMap { literal ->
+        val prefix = literal.take(MAXIMUM_RECORDED_VALIDATION_PREVIEW_BYTES + 1)
+        listOf(Charsets.UTF_8, Charsets.UTF_16LE, Charsets.UTF_16BE).map { charset ->
+            val encoded = prefix.toByteArray(charset)
+            encoded.copyOf(minOf(encoded.size, MAXIMUM_RECORDED_VALIDATION_PREVIEW_BYTES + 1))
+        }
+    }.groupBy { it.first() }
 
     /** Replace every redactable span; stable when applied twice. */
     fun text(value: String): String = text(value, paths = true)
@@ -82,7 +91,7 @@ internal class WebRedactionPolicy private constructor(
      * the hexadecimal bytes and must equal [preview] exactly, which fixes the separators, the byte count
      * against the observed total, the escaped text and its consumed byte count. Anything else is withheld.
      * A canonical prefix is then withheld when its bytes, or either spelling as written, carry a redactable
-     * value, or when it is truncated and stops inside a configured credential.
+     * value, or when it is truncated and stops inside a supported encoding of a configured literal or root.
      */
     fun withholdsBytePreview(preview: RecordedRepairValidationPreview): Boolean {
         val hex = preview.hex
@@ -95,13 +104,17 @@ internal class WebRedactionPolicy private constructor(
         // ISO-8859-1 keeps every byte, so ASCII spans survive around malformed UTF-8; the UTF-8 reading finds
         // non-ASCII literals. Compare truncated prefixes in bytes, including a partial UTF-8 character.
         if (leaks(String(bytes, Charsets.ISO_8859_1)) || leaks(String(bytes, Charsets.UTF_8))) return true
-        return preview.truncated && credentialBytes.any { credential ->
-            val maximumOverlap = minOf(credential.size - 1, bytes.size)
-            (maximumOverlap downTo MINIMUM_CUT_LITERAL_BYTES).any { length ->
-                val start = bytes.size - length
-                bytes[start] == credential[0] && (1 until length).all { bytes[start + it] == credential[it] }
+        // Match configured bytes at any offset, even in mixed binary output or halfway through a code unit.
+        for (start in bytes.indices) {
+            val candidates = previewLiterals[bytes[start]] ?: continue
+            val available = bytes.size - start
+            for (literal in candidates) {
+                if (literal.size > available && (!preview.truncated || available < MINIMUM_CUT_LITERAL_BYTES)) continue
+                val length = minOf(literal.size, available)
+                if (java.util.Arrays.equals(bytes, start, start + length, literal, 0, length)) return true
             }
         }
+        return false
     }
 
     /**
@@ -500,7 +513,6 @@ internal class WebRedactionPolicy private constructor(
             }.map { it.toString().trimEnd('/', '\\') }
                 .filter { it.length >= 4 && it.count { c -> c == '/' || c == '\\' } >= 1 }
                 .distinct().sortedByDescending(String::length)
-                .map { Regex(PATH_START + Regex.escape(it) + PATH_END + "(?:[/\\\\]" + PATH_TAIL + ")?") }
             val diagnostic = try { ProgressRedactor(sensitiveValues.take(4096)) } catch (_: Exception) { null }
             return WebRedactionPolicy(literals, roots, diagnostic)
         }
