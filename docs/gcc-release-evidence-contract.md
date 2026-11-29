@@ -13,8 +13,8 @@ structural score. Therefore the structural thresholds remain `unavailable`.
 
 The production gates still missing are authenticated structural replay, an
 accepted candidate source/build archive, every candidate behavior comparison,
-and an independent repeated run. Real preprocessing/dependency and
-compile/link/produced-program observations are also absent. Any missing,
+and an independent repeated run. Retained real-tool reference observations
+still require qualified candidate comparisons. Any missing,
 stale, untrusted, failed, unresolved, or reference-only result blocks
 eligibility.
 
@@ -33,9 +33,10 @@ available, and the verified build identity. Eligibility requires every check to
 pass. A missing or changed profile root yields a single blocking profile state.
 
 The verifier independently pins this contract and `release-admissions-v1.json`
-and rehashes the six named checked inputs and the stripped oracle executable.
+and rehashes the six named checked inputs, the stripped oracle executable, the
+call oracle, and four versioned workflow inventories.
 The admissions index assigns one SHA-256 per independently qualified receipt.
-A null entry means no receipt has been admitted for that role. All seven entries
+A null entry means no receipt has been admitted for that role. All eight entries
 are currently null. Supplying the reference report, a hash alongside a candidate
 file, or a JSON acceptance flag cannot admit evidence.
 
@@ -64,15 +65,31 @@ the complete additional fields.
 | Role | Fields and interpretation |
 | --- | --- |
 | `candidate-build` | `revision`, `toolchainImageDigest`, integer `exitCode`, and `artifacts`. The latter maps `sourceArchive`, `modules`, `buildArchive`, and `executable` to the SHA-256 of `source.archive`, `module-revisions.json`, `build.archive`, and `candidate.executable`. The module file maps nonempty module IDs to exact Git revisions. The verifier reads all four nonempty files and requires exit zero. |
-| `reference-populations` | `populations` contains arrays `functionStarts`, `survivingSymbols`, and `callEdges` of unique, scoreable identities. Start identities represent exact RVAs, symbol identities include both RVA and alias, and edge identities use the independent call oracle's edge identity. |
-| `candidate-populations` | `buildSha256` (the admitted build receipt digest) and the same `populations` structure for the complete recovered population. Unknown and fabricated recoveries retain unmatched identities in the precision denominator. Only reviewed oracle exclusions may be removed when preparing these projections. |
-| Each `mandatoryWorkflowGaps` ID | `cases` maps each mandatory ID to an immutable input `planSha256` and its complete `expected` observation. These independently fixed real-workflow cases extend the original 14-case denominator in each run. Their qualified IDs are prefixed with the workflow ID and a slash. |
-| `run-1`, `run-2` | `buildSha256`, `operationId`, `buildOperationId`, `buildExitCode`, `executableSha256`, `executorImageDigest`, `workflowReferences` (workflow ID to admitted reference digest), and `cases` (qualified case ID to observation). The two execution IDs and two clean build IDs must each be distinct. Both builds must exit zero and produce the bound executable. |
+| `reference-populations` | `populations` contains arrays `functionStarts`, `survivingSymbols`, and `callEdges` of unique, scoreable identities. The verifier derives the required sets from the pinned function oracle and the independent oracle portion of the pinned call report. Each set must match exactly. Starts use canonical hexadecimal RVAs, symbols use `rva:name`, and edges use `callerRva>calleeRva`. |
+| `candidate-populations` | `buildSha256` (the admitted build receipt digest) and the same `populations` structure for the complete recovered population. The verifier partitions the raw call edges by scoreable endpoints, reference membership, and per-caller negative evidence. It retains matched, missing, fabricated, unknown, and excluded edges and the pinned coverage gaps. |
+| Each `mandatoryWorkflowGaps` ID | `cases` maps each mandatory ID to an immutable input `planSha256` and its complete `expected` observation. The case IDs, plan bindings, stream bytes, and artifact contents must reconcile with the independently pinned inventory. The admitted reference supplies the artifact modes. Their qualified IDs are prefixed with the workflow ID and a slash. |
+| `run-1`, `run-2` | `buildSha256`, `operationId`, `buildOperationId`, `buildExitCode`, `executableSha256`, `executorImageDigest`, `workflowReferences` (workflow ID to admitted reference digest), and `cases` (qualified case ID to a closed object containing `planSha256` and `observed`). The two execution IDs and two clean build IDs must each be distinct. Both builds must exit zero and produce the bound executable. |
 
 The exact set intersection supplies the numerator for each threshold. Precision
 uses the recovered population and recall uses the reference population. Symbol
 identity uses the full reference alias population. Decimal threshold comparisons
-use exact arithmetic, and an empty denominator fails.
+use exact arithmetic. The pinned function oracle contains 3,284 scoreable starts
+and six surviving aliases. The independent portion of the call report contains
+5,536 edges and caller coverage for every scoreable function. An unmatched
+scoreable edge is fabricated only if the caller has complete emitted-call
+coverage and zero unresolved site kinds. Any other unmatched scoreable edge
+makes precision unproven. Empty scored or reference edge populations make
+precision or recall unproven respectively. Every unproven check blocks release.
+
+Each run covers 71 operations. In addition to the 14 base cases the verifier
+requires 19 metadata and diagnostic cases, 12 preprocessing cases, eight
+dependency cases, 14 driver orchestration cases, and the four linked-program
+executions present in the orchestration inventory. Each plan digest is the
+SHA-256 of the canonical JSON object with fields `inventorySha256`, `caseId`,
+and `operation` (`driver` or `produced-program`). This selector binds the exact
+invocation in the immutable inventory. Produced-program IDs append
+`-produced-program` to their driver case ID. The verifier checks the observed
+plan binding before comparing outputs.
 
 Each observation uses the checked corpus's `expected` shape, including the exit
 code, stdout and stderr bytes and the complete artifact array with paths,

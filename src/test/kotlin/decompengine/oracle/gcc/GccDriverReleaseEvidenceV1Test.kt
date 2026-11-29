@@ -20,14 +20,18 @@ class GccDriverReleaseEvidenceV1Test {
     fun checkedReferenceNeverCertifiesACandidate() {
         val result = GccDriverReleaseEvidenceV1.verify(profile, profile, "a".repeat(40))
         assertFalse(result.releaseEligible)
-        assertEquals(14, result.checks.keys.count { it.startsWith("run-1/case/") })
+        assertEquals(71, result.checks.keys.count { it.startsWith("run-1/case/") })
         assertEquals("missing", result.checks["run-1/case/compile-file"])
         assertEquals("unresolved", result.checks["real-compile-link-and-produced-program-observations"])
     }
 
     @TempDir lateinit var root: Path
 
-    private val checked by lazy { GccDriverReleaseEvidenceV1.loadPolicy(profile) }
+    companion object {
+        private val checked by lazy { GccDriverReleaseEvidenceV1.loadPolicy(Path.of("oracle/gcc/16.2.0")) }
+    }
+    private val truth = checked.structural
+    private val baseCases = checked.expectedCases.filterKeys { '/' !in it }
     private val revision = "a".repeat(40)
     private val pins = mutableMapOf<String, String?>()
     private val artifacts = mapOf("sourceArchive" to "source.archive", "buildArchive" to "build.archive",
@@ -49,11 +53,12 @@ class GccDriverReleaseEvidenceV1Test {
         pins[role] = write("$role.json", OracleJson.canonicalBytes(record))
     }
 
-    private fun population(role: String, starts: List<Int>, calls: List<Int>, symbols: List<Int>) {
+    private fun population(role: String, starts: Set<String> = truth.starts, calls: Set<String> = truth.edges,
+                           symbols: Set<String> = truth.aliases) {
         receipt(role) {
             if (role == "candidate-populations") put("buildSha256", pins.getValue("candidate-build"))
             putJsonObject("populations") {
-                fun ids(values: List<Int>) = JsonArray(values.map { JsonPrimitive(it.toString()) })
+                fun ids(values: Set<String>) = JsonArray(values.map(::JsonPrimitive))
                 put("functionStarts", ids(starts))
                 put("callEdges", ids(calls))
                 put("survivingSymbols", ids(symbols))
@@ -61,9 +66,9 @@ class GccDriverReleaseEvidenceV1Test {
         }
     }
 
-    private fun run(role: String, cases: Map<String, JsonObject> = checked.expectedCases,
+    private fun run(role: String, cases: Map<String, JsonObject> = baseCases,
         buildId: String = OracleArtifacts.sha256("build-$role".toByteArray()),
-        image: String = checked.toolchainImageDigest, extension: Boolean = false) {
+        image: String = checked.toolchainImageDigest, extension: Boolean = false, plans: Map<String, String> = checked.plans) {
         receipt(role) {
             put("operationId", OracleArtifacts.sha256(role.toByteArray()))
             put("buildOperationId", buildId)
@@ -74,7 +79,12 @@ class GccDriverReleaseEvidenceV1Test {
             putJsonObject("workflowReferences") {
                 for (workflow in checked.workflowGaps) pins[workflow]?.let { put(workflow, it) }
             }
-            put("cases", JsonObject(cases))
+            putJsonObject("cases") {
+                for ((id, observed) in cases) putJsonObject(id) {
+                    put("planSha256", plans.getValue(id))
+                    put("observed", observed)
+                }
+            }
             if (extension) put("releaseEligible", true)
         }
     }
@@ -91,9 +101,8 @@ class GccDriverReleaseEvidenceV1Test {
             put("exitCode", 0)
             put("artifacts", JsonObject(identities))
         }
-        val truth = (1..20).toList()
-        population("reference-populations", truth, truth, listOf(1, 2))
-        population("candidate-populations", truth, truth, listOf(1, 2))
+        population("reference-populations")
+        population("candidate-populations")
         run("run-1")
         run("run-2")
     }
@@ -104,27 +113,79 @@ class GccDriverReleaseEvidenceV1Test {
     @Test
     fun independentReceiptsRecomputeAllFiveThresholdsAndBothCompleteCaseSets() {
         setupEvidence()
-        population("candidate-populations", (2..21).toList(), (3..22).toList(), listOf(1, 2))
         val result = evaluate()
         assertEquals(5, result.measurements.size)
-        assertEquals(ReleaseRatio(19, 20), result.measurements["function-start-precision"])
-        assertEquals(ReleaseRatio(18, 20), result.measurements["call-edge-recall"])
-        assertEquals(28, result.checks.keys.count { "/case/" in it })
-        assertEquals(checked.workflowGaps.toSet(), result.checks.filterValues { it != "passed" }.keys)
+        assertEquals(ReleaseRatio(3284, 3284), result.measurements["function-start-precision"])
+        assertEquals(ReleaseRatio(6, 6), result.measurements["surviving-symbol-identity"])
+        assertEquals(ReleaseRatio(5536, 5536), result.measurements["call-edge-recall"])
+        assertEquals(142, result.checks.keys.count { "/case/" in it })
         assertEquals(result.checks, evaluate().checks)
+        population("candidate-populations", emptySet(), emptySet(), emptySet())
+        val absent = evaluate()
+        assertEquals("unproven", absent.checks["call-edge-precision"])
+        assertEquals("failed", absent.checks["call-edge-recall"])
+        assertTrue(listOf("surviving-symbol-identity", "function-start-precision", "function-start-recall")
+            .all { absent.checks[it] == "failed" })
+    }
 
-        population("candidate-populations", (3..22).toList(), (4..23).toList(), listOf(1))
-        assertEquals(checked.minimums.keys, evaluate().checks.filterValues { it == "failed" }.keys)
-        population("reference-populations", emptyList(), emptyList(), emptyList())
-        population("candidate-populations", emptyList(), emptyList(), emptyList())
-        assertEquals(checked.minimums.keys, evaluate().checks.filterValues { it == "failed" }.keys)
+    @Test
+    fun exactThresholdsStillApplyToCompleteKnownEvidence() {
+        setupEvidence()
+        val starts = truth.starts.take(19).toSet()
+        val exact = truth.edges.take(18).toSet()
+        val coveredCaller = truth.starts.first { it !in truth.coverageGaps }
+        val fabricated = truth.starts.asSequence().map { "$coveredCaller>$it" }
+            .filter { it !in truth.edges }.take(3).toList()
+        population("candidate-populations", starts + "0x1", exact + fabricated.take(2))
+        val boundary = evaluate()
+        assertEquals(ReleaseRatio(19, 20), boundary.measurements["function-start-precision"])
+        assertEquals(ReleaseRatio(18, 20), boundary.measurements["call-edge-precision"])
+        assertEquals("passed", boundary.checks["function-start-precision"])
+        assertEquals("passed", boundary.checks["call-edge-precision"])
+        population("candidate-populations", starts + setOf("0x1", "0x2"), exact + fabricated)
+        val below = evaluate()
+        assertEquals("failed", below.checks["function-start-precision"])
+        assertEquals("failed", below.checks["call-edge-precision"])
+    }
+
+    @Test
+    fun omissionsFromAdmittedFunctionAndAliasDenominatorsAreRefused() {
+        setupEvidence()
+        val five = truth.aliases - truth.aliases.first()
+        population("candidate-populations", symbols = five)
+        assertEquals(ReleaseRatio(5, 6), evaluate().measurements["surviving-symbol-identity"])
+        population("reference-populations", symbols = five)
+        assertEquals("failed", evaluate().checks["reference-populations"])
+        population("reference-populations", starts = truth.starts - truth.starts.first())
+        assertEquals("failed", evaluate().checks["reference-populations"])
+    }
+
+    @Test
+    fun unknownEdgesBlockPrecisionWhileIncompleteCoverageStillAllowsPositiveMatches() {
+        setupEvidence()
+        fun extras(caller: String, n: Int) = truth.starts.asSequence().map { "$caller>$it" }
+            .filter { it !in truth.edges }.take(n).toSet()
+        val exact = truth.edges.take(95).toSet()
+        val unknown = extras(truth.coverageGaps.keys.first(), 5)
+        val extra = "0x0>0x0"
+        population("candidate-populations", calls = exact + unknown + extra)
+        val bounded = evaluate()
+        assertEquals("unproven", bounded.checks["call-edge-precision"])
+        assertEquals(null, bounded.measurements["call-edge-precision"])
+        assertEquals(unknown, bounded.callOutcomes?.unknown)
+        assertEquals(setOf(extra), bounded.callOutcomes?.excluded)
+        assertEquals(ReleaseRatio(95, 5536), bounded.measurements["call-edge-recall"])
+        val fabricated = extras(truth.starts.first { it !in truth.coverageGaps }, 5)
+        population("candidate-populations", calls = exact + fabricated)
+        assertEquals("passed", evaluate().checks["call-edge-precision"])
+        assertEquals(fabricated, evaluate().callOutcomes?.fabricated)
     }
 
     @Test
     fun omissionsAndDifferentObservedOutputsRemainBlockingInEachRun() {
         setupEvidence()
         val original = checked.expectedCases.getValue("compile-file")
-        val missing = checked.expectedCases - "linking"
+        val missing = baseCases - "linking"
         for ((field, mutation) in mapOf("exitCode" to JsonPrimitive(42), "stdout" to JsonNull,
             "stderr" to JsonNull, "artifacts" to JsonArray(emptyList()))) {
             val changed = JsonObject(original + (field to mutation))
@@ -157,28 +218,55 @@ class GccDriverReleaseEvidenceV1Test {
         }
     }
 
-    @Test
-    fun admittedRealWorkflowReferencesAddMandatoryCasesToBothDenominators() {
-        setupEvidence()
-        val cases = checked.expectedCases.toMutableMap()
-        val expected = checked.expectedCases.getValue("metadata-version")
+    private fun qualifyWorkflows(omit: Set<String> = emptySet()): Map<String, JsonObject> {
+        val cases = baseCases.toMutableMap()
         for (workflow in checked.workflowGaps) {
             receipt(workflow) {
                 putJsonObject("cases") {
-                    putJsonObject("case-one") {
-                        put("planSha256", "c".repeat(64))
-                        put("expected", expected)
+                    for ((key, observed) in checked.expectedCases.filterKeys { it.startsWith("$workflow/") && it !in omit }) {
+                        val artifacts = observed.getValue("artifacts").jsonArray.map {
+                            JsonObject(it.jsonObject + ("mode" to JsonPrimitive("0o644")))
+                        }
+                        val expected = JsonObject(observed + ("artifacts" to JsonArray(artifacts)))
+                        cases[key] = expected
+                        putJsonObject(key.substringAfter('/')) {
+                            put("planSha256", checked.plans.getValue(key))
+                            put("expected", expected)
+                        }
                     }
                 }
             }
-            cases["$workflow/case-one"] = expected
         }
-        assertEquals("stale", evaluate().checks["run-1"])
+        return cases
+    }
+
+    @Test
+    fun bothRunsRequireTheFullPinnedCaseAndPlanInventory() {
+        setupEvidence()
+        val cases = qualifyWorkflows()
+        assertEquals(71, cases.size)
         run("run-1", cases)
         run("run-2", cases)
         assertTrue(evaluate().checks.values.all { it == "passed" })
-        run("run-2", checked.expectedCases)
-        for (workflow in checked.workflowGaps) assertEquals("missing", evaluate().checks["run-2/case/$workflow/case-one"])
+        val representatives = listOf("print-search-dirs", "malformed-source", "dependency-M", "include-search",
+            "compile-to-assembly", "link-single-produced-program")
+        for (id in representatives) {
+            val key = cases.keys.single { it.endsWith("/$id") }
+            val reduced = qualifyWorkflows(setOf(key))
+            run("run-1", reduced)
+            run("run-2", reduced)
+            assertEquals("failed", evaluate().checks[key.substringBefore('/')], key)
+            qualifyWorkflows()
+            run("run-1", reduced)
+            run("run-2", reduced)
+            val incomplete = evaluate()
+            for (role in listOf("run-1", "run-2")) assertEquals("missing", incomplete.checks["$role/case/$key"])
+        }
+        val wrongPlans = checked.plans.mapValues { "c".repeat(64) }
+        run("run-1", cases)
+        run("run-2", cases, plans = wrongPlans)
+        val wrong = evaluate()
+        for (key in cases.keys) assertEquals("stale", wrong.checks["run-2/case/$key"])
     }
 
     @Test

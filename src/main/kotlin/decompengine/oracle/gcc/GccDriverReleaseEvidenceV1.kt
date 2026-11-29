@@ -8,13 +8,14 @@ import kotlinx.serialization.json.*
 /** The only release entry point accepts artifact locations and the revision under consideration. */
 internal class GccDriverReleaseEvidenceV1 private constructor(evaluation: ReleaseEvidenceResult) {
     val checks = evaluation.checks
+    val callOutcomes = evaluation.callOutcomes
     val build = evaluation.build
     val measurements = evaluation.measurements
     val releaseEligible = checks.isNotEmpty() && checks.values.all { it == "passed" }
 
     companion object {
-        private const val CONTRACT = "e51231b2167fcfc536b4b403035676b7c14b87896bb5cfce86bfa21e6bea9fea"
-        private const val ADMISSIONS = "3919edd72126e8fbecfc8cb93801f50237fe2f66ac71dfa2b1e6f3c4936b918f"
+        private const val CONTRACT = "5fe258b27a74ab6dd1900ddca7e7a38179aa91442b0b99a4a26aba7e21b4b837"
+        private const val ADMISSIONS = "25526553801746f6d3e9c1877f11a75c24ae217dff2688e5232f4d431c2a5954"
 
         fun verify(profile: Path, evidence: Path, candidateRevision: String): GccDriverReleaseEvidenceV1 {
             val evaluation = try {
@@ -31,7 +32,7 @@ internal class GccDriverReleaseEvidenceV1 private constructor(evaluation: Releas
             fun read(name: String, pin: String, bound: Int = 128 * 1024) = checkedBytes(profile, name, pin, bound)
             val contract = OracleJson.parse(read("release-evidence-contract.json", CONTRACT)).jsonObject
             val index = OracleJson.parse(read("release-admissions-v1.json", ADMISSIONS)).jsonObject
-            require(index.keys == setOf("schemaVersion", "contractSha256", "admissions"))
+            require(index.keys == setOf("schemaVersion", "contractSha256", "admissions", "workflowInventories", "callOracle"))
             require(index["schemaVersion"] == JsonPrimitive(1) && index.string("contractSha256") == CONTRACT)
             val admissions = index.getValue("admissions").jsonObject
 
@@ -43,7 +44,10 @@ internal class GccDriverReleaseEvidenceV1 private constructor(evaluation: Releas
             val executable = oracle.getValue("artifactManifest").jsonObject.string("strippedArtifactSha256")
             read("artifacts/gcc-driver.stripped", executable, 4 * 1024 * 1024)
             val inputs = provenance.getValue("checkedInputs").jsonArray.map { it.jsonObject }.associateBy { it.string("path") }
-            checkedRecord(inputs.getValue("function-recovery-oracle.json"), 16 * 1024 * 1024)
+            val structural = GccDriverReleaseInventoryV1.structural(
+                checkedRecord(inputs.getValue("function-recovery-oracle.json"), 16 * 1024 * 1024),
+                checkedRecord(index.getValue("callOracle").jsonObject, 4 * 1024 * 1024),
+            )
             fun cases(name: String) = OracleJson.parse(checkedRecord(inputs.getValue(name))).jsonObject
                 .getValue("cases").jsonArray.map { it.jsonObject }
             val expected = cases("behavior-corpus.json").associate { it.string("id") to it.getValue("expected").jsonObject }
@@ -57,13 +61,28 @@ internal class GccDriverReleaseEvidenceV1 private constructor(evaluation: Releas
                 require(row.string("status") == "passed" && JsonObject(row - "id" - "status") == expected.getValue(row.string("id")))
             }
 
+            val plans = required.associateWith {
+                GccDriverReleaseInventoryV1.plan(inputs.getValue("behavior-corpus.json").string("sha256"), it, "driver")
+            }.toMutableMap()
+            val allCases = expected.toMutableMap()
+            val inventories = index.getValue("workflowInventories").jsonObject
+            require(inventories.keys == workflows.toSet())
+            for ((workflow, files) in inventories) {
+                for ((file, hash) in files.jsonObject) {
+                    val pin = hash.jsonPrimitive.content
+                    GccDriverReleaseInventoryV1.addCases(workflow, pin, read(file, pin, 1024 * 1024), plans, allCases)
+                }
+            }
+
             return ReleaseEvidencePolicy(
                 contractSha256 = CONTRACT,
                 toolchainImageDigest = oracle.getValue("buildRecord").jsonObject.string("toolchainImageDigest"),
                 minimums = contract.getValue("structuralThresholds").jsonArray.map { it.jsonObject }.associate {
                     it.string("id") to it.getValue("minimum").jsonPrimitive.content.toBigDecimal()
                 },
-                expectedCases = expected,
+                expectedCases = allCases,
+                plans = plans,
+                structural = structural,
                 workflowGaps = workflows,
                 admissions = admissions.mapValues { (key, value) -> if (value == JsonNull) null else admissions.string(key) },
             )

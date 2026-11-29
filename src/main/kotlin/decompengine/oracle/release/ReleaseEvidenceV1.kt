@@ -32,8 +32,39 @@ internal data class ReleaseEvidencePolicy(
     val minimums: Map<String, BigDecimal>,
     val expectedCases: Map<String, JsonObject>,
     val workflowGaps: List<String>,
+    val plans: Map<String, String>,
+    val structural: ReleaseStructuralInventory,
     val admissions: Map<String, String?>,
 )
+
+internal data class ReleaseStructuralInventory(
+    val starts: Set<String>, val aliases: Set<String>, val edges: Set<String>,
+    val coverageGaps: Map<String, Set<String>>,
+) {
+    fun classify(recovered: Set<String>): ReleaseCallOutcomes {
+        val scored = recovered.filterTo(mutableSetOf()) { edge ->
+            edge.substringBefore(">") in starts && edge.substringAfter(">") in starts
+        }
+        val unmatched = scored - edges
+        val unknown = unmatched.filterTo(mutableSetOf()) { it.substringBefore(">") in coverageGaps }
+        return ReleaseCallOutcomes(scored intersect edges, edges - scored, unmatched - unknown, unknown, recovered - scored, coverageGaps)
+    }
+}
+
+internal class ReleaseCallOutcomes(
+    matched: Set<String>, missing: Set<String>, fabricated: Set<String>, unknown: Set<String>,
+    excluded: Set<String>, coverageGaps: Map<String, Set<String>>,
+) {
+    private fun snapshot(ids: Set<String>): Set<String> = Collections.unmodifiableSet(ids.toSortedSet())
+    val matched = snapshot(matched)
+    val missing = snapshot(missing)
+    val fabricated = snapshot(fabricated)
+    val unknown = snapshot(unknown)
+    val excluded = snapshot(excluded)
+    val coverageGaps: Map<String, Set<String>> = Collections.unmodifiableMap(
+        coverageGaps.mapValues { snapshot(it.value) }.toSortedMap(),
+    )
+}
 
 internal data class ReleaseRatio(val matches: Int, val population: Int) {
     fun meets(minimum: BigDecimal) =
@@ -54,6 +85,7 @@ internal class ReleaseEvidenceResult(
     checks: Map<String, String>,
     measurements: Map<String, ReleaseRatio> = emptyMap(),
     val build: ReleaseBuildIdentity? = null,
+    val callOutcomes: ReleaseCallOutcomes? = null,
 ) {
     val checks: Map<String, String> = Collections.unmodifiableMap(checks.toSortedMap())
     val measurements: Map<String, ReleaseRatio> = Collections.unmodifiableMap(measurements.toSortedMap())
@@ -63,6 +95,7 @@ internal class ReleaseEvidenceResult(
 internal class ReleaseEvidenceV1(private val policy: ReleaseEvidencePolicy, private val root: Path) {
     private val digest = Regex("[0-9a-f]{64}")
     private val revision = Regex("[0-9a-f]{40}")
+    private val callEdge = Regex("-?0x(?:0|[1-9a-f][0-9a-f]{0,15})>-?0x(?:0|[1-9a-f][0-9a-f]{0,15})")
     private val populations = setOf("functionStarts", "survivingSymbols", "callEdges")
     private val buildFiles = mapOf("sourceArchive" to "source.archive", "modules" to "module-revisions.json",
         "buildArchive" to "build.archive", "executable" to "candidate.executable")
@@ -93,6 +126,8 @@ internal class ReleaseEvidenceV1(private val policy: ReleaseEvidencePolicy, priv
         var truth = emptyMap<String, Set<String>>()
         val reference = check("reference-populations") {
             truth = readPopulations("reference-populations", candidate = false)
+            require(truth["functionStarts"] == policy.structural.starts && truth["survivingSymbols"] == policy.structural.aliases &&
+                truth["callEdges"] == policy.structural.edges)
         }
         var observed = emptyMap<String, Set<String>>()
         val recovered = check("candidate-populations") {
@@ -117,8 +152,25 @@ internal class ReleaseEvidenceV1(private val policy: ReleaseEvidencePolicy, priv
         }
         compare("functionStarts", "function-start-precision", "function-start-recall")
         compare("survivingSymbols", null, "surviving-symbol-identity")
-        compare("callEdges", "call-edge-precision", "call-edge-recall")
-
+        val calls = if (reference == "passed" && recovered == "passed") {
+            policy.structural.classify(observed.getValue("callEdges"))
+        } else null
+        for (id in listOf("call-edge-precision", "call-edge-recall")) {
+            check(id) {
+                if (reference != "passed") throw EvidenceRefusal(reference)
+                if (recovered != "passed") throw EvidenceRefusal(recovered)
+                requireNotNull(calls)
+                val exact = calls.matched.size
+                val denominator = if (id == "call-edge-precision") {
+                    if (calls.unknown.isNotEmpty()) throw EvidenceRefusal("unproven")
+                    exact + calls.fabricated.size
+                } else exact + calls.missing.size
+                if (denominator == 0) throw EvidenceRefusal("unproven")
+                val ratio = ReleaseRatio(exact, denominator)
+                ratios[id] = ratio
+                require(ratio.meets(policy.minimums.getValue(id)))
+            }
+        }
         require(policy.minimums.keys.all(checks::containsKey)) { "unverified structural threshold" }
 
         val casesToCompare = policy.expectedCases.toMutableMap()
@@ -129,9 +181,7 @@ internal class ReleaseEvidenceV1(private val policy: ReleaseEvidencePolicy, priv
                     if (pin == null && Files.notExists(root.resolve("$workflow.json"), LinkOption.NOFOLLOW_LINKS)) {
                         throw EvidenceRefusal("unresolved")
                     }
-                    val additional = workflowCases(workflow)
-                    require(additional.keys.none(casesToCompare::containsKey))
-                    casesToCompare.putAll(additional)
+                    casesToCompare.putAll(workflowCases(workflow))
                     put(workflow, pin)
                 }
             }
@@ -160,24 +210,30 @@ internal class ReleaseEvidenceV1(private val policy: ReleaseEvidencePolicy, priv
             for ((id, expected) in casesToCompare) {
                 check("$role/case/$id") {
                     if (run != "passed") throw EvidenceRefusal(run)
-                    val observation = cases[id] ?: throw EvidenceRefusal("missing")
+                    val workflow = id.substringBefore('/', "")
+                    if (workflow.isNotEmpty() && checks[workflow] != "passed") throw EvidenceRefusal(checks.getValue(workflow))
+                    val row = cases[id]?.jsonObject ?: throw EvidenceRefusal("missing")
+                    require(row.keys == setOf("planSha256", "observed"))
+                    if (row.string("planSha256") != policy.plans.getValue(id)) throw EvidenceRefusal("stale")
+                    val observation = row.getValue("observed")
                     // Equality covers exit status, exact normalized stream bytes and the complete artifact array.
                     require(observation == expected)
                 }
             }
         }
-        return ReleaseEvidenceResult(checks, ratios, identity)
+        return ReleaseEvidenceResult(checks, ratios, identity, calls)
     }
 
-    // Each independently admitted real-workflow corpus fixes its own plan and complete denominator.
+    // Reconcile each admitted reference with the inventory and observations pinned outside the receipt.
     private fun workflowCases(role: String): Map<String, JsonObject> {
         val cases = receipt(role, "cases").getValue("cases").jsonObject
-        require(cases.size in 1..128)
+        val required = policy.expectedCases.keys.filter { it.startsWith("$role/") }.map { it.substringAfter('/') }.toSet()
+        require(required.size in 1..128 && cases.keys == required)
         val result = mutableMapOf<String, JsonObject>()
         for ((id, entry) in cases) {
-            require(id.matches(Regex("[a-z0-9][a-z0-9-]{0,95}")))
+            val key = "$role/$id"
             val row = entry.jsonObject
-            require(row.keys == setOf("planSha256", "expected") && digest.matches(row.string("planSha256")))
+            require(row.keys == setOf("planSha256", "expected") && row.string("planSha256") == policy.plans.getValue(key))
             val expected = row.getValue("expected").jsonObject
             require(expected.keys == setOf("exitCode", "stdout", "stderr", "artifacts"))
             val exit = expected.getValue("exitCode").jsonPrimitive
@@ -202,7 +258,12 @@ internal class ReleaseEvidenceV1(private val policy: ReleaseEvidencePolicy, priv
                     else -> throw IllegalArgumentException("invalid artifact presence")
                 }
             }
-            result["$role/$id"] = expected
+            // The historical inventory records file contents. The qualified reference also supplies file modes.
+            val known = JsonObject(expected + ("artifacts" to JsonArray(expected.getValue("artifacts").jsonArray.map {
+                JsonObject(it.jsonObject - "mode")
+            })))
+            require(known == policy.expectedCases.getValue(key))
+            result[key] = expected
         }
         return result
     }
@@ -255,11 +316,12 @@ internal class ReleaseEvidenceV1(private val policy: ReleaseEvidencePolicy, priv
             else receipt(role, "populations")
         val rows = record.getValue("populations").jsonObject
         require(rows.keys == populations)
-        return rows.mapValues { (_, inventory) ->
+        return rows.mapValues { (dimension, inventory) ->
             val unique = HashSet<String>()
             for (entry in inventory.jsonArray) {
                 val id = entry.jsonPrimitive
                 require(id.isString && id.content.length in 1..512 && unique.add(id.content))
+                if (dimension == "callEdges") require(callEdge.matches(id.content))
             }
             unique
         }
