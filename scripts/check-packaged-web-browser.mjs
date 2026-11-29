@@ -743,7 +743,7 @@ try {
   if (edge) {
     const bootstrapUrl = await waitFor(() => applicationOutput.split(/\s+/).find(part => part.startsWith(edge.origin + '/nested/#bootstrap=')), 'public bootstrap handoff');
     sensitiveValues.push(new URL(bootstrapUrl).hash.slice('#bootstrap='.length));
-    const tab = await makeTarget({ stage: 'trusted-proxy' });
+    const tab = await makeTarget({ stage: 'authenticated' });
     report.trustedProxy = await qualifyTrustedProxy({ edge, child: nginx, bootstrapUrl, cdp, tab, ready, evaluate, waitFor });
   }
   if (legacyFixture) {
