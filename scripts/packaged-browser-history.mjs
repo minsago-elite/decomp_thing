@@ -521,7 +521,7 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
 }
 
 /** Correlate the single foreground read with fixed, credential-free UI and network observations. */
-export async function checkForegroundPinRejection({ cdp, evaluate, ready, tab, pinUrl, trace }) {
+export async function checkForegroundPinRejection({ cdp, evaluate, ready, tab, pinUrl, trace, browserStopped }) {
   const pinButton = `[...document.querySelectorAll('section[aria-label="Progress retention"] button')]
     .find(button => button.textContent === 'Read progress pin')`;
   const pinState = `(() => {
@@ -591,7 +591,10 @@ export async function checkForegroundPinRejection({ cdp, evaluate, ready, tab, p
       return ${pinState};
     })()`).catch(() => null);
     trace.targetExceptions = tab.exceptions.length - initialExceptions;
-    for (const remove of listeners) remove();
+    const releaseTrace = () => { for (const remove of listeners) remove(); };
+    // A CDP deadline can expire before the renderer receives the disconnect command.
+    if (trace.after || browserStopped.aborted) releaseTrace();
+    else browserStopped.addEventListener('abort', releaseTrace, { once: true });
   }
   assert.ok(trace.after, 'Could not confirm foreground pin observer cleanup');
   return pinRequestId;

@@ -161,6 +161,7 @@ const root = await fs.mkdtemp(join(repo, 'build/packaged-browser-'));
 let application;
 let applicationPhases = null;
 let browser;
+const browserStopped = new AbortController();
 let vite;
 let work;
 let browserTmp;
@@ -1295,7 +1296,8 @@ try {
       const pinUrl = browserOrigin + `/nested/api/v1/jobs/${historyFixture.jobId}/runs/run_fixture_3/progress-pin`;
       const trace = report.pinRejection = {};
       const before = unnotified.requests.length;
-      const pinRequestId = await checkForegroundPinRejection({ cdp, evaluate, ready, tab: unnotified, pinUrl, trace });
+      const pinRequestId = await checkForegroundPinRejection({ cdp, evaluate, ready, tab: unnotified, pinUrl, trace,
+        browserStopped: browserStopped.signal });
       assert.equal(await evaluate(unnotified, `document.querySelector('section[aria-label="Progress retention"]') === null && document.querySelector('ol[aria-label="Activity observations"]') === null`), true);
       await delay(3000);
       const requests = unnotified.requests.slice(before);
@@ -1480,6 +1482,7 @@ try {
 } finally {
   if (cdp) await cdp.call('Browser.close').catch(() => {});
   const cleanup = await Promise.allSettled([stop(browser), stop(application), stop(vite)]);
+  if (cleanup[0].status === 'fulfilled') browserStopped.abort();
   if (values.mode === 'logs') report.serverDownloadPhases = serverPhaseReport(applicationPhases);
   if (values.mode === 'restart' && application && forcedKill.has(application)) {
     report.status = 'failed'; report.forcedShutdown = true; process.exitCode = 1;

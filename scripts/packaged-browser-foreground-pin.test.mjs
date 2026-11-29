@@ -5,7 +5,8 @@ import { checkForegroundPinRejection } from './packaged-browser-history.mjs';
 
 const { JSDOM } = createRequire(new URL('../frontend/package.json', import.meta.url))('jsdom');
 
-function fixture(t, { hidden = true, disabled = true, enableWhileHidden = false, rejectForeground = false } = {}) {
+function fixture(t, { hidden = true, disabled = true, enableWhileHidden = false, rejectForeground = false,
+  rejectCleanup = false } = {}) {
   const dom = new JSDOM('<section aria-label="Progress retention"><button>Read progress pin</button></section>',
     { runScripts: 'outside-only' });
   t.after(() => dom.window.close());
@@ -16,12 +17,23 @@ function fixture(t, { hidden = true, disabled = true, enableWhileHidden = false,
   const button = document.querySelector('button');
   button.disabled = disabled;
   const result = { clicks: 0, foregrounds: 0, trace: {} };
+  const listeners = new Map();
+  const browserStopped = new AbortController();
+  result.stopBrowser = () => browserStopped.abort();
+  result.listenerCount = () => listeners.size;
   button.onclick = () => {
     result.clicks++;
+    const requestId = 'pin-read';
+    listeners.get('Network.requestWillBeSent')?.({ requestId, request: { method: 'GET', url: '/pin' } });
+    listeners.get('Network.responseReceived')?.({ requestId, response: { status: 401 } });
+    listeners.get('Network.loadingFinished')?.({ requestId });
     document.body.textContent = 'To access private work, open the sign-in link. Connect a local session to view this attempt.';
   };
   const cdp = {
-    on: () => () => {},
+    on(method, listener) {
+      listeners.set(method, listener);
+      return () => listeners.delete(method);
+    },
     async call(method) {
       assert.equal(method, 'Page.bringToFront');
       result.foregrounds++;
@@ -36,8 +48,13 @@ function fixture(t, { hidden = true, disabled = true, enableWhileHidden = false,
     },
   };
   result.run = () => checkForegroundPinRejection({
-    cdp, tab: { exceptions: [] }, pinUrl: '/pin', trace: result.trace,
-    evaluate: (_, expression) => Promise.resolve(window.eval(expression)),
+    cdp, tab: { exceptions: [] }, pinUrl: '/pin', trace: result.trace, browserStopped: browserStopped.signal,
+    evaluate: async (_, expression) => {
+      if (rejectCleanup && expression.includes('delete window.__foregroundPinObserver')) {
+        throw new Error('DevTools deadline: Runtime.evaluate');
+      }
+      return window.eval(expression);
+    },
     ready: (_, expression, label) => {
       const value = window.eval(expression);
       assert.ok(value, label);
@@ -91,4 +108,19 @@ test('the first eligible disabled-attribute mutation activates exactly once', as
   assert.equal(run.trace.activationSource, 'disabled-attribute-observer');
   assert.equal(run.trace.beforeClick.visible, true);
   assert.equal(run.trace.beforeClick.pinControl, 'enabled');
+  assert.equal(run.listenerCount(), 0);
+});
+
+test('a cleanup evaluation deadline keeps a late foreground read traceable until browser shutdown', async t => {
+  const run = fixture(t, { rejectForeground: true, rejectCleanup: true });
+  await assert.rejects(run.run(), /foreground command failed/);
+  assert.equal(run.trace.after, null);
+  await run.foregroundAfterReturn();
+  assert.equal(run.clicks, 1);
+  assert.equal(run.trace.pinGets, 1);
+  assert.equal(run.trace.status, 401);
+  assert.equal(run.trace.completed, true);
+  assert.equal(run.listenerCount(), 4);
+  run.stopBrowser();
+  assert.equal(run.listenerCount(), 0);
 });
