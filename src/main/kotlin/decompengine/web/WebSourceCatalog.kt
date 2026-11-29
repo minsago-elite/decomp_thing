@@ -36,6 +36,8 @@ internal class WebSourceCatalogSnapshot(val manifestSha256: String, files: List<
 /** This object was admitted earlier in the request. Losing it during a second pass is a conflict. */
 private inline fun <T> revalidateSource(read: () -> T): T = try {
     read()
+} catch (failure: decompengine.repair.StableRevalidationUnavailableException) {
+    throw failure
 } catch (_: JobStoreException) {
     revisionSourceChanged()
 } catch (_: IllegalArgumentException) {
@@ -130,12 +132,21 @@ internal class WebSourceCatalogEvidence(
                 val captured = try {
                     // The scan reserves this limit plus the pinned reader's one-byte overflow probe, even on failure.
                     readSource(reference.jobId, reference.runId, file.evidence.path, sourceSearchReadReservation(file) - 1)
+                } catch (failure: decompengine.repair.StableRevalidationUnavailableException) {
+                    throw failure
+                } catch (_: decompengine.repair.StableRegularFileAbsentException) {
+                    null
+                } catch (_: decompengine.repair.PostAdmissionGrowthException) {
+                    revisionSourceChanged()
                 } catch (_: ArtifactChangedException) {
                     revisionSourceChanged()
                 } catch (_: decompengine.repair.StableFileChangedException) {
                     revisionSourceChanged()
-                } catch (failure: Exception) {
-                    if (failure is WebAccessDenied || failure is java.util.concurrent.CancellationException || failure is InterruptedException) throw failure
+                } catch (_: RepairBudgetExceededException) {
+                    null
+                } catch (_: JobStoreException) {
+                    null
+                } catch (_: decompengine.repair.StableFileUnavailableException) {
                     null
                 }
                 captured?.bytes?.copyOf()?.also { bytes ->

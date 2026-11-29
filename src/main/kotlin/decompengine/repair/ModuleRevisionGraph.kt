@@ -153,13 +153,27 @@ data class RepairResourceBudget(
     }
 }
 
-class RepairBudgetExceededException(message: String) : IllegalArgumentException(message)
+open class RepairBudgetExceededException(message: String) : IllegalArgumentException(message)
 
 /** A contained stable read found no admissible regular file (missing, linked, special or escaping). */
 internal class StableFileUnavailableException(message: String) : IllegalArgumentException(message)
 
 /** A contained stable read observed its file or a path binding change; nothing read may be used. */
-internal class StableFileChangedException(message: String) : IllegalArgumentException(message)
+internal open class StableFileChangedException(message: String) : IllegalArgumentException(message)
+
+internal class PostAdmissionGrowthException(message: String) : RepairBudgetExceededException(message)
+
+internal class StableRevalidationUnavailableException(message: String) : StableFileChangedException(message)
+
+/** Missing or non-directory components prove a previously pinned binding changed. Other I/O failures do not. */
+private fun revalidationFailure(failure: java.io.IOException): StableFileChangedException {
+    if (failure is java.io.InterruptedIOException || Thread.currentThread().isInterrupted) throw failure
+    val changed = failure is decompengine.acp.LinuxRegularFileChangedException ||
+        (failure is decompengine.acp.LinuxSyscallException && failure.errno in setOf(
+            LinuxFilesystemSyscalls.ENOENT, LinuxFilesystemSyscalls.ENOTDIR, LinuxFilesystemSyscalls.ELOOP))
+    return (if (changed) StableFileChangedException("stable file-read path binding changed")
+        else StableRevalidationUnavailableException("stable file-read path could not be revalidated")).apply { initCause(failure) }
+}
 
 private inline fun requireUnchanged(condition: Boolean, message: () -> String) {
     if (!condition) throw StableFileChangedException(message())
@@ -7288,6 +7302,7 @@ internal fun hashStableRegularFile(
     readBytes: (Int, Long) -> Unit,
     cancellationCheck: () -> Unit,
     validateMetadata: (LinuxDescriptor) -> Unit = {},
+    expectedMetadata: StableFileMetadata? = null,
     // Receives each chunk before final revalidation; callers must not treat it as verified until this returns.
     consumeBytes: (ByteArray, Int) -> Unit = { _, _ -> },
 ): StableFileDigest {
@@ -7301,6 +7316,7 @@ internal fun hashStableRegularFile(
         "stable hash path contains an invalid segment"
     }
     return withPinnedRegularFile(root, normalized, cancellationCheck, validateMetadata = validateMetadata) { descriptorPath, metadata, _ ->
+        requireUnchanged(expectedMetadata == null || expectedMetadata == metadata) { "stable file metadata differs from admission" }
         declaredSize(metadata.size)
         val digest = java.security.MessageDigest.getInstance("SHA-256")
         val utf8 = StrictUtf8ByteValidator()
@@ -7457,7 +7473,7 @@ private fun readStableRegularFileInternal(
         val bytes = admittedRead?.invoke(descriptorPath, metadata.size.toInt()) ?: try {
             LinuxFilesystemSyscalls.read(descriptor, maximumBytes.toInt(), cancellationCheck)
         } catch (_: LinuxResourceLimitException) {
-            throw RepairBudgetExceededException("stable file-read target $relative grew beyond $maximumBytes bytes")
+            throw PostAdmissionGrowthException("stable file-read target $relative grew beyond $maximumBytes bytes")
         }
         afterRead?.invoke()
         requireUnchanged(bytes.size.toLong() == metadata.size) { "stable file-read target size changed" }
@@ -7502,8 +7518,8 @@ private fun <T> withPinnedRegularFile(
             throw StableRegularFileAbsentException()
         } catch (absent: StableRegularFileAbsentException) {
             throw absent
-        } catch (_: java.io.IOException) {
-            throw StableFileChangedException("stable absent-read directory binding changed")
+        } catch (failure: java.io.IOException) {
+            throw revalidationFailure(failure)
         } finally {
             target?.close()
             opened.asReversed().forEach { it.close() }
@@ -7529,8 +7545,8 @@ private fun <T> withPinnedRegularFile(
         }
         try {
             LinuxFilesystemSyscalls.authenticateNamedRegularFile(parent.fd, parts.last(), authorized, "stable file-read target")
-        } catch (_: java.io.IOException) {
-            throw StableFileChangedException("stable file-read target changed during authorization")
+        } catch (failure: java.io.IOException) {
+            throw revalidationFailure(failure)
         }
         afterAuthorization?.invoke()
         readable = LinuxFilesystemSyscalls.openReadableFrom(authorized)
@@ -7559,6 +7575,15 @@ private fun <T> withPinnedRegularFile(
         )
         cancellationCheck()
         return result
+    } catch (failure: java.io.IOException) {
+        // After opening the entry only observed identity/binding changes are conflicts.
+        // An unreadable descriptor or failed stat does not establish a different version.
+        if (failure is java.io.InterruptedIOException || Thread.currentThread().isInterrupted) throw failure
+        if (failure is decompengine.acp.LinuxRegularFileChangedException) throw revalidationFailure(failure)
+        if (readable != null) {
+            throw StableRevalidationUnavailableException("stable file-read could not be completed").apply { initCause(failure) }
+        }
+        throw failure
     } finally {
         readable?.close()
         authorized?.close()
@@ -7593,8 +7618,7 @@ private fun revalidateDescriptorPath(
             ?: throw StableFileChangedException("stable file-read target disappeared during revalidation")
         requireUnchanged(target.identity == expectedFile) { "stable file-read target binding changed" }
     } catch (failure: java.io.IOException) {
-        // The path was admitted at open; failing to reopen it now is a concurrent change, not absence.
-        throw StableFileChangedException("stable file-read path binding changed").apply { initCause(failure) }
+        throw revalidationFailure(failure)
     } finally {
         target?.close()
         opened.asReversed().forEach { it.close() }

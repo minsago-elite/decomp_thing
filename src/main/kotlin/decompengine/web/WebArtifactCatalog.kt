@@ -33,7 +33,7 @@ internal enum class WebArtifactFamily(
 internal interface WebArtifactStore {
     fun attempts(jobId: String): List<WorkflowAttempt>
     fun metadata(jobId: String, runId: String, path: String, cancellationCheck: () -> Unit): StableFileMetadata?
-    fun stream(jobId: String, runId: String, path: String, declaredSize: (Long) -> Unit,
+    fun stream(jobId: String, runId: String, path: String, expected: StableFileMetadata, declaredSize: (Long) -> Unit,
         consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit): StableFileDigest
     /** Manifest and build-contract digests that were cross-checked against the persisted candidate, or null. */
     fun revisionCommitments(jobId: String, runId: String, revisionId: String, budget: WebArtifactReadBudget): Pair<String, String>?
@@ -42,19 +42,29 @@ internal interface WebArtifactStore {
 /** Bind a subsequent digest or content pass to the admitted descriptor observation. */
 internal fun WebArtifactStore.streamAdmitted(jobId: String, runId: String, path: String, expected: StableFileMetadata,
     declaredSize: (Long) -> Unit, consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit): StableFileDigest {
-    val digest = try {
-        stream(jobId, runId, path, { size ->
-            if (size != expected.size) webArtifactChanged()
-            declaredSize(size)
-        }, consume, cancellationCheck)
-    } catch (_: JobStoreException) {
-        webArtifactChanged()
-    } catch (failure: WebJobServiceException) {
-        if (failure.code in setOf("JOB_NOT_FOUND", "RUN_NOT_FOUND")) webArtifactChanged()
-        throw failure
+    val digest = recheckCatalogBinding {
+        try {
+            stream(jobId, runId, path, expected, { size ->
+                if (size != expected.size) webArtifactChanged()
+                declaredSize(size)
+            }, consume, cancellationCheck)
+        } catch (_: JobStoreException) {
+            webArtifactChanged()
+        }
     }
     if (digest.size != expected.size || digest.identity != expected.identity) webArtifactChanged()
     return digest
+}
+
+/** The job and run have already been resolved. Their removal expires this observation. */
+private inline fun <T> recheckCatalogBinding(check: () -> T): T = try {
+    check()
+} catch (failure: WebJobServiceException) {
+    if (failure.code in setOf("JOB_NOT_FOUND", "RUN_NOT_FOUND", "JOB_DELETED")) webArtifactChanged()
+    throw failure
+} catch (failure: WebAccessDenied) {
+    if (failure.status in setOf(404, 410) && failure.code in setOf("NOT_FOUND", "RUN_NOT_FOUND", "RESOURCE_GONE")) webArtifactChanged()
+    throw failure
 }
 
 /** Shared conservative byte reservations include failed reads and optional inventory captures. */
@@ -168,7 +178,7 @@ internal class WebArtifactCatalog(
         while (position < candidates.size && items.size < filter.limit && position - offset < MAXIMUM_PAGE_CANDIDATES) {
             cancellationCheck()
             val (attempt, family) = candidates[position]
-            val metadata = store.metadata(jobId, attempt.runId, family.path, cancellationCheck)
+            val metadata = recheckCatalogBinding { store.metadata(jobId, attempt.runId, family.path, cancellationCheck) }
             observations[attempt.runId to family.path] = metadata
             if (metadata == null) { position++; continue }
             // A passive observation can reject oversized files without opening a content stream.
@@ -181,6 +191,7 @@ internal class WebArtifactCatalog(
                 store.streamAdmitted(jobId, attempt.runId, family.path, metadata, budget::reserve, { _, _ -> }, cancellationCheck)
             } catch (_: WebArtifactBudgetExceeded) { break }
             catch (failure: Exception) {
+                if (failure is decompengine.jobs.ArtifactRevalidationUnavailableException) throw failure
                 if (failure is WebAccessDenied || failure is java.util.concurrent.CancellationException || failure is InterruptedException) throw failure
                 // The complete declared size remains reserved even when the read fails late.
                 unavailable++; position++; continue
@@ -204,9 +215,9 @@ internal class WebArtifactCatalog(
         // Recheck all inspected bindings, including initially absent families, before publishing a page.
         for ((key, expected) in observations) {
             cancellationCheck()
-            if (store.metadata(jobId, key.first, key.second, cancellationCheck) != expected) webArtifactChanged()
+            if (recheckCatalogBinding { store.metadata(jobId, key.first, key.second, cancellationCheck) } != expected) webArtifactChanged()
         }
-        val current = selectedAttempts(jobId, filter.runId)
+        val current = recheckCatalogBinding { selectedAttempts(jobId, filter.runId) }
         if (selected.map { it.runId to it.candidate } != current.map { it.runId to it.candidate }) webArtifactChanged()
         val next = if (position < candidates.size) "${version}_${position}_" +
             signature(owner, jobId, filter.runId.orEmpty(), filter.revisionId.orEmpty(), filter.limit, version, position) else null
@@ -245,8 +256,8 @@ internal class WebArtifactCatalog(
             (selection.family == WebArtifactFamily.MANIFEST && recorded?.first == digest.sha256) ||
                 (selection.family == WebArtifactFamily.CONTRACT && recorded?.second == digest.sha256)
         } ?: false
-        if (store.metadata(jobId, selection.attempt.runId, selection.family.path, cancellationCheck) != metadata) webArtifactChanged()
-        val current = selectedAttempts(jobId, selection.attempt.runId).singleOrNull() ?: webArtifactChanged()
+        if (recheckCatalogBinding { store.metadata(jobId, selection.attempt.runId, selection.family.path, cancellationCheck) } != metadata) webArtifactChanged()
+        val current = recheckCatalogBinding { selectedAttempts(jobId, selection.attempt.runId) }.singleOrNull() ?: webArtifactChanged()
         if (current.candidate != selection.attempt.candidate) webArtifactChanged()
         return webArtifactDescriptor(selection, digest.size, verified, basePath)
     }

@@ -49,6 +49,19 @@ import kotlin.test.*
 /** Inert engines only: no binary, Ghidra, sandbox or model agent runs in these controls. */
 @ExtendWith(RecoveryMatrixEvidence::class)
 class WebProductionWorkflowsTest {
+    @Test fun `candidate publication requires a single name for the build contract`() = withRoot { root ->
+        val engines = FakeEngines().apply {
+            reconstructBody = { reports, _, _ ->
+                val records = Files.createDirectories(reports.resolve("source-tree/reports"))
+                val contract = Files.writeString(records.resolve("build_contract.json"), """{"sourceRevisionSha256":"${"a".repeat(64)}"}""")
+                Files.createLink(records.resolve("retained-contract"), contract)
+            }
+        }
+        val adapter = ReconstructWorkflowAdapter(engines, FAST, WebReconstructionMode.EVIDENCE_ONLY, EVIDENCE_ONLY_CAPABILITY, emptyList())
+        val result = adapter.execute(context(root, root.resolve("attempt"), adapter.limits))
+        assertNull(assertIs<DurableWebWorkflowOutcome.Completed>(result).candidate)
+    }
+
     @Test
     fun `explore enforces wall-clock, idle and output limits and stops its child before returning`() = withRoot { root ->
         val engines = FakeEngines()

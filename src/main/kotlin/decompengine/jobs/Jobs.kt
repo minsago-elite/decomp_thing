@@ -34,6 +34,9 @@ import kotlin.io.path.isRegularFile
 
 open class JobStoreException(message: String) : RuntimeException(message)
 
+/** I/O failed without evidence that the admitted artifact changed. */
+internal class ArtifactRevalidationUnavailableException(message: String) : IOException(message)
+
 /** A contained read saw its file or a path binding change (concurrent publication or deletion). */
 class ArtifactChangedException(message: String) : JobStoreException(message)
 
@@ -302,23 +305,32 @@ class JobStore internal constructor(
 
     /**
      * The one containment boundary for job storage reads: every report, input, source and archive
-     * adapter opens files through the descriptor-pinned primitives below and receives exactly one of
-     * three outcomes - the bytes of an unchanged admitted file, [JobStoreException] when no admissible
-     * regular file exists (missing, linked, special or outside the namespace), or
-     * [ArtifactChangedException] when the file or any path binding changed during the read. Every
-     * descriptor is closed before the outcome is returned, including on refusal.
+     * adapter opens files through the descriptor-pinned primitives below. An observed change is a
+     * conflict, an initially inadmissible entry is unavailable, and an unclassified I/O failure
+     * cannot establish either absence or change. Every descriptor closes before returning.
      */
     private inline fun <T> contained(subject: String, preserveInitialAbsence: Boolean = false, read: () -> T): T = try {
         read()
+    } catch (cancelled: java.io.InterruptedIOException) {
+        throw cancelled
     } catch (missing: decompengine.repair.StableRegularFileAbsentException) {
         if (preserveInitialAbsence) throw missing
         throw JobStoreException("$subject is unavailable or its path changed")
+    } catch (_: decompengine.repair.StableRevalidationUnavailableException) {
+        throw ArtifactRevalidationUnavailableException("$subject could not be revalidated")
+    } catch (_: decompengine.acp.LinuxRegularFileChangedException) {
+        throw ArtifactChangedException("$subject changed while it was read")
     } catch (_: decompengine.repair.StableFileChangedException) {
         throw ArtifactChangedException("$subject changed while it was read")
     } catch (_: decompengine.repair.StableFileUnavailableException) {
         throw JobStoreException("$subject is unavailable")
-    } catch (_: IOException) {
-        throw JobStoreException("$subject is unavailable or its path changed")
+    } catch (failure: IOException) {
+        if (failure is decompengine.acp.LinuxSyscallException && failure.errno in setOf(
+                LinuxFilesystemSyscalls.ENOENT, LinuxFilesystemSyscalls.ENOTDIR, LinuxFilesystemSyscalls.ELOOP,
+                LinuxFilesystemSyscalls.EACCES, LinuxFilesystemSyscalls.EPERM)) {
+            throw JobStoreException("$subject is unavailable or its path changed")
+        }
+        throw ArtifactRevalidationUnavailableException("$subject could not be read consistently")
     }
 
     /** Stream one canonical report file through the pinned descriptor to a size/digest receipt. */
@@ -431,10 +443,11 @@ class JobStore internal constructor(
         declaredSize: (Long) -> Unit,
         consume: (ByteArray, Int) -> Unit,
         cancellationCheck: () -> Unit,
+        expectedMetadata: decompengine.repair.StableFileMetadata? = null,
     ): decompengine.repair.StableFileDigest {
         jobDirectory(jobId)
         requireCanonicalReportPath(relativePath)
-        return streamContainedFile(jobId, relativePath, declaredSize, consume, cancellationCheck)
+        return streamContainedFile(jobId, relativePath, declaredSize, consume, cancellationCheck, expectedMetadata)
     }
 
     /** Inventory input reads retain the store's private upload ceiling, with the same admission accounting. */
@@ -460,7 +473,8 @@ class JobStore internal constructor(
     }
 
     private fun streamContainedFile(jobId: String, relativePath: String, declaredSize: (Long) -> Unit,
-        consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit): decompengine.repair.StableFileDigest {
+        consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit,
+        expectedMetadata: decompengine.repair.StableFileMetadata? = null): decompengine.repair.StableFileDigest {
         var authorized = -1L
         return contained("artifact") {
             // Refuse growth before a chunk past the initially authorized size is hashed or consumed, so byte ceilings
@@ -473,7 +487,7 @@ class JobStore internal constructor(
                 validateMetadata = { descriptor ->
                     if (descriptor.identity.linkCount != 1) throw JobStoreException("artifact has more than one filesystem name")
                 },
-                consumeBytes = consume)
+                expectedMetadata = expectedMetadata, consumeBytes = consume)
         }
     }
 

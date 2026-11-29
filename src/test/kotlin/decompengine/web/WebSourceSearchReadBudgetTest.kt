@@ -44,7 +44,7 @@ class WebSourceSearchReadBudgetTest {
                 } }))
             }.toString())
             val evidence = WebSourceCatalogEvidence(listOf(profile), store::readInput, store::readArtifact)
-            for (mode in listOf("valid", "oversized", "growth", "replacement", "store-conflict", "valid")) {
+            for (mode in listOf("valid", "oversized", "post-admission-growth", "revalidation-io", "growth", "replacement", "store-conflict", "valid")) {
                 var authorizedWork = 0L
                 var completedReads = 0
                 val engine = WebRevisionSourceSearch({ _, _, _, scan ->
@@ -57,6 +57,27 @@ class WebSourceSearchReadBudgetTest {
                         Files.write(target, expected)
                         when (mode) {
                             "store-conflict" -> throw decompengine.jobs.ArtifactChangedException("owned fixture changed")
+                            "revalidation-io" -> {
+                                Files.delete(target)
+                                readStableRegularFile(root, "$jobId/reports/runs/$runId/source-tree/$path", maximum,
+                                    cancellationCheck = {
+                                        // Both root handles are live only while the absent binding is being rechecked.
+                                        val handles = Files.list(Path.of("/proc/self/fd")).use { entries ->
+                                            entries.filter { runCatching { Files.readSymbolicLink(it) == root }.getOrDefault(false) }.count()
+                                        }
+                                        if (handles >= 2) throw java.io.IOException("fixture storage failure")
+                                    })
+                            }
+                            "post-admission-growth" -> {
+                                var authorized = false
+                                readStableRegularFile(root, "$jobId/reports/runs/$runId/source-tree/$path", maximum,
+                                    afterAuthorization = { authorized = true }, cancellationCheck = {
+                                        if (authorized) {
+                                            authorized = false
+                                            Files.write(target, ByteArray((maximum + 1).toInt()))
+                                        }
+                                    })
+                            }
                             "oversized" -> {
                                 java.io.RandomAccessFile(target.toFile(), "rw").use { it.setLength(8L * 1024 * 1024) }
                                 store.readSourceInput(jobId, runId, path, maximum)
@@ -77,7 +98,14 @@ class WebSourceSearchReadBudgetTest {
                         }
                     }, scan)
                 }, deadlineNanos = 60_000_000_000)
-                if (mode == "store-conflict" || mode == "replacement") {
+                if (mode == "revalidation-io") {
+                    assertFailsWith<decompengine.repair.StableRevalidationUnavailableException> {
+                        engine.search("owner", job.id, run, "revision_1", "q=absent")
+                    }
+                    evidence.readRevision(reference)
+                    continue
+                }
+                if (mode in setOf("store-conflict", "replacement", "post-admission-growth")) {
                     val conflict = assertFailsWith<WebAccessDenied> { engine.search("owner", job.id, run, "revision_1", "q=absent") }
                     assertEquals(409, conflict.status)
                     assertEquals("SOURCE_REVISION_CHANGED", conflict.code)

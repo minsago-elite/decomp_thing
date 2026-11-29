@@ -39,7 +39,7 @@ class WebArtifactCatalogTest {
         override fun attempts(jobId: String) = attempts
         override fun metadata(jobId: String, runId: String, path: String, cancellationCheck: () -> Unit) =
             files[runId to path]?.let { StableFileMetadata(it.size.toLong(), identity, FileTime.fromMillis(0), emptyList(), FileTime.fromMillis(0)) }
-        override fun stream(jobId: String, runId: String, path: String, declaredSize: (Long) -> Unit,
+        override fun stream(jobId: String, runId: String, path: String, expected: StableFileMetadata, declaredSize: (Long) -> Unit,
             consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit): StableFileDigest {
             beforeStream()
             val bytes = files[runId to path] ?: throw JobStoreException("artifact is unavailable")
@@ -114,6 +114,31 @@ class WebArtifactCatalogTest {
         assertEquals(409, conflict.status)
         assertEquals("ARTIFACT_CHANGED", conflict.code)
         assertEquals(1, items(catalog.page("owner", jobId, "runId=run_a&revisionId=new", "/")).size)
+    }
+
+    @Test fun `late missing job and run lookups conflict on page and detail`() {
+        for (detail in listOf(false, true)) for (metadataLookup in listOf(false, true)) {
+            val base = Store(listOf(attempt("run_a", 1)), mutableMapOf(("run_a" to "exploration.json") to byteArrayOf(1)))
+            var hashed = false
+            val store = object : WebArtifactStore by base {
+                override fun attempts(jobId: String): List<WorkflowAttempt> {
+                    if (hashed && !metadataLookup) throw WebAccessDenied(410, "RESOURCE_GONE", "Deleted.")
+                    return base.attempts(jobId)
+                }
+                override fun metadata(jobId: String, runId: String, path: String, cancellationCheck: () -> Unit): StableFileMetadata? {
+                    if (hashed && metadataLookup) throw WebJobServiceException("RUN_NOT_FOUND", "Deleted.")
+                    return base.metadata(jobId, runId, path, cancellationCheck)
+                }
+            }
+            val catalog = WebArtifactCatalog(store)
+            val id = field(items(catalog.page("s", jobId, "limit=1", "/")).single(), "artifactId")
+            base.beforeStream = { hashed = true }
+            val changed = assertFailsWith<WebAccessDenied> {
+                if (detail) catalog.detail(jobId, id, "/") else catalog.page("s", jobId, "limit=1", "/")
+            }
+            assertEquals(409, changed.status)
+            assertEquals("ARTIFACT_CHANGED", changed.code)
+        }
     }
 
     @Test fun `run and revision filters are validated together and restrict the families`() {

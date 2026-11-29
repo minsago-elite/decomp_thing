@@ -200,7 +200,7 @@ internal class ReconstructWorkflowAdapter(
             }
         }
         // Candidate output is recorded whenever a canonical source revision exists; it is never acceptance.
-        val candidate = reconstructionCandidate(context.reportsDirectory.resolve("source-tree"))
+        val candidate = reconstructionCandidate(context.reportsDirectory)
         return when (unwrap(result)) {
             is BoundedWorkflowResult.Returned -> DurableWebWorkflowOutcome.Completed(candidate, usage)
             is BoundedWorkflowResult.Exhausted -> DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.LIMIT_EXHAUSTED, candidate, usage)
@@ -210,11 +210,11 @@ internal class ReconstructWorkflowAdapter(
 }
 
 /** The schema-3 build contract records the canonical source digest of the generated inputs. */
-internal fun reconstructionCandidate(sourceTree: Path): WorkflowCandidate? {
-    val contract = sourceTree.resolve("reports").resolve("build_contract.json")
+private fun reconstructionCandidate(attemptDirectory: Path): WorkflowCandidate? {
     return try {
-        if (!Files.isRegularFile(contract, NOFOLLOW_LINKS) || Files.size(contract) > MAXIMUM_CONTRACT_BYTES) return null
-        val document = OracleJson.parse(Files.readAllBytes(contract), StrictJsonLimits(MAXIMUM_CONTRACT_BYTES.toInt(),
+        val contract = decompengine.repair.readStableRegularFile(attemptDirectory, "source-tree/reports/build_contract.json", MAXIMUM_CONTRACT_BYTES)
+        if (contract.identity.linkCount != 1) return null
+        val document = OracleJson.parse(contract.bytes, StrictJsonLimits(MAXIMUM_CONTRACT_BYTES.toInt(),
             MAXIMUM_CONTRACT_BYTES.toInt(), 16, 100_000, 64 * 1024, MAXIMUM_CONTRACT_BYTES.toInt(), 32)) as? JsonObject ?: return null
         val sha = (document["sourceRevisionSha256"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
         if (!sha.matches(Regex("[0-9a-f]{64}"))) null else WorkflowCandidate(webSourceRevisionId(sha), sha)
@@ -260,7 +260,7 @@ internal class RepairWorkflowAdapter(
             copyWebSourceTree(input, project)
             engines.repair(project, context.job.binaryPath, context.reportsDirectory, harness)
         }
-        val candidate = repairCandidate(project, context.attempt.startedAt?.toEpochMilli(), acceptTestOnlyPublication)
+        val candidate = repairCandidate(context.reportsDirectory, context.attempt.startedAt?.toEpochMilli(), acceptTestOnlyPublication)
         return when (val completed = unwrap(result)) {
             is BoundedWorkflowResult.Exhausted -> DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.LIMIT_EXHAUSTED, candidate, usage)
             is BoundedWorkflowResult.Threw -> DurableWebWorkflowOutcome.Failed(candidate = candidate, usage = usage)
@@ -311,11 +311,11 @@ private fun recordedHistory(project: Path): RepairHistorySnapshot? {
     return history.snapshot?.takeIf { history.status == RepairHistoryReadStatus.RECORDED }
 }
 
-private fun repairCandidate(project: Path, attemptStartedMillis: Long?, allowTestOnly: Boolean): WorkflowCandidate? {
-    val snapshot = recordedHistory(project)
+private fun repairCandidate(attemptDirectory: Path, attemptStartedMillis: Long?, allowTestOnly: Boolean): WorkflowCandidate? {
+    val snapshot = recordedHistory(attemptDirectory.resolve("source-tree"))
     // Prefer the accepted head; otherwise the published head remains an unaccepted candidate.
     val sha = snapshot?.let { acceptedHead(it, attemptStartedMillis, allowTestOnly)?.second ?: nodeSource(it, it.publishedHead) }
-        ?: return reconstructionCandidate(project)
+        ?: return reconstructionCandidate(attemptDirectory)
     return WorkflowCandidate(webSourceRevisionId(sha), sha)
 }
 

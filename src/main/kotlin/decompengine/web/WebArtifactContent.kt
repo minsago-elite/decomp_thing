@@ -11,13 +11,13 @@ import java.util.concurrent.CancellationException
 internal class WebJobArtifactStore(private val jobs: WebJobService) : WebArtifactStore {
     override fun attempts(jobId: String) = when (val inspection = jobs.inspectDurableJob(jobId)) {
         is WorkflowJobInspection.Available -> inspection.snapshot.attempts
-        is WorkflowJobInspection.Unavailable -> throw WebAccessDenied(404, "NOT_FOUND", "The requested job is unavailable.")
+        is WorkflowJobInspection.Unavailable -> throw WebJobServiceException(inspection.diagnostic.code, inspection.diagnostic.message)
     }
     override fun metadata(jobId: String, runId: String, path: String, cancellationCheck: () -> Unit) =
         jobs.runArtifactMetadata(jobId, runId, path, cancellationCheck)
-    override fun stream(jobId: String, runId: String, path: String, declaredSize: (Long) -> Unit,
+    override fun stream(jobId: String, runId: String, path: String, expected: StableFileMetadata, declaredSize: (Long) -> Unit,
         consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit) =
-        jobs.streamRunArtifact(jobId, runId, path, declaredSize, consume, cancellationCheck)
+        jobs.streamRunArtifact(jobId, runId, path, expected, declaredSize, consume, cancellationCheck)
     override fun revisionCommitments(jobId: String, runId: String, revisionId: String, budget: WebArtifactReadBudget): Pair<String, String>? = try {
         jobs.readArtifactRevisionSources(jobId, runId, revisionId, budget).let { it.manifestSha256 to it.descriptorSha256 }
     } catch (failure: Exception) {

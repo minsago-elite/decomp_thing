@@ -40,7 +40,7 @@ class WebSourceArchivesTest {
             override fun attempts(jobId: String) = listOf(attempt)
             override fun metadata(jobId: String, runId: String, path: String, cancellationCheck: () -> Unit) =
                 StableFileMetadata(10, identity, FileTime.fromMillis(0), emptyList(), FileTime.fromMillis(0))
-            override fun stream(jobId: String, runId: String, path: String, declaredSize: (Long) -> Unit,
+            override fun stream(jobId: String, runId: String, path: String, expected: StableFileMetadata, declaredSize: (Long) -> Unit,
                 consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit): StableFileDigest {
                 observe(); read(cancellationCheck); return StableFileDigest(digest, 10, identity, validUtf8 = false)
             }
@@ -329,7 +329,7 @@ class WebSourceArchivesConsistencyTest {
             override fun attempts(jobId: String) = listOf(attempt)
             override fun metadata(jobId: String, runId: String, path: String, cancellationCheck: () -> Unit) =
                 StableFileMetadata(10, identity, FileTime.fromMillis(0), emptyList(), FileTime.fromMillis(0))
-            override fun stream(jobId: String, runId: String, path: String, declaredSize: (Long) -> Unit,
+            override fun stream(jobId: String, runId: String, path: String, expected: StableFileMetadata, declaredSize: (Long) -> Unit,
                 consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit) = StableFileDigest(digest, 10, identity, validUtf8 = false)
             override fun revisionCommitments(jobId: String, runId: String, revisionId: String, budget: WebArtifactReadBudget) = null
         }

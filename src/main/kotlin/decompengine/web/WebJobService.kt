@@ -1443,12 +1443,12 @@ class WebJobService(
      * Authorize one fixed attempt artifact under the service monitor, then hash or stream it through pinned
      * descriptors without holding the monitor, so workflow publication and retention are never blocked by a reader.
      */
-    internal fun streamRunArtifact(jobId: String, runId: String, artifactPath: String, declaredSize: (Long) -> Unit,
+    internal fun streamRunArtifact(jobId: String, runId: String, artifactPath: String, expected: decompengine.repair.StableFileMetadata, declaredSize: (Long) -> Unit,
         consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit): decompengine.repair.StableFileDigest {
         val relative = "reports/runs/$runId/$artifactPath"
         canonicalReportSegments(relative)
         synchronized(this) { requireInitializedRead(); getAttempt(jobId, runId) }
-        return store.streamArtifact(jobId, relative, declaredSize, consume, cancellationCheck)
+        return store.streamArtifact(jobId, relative, declaredSize, consume, cancellationCheck, expected)
     }
 
     internal fun runArtifactMetadata(jobId: String, runId: String, artifactPath: String,
