@@ -690,18 +690,43 @@ class WebFailedStartupQueuedRequestTest {
                     event("authenticated-jobs", "phase" to phase, "jobIds" to ids.toString())
                     assertEquals(listOf(jobId), ids, "replacement must return the exact retained jobId in the jobs envelope")
                     check(remaining(deadline) > 0) { "HTTP overall deadline expired" }
+                    session.headers().firstValue("X-Request-ID").orElseThrow()
                 } finally {
                     client.shutdownNow()
                     check(client.awaitTermination(Duration.ofNanos(remaining(deadline)))) { "HTTP client termination exceeded overall deadline" }
                     httpClients.remove(client)
                 }
             }
-            try { task.await(deadline) } catch (failure: Throwable) {
+            val sessionRequestId = try { task.await(deadline) } catch (failure: Throwable) {
                 task.thread.interrupt()
                 // Close owned bodies and await client termination on bounded, registered tasks.
                 disconnectConnections(phase)
                 throw failure
             }
+            // The session POST records its outcome after sending the response. The jobs GET is read-only.
+            server.awaitRequestsIdle()
+            expectSessionAudit(server, sessionRequestId)
+        }
+
+        private fun expectSessionAudit(server: UploadServer, requestId: String) {
+            val page = server.audit.read()
+            assertTrue(page.complete, "replacement session audit must be durable")
+            val entry = page.entries.last()
+            assertEquals(requestId, entry.requestId)
+            assertEquals(WebAuditAction.SESSION_START, entry.action)
+            assertEquals(WebAuditOutcome.ACCEPTED, entry.outcome)
+            assertEquals(200, entry.status)
+            assertEquals("browser_session", entry.actor.kind)
+
+            // Extend only the known audit segment. The previous prefix, every job byte and the
+            // complete path inventory still have to match at the next observation and after stop.
+            val expected = assertNotNull(expectedManifest)
+            val segment = "${WebAuditLog.DIRECTORY}/current.jsonl"
+            val line = buildJsonObject { put("schemaVersion", 1); put("entry", entry.toJson()) }.toString() + "\n"
+            expectedManifest = expected + mapOf(
+                segment to ((expected[segment] ?: byteArrayOf()) + line.toByteArray()),
+                "${WebAuditLog.DIRECTORY}/incomplete" to "0".toByteArray(),
+            )
         }
     }
 
