@@ -244,7 +244,9 @@ function checkObservationCorrelation(event: WebEventDocument): void {
     && fields.revisionCorrelationMismatch === undefined && fields.baselineRevisionIdSha256 === undefined));
   requireValue(fields.sessionCorrelationMismatch === undefined || finished
     || (fields.sessionCorrelationMismatch && fields.sessionIdSha256 !== undefined));
-  const correlated = fields.sessionIdSha256 !== undefined || fields.baselineRevisionIdSha256 !== undefined;
+  // Legacy persisted rows can have a standalone session digest. It carries no
+  // turn binding, so only revision commitments require task and turn identity.
+  const correlated = fields.baselineRevisionIdSha256 !== undefined;
   requireValue(!correlated || (fields.turnId !== undefined && fields.taskIdSha256 !== undefined));
 }
 

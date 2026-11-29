@@ -576,7 +576,10 @@ def check_observation_correlation(event: dict) -> None:
     if "sessionCorrelationMismatch" in fields and not finished:
         if fields["sessionCorrelationMismatch"] is not True or "sessionIdSha256" not in fields:
             raise ValueError("a live row reports only a conflicting bound session")
-    correlated = any(key in fields for key in CORRELATION_KEYS)
+    # Older persisted progress rows may carry a session commitment without a
+    # turn/task identity. Preserve it as display metadata, without binding it
+    # to a completion. Revision commitments remain turn-scoped.
+    correlated = any(key in fields for key in CORRELATION_KEYS[1:])
     if correlated and ("turnId" not in fields or "taskIdSha256" not in fields):
         raise ValueError("session and revision correlation requires task and turn identity")
 
