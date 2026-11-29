@@ -44,6 +44,14 @@ function lines(row: WebEvent, events: readonly WebEvent[]) {
 afterEach(cleanup);
 
 describe('Activity session and revision correlation through the turn (#513)', () => {
+  it('keeps legacy rows visible when either side lacks a task digest', () => {
+    for (const items of [[edit(message, { taskIdSha256: undefined }), finished], [message, edit(finished, { taskIdSha256: undefined })]]) {
+      const decoded = decodeContract(JSON.stringify({ kind: 'events', data: { items } }));
+      expect(decoded.kind).toBe('events');
+      if (decoded.kind === 'events') expect(decoded.data.items).toHaveLength(2);
+    }
+  });
+
   it('leads with the status, keeps digests out of the summary and confirms agreeing rows', () => {
     const { session, revision } = lines(message, [started, message, tool, finished]);
     expect(session?.textContent).toBe('Session: Matches the completion row.');

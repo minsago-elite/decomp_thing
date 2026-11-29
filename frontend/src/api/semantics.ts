@@ -247,7 +247,7 @@ function checkObservationCorrelation(event: WebEventDocument): void {
   // A legacy session digest can stand alone. Comparing a session or reporting revision evidence identifies a turn.
   const requiresTurn = fields.baselineRevisionIdSha256 !== undefined || fields.sessionCorrelationMismatch !== undefined
     || fields.revisionCorrelationUnverified !== undefined;
-  requireValue(!requiresTurn || (fields.turnId !== undefined && fields.taskIdSha256 !== undefined));
+  requireValue(!requiresTurn || fields.turnId !== undefined);
 }
 
 /** A turn's rows agree with its completion row on the page unless that row surfaces the mismatch. */
@@ -264,7 +264,10 @@ function checkPageCorrelation(items: readonly WebEventDocument[]): void {
     if (event.type !== 'workflow.observation' || event.payload.observationKind === 'agent_finished') continue;
     const fields = event.payload.fields;
     for (const completion of fields.turnId ? completions.get(`${event.payload.writerId}\n${fields.turnId}`) ?? [] : []) {
-      requireValue(fields.taskIdSha256 === completion.taskIdSha256);
+      // Legacy rows may omit task identity. Compare attribution only when both rows name it.
+      if (fields.taskIdSha256 !== undefined && completion.taskIdSha256 !== undefined) {
+        requireValue(fields.taskIdSha256 === completion.taskIdSha256);
+      }
       if (fields.sessionIdSha256 !== undefined && fields.sessionIdSha256 !== completion.sessionIdSha256) {
         requireValue(completion.sessionCorrelationMismatch === true);
       }
