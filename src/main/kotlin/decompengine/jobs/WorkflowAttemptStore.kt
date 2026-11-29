@@ -18,6 +18,7 @@ import java.nio.channels.FileLock
 import java.nio.channels.OverlappingFileLockException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
@@ -25,6 +26,7 @@ import java.nio.file.StandardOpenOption.CREATE
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.time.Clock
 import java.time.Instant
@@ -714,21 +716,35 @@ class WorkflowAttemptStore private constructor(
                 throw failure
             }
             if (committed) return // An ordinary post-commit failure cannot turn a durable admission into failure.
+            val cancelled = failure is WorkflowStoreException && failure.code == "RECOVERY_CANCELLED"
             if (!renameAttempted) {
-                try { removePending(directory) } catch (cleanup: Exception) { failure.addSuppressed(cleanup) }
+                try {
+                    removePending(directory)
+                } catch (cleanup: Exception) {
+                    poisoned.set(true)
+                    failure.addSuppressed(cleanup)
+                    throw WorkflowStoreException(if (cancelled) "RECOVERY_CANCELLED" else "PERSISTENCE_FAILED",
+                        "Cleanup of an unpublished workflow state failed; close and reopen storage to reconcile before retrying.",
+                        outcomeUnknown = true, cause = failure)
+                }
             } else poisoned.set(true)
-            if (failure is WorkflowStoreException && failure.code == "RECOVERY_CANCELLED") throw failure
+            if (cancelled) throw failure
             throw WorkflowStoreException("PERSISTENCE_FAILED", if (renameAttempted) "Workflow publication may have committed; close and reopen storage to reconcile before retrying." else "Workflow state was not published; the prior durable state is preserved.", renameAttempted, failure)
         }
     }
 
     private fun removePending(directory: Path) {
         val path = directory.resolve(PENDING_FILE)
-        if (Files.exists(path, NOFOLLOW_LINKS)) {
-            if (!Files.isRegularFile(path, NOFOLLOW_LINKS) || Files.size(path) > STATE_BYTES) fail("CORRUPT_WORKFLOW_STATE", "The reserved pending state file is invalid; preserve storage for recovery.")
-            Files.delete(path)
-            forceDirectory(directory)
+        val attributes = try {
+            Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return
         }
+        if (!attributes.isRegularFile || attributes.size() > STATE_BYTES) {
+            fail("CORRUPT_WORKFLOW_STATE", "The reserved pending state file is invalid; preserve storage for recovery.")
+        }
+        Files.delete(path)
+        forceDirectory(directory)
     }
 
     private fun readLegacy(jobId: String, directory: Path, read: (Path, Int) -> ByteArray): Pair<LegacyJobRecord, ByteArray> {
