@@ -392,25 +392,44 @@ export async function finalizePublication(root, report, sensitiveValues = [], {
   return outcome;
 }
 
+/** A required report: `mode`, or `mode:profile` for a mode that runs once per profile. */
+export const REQUIRED_REPORT_PATTERN = /^[a-z][a-z0-9-]*(?::[a-z][a-z0-9-]*)?$/;
+
+/** Parses and checks required reports: unique, and a mode is required either bare or per profile, never both. */
+export function parseRequiredReports(requiredModes) {
+  if (!Array.isArray(requiredModes) || requiredModes.some(entry => typeof entry !== 'string' || !REQUIRED_REPORT_PATTERN.test(entry)) || new Set(requiredModes).size !== requiredModes.length)
+    throw new Error('Required modes must be unique nonempty mode names');
+  const parsed = requiredModes.map(entry => { const [mode, profile = null] = entry.split(':'); return { entry, mode, profile }; });
+  for (const { mode } of parsed) {
+    const forms = parsed.filter(r => r.mode === mode);
+    if (forms.some(r => r.profile === null) && forms.length > 1) throw new Error('Required modes must be unique nonempty mode names');
+  }
+  return parsed;
+}
+
 /** Verifies every retained `packaged-browser-*` report directory under `parent`. */
 export async function verifyRetainedReports(parent, { limits = REPORT_LIMITS, requiredModes = [] } = {}) {
-  if (!Array.isArray(requiredModes) || requiredModes.some(mode => typeof mode !== 'string' || !/^[a-z][a-z0-9-]*$/.test(mode)) || new Set(requiredModes).size !== requiredModes.length)
-    throw new Error('Required modes must be unique nonempty mode names');
+  const required = parseRequiredReports(requiredModes);
   const results = [];
   for (const entry of (await fs.readdir(parent, { withFileTypes: true })).filter(e => /^packaged-browser-(?!work-)/.test(e.name)).sort((a, b) => (a.name < b.name ? -1 : 1))) {
     const directory = join(parent, entry.name);
     if (!entry.isDirectory()) { results.push({ directory, ok: false, error: 'not a directory' }); continue; }
-    try { const loaded = await loadReport(directory, { limits }); results.push({ directory, ok: true, status: loaded.status ?? null, mode: loaded.mode ?? null }); }
+    try {
+      const loaded = await loadReport(directory, { limits });
+      results.push({ directory, ok: true, status: loaded.status ?? null, mode: loaded.mode ?? null, profile: typeof loaded.profile === 'string' ? loaded.profile : null });
+    }
     catch (error) { results.push({ directory, ok: false, error: String(error?.message ?? error) }); }
   }
-  if (requiredModes.length) {
-    for (const mode of requiredModes) {
-      const matches = results.filter(r => r.ok && r.mode === mode);
+  if (required.length) {
+    // A bare mode matches its reports of any profile; `mode:profile` matches only that profile.
+    const matchesRequirement = (r, { mode, profile }) => r.mode === mode && (profile === null || r.profile === profile);
+    for (const requirement of required) {
+      const matches = results.filter(r => r.ok && matchesRequirement(r, requirement));
       if (matches.length !== 1)
-        results.push({ directory: parent, ok: false, error: `Required mode ${mode} needs exactly one verified report; found ${matches.length}` });
+        results.push({ directory: parent, ok: false, error: `Required mode ${requirement.entry} needs exactly one verified report; found ${matches.length}` });
     }
     for (const result of results.filter(r => r.ok)) {
-      if (!requiredModes.includes(result.mode) || result.status !== 'passed') {
+      if (!required.some(requirement => matchesRequirement(result, requirement)) || result.status !== 'passed') {
         result.ok = false;
         result.error = 'Report must identify an expected mode and have status=passed';
       }

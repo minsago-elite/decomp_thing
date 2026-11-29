@@ -19,7 +19,7 @@ import { readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { loadReport, verifyRetainedReports } from './packaged-browser-report.mjs';
+import { loadReport, parseRequiredReports, verifyRetainedReports } from './packaged-browser-report.mjs';
 import { applySessionNoticeGate } from './packaged-browser-a11y-notices.mjs';
 import { applyConnectionNoticeGate } from './packaged-browser-connection-notice.mjs';
 import { applyAuditResponsiveGate } from './packaged-browser-responsive.mjs';
@@ -36,10 +36,10 @@ try {
   requireReadStates = values['require-read-states'] === true;
   requireGitInit = values['require-git-init'] === true;
   requiredModes = values['require-modes'] === undefined ? [] : values['require-modes'].split(',');
-  if (positionals.length > 1 || !isAbsolute(parent) || requiredModes.some(mode => !/^[a-z][a-z0-9-]*$/.test(mode)) || new Set(requiredModes).size !== requiredModes.length)
-    throw new Error('Invalid parent or required modes');
+  if (positionals.length > 1 || !isAbsolute(parent)) throw new Error('Invalid parent or required modes');
+  parseRequiredReports(requiredModes);
 } catch {
-  console.error('Usage: node scripts/verify-packaged-browser-reports.mjs [/absolute/parent] [--require-modes mode1,mode2,...] [--require-responsive-audit] [--require-real-zoom] [--require-read-states] [--require-git-init]');
+  console.error('Usage: node scripts/verify-packaged-browser-reports.mjs [/absolute/parent] [--require-modes mode1,mode2:profile,...] [--require-responsive-audit] [--require-real-zoom] [--require-read-states] [--require-git-init]');
   process.exit(2);
 }
 const noticed = await applyConnectionNoticeGate(await applySessionNoticeGate(await verifyRetainedReports(parent, { requiredModes }), directory => loadReport(directory)), directory => loadReport(directory));

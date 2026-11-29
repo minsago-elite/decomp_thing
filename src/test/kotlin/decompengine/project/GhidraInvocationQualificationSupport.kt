@@ -529,6 +529,14 @@ internal object InvocationQualification {
             requireProof(now.identity == supervisor && now.state !in setOf("Z", "X", "x") && source.alive(supervisor.pid))
         }
 
+        // The bound child read now: the same identity, the supervisor's child, and live (never a zombie).
+        private fun requireLiveChild(child: Long, identity: Identity): ProcStat {
+            val now = procStat(child, source.stat(child))
+            requireProof(now.identity == identity && now.ppid == supervisor.pid &&
+                now.state !in setOf("Z", "X", "x") && source.alive(child))
+            return now
+        }
+
         // At most one child; once a child is bound, exactly that child.
         private fun children(): List<Long> {
             val children = source.workerChildren(supervisor.pid)
@@ -560,7 +568,7 @@ internal object InvocationQualification {
                         // Before this sample counts: the same supervisor, still with only this child.
                         requireSupervisor()
                         requireProof(children() == listOf(child))
-                        requireProof(procStat(child, source.stat(child)).identity == identity)
+                        requireLiveChild(child, identity)
                         remaining()
                         worker = snapshot
                         accepted++

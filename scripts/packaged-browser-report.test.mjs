@@ -394,15 +394,58 @@ test('R1: required-mode CLI refuses an empty or duplicate requirement', async ()
   }
 });
 
-test('R1: CI requires exactly the packaged modes it executes', async () => {
+test('R1: CI requires exactly the packaged modes it executes, once per profile when a mode repeats', async () => {
   const workflow = await readFile(join(repo, '.github/workflows/ci.yml'), 'utf8');
-  const executed = [...workflow.matchAll(/--mode ([a-z][a-z0-9-]*)\b/g)].map(match => match[1]);
-  const requirements = [...workflow.matchAll(/--require-modes ([a-z0-9,-]+)/g)];
+  // Each driver invocation, with its backslash-continued lines.
+  const invocations = [...workflow.matchAll(/check-packaged-web-browser\.mjs((?:[^\n]*\\\n)*[^\n]*)/g)].map(match => match[1]);
+  const defaults = { scale: 'loopback', audit: 'reference' };
+  const executed = invocations.map(command => {
+    const mode = command.match(/--mode ([a-z][a-z0-9-]*)\b/)?.[1];
+    const profile = command.match(/--profile ([a-z][a-z0-9-]*)\b/)?.[1] ?? defaults[mode] ?? null;
+    return { mode, profile };
+  }).filter(({ mode }) => mode);
+  assert.equal(executed.length, [...workflow.matchAll(/--mode ([a-z][a-z0-9-]*)\b/g)].length, 'every --mode belongs to one driver invocation');
+  // A mode run once is required bare; a repeated mode is required once per profile, which must differ.
+  const expected = executed.map(({ mode, profile }) => executed.filter(e => e.mode === mode).length > 1 ? `${mode}:${profile}` : mode);
+  assert.equal(new Set(expected).size, expected.length, 'a repeated mode must run under distinct profiles');
+  const requirements = [...workflow.matchAll(/--require-modes ([a-z0-9,:-]+)/g)];
   assert.equal(requirements.length, 1);
   assert.ok(executed.length > 0);
-  // A mode can run more than once (scale runs loopback and constrained profiles); the CLI refuses
-  // duplicate requirements, so CI requires each distinct executed mode exactly once.
-  assert.deepEqual(requirements[0][1].split(',').sort(), [...new Set(executed)].sort());
+  assert.ok(expected.includes('scale:loopback') && expected.includes('scale:constrained'));
+  assert.deepEqual(requirements[0][1].split(',').sort(), expected.sort());
+});
+
+for (const [label, reports, passes] of [
+  ['one passing report per scale profile', [['scale', 'loopback', 'passed'], ['scale', 'constrained', 'passed'], ['audit', 'reference', 'passed']], true],
+  ['missing constrained profile', [['scale', 'loopback', 'passed'], ['audit', 'reference', 'passed']], false],
+  ['duplicate loopback profile', [['scale', 'loopback', 'passed'], ['scale', 'loopback', 'passed'], ['scale', 'constrained', 'passed'], ['audit', 'reference', 'passed']], false],
+  ['failed constrained profile', [['scale', 'loopback', 'passed'], ['scale', 'constrained', 'failed'], ['audit', 'reference', 'passed']], false],
+  ['unprofiled scale report', [['scale', null, 'passed'], ['scale', 'constrained', 'passed'], ['audit', 'reference', 'passed']], false],
+  ['unexpected scale profile', [['scale', 'loopback', 'passed'], ['scale', 'constrained', 'passed'], ['scale', 'other', 'passed'], ['audit', 'reference', 'passed']], false],
+  // A bare requirement keeps the one-report rule whatever the profile.
+  ['two audit profiles under a bare requirement', [['scale', 'loopback', 'passed'], ['scale', 'constrained', 'passed'], ['audit', 'reference', 'passed'], ['audit', 'constrained', 'passed']], false],
+]) test(`R1: per-profile required reports: ${label}`, async () => {
+  const parent = await fresh('r1-profiles');
+  for (const [i, [mode, profile, status]] of reports.entries()) {
+    const directory = join(parent, `packaged-browser-${i}`);
+    await mkdir(directory);
+    assert.equal((await publishReport(directory, { mode, ...(profile ? { profile } : {}), status })).ok, true);
+  }
+  const required = ['scale:loopback', 'scale:constrained', 'audit'];
+  const results = await verifyRetainedReports(parent, { requiredModes: required });
+  assert.equal(results.length > 0 && results.every(r => r.ok), passes, JSON.stringify(results));
+  const cli = spawnSync(process.execPath, [join(repo, 'scripts/verify-packaged-browser-reports.mjs'), parent,
+    '--require-modes', required.join(',')], { encoding: 'utf8', timeout: 5000 });
+  assert.equal(cli.status, passes ? 0 : 1, cli.stdout + cli.stderr);
+});
+
+test('R1: a mode is required bare or per profile, never both', async () => {
+  const parent = await fresh('r1-mixed');
+  for (const value of ['scale,scale:loopback', 'scale:loopback,scale:loopback', 'scale:', ':loopback', 'scale:loop:back']) {
+    const cli = spawnSync(process.execPath, [join(repo, 'scripts/verify-packaged-browser-reports.mjs'), parent,
+      '--require-modes', value], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(cli.status, 2, value + cli.stdout + cli.stderr);
+  }
 });
 
 test('F3: loader rejects unresolved, unlisted and inline-shaped references', async () => {
