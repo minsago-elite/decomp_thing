@@ -159,6 +159,17 @@ SIGTERM-only restart on the same installation, data directory and port. The old 
 private attempt state without replaying mutations; a fresh one-time bootstrap must observe the new
 `serverInstanceId` while retaining the same workflow state, pin policy and activity cursor.
 
+Before the restart, the followed tab is taken offline through DevTools network emulation: it must
+show the activity offline notice, close its stream and send no request for three seconds, then
+resume streaming once online. The server is then held stopped after its graceful exit until the
+tab shows "Reconnecting activity" and two real reads have failed. Every progress read from the stop
+until private state clears must fit the four-retry, ±20%-jittered doubling schedule
+(`assertBoundedJitteredBackoff`), and no mutation may be sent. The offline, reconnecting and
+restarted conditions must each show their own notice and none of the others'. The report records
+the measured gaps in `restart.reconnect` and the notices in `restart.conditions`. Session expiry
+is not part of this journey: the packaged server's fixed 30-minute idle and 8-hour lifetimes have
+no test clock.
+
 Restart mode runs pinned Chrome headfully on an Xvfb display so foregrounding the peer can create a
 real page visibility transition. The mode refuses to start without `DISPLAY`; it does not override
 the page's visibility state. Other packaged-browser modes remain headless.

@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { recordCleanupTruth } from './packaged-browser-capture.mjs';
-import { assertGracefulShutdown, bootstrapHashExpression, assertOnlyPinWrites, boundReport, findBootstrap, hasOpenEventStream, isProgressReadUrl, matchingResponse, publishAtomically, publishReport, scrubTokens, summarizeRequests, MAX_REPORT_BYTES, MAX_REPORT_PARTS, REPORT_PART_BYTES } from './packaged-browser-restart.mjs';
+import { ACTIVITY_RETRY, CONDITION_NOTICES, RETRY_GAP_SLACK_MS, assertBoundedJitteredBackoff, assertDistinctCondition, assertGracefulShutdown, bootstrapHashExpression, assertOnlyPinWrites, boundReport, findBootstrap, hasOpenEventStream, isProgressReadUrl, matchingResponse, publishAtomically, publishReport, scrubTokens, summarizeRequests, MAX_REPORT_BYTES, MAX_REPORT_PARTS, REPORT_PART_BYTES } from './packaged-browser-restart.mjs';
 
 const origin = 'http://127.0.0.1:4000';
 
@@ -705,3 +705,41 @@ test('a partial failed part write is retained as an unverified attempted file', 
   assert.equal(record.viteError.preview, 'vite [redacted]');
   for (const bytes of Object.values(all)) assertSecretFree(bytes);
 }));
+
+test('accepts only bounded, doubling, jittered activity reconnect gaps (#525)', () => {
+  // Steps 1s, 2s, 4s with jitter at both envelope edges and delivery latency within the slack.
+  assert.deepEqual(assertBoundedJitteredBackoff([0, 800, 800 + 2400 + RETRY_GAP_SLACK_MS, 800 + 2750 + 3200]),
+    { reads: 4, gapsMs: [800, 2750, 3200], steps: [0, 1, 2] });
+  // A first read that was not itself a retry (stream EOF reopen) starts the classification at any step.
+  assert.deepEqual(assertBoundedJitteredBackoff([10_000, 12_100, 16_000]).steps, [1, 2]);
+  assert.deepEqual(assertBoundedJitteredBackoff([5]).gapsMs, []);
+  assert.deepEqual(assertBoundedJitteredBackoff([]).reads, 0);
+  // Sooner than the lower jitter bound, later than the upper bound plus slack, or between envelopes.
+  assert.throws(() => assertBoundedJitteredBackoff([0, 799]), /outside every jittered backoff envelope/);
+  assert.throws(() => assertBoundedJitteredBackoff([0, 1200 + RETRY_GAP_SLACK_MS + 1]), /outside every jittered backoff envelope/);
+  assert.throws(() => assertBoundedJitteredBackoff([0, 10_000]), /outside every jittered backoff envelope/);
+  // Gaps that do not double: a fixed-interval retry or a reset schedule.
+  assert.throws(() => assertBoundedJitteredBackoff([0, 1000, 2000]), /must double/);
+  assert.throws(() => assertBoundedJitteredBackoff([0, 2000, 3000]), /must double/);
+  // More reads than the four-retry budget allows.
+  assert.throws(() => assertBoundedJitteredBackoff([0, 1, 2, 3, 4, 5]), /at most 5 activity reads/);
+  assert.throws(() => assertBoundedJitteredBackoff([0, Number.NaN]), /finite/);
+  // The slack keeps every step's envelope disjoint from the next, so a gap names one step.
+  for (let step = 0; step + 1 < ACTIVITY_RETRY.maxRetries; step++) {
+    const nominal = ACTIVITY_RETRY.baseMs * 2 ** step;
+    assert.ok(nominal * (1 + ACTIVITY_RETRY.jitter) + RETRY_GAP_SLACK_MS < 2 * nominal * (1 - ACTIVITY_RETRY.jitter));
+  }
+});
+
+test('requires each connection condition to show its own notice and no other (#525)', () => {
+  const facts = (activity, session = [], connection = null) => ({ connection, session, activity: [activity], online: true });
+  const offline = facts('Delivery: Browser reports offline. Activity reads are suspended. 5 shown', [], 'Browser reports offline');
+  assert.equal(assertDistinctCondition('offline', offline, CONDITION_NOTICES).condition, 'offline');
+  const reconnecting = facts('Delivery: Reconnecting activity: retry 2 of 4. Displayed observations may be stale.', [], 'Refresh loaded information');
+  assertDistinctCondition('reconnecting', reconnecting, CONDITION_NOTICES);
+  const restarted = facts('Delivery: Paused.', ['Local session connected. Application instance changed. It may have restarted.'], 'Refresh loaded information');
+  assertDistinctCondition('restarted', restarted, CONDITION_NOTICES);
+  assert.throws(() => assertDistinctCondition('reconnecting', offline, CONDITION_NOTICES), /did not show/);
+  assert.throws(() => assertDistinctCondition('restarted', { ...restarted, activity: reconnecting.activity }, CONDITION_NOTICES),
+    /also showed the reconnecting notice/);
+});

@@ -847,12 +847,14 @@ try {
     report.jobDataCreated = false;
   }
   if (restartFixture) {
-    const restartApplication = async () => {
+    // `whileStopped` observes the page after the graceful exit and before the same installation is relaunched.
+    const restartApplication = async ({ whileStopped } = {}) => {
       const previous = application;
       const signalsSent = ['SIGTERM'];
       previous.kill('SIGTERM');
       await waitFor(() => previous.exitCode !== null || previous.signalCode !== null, 'graceful SIGTERM exit', 30000);
       const exit = assertGracefulShutdown({ signalsSent, exitCode: previous.exitCode, signalCode: previous.signalCode });
+      if (whileStopped) await whileStopped();
       const restartedOrigin = await launchApplication(installation, new URL(origin).port);
       return { origin: restartedOrigin, exit };
     };
