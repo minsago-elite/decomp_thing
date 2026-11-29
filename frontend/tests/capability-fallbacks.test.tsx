@@ -169,6 +169,28 @@ describe('feature detection (#631)', () => {
     await act(() => { settle(); });
   });
 
+  it('retires a pending clipboard write when paging away and back', async () => {
+    let settle!: () => void;
+    const writeText = vi.fn(() => new Promise<void>(resolve => { settle = resolve; }));
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    preview(sourceFixtures('earlier\n'.repeat(200) + 'last row\n'));
+    const copy = await screen.findByRole('button', { name: 'Copy displayed text range' });
+    copy.click();
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByText('Next rows'));
+    await screen.findByText(/Showing rows 201/);
+    fireEvent.click(screen.getByText('Previous rows'));
+    await screen.findByText(/Showing rows 1–200/);
+    expect(copy.getAttribute('aria-disabled')).toBe('false');
+    const settleRetired = settle;
+    copy.click();
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+    await act(() => { settleRetired(); });
+    expect(copy.getAttribute('aria-disabled')).toBe('true');
+    await act(() => { settle(); });
+    await vi.waitFor(() => expect(copy.getAttribute('aria-disabled')).toBe('false'));
+  });
+
   it('copies immediately after the next row window renders', async () => {
     const writeText = vi.fn(() => Promise.resolve());
     vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });

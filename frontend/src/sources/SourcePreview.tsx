@@ -51,7 +51,10 @@ export function SourcePreview({ selected, metadata, basePath, maximumChunkBytes,
     };
   }, [copyKey]);
   // Retire the old copy before the newly rendered page can start another one.
-  useLayoutEffect(() => () => { stopCopy.current?.(); stopCopy.current = null; }, [copyKey]);
+  useLayoutEffect(() => {
+    setCopied(current => current?.key === copyKey ? current : null);
+    return () => { stopCopy.current?.(); stopCopy.current = null; };
+  }, [copyKey]);
   useEffect(() => beginSourceRead(key, async signal => receive(bindSourceChunk(
     (await client.get('sourceChunk', sourceChunkRoute(selected, metadata, position, maximum), { signal })).data,
     selected, metadata, position, maximum)), setRead, onDeleted), [client, key, historyEntry]);
