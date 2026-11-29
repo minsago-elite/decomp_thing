@@ -1215,8 +1215,8 @@ try {
     }
     if (historyFixture) {
       const tab = await makeTarget();
-      const historyContext = { fixture: historyFixture, tab, cdp, evaluate, ready, browserOrigin };
-      report.artifactCatalog = await qualifyArtifactHistory({ ...historyContext, waitFor });
+      const historyContext = { fixture: historyFixture, tab, cdp, evaluate, ready, waitFor, browserOrigin };
+      report.artifactCatalog = await qualifyArtifactHistory(historyContext);
       report.populatedHistory = await qualifyHistory({ ...historyContext, makeTarget });
       report.jobDataCreated = true;
     }
