@@ -174,20 +174,70 @@ it.each([
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
-it('shows a searched line but explains that an address with no room cannot save it', async () => {
+it('refuses a log position with no room in the address before opening it, keeping the visible range', async () => {
   const auth = await session();
-  const crowded = `?x=${'y'.repeat(4070)}`;
+  const crowded = `?x=${'y'.repeat(4040)}`;
   history.replaceState(null, '', `${logs}${crowded}`);
   try {
     render(<App basePath="/nested" session={auth} />);
     await screen.findByText(showing(801, 1000));
     expect(screen.queryByRole('alert')).toBeNull();
     const entries = history.length;
-    fireEvent.click(await searchFor('needle'));
-    expect(await screen.findByText(showing(32, 531))).toBeTruthy();
-    expect(await screen.findByText(/too long to also save this build-log position/u)).toBeTruthy();
+    const goTo = await searchFor('needle');
+    const reads = logReads().length;
+    fireEvent.click(goTo);
+    expect(await screen.findByText(/too long to also save this build-log position, so those lines were not opened/u)).toBeTruthy();
+    // Nothing was read or installed: the newest lines, their scroll and the address stay as they were.
+    expect(screen.getByText(showing(801, 1000))).toBeTruthy();
+    expect(logReads()).toHaveLength(reads);
+    fireEvent.click(screen.getByRole('button', { name: 'Load earlier lines' }));
+    expect(screen.getByText(showing(801, 1000))).toBeTruthy();
+    expect(logReads()).toHaveLength(reads);
     expect(location.search).toBe(crowded);
     expect(history.length).toBe(entries);
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it('clears a saved position when following a missing log, so a different recording is never shown under it', async () => {
+  const auth = await session();
+  let published = false;
+  transport.get.mockImplementation((kind, path) => {
+    if (kind === 'run') return Promise.resolve({ data: run });
+    if (kind === 'logRange') {
+      if (!published) return Promise.resolve({ data: { ...range(1, 0), attempt: { ...logFixture.attempt, state: 'running', endedAt: null }, state: 'missing' } });
+      return Promise.resolve({ data: { ...range(801, 200, other), attempt: { ...logFixture.attempt, state: 'running', endedAt: null } } });
+    }
+    return Promise.reject(new Error(`Unexpected read ${kind} ${path}`));
+  });
+  history.replaceState(null, '', at(42));
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    expect(await screen.findByText('The build-log position saved in this address cannot be shown because the build log is unavailable.')).toBeTruthy();
+    const entries = history.length;
+    fireEvent.click(screen.getByRole('button', { name: 'Follow new lines' }));
+    // Following waits for the newest recording, so the address no longer names the old one; the entry is replaced.
+    await waitFor(() => expect(`${location.pathname}${location.search}`).toBe(logs));
+    expect(history.length).toBe(entries);
+    published = true;
+    expect(await screen.findByText(showing(801, 1000), {}, { timeout: 8000 })).toBeTruthy();
+    expect(screen.queryByText(/belongs to other log bytes/u)).toBeNull();
+    expect(`${location.pathname}${location.search}`).toBe(logs);
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
+it('accepts the last server-addressable saved line and explains one beyond it without a read or Retry', async () => {
+  const auth = await session();
+  history.replaceState(null, '', at(999999999));
+  try {
+    const view = render(<App basePath="/nested" session={auth} />);
+    await waitFor(() => expect(logReads()).toEqual(['?fromLine=999999989&limit=500']));
+    view.unmount(); transport.get.mockClear();
+    history.replaceState(null, '', at(1000000000));
+    render(<App basePath="/nested" session={auth} />);
+    expect(await screen.findByText('The build-log position saved in this address is invalid. The newest lines are shown instead.')).toBeTruthy();
+    expect(await screen.findByText(showing(801, 1000))).toBeTruthy();
+    expect(logReads()).toEqual(['?tail=true&limit=200']);
+    expect(screen.queryByRole('button', { name: 'Try reading the log again' })).toBeNull();
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
@@ -260,8 +310,10 @@ it('clears the in-page find when Back restores a saved position, so the saved li
 it('parses only the closed log keys and refuses a position with no room in the address', () => {
   expect(logLocation('')).toBeNull();
   expect(logLocation(`?x=${'y'.repeat(4096)}`)).toBeNull();
-  expect(logLocation(`?log=${recorded}&logLine=18446744073709551615`)).toEqual({ sourceSha256: recorded, line: 18446744073709551615n });
-  expect(() => logLocation(`?log=${recorded}&logLine=18446744073709551616`)).toThrow();
+  // The server addresses lines with at most nine digits.
+  expect(logLocation(`?log=${recorded}&logLine=999999999`)).toEqual({ sourceSha256: recorded, line: 999999999n });
+  expect(() => logLocation(`?log=${recorded}&logLine=1000000000`)).toThrow();
+  expect(() => logLocation(`?log=${recorded}&logLine=1000000020`)).toThrow();
   expect(() => logLocation(`?log=${recorded}&logLine=7&x=${'y'.repeat(4096)}`)).toThrow(AddressTooLong);
   expect(logRouteSearch('?other=1', { sourceSha256: recorded, line: 7n })).toBe(`?other=1&log=${recorded}&logLine=7`);
   expect(logRouteSearch(`?log=${recorded}&logLine=7&other=1`, null)).toBe('?other=1');

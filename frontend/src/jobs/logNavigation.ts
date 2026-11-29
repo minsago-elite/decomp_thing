@@ -9,8 +9,8 @@ export type LogPosition = { sourceSha256: string; line: bigint };
 
 const DIGEST_KEY = 'log', LINE_KEY = 'logLine';
 const SHA = /^[a-f0-9]{64}$/;
-const LINE = /^[1-9][0-9]{0,19}$/;
-const MAX_LINE = 18446744073709551615n;
+// The server addresses log lines with at most nine digits; a saved line outside that range can never be read.
+const LINE = /^[1-9][0-9]{0,8}$/;
 
 function invalidPosition(): never { throw new Error('The saved build-log position is invalid.'); }
 
@@ -21,7 +21,7 @@ export function logLocation(search: string): LogPosition | null {
   const digests = params.getAll(DIGEST_KEY), lines = params.getAll(LINE_KEY);
   const [sourceSha256] = digests, [line] = lines;
   if (digests.length !== 1 || lines.length !== 1 || sourceSha256 === undefined || line === undefined
-    || !SHA.test(sourceSha256) || !LINE.test(line) || BigInt(line) > MAX_LINE) return invalidPosition();
+    || !SHA.test(sourceSha256) || !LINE.test(line)) return invalidPosition();
   return { sourceSha256, line: BigInt(line) };
 }
 

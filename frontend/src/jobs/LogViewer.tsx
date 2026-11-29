@@ -221,6 +221,12 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     else void newest('end');
   }, [savedKey, read]);
   /** Record a deliberate position in the address; Back then returns to the position it replaced. */
+  /** Whether the address has room for `next`; a position with no room is refused before any lines are opened. */
+  const fits = (next: LogPosition) => {
+    if (!route.url) return true;
+    try { logRouteSearch(window.location.search, next); return true; }
+    catch { setOverflow(window.location.search); return false; }
+  };
   const publish = (next: LogPosition | null, replace = false) => {
     if (!route.url || !mounted.current || window.location.pathname !== routePath.current) return;
     const current = window.location.search;
@@ -289,6 +295,8 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
   };
   const goToLine = (line: bigint) => {
     if (!searchObservation || searchObservation.sourceSha256 !== bufferRef.current?.sourceSha256) return;
+    // Refuse before reading: the displayed window, find and scroll stay as they are under the unchanged address.
+    if (!fits({ sourceSha256: searchObservation.sourceSha256, line })) return;
     pause(); setFind('');
     // Little leading context: even maximal lines keep the target inside one byte-budgeted response.
     const from = line > 10n ? line - 10n : 1n;
@@ -333,7 +341,11 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
       <p role="status">{copy.missing}</p>
       <div class="job-actions">
         <button type="button" ref={checkButton} aria-disabled={recovering || undefined} onClick={() => { recover(); }}>{copy.checkAgain}</button>
-        {!finished && <button type="button" onClick={() => { pause(follow === 'on' ? 'off' : 'on'); }}>{follow === 'on' ? copy.pause : copy.follow}</button>}
+        {!finished && <button type="button" onClick={() => {
+          // Following waits for the newest recording, which a saved position from another recording must not name.
+          if (follow !== 'on') publish(null, true);
+          pause(follow === 'on' ? 'off' : 'on');
+        }}>{follow === 'on' ? copy.pause : copy.follow}</button>}
       </div>
       {recovering && <p role="status">{copy.loading}</p>}
       {follow === 'on' && !finished && <p>{copy.waitingForLog}</p>}
@@ -357,6 +369,8 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
       {notice && <p role="status">{notice}</p>}
       <div class="job-actions">
         <button type="button" disabled={buffer.firstLine <= 1n} onClick={() => {
+          // The earlier range's first line has no more digits than this one, so checking it refuses before reading.
+          if (!fits({ sourceSha256: buffer.sourceSha256, line: buffer.firstLine })) return;
           pause();
           // The server fills this page backward from the line before the window, so it is always adjacent.
           const sourceSha256 = buffer.sourceSha256;
