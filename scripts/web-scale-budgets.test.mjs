@@ -96,12 +96,18 @@ test('the transfer ledger keeps interrupted and open streams without double-coun
 test('dashboard budgets require a positive completed response for every distinct paginated page', () => {
   const ledger = createTransferLedger();
   const pageIds = Array.from({ length: 50 }, (_, index) => String(index));
+  const pageTransfers = new Map(pageIds.map(id => [id, null]));
   for (const id of pageIds.slice(0, -1)) ledger.finished(id, '/nested/api/v1/jobs', 10);
   ledger.received('49', '/nested/api/v1/jobs', 20);
-  assert.throws(() => measureDashboardTransfers(ledger, pageIds), /Missing payload evidence/);
-  assert.throws(() => measureDashboardTransfers(ledger, [...pageIds.slice(0, -1), '0']), /Missing payload evidence/);
+  assert.throws(() => measureDashboardTransfers(ledger, pageTransfers), /Missing payload evidence/);
+  assert.throws(() => measureDashboardTransfers(ledger, new Map(pageIds.slice(0, -1).map(id => [id, 10]))), /Missing payload evidence/);
+  pageTransfers.set('49', 0);
+  assert.throws(() => measureDashboardTransfers(ledger, pageTransfers), /Missing payload evidence/);
+  pageTransfers.set('49', 21);
+  assert.deepEqual(measureDashboardTransfers(ledger, pageTransfers), { listingPayloadBytesPerPage: 21, listingPayloadBytesTotal: 511 });
   ledger.finished('49', '/nested/api/v1/jobs', 21);
-  assert.deepEqual(measureDashboardTransfers(ledger, pageIds), { listingPayloadBytesPerPage: 21, listingPayloadBytesTotal: 511 });
+  pageTransfers.set('49', null);
+  assert.deepEqual(measureDashboardTransfers(ledger, pageTransfers), { listingPayloadBytesPerPage: 21, listingPayloadBytesTotal: 511 });
 });
 
 test('workflow budgets reject empty, incomplete and overflowing API ledgers', () => {

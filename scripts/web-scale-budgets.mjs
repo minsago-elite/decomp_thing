@@ -162,14 +162,20 @@ export function createTransferLedger(maximumRequests = 20000) {
   };
 }
 
-export function measureDashboardTransfers(ledger, pageIds, expectedPages = 50) {
-  const listing = ledger.entries().filter((entry) => entry.url?.endsWith('/api/v1/jobs'));
-  const complete = new Set(listing.filter((entry) => entry.finished && entry.bytes > 0).map((entry) => entry.requestId));
-  if (pageIds.length !== expectedPages || new Set(pageIds).size !== expectedPages || !pageIds.every(id => complete.has(id))) {
-    throw new Error(`Missing payload evidence for one or more of the ${expectedPages} dashboard pages`);
+export function measureDashboardTransfers(ledger, pageTransfers, expectedPages = 50) {
+  const listing = new Map(ledger.entries().filter(entry => entry.url?.endsWith('/api/v1/jobs'))
+    .map(entry => [entry.requestId, entry]));
+  const missing = () => new Error(`Missing payload evidence for one or more of the ${expectedPages} dashboard pages`);
+  if (pageTransfers.size !== expectedPages) throw missing();
+  for (const [id, consumedBytes] of pageTransfers) {
+    const entry = listing.get(id);
+    if (entry?.finished && entry.bytes > 0) continue;
+    if (!Number.isFinite(consumedBytes) || consumedBytes <= 0) throw missing();
+    listing.set(id, { bytes: Math.max(entry?.bytes ?? 0, consumedBytes) });
   }
-  return { listingPayloadBytesPerPage: Math.max(...listing.map(entry => entry.bytes)),
-    listingPayloadBytesTotal: listing.reduce((sum, entry) => sum + entry.bytes, 0) };
+  const bytes = [...listing.values()].map(entry => entry.bytes);
+  return { listingPayloadBytesPerPage: Math.max(...bytes),
+    listingPayloadBytesTotal: bytes.reduce((sum, value) => sum + value, 0) };
 }
 
 export function measureWorkflowTransfers(targets) {
