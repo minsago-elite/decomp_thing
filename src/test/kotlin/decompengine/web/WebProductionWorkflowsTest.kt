@@ -1148,6 +1148,54 @@ class WebProductionWorkflowsTest {
     }
 
     @Test
+    fun `failed cleanup of an unpublished acceptance stops startup until recovery`() = withRoot { root ->
+        val store = JobStore(root)
+        val job = store.createFromUpload("pending.elf", elfFixture())
+        val attempt = completedRepairFixture(store, job)
+        val directory = root.resolve(job.id)
+        val state = directory.resolve("workflow-state.json")
+        val pending = directory.resolve("workflow-state.pending.json")
+        val before = state.readBytes()
+        val engines = FakeEngines()
+        var pendingLength = 0L
+        val writeFailure = java.io.IOException("acceptance write failed")
+        service(store, adapters(engines)) { path ->
+            WorkflowAttemptStore.open(path, Clock.systemUTC(), WorkflowStoreFaultInjector { point ->
+                if (point == WorkflowStoreFaultPoint.AFTER_TEMP_FSYNC) {
+                    // A sparse extension makes cleanup refuse the file under the 8 MiB state limit.
+                    java.io.RandomAccessFile(pending.toFile(), "rw").use { file ->
+                        pendingLength = file.length()
+                        file.setLength(8L * 1024 * 1024 + 1)
+                    }
+                    throw writeFailure
+                }
+            })
+        }.use { service ->
+            val failure = assertFailsWith<WorkflowStoreException> { service.initializeExistingStorage() }
+            assertEquals("PERSISTENCE_FAILED", failure.code)
+            assertTrue(failure.outcomeUnknown)
+            assertSame(writeFailure, failure.cause)
+            assertEquals("CORRUPT_WORKFLOW_STATE", assertIs<WorkflowStoreException>(writeFailure.suppressed.single()).code)
+            assertNull(service.startupReconciliation())
+        }
+        assertContentEquals(before, state.readBytes())
+        assertTrue(pendingLength > 0 && Files.size(pending) > pendingLength)
+        // Restore the valid unpublished file. Ordinary startup must remove it and attest again.
+        java.io.RandomAccessFile(pending.toFile(), "rw").use { it.setLength(pendingLength) }
+        service(store, adapters(engines)).use { service ->
+            service.initializeExistingStorage()
+            assertFalse(Files.exists(pending))
+            assertEquals(1, service.startupReconciliation()!!.publishedAcceptances)
+            assertNotNull(service.getAttempt(job.id, attempt.runId).acceptedRevision)
+        }
+        service(store, adapters(engines)).use { service ->
+            service.initializeExistingStorage()
+            assertEquals(0, service.startupReconciliation()!!.publishedAcceptances)
+        }
+        assertEquals(0, engines.calls.get())
+    }
+
+    @Test
     fun `an uncertain startup acceptance write fails initialization and is reconciled on restart`() = withRoot { root ->
         val store = JobStore(root)
         val job = store.createFromUpload("pending.elf", elfFixture())

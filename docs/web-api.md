@@ -535,7 +535,9 @@ succeeds, exhausting the remaining read, retention or evidence-entry allowance b
 acceptance write defers that candidate and all remaining publications. The library opens
 with their current dispositions. Earlier durable acceptances remain recorded. A later
 startup can retry eligible candidates within its budget. Mandatory recovery failures,
-cancellation and uncertain writes still fail startup.
+cancellation and uncertain writes still fail startup. If an acceptance write fails
+before rename and storage cannot confirm cleanup of the pending file, startup
+also fails so the next open can reconcile the job under the storage lock.
 Reconciliation never executes a binary, model or adapter body.
 
 ### Admission and overload
