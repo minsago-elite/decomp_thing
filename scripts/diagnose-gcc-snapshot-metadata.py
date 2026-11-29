@@ -754,6 +754,7 @@ def capture(output_relative: str, docker_host: str, environ: dict[str, str] | No
         process = _run_docker(argv, env, output, end)
         sanitized = process.pop("sanitizedOutput")
         if len(sanitized) > OUTPUT_CAP:
+            sanitized = b""
             process["complete"] = False
             raise Refusal("sanitized diagnostic output exceeded its byte cap")
         marker = re.findall(rb"(?m)(?:^|\s)DIAG_APT_EXIT=([0-9]{1,3})\s*$", sanitized)

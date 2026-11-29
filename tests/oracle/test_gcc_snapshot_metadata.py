@@ -371,6 +371,24 @@ class RecipeAndSanitizerTest(unittest.TestCase):
         finally:
             shutil.rmtree(scratch)
 
+    def test_sanitized_output_expansion_discards_log_before_sealing(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as scratch:
+            directory = Path(scratch)
+            docker = directory / "docker"
+            docker.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write(bytes([255]) * 18)\n")
+            docker.chmod(0o755)
+            relative = str((directory / "capture").relative_to(ROOT))
+            with patch.object(diagnostic, "OUTPUT_CAP", 32):
+                status, output = diagnostic.capture(relative, "unix:///run/docker.sock",
+                                                    environ={"PATH": scratch})
+            self.assertNotEqual(0, status)
+            receipt = json.loads((output / "receipt.json").read_bytes())
+            self.assertEqual("incomplete", receipt["status"])
+            self.assertIn("sanitized diagnostic output exceeded", receipt["error"])
+            self.assertEqual(b"", (output / "apt-diagnostic.log").read_bytes())
+            self.assertEqual({"sha256": diagnostic.sha256(b""), "sizeBytes": 0},
+                             receipt["evidenceFiles"]["apt-diagnostic.log"])
+
     def test_canned_buildkit_transcript_seals_sanitized_complete_diagnostic_receipt(self):
         scratch = Path(tempfile.mkdtemp(prefix="gcc-snapshot-canned-run-", dir=ROOT / "build"))
         try:
