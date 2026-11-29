@@ -528,7 +528,7 @@ it('shows a redacted output prefix without bytes and keeps it withheld in the JS
   item.originalStdoutPreview = withheld; item.rebuiltStdoutPreview = { ...withheld };
   vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValueOnce(response(historyFixture())).mockResolvedValueOnce(response(report)));
   const view = mount(); await discover(); await inspect();
-  expect(screen.getAllByText(/^Prefix withheld: these recorded bytes contain a credential or private host path\./)).toHaveLength(2);
+  expect(screen.getAllByText('Preview withheld by the server’s privacy policy.')).toHaveLength(2);
   for (const stream of ['Original standard output', 'Rebuilt standard output']) {
     expect(screen.queryByLabelText(`${stream}: Hexadecimal prefix`)).toBeNull();
     expect(screen.queryByLabelText(`${stream}: Escaped UTF-8 prefix`)).toBeNull();
