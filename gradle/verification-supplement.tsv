@@ -8,9 +8,10 @@
 # SHA-256. See docs/gradle-dependency-verification.md.
 #
 # Fields, separated by one tab: group:name:version, file, SHA-256, signer
-# fingerprint or "-" when the signing key isn't in the committed keyring,
-# evidence. All evidence was gathered on 2026-11-29.
-org.jetbrains.kotlinx:kotlinx-coroutines-bom:1.8.0	kotlinx-coroutines-bom-1.8.0.pom	1239e9dbe1397cd5971342956b2511bc3ace7b641842e4372a088dcfa8b9ad55	-	Evicted BOM POM read by the Kotlin plugin classpath; bytes identical from repo.maven.apache.org, the Google Maven Central mirror, plugins.gradle.org and Gradle's download; matches Maven Central .sha256 and .sha1; gpg-verified signature by Kotlin Libraries Release BC900CD2FC9A9D906ECBA48BE3822B59020A349D, whose key isn't in the committed keyring
+# fingerprint as Gradle trusts it (a signing subkey's fingerprint when the
+# signature uses one), or "-" when the signing key isn't in the committed
+# keyring, evidence. All evidence was gathered on 2026-11-29.
+org.jetbrains.kotlinx:kotlinx-coroutines-bom:1.8.0	kotlinx-coroutines-bom-1.8.0.pom	1239e9dbe1397cd5971342956b2511bc3ace7b641842e4372a088dcfa8b9ad55	E7DC75FC24FB3C8DFE8086AD3D5839A2262CBBFB	Evicted BOM POM read by the Kotlin plugin classpath; bytes identical from repo.maven.apache.org, the Google Maven Central mirror, plugins.gradle.org and Gradle's download; matches Maven Central .sha256 and .sha1; gpg-verified signature by the Kotlin Libraries Release signing subkey E7DC75FC24FB3C8DFE8086AD3D5839A2262CBBFB of primary key BC900CD2FC9A9D906ECBA48BE3822B59020A349D
 com.fasterxml.jackson:jackson-base:2.21.5	jackson-base-2.21.5.pom	4f4e2bea00ffe575f5ec054c07a4fbc34c1955d8635c01a3e88013bf2c71deff	28118C070CB22A0175A2E8D43D12CA2AC19F3181	Read on a clean Gradle home but not recorded by the generator; bytes identical from repo.maven.apache.org, the Google Maven Central mirror and Gradle's download; matches Maven Central .sha256 and .sha1; gpg-verified signature by the trusted key
 org.junit:junit-bom:5.8.0-M1	junit-bom-5.8.0-M1.module	be051471303a503f4c22467075b2749041377ddd6d5a8cb0739ded67d916d82d	FF6E2C001948C5F2F38B0CC385911F425EC61B51	Read on a clean Gradle home but not recorded by the generator; bytes identical from repo.maven.apache.org, the Google Maven Central mirror and Gradle's download; matches Maven Central .sha256 and .sha1; gpg-verified signature by the trusted key
 org.junit:junit-bom:5.10.1	junit-bom-5.10.1.pom	21c4b0286f4b20069577ff4b20978a85c100ac8a46b6f1c8672fbaab337bc3f2	FF6E2C001948C5F2F38B0CC385911F425EC61B51	Read on a clean Gradle home but not recorded by the generator; bytes identical from repo.maven.apache.org, the Google Maven Central mirror and Gradle's download; matches Maven Central .sha256 and .sha1; gpg-verified signature by the trusted key

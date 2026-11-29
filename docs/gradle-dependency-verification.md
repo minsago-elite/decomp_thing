@@ -18,8 +18,13 @@ dependencies. Their own SHA-256 pins in `ghidra-bridge/build.gradle.kts` and
 - **SHA-256 for every artifact.** Each artifact entry has exactly one SHA-256
   checksum, including signed ones. Gradle checks a declared checksum even when the
   artifact's signature is valid. The check rejects `<also-trust>`, which would admit
-  an alternate checksum, and any element other than `<sha256>` and `<pgp>` in an
-  artifact entry.
+  an alternate checksum. Gradle parses the file without namespace processing, so
+  the check validates the whole document the same way, against an allowlist of
+  elements, attributes and their order. It rejects any prefixed or
+  differently namespaced element, an unexpected root namespace, a repeated
+  `<configuration>` or `<components>` section, an unknown element or attribute
+  anywhere, stray text, comments and document type declarations. That way no
+  component can hide from the check while Gradle still reads it.
 - **Independently verified supplements.** On a clean Gradle home, Gradle reads
   some BOM, parent POM and `.module` files that its metadata generator records
   only in some runs. Most belong to versions that conflict resolution evicts
@@ -36,9 +41,9 @@ dependencies. Their own SHA-256 pins in `ghidra-bridge/build.gradle.kts` and
   - they matched Maven Central's published `.sha256` and `.sha1`;
   - gpg verified the detached signature against the signer's key.
 
-  The Jackson and JUnit files get exact-file trust for their signers, which are
-  already in the committed keyring. The Kotlin BOM's signing key isn't in the
-  keyring, so that file stays checksum-only.
+  Each file also gets exact-file trust for its signer. The Jackson and JUnit
+  keys, and the Kotlin Libraries Release signing subkey, are in the committed
+  keyring.
 - **Signatures where a key is available.** `verify-signatures` is on. When an
   artifact's signing key is in
   [`gradle/verification-keyring.keys`](../gradle/verification-keyring.keys), Gradle
@@ -49,7 +54,10 @@ dependencies. Their own SHA-256 pins in `ghidra-bridge/build.gradle.kts` and
   version, classifier or metadata file would pass on its signature alone.
   `scripts/gradle-verification-metadata.py finalize` rewrites every trusted key as
   exact group, name, version and file entries for pinned files that have a
-  detached signature. [`gradle/verification-signatures.tsv`](../gradle/verification-signatures.tsv)
+  detached signature. It also turns each artifact-level `<pgp>` entry that Gradle
+  writes, such as those for `airbase-112.pom` and `apache-35.pom`, into an
+  exact-file trusted-key rule, and committed metadata may not keep one. `finalize`
+  fails rather than drop a signature that the committed list already requires. [`gradle/verification-signatures.tsv`](../gradle/verification-signatures.tsv)
   pins the SHA-256 of each of those `.asc` files, so a repository can't drop or
   replace a signature that a rule relies on. The file has no `<trust>` entries and
   no wildcard or regular-expression trust.
@@ -128,8 +136,9 @@ fails on any of these:
    checksums. Signature metadata isn't compared, because which keys can be fetched
    varies between runs. The check reports each missing, extra or changed pin.
 3. **Settings and trust rules.** `verify-metadata` and `verify-signatures` must be
-   on, key servers off and the keyring armored. The metadata must have no `<trust>`
-   or `<also-trust>` entries. Every trusted-key rule must name exactly a group,
+   on, key servers off and the keyring armored. The whole document must pass the
+   allowlist above, so it has no `<trust>`, `<also-trust>` or artifact-level
+   `<pgp>` entries. Every trusted-key rule must name exactly a group,
    name, version and file that the metadata pins by SHA-256. Every trusted key must
    be in the committed keyring, and `gradle/verification-signatures.tsv` must list
    exactly the trusted files.
@@ -218,7 +227,7 @@ its own Gradle home there:
 |---|---|
 | Strict `help` in an empty Gradle home, before any supplement | Failed on `kotlinx-coroutines-bom-1.8.0.pom` |
 | Lenient `help resolveAllConfigurations` in an empty Gradle home, with only the Kotlin BOM supplemented | Listed 7 more unpinned files, now the other supplement entries |
-| `update` from an empty Gradle home, ending with `check` in another empty home | Passed: 210 pinned artifacts, 8 of them supplemental, and 177 exact trusted-key rules, each with a pinned signature |
+| `update` from an empty Gradle home, ending with `check` in another empty home | Passed: 210 pinned artifacts, 8 of them supplemental, and 209 exact trusted-key rules, each with a pinned signature. The two artifact-level `<pgp>` entries became exact-file rules. |
 | A wrong SHA-256 for a signed jar, an unsigned-key jar or the Kotlin plugin jar | Each failed with `Dependency verification failed` |
 | Upgrading `commons-compress` to the signed but unpinned 1.27.1 | Failed |
 | Adding the signed but unpinned `commons-compress-1.28.0-sources.jar` at a pinned coordinate | Failed with these exact-file rules; passed with the earlier coordinate-only rules |
@@ -228,6 +237,10 @@ its own Gradle home there:
 | Repository with an unpinned version directory, or a planted `modules-2/metadata-2.107` index | `validate-repository` failed. Gradle ignored both. |
 | `archival-gradle-install.sh` with the verified repository and a fresh Gradle home | `installDist` passed. The writable cache gained only Gradle's own copies of the two files whose `.module` URL differs from their name. |
 | `check --offline` from the validated repository in an empty Gradle home, the CI cache-hit path | Passed |
-| The CI cache-miss sequence, each step with its own empty Gradle home: online `check`, then `build-repository`, `validate-repository` and the image's `archival-gradle-install.sh`, Ghidra download included, then the offline cache-hit `check` | All passed: 210 pinned artifacts and 177 pinned signatures, manifest `97d5e32f…` |
+| The CI cache-miss sequence, each step with its own empty Gradle home: online `check`, then `build-repository`, `validate-repository` and the image's `archival-gradle-install.sh`, Ghidra download included, then the offline cache-hit `check` | All passed: 210 pinned artifacts and 209 pinned signatures, `airbase-112.pom.asc` and `apache-35.pom.asc` included, manifest `e809b5a2…` |
 | `<also-trust>` or an extra `<sha512>` in an artifact entry | `check` failed |
+| An alternate checksum in a prefixed component, a component in another namespace or a second `<components>` section; a second `<configuration>`; a prefixed root; an unknown attribute; a comment; stray text | `check` failed on each |
+| An artifact-level `<pgp>` entry in Gradle's output | `finalize` made it an exact-file rule with a pinned signature. A repository without that `.asc` failed `validate-repository`, and a committed file that kept the `<pgp>` failed `check`. |
+| `finalize` when the cache lacks a signature the committed list requires | Failed instead of dropping it |
+| Strict `test --tests decompengine.builtin.BuiltinJournalTest` from an empty Gradle home | Passed: 11 tests, no skips |
 | A dropped or substituted `.asc`, or an extra one, in a repository whose own manifest was rewritten to match | `validate-repository` failed |

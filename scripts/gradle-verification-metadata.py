@@ -37,6 +37,7 @@ import json
 import re
 import sys
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 from pathlib import Path
 from xml.sax.saxutils import quoteattr
 
@@ -61,7 +62,106 @@ def local(tag):
     return tag.removeprefix("{" + NS + "}")
 
 
-def parse(path):
+XSI = "http://www.w3.org/2001/XMLSchema-instance"
+ROOT_ATTRIBUTES = {"xmlns": NS, "xmlns:xsi": XSI,
+                   "xsi:schemaLocation": f"{NS} {NS}/dependency-verification-1.3.xsd"}
+RULE = ("group", "name", "version", "file", "regex")
+# Every element Gradle reads, as (allowed attributes, required attributes,
+# allowed children in order, children that may appear more than once, holds text).
+SCHEMA = {
+    "verification-metadata": (set(ROOT_ATTRIBUTES), {"xmlns"}, ["configuration", "components"], set(), False),
+    "configuration": (set(), set(), ["verify-metadata", "verify-signatures", "keyring-format", "key-servers",
+                                     "ignored-keys", "trusted-keys"], set(), False),
+    "verify-metadata": (set(), set(), [], set(), True),
+    "verify-signatures": (set(), set(), [], set(), True),
+    "keyring-format": (set(), set(), [], set(), True),
+    "key-servers": ({"enabled"}, {"enabled"}, [], set(), False),
+    "ignored-keys": (set(), set(), ["ignored-key"], {"ignored-key"}, False),
+    "ignored-key": ({"id", "reason"}, {"id"}, [], set(), False),
+    "trusted-keys": (set(), set(), ["trusted-key"], {"trusted-key"}, False),
+    "trusted-key": ({"id", *RULE}, {"id"}, ["trusting"], {"trusting"}, False),
+    "trusting": (set(RULE), set(), [], set(), False),
+    "components": (set(), set(), ["component"], {"component"}, False),
+    "component": ({"group", "name", "version"}, {"group", "name", "version"}, ["artifact"], {"artifact"}, False),
+    "artifact": ({"name"}, {"name"}, ["pgp", "sha256"], {"pgp"}, False),
+    "sha256": ({"value", "origin", "reason"}, {"value"}, [], set(), False),
+    "pgp": ({"value"}, {"value"}, [], set(), False),
+}
+
+
+def structure(path, generated):
+    """Check the complete document as Gradle reads it, with namespaces ignored.
+
+    Gradle parses this file without namespace processing, so a prefixed or
+    differently namespaced element is just another element name to it. Every
+    element, attribute and text node must match SCHEMA, the root must declare
+    only the expected namespaces, and sections may not repeat. Committed
+    metadata may not keep artifact-level <pgp> entries or regular-expression
+    trust; only Gradle's generated input may.
+    """
+    data = Path(path).read_bytes()
+    parser = expat.ParserCreate()
+    stack = []
+
+    def refuse(message):
+        fail(f"{path}:{parser.CurrentLineNumber}: {message}")
+
+    def start(name, attributes):
+        if name not in SCHEMA or (not generated and name == "pgp"):
+            refuse(f"unsupported element <{name}>")
+        allowed, required, _, _, _ = SCHEMA[name]
+        if not generated:
+            allowed = allowed - {"regex"}
+        if set(attributes) - allowed or required - set(attributes):
+            refuse(f"<{name}> has unsupported or missing attributes {sorted(attributes)}")
+        if stack:
+            parent, seen, _ = stack[-1]
+            order = SCHEMA[parent][2]
+            if name not in order:
+                refuse(f"<{name}> isn't allowed in <{parent}>")
+            if seen and order.index(name) < order.index(seen[-1]):
+                refuse(f"<{name}> is out of order in <{parent}>")
+            if name in seen and name not in SCHEMA[parent][3]:
+                refuse(f"<{name}> appears more than once in <{parent}>")
+            seen.append(name)
+        elif name != "verification-metadata":
+            refuse(f"unexpected root <{name}>")
+        else:
+            for attribute, value in attributes.items():
+                if ROOT_ATTRIBUTES[attribute] != value:
+                    refuse(f"unexpected root {attribute}")
+        stack.append((name, [], []))
+
+    def end(name):
+        element, seen, text = stack.pop()
+        if element == "verification-metadata" and seen != ["configuration", "components"]:
+            refuse("the document needs exactly one <configuration> and one <components>")
+        if "".join(text).strip() and not SCHEMA[element][4]:
+            refuse(f"<{element}> may not contain text")
+
+    def characters(text):
+        if stack:
+            stack[-1][2].append(text)
+        elif text.strip():
+            refuse("text outside the document element")
+
+    def forbidden(kind):
+        return lambda *_: refuse(f"{kind} isn't allowed")
+
+    parser.StartElementHandler, parser.EndElementHandler = start, end
+    parser.CharacterDataHandler = characters
+    parser.CommentHandler = forbidden("a comment")
+    parser.ProcessingInstructionHandler = forbidden("a processing instruction")
+    parser.StartDoctypeDeclHandler = forbidden("a document type declaration")
+    parser.EntityDeclHandler = forbidden("an entity declaration")
+    try:
+        parser.Parse(data, True)
+    except expat.ExpatError as error:
+        fail(f"{path}: {error}")
+
+
+def parse(path, generated=False):
+    structure(path, generated)
     try:
         return ET.parse(path).getroot()
     except ET.ParseError as error:
@@ -190,7 +290,8 @@ def matches(rule, coordinate, file):
 
 
 def finalize(metadata, supplement_path, files, signatures_path):
-    root = parse(metadata)
+    root = parse(metadata, generated=True)
+    prior = signatures(signatures_path) if Path(signatures_path).is_file() else {}
     extra = supplement(supplement_path)
     configuration = []
     for tag in ("verify-metadata", "verify-signatures", "keyring-format", "key-servers"):
@@ -207,11 +308,15 @@ def finalize(metadata, supplement_path, files, signatures_path):
         fail(f"{metadata}: trusted-artifacts are not allowed")
     ignored = [dict(k.attrib) for k in root.iterfind("v:configuration/v:ignored-keys/v:ignored-key", Q)]
     components = {}
+    artifact_keys = []
     for component in root.iterfind("v:components/v:component", Q):
         coordinate = tuple(component.attrib[k] for k in ("group", "name", "version"))
         for artifact in component.iterfind("v:artifact", Q):
-            components.setdefault(coordinate, {})[artifact.attrib["name"]] = [
-                (local(c.tag), dict(c.attrib)) for c in artifact]
+            checks = [(local(c.tag), dict(c.attrib)) for c in artifact]
+            # Artifact-level <pgp> entries become exact-file trusted-key rules
+            # below, so their signatures are pinned like every other one.
+            artifact_keys += [(a["value"], (*coordinate, artifact.attrib["name"])) for t, a in checks if t == "pgp"]
+            components.setdefault(coordinate, {})[artifact.attrib["name"]] = [c for c in checks if c[0] == "sha256"]
     pins(root, metadata)
     for (group, name, version, file), (value, _, evidence) in extra.items():
         existing = components.get((group, name, version), {}).get(file)
@@ -237,6 +342,10 @@ def finalize(metadata, supplement_path, files, signatures_path):
             if not matched:
                 fail(f"trusted key {fingerprint} matches no pinned file: {rule}")
             trust.setdefault(fingerprint, set()).update(matched)
+    for fingerprint, key in artifact_keys:
+        if not FINGERPRINT.fullmatch(fingerprint):
+            fail(f"{':'.join(key)}: artifact-level key is not a full fingerprint: {fingerprint}")
+        trust.setdefault(fingerprint, set()).add(key)
     ignored_ids = {k.get("id", "") for k in ignored}
     for key, (_, signer, _) in extra.items():
         if signer is not None:
@@ -266,6 +375,12 @@ def finalize(metadata, supplement_path, files, signatures_path):
     for key, (_, signer, _) in extra.items():
         if signer is not None and key not in signed:
             fail(f"{':'.join(key)}: no signature for supplement signer {signer} in {files}")
+    # Never drop a committed signature requirement silently, for example when a
+    # key server or the cache didn't supply something this run.
+    lost = sorted(k for k in prior if k in pinned and k not in signed)
+    if lost:
+        fail(f"{len(lost)} committed signature requirement(s) would be dropped, for example {lost[:3]}; "
+             f"restore the key or signature, or remove the entry from {signatures_path} deliberately")
     Path(metadata).write_text(render(configuration, ignored, trust, components), encoding="utf-8")
     Path(signatures_path).write_text(SIGNATURES_HEADER + "".join(
         f"{g}:{n}:{v}\t{f}\t{d}\n" for (g, n, v, f), d in sorted(signed.items())), encoding="utf-8")
@@ -318,7 +433,7 @@ def validate(root, path, keyring, signatures_path):
 
 def check(committed_path, regenerated_path, supplement_path, signatures_path, keyring):
     committed, rules = validate(parse(committed_path), committed_path, keyring, signatures_path)
-    regenerated = pins(parse(regenerated_path), regenerated_path)
+    regenerated = pins(parse(regenerated_path, generated=True), regenerated_path)
     extra = supplement(supplement_path)
     conflicts = sorted(k for k in set(extra) & set(regenerated) if regenerated[k] != extra[k][0])
     if conflicts:

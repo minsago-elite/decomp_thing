@@ -143,6 +143,71 @@ class Tool(unittest.TestCase):
             "<trusted-keys>", '<trusted-artifacts><trust group="org.other"/></trusted-artifacts><trusted-keys>'))
         self.assertNotEqual(0, self.run_tool("check", trust, regenerated, self.supplement, self.signatures, self.keyring).returncode)
 
+    def test_artifact_level_pgp_becomes_exact_trust_with_a_pinned_signature(self):
+        tool_signature = b"tool pom signature"
+        generated = COMPONENTS.replace(f'<sha256 value="{sha(POM)}"/>',
+                                       f'<pgp value="{KEY}"/><sha256 value="{sha(POM)}"/>')
+        path = self.write("pgp.xml", metadata("", generated))
+        files = self.cache([("org.other", "tool", "2.0", "tool-2.0.pom.asc", tool_signature)])
+        result = self.run_tool("finalize", path, self.supplement, files, self.signatures)
+        self.assertEqual(0, result.returncode, result.stderr)
+        text = path.read_text()
+        self.assertNotIn("<pgp", text)
+        self.assertIn(f'<trusted-key id="{KEY}" group="org.other" name="tool" version="2.0" file="tool-2.0.pom"/>', text)
+        self.assertIn(f"org.other:tool:2.0\ttool-2.0.pom\t{sha(tool_signature)}", self.signatures.read_text())
+        repository = self.root / "pgp-repository"
+        self.assertEqual(0, self.run_tool("build-repository", path, self.signatures, files, repository).returncode)
+        self.assertEqual(0, self.run_tool("validate-repository", path, self.signatures, repository).returncode)
+        dropped = self.tampered(path, repository, lambda r: (r / "org/other/tool/2.0/tool-2.0.pom.asc").unlink())
+        self.assertNotEqual(0, dropped.returncode)
+        # A committed file may not keep the artifact-level entry.
+        regenerated = self.write("regenerated.xml", metadata("", COMPONENTS))
+        leftover = self.write("leftover.xml", text.replace(f'<sha256 value="{sha(POM)}"', f'<pgp value="{KEY}"/><sha256 value="{sha(POM)}"', 1))
+        result = self.run_tool("check", leftover, regenerated, self.supplement, self.signatures, self.keyring)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("unsupported element <pgp>", result.stderr)
+
+    def test_finalize_keeps_committed_signature_requirements(self):
+        self.finalized()
+        files = self.cache()
+        for path in files.rglob("lib-0.9.pom.asc"):
+            path.unlink()
+        path = self.write("again.xml", metadata(
+            f'<trusted-key id="{KEY}" group="^org[.]example($|([.].*))" regex="true"/>', COMPONENTS))
+        result = self.run_tool("finalize", path, self.supplement, files, self.signatures)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("would be dropped", result.stderr)
+
+    def test_check_validates_the_whole_document_as_gradle_reads_it(self):
+        committed = self.finalized()
+        regenerated = self.write("regenerated.xml", metadata("", COMPONENTS))
+        tool = (self.supplement, self.signatures, self.keyring)
+        text = committed.read_text()
+        alternate = '<artifact name="tool-2.0.pom"><sha256 value="' + "0" * 64 + '"/></artifact>'
+        variants = {
+            "prefixed component": text.replace("</components>", (
+                f'<x:component xmlns:x="{NS}" group="org.other" name="tool" version="2.0">{alternate}'
+                "</x:component></components>")),
+            "other namespace": text.replace("</components>", (
+                f'<component xmlns="urn:example:other" group="org.other" name="tool" version="2.0">{alternate}'
+                "</component></components>")),
+            "duplicate components": text.replace("</components>", (
+                f'</components><components><component group="org.other" name="tool" version="2.0">{alternate}'
+                "</component></components>")),
+            "duplicate configuration": text.replace("<components>", (
+                "<configuration><verify-metadata>false</verify-metadata></configuration><components>"), 1),
+            "prefixed root": text.replace("<verification-metadata", '<v:verification-metadata xmlns:v="' + NS + '"', 1)
+                                 .replace("</verification-metadata>", "</v:verification-metadata>"),
+            "unknown attribute": text.replace('<component group="org.other"', '<component extra="x" group="org.other"', 1),
+            "comment": text.replace("<components>", "<components><!-- note -->", 1),
+            "text": text.replace("<components>", "<components>stray", 1),
+        }
+        for label, variant in variants.items():
+            path = self.write(f"{label.replace(' ', '-')}.xml", variant)
+            result = self.run_tool("check", path, regenerated, *tool)
+            self.assertNotEqual(0, result.returncode, label)
+        self.assertEqual(0, self.run_tool("check", committed, regenerated, *tool).returncode)
+
     def cache(self, extra=()):
         files = self.root / "files-2.1"
         entries = [("org.example", "lib", "1.0", "lib-1.0.module", MODULE),
