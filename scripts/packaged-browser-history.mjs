@@ -120,7 +120,10 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
     'accepted attempt evidence with its source link');
   const evidenceFacts = await evaluate(tab, facts('dl.job-facts dt'));
   assert.equal(evidenceFacts['Attempt identity'], runId);
-  assert.equal(evidenceFacts.Acceptance, 'accepted');
+  // The attempt's own acceptance stays a named fact: readable copy beside its exact recorded protocol value (#502).
+  assert.equal(evidenceFacts['Recorded acceptance'], 'Accepted (accepted)');
+  assert.equal(await evaluate(tab, `[...document.querySelectorAll('dl.job-facts dt')].find(dt => dt.textContent.trim() === 'Recorded acceptance')
+    ?.nextElementSibling.querySelector('code')?.textContent ?? null`), 'accepted');
   assert.equal(evidenceFacts['Result revision'], revisionId);
   const beforeSources = tab.requests.length;
   await evaluate(tab, `(${revisionSourceLink}).click()`);
