@@ -267,6 +267,50 @@ class WebJobLifecycleTest {
         }
     }
 
+    @Test fun `a stalled artifact stream permits workflow publication and abort releases the job for deletion`() {
+        val adapter = object : DurableWebWorkflowAdapter {
+            override val workflow = WorkflowKind.RECONSTRUCT
+            override val limits = WorkflowExecutionLimits(60000u, 15000u, 1048576u, 16u)
+            override fun execute(context: DurableWebWorkflowContext) = DurableWebWorkflowOutcome.Completed()
+        }
+        Fixture(adapters = listOf(adapter)).start().use { f ->
+            val job = f.store.createFromUpload("inert.elf", elfFixture())
+            val run = f.finish(job.id, f.attempt(job.id))
+            val jobPath = "/jobs/${job.id}"
+            val reports = Files.createDirectories(f.root.resolve("${job.id}/reports/runs/${run.runId}"))
+            java.io.RandomAccessFile(reports.resolve("source-tree.zip").toFile(), "rw").use { it.setLength(48L * 1024 * 1024) }
+            val items = data(f.read("$jobPath/artifacts?runId=${run.runId}"), "artifacts").getValue("items").jsonArray
+            val href = items.single().jsonObject.getValue("contentHref").jsonPrimitive.content
+            val request = HttpRequest.newBuilder(URI(f.origin + href)).header("Cookie", f.cookie)
+                .header("Accept", "application/octet-stream").timeout(Duration.ofSeconds(10)).build()
+            fun protections() = data(f.read("$jobPath/deletion-preview"), "jobDeletionPreview")
+                .getValue("protections").jsonArray.map { it.jsonObject.getValue("code").jsonPrimitive.content }
+            val stream = f.client.send(request, HttpResponse.BodyHandlers.ofInputStream())
+            stream.body().use { body ->
+                assertEquals(200, stream.statusCode())
+                assertEquals(1024, body.readNBytes(1024).size)
+                assertContains(protections(), "DOWNLOAD_IN_PROGRESS")
+                val version = f.version(job.id)
+                val starter = Executors.newSingleThreadExecutor()
+                val admitted = try {
+                    starter.submit<DurableWebWorkflowAdmission> {
+                        f.service.startDurable(job.id, version, DurableWebWorkflowRequest(WorkflowKind.RECONSTRUCT))
+                    }.get(5, TimeUnit.SECONDS)
+                } finally { starter.shutdownNow() }
+                val next = assertIs<DurableWebWorkflowAdmission.Started>(admitted)
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (!f.service.getAttempt(job.id, next.runId).state.terminal && System.nanoTime() < deadline) Thread.sleep(10)
+                assertEquals(WorkflowRunState.COMPLETED, f.service.getAttempt(job.id, next.runId).state)
+                assertContains(protections(), "DOWNLOAD_IN_PROGRESS")
+            }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (protections().isNotEmpty() && System.nanoTime() < deadline) Thread.sleep(10)
+            assertTrue(protections().isEmpty())
+            data(f.delete(job.id, "delete_after_download_abort"), "operation", 202)
+            assertFalse(Files.exists(f.root.resolve(job.id)))
+        }
+    }
+
     @Test fun `physically held workflow worker protects deletion until it exits`() {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
