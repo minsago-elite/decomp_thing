@@ -166,7 +166,7 @@ class WebArtifactContainmentTest {
             assertFailsWith<ArtifactChangedException> {
                 store.artifactReceipt(job.id, "reports/source-tree/src/a.c", 1024) {
                     // Append only once the pinned descriptor is open, i.e. during the streamed read.
-                    if (!appended && openDescriptorsUnder(tree) > 0) {
+                    if (!appended && openDescriptorsUnder(tree.resolve("a.c")) > 0) {
                         appended = true
                         Files.writeString(tree.resolve("a.c"), "int b;\n", java.nio.file.StandardOpenOption.APPEND)
                     }
