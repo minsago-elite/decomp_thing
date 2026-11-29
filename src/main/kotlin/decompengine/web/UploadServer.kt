@@ -367,8 +367,10 @@ class UploadServer(
             }
         },
     )
-    private val requestDeadlines = ScheduledThreadPoolExecutor(1) { task ->
-        Thread(task, "decomp-web-deadline").apply { isDaemon = true }
+    private val requestInterrupts = deadlineDeliveries(limits.workerThreads + limits.responderThreads, "decomp-web-interrupt-")
+    private val requestDeadlines = object : ScheduledThreadPoolExecutor(1, Thread.ofPlatform().daemon().name("decomp-web-deadline").factory()) {
+        // All dispatches precede timer termination, including one racing shutdownNow().
+        override fun terminated() { requestInterrupts.shutdown() }
     }.apply { removeOnCancelPolicy = true }
     // Also the monitor stop waits on for request-drain changes; waiting releases it.
     private val lifecycleLock = Object()
@@ -473,7 +475,7 @@ class UploadServer(
         // Only accepted requests transfer from the interrupting header watchdog to the exchange deadline.
         // Both early refusals above retain the watchdog until the entire JDK connection task has unwound;
         // exchange.close() alone cannot abort a response close already blocked draining unread input.
-        if (!checkNotNull(currentHeaderDeadline.get()).enterHandler()) {
+        if (!checkNotNull(currentHeaderDeadline.get()).cancelIfLive()) {
             exchange.close()
             return
         }
@@ -482,7 +484,7 @@ class UploadServer(
         val worker = Thread.currentThread()
         // JDK socket-channel reads and writes (including close-time body draining) unblock on
         // interruption. The timer never performs I/O, and cancel() retires it before worker reuse.
-        val deadline = WebRequestDeadline(requestDeadlines, AutoCloseable {
+        val deadline = WebRequestDeadline(requestDeadlines, requestInterrupts, AutoCloseable {
             capacity.requestDeadlineClosures.incrementAndGet()
             worker.interrupt()
         }, if (upload) limits.uploadDeadlineMs else limits.requestDeadlineMs)
@@ -521,29 +523,18 @@ class UploadServer(
      * Interrupting a worker blocked in a socket-channel read closes that channel, so a client that never
      * finishes its header block releases the worker at [WebAdmissionLimits.headerDeadlineMs]. Header-limit
      * and overload refusals retain this protection through response cleanup, which may drain unread input.
-     * Only accepted requests enter HANDLER and use the per-exchange deadline instead. The same lock guards
-     * that transition, timeout delivery and task completion so an interrupt cannot reach a reused worker.
+     * Accepted requests retire the watchdog before installing their own deadline.
      */
-    private inner class HeaderDeadlineTask(private val task: Runnable) : Runnable, WebHandlerEntry {
-        private var state = HEADERS
-        override fun enterHandler(): Boolean = synchronized(this) {
-            if (state != HEADERS) return false
-            state = HANDLER
-            true
-        }
+    private inner class HeaderDeadlineTask(private val task: Runnable) : Runnable {
         override fun run() {
             val worker = Thread.currentThread()
-            val watchdog = try {
-                requestDeadlines.schedule({
-                    synchronized(this) {
-                        if (state == HEADERS) { state = TIMED_OUT; capacity.headerDeadlineClosures.incrementAndGet(); worker.interrupt() }
-                    }
-                }, limits.headerDeadlineMs, TimeUnit.MILLISECONDS)
-            } catch (_: java.util.concurrent.RejectedExecutionException) { null }
-            currentHeaderDeadline.set(this)
+            val watchdog = WebRequestDeadline(requestDeadlines, requestInterrupts, AutoCloseable {
+                capacity.headerDeadlineClosures.incrementAndGet()
+                worker.interrupt()
+            }, limits.headerDeadlineMs)
+            currentHeaderDeadline.set(watchdog)
             try { task.run() } finally {
-                synchronized(this) { state = DONE }
-                watchdog?.cancel(false)
+                watchdog.cancel()
                 currentHeaderDeadline.remove()
                 // A late watchdog interrupt belongs to this task only; never leak it to the next one.
                 Thread.interrupted()
@@ -654,6 +645,12 @@ class UploadServer(
             }
             // Interrupting the executor does not mean admitted handlers have finished their finally blocks.
             val drain = awaitRequestDrain { restoreInterrupt = true }
+            while (!requestInterrupts.isTerminated) {
+                val remaining = synchronized(lifecycleLock) { requestDrain.remainingRequestNanos() }
+                if (remaining <= 0) break
+                try { requestInterrupts.awaitTermination(remaining, TimeUnit.NANOSECONDS) }
+                catch (_: InterruptedException) { restoreInterrupt = true }
+            }
             requestDrainObserver()
             stopSequenceFinished.set(true)
             val release = releaseOwnership()
@@ -661,7 +658,10 @@ class UploadServer(
             // finalization: an audit request may be unwinding from its append, and an ordinary request that reached
             // its append after the request deadline still fails the stop.
             return when {
-                release == OwnershipRelease.RELEASED -> WebStopOutcome.STOPPED
+                release == OwnershipRelease.RELEASED -> {
+                    check(requestInterrupts.isTerminated) { "HTTP deadline delivery remains active after server stop" }
+                    WebStopOutcome.STOPPED
+                }
                 drain == WebRequestDrain.Outcome.AUDIT_PENDING && release == OwnershipRelease.REQUESTS_ACTIVE -> WebStopOutcome.AUDIT_PENDING
                 else -> throw IllegalStateException("HTTP requests remain active after server stop")
             }
@@ -1451,10 +1451,6 @@ class UploadServer(
         WebPublicIdentity.relativePath(rawSegments(exchange, decoded).drop(from))
 
     private companion object {
-        const val HEADERS = 0
-        const val HANDLER = 1
-        const val TIMED_OUT = 2
-        const val DONE = 3
         const val MAX_REPAIR_EVIDENCE_PRESENTATION_BYTES = 16L * 1024 * 1024
     }
 }
@@ -1462,8 +1458,7 @@ class UploadServer(
 private const val MAX_UPLOAD_BYTES = 32L * 1024 * 1024
 private const val OVERLOAD_RESPONDER_THREAD = "decomp-web-overload"
 
-private fun interface WebHandlerEntry { fun enterHandler(): Boolean }
-private val currentHeaderDeadline = ThreadLocal<WebHandlerEntry?>()
+private val currentHeaderDeadline = ThreadLocal<WebRequestDeadline>()
 
 private fun encodeJob(job: Job): String = Json.encodeToString(JsonElement.serializer(), legacyJobPresentation(job))
 

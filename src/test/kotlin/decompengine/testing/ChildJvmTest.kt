@@ -78,7 +78,12 @@ class ChildJvmTest {
         assertTrue(process.waitFor(30, TimeUnit.SECONDS), output)
         assertEquals(0, process.exitValue(), output)
         val argv = output.lines().dropLastWhile(String::isEmpty)
-        assertEquals(options, argv.take(options.size), "start script altered the JVM options: $argv")
+        val expected = listOf(
+            "-Djdk.httpserver.maxConnections=128",
+            "-Dsun.net.httpserver.maxReqTime=600",
+            "-Dsun.net.httpserver.maxRspTime=3600",
+        ) + options
+        assertEquals(expected, argv.take(expected.size), "start script altered the JVM options: $argv")
         assertEquals("launcher-argument", argv.last())
         assertFailsWith<IllegalArgumentException> { ChildJvm.launcherJavaOpts(listOf("-Dbad=a\nb")) }
     }
@@ -204,6 +209,11 @@ class ChildJvmTest {
             "oracle/fulltree/OracleNativeLibrariesTest.kt :: runJava :: prefix + listOf(Path.of(System.getProperty(\"java.home\"),\"bin\",\"java\").toString(),\"-XX:-UsePerfData\",\"-Duser.home=\$root\") + arguments" to (1 to PRIVATE_ROOT),
             "oracle/gcc/GccBundledGhidraDeploymentReferenceTest.kt :: runInstalledProbe :: command" to (1 to PRIVATE_ROOT),
             "oracle/gcc/GccInstalledCliInvocation.kt :: invokeInstalledGccCli :: selectedCommand" to (1 to START_SCRIPT),
+            // Runs the start script against a recording shell script in place of java: no JVM starts.
+            "oracle/gcc/GccBundledCliCommandTest.kt :: launch :: launcher.toString()" to (1 to NON_JDK),
+            // The start script itself adds -XX:-UsePerfData in an unreadable launch directory; that is under test.
+            "oracle/gcc/GccBundledCliCommandTest.kt :: `the installed GCC CLI admits an unreadable but searchable launch directory without a caller flag` :: listOf(launcher.toString(),\"gcc-engine-plan\") + args" to (1 to PRODUCTION),
+            "oracle/gcc/GccBundledCliCommandTest.kt :: `the installed GCC CLI admits a launch directory whose name ends in a newline` :: listOf(launcher.toString(),\"gcc-engine-plan\") + args" to (1 to START_SCRIPT),
             "oracle/machinecalls/IndependentMachineCallWorkerV1Test.kt :: `pinned bundled runtime initializes and decodes bytes in a fresh worker JVM` :: Path.of(System.getProperty(\"java.home\"),\"bin/java\").toString()" to (1 to PRIVATE_ROOT),
             "oracle/reference/ReferenceCorpusWorkerPinnedImageTest.kt :: `real worker reproduces every frozen metadata case in the pinned native image` :: command" to (1 to PRIVATE_ROOT),
             "project/GhidraReferencedBytesExporterTest.kt :: run :: arguments" to (1 to PRIVATE_ROOT),

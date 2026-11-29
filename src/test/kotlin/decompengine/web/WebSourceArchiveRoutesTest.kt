@@ -264,7 +264,7 @@ class WebSourceArchiveRoutesTest {
                         try {
                             for (method in listOf("GET", "HEAD", "POST")) {
                                 val exchange = request(method)
-                                val deadline = WebRequestDeadline(scheduler, AutoCloseable { exchange.close() }, 30_000)
+                                val deadline = WebRequestDeadline(scheduler, Runnable::run, AutoCloseable { exchange.close() }, 30_000)
                                 WebRequestDeadline.register(exchange, deadline)
                                 try {
                                     scheduler.expire.run()

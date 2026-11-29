@@ -256,6 +256,34 @@ class UploadServerShutdownTest {
         }
     }
 
+    @Test fun `stop reports outstanding deadline delivery and finishes after it drains`() {
+        val root = createTempDirectory("web-interrupt-drain-")
+        val server = UploadServer("127.0.0.1", 0, root, requestShutdownTimeoutMs = 100)
+        val timer = UploadServer::class.java.getDeclaredField("requestDeadlines").apply { isAccessible = true }
+            .get(server) as java.util.concurrent.ScheduledThreadPoolExecutor
+        val deliveries = UploadServer::class.java.getDeclaredField("requestInterrupts").apply { isAccessible = true }
+            .get(server) as java.util.concurrent.ExecutorService
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val deadline = WebRequestDeadline(timer, deliveries, AutoCloseable {
+            entered.countDown()
+            check(release.await(10, TimeUnit.SECONDS))
+        }, 0)
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val failure = assertFailsWith<IllegalStateException> { server.stop() }
+            assertEquals("HTTP deadline delivery remains active after server stop", failure.message)
+            assertTrue(deliveries.isShutdown)
+            assertFalse(deliveries.isTerminated)
+        } finally {
+            release.countDown()
+            deadline.cancel()
+            assertTrue(deliveries.awaitTermination(5, TimeUnit.SECONDS))
+            server.stop()
+            root.toFile().deleteRecursively()
+        }
+    }
+
     @Test fun `stop waits for an admitted handler and retains ownership until it leaves`() = checkDrain(false)
 
     @Test fun `interrupted stop still drains admitted handlers and restores the interrupt flag`() = checkDrain(true)
