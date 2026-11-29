@@ -527,6 +527,7 @@ class WorkflowAttemptStore private constructor(
         limits: WorkflowStartupRecoveryLimits = WorkflowStartupRecoveryLimits(),
         cancellation: () -> Boolean = { false },
         budget: WorkflowStartupRecoveryBudget = WorkflowStartupRecoveryBudget(limits, cancellation),
+        observeRecovered: (WorkflowJobSnapshot) -> Unit = {},
         beforeChanges: (() -> Unit) -> Unit = {},
     ) = lifetime.write {
         ensureOpen()
@@ -556,7 +557,9 @@ class WorkflowAttemptStore private constructor(
                             fail("CORRUPT_WORKFLOW_STATE", "The reserved pending state file is invalid; preserve storage for recovery.")
                         }
                         budget.checkpoint()
-                        val replacement = recoveredWorkflowSnapshot(inspected.snapshot, clock::instant, newId)?.let(::encodeSnapshot)
+                        val recovered = recoveredWorkflowSnapshot(inspected.snapshot, clock::instant, newId)
+                        observeRecovered(recovered ?: inspected.snapshot)
+                        val replacement = recovered?.let(::encodeSnapshot)
                         if (replacement == null && !hasPending) null else WorkflowStartupRecoveryMutation(
                             replacement?.size?.toLong() ?: 0L,
                         ) {
@@ -1066,7 +1069,7 @@ internal class WorkflowStartupRecoveryMutation(val retainedBytes: Long, val appl
 internal fun executeWorkflowStartupRecovery(
     rootEntries: Sequence<String>, budget: WorkflowStartupRecoveryBudget,
     prepare: (String) -> WorkflowStartupRecoveryMutation?, beforeChanges: () -> Unit,
-): List<String> {
+) {
     budget.checkpoint()
     val ids = ArrayList<String>()
     for (name in rootEntries) { budget.entry(); if (JOB_ID.matches(name)) { budget.job(); ids += name } }
@@ -1086,7 +1089,6 @@ internal fun executeWorkflowStartupRecovery(
         throw WorkflowStoreException((failure as? WorkflowStoreException)?.code ?: "STARTUP_RECOVERY_INCOMPLETE",
             "Startup recovery did not finish; changes may have begun. Preserve storage and reconcile before retrying.", true, failure)
     }
-    return ids.sorted()
 }
 
 internal fun recoveredWorkflowSnapshot(

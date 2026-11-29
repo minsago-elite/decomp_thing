@@ -9,6 +9,7 @@ import decompengine.jobs.WorkflowAttemptStore
 import decompengine.jobs.WorkflowCancellationReceipts
 import decompengine.jobs.WorkflowJobInspection
 import decompengine.jobs.WorkflowKind
+import decompengine.jobs.WorkflowRecoveryDisposition
 import decompengine.jobs.WorkflowRecoveryMode
 import decompengine.jobs.WorkflowRunState
 import decompengine.jobs.WorkflowStoreException
@@ -533,7 +534,18 @@ class WebJobService(
         val budget = decompengine.jobs.WorkflowStartupRecoveryBudget(startupRecoveryLimits) { stopping || cancellation() }
         var recoveryCompleted = false
         try {
-            val admittedIds = acquired.recoverForStartup(limits = startupRecoveryLimits, budget = budget) { check ->
+            val publishers = registrations.filterValues { it.adapter.publication != null }.keys
+            val pendingJobIds = mutableListOf<String>()
+            val counts = IntArray(WorkflowRecoveryDisposition.entries.size)
+            acquired.recoverForStartup(limits = startupRecoveryLimits, budget = budget, observeRecovered = { snapshot ->
+                if (publishers.isNotEmpty()) {
+                    snapshot.attempts.forEach { counts[it.recoveryDisposition.ordinal]++ }
+                    val latest = snapshot.latestRun
+                    if (latest != null && latest.publicationPending && (latest.workflow to latest.harnessCapabilityId) in publishers) {
+                        pendingJobIds += snapshot.jobId
+                    }
+                }
+            }) { check ->
                 check()
                 try {
                     store.prepareStorageDirectories()
@@ -551,7 +563,7 @@ class WebJobService(
                 }
             }
             attemptReadLifetime.write { attempts = acquired }
-            if (registrations.values.any { it.adapter.publication != null }) reconcileStartupPublications(acquired, admittedIds, budget)
+            if (publishers.isNotEmpty()) reconcileStartupPublications(acquired, pendingJobIds, counts, budget)
             budget.checkpoint()
             return acquired
         } catch (failure: Throwable) {
@@ -1392,13 +1404,12 @@ class WebJobService(
      * interrupted; a completed candidate whose trusted attestation verifies is published once; an
      * existing acceptance is never repeated. Nothing here executes a binary, model or adapter body.
      */
-    private fun reconcileStartupPublications(owner: WorkflowAttemptStore, admittedIds: List<String>,
+    private fun reconcileStartupPublications(owner: WorkflowAttemptStore, pendingJobIds: List<String>, counts: IntArray,
         budget: decompengine.jobs.WorkflowStartupRecoveryBudget,
     ) {
-        val counts = IntArray(decompengine.jobs.WorkflowRecoveryDisposition.entries.size)
         var published = 0
-        // Reuse the complete admitted inventory, not a second unaccounted root enumeration.
-        for (jobId in admittedIds) {
+        // The initial scan retained only IDs. Revalidate each selected job under the same budget.
+        for (jobId in pendingJobIds) {
             budget.checkpoint()
             var jobBytes: ByteArray? = null
             val snapshot = (owner.inspectForListing(
@@ -1407,7 +1418,6 @@ class WebJobService(
                     if (relative.endsWith("/job.json")) jobBytes = it
                 } },
             ) { it } as? WorkflowJobInspection.Available)?.snapshot ?: continue
-            snapshot.attempts.forEach { counts[it.recoveryDisposition.ordinal]++ }
             val latest = snapshot.latestRun?.takeIf { it.publicationPending } ?: continue
             val registration = registrations[latest.workflow to latest.harnessCapabilityId] ?: continue
             val publication = registration.adapter.publication ?: continue
@@ -1423,12 +1433,12 @@ class WebJobService(
             budget.checkpoint()
             if (recorded != null) {
                 published++
-                counts[decompengine.jobs.WorkflowRecoveryDisposition.COMPLETED_UNPUBLISHED.ordinal]--
-                counts[decompengine.jobs.WorkflowRecoveryDisposition.ACCEPTED.ordinal]++
+                counts[WorkflowRecoveryDisposition.COMPLETED_UNPUBLISHED.ordinal]--
+                counts[WorkflowRecoveryDisposition.ACCEPTED.ordinal]++
             }
         }
         startupReconciliation = WebStartupReconciliation(
-            decompengine.jobs.WorkflowRecoveryDisposition.entries.associateWith { counts[it.ordinal] }, published)
+            WorkflowRecoveryDisposition.entries.associateWith { counts[it.ordinal] }, published)
     }
 
     @Volatile private var startupReconciliation: WebStartupReconciliation? = null

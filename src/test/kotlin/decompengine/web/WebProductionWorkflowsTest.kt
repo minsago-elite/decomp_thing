@@ -924,6 +924,48 @@ class WebProductionWorkflowsTest {
     }
 
     @Test
+    fun `startup charges unrelated records once and rereads only a pending publisher's job`() = withRoot { root ->
+        val store = JobStore(root)
+        val other = store.createFromUpload("reconstruction.elf", elfFixture())
+        val engines = FakeEngines()
+        service(store, adapters(engines)).use { service ->
+            service.initializeExistingStorage()
+            val run = service.requestDurableStart(other.id, version(service, other.id),
+                NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, WebWorkflowDefaults.RECONSTRUCT_EVIDENCE,
+                    harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY), "unpublished_reconstruction").attempt
+            assertTrue(run.publicationPending) // Reconstruction records a candidate but has no publisher.
+        }
+        fun metadata(job: Job) = Files.size(root.resolve("${job.id}/job.json")) +
+            Files.size(root.resolve("${job.id}/workflow-state.json"))
+        val otherBytes = metadata(other)
+        val calls = engines.calls.get()
+        service(store, adapters(engines)).use { service ->
+            // The first pass consumes the entire read budget. No repair awaits publication.
+            service.initializeExistingStorage(WorkflowStartupRecoveryLimits(maximumReadBytes = otherBytes)) { false }
+            val result = assertNotNull(service.startupReconciliation())
+            assertEquals(0, result.publishedAcceptances)
+            assertEquals(1, result.dispositions[WorkflowRecoveryDisposition.COMPLETED_UNPUBLISHED])
+        }
+
+        val pending = store.createFromUpload("repair.elf", elfFixture())
+        val attempt = completedRepairFixture(store, pending)
+        var evidenceBytes = 0L
+        val reference = assertNotNull(verifyRepairAcceptance(DurableWebWorkflowPublicationContext(pending, attempt,
+            store.runReportsDirectory(pending.id, attempt.runId), reserveCapture = { evidenceBytes += it })))
+        // Initial scan of both jobs, then verification and both commit checks for the pending job alone.
+        val allowance = otherBytes + 4 * metadata(pending) + evidenceBytes
+        service(store, adapters(engines)).use { service ->
+            service.initializeExistingStorage(WorkflowStartupRecoveryLimits(maximumReadBytes = allowance)) { false }
+            val result = assertNotNull(service.startupReconciliation())
+            assertEquals(1, result.publishedAcceptances)
+            assertEquals(1, result.dispositions[WorkflowRecoveryDisposition.COMPLETED_UNPUBLISHED])
+            assertEquals(1, result.dispositions[WorkflowRecoveryDisposition.ACCEPTED])
+            assertEquals(reference, service.getAttempt(pending.id, attempt.runId).acceptedRevision)
+        }
+        assertEquals(calls, engines.calls.get())
+    }
+
+    @Test
     fun `startup graph captures share the recovery budget and preserve partial publication uncertainty`() = withRoot { root ->
         val store = JobStore(root)
         val jobs = List(2) { store.createFromUpload("pending.elf", elfFixture()) }.sortedBy { it.id }

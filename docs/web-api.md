@@ -526,10 +526,11 @@ attempts become `interrupted` with no `startedAt`: they never executed. Active
 attempts become `interrupted` with their `startedAt` and partial evidence. Neither
 is resumed or re-executed. Completed production repair candidates remain
 unpublished until qualified attestation exists; existing acceptances are never
-repeated or replaced. Registered trusted publication adapters (currently inert
-test controls) share the recovery operation's admitted inventory, aggregate read
-and retention allowances, and cancellation checkpoints, including final mutation
-rechecks. A limit or cancellation after recovery changes began retains outcome
+repeated or replaced. The initial recovery scan counts the resulting dispositions and
+retains job IDs whose latest candidate awaits a registered publisher. Startup
+rereads those jobs for attestation and checks the persisted candidate again at
+commit. These reads share the recovery operation's aggregate read and retention
+allowances and cancellation checkpoints. A limit or cancellation after recovery changes began retains outcome
 uncertainty; an earlier durable acceptance is not rolled back or repeated.
 Reconciliation never executes a binary, model or adapter body.
 
