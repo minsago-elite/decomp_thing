@@ -362,6 +362,16 @@ class WebValidationReceiptHttpTest {
                     headers.forEach { (key, value) -> request.header(key, value) }
                     return http.send(request.GET().build(), HttpResponse.BodyHandlers.ofByteArray())
                 }
+                // Occupy all four shared artifact read slots before issuing the real legacy request.
+                fun withOccupiedSlots(slots: Int, check: () -> Unit) {
+                    if (slots == 0) check()
+                    else server.artifactDownloads.admit("fixture-$slots") { withOccupiedSlots(slots - 1, check) }
+                }
+                withOccupiedSlots(4) {
+                    val refused = get(primary)
+                    assertEquals(429, refused.statusCode())
+                    assertContains(refused.text(), "DOWNLOAD_LIMIT")
+                }
                 for (path in staged + listOf(orphan, foreign, rootCopy)) {
                     val response = get(path)
                     assertEquals(404, response.statusCode(), path.toString())
@@ -386,6 +396,35 @@ class WebValidationReceiptHttpTest {
                 assertEquals(409, get(primary).statusCode())
             }
         } finally { server.stop() }
+    }
+
+    @Test fun `cancellation while graph or primary descriptors are open unwinds the legacy read`() {
+        val run = complete()
+        val project = root.resolve(job).resolve("reports/runs/${run.runId}/source-tree")
+        val alias = project.resolve("reports/iteration_1.validation.json")
+        Files.write(alias, stored)
+        val primary = publishBaseline(project, alias)
+        val relative = root.resolve(job).relativize(primary).toString()
+        val sourcePath = project.relativize(primary).toString()
+        fun isOpen(path: Path) = Files.newDirectoryStream(Path.of("/proc/self/fd")).use { descriptors ->
+            descriptors.any { runCatching { Files.readSymbolicLink(it) }.getOrNull() == path.toAbsolutePath() }
+        }
+        WebJobService(jobs, JobAnalyzer { _, _ -> error("unexpected analysis") },
+            JobReconstructor { _, _ -> error("unexpected reconstruction") }).use { service ->
+            service.initializeExistingStorage()
+            for (target in listOf(project.resolve("reports/repair-revisions/graph.json"), primary)) {
+                var cancelled = false
+                assertFailsWith<java.util.concurrent.CancellationException> {
+                    service.readPublishedValidationPrimary(job, relative, sourcePath) {
+                        if (isOpen(target)) cancelled = true
+                        if (cancelled) throw java.util.concurrent.CancellationException()
+                    }
+                }
+                assertTrue(cancelled)
+                assertFalse(isOpen(target))
+            }
+            assertContentEquals(stored, service.readPublishedValidationPrimary(job, relative, sourcePath) {})
+        }
     }
 
     @Test fun `foreign jobs runs and revisions and unbound legacy repairs cannot resolve the receipt`() {

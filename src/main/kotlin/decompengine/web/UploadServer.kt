@@ -332,12 +332,13 @@ class UploadServer(
         jobs::gitSourceSnapshot, gitImportRoot)
     // Deletion and maintenance retain jobs whose Git work is in progress, uncommitted or unpushed (#509).
     private val gitRetention = jobs.registerRetentionHold(WebGitRetentionHold(gitRepositories))
+    internal val artifactDownloads = WebArtifactDownloads()
     private val api = spaAssets?.let { WebApiController(access, it, jobs, jobMutations, streamResources,
         harnessReadiness = harnessReadiness, agentPreflight = agentPreflight, archiveEvidence = archiveEvidence,
         git = WebGitCapability(gitAvailability, gitRepositories), audit = audit, capacity = ::capacitySnapshot,
-        logDownloadPhases = logDownloadPhases) }
+        logDownloadPhases = logDownloadPhases, artifactDownloads = artifactDownloads) }
     /** Admitted artifact downloads that have not yet released their stream; test evidence helper. */
-    internal fun activeArtifactDownloads(): Int = api?.artifactDownloads?.activeCount() ?: 0
+    internal fun activeArtifactDownloads(): Int = artifactDownloads.activeCount()
     /** Admitted HTTP handlers still running, including post-response audit appends; for test quiescence only. */
     internal fun activeRequestCount(): Int = synchronized(lifecycleLock) { activeRequests }
     // A request that finds every worker and queue slot taken is answered by this tiny pool with a stable 429
@@ -831,7 +832,7 @@ class UploadServer(
             // Persisted job mutations authorize through WebJobMutationBoundary in their handler.
             // Other requests, including in-memory operator actions and unknown mutation routes,
             // still receive the ordinary shared access policy here.
-            if (!legacyJobMutation) access.authorize(exchange, policy)
+            val session = if (legacyJobMutation) null else access.authorize(exchange, policy)
             if (exchange.requestURI.rawPath == "/login") {
                 exchange.sendHtml(200, renderLegacyLogin(), listOf(LEGACY_LOGIN_SCRIPT))
                 return
@@ -861,7 +862,7 @@ class UploadServer(
                 exchange.requestMethod in setOf("GET", "HEAD") && segments.size >= 4 && segments[0] == "jobs" && segments[2] == "source" ->
                     handleSource(exchange, publicSegment(exchange, segments, 1), publicTail(exchange, segments, 3))
                 exchange.requestMethod in setOf("GET", "HEAD") && segments.size >= 4 && segments[0] == "jobs" && segments[2] == "artifacts" ->
-                    handleArtifact(exchange, publicSegment(exchange, segments, 1), publicTail(exchange, segments, 3))
+                    handleArtifact(exchange, checkNotNull(session).sessionId, publicSegment(exchange, segments, 1), publicTail(exchange, segments, 3))
                 exchange.requestMethod in setOf("GET", "HEAD") && segments.size == 3 && segments[0] == "api" && segments[1] == "jobs" ->
                     exchange.sendJson(200, encodeJob(jobs.get(publicSegment(exchange, segments, 2))))
                 exchange.requestMethod in setOf("GET", "HEAD") && segments.size == 4 && segments[0] == "api" && segments[1] == "jobs" && segments[3] == "events" -> {
@@ -1272,7 +1273,7 @@ class UploadServer(
         ))
     }
 
-    private fun handleArtifact(exchange: HttpExchange, jobId: String, relativePath: String) {
+    private fun handleArtifact(exchange: HttpExchange, sessionId: String, jobId: String, relativePath: String) {
         val sourcePath = relativePath.substringAfter("/source-tree/", "")
         val name = Path.of(relativePath).fileName
         // The repair writer and behavior report writer use different temporary suffixes.
@@ -1282,9 +1283,13 @@ class UploadServer(
             (sourcePath.startsWith(decompengine.repair.REPAIR_VALIDATION_RECEIPT_PREFIX) &&
                 !decompengine.repair.validationObservationReceiptPath(sourcePath))) webArtifactUnavailable()
         if (decompengine.repair.validationObservationReceiptPath(sourcePath)) {
-            val bytes = jobs.readPublishedValidationPrimary(jobId, relativePath, sourcePath)
-            val summary = WebValidationReceiptProjection.project(bytes) ?: webArtifactProjectionUnavailable()
-            exchange.sendUntrustedAttachment(200, summary, contentType(name), name.toString())
+            artifactDownloads.admit(sessionId) {
+                val cancel = webExchangeCancellation(exchange)
+                val bytes = jobs.readPublishedValidationPrimary(jobId, relativePath, sourcePath, cancel)
+                val summary = WebValidationReceiptProjection.project(bytes) ?: webArtifactProjectionUnavailable()
+                cancel()
+                exchange.sendUntrustedAttachment(200, summary, contentType(name), name.toString())
+            }
             return
         }
         if (relativePath.endsWith("/source-tree.zip")) {
