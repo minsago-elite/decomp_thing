@@ -75,7 +75,8 @@ export async function qualifyArtifactHistory({ fixture, tab, cdp, evaluate, read
     shown + " && document.activeElement?.id === 'selected-artifact-title'", [[detail, 200]], 'inspect restored report');
   await transition(() => evaluate(tab, 'history.back()'), '',
     `!!${link(inspect)} && document.activeElement === ${link(inspect)}`, [], 'Back restores inspect focus');
-  await transition(() => evaluate(tab, 'history.forward()'), '?' + selection, shown, [[detail, 200]], 'Forward restores inspection');
+  await transition(() => evaluate(tab, 'history.forward()'), '?' + selection,
+    shown + " && document.activeElement?.id === 'selected-artifact-title'", [[detail, 200]], 'Forward focuses reopened inspection');
   const next = new URL(await evaluate(tab, link('Next artifact page') + '.href')).searchParams.get('cursor');
   assert.ok(next);
   const second = first + '&cursor=' + next;
@@ -112,5 +113,5 @@ export async function qualifyArtifactHistory({ fixture, tab, cdp, evaluate, read
   await transition(reload, revisionSearch, list(2) + ' && ' + shown,
     [[revisionPage, 200], [detail, 200]], 'restored bytes match saved identity');
   return { firstPageEntries: names, nextPageEntries: 0, cursorBackForwardReload: true,
-    runFilter: runId, revisionFilter: revisionId, inspectedReport: 'exploration.json', changedDetailStatus: 409, staleRowDownloadWithdrawn: true, unrelatedDownloadsPreserved: true, closeRestoresInspectFocus: true, backRestoresInspectFocus: true };
+    runFilter: runId, revisionFilter: revisionId, inspectedReport: 'exploration.json', changedDetailStatus: 409, staleRowDownloadWithdrawn: true, unrelatedDownloadsPreserved: true, closeRestoresInspectFocus: true, backRestoresInspectFocus: true, forwardFocusesDetail: true };
 }

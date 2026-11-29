@@ -34,7 +34,7 @@ export const artifactCopy = {
   noRevision: 'Not bound to a revision',
   inventoryChecked: 'Digest not validated; source inventory checked: the server confirmed that the source inputs this file records reproduce the revision source commitment. No commitment covers its other bytes, so this digest is only observed.',
   available: 'Available file. The catalog computed this SHA-256 from the retained bytes and lists the digest as unvalidated.',
-  archiveVerification: 'For the verification status of this archive digest, open Sources for this revision and check Source archive status.',
+  archiveVerification: 'In Sources for this revision, choose Show source archive status to inspect the currently retained archive. Match its Archive SHA-256 to the catalog SHA-256 before using its verification result. The verifier accepts archives up to 64 MiB.',
   downloadCheck: 'Downloads are checked against this SHA-256. If the file changes, the download stops before completion instead of saving different bytes.',
   projectionRedacted: 'This server-produced report downloads as a redacted copy: credentials, configured secrets and private host paths are replaced, so the file can differ from the SHA-256 and size above, which describe the stored report. The download is checked against the stored report first and stops if it changed.',
   projectionUnavailable: 'Download withheld: this report is larger than the redacted-report limit (64 MiB for exploration reports, 2 MiB for progress journals), and the stored copy is never served unredacted. The numeric report summary remains available when recorded; retained case details are withheld too.',

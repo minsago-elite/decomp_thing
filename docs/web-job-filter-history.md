@@ -52,5 +52,4 @@ A saved artifact the server no longer retains, or whose bytes changed since it w
 explanation without showing other bytes in its place. A saved artifact outside the current filter is still
 opened by its identity, with a note that it belongs to another attempt. Every entry states whether it is an
 available file with an observed digest or an inventory-checked file; neither is a validated artifact.
-The `kind` family filter named in the `docs/web-navigation.md` route matrix is not offered: the catalog API
-does not filter by family, and filtering a bounded page in the browser would misstate what the page contains.
+Each page includes all artifact families returned by the catalog API for the selected scope.

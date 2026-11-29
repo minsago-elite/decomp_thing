@@ -95,11 +95,13 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
   const run = saved?.run ?? null, revision = saved?.revision ?? null, cursor = saved?.cursor ?? null, artifact = saved?.artifact ?? null;
   const selection = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
-    if (!artifact) return undefined;
     const onHistory = () => {
       const from = document.activeElement;
-      if (!from || !selection.current?.contains(from) || window.location.pathname !== jobArtifactsPath(basePath, jobId)) return;
-      if (!new URLSearchParams(window.location.search).has('artifact')) {
+      if (!from || window.location.pathname !== jobArtifactsPath(basePath, jobId)) return;
+      const next = new URLSearchParams(window.location.search).get('artifact');
+      if (next && listRows.current?.contains(from) && from.getAttribute('data-inspect') === next) {
+        moveFocus.current = { from, to: 'detail', inspectId: next };
+      } else if (artifact && next === null && selection.current?.contains(from)) {
         moveFocus.current = { from, to: 'inspect', inspectId: artifact };
       }
     };

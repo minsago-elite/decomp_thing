@@ -296,9 +296,14 @@ it('restores focus after Back closes a focused detail and preserves focus moved 
     await traverse('back', catalog());
     expect(document.activeElement).toBe(within(list()).getByRole('link', { name }));
     await traverse('forward', catalog({ artifact: exploration.artifactId }));
+    await screen.findByText(/^The server re-read this file for this view/u);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Selected artifact' }));
     const elsewhere = screen.getByRole('link', { name: 'Return to job overview' });
     elsewhere.focus();
     await traverse('back', catalog());
+    expect(document.activeElement).toBe(elsewhere);
+    await traverse('forward', catalog({ artifact: exploration.artifactId }));
+    await screen.findByText(/^The server re-read this file for this view/u);
     expect(document.activeElement).toBe(elsewhere);
   } finally { auth.dispose(); }
 });
