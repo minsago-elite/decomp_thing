@@ -199,6 +199,27 @@ it('keeps the control an earlier peer reload disabled when a second peer reload 
   } finally { Reflect.deleteProperty(document, 'activeElement'); }
 });
 
+it('leaves focus on the document when the reader clicked away before a peer reload removed their row', async () => {
+  const restoreRemoval = blurBeforeRemoval();
+  try {
+    let finish: (response: unknown) => void = () => undefined;
+    transport.get.mockResolvedValueOnce(page([job(1)])).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    render(<Dashboard basePath="" />);
+    const row = await screen.findByRole('link', { name: 'program-1.elf' });
+    row.focus();
+    await act(async () => { notifyLibraryChanged(''); await Promise.resolve(); });
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(2));
+    // R4-J1: a click that takes no focus leaves the row connected; the later page then drops it.
+    row.blur();
+    await act(async () => { await Promise.resolve(); });
+    await act(async () => { finish(page([job(2)])); await Promise.resolve(); });
+    expect(await screen.findByText('program-2.elf')).toBeTruthy();
+    expect(row.isConnected).toBe(false);
+    await act(async () => { await Promise.resolve(); });
+    expect(document.activeElement).toBe(document.body);
+  } finally { restoreRemoval(); }
+});
+
 it('moves focus to the alert when a keyboard-started refresh fails with retained rows', async () => {
   transport.get.mockResolvedValueOnce(page([job(1)])).mockRejectedValueOnce(new ApiClientError('http_error', { status: 503, serverCode: 'LISTING_BUSY' }));
   render(<Dashboard basePath="" />);

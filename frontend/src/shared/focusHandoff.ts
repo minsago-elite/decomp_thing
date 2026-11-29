@@ -14,9 +14,10 @@ type Pending = {
   // What the reader holds while the read is outstanding: the last element they focused (PAGE when the read began
   // without one, null when a background read began on the document).
   held: Element | typeof PAGE | null;
-  // How `held` lost focus, if it did. 'page' when the page disabled it (Chromium then blurs it). 'blurred' is only a
-  // candidate: Chromium also fires focusout while removing a focused node that is still connected, so whether the reader
-  // left or the update displaced them is decided after the commit, from whether the element is still in the document.
+  // How `held` lost focus, if it did. 'page' when the page disabled it (Chromium then blurs it). 'blurred' is a candidate
+  // for one microtask only: Chromium fires focusout while synchronously removing a focused node that is still connected,
+  // and that node is gone by the next microtask. One still connected then was left by the reader, who keeps the document
+  // even if a later update removes that element (#527 R4-J1).
   blur: 'none' | 'page' | 'blurred';
 };
 
@@ -49,8 +50,14 @@ export function useFocusHandoff() {
     const focusOut = (event: FocusEvent) => {
       const target = event.target;
       if (!pending.current || !(target instanceof Element) || target !== pending.current.held) return;
-      // Keep the element: disabling it is the page's doing; anything else is resolved after the commit.
-      pending.current.blur = target.matches(':disabled') ? 'page' : 'blurred';
+      // Disabling it is the page's doing. Any other blur is resolved at the next microtask: removed in the same task means
+      // displaced; still connected means the reader moved on.
+      if (target.matches(':disabled')) { pending.current.blur = 'page'; return; }
+      const state = pending.current;
+      state.blur = 'blurred';
+      queueMicrotask(() => {
+        if (pending.current === state && state.held === target && state.blur === 'blurred' && target.isConnected) state.held = null;
+      });
     };
     const watch = (next: Pending | null) => {
       if (pending.current === null && next !== null) {

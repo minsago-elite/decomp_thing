@@ -571,6 +571,38 @@ it('hands focus to the heading when another tab\'s change removes the focused at
   } finally { restoreRemoval(); auth.dispose(); }
 });
 
+it.each(['Retry this page', 'Refresh history'] as const)('leaves focus on the document when the reader clicked away before a delayed %s removed their attempt', async control => {
+  const restoreRemoval = blurBeforeRemoval();
+  const auth = await session();
+  let finish: (response: unknown) => void = () => undefined;
+  transport.get.mockResolvedValueOnce(historyPage('run_latest', null));
+  if (control === 'Retry this page') transport.get.mockRejectedValueOnce(new ApiClientError('network_error'));
+  transport.get.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  history.replaceState(null, '', `/nested/jobs/${sample.jobId}/runs`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const link = await screen.findByRole('link', { name: 'reconstruct: run_latest' });
+    if (control === 'Retry this page') {
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh history' }));
+      await screen.findByRole('button', { name: 'Retry this page' });
+    }
+    const reads = transport.get.mock.calls.length;
+    const button = screen.getByRole('button', { name: control });
+    button.focus();
+    fireEvent.click(button);
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(reads + 1));
+    link.focus();
+    // R4-J1: the reader clicks somewhere that takes no focus; the attempt is still connected afterwards.
+    link.blur();
+    await act(async () => { await Promise.resolve(); });
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { finish(historyPage('run_other', null)); await Promise.resolve(); });
+    await screen.findByRole('link', { name: 'reconstruct: run_other' });
+    expect(link.isConnected).toBe(false);
+    expect(document.activeElement).toBe(document.body);
+  } finally { restoreRemoval(); auth.dispose(); }
+});
+
 it('retries a failed history continuation without resetting its cursor or showing another page', async () => {
   const auth = await session();
   transport.get.mockResolvedValueOnce(historyPage())

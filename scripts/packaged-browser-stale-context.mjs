@@ -335,6 +335,36 @@ export async function qualifyStaleContext({ fixture, tab, cdp, evaluate, ready, 
     `history click-away: the refresh moved focus away from where the reader clicked (${clickedTo})`);
   await capture(tab, 'stale-context-history-click-away.png');
   historyFocus.clickAway = { focus: clickedTo };
+
+  // R4-J1: a real click on the footer (outside <main>, nothing focusable) leaves focus on <body> while the former attempt
+  // stays connected; the held refresh then drops that attempt, and the reader's document focus must survive.
+  await cdp.call('Page.navigate', { url: browserOrigin + historyRoute }, tab.sessionId);
+  await requireVisibleTarget(tab, cdp, ready, 'history footer click fixture');
+  await ready(tab, `(() => { const link = document.querySelector(${JSON.stringify(firstAttempt)}); link?.focus();
+    return Boolean(link) && document.activeElement === link; })()`, 'history footer click: the reader focuses an attempt');
+  const leftHref = await evaluate(tab, `document.activeElement.getAttribute('href')`);
+  held = holdHistory();
+  await evaluate(tab, `(() => [...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'Refresh history')?.click())()`);
+  event = await held;
+  await evaluate(tab, `document.querySelector('footer.app-footer')?.scrollIntoView({ block: 'end' })`);
+  const footerPoint = await evaluate(tab, blankPointExpression('footer.app-footer'));
+  assert.ok(footerPoint, 'history footer click: no footer point to click');
+  await cdp.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: footerPoint.x, y: footerPoint.y }, tab.sessionId);
+  await cdp.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: footerPoint.x, y: footerPoint.y, button: 'left', clickCount: 1 }, tab.sessionId);
+  await cdp.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: footerPoint.x, y: footerPoint.y, button: 'left', clickCount: 1 }, tab.sessionId);
+  await ready(tab, `document.activeElement === document.body && Boolean(document.querySelector(${JSON.stringify(`a[href="${leftHref}"]`)}))`,
+    'history footer click: focus is on the document and the former attempt is still connected');
+  const responsesBeforeDrop = tab.responses.length;
+  await release(event, leftHref.split('/').pop());
+  await waitFor(() => hasSuccessfulResponseAfter(tab.responses, responsesBeforeDrop, historyPath, browserOrigin),
+    'history footer click: the held refresh did not complete');
+  await ready(tab, `!document.querySelector(${JSON.stringify(`a[href="${leftHref}"]`)}) && document.querySelector('ul[aria-label="Recorded attempts"] li')`,
+    'history footer click: the refresh dropped the former attempt');
+  await new Promise(resolve => setTimeout(resolve, 500));
+  assert.equal(await evaluate(tab, 'document.activeElement === document.body'), true,
+    'history footer click: the refresh took focus from the document after the reader clicked away');
+  await capture(tab, 'stale-context-history-footer-click.png');
+  historyFocus.footerClickThenRemoval = { runId: leftHref.split('/').pop(), focus: 'document' };
   records.historyFocus = historyFocus;
 
   await cdp.call('Fetch.disable', {}, tab.sessionId);
