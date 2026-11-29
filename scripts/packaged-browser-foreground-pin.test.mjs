@@ -5,7 +5,7 @@ import { checkForegroundPinRejection } from './packaged-browser-history.mjs';
 
 const { JSDOM } = createRequire(new URL('../frontend/package.json', import.meta.url))('jsdom');
 
-function fixture(t, { hidden = true, disabled = true, enableWhileHidden = false } = {}) {
+function fixture(t, { hidden = true, disabled = true, enableWhileHidden = false, rejectForeground = false } = {}) {
   const dom = new JSDOM('<section aria-label="Progress retention"><button>Read progress pin</button></section>',
     { runScripts: 'outside-only' });
   t.after(() => dom.window.close());
@@ -25,6 +25,7 @@ function fixture(t, { hidden = true, disabled = true, enableWhileHidden = false 
     async call(method) {
       assert.equal(method, 'Page.bringToFront');
       result.foregrounds++;
+      if (rejectForeground) throw new Error('foreground command failed');
       if (enableWhileHidden) {
         button.disabled = false;
         await Promise.resolve(); // Deliver the ineligible mutation while still hidden.
@@ -43,6 +44,12 @@ function fixture(t, { hidden = true, disabled = true, enableWhileHidden = false 
       return value;
     },
   });
+  result.foregroundAfterReturn = async () => {
+    hidden = false;
+    button.disabled = true;
+    button.disabled = false;
+    await Promise.resolve();
+  };
   return result;
 }
 
@@ -63,6 +70,19 @@ test('an enabled button without a foreground disabled-attribute mutation cannot 
   assert.equal(run.clicks, 0);
   assert.equal(run.trace.activationSource, null);
 });
+
+for (const [options, error] of [
+  [{ rejectForeground: true }, /foreground command failed/],
+  [{ enableWhileHidden: true }, /unnotified tab foreground controls/],
+]) {
+  test(`a late enable after ${error.source} cannot issue a pin read`, async t => {
+    const run = fixture(t, options);
+    await assert.rejects(run.run(), error);
+    await run.foregroundAfterReturn();
+    assert.equal(run.clicks, 0);
+    assert.equal(run.trace.activationSource, null);
+  });
+}
 
 test('the first eligible disabled-attribute mutation activates exactly once', async t => {
   const run = fixture(t);

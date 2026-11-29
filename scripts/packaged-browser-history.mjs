@@ -572,6 +572,7 @@ export async function checkForegroundPinRejection({ cdp, evaluate, ready, tab, p
         window.__pinActivation = { source: 'disabled-attribute-observer', beforeClick: ${pinState} };
         button.click();
       });
+      window.__foregroundPinObserver = observer;
       observer.observe(button, { attributes: true, attributeFilter: ['disabled'] });
       return background;
     })()`);
@@ -584,9 +585,14 @@ export async function checkForegroundPinRejection({ cdp, evaluate, ready, tab, p
     trace.beforeClick = activation.beforeClick;
     await ready(tab, `document.body.innerText.includes('To access private work, open the sign-in link') && document.body.innerText.includes('Connect a local session to view this attempt.')`, 'server rejection clears shared attempt state');
   } finally {
-    trace.after = await evaluate(tab, pinState).catch(() => null);
+    trace.after = await evaluate(tab, `(() => {
+      window.__foregroundPinObserver?.disconnect();
+      delete window.__foregroundPinObserver;
+      return ${pinState};
+    })()`).catch(() => null);
     trace.targetExceptions = tab.exceptions.length - initialExceptions;
     for (const remove of listeners) remove();
   }
+  assert.ok(trace.after, 'Could not confirm foreground pin observer cleanup');
   return pinRequestId;
 }
