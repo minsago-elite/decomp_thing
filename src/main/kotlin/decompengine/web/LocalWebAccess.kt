@@ -16,6 +16,8 @@ import java.net.URI
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFileAttributes
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.time.Duration
@@ -82,10 +84,12 @@ class WebReverseProxyProfile(
         /** Read a bounded operator-owned secret, never including its value or path in diagnostics. */
         fun fromSecretFile(publicOrigin: String, trustedProxies: Set<String>, path: Path): WebReverseProxyProfile {
             val bytes = try {
-                require(Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
+                val attributes = Files.readAttributes(path, PosixFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                val mode = PosixFilePermissions.toString(attributes.permissions())
+                require(attributes.isRegularFile && mode in setOf("r--------", "rw-------"))
                 Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS).use { it.readNBytes(66) }
             } catch (_: Exception) {
-                throw IllegalArgumentException("--proxy-secret-file must name a readable regular file, not a symbolic link")
+                throw IllegalArgumentException("--proxy-secret-file must name a private regular file with POSIX mode 0400 or 0600")
             }
             try {
                 // A single trailing LF is allowed for secret files created by common CLI generators.
@@ -442,7 +446,8 @@ class LocalWebAccess(
         if (failure.status == 429) exchange.responseHeaders.set("Retry-After", "30")
     }
 
-    private fun validateBoundary(exchange: HttpExchange, policy: WebEndpointPolicy) {
+    /** Apply the same transport checks before a proxy request reaches route selection or audit attribution. */
+    internal fun validateTransport(exchange: HttpExchange): String? {
         if (exchange.requestHeaders.size > 64) deny(400, "INVALID_HEADER", "The request contains too many headers.")
         val proxy = configuration.reverseProxy
         if (proxy == null) {
@@ -458,6 +463,11 @@ class LocalWebAccess(
         if (fetchSite != null && fetchSite !in setOf("same-origin", "none")) {
             deny(403, "ORIGIN_DENIED", "The browser request is not from the application origin.")
         }
+        return origin
+    }
+
+    private fun validateBoundary(exchange: HttpExchange, policy: WebEndpointPolicy) {
+        val origin = validateTransport(exchange)
         if (exchange.requestMethod !in policy.methods) {
             throw WebAccessDenied(405, "METHOD_NOT_ALLOWED", "The endpoint does not support this method.", policy.methods)
         }

@@ -11,6 +11,8 @@ import decompengine.jobs.elfFixture
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import decompengine.testing.ChildJvm
+import decompengine.testing.ChildJvm.withRepositoryTemporary
 import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
@@ -28,6 +30,7 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -144,8 +147,12 @@ class WebReverseProxyProfileTest {
             assertFailsWith<IllegalArgumentException> { WebReverseProxyProfile(public, setOf(TRUSTED_PEER), secret) }
         }
         val secretFile = root.resolve("proxy-secret")
+        Files.createFile(secretFile, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
         Files.writeString(secretFile, "$PROXY_SECRET\n")
         assertTrue(WebReverseProxyProfile.fromSecretFile(public, setOf(TRUSTED_PEER), secretFile).authenticates(PROXY_SECRET))
+        Files.setPosixFilePermissions(secretFile, PosixFilePermissions.fromString("rw-r--r--"))
+        assertFailsWith<IllegalArgumentException> { WebReverseProxyProfile.fromSecretFile(public, setOf(TRUSTED_PEER), secretFile) }
+        Files.setPosixFilePermissions(secretFile, PosixFilePermissions.fromString("rw-------"))
         val link = Files.createSymbolicLink(root.resolve("secret-link"), secretFile.toAbsolutePath())
         for (path in listOf(root.resolve("missing-secret"), root, link)) {
             assertFailsWith<IllegalArgumentException> { WebReverseProxyProfile.fromSecretFile(public, setOf(TRUSTED_PEER), path) }
@@ -178,6 +185,16 @@ class WebReverseProxyProfileTest {
             assertTrue(failure.message.orEmpty().contains("loopback"), failure.message)
         }
         assertFalse(Files.exists(absent))
+    }
+
+    @Test
+    fun `an unauthenticated upstream request cannot reach application audit attribution`() {
+        val server = server()
+        try {
+            val denied = exchangeToken(server, headers = forwarding.filterNot { it.first == WebReverseProxyProfile.SECRET_HEADER })
+            assertEquals("PROXY_PEER_DENIED", denied.code)
+        } finally { server.stop() }
+        assertTrue(server.audit.read().entries.isEmpty(), "the refused peer reached the session router")
     }
 
     @Test
@@ -588,15 +605,15 @@ class WebReverseProxyProfileTest {
     }
 
     private fun runCli(vararg arguments: String): Process = ProcessBuilder(
-        Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-        "-Djava.io.tmpdir=${System.getProperty("java.io.tmpdir")}", "-cp", System.getProperty("java.class.path"),
+        *ChildJvm.command().toTypedArray(), "-cp", System.getProperty("java.class.path"),
         "decompengine.MainKt", "web", *arguments,
-    ).apply { environment().clear() }.start()
+    ).apply { environment().clear() }.withRepositoryTemporary().start()
 
     @Test
     fun `the web command refuses an incomplete profile and prints the public handoff for a complete one`() {
         val storage = root.resolve("cli-incomplete")
         val secretFile = root.resolve("cli-secret")
+        Files.createFile(secretFile, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")))
         Files.writeString(secretFile, "$PROXY_SECRET\n")
         val fullProfile = listOf("--public-origin", public, "--trusted-proxy", "127.0.0.1", "--proxy-secret-file", secretFile.toString())
         for (arguments in listOf(listOf("--public-origin", public), listOf("--trusted-proxy", "127.0.0.1"),
@@ -605,6 +622,7 @@ class WebReverseProxyProfileTest {
                 listOf("--ui", "spa", "--public-origin", public, "--proxy-secret-file", secretFile.toString()),
                 listOf("--ui", "spa", "--trusted-proxy", "127.0.0.1", "--proxy-secret-file", secretFile.toString()),
                 listOf("--ui", "spa") + fullProfile.dropLast(1) + root.resolve("missing-secret").toString(),
+                listOf("--ui", "spa") + fullProfile, // proxy mode requires an explicitly declared public path
                 fullProfile)) { // the last one omits --ui spa
             val process = runCli("--port", "0", "--data-dir", storage.toString(), *arguments.toTypedArray())
             try {

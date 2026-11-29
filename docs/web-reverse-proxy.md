@@ -39,10 +39,10 @@ flowchart LR
 | User authentication | Performed by the proxy for a single operator (examples use HTTP basic authentication). The workbench additionally requires its own one-use bootstrap session; proxy authentication is not a substitute and cannot be asserted through headers. |
 | UI | `--ui spa` only. `--dev-frontend-origin` cannot be combined with the profile. |
 
-Start it with all three profile options; any incomplete combination exits before storage or a
+Declare the base path explicitly (including `--base-path /` for the root) and supply all three proxy options; any incomplete combination exits before storage or a
 listener is created. Provision a random secret (for example `umask 077; openssl rand -hex 32 >
 decomp-proxy.secret`), then provide the **same** value to the JVM and proxy through protected
-service configuration. The JVM file must be a regular non-symlink file containing exactly 64
+service configuration. The JVM file must be a regular non-symlink POSIX file with mode `0400` or `0600`, containing exactly 64
 lowercase hexadecimal characters, optionally followed by one LF; reads are bounded to 66 bytes.
 The file path, not the credential, is passed on the command line:
 
@@ -57,8 +57,8 @@ owner-readable only (for example mode `0600`), outside job storage, source contr
 never log the header, put its value in a URL, send it to the browser or reuse the operator's Basic
 credential. The JVM retains only its digest and compares credential digests in constant time.
 The proxy must **overwrite** any incoming `X-Decomp-Proxy-Secret` after authenticating the user,
-never append or copy a client value. Reload both services to rotate it. File permissions and service
-identity separation are deployment obligations, not enforced by the JVM: a process able to read
+never append or copy a client value. Reload both services to rotate it. The JVM checks the mode of its secret file. Protect its parent directory, proxy configuration and service
+identities during deployment. A process able to read
 either service's secrets (including an untrusted process under the same OS identity), inspect its
 memory or administer the host is outside this boundary. Loopback prevents remote network access;
 it does not make the plaintext hop confidential from a privileged host observer.

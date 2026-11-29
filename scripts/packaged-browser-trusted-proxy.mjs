@@ -37,11 +37,23 @@ export async function prepareTrustedProxy({ binary, work, repo, edgePort }) {
   };
 }
 
-function edgeStatus(edge, headers) {
+function probeEdge(edge, headers) {
   return new Promise((resolve, reject) => {
     const request = get(edge.origin + '/nested/api/v1/bootstrap', { ca: edge.ca, headers, agent: false }, response => {
-      response.resume();
-      resolve(response.statusCode);
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', chunk => {
+        body += chunk;
+        if (body.length > 8192) response.destroy(new Error('nginx probe response exceeds its bound'));
+      });
+      response.on('error', reject);
+      response.on('end', () => {
+        try {
+          const json = response.headers['content-type']?.startsWith('application/json');
+          resolve({ status: response.statusCode, code: json ? JSON.parse(body).error.code : null,
+            challenge: response.headers['www-authenticate'] ?? null });
+        } catch (error) { reject(error); }
+      });
     });
     request.setTimeout(5000, () => request.destroy(new Error('nginx TLS response deadline')));
     request.on('error', reject);
@@ -51,13 +63,21 @@ function edgeStatus(edge, headers) {
 export async function qualifyTrustedProxy({ edge, child, bootstrapUrl, cdp, tab, ready, evaluate, waitFor }) {
   await waitFor(async () => {
     if (child.exitCode !== null || child.signalCode !== null) throw new Error('nginx exited before TLS readiness');
-    try { return await edgeStatus(edge, {}) === 401; }
+    try {
+      const response = await probeEdge(edge, {});
+      assert.deepEqual(response, { status: 401, code: null, challenge: 'Basic realm="workbench"' });
+      return true;
+    }
     catch (error) { if (error.code !== 'ECONNREFUSED') throw error; return false; }
   }, 'nginx Basic authentication challenge');
   const auth = { Authorization: edge.authorization, Accept: 'application/json' };
-  assert.equal(await edgeStatus(edge, { ...auth, 'X-Forwarded-User': 'fixture' }), 403);
-  assert.equal(await edgeStatus(edge, { ...auth, Origin: 'https://other.invalid' }), 403);
-  assert.equal(await edgeStatus(edge, { ...auth, 'X-Decomp-Proxy-Secret': 'discard-at-edge' }), 401);
+  for (const [headers, status, code] of [
+    [{ 'X-Forwarded-User': 'fixture' }, 403, 'FORWARDED_HEADERS_DENIED'],
+    [{ Origin: 'https://other.invalid' }, 403, 'ORIGIN_DENIED'],
+    [{ 'X-Decomp-Proxy-Secret': 'discard-at-edge' }, 401, 'SESSION_REQUIRED'],
+  ]) {
+    assert.deepEqual(await probeEdge(edge, { ...auth, ...headers }), { status, code, challenge: null });
+  }
   const { sessionId } = tab;
   cdp.on('Fetch.requestPaused', event => {
     void cdp.call('Fetch.continueRequest', { requestId: event.requestId }, sessionId).catch(() => {});

@@ -786,6 +786,7 @@ class UploadServer(
     private fun routeAdmitted(exchange: HttpExchange) {
         spaAssets?.let { assets ->
             try {
+                if (access.configuration.reverseProxy != null) access.validateTransport(exchange)
                 if (api?.route(exchange) == true) return
                 checkNotNull(access).authorize(exchange, WebEndpointPolicy.publicRead())
                 routeSpaPreview(exchange, assets)

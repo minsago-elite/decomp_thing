@@ -915,7 +915,7 @@ private fun runWeb(args: List<String>) {
     var listenBacklog = 64
     var dataDir = Path.of(".decomp_engine/jobs")
     var uiMode = WebUiMode.LEGACY
-    var basePath = "/"
+    var configuredBasePath: String? = null
     var devFrontendOrigin: String? = null
     var publicOrigin: String? = null
     var proxySecretFile: Path? = null
@@ -951,7 +951,7 @@ private fun runWeb(args: List<String>) {
                 index += 2
             }
             "--base-path" -> {
-                basePath = args[index + 1]
+                configuredBasePath = args[index + 1]
                 index += 2
             }
             "--dev-frontend-origin" -> {
@@ -986,7 +986,9 @@ private fun runWeb(args: List<String>) {
         "the reverse-proxy profile requires --public-origin, at least one --trusted-proxy and --proxy-secret-file together"
     }
     require(trustedProxies.distinct().size == trustedProxies.size) { "--trusted-proxy addresses must be unique" }
+    val basePath = configuredBasePath ?: "/"
     val reverseProxy = publicOrigin?.let {
+        require(configuredBasePath != null) { "the reverse-proxy profile requires an explicit --base-path" }
         decompengine.web.WebReverseProxyProfile.fromSecretFile(it, trustedProxies.toSet(), requireNotNull(proxySecretFile))
     }
     val server = try {
@@ -1034,7 +1036,7 @@ private fun printHelp() {
           llm_bin_patch gcc-engine-native-calls <cc1|driver> <stripped-binary> --profile <file> --ghidra-archive <file> --output <empty-private-directory> --scratch <provisioned-mount>
           llm_bin_patch llvm-native-runtime-measurement [--listener-continuity] <oci-layout> <fixed-client> <empty-config> <private-socket> <fresh-output>
           llm_bin_patch web [--host 127.0.0.1] [--port 8000] [--listen-backlog 64] [--data-dir .decomp_engine/jobs] [--ui legacy|spa] [--base-path /] [--dev-frontend-origin http://127.0.0.1:5173] [--git-import-root <directory>]
-          llm_bin_patch web --ui spa --public-origin https://<host> --trusted-proxy 127.0.0.1 --proxy-secret-file <private-file> [--base-path /<prefix>/]  (reverse-proxy profile; docs/web-reverse-proxy.md)
+          llm_bin_patch web --ui spa --public-origin https://<host> --trusted-proxy 127.0.0.1 --proxy-secret-file <private-file> --base-path /<prefix>/  (reverse-proxy profile; docs/web-reverse-proxy.md)
 
         Agent harness selection for doctor, patch, reconstruction, and repair:
           --harness acp            use the ACP agent provisioned by ACP_CONFIG_FILE (default)
