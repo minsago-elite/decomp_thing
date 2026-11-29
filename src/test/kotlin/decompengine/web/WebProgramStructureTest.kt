@@ -2009,6 +2009,43 @@ class WebProgramStructureTest {
         }
     }
 
+    @Test fun `projection defers only strictly ordered ID maps and rejects duplicate string values during decode`() {
+        val recorded = listOf(functions[0], functions[1], functions[3])
+        val revision = Revision(model(recorded), null, listOf("core"))
+        val canonical = Switchable(revision).read()
+        val canonicalFunctions = canonical.table(WebStructureKind.FUNCTION)
+        assertTrue(canonicalFunctions.idIndexInitialized)
+        val ids = canonicalFunctions.ids.toList()
+        assertEquals(3, ids.size)
+        assertEquals(ids.sorted(), ids)
+
+        val bytes = checkNotNull(revision.evidence.encodeProjection(revision.reference))
+        fun decode(encoded: ByteArray) = WebStructureProjectionCodec.decode(encoded, revision.reference, canonical.metadataVersion)
+            .index.table(WebStructureKind.FUNCTION)
+        val sorted = decode(bytes)
+        assertFalse(sorted.idIndexInitialized)
+        assertEquals(ids.withIndex().associate { it.value to it.index }, sorted.index)
+        assertTrue(sorted.idIndexInitialized)
+
+        // Change one string-table entry in place, keeping its wire length and every reference index intact.
+        val wire = bytes.toString(Charsets.ISO_8859_1)
+        fun replaceLastId(value: String): ByteArray {
+            val last = ids.last()
+            assertEquals(last.length, value.length)
+            val offset = wire.indexOf(last)
+            assertTrue(offset >= 0)
+            assertEquals(offset, wire.lastIndexOf(last))
+            return bytes.copyOf().also { value.toByteArray(Charsets.US_ASCII).copyInto(it, offset) }
+        }
+        val smaller = "fn_0000000000000000"
+        val unsorted = decode(replaceLastId(smaller))
+        assertTrue(unsorted.idIndexInitialized)
+        assertEquals(mapOf(ids[0] to 0, ids[1] to 1, smaller to 2), unsorted.index)
+        for (duplicate in ids.take(2)) {
+            assertFailsWith<WebStructureProjectionRefused> { decode(replaceLastId(duplicate)) }
+        }
+    }
+
     @Test fun `projection decoding refuses every truncation without another failure type`() {
         val revision = standard()
         val good = checkNotNull(revision.evidence.encodeProjection(revision.reference))

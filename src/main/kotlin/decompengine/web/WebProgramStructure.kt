@@ -60,11 +60,20 @@ internal class WebStructureTable(
     val stringCounts: IntArray,
     /** A stored default order, adopted only when it is exactly this table's address order. */
     private val presetAddressOrder: IntArray? = null,
+    deferSortedIdIndex: Boolean = false,
 ) {
     val size: Int get() = ids.size
-    val index: Map<String, Int> = HashMap<String, Int>(ids.size * 2).also { map ->
+    private fun buildIdIndex(): Map<String, Int> = HashMap<String, Int>(ids.size * 2).also { map ->
         ids.forEachIndexed { i, id -> check(map.put(id, i) == null) { "Recorded entity ID is duplicated." } }
     }
+    // Strict order of the decoded strings proves uniqueness even if the wire string table repeats a value.
+    private val idIndex = if (deferSortedIdIndex && (1 until size).all { ids[it - 1] < ids[it] }) {
+        lazy(::buildIdIndex)
+    } else {
+        lazyOf(buildIdIndex())
+    }
+    val index: Map<String, Int> by idIndex
+    internal val idIndexInitialized: Boolean get() = idIndex.isInitialized()
     // Unsigned 64-bit order; entities without a recorded address (types only) follow all addresses.
     private fun compareAddress(a: Int, b: Int): Int {
         val recorded = hasAddress[b].compareTo(hasAddress[a])
