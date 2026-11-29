@@ -71,7 +71,8 @@ export async function seedSources(root) {
       elf_version: 1, os_abi: 'System V', object_type: 'executable', machine: 'x86-64', entry_point: 0,
       elf_header_size: 64, program_header_count: 0, section_header_count: 0, section_name_table_index: 0 } };
   const jobBytes = JSON.stringify(job);
-  const header = '#pragma once\n#define DECOMP_VALUE 1\n';
+  // Offset 65,536 falls inside é. The valid next range starts one byte earlier on line 3.
+  const header = '#pragma once\n#define DECOMP_VALUE 1\n/* '.padEnd(65535, 'x') + 'é */\n#define DECOMP_END 1\n';
   const trees = {
     run_source_a: {
       'Makefile': 'all:\n\tcc -Iinclude -o program src/modules/core.c src/modules/old.c\n',
@@ -265,7 +266,7 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
   await ready(tab, text('This input contains a line over the text display limit. Hexadecimal byte values are shown.'), 'long-line fallback');
   assert.ok(await evaluate(tab, text(`Loaded 65536 bytes starting at byte 0, from a ${wide.length}-byte file.`)));
   assert.ok(await evaluate(tab, text('This is a partial file range. Other bytes are not displayed or copied.')));
-  assert.ok(await evaluate(tab, text('Showing 200 of 4096 rows in this loaded range.')));
+  assert.ok(await evaluate(tab, text('Showing rows 1–200 of 4096 in this loaded range.')));
   assert.ok(await evaluate(tab, `${content}.startsWith('0' + ${JSON.stringify(wide.subarray(0, 16).toString('hex').match(/../g).join(' '))})`));
   assert.equal(await evaluate(tab, copyButton), false, 'A long-line fallback must not offer a text copy');
   await activate(cdp, ready, tab, 'button', 'Next byte range');
@@ -283,9 +284,20 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
     }
     await activate(cdp, ready, tab, 'ul[aria-label="Recorded source inputs"] a', name.split('/').pop());
     await activate(cdp, ready, tab, 'button', 'Open source preview');
-    await ready(tab, `!!document.querySelector('[aria-label="Source range content"]') && ${text('This range contains the complete file.')}`, `${name} preview`);
+    const expectedRange = directory ? 'This is a partial file range. Other bytes are not displayed or copied.' : 'This range contains the complete file.';
+    await ready(tab, `!!document.querySelector('[aria-label="Source range content"]') && ${text(expectedRange)}`, `${name} preview`);
     assert.ok(await evaluate(tab, `${content}.includes(${JSON.stringify(fixture.trees.run_source_b[name].split('\n')[1].replace('\t', ''))})`));
   }
+  const header = Buffer.from(fixture.trees.run_source_b['include/decomp_types.h']);
+  assert.ok(await evaluate(tab, text(`Loaded 65535 bytes starting at byte 0, from a ${header.length}-byte file.`)));
+  await activate(cdp, ready, tab, 'button', 'Next byte range');
+  await ready(tab, text(`Loaded ${header.length - 65535} bytes starting at byte 65535, from a ${header.length}-byte file.`), 'UTF-8 continuation');
+  assert.equal(await evaluate(tab, "new URLSearchParams(location.search).get('byte')"), '65535');
+  const renderedRows = `[...document.querySelectorAll('.source-row')].map(row => [row.querySelector('a').textContent, row.querySelector('pre').textContent])`;
+  assert.deepEqual(await evaluate(tab, renderedRows), [['3 (continued)', 'é */'], ['4', '#define DECOMP_END 1']]);
+  const headerDownload = await nativeDownloadByClick({ cdp, tab, evaluate, waitFor, directory: downloads, text: 'Download complete recorded input',
+    expected: header, expectedFilename: 'decomp_types.h' });
+
   // JSON reports and Markdown notes are manifest-only entries: reachable, digest-bound, plain text.
   for (const [name, highlight] of [['reports/confidence.json', true], ['UNRESOLVED.md', false]]) {
     await cdp.call('Page.navigate', { url: `${browserOrigin}${head}/sources/root` }, tab.sessionId);
@@ -367,17 +379,26 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
   await clipboard(`navigator.clipboard.writeText('packaged-clipboard-sentinel').then(() => navigator.clipboard.readText())`);
   assert.equal(await clipboard('navigator.clipboard.readText()'), 'packaged-clipboard-sentinel');
   async function checkClipboardPage(expected, offset, firstLine, count) {
-    await ready(tab, text(`Showing ${count} of 226 rows in this loaded range.`), 'historical row window');
-    assert.equal(await evaluate(tab, "document.querySelector('.source-row a')?.textContent"), String(firstLine));
+    const start = firstLine - 19;
+    const announcement = `Showing rows ${start}–${start + count - 1} of 226 in this loaded range.`;
+    await ready(tab, `[...document.querySelectorAll('.source-preview [role="status"]')].some(node => node.textContent === ${JSON.stringify(announcement)})`, 'historical row window');
+    const expectedRows = historicalLines.slice(firstLine - 1, firstLine - 1 + count).map((line, index) => [
+      String(firstLine + index), line.slice(0, -1).replaceAll('\u200b', '⟦U+200B⟧'),
+    ]);
+    assert.deepEqual(await evaluate(tab, renderedRows), expectedRows);
     assert.ok(await evaluate(tab, text(`Copy includes only the displayed rows: ${Buffer.byteLength(expected)} original UTF-8 bytes starting at byte ${offset}. U+ markers and line numbers are excluded.`)));
-    await activate(cdp, ready, tab, 'button', 'Copy displayed text range');
+    assert.equal(await evaluate(tab, 'document.activeElement.textContent'), 'Copy displayed text range');
+    await press(cdp, tab);
     await ready(tab, text('Copied only the displayed text range. Use the complete download to preserve original bytes.'), 'clipboard copy');
     const copied = await clipboard('navigator.clipboard.readText()');
     assert.equal(copied, expected, `Clipboard differs from the historical rows starting at line ${firstLine}`);
     return { offset, bytes: Buffer.byteLength(copied), firstLine, rows: count };
   }
+  await evaluate(tab, "[...document.querySelectorAll('button')].find(b => b.textContent === 'Copy displayed text range').focus()");
   const firstCopy = await checkClipboardPage(firstPage, lineOffset, 20, 200);
   await activate(cdp, ready, tab, 'button', 'Next rows');
+  await ready(tab, "document.activeElement.textContent === 'Next rows' && document.activeElement.getAttribute('aria-disabled') === 'true'", 'focus at the last row page');
+  await press(cdp, tab, 'Tab');
   const nextCopy = await checkClipboardPage(secondPage, lineOffset + firstCopy.bytes, 220, 26);
   assert.equal(await evaluate(tab, 'location.pathname + location.search'), historicalRange);
   assert.ok(tab.requests.every((request) => ['GET', 'HEAD'].includes(request.method)), 'Source browsing must not mutate');
@@ -425,6 +446,7 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
     fallbacks: { invalidUtf8Binary: { completeRange: true, textCopyOffered: false, download: binaryDownload },
       lineTooLong: { boundedRangeBytes: 65536, nextRange: true, textCopyOffered: false, download: wideDownload } },
     completeDownload: { headers: 'committed-digest', download: coreDownload },
+    utf8Continuation: { offset: 65535, firstLine: 3, completeDownload: headerDownload },
     clipboard: { historicalRange: true, bytes: firstCopy.bytes, offset: lineOffset, pages: [firstCopy, nextCopy], exactOriginalText: true, markersExcluded: true },
     buildLog: { route: 'attempt-logs', rows: true, contentAttachment: true, absentFromSourceManifest: true },
     workerAsset: workerAsset.path, workerExitedAfterAnswer: true, workerTerminatedOnLeave: true,

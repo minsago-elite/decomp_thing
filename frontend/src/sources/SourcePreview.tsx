@@ -76,7 +76,7 @@ export function SourcePreview({ selected, metadata, basePath, maximumChunkBytes,
       <p>{chunk.completeFile ? copy.completeRange : copy.partialRange}</p>
       {chunk.representation === 'hex' ? <p>{copy.hexFallback[chunk.fallbackReason!]}</p>
         : <><p>{copy.textDisplay}</p>{(chunk.startsMidLine || chunk.endsMidLine) && <p>{copy.partialLines}</p>}</>}
-      <p>{message(copy.rowWindow, { count: view.rows.length, total: view.totalRows })}</p>
+      <p role="status">{message(copy.rowWindow, { first: start + 1, last: start + view.rows.length, total: view.totalRows })}</p>
       {chunk.representation === 'utf8' && <>
         <button type="button" disabled={language === 'plain' || highlighting?.result === null} onClick={() => {
           stopHighlight.current?.stop(); stopHighlight.current = null;
@@ -104,8 +104,10 @@ export function SourcePreview({ selected, metadata, basePath, maximumChunkBytes,
         </div>)}
       </div>
       <nav aria-label={copy.rowNavigation}>
-        <button type="button" disabled={view.previous === null} onClick={() => { if (view.previous !== null) setPage({ key, start: view.previous }); }}>{copy.previousRows}</button>
-        <button type="button" disabled={view.next === null} onClick={() => { if (view.next !== null) setPage({ key, start: view.next }); }}>{copy.nextRows}</button>
+        <button type="button" aria-disabled={view.previous === null} tabIndex={view.previous === null ? -1 : undefined}
+          onClick={() => { if (view.previous !== null) setPage({ key, start: view.previous }); }}>{copy.previousRows}</button>
+        <button type="button" aria-disabled={view.next === null} tabIndex={view.next === null ? -1 : undefined}
+          onClick={() => { if (view.next !== null) setPage({ key, start: view.next }); }}>{copy.nextRows}</button>
       </nav>
       {view.originalText !== null && <>
         <p>{message(copy.copyRange, { offset: view.offset, length: view.length })}</p>

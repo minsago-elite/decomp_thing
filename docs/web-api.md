@@ -2074,7 +2074,10 @@ when the viewer is left while it is pending) and the parent comparison with its 
 320 px. It also opens one file of every served family. The journey reloads a historical link to line 20, then reads the
 native clipboard after copying lines 20–219 and again after advancing to lines 220–245
 in the same loaded range. Each copy must match the corresponding fixture bytes,
-including original line endings, tabs and zero-width characters where present. The journey downloads complete files natively: a C
+including LF line endings, tabs and zero-width characters where present. On the
+header fixture, the 64 KiB boundary falls inside `é`. The next UTF-8 range begins
+at byte 65,535, continues line 3 and includes line 4. The complete header
+download preserves the original bytes. The journey also downloads a C
 file with its committed-digest headers, a binary file, and a file with a line over 256 KiB.
 It reads the binary file through the complete-range `invalid-utf8` hex view and the long
 line through bounded `line-too-long` hex ranges, neither of which offers a text copy. The
@@ -2086,8 +2089,9 @@ remain open.
 
 When a runtime reports at least four source-chunk bytes, a viewable input within the
 8 MiB file ceiling offers an explicit preview button. Plain metadata navigation does
-not start a body read. Direct range links use the closed document query
-`?byte=O` or `?byte=O&line=L` on the exact job/run/revision/file route. Offsets are
+not start a body read. On the exact job/run/revision/file route, a pinned line
+link emits `?sourceSha256=S&metadataVersion=M&byte=O&line=L`. Byte-range links
+omit `line`. Unpinned links use `?byte=O` or `?byte=O&line=L`. Offsets are
 canonical decimal bytes, not character indices; a linked line must match the
 server's first LF-based line at that offset. Display labels never construct paths.
 The private file-metadata endpoint still receives no query.
