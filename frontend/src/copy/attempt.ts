@@ -141,6 +141,8 @@ export const activityRowCopy = {
   "taskDigest": "Task digest",
   "sessionDigest": "Session digest",
   "revisionDigest": "Revision digest",
+  "baselineRevisionDigest": "Canonical baseline revision digest",
+  "provisionalParentRevisionDigest": "Provisional parent revision digest",
   "turn": "Turn",
   "requestDigest": "Request digest",
   "additionalReferences": "More correlation references",

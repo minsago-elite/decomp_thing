@@ -1,7 +1,7 @@
 import { Fragment } from 'preact';
 import { useState } from 'preact/hooks';
 import { activityRowCopy as copy } from '../copy/attempt';
-import { message as displayMessage } from '../shared/messages';
+import { message as displayMessage, textMessage } from '../shared/messages';
 import { formatExactTimestamp } from '../copy/format';
 import type { WebEvent } from '../api/generated';
 import { ObservedUsage } from './ObservedUsage';
@@ -9,7 +9,7 @@ import { runPath, sourceDirectoryPath } from '../app/paths';
 import { additionalProgressReferences } from './progressReferences';
 import { activityCorrelationCopy as correlationCopy } from '../copy/activityCorrelation';
 import { correlate, type IdentityDigests, type KnownIdentityKind } from './activityCorrelation';
-import { turnCorrelation, type TurnCompletions, type TurnCorrelationState } from './turnCorrelation';
+import { isMismatch, turnCorrelation, type RevisionCorrelation, type RevisionScope, type SessionCorrelation, type TurnCompletions } from './turnCorrelation';
 
 export type ActivityGroup = 'stages' | 'messages' | 'plans' | 'tools' | 'usage' | 'other';
 export function activityGroup(event: WebEvent): ActivityGroup {
@@ -50,7 +50,7 @@ function Reference({ kind, digest, identities, event, basePath, onSelectTask }: 
   // Session and task digests are never compared with attempt or revision identities.
   const correlation = correlate(digest, kind === 'task' || kind === 'session' ? new Map() : identities, linkable[kind]);
   return <dd>
-    <code>{digest ?? copy.notRecorded}</code>
+    {digest ? <code>{digest}</code> : <span>{copy.notRecorded}</span>}
     <br />
     {correlation.state === 'missing' ? correlationCopy.missing
       : correlation.state === 'pending' ? correlationCopy.pending
@@ -68,28 +68,77 @@ function Reference({ kind, digest, identities, event, basePath, onSelectTask }: 
   </dd>;
 }
 
-function turnStatus(correlation: TurnCorrelationState) {
-  const turn = correlationCopy.turn;
+function sessionStatus(correlation: SessionCorrelation, scope: RevisionScope): string {
+  const copy = correlationCopy.turn.sessionStatus;
   switch (correlation.state) {
-    case 'not-yet-known': return turn.notYetKnown;
-    case 'known-at-completion': return displayMessage(turn.knownAtCompletion, { digest: <code>{correlation.digest}</code> });
-    case 'awaiting-completion': return displayMessage(turn.awaitingCompletion, { digest: <code>{correlation.digest}</code> });
-    case 'confirmed': return displayMessage(turn.confirmed, { digest: <code>{correlation.digest}</code> });
-    case 'completion': return displayMessage(turn.completion, { digest: <code>{correlation.digest}</code> });
-    case 'recorded': return displayMessage(turn.recorded, { digest: <code>{correlation.digest}</code> });
-    case 'mismatch': return correlation.digest === null ? turn.mismatchUnrecorded
-      : displayMessage(turn.mismatch, { digest: <code>{correlation.digest}</code> });
+    case 'not-recorded': return scope === 'repair' ? copy.notRecorded : copy.notRecordedPlain;
+    case 'known-at-completion': return copy.knownAtCompletion;
+    case 'awaiting-completion': return copy.awaitingCompletion;
+    case 'confirmed': return copy.confirmed;
+    case 'completion': return copy.completion;
+    case 'recorded': return copy.recorded;
+    case 'session-conflict': return copy.sessionConflict;
+    case 'receipt-differs': return correlation.receiptRecorded ? copy.receiptDiffers : copy.receiptMissing;
+    case 'completion-flagged': return correlation.rowsAgree ? copy.completionFlaggedAgreeing : copy.completionFlagged;
+    case 'row-differs': return correlation.completionRecorded ? copy.rowDiffers : copy.completionMissing;
+    case 'turn-flagged': return correlation.recorded ? copy.turnFlagged : copy.turnFlaggedUnrecorded;
+    case 'duplicate-completion': return copy.duplicateCompletion;
   }
 }
 
-/** Session and revision correlation resolved through the row's turn; always visible on task rows. */
+function revisionStatus(correlation: RevisionCorrelation, scope: RevisionScope): string {
+  const copy = correlationCopy.turn.revisionStatus, parts = correlationCopy.turn.parts;
+  switch (correlation.state) {
+    case 'not-recorded': return scope !== 'repair' ? copy.notRecordedPlain
+      : correlation.separateRevision ? copy.notRecordedSeparate : copy.notRecorded;
+    case 'known-at-completion': return copy.knownAtCompletion;
+    case 'awaiting-completion': return copy.awaitingCompletion;
+    case 'confirmed': return copy.confirmed;
+    case 'completion': return copy.completion;
+    case 'recorded': return copy.recorded;
+    case 'evidence-revision': return textMessage(copy.evidenceRevision, { revisionId: correlation.revisionId });
+    case 'completion-differs': return correlation.rowsAgree ? copy.completionDiffersAgreeing : correlation.part === null ? copy.completionDiffersUnloaded
+      : textMessage(copy.completionDiffers, { part: parts.completion[correlation.part] });
+    case 'row-differs': return textMessage(copy.rowDiffers, { part: parts.row[correlation.part] });
+    case 'turn-flagged': return correlation.recorded ? copy.turnFlagged : copy.turnFlaggedUnrecorded;
+    case 'duplicate-completion': return copy.duplicateCompletion;
+  }
+}
+
+const revisionLabel = {
+  repair: correlationCopy.turn.repairRevisions, revision: correlationCopy.turn.revision, evidence: correlationCopy.turn.evidenceRevision,
+} as const;
+
+/** One status line. Mismatch causes share data-state="mismatch" for presentation; the cause is in the text. */
+function CorrelationLine({ kind, correlation, text }: { kind: 'session' | 'revision'; correlation: SessionCorrelation | RevisionCorrelation; text: string }) {
+  return <p class="activity-correlation" data-correlation={kind} data-state={isMismatch(correlation) ? 'mismatch' : correlation.state}
+    data-cause={isMismatch(correlation) ? correlation.state : undefined}>{text}</p>;
+}
+
+/** Session and revision correlation resolved through the row's turn. Digests stay in the details disclosure. */
 function TurnCorrelationSummary({ event, completions }: { event: WebEvent; completions: TurnCompletions }) {
   const correlation = turnCorrelation(event, completions);
   if (!correlation) return null;
   return <>
-    <p data-correlation="session" data-state={correlation.session.state}>{displayMessage(correlationCopy.turn.session, { status: turnStatus(correlation.session) })}</p>
-    <p data-correlation="revision" data-state={correlation.revision.state}>{displayMessage(correlationCopy.turn.revision, { status: turnStatus(correlation.revision) })}</p>
+    <CorrelationLine kind="session" correlation={correlation.session}
+      text={textMessage(correlationCopy.turn.session, { status: sessionStatus(correlation.session, correlation.revisionScope) })} />
+    <CorrelationLine kind="revision" correlation={correlation.revision}
+      text={textMessage(revisionLabel[correlation.revisionScope], { status: revisionStatus(correlation.revision, correlation.revisionScope) })} />
   </>;
+}
+
+/** Commitments recorded on the additive v1 variants, which have no other correlation disclosure. */
+function VariantCommitments({ event }: { event: WebEvent }) {
+  if (event.type !== 'agent.message' && event.type !== 'run.state' && event.type !== 'evidence.available') return null;
+  const payload: { sessionIdSha256?: string | null; revisionIdSha256?: string | null } = event.payload;
+  if (!payload.sessionIdSha256 && !payload.revisionIdSha256) return null;
+  return <details>
+    <summary>{correlationCopy.turn.commitments}</summary>
+    <dl class="job-facts">
+      {payload.sessionIdSha256 && <><dt>{correlationCopy.turn.sessionCommitment}</dt><dd><code>{payload.sessionIdSha256}</code></dd></>}
+      {payload.revisionIdSha256 && <><dt>{correlationCopy.turn.revisionCommitment}</dt><dd><code>{payload.revisionIdSha256}</code></dd></>}
+    </dl>
+  </details>;
 }
 
 const noCompletions: TurnCompletions = new Map();
@@ -137,12 +186,12 @@ export function ActivityRow({ event, basePath, selected = false, inspectionHref,
           <dt>{copy.taskDigest}</dt><Reference kind="task" digest={event.payload.fields.taskIdSha256} identities={identities} event={event} basePath={basePath} onSelectTask={onSelectTask} />
           <dt>{copy.sessionDigest}</dt><Reference kind="session" digest={event.payload.fields.sessionIdSha256} identities={identities} event={event} basePath={basePath} onSelectTask={onSelectTask} />
           <dt>{copy.revisionDigest}</dt><Reference kind="revision" digest={event.payload.fields.revisionIdSha256} identities={identities} event={event} basePath={basePath} onSelectTask={onSelectTask} />
-          <dt>{correlationCopy.baselineRevision}</dt><dd><code>{event.payload.fields.baselineRevisionIdSha256 ?? copy.notRecorded}</code></dd>
-          <dt>{correlationCopy.provisionalParentRevision}</dt><dd><code>{event.payload.fields.provisionalParentRevisionIdSha256 ?? copy.notRecorded}</code></dd>
+          <dt>{copy.baselineRevisionDigest}</dt><Reference kind="revision" digest={event.payload.fields.baselineRevisionIdSha256} identities={identities} event={event} basePath={basePath} onSelectTask={onSelectTask} />
+          <dt>{copy.provisionalParentRevisionDigest}</dt><Reference kind="revision" digest={event.payload.fields.provisionalParentRevisionIdSha256} identities={identities} event={event} basePath={basePath} onSelectTask={onSelectTask} />
           <dt>{copy.workflowRunDigest}</dt><Reference kind="workflow" digest={event.payload.fields.workflowRunIdSha256} identities={identities} event={event} basePath={basePath} onSelectTask={onSelectTask} />
-          <dt>{copy.turn}</dt><dd><code>{event.payload.fields.turnId ?? copy.notRecorded}</code></dd>
-          <dt>{copy.requestDigest}</dt><dd><code>{event.payload.fields.requestSha256 ?? copy.notRecorded}</code></dd>
-          <dt>{copy.toolCallDigest}</dt><dd><code>{event.payload.fields.toolCallIdSha256 ?? copy.notRecorded}</code></dd>
+          <dt>{copy.turn}</dt><dd>{event.payload.fields.turnId ? <code>{event.payload.fields.turnId}</code> : copy.notRecorded}</dd>
+          <dt>{copy.requestDigest}</dt><dd>{event.payload.fields.requestSha256 ? <code>{event.payload.fields.requestSha256}</code> : copy.notRecorded}</dd>
+          <dt>{copy.toolCallDigest}</dt><dd>{event.payload.fields.toolCallIdSha256 ? <code>{event.payload.fields.toolCallIdSha256}</code> : copy.notRecorded}</dd>
         </dl>
         <details onToggle={toggle => setReferencesOpen(toggle.currentTarget.open)}>
           <summary>{copy.additionalReferences}</summary>
@@ -161,9 +210,11 @@ export function ActivityRow({ event, basePath, selected = false, inspectionHref,
       <p>{displayMessage(copy.recordedRunState, { state: event.payload.state })}</p>
       <p>{displayMessage(copy.recordedRunAcceptance, { acceptance: event.payload.acceptance })}</p>
       <TurnCorrelationSummary event={event} completions={completions} />
+      <VariantCommitments event={event} />
     </> : <>
       <p>{displayMessage(copy.otherObservation, { type: event.type })}</p>
       <TurnCorrelationSummary event={event} completions={completions} />
+      <VariantCommitments event={event} />
     </>}
   </li>;
 }

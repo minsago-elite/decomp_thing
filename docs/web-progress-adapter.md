@@ -259,8 +259,9 @@ retained pages have not been searched. Filter choices are local to the mounted
 attempt view; they are not saved across reloads.
 
 Each row links to its exact attempt under the configured deployment prefix.
-Task rows always show a session line and a revisions line resolved through their turn's completion
-row (see "Turn correlation" in [web-api.md](web-api.md)), including an explicit **not yet known**.
+Task rows always show a status-first session line and a repair revisions line resolved through
+their turn's completion row (see "Turn correlation" in [web-api.md](web-api.md)), including an
+explicit **Not recorded: not yet known when this row was recorded**.
 Expandable correlation details expose recorded task/session/revision digests, the canonical
 baseline and provisional parent revision digests,
 turn and request references, and a tool-call digest. Missing references are

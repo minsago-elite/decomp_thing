@@ -2202,10 +2202,20 @@ the values its earlier rows carried. A second, different session binding never r
 later rows keep the first and set `sessionCorrelationMismatch: true`. Live and replayed rows are the
 same records, so a page replayed without its completion row keeps its correlation.
 
-Each Activity row resolves these commitments through its writer and `turnId` against a completion
-row loaded on the same page: **matches the completion row**, **not yet confirmed** (no completion
-row loaded), **not yet known** (no commitment on the row), **recorded at completion**, or
-**Mismatch** (the row disagrees with the completion row, or the completion row reports a mismatch).
+Each task row shows a **Session** line and a **Repair revisions** line that lead with their status;
+digests stay in the Correlation details disclosure. A row is resolved against a completion row loaded
+in the same view with the same writer, `turnId` and `taskIdSha256` (a turn identifier alone never
+links two tasks). A category filter hides rows but not their completions. States: **Matches the
+completion row**, **Recorded; not yet confirmed** (no completion row loaded), **Not recorded: not yet
+known when this row was recorded** (optionally noting that the completion row records it),
+**Recorded at completion**, and a mismatch that names its cause: a second session bound during the
+turn, a receipt session that differs from (or is absent beside) the earlier rows' session, a row that
+differs from the completion row, a turn flagged although this row agrees, conflicting revision
+references naming the canonical baseline and/or provisional parent, or more than one completion row
+that disagree. Mismatch lines carry `data-state="mismatch"` and a quiet inline marker, never an
+alert. The Repair revisions line covers only the baseline and provisional parent; a row's separate
+`revisionIdSha256` stays under Correlation details. Additive v1 variants show their lines only when
+they record something; an `evidence.available` revision is shown as a revision ID, not a digest.
 A mismatch marks the turn's correlation as unverified; it never changes run state or acceptance.
 The contract verifier rejects a page whose rows disagree with an unflagged completion row.
 

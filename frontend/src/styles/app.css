@@ -323,6 +323,8 @@ main a + button, main button + button, main button + a { margin-inline-start: 0.
 .activity-filters p { grid-column: 1 / -1; margin: 0; }
 .attempt-controls-scope { overflow-wrap: anywhere; }
 .activity-row { overflow-wrap: anywhere; margin-bottom: 1.25rem; padding-bottom: 1.25rem; border-bottom: 1px solid var(--line); }
+/* A correlation mismatch is a quiet inline cue, not an alert; the text names the cause. */
+.activity-correlation[data-state="mismatch"] { padding-inline-start: 0.6rem; border-inline-start: 3px solid var(--danger); }
 .retained-cases { min-width: 0; margin-block: 1.5rem; overflow-wrap: anywhere; }
 .retained-cases button, .retained-cases select { max-width: 100%; }
 .retained-case-table { max-width: 100%; overflow: auto; margin-block: 1rem; border: 1px solid var(--line); border-radius: var(--radius-panel); background: var(--surface); }
