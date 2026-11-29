@@ -1,6 +1,7 @@
 package decompengine.oracle.gcc
 
 import decompengine.testing.ChildJvm
+import decompengine.testing.ChildJvm.withLauncherJavaOpts
 import decompengine.acp.LinuxFilesystemSyscalls
 import decompengine.oracle.core.DescriptorBoundAtomicStateFile
 import decompengine.oracle.core.OracleJson
@@ -319,9 +320,8 @@ class GccBundledCliCommandTest {
         // Search (x) without read (r): O_PATH and realpath(3) succeed where a read-only directory open would not.
         Files.setPosixFilePermissions(workingDirectory, PosixFilePermissions.fromString("-wx------"))
         try {
-            // A direct java launch has no start script: it passes -XX:-UsePerfData itself, as the script would here.
-            val builder = ProcessBuilder(listOf(Path.of(System.getProperty("java.home"), "bin/java").toString(), "-Xmx256m",
-                "-XX:-UsePerfData", "-cp", classpath, "decompengine.MainKt", "gcc-engine-plan") + args)
+            // A direct java launch has no start script: ChildJvm passes -XX:-UsePerfData, as the script would here.
+            val builder = ProcessBuilder(ChildJvm.command("-Xmx256m", "-cp", classpath, "decompengine.MainKt", "gcc-engine-plan") + args)
                 .directory(workingDirectory.toFile()).redirectErrorStream(true).redirectOutput(log.toFile())
             builder.environment().remove(GccBundledCliWorkingDirectory.LAUNCH_DIRECTORY_VARIABLE)
             val process = builder.start()
@@ -430,6 +430,8 @@ class GccBundledCliCommandTest {
         val builder = ProcessBuilder(listOf(launcher.toString(), "gcc-engine-plan") + args)
             .directory(workingDirectory.toFile()).redirectErrorStream(true).redirectOutput(log.toFile())
         cleanLauncherEnvironment(builder)["JAVA_HOME"] = Path.of(System.getProperty("java.home")).toRealPath().toString()
+        // A readable launch directory gets no -XX:-UsePerfData from the start script, so the caller passes it.
+        builder.withLauncherJavaOpts(ChildJvm.options())
         val process = builder.start()
         try { assertTrue(process.waitFor(60, TimeUnit.SECONDS)) } finally { if (process.isAlive) process.destroyForcibly() }
         val output = Files.readString(log).take(8192)
