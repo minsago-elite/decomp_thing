@@ -13,6 +13,7 @@ import decompengine.project.ArchiveTransportLayout
 import decompengine.repair.StableRegularFile
 import decompengine.repair.readStableJobMetadataFile
 import decompengine.repair.readStableRegularFile
+import decompengine.repair.readStableSingleNameRegularFile
 import decompengine.repair.RepairHistoryReadResult
 import decompengine.repair.readSelectedJobRecordedRepairHistory
 import java.io.IOException
@@ -299,7 +300,7 @@ class JobStore internal constructor(
         jobDirectory(jobId)
         requireCanonicalReportPath(relativePath)
         return contained("artifact", preserveInitialAbsence = distinguishInitialAbsence) {
-            readStableRegularFile(root, "$jobId/$relativePath", maximumBytes).requireSingleName("artifact")
+            readStableSingleNameRegularFile(root, "$jobId/$relativePath", maximumBytes)
         }
     }
 
@@ -493,7 +494,7 @@ class JobStore internal constructor(
 
     internal fun readInput(jobId: String): StableRegularFile {
         jobDirectory(jobId)
-        return contained("job input") { readStableRegularFile(root, "$jobId/input.elf", MAX_INPUT_BYTES.toLong()).requireSingleName("job input") }
+        return contained("job input") { readStableSingleNameRegularFile(root, "$jobId/input.elf", MAX_INPUT_BYTES.toLong()) }
     }
 
     /** Exact selected source namespace, using the same pinned-descriptor containment primitive. */
@@ -503,8 +504,7 @@ class JobStore internal constructor(
         decompengine.project.requireNormalizedProjectPath(sourcePath, "selected source input")
         require(maximumBytes in 1..8L * 1024 * 1024) { "source input read limit is invalid" }
         return contained("source input") {
-            readStableRegularFile(root, "$jobId/reports/runs/$runId/source-tree/$sourcePath", maximumBytes)
-                .requireSingleName("source input")
+            readStableSingleNameRegularFile(root, "$jobId/reports/runs/$runId/source-tree/$sourcePath", maximumBytes)
         }
     }
 
@@ -709,15 +709,6 @@ class JobStore internal constructor(
         val STATUS_MESSAGE_RESERVE = "\u0001".repeat(500)
         const val MAXIMUM_UPDATE_TIMESTAMP = "9999-12-31T23:59:59.999999999Z"
     }
-}
-
-/**
- * A second name can be a hard link created inside the job tree to bytes owned elsewhere. Descriptor
- * pinning contains the path, not the inode, so browser-readable job files must have exactly one name.
- */
-private fun StableRegularFile.requireSingleName(kind: String): StableRegularFile {
-    if (identity.linkCount != 1) throw JobStoreException("$kind has more than one filesystem name")
-    return this
 }
 
 fun ElfMetadata.toJson(): JsonObject = buildJsonObject {

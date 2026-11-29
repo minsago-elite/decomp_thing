@@ -1316,15 +1316,32 @@ class WebJobService(
         scan: (WebRevisionSourceSnapshot, (WebRevisionSourceFile) -> ByteArray?) -> kotlinx.serialization.json.JsonObject,
     ): kotlinx.serialization.json.JsonObject {
         val reference = revisionSourceReference(jobId, runId, revisionId)
-        val result = try { sourceCatalogEvidence.search(reference, ::readSourceInput, scan) }
-            catch (changed: WebAccessDenied) { throw changed }
-            catch (_: decompengine.jobs.ArtifactChangedException) { revisionSourceChanged() }
-            catch (failure: Exception) {
-                if (failure is java.util.concurrent.CancellationException || failure is InterruptedException) throw failure
-                throw WebAccessDenied(503, "SOURCE_SEARCH_UNAVAILABLE", "The revision sources could not be searched within their limits.")
+        fun authorizeSelection() {
+            if (revisionSourceReference(jobId, runId, revisionId) != reference) revisionSourceChanged()
+        }
+        return try {
+            val result = sourceCatalogEvidence.search(reference, { _, _, path, maximum ->
+                synchronized(this) {
+                    authorizeSelection()
+                    store.readSourceInput(jobId, runId, path, maximum)
+                }
+            }, scan)
+            authorizeSelection()
+            result
+        } catch (failure: WebAccessDenied) {
+            if (failure.status == 404 && failure.code in setOf("NOT_FOUND", "RUN_NOT_FOUND", "REVISION_NOT_FOUND") ||
+                failure.status == 410 && failure.code == "RESOURCE_GONE") revisionSourceChanged()
+            throw failure
+        } catch (_: decompengine.jobs.ArtifactChangedException) {
+            revisionSourceChanged()
+        } catch (failure: Exception) {
+            if (failure is WebJobServiceException && failure.code in setOf("JOB_NOT_FOUND", "RUN_NOT_FOUND", "REVISION_NOT_FOUND", "JOB_DELETED")) {
+                revisionSourceChanged()
             }
-        if (revisionSourceReference(jobId, runId, revisionId) != reference) revisionSourceChanged()
-        return result
+            if (failure is java.util.concurrent.CancellationException || failure is InterruptedException ||
+                failure is java.io.InterruptedIOException) throw failure
+            throw WebAccessDenied(503, "SOURCE_SEARCH_UNAVAILABLE", "The revision sources could not be searched within their limits.")
+        }
     }
 
     @Synchronized
@@ -2478,7 +2495,7 @@ class WebJobService(
                     worker = Thread.currentThread()
                     attempt = checkNotNull(attempts).transition(jobId, attempt.runId, attempt.version, WorkflowTransition.Start).attempt
                     DurableWebWorkflowContext(job, attempt, store.runReportsDirectory(jobId, attempt.runId, create = true),
-                        inputSourceTree = inputSourceTree)
+                        inputSourceTree = inputSourceTree, candidateStore = store)
                 }
                 val outcome = when {
                     !matchesAdmission(context.attempt) -> DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.REFUSED)

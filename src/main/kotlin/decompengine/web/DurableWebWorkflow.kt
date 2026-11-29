@@ -159,7 +159,9 @@ data class DurableWebWorkflowPublicationContext(
  */
 data class DurableWebWorkflowContext(val job: Job, val attempt: WorkflowAttempt, val reportsDirectory: Path,
     /** Retained for source compatibility. Verified continuation receives detached checkpoint bytes. */
-    val predecessorReportsDirectory: Path? = null, val inputSourceTree: Path? = null)
+    val predecessorReportsDirectory: Path? = null, val inputSourceTree: Path? = null,
+    /** Only the dispatching store can supply retained candidate evidence. */
+    internal val candidateStore: decompengine.jobs.JobStore? = null)
 
 sealed interface DurableWebWorkflowOutcome {
     data class Completed(val candidate: WorkflowCandidate? = null, val usage: WorkflowUsage? = null,

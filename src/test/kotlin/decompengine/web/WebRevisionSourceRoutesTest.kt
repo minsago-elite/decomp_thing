@@ -112,6 +112,53 @@ class WebRevisionSourceRoutesTest {
     private fun flat(fixture: Fixture, attempt: Attempt): List<JsonObject> =
         data(get(fixture, "${fixture.revision(attempt)}/sources?limit=200", includeManifest = true), "revisionSources").getValue("items").jsonArray.map { it.jsonObject }
 
+    @Test fun `search distinguishes disappearance after admission from missing selection and storage failure`() {
+        val parent = Files.createDirectories(Path.of("build/test-tmp/web-revision-routes").toAbsolutePath())
+        val root = createTempDirectory(parent, "search-admission-")
+        try {
+            val store = JobStore(root)
+            val input = elfFixture()
+            val job = store.createFromUpload("search.elf", input)
+            val state = root.resolve(job.id).resolve("workflow-state.json")
+            lateinit var running: ByteArray
+            val attempt = generate(root, job.id, input, "revision_selected", listOf(
+                RecoveredFunction("fn_1000", "core", 0x1000uL, "int core(void)"))) {
+                running = Files.readAllBytes(state)
+            }
+            WebJobService(store, JobAnalyzer { _, _ -> error("unexpected analysis") },
+                JobReconstructor { _, _ -> error("unexpected reconstruction") }).use { service ->
+                service.initializeExistingStorage()
+                val completed = Files.readAllBytes(state)
+                fun search(scan: (WebRevisionSourceSnapshot, (WebRevisionSourceFile) -> ByteArray?) -> JsonObject) =
+                    service.searchRevisionSources(job.id, attempt.runId, attempt.revisionId, scan)
+                for (perFile in listOf(true, false)) {
+                    try {
+                        val refusal = assertFailsWith<WebAccessDenied> {
+                            search { snapshot, read ->
+                                // Restore an owned snapshot from before candidate publication.
+                                Files.write(state, running)
+                                if (perFile) {
+                                    read(snapshot.files.first { it.committedInput })
+                                    fail("per-file authorization returned a body after revision removal")
+                                }
+                                JsonObject(emptyMap())
+                            }
+                        }
+                        assertEquals(409, refusal.status)
+                        assertEquals("SOURCE_REVISION_CHANGED", refusal.code)
+                        assertEquals(404, assertFailsWith<WebAccessDenied> { search { _, _ -> error("unexpected scan") } }.status)
+                    } finally { Files.write(state, completed) }
+                }
+                assertEquals(503, assertFailsWith<WebAccessDenied> { search { _, _ -> throw java.io.IOException("fixture") } }.status)
+                for (code in listOf("JOB_NOT_FOUND", "RUN_NOT_FOUND")) {
+                    val refusal = assertFailsWith<WebAccessDenied> { search { _, _ -> throw WebJobServiceException(code, "fixture") } }
+                    assertEquals(409, refusal.status)
+                    assertEquals("SOURCE_REVISION_CHANGED", refusal.code)
+                }
+            }
+        } finally { root.toFile().deleteRecursively() }
+    }
+
     @Test fun `diffs of two retained candidates match their manifests and expose bounded hunks and an exact patch`() = withFixture { fixture ->
         val base = manifest(fixture.first); val head = manifest(fixture.second)
         val query = "baseRunId=${fixture.first.runId}&baseRevisionId=${fixture.first.revisionId}"

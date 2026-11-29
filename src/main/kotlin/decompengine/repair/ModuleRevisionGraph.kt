@@ -7430,6 +7430,11 @@ internal fun readStableRegularFile(
     allowFinalDirectoryLinkCountChange = false,
 )
 
+/** Web-visible storage requires a single filesystem name before size admission or body access. */
+internal fun readStableSingleNameRegularFile(root: Path, relative: String, maximumBytes: Long): StableRegularFile =
+    readStableRegularFileInternal(root, relative, maximumBytes, null, null, {},
+        allowFinalDirectoryLinkCountChange = false, requireSingleName = true)
+
 /** Job metadata alone tolerates job-directory link-count changes while every other binding remains pinned. */
 internal fun readStableJobMetadataFile(
     root: Path,
@@ -7486,6 +7491,7 @@ private fun readStableRegularFileInternal(
     afterRead: (() -> Unit)?,
     cancellationCheck: () -> Unit,
     allowFinalDirectoryLinkCountChange: Boolean,
+    requireSingleName: Boolean = false,
     admittedRead: ((Path, Int) -> ByteArray)? = null,
 ): StableRegularFile {
     cancellationCheck()
@@ -7493,6 +7499,9 @@ private fun readStableRegularFileInternal(
     require(maximumBytes in minimumLimit until Int.MAX_VALUE.toLong()) { "stable file-read limit is invalid" }
     return withPinnedRegularFile(root, normalizedRelative(relative), cancellationCheck, afterAuthorization,
         allowFinalDirectoryLinkCountChange) { descriptorPath, metadata, descriptor ->
+        if (requireSingleName && metadata.identity.linkCount != 1) {
+            throw StableFileUnavailableException("stable file-read target has more than one filesystem name")
+        }
         if (metadata.size > maximumBytes) {
             throw RepairBudgetExceededException(
                 "stable file-read target $relative has ${metadata.size} bytes; limit=$maximumBytes",

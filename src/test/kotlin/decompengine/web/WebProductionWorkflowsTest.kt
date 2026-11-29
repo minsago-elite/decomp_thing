@@ -15,6 +15,7 @@ import decompengine.repair.RepairPublicationOwner
 import decompengine.repair.RepairPublicationCommitment
 import decompengine.repair.RepairValidationObservedOutcome
 import decompengine.repair.repairValidationPublishedTextArtifact
+import decompengine.repair.RepairBudgetExceededException
 import decompengine.repair.RepairEvidence
 import decompengine.repair.RepairHistoryReadStatus
 import decompengine.repair.RepairIndexLayout
@@ -66,6 +67,36 @@ class WebProductionWorkflowsTest {
         assertNull(assertIs<DurableWebWorkflowOutcome.Completed>(result).candidate)
     }
 
+    @Test fun `publication refuses a second contract name before admitting its body`() = withRoot { root ->
+        val store = JobStore(root)
+        val job = store.createFromUpload("fixture.elf", elfFixture())
+        val path = "reports/runs/run_fixture/source-tree/reports/build_contract.json"
+        val contract = root.resolve(job.id).resolve(path)
+        Files.createDirectories(contract.parent)
+        Files.writeString(contract, "ordinary fixture")
+        val alias = Files.createLink(contract.resolveSibling("retained-contract"), contract)
+        // The size gate precedes body reads and hashing. Name refusal must precede even that gate.
+        assertFailsWith<decompengine.jobs.JobStoreException> { store.readArtifact(job.id, path, 1) }
+        Files.delete(alias)
+        assertFailsWith<RepairBudgetExceededException> { store.readArtifact(job.id, path, 1) }
+    }
+
+    @Test fun `candidate readers select the authorized attempt independently of the output path`() = withRoot { root ->
+        val engines = FakeEngines()
+        val input = root.resolve("input-tree")
+        writeSourceTree(input, "inert")
+        val adapters = listOf(
+            ReconstructWorkflowAdapter(engines, FAST, WebReconstructionMode.EVIDENCE_ONLY, EVIDENCE_ONLY_CAPABILITY, emptyList()),
+            RepairWorkflowAdapter(engines, FAST, "agent-acp", acceptTestOnlyPublication = true),
+        )
+        for (adapter in adapters) {
+            val selected = context(root, root.resolve("selected"), adapter.limits)
+            val output = Files.createDirectories(root.resolve(adapter.workflow.name))
+            val result = adapter.execute(selected.copy(reportsDirectory = output, inputSourceTree = input))
+            assertNull(assertIs<DurableWebWorkflowOutcome.Completed>(result).candidate)
+        }
+    }
+
     @Test
     fun `repair publication binds identical projects to the live dispatch and refuses a copied graph`() = withRoot { root ->
         val source = root.resolve("template")
@@ -79,7 +110,8 @@ class WebProductionWorkflowsTest {
         fun contextFor(runId: String, nonce: String): DurableWebWorkflowContext {
             val reports = root.resolve(runId)
             val initial = context(root, reports, WebWorkflowDefaults.REPAIR)
-            return initial.copy(job = job, inputSourceTree = source, attempt = initial.attempt.copy(jobId = job.id,
+            return initial.copy(job = job, inputSourceTree = source, candidateStore = jobStore,
+                reportsDirectory = jobStore.runReportsDirectory(job.id, runId, create = true), attempt = initial.attempt.copy(jobId = job.id,
                 workflow = WorkflowKind.REPAIR, runId = runId, repairPublicationNonce = nonce))
         }
         val first = contextFor("run_first", "publication_first")
@@ -945,12 +977,13 @@ class WebProductionWorkflowsTest {
         JobReconstructor { _, _ -> throw AssertionError("legacy reconstructor fallback") }, Executor(Runnable::run),
         durableAdapters = adapters, attemptStoreFactory = { WorkflowAttemptStore.open(it, Clock.systemUTC()) })
     private fun context(root: Path, reports: Path, limits: WorkflowExecutionLimits): DurableWebWorkflowContext {
-        Files.createDirectories(reports)
         val job = Job("a".repeat(32), "fixture.elf", "uploaded", "2026-01-01T00:00:00Z", sizeBytes = 1,
             binaryPath = root.resolve("input.elf"), metadata = decompengine.binary.ElfMetadataReader.read(elfFixture()))
-        val attempt = WorkflowAttempt("run_fixture", job.id, WorkflowKind.EXPLORE, WorkflowRunState.RUNNING, "version_fixture",
+        val attempt = WorkflowAttempt(reports.fileName.toString(), job.id, WorkflowKind.EXPLORE, WorkflowRunState.RUNNING, "version_fixture",
             java.time.Instant.now(), java.time.Instant.now(), null, null, null, null, limits, null, null, null, null)
-        return DurableWebWorkflowContext(job, attempt, reports)
+        val store = JobStore(root)
+        val directory = Files.createDirectories(root.resolve(job.id).resolve("reports/runs").resolve(attempt.runId))
+        return DurableWebWorkflowContext(job, attempt, directory, candidateStore = store)
     }
     private fun request(root: Path) = AgentExecutionRequest("inert", listOf(AgentWorkspaceRoot("project", root)), accessPolicy = AgentAccessPolicy(emptyList()))
     private fun version(service: WebJobService, jobId: String) = webJob(service.presentation(jobId)).getValue("version").jsonPrimitive.content
