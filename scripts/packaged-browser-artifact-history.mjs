@@ -29,6 +29,11 @@ export async function qualifyArtifactHistory({ fixture, tab, cdp, evaluate, read
   }
   const link = name => `[...document.querySelectorAll('a')].find(a => a.textContent.trim() === ${JSON.stringify(name)})`;
   const click = name => () => evaluate(tab, link(name) + '.click()');
+  const enter = name => async () => {
+    await evaluate(tab, link(name) + '.focus()');
+    await cdp.call('Input.dispatchKeyEvent', { type: 'keyDown', text: '\r', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, tab.sessionId);
+    await cdp.call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, tab.sessionId);
+  };
   const reload = () => cdp.call('Page.reload', {}, tab.sessionId);
   const list = (count) => `document.querySelector(${JSON.stringify(listSelector)}) !== null &&
     document.querySelectorAll(${JSON.stringify(rows)}).length === ${count}`;
@@ -47,12 +52,32 @@ export async function qualifyArtifactHistory({ fixture, tab, cdp, evaluate, read
   const selection = 'artifact=' + id;
   const detail = api + '/' + id;
   const shown = `document.querySelector('${selected} h3')?.textContent === 'Exploration report'`;
+  const rowDownloads = `[...document.querySelectorAll('${rows} a[download]')].map(a => a.href)`;
+  const downloads = await evaluate(tab, rowDownloads);
+  const staleDownload = await evaluate(tab, `${link(inspect)}.closest('li').querySelector('a[download]').href`);
+  assert.equal(downloads.length, 4);
+  try {
+    await fs.writeFile(fixture.reportPath, fixture.exploration + '\n');
+    await transition(enter(inspect), '?' + selection,
+      list(4) + ` && document.activeElement === document.querySelector('${selected} [role="alert"]')
+        && document.activeElement.textContent.includes(${JSON.stringify('The bytes of artifact ' + id + ' changed')})`,
+      [[detail, 409]], 'keyboard inspect of changed report on its listed page');
+    assert.equal(await evaluate(tab, `[...document.links].some(a => a.href === ${JSON.stringify(staleDownload)})`), false);
+    const remaining = downloads.filter(url => url !== staleDownload);
+    assert.deepEqual(await evaluate(tab, rowDownloads), remaining);
+    await transition(enter('Close the selected artifact'), '',
+      `!!${link(inspect)} && document.activeElement === ${link(inspect)}`, [], 'close restores inspect focus');
+    assert.deepEqual(await evaluate(tab, rowDownloads), remaining);
+  } finally {
+    await fs.writeFile(fixture.reportPath, fixture.exploration);
+  }
   await transition(click(inspect), '?' + selection, shown, [[detail, 200]], 'inspect listed report');
   const next = new URL(await evaluate(tab, link('Next artifact page') + '.href')).searchParams.get('cursor');
   assert.ok(next);
   const second = first + '&cursor=' + next;
   const secondSearch = '?cursor=' + next + '&' + selection;
-  await transition(click('Next artifact page'), secondSearch, list(0) + ' && ' + shown, [[second, 200]], 'page with selected report');
+  await transition(click('Next artifact page'), secondSearch, list(0) + ' && ' + shown +
+    ` && document.body.innerText.includes('No retained artifacts on this page.') && !!${link('First artifact page')}`, [[second, 200]], 'page with selected report');
   await transition(() => evaluate(tab, 'history.back()'), '?' + selection, list(4) + ' && ' + shown, [[first, 200]], 'Back to first artifact page');
   await transition(() => evaluate(tab, 'history.forward()'), secondSearch, list(0) + ' && ' + shown, [[second, 200]], 'Forward to saved cursor');
   await transition(reload, secondSearch, list(0) + ' && ' + shown, [[second, 200], [detail, 200]], 'reload saved cursor and selection');
@@ -83,5 +108,5 @@ export async function qualifyArtifactHistory({ fixture, tab, cdp, evaluate, read
   await transition(reload, revisionSearch, list(2) + ' && ' + shown,
     [[revisionPage, 200], [detail, 200]], 'restored bytes match saved identity');
   return { firstPageEntries: names, nextPageEntries: 0, cursorBackForwardReload: true,
-    runFilter: runId, revisionFilter: revisionId, inspectedReport: 'exploration.json', changedDetailStatus: 409 };
+    runFilter: runId, revisionFilter: revisionId, inspectedReport: 'exploration.json', changedDetailStatus: 409, staleRowDownloadWithdrawn: true, unrelatedDownloadsPreserved: true, closeRestoresInspectFocus: true };
 }

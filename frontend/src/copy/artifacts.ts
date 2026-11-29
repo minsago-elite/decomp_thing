@@ -11,6 +11,8 @@ export const artifactCopy = {
   failed: 'The artifact catalog could not be read. Check the local session and server, then refresh.',
   expired: 'The attempt set changed or this catalog page expired. Refresh the artifact list from its first page.',
   busy: 'Another read is using the artifact capacity. Refresh the list later.',
+  changedSinceListing: 'This file changed after listing. Refresh the list to see its current digest and download.',
+  emptyPage: 'No retained artifacts on this page.',
   empty: 'No retained file of the cataloged families was found for this selection.',
   page: 'Showing {count} artifacts on this page.',
   unavailable: '{count} retained files could not be read consistently and are not listed. They may be changing or exceed the 512 MiB per-file catalog ceiling. Detail reads and downloads have a separate 4 GiB ceiling.',

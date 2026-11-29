@@ -1,8 +1,8 @@
 import { jobPath } from '../app/paths';
 
 /**
- * Job Artifacts address state (#551, #495): only opaque server identifiers and the server's page cursor are saved,
- * never names, paths, digests or content. `revision` narrows an attempt, so it is valid only together with `run`.
+ * Job Artifacts addresses save server identifiers and the page cursor. The artifact identifier contains a SHA-256
+ * fingerprint of its bytes. File names, paths and contents are omitted. A revision is scoped to one attempt.
  */
 export type JobArtifactAddress = {
   run: string | null; revision: string | null; cursor: string | null; artifact: string | null;

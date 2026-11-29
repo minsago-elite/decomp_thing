@@ -124,11 +124,11 @@ type CatalogArtifact = Artifacts['items'][number];
  * One server-authorized catalog entry. The availability line is the only place a digest state is named: an available
  * file has an observed digest; an inventory-checked file is still observed, never validated or accepted (#551).
  */
-export function ArtifactEntry({ item, heading: Heading = 'h3' }: { item: CatalogArtifact; heading?: 'h3' | 'h4' }) {
+export function ArtifactEntry({ item, heading: Heading = 'h3', changed = false }: { item: CatalogArtifact; changed?: boolean; heading?: 'h3' | 'h4' }) {
   return <>
     <Heading>{copy.family[item.family!]}</Heading>
-    <p class={item.verification === 'source-inventory-checked' ? 'artifact-inventory-checked' : 'artifact-unverified'}>
-      <strong>{item.verification === 'source-inventory-checked' ? copy.inventoryChecked : copy.available}</strong></p>
+    <p class={!changed && item.verification === 'source-inventory-checked' ? 'artifact-inventory-checked' : 'artifact-unverified'}>
+      <strong>{changed ? copy.changedSinceListing : item.verification === 'source-inventory-checked' ? copy.inventoryChecked : copy.available}</strong></p>
     <dl class="job-facts">
       <dt>{copy.size}</dt><dd>{formatExactBytes(item.sizeBytes)}</dd>
       <dt>{copy.digest}</dt><dd><code>{item.sha256}</code></dd>
@@ -136,13 +136,13 @@ export function ArtifactEntry({ item, heading: Heading = 'h3' }: { item: Catalog
       <dt>{copy.role}</dt><dd>{item.role}</dd>
       <dt>{copy.revision}</dt><dd>{item.binding.revisionId === null ? copy.noRevision : <code>{item.binding.revisionId}</code>}</dd>
     </dl>
-    {item.content?.projection === 'unavailable'
+    {!changed && (item.content?.projection === 'unavailable'
       ? <p class="artifact-projection-unavailable"><strong>{copy.projectionUnavailable}</strong></p>
       : <>
         <p>{item.content?.projection === 'redacted' ? copy.projectionRedacted : copy.downloadCheck}</p>
         <a href={item.contentHref} download={item.displayName}
           aria-label={textMessage(copy.download, { name: item.displayName })}>{message(copy.download, { name: <bdi>{item.displayName}</bdi> })}</a>
-      </>}
+      </>)}
   </>;
 }
 
@@ -192,7 +192,7 @@ export function ArtifactCatalog({ jobId, runId, revisionId, basePath, onDeleted 
     {current.loading && <p role="status">{copy.loading}</p>}
     {current.error && <p role="alert">{current.error}</p>}
     {data && <>
-      <p role="status">{data.items.length ? message(copy.page, { count: data.items.length }) : copy.empty}</p>
+      <p role="status">{data.items.length ? message(copy.page, { count: data.items.length }) : (selection.cursor || data.page.nextCursor) ? copy.emptyPage : copy.empty}</p>
       {data.unavailableFiles > 0 && <p><strong>{message(copy.unavailable, { count: data.unavailableFiles })}</strong></p>}
       <p>{copy.acceptance}</p>
       <ul class="job-list" aria-label={copy.title}>

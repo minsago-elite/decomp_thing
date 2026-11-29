@@ -220,12 +220,66 @@ it('explains a missing or changed saved artifact by its identity and never shows
     expect(await screen.findByText('Showing 2 artifacts on this page.')).toBeTruthy();
     expect(here()).toBe(catalog({ artifact: gone }));
 
-    fireEvent.click(screen.getByRole('link', { name: `Inspect agent-progress.json from attempt run_example_2` }));
-    expect((await screen.findByText(/bytes of artifact progress_/u)).textContent).toContain('It was not replaced with the new bytes.');
-    expect(screen.queryByText(/^The server re-read this file for this view/u)).toBeNull();
-    fireEvent.click(screen.getByRole('link', { name: 'Close the selected artifact' }));
+    const inspectName = 'Inspect agent-progress.json from attempt run_example_2';
+    const inspect = within(list()).getByRole('link', { name: inspectName });
+    const otherDownload = within(list()).getByRole('link', { name: 'Download exploration.json' });
+    inspect.focus();
+    fireEvent.click(inspect);
+    const error = await screen.findByText(/bytes of artifact progress_/u);
+    expect(error.textContent).toContain('It was not replaced with the new bytes.');
+    expect(document.activeElement).toBe(error);
+    expect(screen.queryByRole('link', { name: 'Download agent-progress.json' })).toBeNull();
+    expect(otherDownload.isConnected).toBe(true);
+    const close = screen.getByRole('link', { name: 'Close the selected artifact' });
+    close.focus();
+    fireEvent.click(close);
+    expect(document.activeElement).toBe(within(list()).getByRole('link', { name: inspectName }));
+    expect(screen.queryByRole('link', { name: 'Download agent-progress.json' })).toBeNull();
     await waitFor(() => expect(here()).toBe(catalog()));
     expect(screen.queryByRole('heading', { name: 'Selected artifact' })).toBeNull();
+  } finally { auth.dispose(); }
+});
+
+it('keeps explicit user focus while a keyboard inspection settles', async () => {
+  const auth = await session();
+  history.replaceState(null, '', catalog());
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const inspect = await screen.findByRole('link', { name: `Inspect exploration.json from attempt ${runId}` });
+    let settle!: (value: Response) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise<Response>(resolve => { settle = resolve; }));
+    inspect.focus();
+    fireEvent.click(inspect);
+    await waitFor(() => expect(document.activeElement?.id).toBe('selected-artifact-title'));
+    await waitFor(() => expect(settle).toBeTypeOf('function'));
+    const elsewhere = screen.getByRole('link', { name: 'Return to job overview' });
+    elsewhere.focus();
+    const changed = problem(409, 'ARTIFACT_CHANGED');
+    settle(new Response(JSON.stringify(changed.body), { status: changed.status,
+      headers: { 'Content-Type': 'application/json', 'X-Request-ID': 'request_ARTIFACT_CHANGED' } }));
+    expect((await screen.findByRole('alert')).textContent).toContain('changed since it was listed');
+    expect(document.activeElement).toBe(elsewhere);
+  } finally { auth.dispose(); }
+});
+
+it('keeps continuation usable on an empty page and focuses the list after clearing a filter', async () => {
+  const auth = await session();
+  replies.set(`${api}?limit=50`, ok({ ...jobPage, data: { ...jobPage.data, items: [] } }));
+  history.replaceState(null, '', catalog({ run: runId }));
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText('Showing 3 artifacts on this page.');
+    const clear = screen.getByRole('link', { name: 'Show artifacts from every attempt' });
+    clear.focus();
+    fireEvent.click(clear);
+    expect(await screen.findByText('No retained artifacts on this page.')).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Retained artifacts' }));
+    const next = screen.getByRole('link', { name: 'Next artifact page' });
+    next.focus();
+    fireEvent.click(next);
+    expect(await screen.findByText('Showing 1 artifacts on this page.')).toBeTruthy();
+    expect(here()).toBe(catalog({ cursor: 'cursor_artifacts_2' }));
+    expect(document.activeElement?.id).toBe('artifact-list-title');
   } finally { auth.dispose(); }
 });
 
@@ -236,6 +290,10 @@ it('notes a saved artifact outside the current filter instead of hiding or subst
     render(<App basePath="/nested" session={auth} />);
     expect((await screen.findByRole('note')).textContent).toContain('This artifact belongs to attempt run_example_2, outside the attempt or revision shown in the list.');
     expect(await screen.findByText('Showing 3 artifacts on this page.')).toBeTruthy();
+    const close = screen.getByRole('link', { name: 'Close the selected artifact' });
+    close.focus();
+    fireEvent.click(close);
+    expect(document.activeElement?.id).toBe('artifact-list-title');
   } finally { auth.dispose(); }
 });
 
