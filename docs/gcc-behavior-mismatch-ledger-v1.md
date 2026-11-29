@@ -25,10 +25,12 @@ A snapshot is a pure function of two things:
 
 Writing derives that function for one more observation. Replay derives it again
 from the archived inputs and the bytes retained in the snapshot, and requires
-the result to equal the snapshot exactly. No mismatch, identity, count, summary
-or attribution field is accepted from a caller or trusted from a stored
-snapshot: a consistently rehashed forgery fails replay with the first differing
-field named.
+the result to equal the snapshot exactly. Editing a derived field, such as a
+mismatch count or an event's attribution, breaks that comparison even if the
+snapshot digest is recalculated. The observation itself is caller-supplied.
+A replacement observation and a snapshot consistently regenerated from it can
+replay under their new ledger digest. A verifier holding the original external
+ledger digest rejects that substitution.
 
 ## Archived inputs
 
@@ -68,7 +70,8 @@ has no field for a verdict, mismatch identity, owner or disposition.
 `runId` names the run. Exactly repeated bytes are an idempotent retry; a rerun
 of one revision is a new document with its own `runId`. A `runId` reused with
 different bytes is refused, and so is a source revision presented with a module
-revision set that differs from the one already retained for it.
+revision set that differs from the one already retained for it. Every occurrence
+of one executable SHA-256 must declare the same byte length across the lineage.
 
 ## Stable identity
 

@@ -460,6 +460,7 @@ private fun derive(
     val observationDigests = HashSet<String>()
     val runIds = HashSet<String>()
     val revisionModules = HashMap<String, JsonElement>()
+    val executableSizes = HashMap<String, Int>()
     var previousModules: Map<String, String>? = null
     var previousHash: String? = null
     var document = JsonObject(emptyMap())
@@ -472,6 +473,12 @@ private fun derive(
         val attributed = revisionModules.putIfAbsent(run.candidate.string("sourceRevisionSha256"), modules)
         require(attributed == null || attributed == modules) {
             "one candidate source revision is attributed to different module revisions"
+        }
+        val executable = run.candidate.obj("executable")
+        val size = executable.int("bytes")
+        val previousSize = executableSizes.putIfAbsent(executable.string("sha256"), size)
+        require(previousSize == null || previousSize == size) {
+            "one candidate executable digest is attributed to different byte lengths"
         }
         events += JsonObject(linkedMapOf(
             "sequence" to JsonPrimitive(index + 1),

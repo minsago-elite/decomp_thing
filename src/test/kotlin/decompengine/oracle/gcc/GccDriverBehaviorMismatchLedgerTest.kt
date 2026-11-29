@@ -162,6 +162,42 @@ class GccDriverBehaviorMismatchLedgerTest {
     }
 
     @Test
+    fun `one executable digest has a single byte length across the lineage on append and replay`() = withFixture { fixture ->
+        val first = fixture.append("run-1", REVISION_A)
+        val second = fixture.append("run-2", REVISION_B, first)
+        val reused = REVISION_C.copy(executable = REVISION_A.executable)
+        val third = fixture.observationDocument("run-3", reused)
+        val valid = fixture.appendDocument(third, second)
+        val ledger = document(valid)
+        assertEquals(2, ledger.obj("summary").int("distinctCandidateExecutables"))
+
+        val candidate = third.obj("candidate")
+        val wrongSize = candidate.obj("executable").with("bytes", JsonPrimitive(reused.executable.size + 1))
+        val changedCandidate = candidate.with("executable", wrongSize)
+        val changed = third.with("candidate", changedCandidate)
+        val appendFailure = assertFailsWith<IllegalArgumentException> { fixture.appendDocument(changed, second) }
+        assertTrue(appendFailure.message!!.contains("different byte lengths"), appendFailure.message)
+
+        // The last event and its retained observation agree, including the new integrity pin.
+        // Only the first event contradicts this executable's length.
+        val observationBytes = OracleJson.canonicalBytes(changed, LEDGER_JSON_LIMITS)
+        val events = ledger.array("events")
+        val last = events.last()
+            .with("candidate", changedCandidate)
+            .with("observationBytes", JsonPrimitive(observationBytes.size))
+            .with("observationSha256", JsonPrimitive(OracleArtifacts.sha256(observationBytes)))
+            .with("observationBase64", JsonPrimitive(Base64.getEncoder().encodeToString(observationBytes)))
+        val snapshot = OracleJson.canonicalBytes(ledger.with("events", JsonArray(events.dropLast(1) + last)), LEDGER_JSON_LIMITS)
+        val path = fixture.writePrivate("contradictory-length.json", snapshot)
+        val replayFailure = assertFailsWith<IllegalArgumentException> {
+            BehaviorRevisionMismatchLedgerV1Store.replay(
+                path, OracleArtifacts.sha256(snapshot), GccDriverBehaviorMismatchLedger.profile, fixture.inputs,
+            )
+        }
+        assertTrue(replayFailure.message!!.contains("different byte lengths"), replayFailure.message)
+    }
+
+    @Test
     fun `published snapshots replay byte for byte from separately archived inputs and retained observations`() = withFixture { fixture ->
         val failing: (String, JsonObject) -> JsonObject = { id, case ->
             if (id == "compile-stdin") case.with("exitCode", JsonPrimitive(4)) else case
@@ -556,8 +592,8 @@ class GccDriverBehaviorMismatchLedgerTest {
             return writePrivate(observations.resolve("observation-${OracleArtifacts.sha256(bytes)}.json"), bytes)
         }
 
-        fun appendDocument(document: JsonObject): BehaviorRevisionMismatchLedgerV1 =
-            BehaviorRevisionMismatchLedgerV1Store.append(GccDriverBehaviorMismatchLedger.profile, inputs, writeObservation(document))
+        fun appendDocument(document: JsonObject, previous: BehaviorRevisionMismatchLedgerV1? = null): BehaviorRevisionMismatchLedgerV1 =
+            BehaviorRevisionMismatchLedgerV1Store.append(GccDriverBehaviorMismatchLedger.profile, inputs, writeObservation(document), previous)
 
         fun append(
             runId: String,
