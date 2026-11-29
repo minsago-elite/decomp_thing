@@ -65,7 +65,9 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
   let saved: JobArtifactAddress | null = null;
   try { saved = jobArtifactAddress(search); } catch { /* explained below; nothing is read */ }
   const [refresh, setRefresh] = useState(0);
-  const moveFocus = useRef<{ from: Element; to: 'list' | 'detail' | 'inspect'; inspectId?: string | undefined } | null>(null);
+  const moveFocus = useRef<{
+    from: Element; to: 'list' | 'detail' | 'inspect'; inspectId?: string | undefined; onlyIfRemoved?: boolean;
+  } | null>(null);
   const focusLink = (event: MouseEvent, to: 'list' | 'detail' | 'inspect', inspectId?: string) => {
     const from = sameTabNavigationLink(event);
     if (from && from === document.activeElement) moveFocus.current = { from, to, inspectId };
@@ -80,6 +82,7 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
     moveFocus.current = null;
     inspectedByControl.current = null;
     if (!target || (document.activeElement !== target.from && document.activeElement !== document.body)) return;
+    if (target.onlyIfRemoved && target.from.isConnected) return;
     if (target.to === 'detail') {
       inspectedByControl.current = target.inspectId ?? null;
       detailHeading.current?.focus();
@@ -101,8 +104,10 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
       const next = new URLSearchParams(window.location.search).get('artifact');
       if (next && listRows.current?.contains(from) && from.getAttribute('data-inspect') === next) {
         moveFocus.current = { from, to: 'detail', inspectId: next };
-      } else if (artifact && next === null && selection.current?.contains(from)) {
-        moveFocus.current = { from, to: 'inspect', inspectId: artifact };
+      } else if (artifact && artifact !== next && selection.current?.contains(from)) {
+        moveFocus.current = next === null
+          ? { from, to: 'inspect', inspectId: artifact }
+          : { from, to: 'detail', inspectId: next, onlyIfRemoved: true };
       }
     };
     return onRouteTraversal(onHistory);

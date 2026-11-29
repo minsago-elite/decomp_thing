@@ -77,6 +77,26 @@ export async function qualifyArtifactHistory({ fixture, tab, cdp, evaluate, read
     `!!${link(inspect)} && document.activeElement === ${link(inspect)}`, [], 'Back restores inspect focus');
   await transition(() => evaluate(tab, 'history.forward()'), '?' + selection,
     shown + " && document.activeElement?.id === 'selected-artifact-title'", [[detail, 200]], 'Forward focuses reopened inspection');
+  const journal = await evaluate(tab, `[...document.querySelectorAll('${rows}')].find(row =>
+    row.querySelector('h3')?.textContent === 'Progress journal').querySelector('a[data-inspect]').textContent`);
+  const journalId = new URL(await evaluate(tab, link(journal) + '.href')).searchParams.get('artifact');
+  assert.ok(journalId);
+  const journalSearch = '?artifact=' + journalId;
+  const journalRead = [api + '/' + journalId, 200];
+  const journalShown = `document.querySelector('${selected} h3')?.textContent === 'Progress journal'`;
+  const titleFocused = " && document.activeElement?.id === 'selected-artifact-title'";
+  const focusDownload = () => evaluate(tab, `document.querySelector('${selected} a[download]').focus()`);
+  await transition(enter(journal), journalSearch, journalShown, [journalRead], 'inspect progress journal');
+  await focusDownload();
+  await transition(() => evaluate(tab, 'history.back()'), '?' + selection, shown + titleFocused,
+    [[detail, 200]], 'Back from a focused journal download to the report');
+  await focusDownload();
+  await transition(() => evaluate(tab, 'history.forward()'), journalSearch, journalShown + titleFocused,
+    [journalRead], 'Forward from a focused report download to the journal');
+  const closeLink = link('Close the selected artifact');
+  await evaluate(tab, closeLink + '.focus()');
+  await transition(() => evaluate(tab, 'history.back()'), '?' + selection, shown + ' && document.activeElement === ' + closeLink,
+    [[detail, 200]], 'Back between selections keeps focus on Close');
   const next = new URL(await evaluate(tab, link('Next artifact page') + '.href')).searchParams.get('cursor');
   assert.ok(next);
   const second = first + '&cursor=' + next;
@@ -113,5 +133,6 @@ export async function qualifyArtifactHistory({ fixture, tab, cdp, evaluate, read
   await transition(reload, revisionSearch, list(2) + ' && ' + shown,
     [[revisionPage, 200], [detail, 200]], 'restored bytes match saved identity');
   return { firstPageEntries: names, nextPageEntries: 0, cursorBackForwardReload: true,
-    runFilter: runId, revisionFilter: revisionId, inspectedReport: 'exploration.json', changedDetailStatus: 409, staleRowDownloadWithdrawn: true, unrelatedDownloadsPreserved: true, closeRestoresInspectFocus: true, backRestoresInspectFocus: true, forwardFocusesDetail: true };
+    runFilter: runId, revisionFilter: revisionId, inspectedReport: 'exploration.json', changedDetailStatus: 409, staleRowDownloadWithdrawn: true, unrelatedDownloadsPreserved: true, closeRestoresInspectFocus: true, backRestoresInspectFocus: true, forwardFocusesDetail: true,
+    selectedArtifactTraversalRestoresFocus: true, selectedArtifactTraversalPreservesCloseFocus: true };
 }

@@ -308,6 +308,38 @@ it('restores focus after Back closes a focused detail and preserves focus moved 
   } finally { auth.dispose(); }
 });
 
+it('restores focus when traversal between artifacts removes the focused download', async () => {
+  const auth = await session();
+  replies.set(`${api}/${progress.artifactId}`, serveDownloadableProgress());
+  history.replaceState(null, '', catalog({ artifact: exploration.artifactId }));
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const panel = within(await screen.findByRole('region', { name: 'Selected artifact' }));
+    const download = (name: string) => panel.findByRole('link', { name: `Download ${name}` });
+    await download('exploration.json');
+    fireEvent.click(await within(list()).findByRole('link', { name: 'Inspect agent-progress.json from attempt run_example_2' }));
+    (await download('agent-progress.json')).focus();
+    await traverse('back', catalog({ artifact: exploration.artifactId }));
+    const first = await download('exploration.json');
+    expect(document.activeElement?.id).toBe('selected-artifact-title');
+    first.focus();
+    await traverse('forward', catalog({ artifact: progress.artifactId }));
+    await download('agent-progress.json');
+    expect(document.activeElement?.id).toBe('selected-artifact-title');
+
+    const close = panel.getByRole('link', { name: 'Close the selected artifact' });
+    close.focus();
+    await traverse('back', catalog({ artifact: exploration.artifactId }));
+    await download('exploration.json');
+    expect(document.activeElement).toBe(close);
+    const overview = screen.getByRole('link', { name: 'Return to job overview' });
+    overview.focus();
+    await traverse('forward', catalog({ artifact: progress.artifactId }));
+    await download('agent-progress.json');
+    expect(document.activeElement).toBe(overview);
+  } finally { auth.dispose(); }
+});
+
 it('keeps explicit user focus while a keyboard inspection settles', async () => {
   const auth = await session();
   history.replaceState(null, '', catalog());
