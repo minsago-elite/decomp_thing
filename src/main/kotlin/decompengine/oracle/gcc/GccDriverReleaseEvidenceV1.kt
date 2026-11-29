@@ -15,7 +15,7 @@ internal class GccDriverReleaseEvidenceV1 private constructor(evaluation: Releas
 
     companion object {
         private const val CONTRACT = "5fe258b27a74ab6dd1900ddca7e7a38179aa91442b0b99a4a26aba7e21b4b837"
-        private const val ADMISSIONS = "25526553801746f6d3e9c1877f11a75c24ae217dff2688e5232f4d431c2a5954"
+        private const val ADMISSIONS = "7e3ff423db7daa759952e3ec9eb696a196f27e1a4c4dd2f714b4442d0b8c5719"
 
         fun verify(profile: Path, evidence: Path, candidateRevision: String): GccDriverReleaseEvidenceV1 {
             val evaluation = try {
@@ -32,7 +32,7 @@ internal class GccDriverReleaseEvidenceV1 private constructor(evaluation: Releas
             fun read(name: String, pin: String, bound: Int = 128 * 1024) = checkedBytes(profile, name, pin, bound)
             val contract = OracleJson.parse(read("release-evidence-contract.json", CONTRACT)).jsonObject
             val index = OracleJson.parse(read("release-admissions-v1.json", ADMISSIONS)).jsonObject
-            require(index.keys == setOf("schemaVersion", "contractSha256", "admissions", "workflowInventories", "callOracle"))
+            require(index.keys == setOf("schemaVersion", "contractSha256", "admissions", "workflowInventories", "callOracle", "orchestrationContract"))
             require(index["schemaVersion"] == JsonPrimitive(1) && index.string("contractSha256") == CONTRACT)
             val admissions = index.getValue("admissions").jsonObject
 
@@ -67,10 +67,20 @@ internal class GccDriverReleaseEvidenceV1 private constructor(evaluation: Releas
             val allCases = expected.toMutableMap()
             val inventories = index.getValue("workflowInventories").jsonObject
             require(inventories.keys == workflows.toSet())
+            val declaration = OracleJson.parse(checkedRecord(index.getValue("orchestrationContract").jsonObject)).jsonObject
+            val phaseReference = declaration.getValue("provenance").jsonObject.getValue("reference").jsonObject
+            var orchestration: GccReleasePhasePolicy? = null
             for ((workflow, files) in inventories) {
                 for ((file, hash) in files.jsonObject) {
                     val pin = hash.jsonPrimitive.content
-                    GccDriverReleaseInventoryV1.addCases(workflow, pin, read(file, pin, 1024 * 1024), plans, allCases)
+                    val bytes = read(file, pin, 1024 * 1024)
+                    val reference = OracleJson.parse(bytes).jsonObject
+                    if (file == phaseReference.string("path")) {
+                        require(orchestration == null && phaseReference.string("sha256") == pin &&
+                            phaseReference["bytes"] == JsonPrimitive(bytes.size))
+                        orchestration = GccReleasePhasePolicy(workflow, declaration, reference)
+                    }
+                    GccDriverReleaseInventoryV1.addCases(workflow, pin, reference, plans, allCases)
                 }
             }
 
@@ -81,6 +91,7 @@ internal class GccDriverReleaseEvidenceV1 private constructor(evaluation: Releas
                     it.string("id") to it.getValue("minimum").jsonPrimitive.content.toBigDecimal()
                 },
                 expectedCases = allCases,
+                candidateObservation = requireNotNull(orchestration)::project,
                 plans = plans,
                 structural = structural,
                 workflowGaps = workflows,

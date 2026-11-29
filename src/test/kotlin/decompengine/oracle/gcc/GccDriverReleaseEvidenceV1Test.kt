@@ -8,6 +8,7 @@ import kotlinx.serialization.json.*
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.Base64
 import kotlin.test.Test
 import kotlin.test.assertTrue
 import kotlin.test.assertFalse
@@ -28,6 +29,11 @@ class GccDriverReleaseEvidenceV1Test {
     @TempDir lateinit var root: Path
 
     companion object {
+        private val phaseCaptures by lazy {
+            val bytes = Files.readAllBytes(Path.of("oracle/gcc/16.2.0/orchestration-phase-reference.json"))
+            OracleJson.parse(bytes).jsonObject.getValue("cases").jsonArray.map { it.jsonObject }
+                .associate { it.getValue("id").jsonPrimitive.content to it.getValue("observed").jsonObject }
+        }
         private val checked by lazy { GccDriverReleaseEvidenceV1.loadPolicy(Path.of("oracle/gcc/16.2.0")) }
     }
     private val truth = checked.structural
@@ -218,6 +224,36 @@ class GccDriverReleaseEvidenceV1Test {
         }
     }
 
+    private fun streamBytes(value: JsonObject) = Base64.getDecoder().decode(value.getValue("base64").jsonPrimitive.content)
+
+    private fun rawStream(text: String): JsonObject {
+        val bytes = text.toByteArray(Charsets.ISO_8859_1)
+        return buildJsonObject {
+            put("bytes", bytes.size)
+            put("sha256", OracleArtifacts.sha256(bytes))
+            put("base64", Base64.getEncoder().encodeToString(bytes))
+        }
+    }
+
+    private fun driverObservation(key: String, expected: JsonObject): JsonObject {
+        val capture = phaseCaptures[key.substringAfter('/')] ?: return expected
+        fun original(stream: JsonObject) = rawStream(Regex("""<tmp-([0-9]+)>""").replace(
+            streamBytes(stream).toString(Charsets.ISO_8859_1),
+        ) { "/tmp/cc" + it.groupValues[1].padStart(6, '0') })
+        return buildJsonObject {
+            put("exitCode", expected.getValue("exitCode"))
+            put("artifacts", expected.getValue("artifacts"))
+            for (stream in listOf("stdout", "stderr")) put(stream, original(expected.getValue(stream).jsonObject))
+            for (mode in listOf("plan", "executedPhases")) {
+                val result = capture.getValue(mode).jsonObject
+                putJsonObject(mode) {
+                    put("exitCode", result.getValue("exitCode"))
+                    put("stderr", original(result.getValue("stderr").jsonObject))
+                }
+            }
+        }
+    }
+
     private fun qualifyWorkflows(omit: Set<String> = emptySet()): Map<String, JsonObject> {
         val cases = baseCases.toMutableMap()
         for (workflow in checked.workflowGaps) {
@@ -228,7 +264,7 @@ class GccDriverReleaseEvidenceV1Test {
                             JsonObject(it.jsonObject + ("mode" to JsonPrimitive("0o644")))
                         }
                         val expected = JsonObject(observed + ("artifacts" to JsonArray(artifacts)))
-                        cases[key] = expected
+                        cases[key] = driverObservation(key, expected)
                         putJsonObject(key.substringAfter('/')) {
                             put("planSha256", checked.plans.getValue(key))
                             put("expected", expected)
@@ -238,6 +274,45 @@ class GccDriverReleaseEvidenceV1Test {
             }
         }
         return cases
+    }
+
+    @Test
+    fun correctObjectStillRequiresTheDeclaredPlanAndVerbosePhaseArguments() {
+        setupEvidence()
+        val cases = qualifyWorkflows()
+        run("run-1", cases)
+        val key = cases.keys.single { it.endsWith("/compile-to-object") }
+        val correct = cases.getValue(key)
+        for (mode in listOf("plan", "executedPhases")) {
+            run("run-2", cases + (key to JsonObject(correct - mode)))
+            assertEquals("failed", evaluate().checks["run-2/case/$key"], "missing $mode")
+            val original = correct.getValue(mode).jsonObject
+            val text = streamBytes(original.getValue("stderr").jsonObject).toString(Charsets.ISO_8859_1)
+            val changed = text.lineSequence().joinToString("\n") { line ->
+                if (line.startsWith(' ') && line.contains("/cc1 ")) line.replace("-quiet", "-wrong-cc1-argument") else line
+            }
+            assertTrue(changed.contains("-wrong-cc1-argument"))
+            val altered = JsonObject(original + ("stderr" to rawStream(changed)))
+            run("run-2", cases + (key to JsonObject(correct + (mode to altered))))
+            assertEquals("failed", evaluate().checks["run-2/case/$key"], "wrong $mode arguments")
+        }
+    }
+
+    @Test
+    fun onlyPinnedTemporaryNamesNormalizeInAuthenticatedRawDriverDiagnostics() {
+        setupEvidence()
+        val cases = qualifyWorkflows()
+        run("run-1", cases)
+        val key = cases.keys.single { it.endsWith("/failure-link-undefined-symbol") }
+        val correct = cases.getValue(key)
+        val text = streamBytes(correct.getValue("stderr").jsonObject).toString(Charsets.ISO_8859_1)
+        assertTrue("/tmp/cc000001.o" in text)
+        for ((name, verdict) in mapOf("/tmp/ccAb123Z.o" to "passed", "/tmp/ccAb123ZZ.o" to "failed",
+            "/tmp/ccAb12_Z.o" to "failed", "/tmp/ccAb123Z.s" to "failed", "<tmp-1>.o" to "failed")) {
+            val changed = rawStream(text.replace("/tmp/cc000001.o", name))
+            run("run-2", cases + (key to JsonObject(correct + ("stderr" to changed))))
+            assertEquals(verdict, evaluate().checks["run-2/case/$key"], name)
+        }
     }
 
     @Test

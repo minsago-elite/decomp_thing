@@ -34,7 +34,8 @@ pass. A missing or changed profile root yields a single blocking profile state.
 
 The verifier independently pins this contract and `release-admissions-v1.json`
 and rehashes the six named checked inputs, the stripped oracle executable, the
-call oracle, and four versioned workflow inventories.
+call oracle, four versioned workflow inventories, and the #712 orchestration
+identity contract.
 The admissions index assigns one SHA-256 per independently qualified receipt.
 A null entry means no receipt has been admitted for that role. All eight entries
 are currently null. Supplying the reference report, a hash alongside a candidate
@@ -91,11 +92,23 @@ invocation in the immutable inventory. Produced-program IDs append
 `-produced-program` to their driver case ID. The verifier checks the observed
 plan binding before comparing outputs.
 
-Each observation uses the checked corpus's `expected` shape, including the exit
-code, stdout and stderr bytes and the complete artifact array with paths,
-presence, modes and contents. The base corpus has no stream normalizations.
-The verifier compares the entire observation separately for every mandatory
-case in each run, even when another case is missing or fails.
+The 14 driver orchestration cases require three authenticated observations of
+the bound invocation in each run. The plain invocation supplies `exitCode`,
+`stdout`, `stderr`, and `artifacts`. The `plan` object supplies the exit code
+and raw stderr of `-###`. The `executedPhases` object supplies the exit code
+and raw stderr of `-v`. The verifier extracts command lines and compares each
+ordered argv and pipeline connection to the corresponding planned or verbose
+invocation in the pinned #712 declarations. This includes the declared
+verbosity arguments and the observed phase prefix for each failing case.
+
+For these 14 cases each candidate stream contains the raw `base64`, `bytes`
+and `sha256`. After checking those bytes, the verifier applies the inventory's
+`temporary-file-names` rule independently to each stream. A stem matching
+`/tmp/cc[A-Za-z0-9]{6}` gets its first-seen number, and any original suffix
+is preserved. Literal normalized tokens in raw evidence fail verification.
+The verifier compares normalized plain streams byte for byte and compares
+artifact paths, presence, modes, and contents exactly. The separate four
+produced-program observations and the base corpus retain exact stream comparison.
 
 Receipt parsing uses strict bounded oracle JSON, with at most 4 MiB per receipt,
 unique object keys, and exact field sets. Each supplemental corpus has at most

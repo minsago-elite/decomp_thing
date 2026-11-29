@@ -26,5 +26,9 @@
   "callOracle": {
     "path": "call-edge-score.json",
     "sha256": "35ea0fb20d45b8ec6e08e5044144d4f2df844e310baf2172d2946a0c4eec2785"
+  },
+  "orchestrationContract": {
+    "path": "orchestration-identity-contract.json",
+    "sha256": "ac57bfaf55d38db1c6270437f948db9ed295eb1cb4732e79e436cce69a156bbe"
   }
 }

@@ -31,6 +31,7 @@ internal data class ReleaseEvidencePolicy(
     val toolchainImageDigest: String,
     val minimums: Map<String, BigDecimal>,
     val expectedCases: Map<String, JsonObject>,
+    val candidateObservation: (String, JsonObject) -> JsonObject,
     val workflowGaps: List<String>,
     val plans: Map<String, String>,
     val structural: ReleaseStructuralInventory,
@@ -217,7 +218,7 @@ internal class ReleaseEvidenceV1(private val policy: ReleaseEvidencePolicy, priv
                     if (row.string("planSha256") != policy.plans.getValue(id)) throw EvidenceRefusal("stale")
                     val observation = row.getValue("observed")
                     // Equality covers exit status, exact normalized stream bytes and the complete artifact array.
-                    require(observation == expected)
+                    require(policy.candidateObservation(id, observation.jsonObject) == expected)
                 }
             }
         }
@@ -241,7 +242,7 @@ internal class ReleaseEvidenceV1(private val policy: ReleaseEvidencePolicy, priv
             for (stream in listOf("stdout", "stderr")) {
                 val value = expected.getValue(stream).jsonObject
                 require(value.keys == setOf("bytes", "base64", "sha256", "normalizations"))
-                require(value.getValue("normalizations").jsonArray.isEmpty())
+                require(value["normalizations"] == policy.expectedCases.getValue(key).getValue(stream).jsonObject["normalizations"])
                 verifyContent(value)
             }
             val paths = mutableSetOf<String>()

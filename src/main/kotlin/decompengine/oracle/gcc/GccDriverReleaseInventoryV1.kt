@@ -59,9 +59,9 @@ internal object GccDriverReleaseInventoryV1 {
         }),
     )
 
-    fun addCases(workflow: String, pin: String, bytes: ByteArray, plans: MutableMap<String, String>,
+    fun addCases(workflow: String, pin: String, reference: JsonObject, plans: MutableMap<String, String>,
                  expected: MutableMap<String, JsonObject>) {
-        for (row in OracleJson.parse(bytes).jsonObject.getValue("cases").jsonArray.map { it.jsonObject }) {
+        for (row in reference.getValue("cases").jsonArray.map { it.jsonObject }) {
             val id = row.string("id")
             val observed = row.getValue("observed").jsonObject
             fun add(suffix: String, operation: String, observation: JsonObject) {
@@ -73,7 +73,9 @@ internal object GccDriverReleaseInventoryV1 {
                         put(stream, buildJsonObject {
                             val content = observation.getValue(stream).jsonObject
                             for (field in listOf("bytes", "sha256", "base64")) put(field, content.getValue(field))
-                            put("normalizations", JsonArray(emptyList()))
+                            val rules = if (operation == "driver" && "plan" in observed) row.getValue("normalizations")
+                                else JsonArray(emptyList())
+                            put("normalizations", rules)
                         })
                     }
                     putJsonArray("artifacts") {
