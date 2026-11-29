@@ -1,6 +1,7 @@
 import { recoverySummaryCopy as copy } from '../copy/workspace';
 import { message as displayMessage } from '../shared/messages';
 import { useEffect, useState } from 'preact/hooks';
+import { useFocusedPositionAnchor } from '../shared/focusAnchor';
 import { ApiClientError, withApiFailureReference } from '../api/client';
 import type { createApiClient } from '../api/client';
 import type { Recovery } from '../api/generated';
@@ -38,6 +39,9 @@ export function RecoverySummary({ client, refresh }: {
   const data = observation?.value;
   const error = current ? state.error : '';
   const busy = current && state.busy;
+  const hidden = Boolean(data?.inventoryComplete && data.retainedUploadStages === 0 && data.retainedMetadataFiles === 0);
+  // This summary renders above the job list and settles on its own read; the reader's focused row must not move (#527).
+  useFocusedPositionAnchor(hidden ? 'hidden' : `${busy}/${error}/${data ? 'data' : 'reading'}`);
   if (data?.inventoryComplete && data.retainedUploadStages === 0 && data.retainedMetadataFiles === 0) return null;
   return <section aria-labelledby="recovery-summary-title" class="notice">
     <h3 id="recovery-summary-title">{busy ? copy.recoveryInspectionPaused : copy.retainedRecoveryFiles}</h3>

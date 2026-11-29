@@ -204,6 +204,40 @@ it('keeps focused content outside the job list in place when the failed-read not
   scroller.scrollTop = 0;
 });
 
+it('keeps a focused job row in place when the recovery summary settles after the job list', async () => {
+  let finishRecovery: (response: unknown) => void = () => undefined;
+  let refreshed = false;
+  transport.get.mockImplementation(kind => kind === 'jobs' ? Promise.resolve(jobs())
+    : refreshed ? new Promise(resolve => { finishRecovery = resolve; }) : Promise.resolve({ data: empty }));
+  render(<Dashboard basePath="" />);
+  const row = await screen.findByRole('link', { name: 'recovery-example.elf' });
+  await flush();
+  expect(screen.queryByRole('region', { name: 'Retained recovery files' })).toBeNull();
+  const scroller = document.scrollingElement ?? document.documentElement;
+  scroller.scrollTop = 300;
+  // The pending recovery read shows its inspecting status above the list, then disappears once it reports nothing.
+  const rect = vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() => {
+    const top = 1000 + (screen.queryByRole('region', { name: 'Retained recovery files' }) ? 120 : 0) - scroller.scrollTop;
+    return { x: 0, y: top, top, right: 300, bottom: top + 30, left: 0, width: 300, height: 30, toJSON: () => ({}) };
+  });
+  row.focus();
+  const top = row.getBoundingClientRect().top;
+  refreshed = true;
+  screen.getByRole<HTMLButtonElement>('button', { name: 'Refresh jobs' }).click();
+  await waitFor(() => expect(calls('recovery')).toHaveLength(2));
+  await flush();
+  expect(screen.getByRole('region', { name: 'Retained recovery files' })).toBeTruthy();
+  expect(row.getBoundingClientRect().top).toBe(top);
+  // Packaged stale-context flake: the recovery response settles on its own render, after the job list.
+  await act(async () => { finishRecovery({ data: empty }); await Promise.resolve(); });
+  expect(screen.queryByRole('region', { name: 'Retained recovery files' })).toBeNull();
+  expect(document.activeElement).toBe(row);
+  expect(row.getBoundingClientRect().top).toBe(top);
+  expect(scroller.scrollTop).toBe(300);
+  rect.mockRestore();
+  scroller.scrollTop = 0;
+});
+
 it('pauses recovery inspection during uploads and waits for explicit refresh after they settle', async () => {
   let busy = false;
   transport.get.mockImplementation(kind => kind === 'jobs' ? Promise.resolve(jobs()) : busy

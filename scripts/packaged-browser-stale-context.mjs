@@ -304,7 +304,7 @@ export async function qualifyStaleContext({ fixture, tab, cdp, evaluate, ready, 
   historyFocus.removedAttempt = { runId: removedRunId, focus: 'Recorded attempts' };
 
   // Click-away: the reader holds an attempt, starts a refresh, then clicks blank space with the real mouse; every row
-  // survives, so focus stays on the document.
+  // survives, so focus stays where the click put it.
   await cdp.call('Page.navigate', { url: browserOrigin + historyRoute }, tab.sessionId);
   await requireVisibleTarget(tab, cdp, ready, 'history click-away fixture');
   await ready(tab, `(() => { const link = document.querySelector(${JSON.stringify(firstAttempt)}); link?.focus();
@@ -318,7 +318,11 @@ export async function qualifyStaleContext({ fixture, tab, cdp, evaluate, ready, 
   await cdp.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: point.x, y: point.y }, tab.sessionId);
   await cdp.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: point.x, y: point.y, button: 'left', clickCount: 1 }, tab.sessionId);
   await cdp.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: point.x, y: point.y, button: 'left', clickCount: 1 }, tab.sessionId);
-  await ready(tab, 'document.activeElement === document.body', 'history click-away: the click leaves focus on the document');
+  // A click on blank content lands on the document or on <main> (a programmatic focus target), never on a control.
+  await ready(tab, `(() => { const active = document.activeElement;
+    if (!active || active.closest('ul[aria-label="Recorded attempts"]') || active.matches('a, button, input, select, textarea, h2')) return false;
+    active.dataset.staleContextClickAway = 'reader'; return true; })()`, 'history click-away: the click moves focus off the attempt');
+  const clickedTo = await evaluate(tab, `document.activeElement === document.body ? 'document' : document.activeElement.tagName.toLowerCase()`);
   const responsesBeforeRelease = tab.responses.length;
   await release(event, null);
   await waitFor(() => hasSuccessfulResponseAfter(tab.responses, responsesBeforeRelease, historyPath, browserOrigin),
@@ -327,9 +331,10 @@ export async function qualifyStaleContext({ fixture, tab, cdp, evaluate, ready, 
     && !document.body.innerText.includes('Refreshing attempt history')`, 'history click-away: rows rendered');
   // Give a late handoff time to act before asserting it did not.
   await new Promise(resolve => setTimeout(resolve, 500));
-  assert.equal(await evaluate(tab, 'document.activeElement === document.body'), true, 'history click-away: focus was taken from the document');
+  assert.equal(await evaluate(tab, `document.activeElement?.dataset.staleContextClickAway === 'reader'`), true,
+    `history click-away: the refresh moved focus away from where the reader clicked (${clickedTo})`);
   await capture(tab, 'stale-context-history-click-away.png');
-  historyFocus.clickAway = { focus: 'document' };
+  historyFocus.clickAway = { focus: clickedTo };
   records.historyFocus = historyFocus;
 
   await cdp.call('Fetch.disable', {}, tab.sessionId);
