@@ -279,6 +279,7 @@ class WebRecoveryControllerTest {
         f.pending.remove().run()
         val successor = f.attempt(id)
         assertEquals(WorkflowRunState.COMPLETED, successor.state)
+        assertEquals(assertNotNull(pred.evidenceModel).copy(runId = id), successor.evidenceModel)
         assertNotNull(successor.candidate)
         assertNull(successor.acceptedRevision)
         val reports = f.store.runReportsDirectory(f.job.id, id)
@@ -300,7 +301,7 @@ class WebRecoveryControllerTest {
         f.pending.remove().run()
         assertEquals(WorkflowTerminalReason.REFUSED, f.attempt(id).terminalReason)
         assertNull(f.attempt(id).candidate)
-        assertTrue(Files.list(f.store.runReportsDirectory(f.job.id, id)).use { it.findAny().isEmpty })
+        assertTrue(Files.notExists(f.store.runReportsDirectory(f.job.id, id)))
     }
 
     @Test
@@ -314,6 +315,53 @@ class WebRecoveryControllerTest {
             assertEquals(listOf(link), Files.list(reports).use { it.toList() })
             assertContentEquals(bytes, model.readBytes())
         }
+
+    @Test
+    fun `continuation writers retain a private workspace until exclusive publication`() = evidenceRecovery { f, pred, _, _ ->
+        val id = "successor"
+        val reports = f.store.runReportsDirectory(f.job.id, id)
+        val context = DurableWebWorkflowContext(f.job, pred.copy(runId = id), reports)
+        val original = Files.list(f.job.binaryPath.parent).use { it.toList().toSet() }
+        val outcome = publishEvidenceContinuation(context) { workspace ->
+            assertEquals("rwx------", java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(workspace)))
+            Files.writeString(workspace.resolve("journal"), "first")
+            // Another owner reserves the destination before this writer finishes.
+            Files.createDirectory(reports)
+            Files.writeString(reports.resolve("reservation"), "retained")
+            Files.writeString(workspace.resolve("generated"), "last")
+            DurableWebWorkflowOutcome.Completed()
+        }
+        assertEquals(DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.REFUSED), outcome)
+        assertEquals(listOf(reports.resolve("reservation")), Files.list(reports).use { it.toList() })
+        assertEquals(original, Files.list(f.job.binaryPath.parent).use { it.toList().toSet() })
+    }
+
+    @Test
+    fun `cancel and sync failure release the private workspace without returning a commitment`() = evidenceRecovery { f, pred, _, _ ->
+        val reports = f.store.runReportsDirectory(f.job.id, "successor")
+        val context = DurableWebWorkflowContext(f.job, pred.copy(runId = "successor"), reports)
+        val original = Files.list(f.job.binaryPath.parent).use { it.toList().toSet() }
+        assertFailsWith<InterruptedException> {
+            publishEvidenceContinuation(context) { workspace ->
+                Files.writeString(workspace.resolve("progress"), "started")
+                throw InterruptedException()
+            }
+        }
+        assertTrue(Files.notExists(reports))
+        assertEquals(original, Files.list(f.job.binaryPath.parent).use { it.toList().toSet() })
+        assertFailsWith<IOException> {
+            publishEvidenceContinuation(context, synchronize = { directory ->
+                if (decompengine.acp.LinuxFilesystemSyscalls.descriptorPath(directory).toRealPath() == reports.parent)
+                    throw IOException("destination sync unavailable")
+                decompengine.acp.LinuxFilesystemSyscalls.synchronize(directory)
+            }) { workspace ->
+                Files.writeString(workspace.resolve("progress"), "finished")
+                DurableWebWorkflowOutcome.Completed(evidenceModel = assertNotNull(pred.evidenceModel).copy(runId = "successor"))
+            }
+        }
+        assertEquals("finished", Files.readString(reports.resolve("progress")))
+        assertEquals(original, Files.list(f.job.binaryPath.parent).use { it.toList().toSet() })
+    }
 
     @Test
     fun `evidence checkpoint capture admits exactly one MiB and refuses one extra byte`() =
@@ -857,6 +905,33 @@ class WebRecoveryControllerTest {
         error(f.recover(predecessor, input = "unaccepted_revision"), 409, "INPUT_UNVERIFIED")
         error(f.recover(predecessor, key = "http_recovery_input_key_2"), 409, "INPUT_REVISION_CONFLICT")
         assertEquals(1, f.snapshot().attempts.size); assertTrue(f.contexts.isEmpty())
+    }
+
+    @Test
+    fun `failed repair with missing retained source refuses resume before resolving the retry input`() {
+        val repair = productionDurableWebWorkflows(emptyMap()).single { it.workflow == WorkflowKind.REPAIR }
+        val revision = "source_fixture"
+        Fixture(adapter = repair, seed = { store, job ->
+            fun create(request: NewWorkflowAttempt): WorkflowAttempt {
+                val version = (store.inspect(job) as WorkflowJobInspection.Available).snapshot.version
+                val queued = store.create(job, version, request).attempt
+                return store.transition(job, queued.runId, queued.version, WorkflowTransition.Start).attempt
+            }
+            val source = create(NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, LIMITS))
+            store.transition(job, source.runId, source.version, WorkflowTransition.Finish(WorkflowRunState.COMPLETED,
+                WorkflowTerminalReason.COMPLETED, candidate = WorkflowCandidate(revision, SHA)))
+            val predecessor = create(NewWorkflowAttempt(WorkflowKind.REPAIR, repair.limits, revision, repair.harnessCapabilityId))
+            store.transition(job, predecessor.runId, predecessor.version, WorkflowTransition.Finish(WorkflowRunState.FAILED,
+                WorkflowTerminalReason.FAILED))
+        }).use { f ->
+            val id = f.snapshot().attempts.last().runId
+            val controls = f.controls(id).second
+            assertEquals(control(false, "RESUME_UNSUPPORTED"), controls.getValue("resume"))
+            assertEquals(control(false, "INPUT_UNVERIFIED"), controls.getValue("retry"))
+            error(f.recover(id, mode = "resume", input = revision), 409, "RESUME_UNSUPPORTED")
+            error(f.recover(id, mode = "retry", input = revision), 409, "INPUT_UNVERIFIED")
+            assertEquals(2, f.snapshot().attempts.size)
+        }
     }
 
     @Test
