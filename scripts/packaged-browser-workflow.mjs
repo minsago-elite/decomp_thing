@@ -36,8 +36,8 @@ export async function qualifyWorkflow(context) {
   const data = installation.data;
   const result = { executionOfUploadedBinary: false, engine: 'test-owned fake reconstruction adapter' };
   const tabs = [];
-  const need = (target, from, label, method, path, status = 200, streaming = false) =>
-    recordWorkflowResponses(context.requiredTransfers, target, from, { label, method, path, status, streaming });
+  const need = (target, from, label, method, path, status = 200, options = {}) =>
+    recordWorkflowResponses(context.requiredTransfers, target, from, { label, origin, method, path, status, ...options });
   // Hidden tabs pause reads and commands by design, so every driven tab is brought to the front.
   const front = (target) => cdp.call('Page.bringToFront', {}, target.sessionId);
   const tab = async () => {
@@ -141,7 +141,7 @@ export async function qualifyWorkflow(context) {
   await observeCanary(main, 'uploaded job');
   const version = async () => {
     const from = main.requests.length;
-    const etag = await evaluate(main, `fetch('/nested/api/v1/jobs/${jobId}', { headers: { Accept: 'application/json' } }).then(job => job.headers.get('ETag'))`);
+    const etag = await evaluate(main, `fetch('/nested/api/v1/jobs/${jobId}', { headers: { Accept: 'application/json' } }).then(async job => { await job.arrayBuffer(); return job.headers.get('ETag'); })`);
     need(main, from, 'job version for explicit start', 'GET', /\/jobs\/[^/]+$/);
     return etag;
   };
@@ -198,7 +198,7 @@ export async function qualifyWorkflow(context) {
   await step(runId, 1);
   await marker(runId, 'planning');
   await ready(activity, `/planning/i.test(document.querySelector('ol[aria-label="Activity observations"]')?.innerText ?? '')`, 'slow-stream planning observation');
-  need(activity, initialStreamFrom, 'initial activity stream', 'GET', /\/events$/, 200, true);
+  need(activity, initialStreamFrom, 'initial activity stream', 'GET', /\/events$/, 200, { streaming: true });
   await cdp.call('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }, activity.sessionId);
   await evaluate(activity, `dispatchEvent(new Event('offline'))`);
   await ready(activity, `document.body.innerText.includes('Browser reports offline. Activity reads are suspended.')`, 'truthful offline activity');
@@ -215,7 +215,7 @@ export async function qualifyWorkflow(context) {
   await cdp.call('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }, activity.sessionId);
   await evaluate(activity, `dispatchEvent(new Event('online'))`);
   await ready(activity, `!document.body.innerText.includes('Browser reports offline.') && /agent_running/i.test(document.querySelector('ol[aria-label="Activity observations"]')?.innerText ?? '')`, 'new observation delivered after reconnect');
-  need(activity, reconnectFrom, 'reconnected activity stream', 'GET', /\/events$/, 200, true);
+  need(activity, reconnectFrom, 'reconnected activity stream', 'GET', /\/events$/, 200, { streaming: true });
   const sequences = await evaluate(activity, observed);
   assert.equal(new Set(sequences).size, sequences.length, `Reconnect duplicated observations: ${sequences}`);
   assert.ok(Math.max(...sequences) > Math.max(...beforeReconnect), `Reconnect delivered no newer observation: ${beforeReconnect} -> ${sequences}`);
@@ -329,14 +329,20 @@ async function verifyAndDownloadArchive(context, target, jobId, runId, expectedS
   const terminal = await ready(target, `['verified', 'failed'].includes(${archiveState}) && ${archiveState}`, 'terminal source archive verification');
   assert.equal(terminal, 'verified', await evaluate(target, `document.querySelector('[data-archive-state]')?.innerText`));
   need(target, verifyFrom, 'archive verification', 'POST', /\/archive-verifications$/, 202);
+  need(target, verifyFrom, 'archive verification poll', 'GET', /\/archive-verifications\/[^/]+$/, 200, { optional: true });
   const text = 'Download the verified source archive (ZIP)';
   await ready(target, `document.querySelector('[data-archive-state="verified"]') &&
     [...document.querySelectorAll('.source-archive a[download]')].some(link => link.textContent === ${JSON.stringify(text)})`,
   'verified source archive download link');
   const expected = await fs.readFile(join(context.installation.data, jobId, 'reports', 'runs', runId, 'source-tree.zip'));
+  need(target, verifyFrom, 'verified archive status', 'GET', /\/source-archive$/);
+  const downloadFrom = target.requests.length;
   const result = await nativeDownloadByClick({ cdp, tab: target, evaluate, waitFor, directory: join(context.installation.work, 'workflow-download'),
     text, expected, expectedFilename: 'source-tree.zip', activation: 'keyboard' });
   assert.equal(result.sha256, expectedSha256, 'The browser archive differs from the independently verified ZIP');
+  const [archive] = need(target, downloadFrom, 'verified archive download', 'GET', /\/artifacts\/[^/]+\/content$/, 200,
+    { nativeDownload: true });
+  target.transfers.capturedBody(archive.requestId, archive.url, result.bytes);
   return result;
 }
 
@@ -378,8 +384,10 @@ async function inspectSources(context, target, jobId, runId, need) {
   await evaluate(target, `${button('Highlight displayed rows locally')}.click()`);
   await ready(target, `document.body.innerText.includes('Local colors applied.')`, 'bundled highlight worker output');
   const committed = await evaluate(target, committedDigest);
+  const digestFrom = target.requests.length;
   await evaluate(target, `[...document.querySelectorAll('button')].find(button => button.textContent === 'Check file digest').click()`);
   await ready(target, `document.body.innerText.includes('The server reported matching bytes, size and recorded digest')`, 'server digest check');
+  need(target, digestFrom, 'source digest check', 'HEAD', /\/source-files\/[^/]+\/content$/);
   const downloadFrom = target.requests.length;
   const download = await evaluate(target, `(async () => {
     const link = [...document.querySelectorAll('a')].find(a => a.textContent === 'Download complete recorded input');

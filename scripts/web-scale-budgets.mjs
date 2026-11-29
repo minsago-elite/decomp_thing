@@ -150,7 +150,7 @@ export function createTransferLedger(maximumRequests = 20000) {
     const head = item.head;
     const recovered = item.aborted && head &&
       (item.delivered === head.bodyBytes || item.captured === head.bodyBytes) ? head.headBytes + head.bodyBytes : 0;
-    const exact = item.totalBytes || recovered;
+    const exact = item.redirected ? 0 : item.totalBytes || recovered;
     return { requestId, url: item.url, bytes: Math.max(exact, item.bytes), finished: exact > 0 };
   };
   const entries = () => {
@@ -171,7 +171,7 @@ export function createTransferLedger(maximumRequests = 20000) {
     },
     redirected(requestId, url) {
       const item = entry(requestId, url);
-      if (item) item.head = null;
+      if (item) { item.head = null; item.redirected = true; }
     },
     aborted(requestId, url) {
       const item = entry(requestId, url);
@@ -203,25 +203,35 @@ export function measureDashboardTransfers(ledger, pageIds, expectedPages = 50) {
 }
 
 /** Bind a demonstrated journey step to its own target and request IDs, never to a URL timing entry. */
-export function recordWorkflowResponses(required, target, requestFrom, { label, method, path, status, streaming = false }) {
-  const candidates = target.requests.slice(requestFrom).filter(request =>
-    request.method === method && path.test(new URL(request.url).pathname));
+export function recordWorkflowResponses(required, target, requestFrom,
+  { label, origin, method, path, status, streaming = false, optional = false, nativeDownload = false }) {
+  const candidates = target.requests.slice(requestFrom).filter(request => {
+    const url = new URL(request.url);
+    return (!origin || url.origin === origin) && url.pathname.startsWith('/nested/api/v1/') &&
+      request.method === method && path.test(url.pathname);
+  });
   const matched = candidates.filter(request => target.responses.some(response =>
-    response.requestId === request.requestId && response.status === status));
-  if (!matched.length) throw new Error(`Missing workflow API response for ${label}`);
+    response.requestId === request.requestId && response.status === status) ||
+    (nativeDownload && target.wireStatuses.get(request.requestId) === status));
+  if ((!optional && !matched.length) || (nativeDownload && candidates.length !== 1)) {
+    throw new Error(`Missing or ambiguous workflow API response for ${label}`);
+  }
   for (const { requestId } of matched) required.push({ target, requestId, label, streaming });
+  return matched;
 }
 
 export function measureWorkflowTransfers(targets, required) {
   const api = new Map(targets.map(target => [target, new Map(target.transfers.entries()
     .filter(entry => entry.url?.includes('/api/v1/')).map(entry => [entry.requestId, entry]))]));
   if (!required.length) throw new Error('Missing required workflow API responses');
+  const missing = new Set();
   for (const { target, requestId, label, streaming } of required) {
     const entry = api.get(target)?.get(requestId);
     if (!entry || entry.bytes <= 0 || (!streaming && !entry.finished)) {
-      throw new Error(`Missing workflow API payload evidence for ${label}`);
+      missing.add(label);
     }
   }
+  if (missing.size) throw new Error(`Missing workflow API payload evidence for ${[...missing].join(', ')}`);
   return [...api.values()].flatMap(entries => [...entries.values()]).reduce((sum, entry) => sum + entry.bytes, 0);
 }
 

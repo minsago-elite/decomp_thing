@@ -366,7 +366,7 @@ async function makeTarget({ cspProbe = false, cacheEnabled = false, newWindow = 
 
 async function setupTarget({ targetId, sessionId, step, initialization, cspProbe, cacheEnabled }) {
   const state = { targetId, sessionId, cspProbe, cacheEnabled, requests: [], responses: [], exceptions: [], requestUrls: new Map(),
-    requestMethods: new Map(), listingRequestUrls: new Map(),
+    requestMethods: new Map(), listingRequestUrls: new Map(), wireStatuses: new Map(),
     initializationComplete: false,
     cacheRequests: [], cacheResponses: [], cacheRequestIds: new Set(),
     documentRequests: [], pendingDocumentRequests: new Map(), orphanDocumentResponses: [],
@@ -389,6 +389,7 @@ async function setupTarget({ targetId, sessionId, step, initialization, cspProbe
   cdp.on('Network.requestWillBeSentExtraInfo', observeExtraHeaders, sessionId);
   cdp.on('Network.responseReceivedExtraInfo', event => {
     observeExtraHeaders(event);
+    state.wireStatuses.set(event.requestId, event.statusCode);
     state.transfers.headers(event.requestId, state.requestUrls.get(event.requestId), event.headersText);
   }, sessionId);
   cdp.on('Network.requestWillBeSent', (event) => {
@@ -1801,6 +1802,7 @@ try {
     if (serverCanary.leaked) {
       report.status = 'failed';
       recordPrimaryError(report, 'The server secret canary escaped through server output');
+      delete report.applicationError;
       process.exitCode = 1;
     }
     if (report.workflow?.canary) report.workflow.canary.serverLog = !serverCanary.leaked;
@@ -1843,7 +1845,8 @@ try {
     const browserText = entries => entries.map(entry => ({ ...entry, text: safeText(entry.text, 2000) }));
     await writeArtifact('console.json', JSON.stringify(safeEvidence(targets.filter(target => !target.cspProbe).map((target, index) =>
       ({ target: index, console: browserText(target.console), log: browserText(target.log), exceptions: target.exceptions }))), null, 2) + '\n');
-    await writeArtifact('server.log', safeDiagnostic(completeProcessTail(serverLog, 2097152)));
+    await writeArtifact('server.log', values.mode === 'workflow' && serverCanary.leaked
+      ? 'Server log withheld after detecting a canary leak.\n' : safeDiagnostic(completeProcessTail(serverLog, 2097152)));
     const safeTrace = trace.map(step => ({ ...step, label: safeText(step.label, 200) }));
     await writeArtifact('trace.json', JSON.stringify(safeTrace, null, 2) + '\n');
     report.artifacts = ['report.json', 'console.json', 'server.log', 'trace.json', ...(report.failureScreenshots ?? [])];
