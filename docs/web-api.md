@@ -1621,6 +1621,29 @@ families, local highlighting and full D0 physical budgets remain open. Bootstrap
 source chunk advertising reports the enforced 131,072-byte range ceiling; it does not
 qualify those gates.
 
+### Served source file families
+
+The server serves source files only for the families declared by its built-in
+generated-C profiles (`generated-c-make-v1` and `generated-c-ninja-v1`, plus their
+evidence-only variants). Every family is declared UTF-8 text, `VIEWABLE` and
+`ARCHIVE_PAYLOAD`, so each has bounded previews and a complete download:
+
+| Family | Recorded paths | Commitment |
+| --- | --- | --- |
+| C implementation | `src/main.c`, `src/modules/{module}.c` | source input |
+| C headers | `include/decomp_types.h`, `include/modules/{module}.h`, `src/modules/{module}_internal.h` | source input |
+| Build definition | `Makefile` (Make) or `build.ninja` (Ninja) | source input |
+| JSON reports | `reports/modules/{module}.json`, `reports/agent-executions/{module}.json`, `reports/program_model.json`, `reports/module_plan.json`, `reports/confidence.json`, `reports/toolchain.json` | manifest digest |
+| Markdown note | `UNRESOLVED.md`, shown as plain text | manifest digest |
+
+No profile declares C++ sources or a binary family, so `declared-binary` is unreachable
+for served generated trees. Binary bytes inside a declared text file use the
+`invalid-utf8` hex fallback, and a line over 256 KiB uses `line-too-long`. Build logs
+are not source files. They are attempt artifacts, read through the attempt build-log
+range and content routes described in [Attempt build log ranges](#attempt-build-log-ranges).
+`WebRevisionSourceContentTest` pins this family list. Adding a family must change
+that test and this table together.
+
 ### Explicit source download digest observation
 
 Successful source `content` GET/HEAD responses now include
@@ -2048,7 +2071,15 @@ through directories, previews, line links with reload, inert markup, the invalid
 fallback, JSON and Markdown manifest entries, the bundled highlight worker (its URL must be
 the packaged `assets/highlight.worker-*.js`; it exits after one answer and is terminated
 when the viewer is left while it is pending) and the parent comparison with its patch at
-320 px. Physical D0 timing/memory/workload budgets remain open.
+320 px. It also opens one file of every served family. The real clipboard copy of an exact
+historical line range must equal that revision's original bytes from the linked offset,
+with no line numbers or U+ markers. The journey downloads complete files natively: a C
+file with its committed-digest headers, a binary file, and a file with a line over 256 KiB.
+It reads the binary file through the complete-range `invalid-utf8` hex view and the long
+line through bounded `line-too-long` hex ranges, neither of which offers a text copy. The
+attempt's build log is read through the attempt log view and its content attachment. It
+never appears in the source manifest listing. Physical D0 timing/memory/workload budgets
+remain open.
 
 ### Bounded source preview consumer
 

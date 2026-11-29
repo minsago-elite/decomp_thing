@@ -100,6 +100,30 @@ class WebRevisionSourceContentTest {
         assertEquals("78787878", text(first)); assertEquals("4", next(first)); assertContentEquals(over, content.download())
     }
 
+    /** The served file families, as docs/web-api.md lists them. A new family must update both deliberately. */
+    @Test fun `web source profiles serve only declared generated C build JSON and Markdown text families`() {
+        val profiles = defaultWebSourceProfiles()
+        assertEquals(setOf(GeneratedCMakeReconstructionProfile.PROFILE_ID, GeneratedCNinjaReconstructionProfile.PROFILE_ID),
+            profiles.map { it.id }.toSet())
+        val declarations = profiles.flatMap { it.layout.declarations }
+        assertEquals(setOf(
+            "src/modules/{module}.c", "src/main.c",
+            "include/decomp_types.h", "include/modules/{module}.h", "src/modules/{module}_internal.h",
+            "Makefile", "build.ninja",
+            "reports/modules/{module}.json", "reports/agent-executions/{module}.json", "reports/program_model.json",
+            "reports/module_plan.json", "reports/confidence.json", "reports/toolchain.json",
+            "UNRESOLVED.md",
+        ), declarations.map { it.pathTemplate }.toSet())
+        for (declaration in declarations) {
+            // Every family is declared UTF-8 text, previewable and completely downloadable; binary content
+            // inside one is shown through the invalid-UTF-8 fallback, so declared-binary is unreachable here.
+            assertEquals(ProjectContentKind.UTF8_TEXT, declaration.contentKind, declaration.id)
+            assertTrue(ProjectFileRole.VIEWABLE in declaration.roles && ProjectFileRole.ARCHIVE_PAYLOAD in declaration.roles, declaration.id)
+        }
+        // No C++ sources, and build logs stay attempt artifacts read through the attempt log capability.
+        assertTrue(declarations.none { declaration -> listOf(".cpp", ".cc", ".cxx", ".hpp", ".log").any { declaration.pathTemplate.endsWith(it) } })
+    }
+
     @Test fun `canonical query bounds character boundaries empty files and metadata expiry are explicit`() {
         for (query in listOf("offset=-1", "offset=01", "offset=8388609", "maxBytes=3", "maxBytes=131073", "offset=1&offset=2",
             "maxBytes=x", "path=src/a.c", "offset=%30", "metadataVersion=unknown", "offset=0&")) {
