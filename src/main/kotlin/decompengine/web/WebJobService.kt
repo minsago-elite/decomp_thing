@@ -606,15 +606,14 @@ class WebJobService(
         var seedBytes = 0L
         var seedEligible = seedBefore != null
         try {
-            val publishers = registrations.filterValues { it.adapter.publication != null }.keys
+            val hasPublishers = registrations.values.any { it.adapter.publication != null }
             val pendingJobIds = mutableListOf<String>()
             val counts = IntArray(WorkflowRecoveryDisposition.entries.size)
             acquired.recoverForStartup(limits = startupRecoveryLimits, budget = budget,
                 observeRecovered = { snapshot ->
-                    if (publishers.isNotEmpty()) {
+                    if (hasPublishers) {
                         snapshot.attempts.forEach { counts[it.recoveryDisposition.ordinal]++ }
-                        val latest = snapshot.latestRun
-                        if (latest != null && latest.publicationPending && (latest.workflow to latest.harnessCapabilityId) in publishers) {
+                        if (snapshot.latestRun?.let(::startupPublisher) != null) {
                             pendingJobIds += snapshot.jobId
                         }
                     }
@@ -683,8 +682,8 @@ class WebJobService(
                 }
             }
             attemptReadLifetime.write { attempts = acquired }
-            if (publishers.isNotEmpty()) reconcileStartupPublications(acquired, pendingJobIds, counts, budget)
-            budget.checkpoint()
+            if (hasPublishers) reconcileStartupPublications(acquired, pendingJobIds, counts, budget)
+            budget.checkCancellation()
             return acquired
         } catch (failure: Throwable) {
             attemptReadLifetime.write { attempts = null }
@@ -1778,6 +1777,7 @@ class WebJobService(
             try {
                 owner.recordAcceptedRevision(jobId, current.runId, view.snapshot.version, current.version, reference, startup).attempt
             } catch (failure: WorkflowStoreException) {
+                if (startup != null && failure.outcomeUnknown) throw failure
                 if (failure.outcomeUnknown) publicationFailures[jobId] = WebJobDiagnostic(jobId, "RECOVERY_REQUIRED",
                     "Acceptance publication is uncertain. Reopen storage to reconcile before admitting more work.")
                 null
@@ -1793,37 +1793,54 @@ class WebJobService(
         budget: decompengine.jobs.WorkflowStartupRecoveryBudget,
     ) {
         var published = 0
-        // The initial scan retained only IDs. Revalidate each selected job under the same budget.
         for (jobId in pendingJobIds) {
-            budget.checkpoint()
-            var jobBytes: ByteArray? = null
-            val snapshot = (owner.inspectForListing(
-                jobId,
-                { relative, maximum -> budget.read(store.storageRoot, relative, maximum).also {
-                    if (relative.endsWith("/job.json")) jobBytes = it
-                } },
-            ) { it } as? WorkflowJobInspection.Available)?.snapshot ?: continue
-            val latest = snapshot.latestRun?.takeIf { it.publicationPending } ?: continue
-            val registration = registrations[latest.workflow to latest.harnessCapabilityId] ?: continue
-            val publication = registration.adapter.publication ?: continue
-            checkPublicationOwnership(jobId, latest.runId, startup = true)
-            val reference = try {
-                val job = store.decodeJobRecord(jobId, decompengine.oracle.core.OracleJson.parse(checkNotNull(jobBytes)) as kotlinx.serialization.json.JsonObject)
-                publication.verify(DurableWebWorkflowPublicationContext(job, latest, store.runReportsDirectory(jobId, latest.runId),
-                    budget::checkpoint, budget::reserveEvidence, budget::reserveEvidenceEntry))
-            } catch (_: Exception) { null }
-            budget.checkpoint() // A diagnostic reader/adapter cannot swallow cancellation or exhaustion.
-            if (reference == null) continue
-            val recorded = recordAcceptance(jobId, latest, reference, budget)
-            budget.checkpoint()
-            if (recorded != null) {
+            try {
+                if (!reconcileStartupPublication(owner, jobId, budget)) continue
+                startupCollectionSeed = null // The scan's row predates this durable acceptance.
                 published++
                 counts[WorkflowRecoveryDisposition.COMPLETED_UNPUBLISHED.ordinal]--
                 counts[WorkflowRecoveryDisposition.ACCEPTED.ordinal]++
+            } catch (failure: WorkflowStoreException) {
+                if (!budget.isReadOrRetentionLimit(failure)) throw failure
+                break // No budgeted reads for any remaining job this startup.
             }
         }
         startupReconciliation = WebStartupReconciliation(
             WorkflowRecoveryDisposition.entries.associateWith { counts[it.ordinal] }, published)
+    }
+
+    private fun startupPublisher(attempt: WorkflowAttempt): DurableWebWorkflowPublication? {
+        if (!attempt.publicationPending) return null
+        return registrations[attempt.workflow to attempt.harnessCapabilityId]?.adapter?.publication
+            ?.takeIf { it.eligibleForStartup(attempt) }
+    }
+
+    /** Recheck the job and its publisher under the original scan's budget. */
+    private fun reconcileStartupPublication(owner: WorkflowAttemptStore, jobId: String,
+        budget: decompengine.jobs.WorkflowStartupRecoveryBudget,
+    ): Boolean {
+        budget.checkpoint()
+        var jobBytes: ByteArray? = null
+        val latest = owner.inspectForListing(jobId, { relative, maximum ->
+            budget.read(store.storageRoot, relative, maximum).also { if (relative.endsWith("/job.json")) jobBytes = it }
+        }) { it.snapshot.latestRun } ?: return false
+        val publication = startupPublisher(latest) ?: return false
+        checkPublicationOwnership(jobId, latest.runId, startup = true)
+        val reference = try {
+            val job = store.decodeJobRecord(jobId, OracleJson.parse(checkNotNull(jobBytes)).jsonObject)
+            publication.verify(DurableWebWorkflowPublicationContext(job, latest, store.runReportsDirectory(jobId, latest.runId),
+                budget::checkpoint, budget::reserveEvidence, budget::reserveEvidenceEntry))
+        } catch (failure: WorkflowStoreException) {
+            if (failure.code == "RECOVERY_CANCELLED" || failure.outcomeUnknown) throw failure
+            null
+        } catch (failure: java.util.concurrent.CancellationException) {
+            throw failure
+        } catch (failure: Exception) {
+            if (failure is InterruptedException) Thread.currentThread().interrupt()
+            null
+        }
+        budget.checkpoint() // Verification may withhold a capture failure.
+        return reference != null && recordAcceptance(jobId, latest, reference, budget) != null
     }
 
     @Volatile private var startupReconciliation: WebStartupReconciliation? = null

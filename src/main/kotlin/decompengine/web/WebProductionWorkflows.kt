@@ -7,6 +7,7 @@ import decompengine.exploration.AutomaticExplorer
 import decompengine.exploration.CandidateInput
 import decompengine.exploration.CandidateSource
 import decompengine.jobs.BestEffortProgressJournal
+import decompengine.jobs.WorkflowAttempt
 import decompengine.jobs.WorkflowCandidate
 import decompengine.jobs.WorkflowExecutionLimits
 import decompengine.jobs.WorkflowRepairBinding
@@ -266,8 +267,10 @@ internal class RepairWorkflowAdapter(
         requiredTools = listOf("sandbox", "agent-harness", "c-toolchain"))
     // Bounded read-only attestation of the dispatch-bound graph, installed sources and receipt body.
     // An attempt without a persisted repair binding is never scanned for acceptance.
-    override val publication: DurableWebWorkflowPublication =
-        DurableWebWorkflowPublication { context -> verifyRepairAcceptance(context, acceptanceLimits) }
+    override val publication = object : DurableWebWorkflowPublication {
+        override fun eligibleForStartup(attempt: WorkflowAttempt) = attempt.repairBinding != null
+        override fun verify(context: DurableWebWorkflowPublicationContext) = verifyRepairAcceptance(context, acceptanceLimits)
+    }
     private val harness = when (harnessCapabilityId) {
         "agent-legacy-openai" -> "legacy-openai"
         else -> "acp"

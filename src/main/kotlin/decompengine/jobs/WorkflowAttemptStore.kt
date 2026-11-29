@@ -508,7 +508,8 @@ class WorkflowAttemptStore private constructor(
         if (startup == null) persist(directory, updated) else {
             val replacement = encodeSnapshot(updated)
             startup.retain(replacement.size.toLong())
-            persistPrepared(directory, replacement, startup::checkpoint)
+            // All budgeted preparation is complete before the first write.
+            persistPrepared(directory, replacement, startup::checkCancellation)
         }
         WorkflowMutation(updated, attempt)
     }
@@ -1009,7 +1010,12 @@ internal class WorkflowStartupRecoveryBudget(
     }
 
     fun checkpoint() {
+        checkCancellation()
         refusal?.let { throw it }
+    }
+
+    /** Startup can open after optional reads exhaust the budget, but cancellation still wins. */
+    fun checkCancellation() {
         if (cancelled || Thread.currentThread().isInterrupted || cancellation()) {
             cancelled = true
             throw WorkflowStoreException("RECOVERY_CANCELLED", if (changesStarted)
@@ -1017,6 +1023,11 @@ internal class WorkflowStartupRecoveryBudget(
                 else "Startup recovery was cancelled before any recovery changes.", changesStarted)
         }
     }
+
+    /** Only our own reservation/read limit can defer publication. Writes never charge the budget. */
+    fun isReadOrRetentionLimit(failure: WorkflowStoreException): Boolean =
+        failure === refusal && failure.code == "STORE_LIMIT"
+
     fun entry() {
         checkpoint()
         if (entries >= limits.maximumEntries) refuse("STORE_LIMIT", "Startup recovery exceeds its complete root-entry limit.")

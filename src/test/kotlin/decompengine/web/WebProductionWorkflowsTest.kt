@@ -966,7 +966,92 @@ class WebProductionWorkflowsTest {
     }
 
     @Test
-    fun `startup graph captures share the recovery budget and preserve partial publication uncertainty`() = withRoot { root ->
+    fun `the initial scan excludes unbound production repairs without excluding other repair publishers`() = withRoot { root ->
+        val store = JobStore(root)
+        val (unboundJob, boundJob) = List(2) { store.createFromUpload("repair.elf", elfFixture()) }.sortedBy { it.id }
+        val candidate = WorkflowCandidate("revision_unbound", "a".repeat(64))
+        val unbound = WorkflowAttemptStore.open(root).use { owner ->
+            val snapshot = (owner.inspect(unboundJob.id) as WorkflowJobInspection.Available).snapshot
+            val queued = owner.create(unboundJob.id, snapshot.version, NewWorkflowAttempt(WorkflowKind.REPAIR,
+                WebWorkflowDefaults.REPAIR, "source_input", "agent-acp")).attempt
+            val started = owner.transition(unboundJob.id, queued.runId, queued.version, WorkflowTransition.Start).attempt
+            owner.transition(unboundJob.id, started.runId, started.version, WorkflowTransition.Finish(
+                WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED, candidate)).attempt
+        }
+        assertTrue(unbound.publicationPending)
+        assertNull(unbound.repairBinding)
+        val bound = completedRepairFixture(store, boundJob)
+        var evidence = 0L
+        val expected = assertNotNull(verifyRepairAcceptance(DurableWebWorkflowPublicationContext(boundJob, bound,
+            store.runReportsDirectory(boundJob.id, bound.runId), reserveCapture = { evidence += it })))
+        fun metadata(job: Job) = Files.size(root.resolve("${job.id}/job.json")) + Files.size(root.resolve("${job.id}/workflow-state.json"))
+        // Even one reread of the earlier unbound repair would displace the later acceptance.
+        val allowance = metadata(unboundJob) + 4 * metadata(boundJob) + evidence
+        val engines = FakeEngines()
+        val repair = RepairWorkflowAdapter(engines, FAST, "agent-acp")
+        service(store, listOf(repair)).use { service ->
+            service.initializeExistingStorage(WorkflowStartupRecoveryLimits(maximumReadBytes = allowance)) { false }
+            assertEquals(expected, service.getAttempt(boundJob.id, bound.runId).acceptedRevision)
+            assertTrue(service.getAttempt(unboundJob.id, unbound.runId).publicationPending)
+            assertEquals(1, service.startupReconciliation()!!.dispositions[WorkflowRecoveryDisposition.COMPLETED_UNPUBLISHED])
+        }
+        val alternate = object : DurableWebWorkflowAdapter by repair {
+            override val publication = DurableWebWorkflowPublication { context ->
+                assertEquals(unbound, context.attempt)
+                WorkflowAcceptanceReference(unboundJob.id, unbound.runId, candidate.revisionId, candidate.sourceSha256,
+                    "graph_node", "artifact_id", "b".repeat(64))
+            }
+        }
+        service(store, listOf(alternate)).use { service ->
+            service.initializeExistingStorage()
+            assertEquals(1, service.startupReconciliation()!!.publishedAcceptances)
+            assertNotNull(service.getAttempt(unboundJob.id, unbound.runId).acceptedRevision)
+        }
+        assertEquals(0, engines.calls.get())
+    }
+
+    @Test
+    fun `mandatory exhaustion fails while optional metadata evidence and commit preparation limits defer`() = withRoot { root ->
+        val store = JobStore(root)
+        val job = store.createFromUpload("budget.elf", elfFixture())
+        val attempt = completedRepairFixture(store, job)
+        val state = root.resolve("${job.id}/workflow-state.json")
+        val before = state.readBytes()
+        val metadata = Files.size(root.resolve("${job.id}/job.json")) + before.size
+        var evidence = 0L
+        assertNotNull(verifyRepairAcceptance(DurableWebWorkflowPublicationContext(job, attempt,
+            store.runReportsDirectory(job.id, attempt.runId), reserveCapture = { evidence += it })))
+        val engines = FakeEngines()
+        service(store, adapters(engines)).use { service ->
+            val failure = assertFailsWith<WorkflowStoreException> {
+                service.initializeExistingStorage(WorkflowStartupRecoveryLimits(maximumReadBytes = metadata - 1)) { false }
+            }
+            assertEquals("STORE_LIMIT", failure.code)
+            assertFalse(failure.outcomeUnknown)
+        }
+        for (limits in listOf(
+            WorkflowStartupRecoveryLimits(maximumReadBytes = 2 * metadata - 1),
+            WorkflowStartupRecoveryLimits(maximumReadBytes = 2 * metadata + evidence - 1),
+            WorkflowStartupRecoveryLimits(maximumReadBytes = 4 * metadata + evidence - 1),
+            WorkflowStartupRecoveryLimits(maximumPlanBytes = evidence),
+        )) {
+            service(store, adapters(engines)).use { service ->
+                service.dashboardFreshnessClock = { Long.MAX_VALUE }
+                service.initializeExistingStorage(limits) { false }
+                val result = assertNotNull(service.startupReconciliation())
+                assertEquals(0, result.publishedAcceptances)
+                assertEquals(1, result.dispositions[WorkflowRecoveryDisposition.COMPLETED_UNPUBLISHED])
+                assertTrue(service.getAttempt(job.id, attempt.runId).publicationPending)
+                val seed = assertNotNull(service.takeDashboardCollectionSeed())
+                assertEquals(webJob(service.presentation(job.id)), seed.rows.single().item)
+            }
+            assertContentEquals(before, state.readBytes())
+        }
+        assertEquals(0, engines.calls.get())
+    }
+
+    @Test
+    fun `startup graph captures share the recovery budget and preserve earlier publications across restart`() = withRoot { root ->
         val store = JobStore(root)
         val jobs = List(2) { store.createFromUpload("pending.elf", elfFixture()) }.sortedBy { it.id }
         val attempts = jobs.associate { it.id to completedRepairFixture(store, it) }
@@ -982,21 +1067,30 @@ class WebProductionWorkflowsTest {
         val allowance = jobs.sumOf(::metadataBytes) + 3 * metadataBytes(first) + metadataBytes(second) + firstCaptureBytes + Files.size(secondGraph) - 1
         val engines = FakeEngines()
         service(store, adapters(engines)).use { service ->
-            val failure = assertFailsWith<WorkflowStoreException> {
-                service.initializeExistingStorage(WorkflowStartupRecoveryLimits(maximumReadBytes = allowance)) { false }
-            }
-            assertEquals("STORE_LIMIT", failure.code); assertTrue(failure.outcomeUnknown)
+            service.dashboardFreshnessClock = { Long.MAX_VALUE }
+            service.initializeExistingStorage(WorkflowStartupRecoveryLimits(maximumReadBytes = allowance)) { false }
+            val result = assertNotNull(service.startupReconciliation())
+            assertEquals(1, result.publishedAcceptances)
+            assertEquals(1, result.dispositions[WorkflowRecoveryDisposition.ACCEPTED])
+            assertEquals(1, result.dispositions[WorkflowRecoveryDisposition.COMPLETED_UNPUBLISHED])
+            assertNotNull(service.getAttempt(first.id, attempts.getValue(first.id).runId).acceptedRevision)
+            assertTrue(service.getAttempt(second.id, attempts.getValue(second.id).runId).publicationPending)
+            assertNull(service.takeDashboardCollectionSeed(), "the seed predates the first acceptance")
         }
-        WorkflowAttemptStore.open(root).use { owner ->
-            fun latest(job: Job) = (owner.inspect(job.id) as WorkflowJobInspection.Available).snapshot.latestRun!!
-            assertNotNull(latest(first).acceptedRevision)
-            assertNull(latest(second).acceptedRevision)
+        val firstState = root.resolve("${first.id}/workflow-state.json").readBytes()
+        service(store, adapters(engines)).use { service ->
+            service.initializeExistingStorage(WorkflowStartupRecoveryLimits(maximumReadBytes = allowance)) { false }
+            val result = assertNotNull(service.startupReconciliation())
+            assertEquals(1, result.publishedAcceptances)
+            assertEquals(2, result.dispositions[WorkflowRecoveryDisposition.ACCEPTED])
+            assertNotNull(service.getAttempt(second.id, attempts.getValue(second.id).runId).acceptedRevision)
         }
+        assertContentEquals(firstState, root.resolve("${first.id}/workflow-state.json").readBytes())
         assertEquals(0, engines.calls.get())
     }
 
     @Test
-    fun `startup refuses once the aggregate evidence-entry allowance is exhausted across attempts`() = withRoot { root ->
+    fun `startup defers once the aggregate evidence-entry allowance is exhausted across attempts`() = withRoot { root ->
         val store = JobStore(root)
         val jobs = List(3) { store.createFromUpload("entries.elf", elfFixture()) }.sortedBy { it.id }
         val attempts = jobs.associate { it.id to completedRepairFixture(store, it) }
@@ -1008,11 +1102,11 @@ class WebProductionWorkflowsTest {
         val engines = FakeEngines()
         // Two complete attestations fit; the third runs out part-way although it alone would fit.
         service(store, adapters(engines)).use { service ->
-            val failure = assertFailsWith<WorkflowStoreException> {
-                service.initializeExistingStorage(WorkflowStartupRecoveryLimits(
-                    maximumEvidenceEntries = 2 * perAttempt + perAttempt / 2)) { false }
-            }
-            assertEquals("STORE_LIMIT", failure.code); assertTrue(failure.outcomeUnknown)
+            service.initializeExistingStorage(WorkflowStartupRecoveryLimits(
+                maximumEvidenceEntries = 2 * perAttempt + perAttempt / 2)) { false }
+            val result = assertNotNull(service.startupReconciliation())
+            assertEquals(2, result.publishedAcceptances)
+            assertEquals(1, result.dispositions[WorkflowRecoveryDisposition.COMPLETED_UNPUBLISHED])
         }
         WorkflowAttemptStore.open(root).use { owner ->
             fun latest(job: Job) = (owner.inspect(job.id) as WorkflowJobInspection.Available).snapshot.latestRun!!
@@ -1025,6 +1119,53 @@ class WebProductionWorkflowsTest {
         service(store, adapters(engines)).use { service ->
             service.initializeExistingStorage(WorkflowStartupRecoveryLimits(maximumEvidenceEntries = perAttempt)) { false }
             assertEquals(1, assertNotNull(service.startupReconciliation()).publishedAcceptances)
+        }
+        assertEquals(0, engines.calls.get())
+    }
+
+    @Test
+    fun `cancellation after a refused optional reservation still cancels startup`() = withRoot { root ->
+        val store = JobStore(root)
+        val job = store.createFromUpload("pending.elf", elfFixture())
+        completedRepairFixture(store, job)
+        val repair = RepairWorkflowAdapter(FakeEngines(), FAST, "agent-acp")
+        var cancelled = false
+        val observed = object : DurableWebWorkflowAdapter by repair {
+            override val publication = DurableWebWorkflowPublication { context ->
+                val limit = assertFailsWith<WorkflowStoreException> { context.reserveCapture(Long.MAX_VALUE) }
+                assertEquals("STORE_LIMIT", limit.code)
+                cancelled = true
+                throw limit
+            }
+        }
+        service(store, listOf(observed)).use { service ->
+            val failure = assertFailsWith<WorkflowStoreException> {
+                service.initializeExistingStorage(WorkflowStartupRecoveryLimits()) { cancelled }
+            }
+            assertEquals("RECOVERY_CANCELLED", failure.code)
+            assertTrue(failure.outcomeUnknown)
+        }
+    }
+
+    @Test
+    fun `an uncertain startup acceptance write fails initialization and is reconciled on restart`() = withRoot { root ->
+        val store = JobStore(root)
+        val job = store.createFromUpload("pending.elf", elfFixture())
+        val attempt = completedRepairFixture(store, job)
+        val engines = FakeEngines()
+        service(store, adapters(engines)) { path ->
+            WorkflowAttemptStore.open(path, Clock.systemUTC(), WorkflowStoreFaultInjector { point ->
+                if (point == WorkflowStoreFaultPoint.AFTER_RENAME) throw java.io.IOException("uncertain acceptance")
+            })
+        }.use { service ->
+            val failure = assertFailsWith<WorkflowStoreException> { service.initializeExistingStorage() }
+            assertEquals("PERSISTENCE_FAILED", failure.code)
+            assertTrue(failure.outcomeUnknown)
+        }
+        service(store, adapters(engines)).use { service ->
+            service.initializeExistingStorage()
+            assertNotNull(service.getAttempt(job.id, attempt.runId).acceptedRevision)
+            assertEquals(0, service.startupReconciliation()!!.publishedAcceptances)
         }
         assertEquals(0, engines.calls.get())
     }
@@ -1130,10 +1271,11 @@ class WebProductionWorkflowsTest {
         ReconstructWorkflowAdapter(engines, FAST, WebReconstructionMode.EVIDENCE_ONLY, EVIDENCE_ONLY_CAPABILITY, emptyList()),
         RepairWorkflowAdapter(engines, FAST, "agent-acp", acceptanceLimits),
     )
-    private fun service(store: JobStore, adapters: List<DurableWebWorkflowAdapter>) = WebJobService(store,
+    private fun service(store: JobStore, adapters: List<DurableWebWorkflowAdapter>,
+        attemptStoreFactory: (Path) -> WorkflowAttemptStore = { WorkflowAttemptStore.open(it, Clock.systemUTC()) }) = WebJobService(store,
         JobAnalyzer { _, _ -> throw AssertionError("legacy analyzer fallback") },
         JobReconstructor { _, _ -> throw AssertionError("legacy reconstructor fallback") }, Executor(Runnable::run),
-        durableAdapters = adapters, attemptStoreFactory = { WorkflowAttemptStore.open(it, Clock.systemUTC()) })
+        durableAdapters = adapters, attemptStoreFactory = attemptStoreFactory)
     private fun context(root: Path, reports: Path, limits: WorkflowExecutionLimits): DurableWebWorkflowContext {
         Files.createDirectories(reports)
         val job = Job("a".repeat(32), "fixture.elf", "uploaded", "2026-01-01T00:00:00Z", sizeBytes = 1,

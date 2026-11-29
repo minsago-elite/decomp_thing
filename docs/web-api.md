@@ -527,11 +527,15 @@ attempts become `interrupted` with their `startedAt` and partial evidence. Neith
 is resumed or re-executed. Completed production repair candidates remain
 unpublished until qualified attestation exists; existing acceptances are never
 repeated or replaced. The initial recovery scan counts the resulting dispositions and
-retains job IDs whose latest candidate awaits a registered publisher. Startup
-rereads those jobs for attestation and checks the persisted candidate again at
-commit. These reads share the recovery operation's aggregate read and retention
-allowances and cancellation checkpoints. A limit or cancellation after recovery changes began retains outcome
-uncertainty; an earlier durable acceptance is not rolled back or repeated.
+retains job IDs whose latest candidate is eligible for its registered publisher.
+The production repair publisher requires a persisted repair binding. Other publishers
+determine eligibility from their own evidence. Mandatory recovery, optional attestation
+and commit-time metadata checks share one 64 MiB read ceiling. Once mandatory recovery
+succeeds, exhausting the remaining read, retention or evidence-entry allowance before an
+acceptance write defers that candidate and all remaining publications. The library opens
+with their current dispositions. Earlier durable acceptances remain recorded. A later
+startup can retry eligible candidates within its budget. Mandatory recovery failures,
+cancellation and uncertain writes still fail startup.
 Reconciliation never executes a binary, model or adapter body.
 
 ### Admission and overload

@@ -142,6 +142,8 @@ data class DurableWebWorkflowLaunch(
 
 /** Trusted, bounded and read-only: verify retained canonical evidence for a completed candidate. */
 fun interface DurableWebWorkflowPublication {
+    /** Checks startup eligibility using only the already decoded attempt. */
+    fun eligibleForStartup(attempt: WorkflowAttempt): Boolean = true
     fun verify(context: DurableWebWorkflowPublicationContext): WorkflowAcceptanceReference?
 }
 
