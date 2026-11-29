@@ -43,7 +43,10 @@ internal class WebRedactionPolicy private constructor(
     rootNames: List<String>,
     private val diagnosticRedactor: ProgressRedactor?,
 ) {
-    private val privateRoots = rootNames.map { Regex(PATH_START + Regex.escape(it) + PATH_END + "(?:[/\\\\]" + PATH_TAIL + ")?") }
+    private val privateRoots = rootNames.map { root ->
+        val descendants = if (root.endsWith(java.io.File.separator)) PATH_TAIL else PATH_END + "(?:[/\\\\]" + PATH_TAIL + ")?"
+        Regex(PATH_START + Regex.escape(root) + descendants)
+    }
     // One byte beyond the preview distinguishes a longer literal from a complete 128-byte match.
     // Keep only the portion that can affect this decision, indexed once per listener.
     private val previewLiterals = (literals + rootNames).flatMap { literal ->
@@ -510,8 +513,7 @@ internal class WebRedactionPolicy private constructor(
                 listOfNotNull(absolute, try {
                     if (Files.exists(absolute, LinkOption.NOFOLLOW_LINKS)) absolute.toRealPath() else null
                 } catch (_: Exception) { null })
-            }.map { it.toString().trimEnd('/', '\\') }
-                .filter { it.length >= 4 && it.count { c -> c == '/' || c == '\\' } >= 1 }
+            }.map { it.toString() }
                 .distinct().sortedByDescending(String::length)
             val diagnostic = try { ProgressRedactor(sensitiveValues.take(4096)) } catch (_: Exception) { null }
             return WebRedactionPolicy(literals, roots, diagnostic)

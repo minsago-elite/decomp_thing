@@ -2735,7 +2735,8 @@ A canonical prefix is withheld when its decoded bytes carry a configured credent
 host path. The bytes are read both as ISO-8859-1, which keeps every byte of output that is not UTF-8 text, and as
 UTF-8. For configured credentials and private roots, the policy also matches their exact UTF-8, UTF-16LE and
 UTF-16BE byte sequences at any byte offset. Roots use the normalized absolute path and, when available, its
-resolved real path. Even a literal embedded in binary data or another word withholds the whole preview.
+resolved real path. A complete configured root matches even when its encoding is shorter than four bytes.
+Even a literal embedded in binary data or another word withholds the whole preview.
 When the stream is truncated, a suffix of four or more bytes matching the beginning of one of those sequences
 also withholds it, including cuts inside a character. A one- to three-byte overlap alone leaves the preview
 visible. The byte matcher compares literal encodings directly, without Unicode normalization, alternative
@@ -2760,6 +2761,9 @@ current workbench must forward this header for the client to receive the remaini
 |---|---|---|
 | Declares `withheld` | `available`, with the withheld previews above and every other case fact | unchanged report |
 | Does not declare it | the same report as `partial`: `summary`, `validationCases` and `validationFailure` are null | the same unchanged report |
+
+The workbench keeps the requested case page in the saved address when a partial response omits the page number.
+Reopening the selection requests that page of the same report.
 
 The original v1 contract has no value for an absent prefix of a compared stream, requires every row of a case page
 and requires a `partial` report to carry no summary, so the undeclared response cannot keep part of the page. It

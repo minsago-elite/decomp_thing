@@ -688,8 +688,10 @@ internal fun renderRecordedRepairHistory(job: Job, view: RecordedRepairHistoryVi
             if (value == null) return ""
             if (value.totalBytes == 0L) return "<p>$label: empty output (0 bytes).</p>"
             // The same whole-prefix decision as the versioned report: neither spelling is shown.
-            if (redaction.withholdsBytePreview(value))
-                return "<p>$label: $RECORDED_VALIDATION_PREVIEW_WITHHELD (${value.totalBytes} observed bytes, ${value.prefixBytes} recorded prefix bytes, 0 visible bytes).</p>"
+            if (redaction.withholdsBytePreview(value)) {
+                val extent = if (value.truncated) "Recorded prefix truncated." else "Recorded prefix complete."
+                return "<p>$label: $RECORDED_VALIDATION_PREVIEW_WITHHELD (${value.totalBytes} observed bytes, ${value.prefixBytes} recorded prefix bytes, 0 visible bytes). $extent</p>"
+            }
             val bound = if (value.truncated) "Showing first ${value.prefixBytes} of ${value.totalBytes} bytes; preview truncated."
                 else "Showing all ${value.totalBytes} bytes; preview complete."
             val text = value.text?.let { "<p>Escaped UTF-8 prefix (${value.textBytes} bytes).</p><pre>${it.escapeHtml()}</pre>" }

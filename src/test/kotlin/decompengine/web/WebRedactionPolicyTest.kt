@@ -348,6 +348,19 @@ class WebRedactionPolicyTest {
         }
     }
 
+    @Test fun `a complete short private root is withheld regardless of its encoded length`() {
+        for (root in listOf(Path.of("/zx"), Path.of("/q"), Path.of("/"))) {
+            val active = WebRedactionPolicy.create(emptyMap(), emptyList(), listOf(root))
+            for (charset in listOf(Charsets.UTF_8, Charsets.UTF_16LE, Charsets.UTF_16BE)) {
+                val bytes = root.resolve("fixture").toString().toByteArray(charset)
+                val preview = bytePreview(byteArrayOf(65) + bytes)
+                assertWithheld(preview, active.json(preview), active)
+                val clean = bytePreview("fixture".toByteArray(charset))
+                assertSame(clean, active.json(clean))
+            }
+        }
+    }
+
     @Test fun `a root longer than the entire preview is only a match at a truncated boundary`() {
         val prefix = "/store/" + "p".repeat(121)
         val active = WebRedactionPolicy.create(emptyMap(), emptyList(), listOf(Path.of("$prefix/private")))

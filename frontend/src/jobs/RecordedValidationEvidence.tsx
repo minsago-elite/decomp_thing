@@ -81,7 +81,7 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
         error: withApiFailureReference(restoring ? copy.savedSelectionUnavailable : copy.failed, failure) });
     }
   }
-  function publish(history: ValidationHistory, owner: ValidationOwner | null, report: Report | null, saved: Baseline | null, window = 1): string | null {
+  function publish(history: ValidationHistory, owner: ValidationOwner | null, report: Report | null, saved: Baseline | null, window = 1, casePage = 1): string | null {
     const nav = liveNavigation.current;
     if (!nav) return '';
     const actualSearch = nav.currentSearch();
@@ -90,7 +90,7 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
     let location: ValidationLocation | null = null;
     if (history.graphSha256 !== null && history.page !== null) {
       location = { graphSha256: history.graphSha256, historyPage: history.page,
-        selected: owner && report ? validationObservationLocation(history, owner, report) : null,
+        selected: owner && report ? validationObservationLocation(history, owner, report, casePage) : null,
         baseline: saved ? { historyPage: saved.history.page!, ownerKind: saved.snapshot.ownerKind,
           ownerId: saved.snapshot.ownerId, candidateId: saved.snapshot.candidateId,
           sourceSha256: saved.snapshot.sourceSha256, corpusSha256: saved.snapshot.corpusSha256,
@@ -159,7 +159,7 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
       const data = await loadReport(controller, history, owner, page, reportId);
       if (!current(controller)) return;
       const window = data.reportId === view?.report?.reportId && retained?.snapshot.reportId === baseline?.snapshot.reportId ? comparisonPage : 1;
-      const locationKey = publish(history, owner, data, retained, window);
+      const locationKey = publish(history, owner, data, retained, window, page);
       if (locationKey === null) return;
       setSavedBaseline(retained); setComparisonPage(window);
       setStored({ binding, locationKey, history, selected: owner, report: data, loading: false, error: '' });

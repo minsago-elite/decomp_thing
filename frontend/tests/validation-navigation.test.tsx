@@ -151,6 +151,24 @@ it('pushes explicit history selection and baseline swaps with each owners origin
   expect(transport.get.mock.calls[4]?.[1]).toContain('historyPage=1&historyEvidence=attempt_before&historyValidationPage=1');
 });
 
+it('reopens the requested case page when a partial response omits its page number', async () => {
+  install(validationSearch(saved('after')));
+  respond();
+  const view = render(<Harness />);
+  await screen.findByText('case_1');
+  const fallback = fixture<ResponseOf<'report'>>('report-validation-withheld-previews-v1-fallback');
+  const original = observation('after', 2).document.data;
+  fallback.data = { ...fallback.data, binding: original.binding, reportId: original.reportId };
+  transport.get.mockResolvedValueOnce(fallback);
+  fireEvent.click(screen.getByRole('button', { name: 'Next validation cases' }));
+  await screen.findByText('Report state: partial');
+  expect(validationLocation(location.search)?.selected?.casePage).toBe(2);
+  view.unmount();
+  render(<Harness />);
+  await screen.findByText('case_21');
+  expect(transport.get.mock.calls.at(-1)?.[1]).toContain('historyValidationPage=2');
+});
+
 it('preserves an old-client comparison URL when a partial report prevents exact restoration', async () => {
   for (const partial of ['before', 'after'] as const) {
     const search = validationSearch({ ...saved('after'), baseline: selected('before'), comparisonPage: partial === 'before' ? 1 : 2 });
