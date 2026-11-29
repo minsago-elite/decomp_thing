@@ -847,6 +847,14 @@
       "valid": false
     },
     {
+      "file": "fixtures/start-controls-unobserved.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/invalid-start-controls-unobserved-runtime-reason.json",
+      "valid": false
+    },
+    {
       "file": "fixtures/invalid-run-recovery-without-predecessor.json",
       "valid": false
     },

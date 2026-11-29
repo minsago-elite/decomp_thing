@@ -1882,13 +1882,15 @@ class WebJobService(
      * Read-only start eligibility for each described option on one job, from the guards [requestDurableStart]
      * applies, in the same order: given the same readiness observation, the first reason is the refusal a start
      * with valid request fields would receive. A start refreshes readiness itself, so its prerequisite verdict can
-     * differ from [passive], the current cached observation or null. It reserves nothing and never probes; a sandbox
+     * differ from [passive], the current cached observation or null. Without one, only [buildGates] are judged and
+     * readiness-dependent options are checked at start. It reserves nothing and never probes; a sandbox
      * check that admission runs at start is reported as checked at start instead. Request-specific checks
      * (job version, key, limits, launch selection and the chosen revision) remain with the command.
      * An uncertain publication refuses this read exactly as it refuses every start: storage must be reopened.
      */
     @Synchronized
-    internal fun workflowStartControls(jobId: String, passive: WebWorkflowPrerequisites?): WebWorkflowStartControls {
+    internal fun workflowStartControls(jobId: String, passive: WebWorkflowPrerequisites?,
+        buildGates: WebWorkflowPrerequisites = webBuildGatePrerequisites()): WebWorkflowStartControls {
         requireInitializedRead()
         requirePublicationAvailable()
         if (!jobId.matches(Regex("[0-9a-f]{32}"))) throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
@@ -1910,10 +1912,18 @@ class WebJobService(
         val limit = listOfNotNull("STORE_LIMIT".takeIf { stored.attemptLimitReached })
         val options = registeredAdapters.filter { it.launch != null }.map { adapter ->
             var checkedAtStart = false
-            val facts = webAdmissionPrerequisites(registeredAdapters, adapter.workflow, adapter.harnessCapabilityId, passive) {
-                checkedAtStart = true; WebPrerequisite.AVAILABLE
+            val unmet = if (passive == null) {
+                // No current readiness observation: only build gates are definite. Runtime prerequisites are neither
+                // refused nor claimed; the start refreshes readiness and judges them itself.
+                unmetPrerequisite(adapter, buildGates).also { gate ->
+                    checkedAtStart = gate == null && adapter.requirements.any { it in WEB_RUNTIME_REQUIREMENTS }
+                }
+            } else {
+                val facts = webAdmissionPrerequisites(registeredAdapters, adapter.workflow, adapter.harnessCapabilityId, passive) {
+                    checkedAtStart = true; WebPrerequisite.AVAILABLE
+                }
+                unmetPrerequisite(adapter, facts)
             }
-            val unmet = unmetPrerequisite(adapter, facts)
             val (inputs, recorded) = admissibleInputRevisions(jobId, view.snapshot, adapter.input)
             val input = if (adapter.input != DurableWebWorkflowInput.RECORDED_REQUIRED || inputs.isNotEmpty()) emptyList()
                 else listOf(if (recorded) "INPUT_REVISION_UNAVAILABLE" else "INPUT_REVISION_REQUIRED")
@@ -1921,7 +1931,7 @@ class WebJobService(
                 service + listOfNotNull(unmet?.let { "WORKFLOW_PREREQUISITE_UNAVAILABLE" }) + job + input + limit,
                 unmet, checkedAtStart && unmet == null, inputs)
         }
-        return WebWorkflowStartControls(jobId, jobVersion, options)
+        return WebWorkflowStartControls(jobId, jobVersion, passive != null, options)
     }
 
     /** Read-only eligibility for one attempt. It reserves nothing; every command re-checks under the same lock. */

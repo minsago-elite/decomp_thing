@@ -5333,6 +5333,9 @@
         "jobVersion": {
           "$ref": "#/definitions/version"
         },
+        "readinessObserved": {
+          "type": "boolean"
+        },
         "options": {
           "type": "array",
           "items": {
@@ -5344,6 +5347,7 @@
       "required": [
         "jobId",
         "jobVersion",
+        "readinessObserved",
         "options"
       ],
       "additionalProperties": false

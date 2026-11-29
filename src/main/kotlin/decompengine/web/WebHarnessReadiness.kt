@@ -63,6 +63,23 @@ internal data class WebWorkflowPrerequisites(
     }
 }
 
+/** The repair validator is a static build qualification, not a runtime observation. */
+internal fun repairValidatorPrerequisite(qualified: Boolean): WebPrerequisite = if (qualified) WebPrerequisite.AVAILABLE
+    else WebPrerequisite(false, "REPAIR_VALIDATOR_UNQUALIFIED",
+        "The contained repair validator is not yet qualified for production use, so repair cannot run on this server.")
+
+/**
+ * The build qualification gates alone, with every runtime prerequisite treated as present. Without a current readiness
+ * observation, only these gates can be judged; the start refreshes readiness and judges the runtime ones itself.
+ */
+internal fun webBuildGatePrerequisites(
+    repairValidatorQualified: () -> Boolean = decompengine.project.LinuxGeneratedCRepairValidationBoundary::productionQualified,
+): WebWorkflowPrerequisites = WebWorkflowPrerequisites(WebPrerequisite.AVAILABLE, WebPrerequisite.AVAILABLE, WebPrerequisite.AVAILABLE,
+    repairValidatorPrerequisite(repairValidatorQualified()))
+
+/** Requirements only a readiness observation can establish. */
+internal val WEB_RUNTIME_REQUIREMENTS = setOf(WebWorkflowRequirement.AGENT_HARNESS, WebWorkflowRequirement.SANDBOX, WebWorkflowRequirement.GHIDRA)
+
 /** Public harness availability; [state] uses the contract's capability state vocabulary. */
 internal data class WebHarnessReadiness(
     val state: String,
@@ -294,9 +311,7 @@ internal class WebHarnessReadinessProjector(
             val helpersPresent = Files.isExecutable(bubblewrap) && Files.isExecutable(timeoutHelper)
             val ghidra = if (ghidraPresent()) WebPrerequisite.AVAILABLE
                 else WebPrerequisite(false, "GHIDRA_MISSING", "The bundled Ghidra distribution is not present; reinstall the complete application.")
-            val repairValidator = if (repairValidatorQualified()) WebPrerequisite.AVAILABLE
-                else WebPrerequisite(false, "REPAIR_VALIDATOR_UNQUALIFIED",
-                    "The contained repair validator is not yet qualified for production use, so repair cannot run on this server.")
+            val repairValidator = repairValidatorPrerequisite(repairValidatorQualified())
             fun facts(agent: WebPrerequisite, helperStatus: Boolean?): WebWorkflowPrerequisites = WebWorkflowPrerequisites(agent, when {
                 !helpersPresent || helperStatus == false -> WebPrerequisite(false, "SANDBOX_HELPER_MISSING",
                     "The sandbox helpers required to run analyzed binaries are not available.")

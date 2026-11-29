@@ -89,14 +89,17 @@ class WebWorkflowStartControlsTest {
             val refused = assertAgrees(service, job.id, REQUEST, "denied_capability_00",
                 expected = listOf("WORKFLOW_PREREQUISITE_UNAVAILABLE"), passive = denied)
             assertEquals("HARNESS_NOT_CONFIGURED", refused.prerequisite?.reasonCode); assertFalse(refused.checkedAtStart)
-            val unknown = assertAgrees(service, job.id, REQUEST, "unknown_capability_0",
-                expected = listOf("WORKFLOW_PREREQUISITE_UNAVAILABLE"), passive = null)
-            assertEquals("PREREQUISITES_UNKNOWN", unknown.prerequisite?.reasonCode)
-            assertEquals(true, unknown.prerequisite?.unknown, "no observation is unknown, not missing")
-            // A static qualification gate holds for every job, whatever the runtime reports.
+            // No current observation: the runtime prerequisite is neither refused nor claimed; the start checks it.
+            val unobserved = service.workflowStartControls(job.id, null)
+            assertFalse(unobserved.readinessObserved)
+            val unknown = select(unobserved, REQUEST)
+            assertEquals(emptyList(), unknown.reasons); assertNull(unknown.prerequisite); assertTrue(unknown.checkedAtStart)
+            // A static qualification gate holds for every job, whatever the runtime reports, and with no observation.
             val gated = assertAgrees(service, job.id, NewWorkflowAttempt(WorkflowKind.EXPLORE, LIMITS), "unqualified_helpers0",
                 expected = listOf("WORKFLOW_PREREQUISITE_UNAVAILABLE"))
             assertEquals("EXPLORATION_HELPERS_UNQUALIFIED", gated.prerequisite?.reasonCode)
+            val unobservedGate = select(unobserved, NewWorkflowAttempt(WorkflowKind.EXPLORE, LIMITS))
+            assertEquals("EXPLORATION_HELPERS_UNQUALIFIED", unobservedGate.prerequisite?.reasonCode); assertFalse(unobservedGate.checkedAtStart)
             // The same option is admissible once the harness is reported available.
             assertNull(option(service, job.id, REQUEST, WebWorkflowPrerequisites.UNCHECKED).prerequisite)
             assertTrue((service.inspectDurableJob(job.id) as WorkflowJobInspection.Available).snapshot.attempts.isEmpty())
@@ -140,7 +143,7 @@ class WebWorkflowStartControlsTest {
             assertEquals(version(service, job.id), controls.jobVersion)
             assertEquals(listOf("workflow-reconstruct-agent"), controls.options.map { it.capabilityId })
             val json = controls.toJson().toString()
-            assertEquals("""{"jobId":"${job.id}","jobVersion":"${controls.jobVersion}","options":[{"capabilityId":"workflow-reconstruct-agent",""" +
+            assertEquals("""{"jobId":"${job.id}","jobVersion":"${controls.jobVersion}","readinessObserved":true,"options":[{"capabilityId":"workflow-reconstruct-agent",""" +
                 """"workflow":"reconstruct","harnessCapabilityId":"$CAPABILITY","available":true,"reasons":[],"prerequisite":null,""" +
                 """"checkedAtStart":false,"inputRevisionIds":[]}]}""", json)
             assertCode("JOB_NOT_FOUND") { service.workflowStartControls("not-a-job", WebWorkflowPrerequisites.UNCHECKED) }
@@ -198,7 +201,7 @@ class WebWorkflowStartControlsTest {
     }
 
     @Test
-    fun `the HTTP read never starts a readiness probe and reports an expired observation as unknown`() = withRoot { root ->
+    fun `the HTTP read never probes and leaves an absent or expired observation to the start`() = withRoot { root ->
         val store = JobStore(root); val job = store.createFromUpload("probe.elf", elfFixture())
         val probes = AtomicInteger(); val now = java.util.concurrent.atomic.AtomicLong(0)
         val supported = WebHarnessReadiness("supported", null, "ready", prerequisites = WebWorkflowPrerequisites.UNCHECKED)
@@ -212,30 +215,37 @@ class WebWorkflowStartControlsTest {
         service(store, listOf(adapter(requirements = setOf(WebWorkflowRequirement.AGENT_HARNESS)))).use { service ->
             service.initializeExistingStorage()
             HttpFixture(service, projector).use { http ->
-                fun prerequisite() = http.startControls(job.id).getValue("options").jsonArray.single().jsonObject["prerequisite"]
-                fun reason() = prerequisite()?.jsonObject?.getValue("reasonCode")?.jsonPrimitive?.content
+                fun read() = http.startControls(job.id)
+                fun option() = read().getValue("options").jsonArray.single().jsonObject
+                fun reason() = option()["prerequisite"]?.takeUnless { it == JsonNull }?.jsonObject?.getValue("reasonCode")?.jsonPrimitive?.content
+                fun checkedAtStart() = option().getValue("checkedAtStart").jsonPrimitive.boolean
+                fun available() = option().getValue("available").jsonPrimitive.boolean
+                fun version() = webJob(service.presentation(job.id)).getValue("version").jsonPrimitive.content
                 assertNull(projector.cachedObservation())
-                // Cold: nothing observed, so the prerequisite is unknown rather than probed.
-                val cold = prerequisite()!!.jsonObject
-                assertEquals("PREREQUISITES_UNKNOWN", cold.getValue("reasonCode").jsonPrimitive.content)
-                assertEquals("true", cold.getValue("unknown").toString())
+                // Cold: nothing observed. Not refused and not claimed current: the start checks readiness.
+                assertEquals("false", read().getValue("readinessObserved").toString())
+                assertTrue(available()); assertTrue(checkedAtStart()); assertNull(reason())
                 assertEquals(0, probes.get())
-                // A current observation (the bootstrap's) is used as is.
+                // A current observation (the bootstrap's) yields definite facts.
                 projector.current(); assertEquals(1, probes.get())
-                assertEquals(JsonNull, prerequisite()); assertEquals(1, probes.get())
-                // The harness disappears and the observation expires: the read reports unknown, never the stale
-                // "available", and still probes nothing.
+                assertEquals("true", read().getValue("readinessObserved").toString())
+                assertTrue(available()); assertFalse(checkedAtStart()); assertEquals(1, probes.get())
+                // The harness disappears and the observation expires: the read never shows the stale "available" as
+                // current, still probes nothing, and leaves the check to the start.
                 environment.set(missing); expire()
-                assertEquals("PREREQUISITES_UNKNOWN", reason()); assertEquals(1, probes.get())
+                assertTrue(checkedAtStart()); assertNull(reason()); assertEquals(1, probes.get())
                 // Only the start refreshes readiness, and refuses with what it observed.
-                val refused = http.start(job.id, webJob(service.presentation(job.id)).getValue("version").jsonPrimitive.content)
+                val refused = http.start(job.id, version(), "probe_refresh_refused_1")
                 assertEquals(503, refused.statusCode(), refused.body()); assertTrue(refused.body().contains("CAPABILITY_UNAVAILABLE"))
                 assertEquals(2, probes.get())
-                assertEquals("HARNESS_NOT_CONFIGURED", reason()); assertEquals(2, probes.get())
-                // Restored but not observed: the read never keeps reporting a missing prerequisite past expiry.
+                // That fresh observation now yields a definite reason.
+                assertEquals("HARNESS_NOT_CONFIGURED", reason()); assertFalse(available()); assertEquals(2, probes.get())
+                // Restored and expired: never a stale "missing"; the start refreshes and admits.
                 environment.set(supported); expire()
-                assertEquals("PREREQUISITES_UNKNOWN", reason()); assertEquals(2, probes.get())
-                assertTrue(service.inspectDurableJob(job.id).let { it as WorkflowJobInspection.Available }.snapshot.attempts.isEmpty())
+                assertTrue(available()); assertTrue(checkedAtStart()); assertNull(reason()); assertEquals(2, probes.get())
+                val admitted = http.start(job.id, version(), "probe_refresh_admitted")
+                assertEquals(202, admitted.statusCode(), admitted.body())
+                assertEquals(3, probes.get())
             }
         }
     }
@@ -265,6 +275,13 @@ class WebWorkflowStartControlsTest {
                 service.requestDurableStart(job.id, version(service, job.id), request, "repair_validator_post", admitted)
             }
             assertFalse(probed)
+            // With no readiness observation at all, the build gate is still definite.
+            val unobserved = select(service.workflowStartControls(job.id, null,
+                webBuildGatePrerequisites { false }), request)
+            assertEquals("REPAIR_VALIDATOR_UNQUALIFIED", unobserved.prerequisite?.reasonCode); assertFalse(unobserved.checkedAtStart)
+            // A qualified build leaves only runtime prerequisites, which the start checks.
+            val qualified = select(service.workflowStartControls(job.id, null, webBuildGatePrerequisites { true }), request)
+            assertNull(qualified.prerequisite); assertTrue(qualified.checkedAtStart)
         }
     }
 
@@ -310,14 +327,14 @@ class WebWorkflowStartControlsTest {
             cookie = session.headers().firstValue("Set-Cookie").orElseThrow().substringBefore(';')
             csrf = Json.parseToJsonElement(session.body()).jsonObject.getValue("data").jsonObject.getValue("csrfToken").jsonPrimitive.content
         }
-        fun start(jobId: String, version: String) = send("POST", "/workbench/api/v1/jobs/$jobId/runs", buildJsonObject {
+        fun start(jobId: String, version: String, key: String) = send("POST", "/workbench/api/v1/jobs/$jobId/runs", buildJsonObject {
             put("workflow", "reconstruct"); put("inputRevisionId", JsonNull); put("harnessCapabilityId", CAPABILITY)
             put("limits", buildJsonObject {
                 put("wallClockMs", LIMITS.wallClockMs.toString()); put("idleMs", LIMITS.idleMs.toString())
                 put("maxOutputBytes", LIMITS.maxOutputBytes.toString()); put("maxToolCalls", LIMITS.maxToolCalls.toString())
             })
         }.toString(), mapOf("Cookie" to cookie, "Origin" to origin, "Content-Type" to "application/json", "X-CSRF-Token" to csrf,
-            "If-Match" to "\"$version\"", "Idempotency-Key" to "probe_refresh_start_key"))
+            "If-Match" to "\"$version\"", "Idempotency-Key" to key))
         fun send(method: String, target: String, body: String?, headers: Map<String, String>): java.net.http.HttpResponse<String> {
             val request = java.net.http.HttpRequest.newBuilder(java.net.URI(origin + target)).timeout(java.time.Duration.ofSeconds(30))
                 .method(method, body?.let { java.net.http.HttpRequest.BodyPublishers.ofString(it) } ?: java.net.http.HttpRequest.BodyPublishers.noBody())

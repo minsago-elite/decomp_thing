@@ -5,6 +5,7 @@
   "data": {
     "jobId": "1234567890abcdef1234567890abcdef",
     "jobVersion": "job_version_1",
+    "readinessObserved": true,
     "options": [
       {
         "capabilityId": "workflow-explore-tools",
@@ -33,9 +34,9 @@
           "CAPACITY_UNAVAILABLE"
         ],
         "prerequisite": {
-          "reasonCode": "HARNESS_NOT_CONFIGURED",
+          "reasonCode": "MODULE_COMPILATION_UNQUALIFIED",
           "unknown": false,
-          "message": "No agent harness is configured."
+          "message": "Generated-C compilation is not yet contained and qualified for production agent reconstruction."
         },
         "checkedAtStart": false,
         "inputRevisionIds": []
@@ -63,9 +64,9 @@
           "INPUT_REVISION_UNAVAILABLE"
         ],
         "prerequisite": {
-          "reasonCode": "HARNESS_NOT_CONFIGURED",
+          "reasonCode": "REPAIR_VALIDATOR_UNQUALIFIED",
           "unknown": false,
-          "message": "No agent harness is configured."
+          "message": "The contained repair validator is not yet qualified for production use, so repair cannot run on this server."
         },
         "checkedAtStart": false,
         "inputRevisionIds": []

@@ -51,13 +51,23 @@ internal data class WebWorkflowStartOption(
     }
 }
 
+/** Build qualification gates: judged without a readiness observation. */
+internal val BUILD_GATES = setOf("EXPLORATION_HELPERS_UNQUALIFIED", "MODULE_COMPILATION_UNQUALIFIED", "REPAIR_VALIDATOR_UNQUALIFIED")
+
 /**
  * Read-only `GET jobs/{id}/start-controls` projection, naming the public job version it was computed for. Its reasons
  * also depend on service-wide state (capacity, uploads, readiness), so that version is not a validator for it.
  */
-internal data class WebWorkflowStartControls(val jobId: String, val jobVersion: String, val options: List<WebWorkflowStartOption>) {
+internal data class WebWorkflowStartControls(val jobId: String, val jobVersion: String,
+    /** False when no current readiness observation existed: runtime prerequisites are then checked at start. */
+    val readinessObserved: Boolean, val options: List<WebWorkflowStartOption>) {
+    init {
+        require(readinessObserved || options.all { it.prerequisite == null || it.prerequisite.reasonCode in BUILD_GATES }) {
+            "an unobserved read judges only build gates"
+        }
+    }
     fun toJson(): JsonObject = buildJsonObject {
-        put("jobId", jobId); put("jobVersion", jobVersion)
+        put("jobId", jobId); put("jobVersion", jobVersion); put("readinessObserved", readinessObserved)
         put("options", JsonArray(options.map { it.toJson() }))
     }
 }

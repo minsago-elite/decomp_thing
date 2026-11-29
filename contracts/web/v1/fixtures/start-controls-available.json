@@ -5,6 +5,7 @@
   "data": {
     "jobId": "1234567890abcdef1234567890abcdef",
     "jobVersion": "job_version_1",
+    "readinessObserved": true,
     "options": [
       {
         "capabilityId": "workflow-explore-tools",
