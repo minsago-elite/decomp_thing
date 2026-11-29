@@ -71,8 +71,11 @@ windows. The router-less embedding keeps both filters in component state.
 On the Build log route, a deliberately opened position is `log={sha256}` (the recording's SHA-256) with
 `logLine={n}` (a one-based line). Opening an earlier range saves its first line, and going to a whole-log search
 result saves that line; both push history. A position the address has no room for is refused before any lines are
-read, so the visible range, find and scroll stay as they were. Going to the newest lines pushes an entry without a
-position, and following new lines, including while the log is still missing, replaces the entry without one. Loading later lines and scrolling do not add entries. The whole-log
+read, so the visible range, find and scroll stay as they were. An earlier range is refused only when none of its
+possible first lines would fit; when only some would, the first line returned decides before the window changes. A
+search-result line beyond the server's range is refused with that reason. Going to the newest lines pushes an entry without a
+position, and following new lines, including while the log is still missing, replaces the entry without one, removing
+malformed log keys as well and keeping every other query key. Loading later lines and scrolling do not add entries. The whole-log
 search text and the in-page find never enter the address.
 
 Back, Forward and reload read that exact recording again from ten lines before the saved line and scroll to it.
@@ -95,7 +98,9 @@ artifact catalog and validation keys.
 ## Focus after Back and Forward
 
 A pathname change moves focus to the route heading, as the [navigation contract](web-navigation.md#history-traversal-and-heading-focus)
-describes. Back and Forward between entries of one route re-render it in place instead. When such a traversal
+describes. After a pathname Back or Forward the heading still takes focus without scrolling over the browser's restored
+viewport. If the restored entry was saved scrolled below it, the heading is then revealed with the least scrolling, so
+it is always focused and in view. Back and Forward between entries of one route re-render it in place instead. When such a traversal
 removes or disables the focused control, focus moves to a surviving control and scrolls it into view. A control that
 survives keeps focus. In Chrome, the router's own popstate listener re-renders the restored entry before the focus
 check sees popstate. The check therefore captures at the Navigation API traverse event, and gives a surviving control

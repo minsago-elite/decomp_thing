@@ -420,7 +420,8 @@ their original qualification; inert component controls do not close that scope.
 
 When Back or Forward changes the route, the shell still focuses its heading for
 the route announcement, with `preventScroll` so that focus does not scroll over
-the browser's own restored viewport. A new link navigation keeps the existing
+the browser's own restored viewport. When that viewport leaves the heading off
+screen, the heading is then revealed with the least scrolling (#495). A new link navigation keeps the existing
 heading scroll behavior. Query-only navigation keeps its existing focus policy;
 the shell does not replace browser scroll restoration or persist private data.
 The capture-phase history listener is removed with the shell, retains only one

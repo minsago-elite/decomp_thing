@@ -245,6 +245,19 @@ async function qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, bro
   await expectFocus(heading, 'Back again focuses the Overview heading, in view');
   await cdp.call('Page.reload', {}, tab.sessionId);
   await ready(tab, `${at(attempt, '?activityCategory=plans')} && document.querySelector('.activity-filters select')?.value === 'plans'`, 'reload restores the category');
+  // Leave the Overview through a link far below its heading, so the browser saves that entry scrolled past it. Back
+  // focuses the heading without scrolling over the restored viewport, then reveals it because it is off screen.
+  const lowest = `[...document.querySelectorAll('main a[href^="/nested/jobs/"]')].at(-1)`;
+  await ready(tab, `!!(${lowest})`, 'a link low on the Overview');
+  await evaluate(tab, `(${lowest}).focus()`);
+  assert.equal(await evaluate(tab, `(() => { const r = ${heading}.getBoundingClientRect(); return r.bottom <= 0 || r.top >= innerHeight; })()`), true,
+    'The Overview entry must be left scrolled below its heading');
+  const lowLink = await evaluate(tab, `(${lowest}).getAttribute('href')`);
+  await press('Enter');
+  await ready(tab, `location.pathname === ${JSON.stringify(lowLink.split('?')[0])}`, 'keyboard link from low on the Overview');
+  await traverse(-1);
+  await ready(tab, `${at(attempt, '?activityCategory=plans')} && document.querySelector('h1')?.textContent === 'Workflow attempt'`, 'Back to the scrolled Overview entry');
+  await expectFocus(heading, 'Back to a scrolled entry focuses and reveals the Overview heading, in view');
 
   // Build-log position on the Build log tab, bound to the recording digest.
   const logs = `${attempt}/logs`;
@@ -320,7 +333,8 @@ async function qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, bro
   return { keyboardOnly: true, browserHistoryEntries: true, caseListPageFilterInspect: true, inspectReplaces: true,
     pagingFocusHeading: true, removedFocusToSurvivingControl: true, focusedControlInView: true, settledReadFocus: true,
     overviewCategoryBackForwardReload: true, logRangeAndSearchLineBackForwardReload: true, logLineInViewport: true,
-    searchTextNotInAddress: true, savedAndLiveActivityFocus: true, focusCheckedAfterEveryTraversal: true, readOnly: true };
+    searchTextNotInAddress: true, savedAndLiveActivityFocus: true, focusCheckedAfterEveryTraversal: true,
+    scrolledPathnameEntryHeadingRevealed: true, readOnly: true };
 }
 
 export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready, browserOrigin }) {
