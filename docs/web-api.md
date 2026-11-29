@@ -1570,13 +1570,16 @@ expanded too, and collapsing discards its loaded entries. Every expansion page m
 match the snapshot pin and the expanded row's parent, label and file count, and must
 continue the server's order. A page advertises a continuation exactly while entries
 remain, and a continuation adds at least one entry. Otherwise the branch shows a fixed
-refusal, with a retry only when the row budget still allows the read. One view mounts at
+refusal. A retry of a failed first or later page is offered only while that read still fits
+the row budget; otherwise the directory's own page is linked. One view mounts at
 most 500 rows, the D0 DOM/list budget. An expansion or page that could exceed it reads
 nothing and links to that directory's own page instead. Collapsing a directory also
 drops every over-limit mark inside it. All branch transitions update one immutable tree
 state synchronously, so a read that settles before the next render is never overwritten.
 One persistent polite status region reports each read's start and its complete or
-partial outcome. Indentation stops after six levels; deeper branches state their level.
+partial outcome, and an expansion refused by the row limit. Collapsing a pending
+branch clears its loading message. Indentation stops after six levels; deeper branches
+state their level from the revision root and end with a faint closing rule.
 Expanded state is not part of the URL, but every link names the exact job/run/revision,
 an opaque ID and the pin. File rows state why they cannot be previewed: not declared
 viewable, or over the 8 MiB reader limit. A runtime without previews is stated once.
