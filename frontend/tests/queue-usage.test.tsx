@@ -142,7 +142,7 @@ it('attributes usage counters to local meter or provider without inventing sampl
     // toolCalls not designated: only wall clock carries the local sample.
     ({ view, source } = await show({ ...base, toolCalls: null, localMeasurement: { source: 'workflow-execution-meter', sampledAt: sampled, fields: ['wallClockMs'] } }));
     expect(source('wallClockMs')[0]!.querySelector('time')!.getAttribute('dateTime')).toBe(sampled);
-    expect(source('toolCalls')[0]!.textContent).toBe('Local measurement time not recorded for this attempt.');
+    expect(source('toolCalls')[0]!.textContent).toBe('Local measurement time unavailable for this counter.');
     expect(source('toolCalls')[0]!.querySelector('time')).toBeNull();
     view.unmount();
     // Legacy usage without localMeasurement: no backfilled sample time anywhere.

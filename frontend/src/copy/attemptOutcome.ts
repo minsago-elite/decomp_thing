@@ -25,7 +25,7 @@ export const attemptOutcomeCopy = {
   providerMeasurementSource: 'Sum of receipts reporting this token field. Invocations without a value are excluded. Provider measurement time not reported.',
   legacyLocalSource: 'Legacy receipt value. Local measurement time unknown.',
   legacyTokenSource: 'Legacy receipt value. Provider measurement time not reported.',
-  noLocalMeasurementSource: 'Local measurement time not recorded for this attempt.',
+  noLocalMeasurementSource: 'Local measurement time unavailable for this counter.',
   usageWhileActive: 'Usage is recorded with the attempt\'s terminal receipt; none is available before the attempt ends.',
   limitsSource: 'Source: the configuration persisted when this attempt was created at {time}. Limits do not measure consumption or confer acceptance.',
 } as const;
