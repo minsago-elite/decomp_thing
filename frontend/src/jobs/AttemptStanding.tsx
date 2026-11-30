@@ -12,9 +12,8 @@ import { MetadataReceipt } from '../shared/MetadataReceipt';
 import { restoreSettledFocus } from '../shared/departingFocus';
 
 /**
- * How one attempt record relates to the revision the job names as accepted. Revision IDs are content addressed
- * (`source_<sha256>`), so equal IDs mean equal sources, not the same attempt; the job record never names the attempt its
- * acceptance refers to, so no outcome attributes it to this attempt.
+ * Compare the attempt's recorded revision ID with the job's accepted revision ID.
+ * Source digests and the identity of the accepting attempt require separate evidence.
  */
 export type AcceptanceStanding =
   /** The job names no accepted revision and this attempt records no acceptance. */

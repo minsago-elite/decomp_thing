@@ -218,8 +218,8 @@ the attempt's position: the job's `latestRunId`, or an earlier attempt (which li
 latest). It then compares two separate facts with the job's `acceptedRevisionId`: the
 attempt's own `resultRevisionId` and its recorded acceptance.
 
-- Revision IDs are content addressed (`source_<sha256>`), so equal IDs mean equal sources,
-  not the same attempt.
+- A match means both records name the same revision ID. Source-byte equality requires
+  a separate check of the source commitment.
 - The job record does not name the attempt its acceptance refers to, so no outcome
   attributes the job's acceptance to the viewed attempt:
   - recorded acceptance of the same revision, and the same revision without recorded

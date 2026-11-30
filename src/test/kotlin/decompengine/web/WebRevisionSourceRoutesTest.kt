@@ -197,6 +197,8 @@ class WebRevisionSourceRoutesTest {
         fun catalog(query: String) = data(get(fixture, "${fixture.api}/artifacts?$query"), "artifacts")
         fun items(page: JsonObject) = page.getValue("items").jsonArray.map { it.jsonObject }
         val earlier = "runId=${fixture.first.runId}&revisionId=${fixture.first.revisionId}"
+        fun acceptedRevision() = data(get(fixture, fixture.api), "job").getValue("acceptedRevisionId")
+        assertEquals(JsonNull, acceptedRevision())
         val before = catalog(earlier)
         assertEquals(listOf(fixture.jobId, fixture.first.runId, fixture.first.revisionId), binding(before))
         assertEquals(listOf("source-manifest", "build-contract"), items(before).map { it.getValue("family").jsonPrimitive.content })
@@ -214,6 +216,7 @@ class WebRevisionSourceRoutesTest {
                 fixture.jobId, attempt.runId, candidate.revisionId, candidate.sourceSha256, "graph_node", "acceptance_artifact", candidate.sourceSha256))
         }
         // The later acceptance neither relabels nor replaces the earlier attempt's listing or opaque identities.
+        assertEquals(JsonPrimitive(fixture.second.revisionId), acceptedRevision())
         val after = catalog(earlier)
         assertEquals(items(before), items(after))
         assertEquals(listOf(fixture.jobId, fixture.second.runId, fixture.second.revisionId),
