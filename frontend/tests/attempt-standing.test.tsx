@@ -463,10 +463,11 @@ it('ends the routed attempt when the job read confirms deletion', async () => {
   } finally { auth.dispose(); }
 });
 
-it('keeps focus on Compare when the earlier attempt’s catalog arrives after the reader moves on', async () => {
+it.each([false, true])('keeps focus with Compare when the earlier catalog settles (comparison pending: %s)', async comparing => {
   const auth = await session();
   let resolvePage!: (response: { data: Artifacts }) => void;
-  serve({ artifacts: () => new Promise(resolve => { resolvePage = resolve; }) });
+  let resolveJob!: (response: { data: Job }) => void;
+  serve({ job: () => new Promise(resolve => { resolveJob = resolve; }), artifacts: () => new Promise(resolve => { resolvePage = resolve; }) });
   history.replaceState(null, '', `${jobPath('/nested', jobId)}/runs`);
   try {
     render(<App basePath="/nested" session={auth} />);
@@ -476,11 +477,22 @@ it('keeps focus on Compare when the earlier attempt’s catalog arrives after th
     await waitFor(() => expect(reads('artifacts')).toHaveLength(1));
     const compareButton = await screen.findByRole('button', { name: attemptStandingCopy.read });
     compareButton.focus();
+    if (comparing) {
+      fireEvent.click(compareButton);
+      await waitFor(() => expect(compareButton.matches(':disabled')).toBe(true));
+      chromeBlurIfDisabled(compareButton);
+      expect(document.activeElement).toBe(document.body);
+    }
     await act(() => { resolvePage({ data: catalogFor(earlier) }); });
     const catalog = within(screen.getByRole('heading', { name: artifactCopy.title }).closest('section')!);
     await waitFor(() => expect(catalog.getAllByText(earlier.resultRevisionId!).length).toBeGreaterThan(0));
+    if (comparing) {
+      expect(document.activeElement).toBe(document.body);
+      await act(() => { resolveJob({ data: job }); });
+      await waitFor(() => expect(compareButton.matches(':disabled')).toBe(false));
+    }
     expect(document.activeElement).toBe(compareButton);
-  } finally { auth.dispose(); }
+  } finally { Reflect.deleteProperty(document, 'activeElement'); auth.dispose(); }
 });
 
 it('opens an earlier attempt’s own artifact catalog from history and refuses a page bound to another attempt', async () => {

@@ -124,10 +124,11 @@ function failureMessage(failure: unknown): string {
 }
 
 /** Explicit, paged catalog read. Downloads use ordinary browser attachment links, never in-page blobs. */
-export function ArtifactCatalog({ jobId, runId, revisionId, basePath, onDeleted }: {
+export function ArtifactCatalog({ jobId, runId, revisionId, basePath, onDeleted, departingFocus }: {
   jobId: string; runId: string; revisionId: string | null; basePath: string;
   /** A RESOURCE_GONE tombstone ends the routed attempt rather than reading as an expired cursor (#512). */
   onDeleted?: (failure: unknown) => void;
+  departingFocus?: () => Element | null;
 }) {
   const { client } = usePrivateTransport(basePath);
   const deletedHandler = useRef(onDeleted); deletedHandler.current = onDeleted;
@@ -149,7 +150,8 @@ export function ArtifactCatalog({ jobId, runId, revisionId, basePath, onDeleted 
       if (controller.signal.aborted) return;
       setState({ key, loading: false, data: bindArtifactCatalog(response.data, jobId, runId, filter), error: '' });
       // The shell focuses the route heading on arrival. A catalog control can lose focus while disabled or removed.
-      const focused = document.activeElement;
+      // A different pending action can still own focus after Chrome blurs its disabled control.
+      const focused = departingFocus?.() ?? document.activeElement;
       if (focused === document.body || focused === control || focused === heading.current ||
           focused === heading.current?.closest('main')?.querySelector('h1')) {
         heading.current?.focus(explicit ? undefined : { preventScroll: true });
@@ -160,7 +162,7 @@ export function ArtifactCatalog({ jobId, runId, revisionId, basePath, onDeleted 
       setState({ key, loading: false, data: null, error: failureMessage(failure) });
     });
     return () => { controller.abort(); };
-  }, [client, key]);
+  }, [client, key, departingFocus]);
   const current = state.key === key ? state : { key, loading: selection.request > 0, data: null, error: '' };
   const data = current.data;
   return <section aria-labelledby="artifact-catalog-title" class="artifact-catalog">

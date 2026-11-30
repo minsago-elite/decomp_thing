@@ -183,7 +183,7 @@ function Details({ jobId, runId, basePath, session, view, navigation, onDeleted,
           <RecordedValidationEvidence key={`${jobId}/${runId}`} jobId={jobId} runId={runId} basePath={basePath} onDeleted={onDeleted} {...(navigation === undefined ? {} : { navigation })} />
         </PanelBoundary>
         <PanelBoundary name={panelBoundaryCopy.names.artifacts}>
-          <ArtifactCatalog key={`artifacts/${jobId}/${runId}`} jobId={jobId} runId={runId} revisionId={run.resultRevisionId} basePath={basePath} onDeleted={onDeleted} />
+          <ArtifactCatalog key={`artifacts/${jobId}/${runId}`} jobId={jobId} runId={runId} revisionId={run.resultRevisionId} basePath={basePath} onDeleted={onDeleted} departingFocus={departingFocus} />
         </PanelBoundary>
       </>}
       {run.resultRevisionId ? <ul class="job-actions" aria-label={structureCopy.revisionViews}>
