@@ -184,11 +184,52 @@ describe('feature detection (#631)', () => {
     expect(copy.getAttribute('aria-disabled')).toBe('false');
     const settleRetired = settle;
     copy.click();
-    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(copy.getAttribute('aria-disabled')).toBe('true'));
+    expect(writeText).toHaveBeenCalledTimes(1);
     await act(() => { settleRetired(); });
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
     expect(copy.getAttribute('aria-disabled')).toBe('true');
     await act(() => { settle(); });
     await vi.waitFor(() => expect(copy.getAttribute('aria-disabled')).toBe('false'));
+  });
+
+  it('keeps the most recently requested row window on the native clipboard', async () => {
+    let clipboard = '';
+    let finishFirst!: () => void;
+    const writeText = vi.fn(async (text: string) => {
+      if (text.startsWith('earlier')) await new Promise<void>(resolve => { finishFirst = resolve; });
+      clipboard = text;
+    });
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    preview(sourceFixtures('earlier\n'.repeat(200) + 'last row\n'));
+    const copy = await screen.findByRole('button', { name: 'Copy displayed text range' });
+    copy.click();
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByText('Next rows'));
+    await screen.findByText(/Showing rows 201/);
+    await act(async () => { copy.click(); });
+    await act(() => { finishFirst(); });
+    await screen.findByText(/Copied only the displayed text range/);
+    expect(clipboard).toBe('last row\n');
+  });
+
+  it('drops a queued copy when its row window closes before the native clipboard is free', async () => {
+    let rejectFirst!: () => void;
+    const writeText = vi.fn(() => new Promise<void>((_, reject) => { rejectFirst = () => reject(new Error('denied')); }));
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    preview(sourceFixtures('earlier\n'.repeat(200) + 'last row\n'));
+    const copy = await screen.findByRole('button', { name: 'Copy displayed text range' });
+    copy.click();
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByText('Next rows'));
+    await screen.findByText(/Showing rows 201/);
+    await act(async () => { copy.click(); });
+    fireEvent.click(screen.getByText('Previous rows'));
+    await screen.findByText(/Showing rows 1–200/);
+    await act(() => { rejectFirst(); });
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(copy.getAttribute('aria-disabled')).toBe('false');
+    expect(screen.queryByText(/Copied only the displayed text range/)).toBeNull();
   });
 
   it('copies immediately after the next row window renders', async () => {

@@ -19,6 +19,32 @@ import { receive } from '../shared/receiptTime';
 import type { Received } from '../shared/receiptTime';
 import { MetadataReceipt } from '../shared/MetadataReceipt';
 
+// A native clipboard write cannot be canceled. Only one may write at a time, even across preview remounts.
+const clipboardIdle = new EventTarget();
+let clipboardWriting = false;
+
+async function writeSourceText(text: string, signal: AbortSignal) {
+  while (clipboardWriting && !signal.aborted) {
+    await new Promise<void>(resolve => {
+      function resume() {
+        clipboardIdle.removeEventListener('idle', resume);
+        signal.removeEventListener('abort', resume);
+        resolve();
+      }
+      clipboardIdle.addEventListener('idle', resume);
+      signal.addEventListener('abort', resume);
+    });
+  }
+  if (signal.aborted) return;
+  clipboardWriting = true;
+  try {
+    await navigator.clipboard.writeText(text);
+  } finally {
+    clipboardWriting = false;
+    clipboardIdle.dispatchEvent(new Event('idle'));
+  }
+}
+
 /** One deliberately opened range. Highlighting separately requires an explicit local action. */
 export function SourcePreview({ selected, metadata, basePath, maximumChunkBytes, search, snapshotPin, historyEntry, onDeleted }: {
   selected: FileSelection; metadata: RevisionFile; basePath: string; maximumChunkBytes: string; search: string; snapshotPin?: SourceSnapshotPin;
@@ -118,7 +144,7 @@ export function SourcePreview({ selected, metadata, basePath, maximumChunkBytes,
         {!clipboardWrite ? <p>{copy.clipboardUnavailable}</p> : <><button type="button" aria-disabled={copying?.state === 'loading'} onClick={() => {
           if (stopCopy.current) return;
           const text = view.originalText!;
-          stopCopy.current = beginSourceRead(copyKey, async () => { await navigator.clipboard.writeText(text); return null; }, state => {
+          stopCopy.current = beginSourceRead(copyKey, async signal => { await writeSourceText(text, signal); return null; }, state => {
             if (state.state !== 'loading') stopCopy.current = null;
             setCopied(state);
           });

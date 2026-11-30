@@ -105,6 +105,12 @@ class WebRevisionSourceContentTest {
         val profiles = defaultWebSourceProfiles()
         assertEquals(setOf(GeneratedCMakeReconstructionProfile.PROFILE_ID, GeneratedCNinjaReconstructionProfile.PROFILE_ID),
             profiles.map { it.id }.toSet())
+        assertEquals(mapOf(
+            GeneratedCMakeReconstructionProfile.PROFILE_ID to "Makefile",
+            GeneratedCNinjaReconstructionProfile.PROFILE_ID to "build.ninja",
+        ), profiles.associate { profile ->
+            profile.id to profile.layout.declarations.single { ProjectFileRole.BUILD_DEFINITION in it.roles }.pathTemplate
+        })
         val declarations = profiles.flatMap { it.layout.declarations }
         assertEquals(setOf(
             "src/modules/{module}.c", "src/main.c",

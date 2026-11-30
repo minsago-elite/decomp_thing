@@ -164,8 +164,10 @@ it('retires the previous clipboard write when only the source fragment changes',
     const copy = await screen.findByRole('button', { name: sourceCopy.copyText });
     expect(copy.getAttribute('aria-disabled')).toBe('false');
     fireEvent.click(copy);
-    await waitFor(() => expect(writes).toHaveLength(2));
+    await waitFor(() => expect(copy.getAttribute('aria-disabled')).toBe('true'));
+    expect(writes).toHaveLength(1);
     await act(() => { writes[0]!(); });
+    await waitFor(() => expect(writes).toHaveLength(2));
     expect(copy.getAttribute('aria-disabled')).toBe('true');
     expect(screen.queryByText(sourceCopy.copied)).toBeNull();
     await act(() => { writes[1]!(); });

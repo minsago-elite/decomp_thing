@@ -75,7 +75,7 @@ export async function seedSources(root) {
   const header = '#pragma once\n#define DECOMP_VALUE 1\n/* '.padEnd(65535, 'x') + 'é */\n#define DECOMP_END 1\n';
   const trees = {
     run_source_a: {
-      'Makefile': 'all:\n\tcc -Iinclude -o program src/modules/core.c src/modules/old.c\n',
+      'Makefile': 'all:\n\tcc -Iinclude -o program src/modules/core.c src/modules/old.c\n# control: \0 end\n',
       'include/decomp_types.h': header,
       'src/modules/core.c': core(false),
       'src/modules/old.c': 'int old(void) { return 0; }\n',
@@ -85,7 +85,7 @@ export async function seedSources(root) {
       'UNRESOLVED.md': '# Unresolved\n\n- fn_2000: [details](javascript:globalThis.__sourceExecuted=true)\n',
     },
     run_source_b: {
-      'Makefile': 'all:\n\tcc -Iinclude -o program src/modules/core.c src/modules/fresh.c\n',
+      'Makefile': 'all:\n\tcc -Iinclude -o program src/modules/core.c src/modules/fresh.c\n# control: \0 end\n',
       'include/decomp_types.h': header,
       'src/modules/core.c': core(true),
       'src/modules/fresh.c': 'int fresh(void) { return 3; }\n',
@@ -277,6 +277,7 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
   const wideDownload = await nativeDownloadByClick({ cdp, tab, evaluate, waitFor, directory: downloads, text: 'Download complete recorded input',
     expected: wide, expectedFilename: 'wide.c' });
   // The build definition and shared header are previewed as plain committed text.
+  let nulTextDownload;
   for (const [name, directory] of [['Makefile', null], ['include/decomp_types.h', 'include']]) {
     await cdp.call('Page.navigate', { url: `${browserOrigin}${head}/sources/root` }, tab.sessionId);
     await ready(tab, `(${listing}).length === 5`, `root for ${name}`);
@@ -289,6 +290,11 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
     const expectedRange = directory ? 'This is a partial file range. Other bytes are not displayed or copied.' : 'This range contains the complete file.';
     await ready(tab, `!!document.querySelector('[aria-label="Source range content"]') && ${text(expectedRange)}`, `${name} preview`);
     assert.ok(await evaluate(tab, `${content}.includes(${JSON.stringify(fixture.trees.run_source_b[name].split('\n')[1].replace('\t', ''))})`));
+    if (name === 'Makefile') {
+      assert.ok(await evaluate(tab, `${content}.includes('# control: ⟦U+0000⟧ end')`), 'Valid UTF-8 with NUL shows its control marker');
+      nulTextDownload = await nativeDownloadByClick({ cdp, tab, evaluate, waitFor, directory: downloads, text: 'Download complete recorded input',
+        expected: Buffer.from(fixture.trees.run_source_b[name]), expectedFilename: name });
+    }
   }
   const header = Buffer.from(fixture.trees.run_source_b['include/decomp_types.h']);
   assert.ok(await evaluate(tab, text(`Loaded 65535 bytes starting at byte 0, from a ${header.length}-byte file.`)));
@@ -458,7 +464,7 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
     families: { cImplementation: 'src/modules/core.c', cHeader: 'include/decomp_types.h', buildDefinition: 'Makefile',
       jsonReport: 'reports/confidence.json', markdownNote: 'UNRESOLVED.md', buildLog: 'attempt-log-capability' },
     emptyDirectoriesExplained: true, markupInert: true, lineLinkReload: true, hexFallback: 'invalid-utf8',
-    fallbacks: { invalidUtf8Binary: { completeRange: true, textCopyOffered: false, download: binaryDownload },
+    fallbacks: { validUtf8WithNul: { visibleMarker: true, download: nulTextDownload }, invalidUtf8Binary: { completeRange: true, textCopyOffered: false, download: binaryDownload },
       lineTooLong: { boundedRangeBytes: 65536, nextRange: true, textCopyOffered: false, download: wideDownload } },
     completeDownload: { headers: 'committed-digest', download: coreDownload, historicalDownload },
     utf8Continuation: { offset: 65535, firstLine: 3, copiedBytes: Buffer.byteLength(continuedText), completeDownload: headerDownload },
