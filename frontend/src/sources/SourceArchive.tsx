@@ -15,9 +15,6 @@ import { archiveOperationRoute, archiveStatusRoute, archiveVerificationsRoute, b
 export const ARCHIVE_POLL_MS = 1000;
 export const ARCHIVE_POLL_LIMIT = 120;
 const terminal = (operation: Operation) => operation.state === 'completed' || operation.state === 'failed' || operation.state === 'interrupted';
-/** A 4xx answer is the server's decision about this key; a lost answer, timeout or 5xx leaves it unconfirmed. */
-const definiteRefusal = (failure: unknown) => failure instanceof ApiClientError && failure.code === 'http_error'
-  && failure.status !== undefined && failure.status >= 400 && failure.status < 500 && failure.status !== 408;
 // Verification refusals whose exact status and code establish that the displayed digest no longer names the retained,
 // verifiable archive (WebSourceArchives.start). Any other pairing, including transient and capacity refusals, keeps it.
 const withdrawals = { ARCHIVE_CHANGED: 409, ARCHIVE_NOT_FOUND: 404, ARCHIVE_TOO_LARGE: 413 } as const;
@@ -25,6 +22,13 @@ type Withdrawal = keyof typeof withdrawals;
 const withdrawal = (failure: unknown): Withdrawal | null => failure instanceof ApiClientError && failure.code === 'http_error'
   && failure.serverCode !== undefined && Object.hasOwn(withdrawals, failure.serverCode)
   && withdrawals[failure.serverCode as Withdrawal] === failure.status ? failure.serverCode as Withdrawal : null;
+// Only a refusal from the verifier settles this intent. A transport or authorization refusal can precede key lookup.
+function definiteRefusal(failure: unknown) {
+  if (!(failure instanceof ApiClientError) || failure.code !== 'http_error') return false;
+  return withdrawal(failure) !== null
+    || (failure.status === 409 && failure.serverCode === 'IDEMPOTENCY_CONFLICT')
+    || (failure.status === 429 && failure.serverCode === 'ARCHIVE_VERIFICATION_BUSY');
+}
 type Progress = { state: 'submitting' } | { state: 'running' | 'done'; value: Operation }
   | { state: 'paused'; readKey: string } | { state: 'failed'; failure: unknown };
 

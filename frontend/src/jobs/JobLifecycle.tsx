@@ -49,7 +49,7 @@ export function JobOrganization({ job, client, basePath, session, onChanged, rea
    * `retry` read rejects instead of returning a job it did not apply, such as one a newer failed Refresh overtook.
    */
   async function reread(signal: AbortSignal, mode?: 'retry') {
-    if (readJob) return (await readJob(signal, mode)) !== null && !signal.aborted;
+    if (readJob) return (await readJob(signal, mode))?.jobId === job.jobId && !signal.aborted;
     const fresh = await client.get('job', `/jobs/${job.jobId}`, { signal });
     if (signal.aborted || fresh.data.jobId !== job.jobId) return false;
     onChanged?.(fresh.data); return true;
@@ -75,9 +75,9 @@ export function JobOrganization({ job, client, basePath, session, onChanged, rea
       }, 'PATCH');
       answered = true; saved = true;
       notifyLibraryChanged(basePath);
-      await reread(controller.signal);
+      const readSameJob = await reread(controller.signal);
       if (controller.signal.aborted) return;
-      setNotice(copy.saved);
+      setNotice(readSameJob ? copy.saved : copy.savedUnread);
     } catch (failure: unknown) {
       if (controller.signal.aborted) return;
       answered = true;

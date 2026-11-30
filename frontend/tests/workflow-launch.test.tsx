@@ -416,6 +416,13 @@ it('leaves focus the user moved elsewhere while the start was outstanding', asyn
   } finally { elsewhere.remove(); }
 });
 
+function blurWhenStartIsDisabled(button: HTMLElement) {
+  // Blur the way Chrome does, at the moment the page disables the focused control during the reset render.
+  const own = Object.getOwnPropertyDescriptor(HTMLButtonElement.prototype, 'disabled')!;
+  Object.defineProperty(button, 'disabled', { configurable: true, get() { return own.get!.call(button) as boolean; },
+    set(value: boolean) { own.set!.call(button, value); chromeBlurIfDisabled(button); } });
+}
+
 it('lands on the form heading when a refresh after a refusal replaces the focused Refresh control', async () => {
   transport.post.mockRejectedValueOnce(new ApiClientError('http_error', { status: 412, serverCode: 'VERSION_CONFLICT' }));
   const { observe, onRefresh } = mount();
@@ -486,11 +493,31 @@ it('lands on the form heading when a newer job observation disables the focused 
   const { observe } = mount();
   fireEvent.click(screen.getByLabelText('Exploration: local tools'));
   const button = start(); button.focus();
-  // Blur the way Chrome does, at the moment the page disables the focused control during the reset render.
-  const own = Object.getOwnPropertyDescriptor(HTMLButtonElement.prototype, 'disabled')!;
-  Object.defineProperty(button, 'disabled', { configurable: true, get() { return own.get!.call(button) as boolean; },
-    set(value: boolean) { own.set!.call(button, value); chromeBlurIfDisabled(button); } });
+  blurWhenStartIsDisabled(button);
   observe({ ...job, version: 'job_version_2' });
   expect(button).toHaveProperty('disabled', true);
   expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Start a workflow' }));
+});
+
+it.each(['Start', 'another control'])('preserves the uncertain start and recovers focus from %s on a busy refresh', async focused => {
+  transport.post.mockRejectedValueOnce(new ApiClientError('network_error')).mockImplementationOnce(recorded());
+  const { observe, onStarted } = mount();
+  const option = screen.getByLabelText('Exploration: local tools');
+  fireEvent.click(option);
+  const button = start();
+  fireEvent.click(button);
+  await screen.findByRole('alert');
+  button.focus();
+  blurWhenStartIsDisabled(button);
+  if (focused === 'another control') option.focus();
+  observe({ ...job, version: 'job_version_2', status: 'queued', latestRunId: 'run_held' });
+  expect(button).toHaveProperty('disabled', true);
+  expect(document.activeElement).toBe(focused === 'Start' ? screen.getByRole('heading', { name: 'Start a workflow' }) : option);
+  expect(transport.post).toHaveBeenCalledOnce();
+
+  observe({ ...job, version: 'job_version_3', status: 'completed', latestRunId: 'run_held' });
+  fireEvent.click(button);
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  const commands = transport.post.mock.calls.map(([, , , body, options]) => [body, options.idempotencyKey, options.ifMatch]);
+  expect(commands).toEqual([commands[0], commands[0]]);
 });

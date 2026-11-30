@@ -199,10 +199,17 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   useLayoutEffect(() => {
     if (formVersion.current === job.version) return;
     formVersion.current = job.version;
-    if (active.current || (intent && !intent.refused && !startedPath)) return;
+    if (active.current) return;
+    if (intent && !intent.refused && !startedPath) {
+      const from = departingFocus();
+      if (jobBusy && from?.matches('button[type="submit"]:disabled') && section.current?.contains(from)) {
+        heading.current?.focus();
+      }
+      return;
+    }
     settle('heading');
     setSelectedId(null); setLimits(null); setInputRevisionId(''); setNotice(null); setIntent(null); setStartedPath(null);
-  }, [job.version, intent, startedPath]);
+  }, [job.version, jobBusy, intent, startedPath, departingFocus]);
 
   function choose(option: LaunchOption) {
     if (pending) return;

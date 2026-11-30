@@ -203,6 +203,27 @@ it.each([
   expect(second![1]).toBe(first![1]);
 });
 
+it('replays a completed verification after its answer is lost and an explicit resend meets transport overload', async () => {
+  transport.get.mockResolvedValue({ data: fixture('source-archive-verified') });
+  transport.post.mockRejectedValueOnce(new ApiClientError('network_error'))
+    .mockRejectedValueOnce(new ApiClientError('http_error', { status: 429, serverCode: 'SERVER_BUSY' }))
+    .mockResolvedValueOnce({ data: operation('completed') });
+  mount();
+  const verify = await openVerify();
+  for (const count of [1, 2]) {
+    fireEvent.click(verify);
+    await screen.findByRole('alert');
+    expect(transport.post).toHaveBeenCalledTimes(count);
+    expect(transport.get).toHaveBeenCalledOnce();
+  }
+  fireEvent.click(verify);
+  await screen.findByText('Verification operation: completed.');
+  expect(transport.post).toHaveBeenCalledTimes(3);
+  const commands = transport.post.mock.calls.map(([, path, , body, options]) => [path, body, options.idempotencyKey]);
+  expect(commands).toEqual([commands[0], commands[0], commands[0]]);
+  await waitFor(() => expect(transport.get.mock.calls.map(([kind]) => kind)).toEqual(['sourceArchive', 'sourceArchive']));
+});
+
 it('abandons a held verification and its feedback when the selected revision or session changes', async () => {
   transport.get.mockResolvedValue({ data: fixture('source-archive-verified') });
   const post = held();

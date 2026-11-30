@@ -109,14 +109,21 @@ it.each([
   expect(changed).not.toHaveBeenCalled();
 });
 
-it('says a saved change needs a refresh when its readback fails, not that the change is unconfirmed (#525)', async () => {
+it.each(['network failure', 'different job', 'page rejected the job'])('reports an acknowledged save with an unread job after %s (#525)', async reason => {
+  const changed = vi.fn();
   client.put.mockResolvedValueOnce({ data: job({ label: 'Mine', version: 'version_2' }) });
-  client.get.mockRejectedValueOnce(new ApiClientError('network_error'));
-  render(<JobOrganization job={job()} client={typed} basePath="/" session={session} onChanged={vi.fn()} />);
+  const readJob = reason === 'page rejected the job' ? vi.fn().mockResolvedValue(null) : undefined;
+  if (reason === 'network failure') client.get.mockRejectedValueOnce(new ApiClientError('network_error'));
+  else client.get.mockResolvedValueOnce({ data: job({ jobId: 'f'.repeat(32) }) });
+  render(<JobOrganization job={job()} client={typed} basePath="/" session={session} onChanged={changed} {...(readJob && { readJob })} />);
   fireEvent.input(screen.getByLabelText('Display label (optional)'), { target: { value: 'Mine' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Save organization' }));
-  expect(await screen.findByText(/^Saved\. The current job could not be read again; refresh the job before editing again\./)).toBeTruthy();
+  const save = screen.getByRole('button', { name: 'Save organization' });
+  fireEvent.click(save);
+  await waitFor(() => expect(save).toHaveProperty('disabled', false));
+  expect(screen.getByText(/^Saved\. The current job could not be read again; refresh the job before editing again\./)).toBeTruthy();
   expect(screen.queryByText(/could not be confirmed/)).toBeNull();
+  expect(changed).not.toHaveBeenCalled();
+  expect(readJob ?? client.get).toHaveBeenCalledOnce();
   expect(client.put).toHaveBeenCalledOnce();
 });
 
