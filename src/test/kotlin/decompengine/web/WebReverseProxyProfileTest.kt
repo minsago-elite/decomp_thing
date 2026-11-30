@@ -133,6 +133,21 @@ class WebReverseProxyProfileTest {
         assertFalse(response.headers.any { it.first.startsWith("Access-Control-", true) }, "response contained a CORS header")
 
     @Test
+    fun `public IPv6 origins use browser serialization`() {
+        for (host in listOf("[::]", "[::1]", "[2001:db8::1]", "[2001:db8:1:2:3:4:5:0]",
+                "[1::2:0:0:3:4]", "[::ffff:c000:201]", "[fd00:abcd::]")) {
+            val origin = "https://$host:8443"
+            assertEquals("$host:8443", WebReverseProxyProfile(origin, setOf(TRUSTED_PEER), PROXY_SECRET).publicAuthority)
+        }
+        for (host in listOf("[2001:db8:0:0:0:0:0:1]", "[2001:0db8::1]", "[1:0:0:2::3:4]",
+                "[1:0:0:0:2::4]", "[1:2:3:4:5:6:7::]", "[::ffff:192.0.2.1]", "[::0]", "[0::]")) {
+            assertFailsWith<IllegalArgumentException>(host) {
+                WebReverseProxyProfile("https://$host", setOf(TRUSTED_PEER), PROXY_SECRET)
+            }
+        }
+    }
+
+    @Test
     fun `profile configuration accepts only an exact public HTTPS origin and loopback literal proxy peers`() {
         for (origin in listOf("https://decomp.example", "https://decomp.example:8443", "https://a.b-c.example", "https://192.0.2.10", "https://[2001:db8::1]")) {
             WebReverseProxyProfile(origin, setOf("127.0.0.1"), PROXY_SECRET)

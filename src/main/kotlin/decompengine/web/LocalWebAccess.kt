@@ -57,6 +57,9 @@ class WebReverseProxyProfile(
         require(host.matches(PUBLIC_DNS_HOST) || host.matches(IPV4_LITERAL) || host.matches(BRACKETED_IPV6)) {
             "the reverse-proxy public origin must name a lowercase DNS host or an IP literal"
         }
+        if (host.startsWith('[')) {
+            require(isCanonicalIpv6Host(host)) { "the reverse-proxy public IPv6 address must use its browser-canonical spelling" }
+        }
         publicAuthority = host + if (uri.port == -1) "" else ":${uri.port}"
         require(publicOrigin == "https://$publicAuthority") { "the reverse-proxy public origin must use its exact canonical spelling" }
         publicPort = if (uri.port == -1) 443 else uri.port
@@ -80,6 +83,32 @@ class WebReverseProxyProfile(
     companion object {
         internal const val SECRET_HEADER = "X-Decomp-Proxy-Secret"
         private val SECRET_FORMAT = Regex("[0-9a-f]{64}")
+
+        // URI has already checked the syntax. Browsers serialize eight hex pieces, compressing
+        // the first longest run of two or more zero pieces (WHATWG URL, IPv6 serializer).
+        private fun isCanonicalIpv6Host(host: String): Boolean {
+            val literal = host.substring(1, host.lastIndex)
+            if ('.' in literal) return false
+            val halves = literal.split("::", limit = 2)
+            val left = halves.first().split(':').filter { it.isNotEmpty() }
+            val right = halves.getOrNull(1).orEmpty().split(':').filter { it.isNotEmpty() }
+            val words = left + List(8 - left.size - right.size) { "0" } + right
+            if (words.any { it.length > 1 && it.startsWith('0') }) return false
+            var start = 0
+            var longestStart = 0
+            var longestLength = 1
+            for (index in words.indices) {
+                if (words[index] != "0") {
+                    start = index + 1
+                } else if (index - start + 1 > longestLength) {
+                    longestStart = start
+                    longestLength = index - start + 1
+                }
+            }
+            val canonical = if (longestLength == 1) words.joinToString(":") else
+                words.take(longestStart).joinToString(":") + "::" + words.drop(longestStart + longestLength).joinToString(":")
+            return literal == canonical
+        }
 
         /** Read a bounded operator-owned secret, never including its value or path in diagnostics. */
         fun fromSecretFile(publicOrigin: String, trustedProxies: Set<String>, path: Path): WebReverseProxyProfile {
