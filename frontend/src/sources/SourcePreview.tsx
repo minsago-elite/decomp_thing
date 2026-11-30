@@ -50,11 +50,11 @@ export function SourcePreview({ selected, metadata, basePath, maximumChunkBytes,
       if (stopHighlight.current?.key === copyKey) { stopHighlight.current.stop(); stopHighlight.current = null; }
     };
   }, [copyKey]);
-  // Retire the old copy before the newly rendered page can start another one.
+  // A new history entry can read the same rows. Retire both the write and its notice before accepting input.
   useLayoutEffect(() => {
-    setCopied(current => current?.key === copyKey ? current : null);
+    setCopied(null);
     return () => { stopCopy.current?.(); stopCopy.current = null; };
-  }, [copyKey]);
+  }, [copyKey, historyEntry]);
   useEffect(() => beginSourceRead(key, async signal => receive(bindSourceChunk(
     (await client.get('sourceChunk', sourceChunkRoute(selected, metadata, position, maximum), { signal })).data,
     selected, metadata, position, maximum)), setRead, onDeleted), [client, key, historyEntry]);

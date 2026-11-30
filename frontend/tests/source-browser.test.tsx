@@ -142,6 +142,41 @@ it.each([
   } finally { auth.dispose(); }
 });
 
+it('retires the previous clipboard write when only the source fragment changes', async () => {
+  const auth = await session();
+  const text = 'int main(void);';
+  const file = metadata('main.c', text);
+  serve(file, chunk(file, text));
+  const writes: Array<() => void> = [];
+  const writeText = vi.fn(() => new Promise<void>(resolve => { writes.push(resolve); }));
+  vi.stubGlobal('navigator', { ...navigator, onLine: true, clipboard: { writeText } });
+  history.replaceState(null, '', `${revision}/source-files/${file.item.fileId}`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    fireEvent.click(await screen.findByRole('button', { name: sourceCopy.openPreview }));
+    fireEvent.click(await screen.findByRole('button', { name: sourceCopy.copyText }));
+    await waitFor(() => expect(writes).toHaveLength(1));
+    await act(() => {
+      history.pushState(null, '', location.pathname + location.search + '#source-preview-title');
+      dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    await waitFor(() => expect(transport.get.mock.calls.filter(([kind]) => kind === 'sourceChunk')).toHaveLength(2));
+    const copy = await screen.findByRole('button', { name: sourceCopy.copyText });
+    expect(copy.getAttribute('aria-disabled')).toBe('false');
+    fireEvent.click(copy);
+    await waitFor(() => expect(writes).toHaveLength(2));
+    await act(() => { writes[0]!(); });
+    expect(copy.getAttribute('aria-disabled')).toBe('true');
+    expect(screen.queryByText(sourceCopy.copied)).toBeNull();
+    await act(() => { writes[1]!(); });
+    await screen.findByText(sourceCopy.copied);
+    expect(copy.getAttribute('aria-disabled')).toBe('false');
+  } finally {
+    vi.unstubAllGlobals();
+    auth.dispose();
+  }
+});
+
 it('shows binary input through the hexadecimal fallback with byte offsets instead of invented lines', async () => {
   const auth = await session();
   const file = metadata('data/blob.bin', '', 'source-input', false);
