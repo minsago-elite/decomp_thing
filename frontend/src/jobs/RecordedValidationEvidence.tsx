@@ -1,5 +1,6 @@
 import type { ComponentChildren, RefObject } from 'preact';
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { listenForEntryTraversal, TraversalCapture } from '../shared/traversalCapture';
 import { useTraversalFocus } from '../shared/traversalFocus';
 import { AddressTooLong } from '../shared/addressLength';
 import type { Report, ValidationBytePreview, ValidationHistory, ValidationOwner } from '../api/generated';
@@ -57,12 +58,28 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
   type View = { binding: typeof binding; locationKey: string; history: ValidationHistory | null; selected: ValidationOwner | null;
     report: Report | null; loading: boolean; error: string };
   const [stored, setStored] = useState<View | null>(null);
+  const proposal = useRef<{ controller: AbortController; entryKey: string | undefined; previous: View | null } | null>(null);
+  const captures = useContext(TraversalCapture);
+  const retireDepartedProposal = useCallback(() => {
+    const pending = proposal.current;
+    if (!pending || pending.controller !== binding.active || activeBinding.current !== binding) return;
+    if (pending.entryKey !== undefined && pending.entryKey === window.navigation?.currentEntry?.key) return;
+    proposal.current = null;
+    pending.controller.abort();
+    binding.active = null;
+    setStored(pending.previous);
+  }, [binding]);
+  useEffect(() => navigation && listenForEntryTraversal(captures, retireDepartedProposal),
+    [captures, navigation !== undefined, retireDepartedProposal]);
   type Baseline = { binding: typeof binding; snapshot: ValidationComparisonSnapshot; history: ValidationHistory; owner: ValidationOwner; page: number;
     receipt: ReceiptTime | undefined };
   const [savedBaseline, setSavedBaseline] = useState<Baseline | null>(null);
   const baseline = savedBaseline?.binding === binding ? savedBaseline : null;
   const view = stored?.binding === binding && (!navigation || stored.locationKey === requested.key) ? stored : null;
-  useEffect(() => () => { binding.active?.abort(); }, [binding]);
+  useEffect(() => () => {
+    binding.active?.abort();
+    if (proposal.current?.controller === binding.active) proposal.current = null;
+  }, [binding]);
   const root = `/jobs/${jobId}/runs/${runId}`;
 
   function atRequestedLocation(): boolean {
@@ -74,15 +91,20 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
       (!requested.invalid || search === nav.search);
   }
   function current(controller: AbortController): boolean {
+    // A duplicate entry can commit before navigatesuccess and without popstate.
+    if (proposal.current?.controller === controller && proposal.current.entryKey !== window.navigation?.currentEntry?.key)
+      retireDepartedProposal();
     const nav = liveNavigation.current;
     const search = nav?.currentSearch();
     return activeBinding.current === binding && binding.active === controller && !controller.signal.aborted &&
       (nav ? search !== null && search !== undefined && requestedValidation(search, nav.preserveRouteContext).key === binding.requestSearch : binding.requestSearch === null);
   }
-  function begin(history: ValidationHistory | null = null, selected: ValidationOwner | null = null) {
+  function begin(mode: 'propose' | 'restore', history: ValidationHistory | null = null, selected: ValidationOwner | null = null) {
     binding.active?.abort();
     const controller = new AbortController(); binding.active = controller;
     binding.requestSearch = liveNavigation.current ? requested.key : null;
+    proposal.current = mode === 'propose' && liveNavigation.current
+      ? { controller, entryKey: window.navigation?.currentEntry?.key, previous: view } : null;
     if (liveNavigation.current) installed.current = { binding, key: requested.key };
     // An explicit routed read is a proposal until its result fits the current address.
     // A route restore has no matching applied view and starts empty.
@@ -92,6 +114,7 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
   }
   function failed(controller: AbortController, failure: unknown, restoring = false) {
     if (current(controller)) {
+      proposal.current = null;
       if (isDeletedJob(failure) && deletedHandler.current) { binding.active = null; deletedHandler.current(failure); return; }
       setSavedBaseline(null); setComparisonPage(1);
       setStored({ binding, locationKey: requested.key, history: null, selected: null, report: null, loading: false,
@@ -104,6 +127,7 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
     const actualSearch = nav.currentSearch();
     if (activeBinding.current !== binding || actualSearch === null || requestedValidation(actualSearch, nav.preserveRouteContext).key !== requested.key ||
       (requested.invalid && actualSearch !== nav.search)) return null;
+    proposal.current = null;
     let location: ValidationLocation | null = null;
     if (history.graphSha256 !== null && history.page !== null) {
       location = { graphSha256: history.graphSha256, historyPage: history.page,
@@ -161,7 +185,7 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
   async function readHistory(page?: number, graph?: string) {
     if (!atRequestedLocation()) return;
     const saved = page === undefined ? null : baseline;
-    const controller = begin();
+    const controller = begin('propose');
     try {
       const data = await loadHistory(controller, page, graph);
       if (!current(controller)) return;
@@ -176,7 +200,7 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
     if (!atRequestedLocation()) return;
     if (!owner.canInspect || history.graphSha256 === null || history.page === null) return;
     const retained = nextBaseline?.snapshot.graphSha256 === history.graphSha256 ? nextBaseline : null;
-    const controller = begin(history, owner);
+    const controller = begin('propose', history, owner);
     try {
       const data = await loadReport(controller, history, owner, page, reportId);
       if (!current(controller)) return;
@@ -200,7 +224,7 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
     const location = requested.location;
     if (!location) { setStored(null); return; }
     const graphSha256 = location.graphSha256;
-    const controller = begin();
+    const controller = begin('restore');
     void (async () => {
       const histories = new Map<number, ValidationHistory>();
       async function historyAt(page: number) {

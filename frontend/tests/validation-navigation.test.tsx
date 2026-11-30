@@ -230,10 +230,88 @@ function respondRouted(total = 80) {
   transport.get.mockImplementation((kind, path, options) => kind === 'run' ? Promise.resolve({ data: attempt }) : metadata(kind, path, options));
 }
 const validationReads = () => transport.get.mock.calls.filter(([kind]) => kind !== 'run').length;
+
+it.each(['popstate', 'before success', 'after success'] as const)(
+  'keeps the restored duplicate Evidence entry when a pending validation read settles (%s)', async timing => {
+    respondRouted();
+    const auth = await routedSession();
+    const navigation = Object.assign(new EventTarget(), { currentEntry: { key: 'second' } });
+    if (timing !== 'popstate') vi.stubGlobal('navigation', navigation);
+    history.replaceState({ entry: 'first' }, '', pathname);
+    history.pushState({ entry: 'second' }, '', pathname);
+    try {
+      render(<App basePath="/nested" session={auth} />);
+      const read = await screen.findByRole('button', { name: 'Read validation evidence' });
+      let finish!: () => void;
+      let signal: AbortSignal | undefined;
+      const serve = transport.get.getMockImplementation()!;
+      transport.get.mockImplementation((kind, path, options) => {
+        if (kind !== 'validationHistory') return serve(kind, path, options);
+        signal = options.signal;
+        return new Promise(resolve => { finish = () => resolve(historyPage(1)); });
+      });
+      fireEvent.click(read);
+      expect(signal?.aborted).toBe(false);
+      const push = vi.spyOn(history, 'pushState');
+      if (timing === 'popstate') {
+        await act(() => { history.back(); });
+        await waitFor(() => expect(history.state).toEqual({ entry: 'first' }));
+      } else {
+        const startTraversal = () => navigation.dispatchEvent(Object.assign(new Event('navigate'), {
+          navigationType: 'traverse', destination: { url: location.href },
+        }));
+        startTraversal();
+        navigation.dispatchEvent(new Event('navigateerror'));
+        expect(signal?.aborted).toBe(false);
+        startTraversal();
+        navigation.currentEntry = { key: 'first' };
+        if (timing === 'before success') await act(async () => { finish(); await Promise.resolve(); });
+        await act(() => { navigation.dispatchEvent(new Event('navigatesuccess')); });
+      }
+      if (timing !== 'before success') await act(async () => { finish(); await Promise.resolve(); });
+      expect(push).not.toHaveBeenCalled();
+      expect(signal?.aborted).toBe(true);
+      expect(read.hasAttribute('aria-disabled')).toBe(false);
+      expect(location.pathname + location.search).toBe(pathname);
+      expect(validationReads()).toBe(1);
+      if (timing === 'popstate') {
+        await act(() => { history.forward(); });
+        await waitFor(() => expect(history.state).toEqual({ entry: 'second' }));
+      }
+    } finally { auth.dispose(); cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); }
+  }, 15000);
+
 async function traverse(direction: 'back' | 'forward', search: string) {
   await act(() => { if (direction === 'back') history.back(); else history.forward(); });
   await waitFor(() => expect(`${location.pathname}${location.search}`).toBe(pathname + search));
 }
+
+it('keeps the displayed case page when Back retires a proposed next page at an identical URL', async () => {
+  respond();
+  const search = validationSearch(saved('after', 1));
+  history.replaceState({ entry: 'first' }, '', pathname + search);
+  history.pushState({ entry: 'second' }, '', pathname + search);
+  try {
+    render(<Harness />);
+    const row = await screen.findByText('case_1');
+    const next = screen.getByRole('button', { name: 'Next validation cases' });
+    let finish!: () => void;
+    transport.get.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve(observation('after', 2).document);
+    }));
+    next.focus();
+    fireEvent.click(next);
+    await act(() => { history.back(); });
+    await waitFor(() => expect(history.state).toEqual({ entry: 'first' }));
+    await act(async () => { finish(); await Promise.resolve(); });
+    expect(location.search).toBe(search);
+    expect(screen.getByText('case_1')).toBe(row);
+    expect(screen.queryByText('case_21')).toBeNull();
+    expect(next.hasAttribute('aria-disabled')).toBe(false);
+    expect(document.activeElement).toBe(next);
+    expect(validationReads()).toBe(3);
+  } finally { cleanup(); }
+});
 
 it('restores the routed validation selection, comparison window and case page through Back, Forward and reload', async () => {
   respondRouted(); const auth = await routedSession();
