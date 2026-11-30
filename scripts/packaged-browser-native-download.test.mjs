@@ -4,7 +4,10 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { nativeDownloadByClick } from './packaged-browser-native-download.mjs';
 
-const root = join(process.cwd(), 'build', 'packaged-browser-sources-test');
+const build = join(process.cwd(), 'build');
+await fs.mkdir(build, { recursive: true });
+const root = await fs.mkdtemp(join(build, 'native-download-test-'));
+test.after(() => fs.rm(root, { recursive: true, force: true }));
 const expected = Buffer.from('--- a/x\t\n+++ b/x\t\n');
 const href = 'http://127.0.0.1:1/nested/api/v1/patch';
 const page = 'http://127.0.0.1:1/nested/jobs/j/compare';
@@ -40,7 +43,6 @@ const download = (bytes, extra = {}) => async ({ emit, state }) => {
   emit('Browser.downloadProgress', { guid: 'g', state: 'completed', receivedBytes: bytes.length });
 };
 async function run(onClick, name, activation = 'pointer') {
-  await fs.mkdir(root, { recursive: true });
   const b = browser(onClick);
   const result = nativeDownloadByClick({ ...b, directory: join(root, name), text: 'Download', expected, expectedFilename: 'x.patch', activation });
   return { result, b };
