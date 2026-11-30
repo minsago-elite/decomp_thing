@@ -372,8 +372,8 @@ function References({ title, value, basePath, selected, version }: {
   </section>;
 }
 
-function Entity({ selected, basePath, kind, selector, search }: {
-  selected: SourceSelection; basePath: string; kind: 'function' | 'global' | 'type'; selector: string; search: string;
+function Entity({ root, selected, basePath, kind, selector, search }: {
+  root: RefObject<HTMLElement>; selected: SourceSelection; basePath: string; kind: 'function' | 'global' | 'type'; selector: string; search: string;
 }) {
   const location = useLocation();
   const { client } = usePrivateTransport(basePath);
@@ -386,6 +386,7 @@ function Entity({ selected, basePath, kind, selector, search }: {
     return data;
   });
   const data = read.state === 'ready' ? read.value : null;
+  useTraversalFocus(root, search, () => root.current?.querySelector('h1'), read.state !== 'loading');
   const entity = data?.entity;
   return <Frame selected={selected} data={data} read={read} pinned={version !== undefined}
     onRefresh={() => { if (version) location.route(structureItemPath(basePath, selected, ITEM[kind], selector)); else refresh(); }}
@@ -469,7 +470,7 @@ export default function Structure({ jobId, runId, revisionId, selector, view, ba
         ? view === 'functions' ? <Functions root={root} key={keyed} selected={selected} basePath={basePath} search={search} />
           : view === 'modules' ? <Modules root={root} key={keyed} selected={selected} basePath={basePath} search={search} />
             : view === 'module' ? <Module root={root} key={keyed} selected={selected} basePath={basePath} selector={selector ?? ''} search={search} />
-              : <Entity key={keyed} selected={selected} basePath={basePath} kind={view} selector={selector ?? ''} search={search} />
+              : <Entity root={root} key={keyed} selected={selected} basePath={basePath} kind={view} selector={selector ?? ''} search={search} />
         : <p>{copy.connect}</p>}
     </> : <><p role="alert">{copy.invalid}</p><a href={appPath(basePath, '/')}>{copy.returnJobs}</a></>}
   </section>;

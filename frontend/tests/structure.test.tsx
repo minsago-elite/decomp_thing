@@ -179,6 +179,35 @@ it('states unsupported or exceeded models explicitly instead of an empty success
   auth.dispose();
 });
 
+it('restores focus when traversal removes a Structure entity reference', async () => {
+  const auth = await session();
+  const detail = fixture<EntityDetail>('entity-detail-function-references');
+  const path = `${revision}/functions/${detail.entity!.selector}`;
+  history.replaceState(null, '', path + '?structureVersion=' + detail.structureVersion);
+  transport.get.mockResolvedValue({ data: detail });
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByRole('link', { name: 'helper' });
+    fireEvent.click(screen.getByRole('button', { name: copy.refresh }));
+    await waitFor(() => expect(location.search).toBe(''));
+    const title = screen.getByRole('heading', { name: copy.entityTitles.function, level: 1 });
+    for (const [direction, moveFocus] of [['back', false], ['forward', false], ['back', true]] as const) {
+      const reference = await screen.findByRole('link', { name: 'helper' });
+      reference.focus();
+      let finish: (() => void) | undefined;
+      transport.get.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ data: detail }); }));
+      await act(() => { history[direction](); });
+      await waitFor(() => expect(finish).toBeDefined());
+      expect(reference.isConnected).toBe(false);
+      const destination = moveFocus ? screen.getByRole('link', { name: copy.returnAttempt }) : title;
+      if (moveFocus) destination.focus();
+      await act(() => { finish!(); });
+      await screen.findByRole('link', { name: 'helper' });
+      expect(document.activeElement).toBe(destination);
+    }
+  } finally { auth.dispose(); }
+});
+
 it('shows entity facts with bounded previews, revision-scoped cross links and unrecorded families', async () => {
   const auth = await session();
   const detail = fixture<EntityDetail>('entity-detail-function-references');
