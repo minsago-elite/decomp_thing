@@ -162,16 +162,23 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   const earlierCatalog = `${path}/run_fixture_3/evidence?artifacts=run`;
   const artifactLink = `document.querySelector('ul[aria-label="Recorded attempts"] a[aria-label="Artifacts for attempt run_fixture_3"]')`;
   assert.equal(await evaluate(tab, `(${artifactLink}).getAttribute('href')`), earlierCatalog);
-  const beforeCatalog = tab.requests.length;
-  await evaluate(tab, `(${artifactLink}).click()`);
-  await ready(tab, `location.pathname + location.search === '${earlierCatalog}' &&
-    [...document.querySelectorAll('ul[aria-label="Retained artifacts"] h3')].some(h => h.textContent === 'Exploration report')`, 'earlier attempt catalog from its history row');
   const catalogEndpoint = `/nested/api/v1/jobs/${fixture.jobId}/artifacts`;
-  const catalogReads = tab.requests.slice(beforeCatalog).filter(request => new URL(request.url).pathname.endsWith('/artifacts'));
-  assert.deepEqual(catalogReads.map(request => {
+  let catalogReads = 0, matchingCatalogReads = 0;
+  // The shared request report omits query strings. Check this page's filter on the live event.
+  const stopCatalogCapture = cdp.on('Network.requestWillBeSent', ({ request }) => {
     const url = new URL(request.url);
-    return [request.method, url.pathname, [...url.searchParams].sort()];
-  }), [['GET', catalogEndpoint, [['limit', '50'], ['runId', 'run_fixture_3']]]]);
+    if (!url.pathname.endsWith('/artifacts')) return;
+    catalogReads++;
+    if (request.method === 'GET' && url.origin === browserOrigin && url.pathname === catalogEndpoint &&
+        url.searchParams.size === 2 && url.searchParams.get('runId') === 'run_fixture_3' && url.searchParams.get('limit') === '50') matchingCatalogReads++;
+  }, tab.sessionId);
+  try {
+    await evaluate(tab, `(${artifactLink}).click()`);
+    await ready(tab, `location.pathname + location.search === '${earlierCatalog}' &&
+      [...document.querySelectorAll('ul[aria-label="Retained artifacts"] h3')].some(h => h.textContent === 'Exploration report')`, 'earlier attempt catalog from its history row');
+  } finally { stopCatalogCapture(); }
+  assert.equal(catalogReads, 1, 'History should open one catalog page');
+  assert.equal(matchingCatalogReads, 1, 'The catalog read should name the selected attempt and page size');
   const standing = `document.querySelector('section[aria-labelledby="attempt-standing-title"]')`;
   const compare = `(${standing}).querySelector('button')`;
   assert.equal(await evaluate(tab, `(${compare}).textContent`), 'Compare with the job record');
@@ -542,7 +549,7 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   assert.deepEqual(tab.exceptions, []);
   return { activityUi: { emptyCutoverSnapshotAndSseResume: true, emptyCutoverFixtureRestored: true, expiredCursorShowsGap: true, explicitGapRecovery: true, appendedObservationViaSseWithoutPolling: true, appendedFixtureRestored: true, pausedReceiptAgeAdvances: true, receiptAgeIsNotSourceAge: true, exactObservedUsage: true, explicitUsageUnitsAndProvenance: true, durationWithoutRounding: true, missingPricingBasis: true, backgroundSuspendsReads: true, offlineSuspendsReads: true, recoveryReconcilesSnapshot: true, recoveryPreservesRows: true, lastReceivedTime: true, categoryAndTaskFilters: true, filtersPreserveCursor: true, exactAttemptLinks: true, correlationReferences: true, narrowViewport: 320, firstPage: 200, continuationPage: 5, keyboardStart: true, focusPreserved: true, pauseStopsPolling: true, resumeWithoutDuplicates: true, navigationStopsPolling: true, privateTextWithheld: true, politeStatusOnly: true }, progressPolling: true, nativeEventSourceMatchesPolling: true, targetPollingQuery: true, cursorAliasPreservesPage: true, privateProseAbsentFromResponses: true, privatePathsAbsentFromResponses: true, presentationOmissionsCounted: true, progressBytesRestoredAfterControlledAppend: true, fixtureAttempts: 55, firstPage: 50, secondPage: 5, exactOrder: true, cursorReload: true, historyPageAndAttemptViewBackForward: true,
     acceptedEvidenceToSources: { jobId: fixture.jobId, runId, revisionId, sourceSha256, sourcesEndpoint, populatedDirectory: true },
-    earlierAttemptCatalog: { runId: 'run_fixture_3', endpoint: catalogEndpoint, requests: catalogReads.length },
+    earlierAttemptCatalog: { runId: 'run_fixture_3', endpoint: catalogEndpoint, requests: catalogReads },
     earlierAttemptComparison: { latestRunId: 'run_fixture_54', acceptedRevisionId: revisionId, acceptedEvidencePath: evidencePath },
     earlierAttemptReload: true, previousInterruptedAttempt: true, exactUnsignedUsage: true,
     unacceptedCandidate: true, explorationSummary: true, explorationChart: { accessibleName: true, reportAndRunIdentityDescribed: true,
