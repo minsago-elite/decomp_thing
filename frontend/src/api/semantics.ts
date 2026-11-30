@@ -244,6 +244,7 @@ function checkObservationCorrelation(event: WebEventDocument): void {
     && fields.revisionCorrelationMismatch === undefined && fields.baselineRevisionIdSha256 === undefined));
   requireValue(fields.sessionCorrelationMismatch === undefined || finished
     || (fields.sessionCorrelationMismatch && fields.sessionIdSha256 !== undefined));
+  requireValue(fields.sessionCorrelationMismatch !== false || fields.sessionIdSha256 !== undefined);
   // A legacy session digest can stand alone. Comparing a session or reporting revision evidence identifies a turn.
   const requiresTurn = fields.baselineRevisionIdSha256 !== undefined || fields.sessionCorrelationMismatch !== undefined
     || fields.revisionCorrelationUnverified !== undefined;

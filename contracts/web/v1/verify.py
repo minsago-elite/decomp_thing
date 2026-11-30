@@ -576,6 +576,8 @@ def check_observation_correlation(event: dict) -> None:
     if "sessionCorrelationMismatch" in fields and not finished:
         if fields["sessionCorrelationMismatch"] is not True or "sessionIdSha256" not in fields:
             raise ValueError("a live row reports only a conflicting bound session")
+    if fields.get("sessionCorrelationMismatch") is False and "sessionIdSha256" not in fields:
+        raise ValueError("a matching session verdict requires the receipt session digest")
     # A legacy session digest can stand alone. Comparisons and revision evidence identify a turn.
     requires_turn = any(key in fields for key in (
         "baselineRevisionIdSha256", "sessionCorrelationMismatch", "revisionCorrelationUnverified"))

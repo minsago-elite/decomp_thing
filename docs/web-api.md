@@ -2213,10 +2213,14 @@ and reports `sessionCorrelationMismatch` / `revisionCorrelationMismatch` after c
 the values its earlier rows carried. If the completion-time revisions could not be read, it reports
 `revisionCorrelationUnverified: true` and names no revisions; that is never agreement. Status rows
 about the same attempt after completion (validation onward) repeat the turn's `turnId`, receipt
-session and completion revisions. Validators reject a completion row that clears a session conflict
-an earlier row of its turn reported. A second, different session binding never replaces the first;
-later rows keep the first and set `sessionCorrelationMismatch: true`. Live and replayed rows are the
-same records, so a page replayed without its completion row keeps its correlation.
+session and completion revisions. A matching session verdict requires a receipt session digest.
+A mismatch may record that the receipt omitted its session. Validators reject a page where the
+completion clears a session conflict reported earlier in the turn. When observations arrive in
+separate deliveries, Activity also compares the completion with the loaded rows for its writer,
+turn and task and displays any observed session or revision disagreement. If a second, different
+session is bound, later rows keep the first binding and set `sessionCorrelationMismatch: true`.
+Live and replayed rows are the same records, so a page replayed without its completion row keeps
+its correlation.
 
 Each task row shows a **Session** line and a **Repair revisions** line that lead with their status;
 digests stay in the Correlation details disclosure. A row is resolved against a completion row loaded

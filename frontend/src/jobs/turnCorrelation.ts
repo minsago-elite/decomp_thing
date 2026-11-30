@@ -168,11 +168,11 @@ export function turnCompletions(events: readonly WebEvent[]): TurnCompletions {
 
 function completionSession(own: string | undefined, turn: Turn | undefined, flagged: boolean): SessionCorrelation {
   if (turn?.completion?.sessionDuplicate) return { state: 'duplicate-completion' };
-  if (!flagged) return own ? { state: 'completion' } : { state: 'receipt-unrecorded' };
   if (turn?.conflictSeen) return { state: 'session-conflict' };
   // Agreement is claimed only when every earlier recorded session equals the receipt's.
   const sessions = [...turn?.rowSessions ?? []];
   if (sessions.some(session => session !== own)) return { state: 'receipt-differs', receiptRecorded: own !== undefined };
+  if (!flagged) return own ? { state: 'completion' } : { state: 'receipt-unrecorded' };
   return { state: 'completion-flagged', rowsAgree: sessions.length > 0 };
 }
 
@@ -193,13 +193,13 @@ function completionRevision(own: Revisions | undefined, turn: Turn | undefined, 
   separate: boolean): RevisionCorrelation {
   if (turn?.completion?.revisionDuplicate) return { state: 'duplicate-completion' };
   if (unverified) return { state: 'unverified' };
-  if (!flagged) return own ? { state: 'completion' } : { state: 'not-recorded', separateRevision: separate };
   // Name every part that any earlier row's revisions differ in; agreement needs all of them equal.
   const requested = [...turn?.requested.values() ?? []];
   const parts = own ? requested.map(named => differingPart(named, own)).filter(part => part !== null) : [];
   const baseline = parts.some(part => part !== 'parent'), parent = parts.some(part => part !== 'baseline');
   const part: RevisionPart | 'split' | null = baseline && parent ? parts.includes('both') ? 'both' : 'split'
     : baseline ? 'baseline' : parent ? 'parent' : null;
+  if (!flagged && part === null) return own ? { state: 'completion' } : { state: 'not-recorded', separateRevision: separate };
   return { state: 'completion-differs', part, rowsAgree: part === null && own !== undefined && requested.length > 0 };
 }
 
