@@ -154,7 +154,7 @@ internal class WebArtifactCatalog(
                 val split = part.indexOf('=')
                 if (split < 1) invalid()
                 val key = part.substring(0, split)
-                if (key !in setOf("runId", "revisionId", "limit", "cursor", "include") || key in fields) invalid()
+                if (key !in setOf("runId", "revisionId", "limit", "cursor", INCLUDE_QUERY_KEY) || key in fields) invalid()
                 val value = part.substring(split + 1)
                 if (!value.matches(Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,127}"))) invalid()
                 fields[key] = value
@@ -163,7 +163,7 @@ internal class WebArtifactCatalog(
         if (fields.containsKey("revisionId") && !fields.containsKey("runId")) invalid()
         val limit = fields["limit"]?.let { if (!it.matches(Regex("[1-9][0-9]{0,2}"))) invalid(); it.toInt() } ?: 50
         if (limit !in 1..200) invalid()
-        val include = fields["include"]
+        val include = fields[INCLUDE_QUERY_KEY]
         if (include != null && include != "validation-receipt") invalid()
         return Filter(fields["runId"], fields["revisionId"], limit, fields["cursor"], include != null)
     }
@@ -295,6 +295,7 @@ internal class WebArtifactCatalog(
         "Use an artifact catalog cursor from this session, job, filter and page size, or refresh its first page.")
 
     companion object {
+        private const val INCLUDE_QUERY_KEY = "include"
         const val MAXIMUM_ARTIFACT_BYTES = 4L * 1024 * 1024 * 1024
         const val MAXIMUM_PAGE_HASH_BYTES = 512L * 1024 * 1024
         const val MAXIMUM_PAGE_CANDIDATES = 200
