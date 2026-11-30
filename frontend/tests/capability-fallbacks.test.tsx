@@ -207,7 +207,7 @@ describe('feature detection (#631)', () => {
     await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
     fireEvent.click(screen.getByText('Next rows'));
     await screen.findByText(/Showing rows 201/);
-    await act(async () => { copy.click(); });
+    await act(() => { copy.click(); });
     await act(() => { finishFirst(); });
     await screen.findByText(/Copied only the displayed text range/);
     expect(clipboard).toBe('last row\n');
@@ -223,7 +223,7 @@ describe('feature detection (#631)', () => {
     await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
     fireEvent.click(screen.getByText('Next rows'));
     await screen.findByText(/Showing rows 201/);
-    await act(async () => { copy.click(); });
+    await act(() => { copy.click(); });
     fireEvent.click(screen.getByText('Previous rows'));
     await screen.findByText(/Showing rows 1–200/);
     await act(() => { rejectFirst(); });
