@@ -17,6 +17,8 @@ import decompengine.analysis.GhidraCommandKind
 import decompengine.analysis.GhidraProcessStarterKind
 import decompengine.analysis.GhidraInvocationReceipt
 import decompengine.analysis.ModelWithInvocationReceipt
+import java.io.IOException
+import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -602,7 +604,12 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
                 streamSettlements += settled
                 taskSettlements += settled
                 val closeTask = try { streamCloseSubmitter(Runnable {
-                    try { stream.close() } catch (failure: Throwable) {
+                    try {
+                        if (process is AuthenticatedExportSupervisor && stream === process.outputStream &&
+                            treeResult.confirmedAbsent && treeResult.failure == null) {
+                            process.closeReapedControlPipe { (processTree.remainingCleanupNanosOrNull() ?: 0L) > 0L }
+                        } else stream.close()
+                    } catch (failure: Throwable) {
                         streamCloseFailures.add(failure)
                         throw failure
                     } finally {
@@ -807,7 +814,7 @@ internal data class ExportProcessRefusal(val pid: Long, val startInstant: java.t
  * The export supervisor's Process. Its standard input is the supervisor's control channel, so a
  * destroy request becomes a control command and can never kill the supervisor ahead of its tree.
  */
-internal class SupervisedExportProcess(private val supervisor: Process) : Process() {
+internal open class SupervisedExportProcess(private val supervisor: Process) : Process() {
     /** Sends one control command; false once the channel is closed. */
     @Synchronized
     fun send(command: Char): Boolean = try {
@@ -834,6 +841,40 @@ internal class SupervisedExportProcess(private val supervisor: Process) : Proces
     override fun onExit(): CompletableFuture<Process> = supervisor.onExit().thenApply { this }
     override fun children(): java.util.stream.Stream<ProcessHandle> = supervisor.children()
     override fun descendants(): java.util.stream.Stream<ProcessHandle> = supervisor.descendants()
+}
+
+/** Constructed only after the pinned supervisor's exec acknowledgement. */
+private class AuthenticatedExportSupervisor(supervisor: Process) : SupervisedExportProcess(supervisor) {
+    fun closeReapedControlPipe(withinCleanupWindow: () -> Boolean) {
+        val pipe = outputStream
+        try {
+            pipe.close()
+        } catch (failure: IOException) {
+            // In OpenJDK 21, ProcessPipeOutputStream.processExited closes its descriptor and replaces
+            // its sink with NullOutputStream. A buffered command can then fail in close's final flush.
+            // FilterOutputStream.close still closes that sink in finally. Any different close outcome,
+            // including an additional exception or a close past cutoff, remains a cleanup failure.
+            if (pipe.javaClass.module !== OutputStream::class.java.module ||
+                pipe.javaClass.name != "java.lang.ProcessImpl\$ProcessPipeOutputStream" ||
+                failure.javaClass != IOException::class.java || failure.cause != null || failure.suppressed.isNotEmpty() ||
+                !isDetachedPipeClose(failure.stackTrace) || !withinCleanupWindow()) throw failure
+        }
+    }
+
+    private fun isDetachedPipeClose(trace: Array<StackTraceElement>): Boolean {
+        val path = listOf(
+            "java.lang.ProcessBuilder\$NullOutputStream.write",
+            "java.io.OutputStream.write",
+            "java.io.BufferedOutputStream.flushBuffer",
+            "java.io.BufferedOutputStream.implFlush",
+            "java.io.BufferedOutputStream.flush",
+            "java.io.FilterOutputStream.close",
+        )
+        return trace.size >= path.size && path.indices.all { index ->
+            val frame = trace[index]
+            frame.moduleName == "java.base" && frame.className + "." + frame.methodName == path[index]
+        }
+    }
 }
 
 /**
@@ -1354,7 +1395,8 @@ private fun startExportProcess(command: List<String>, workDir: Path, termination
 }
 
 /** Launches a pinned supervisor command; the supervisor starts no worker before its launch permit. */
-internal fun startSupervisedExportProcess(supervisorCommand: List<String>, workDir: Path): Process {
+internal fun startSupervisedExportProcess(command: ExportSupervisorHelper.Command, workDir: Path): Process {
+    val supervisorCommand = command.pinned
     AnalysisNativeIoHelper.beforeLaunch(supervisorCommand)
     val started = try {
         ProcessBuilder(supervisorCommand).directory(workDir.toFile()).start()
@@ -1369,7 +1411,7 @@ internal fun startSupervisedExportProcess(supervisorCommand: List<String>, workD
         try { started.outputStream.close() } catch (closeFailure: Throwable) { failure.addSuppressed(closeFailure) }
         throw failure
     }
-    return SupervisedExportProcess(started)
+    return AuthenticatedExportSupervisor(started)
 }
 
 private fun stopLateExportProcess(

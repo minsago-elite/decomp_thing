@@ -1,12 +1,16 @@
 package decompengine.project
 
+import decompengine.analysis.BoundedAnalysisProcessLaunch
 import decompengine.analysis.ExportSupervisorHelper
+import decompengine.analysis.GhidraAnalysisException
 import decompengine.oracle.fulltree.inControlTemporaryDirectory
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
 import java.time.Duration
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import kotlin.io.path.exists
 import kotlin.io.path.readText
@@ -21,6 +25,79 @@ import kotlinx.serialization.json.jsonPrimitive
 
 /** Exports through the real built supervisor, authenticated as production authenticates it. */
 class GhidraExportSupervisorTest {
+    @Test
+    fun `diagnostic overflow with a buffered command on reaped supervisor stdin admits the next export`() =
+        checkReapedControlClose(expireBeforeClose = false)
+
+    @Test
+    fun `a detached control flush after the original cutoff still quarantines the supervisor`() =
+        checkReapedControlClose(expireBeforeClose = true)
+
+    private fun checkReapedControlClose(expireBeforeClose: Boolean) =
+        inControlTemporaryDirectory { root ->
+            val inputBytes = "local export fixture".toByteArray()
+            val input = Files.write(root.resolve("input.bin"), inputBytes)
+            val model = RecoveredProgramModel(inputSha256 = sha256(inputBytes), functions = emptyList())
+            val controller = BoundedAnalysisProcessLaunch()
+            lateinit var supervisor: SupervisedExportProcess
+            var launches = 0
+            var forcedFailedSend = false
+            var clockOffset = 0L
+            val analyzer = GhidraHeadlessProgramModelAnalyzer(
+                commandFactory = { invocation ->
+                    if (launches == 0) listOf("/usr/bin/printf", "0123456789")
+                    else {
+                        val candidate = Path.of(invocation.postScripts.single().arguments.last())
+                        Files.writeString(candidate, model.toJson())
+                        Files.setPosixFilePermissions(candidate, PosixFilePermissions.fromString("rw-------"))
+                        listOf("/usr/bin/true")
+                    }
+                },
+                limits = GhidraProgramModelExportLimits(maximumDiagnosticBytesPerStream = 8),
+                processStarter = { command, work ->
+                    launches++
+                    startSupervisedExportProcess(ExportSupervisorHelper.command(command, 0), work).also {
+                        supervisor = it as SupervisedExportProcess
+                    }
+                },
+            ).withProcessLifecycleForTests(controller) { ExportProcessTreePolicy(nanoTime = { System.nanoTime() + clockOffset }) }
+                .withStreamCloseSubmitterForTests { task ->
+                    // Force the send-vs-exit ordering before the actual close, using the real JDK pipe.
+                    if (launches == 1 && !forcedFailedSend) {
+                        assertTrue(supervisor.exitValue() in 0 until 128)
+                        assertFalse(supervisor.send('K'))
+                        // waitFor/exitValue may precede the reaper's descriptor detach. Keep the
+                        // same byte buffered until the detached sink itself rejects its flush.
+                        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+                        while (true) {
+                            val refused = assertFailsWith<IOException> { supervisor.outputStream.flush() }
+                            if (refused.stackTrace.first().className == "java.lang.ProcessBuilder\$NullOutputStream") break
+                            check(System.nanoTime() < deadline) { "the reaper did not detach supervisor stdin" }
+                            Thread.sleep(1)
+                        }
+                        if (expireBeforeClose) clockOffset = TimeUnit.MINUTES.toNanos(1)
+                        forcedFailedSend = true
+                    }
+                    CompletableFuture.runAsync(task, Runnable::run)
+                }
+            val work = root.resolve("overflow")
+            val failure = assertFailsWith<GhidraAnalysisException> { analyzer.analyze(input, work) }
+            assertTrue(failure.message.orEmpty().contains("8 diagnostic bytes"))
+            assertEquals("01234567", work.resolve("reports/ghidra_stdout.log").readText())
+            assertEquals("", work.resolve("reports/ghidra_stderr.log").readText())
+            assertFalse(work.resolve("reports/program_model.json").exists())
+            assertTrue(forcedFailedSend)
+            if (expireBeforeClose) {
+                assertTrue(controller.hasQuarantinedProcess(supervisor))
+                assertTrue(failure.suppressed.any { it.cause is IOException }, failure.stackTraceToString())
+                assertFailsWith<GhidraAnalysisException> { analyzer.analyze(input, root.resolve("next")) }
+                assertEquals(1, launches)
+            } else {
+                assertEquals(model, analyzer.analyze(input, root.resolve("next")))
+                assertEquals(2, launches)
+            }
+        }
+
     @Test
     fun `successful export gives leftovers SIGTERM then SIGKILL and records supervisor ownership`() =
         inControlTemporaryDirectory { root ->
