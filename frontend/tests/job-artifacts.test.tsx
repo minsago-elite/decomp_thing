@@ -392,6 +392,34 @@ it('keeps continuation usable on an empty page and focuses the list after cleari
 });
 
 it.each([
+  'Inspect agent-progress.json from attempt run_example_2', 'Next artifact page', 'Return to job overview',
+])('preserves keyboard focus across a library refresh from %s', async name => {
+  const auth = await session();
+  const channel = new BroadcastChannel('decomp-jobs-v1:/nested');
+  history.replaceState(null, '', catalog());
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText('Showing 2 artifacts on this page.');
+    const from = screen.getByRole('link', { name });
+    const overview = screen.getByRole('link', { name: 'Return to job overview' });
+    const heading = screen.getByRole('heading', { name: 'Retained artifacts' });
+    let settle!: (value: Response) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise<Response>(resolve => { settle = resolve; }));
+    from.focus();
+    channel.postMessage({ version: 1, type: 'jobs-changed' });
+    await waitFor(() => expect(settle).toBeTypeOf('function'));
+    expect(from.isConnected).toBe(from === overview);
+    expect(document.activeElement).toBe(from === overview ? overview : heading);
+    overview.focus();
+    settle(new Response(JSON.stringify(jobPage), { headers: {
+      'Content-Type': 'application/json', 'X-Request-ID': jobPage.requestId,
+    } }));
+    await screen.findByText('Showing 2 artifacts on this page.');
+    expect(document.activeElement).toBe(overview);
+  } finally { channel.close(); auth.dispose(); }
+});
+
+it.each([
   [catalog({ run: runId }), 'link', 'Show artifacts from every attempt'],
   [catalog({ cursor: 'expired' }), 'button', 'Return to the first page'],
 ] as const)('restores focus when Back or Forward removes the recovery control at %s', async (scoped, role, name) => {

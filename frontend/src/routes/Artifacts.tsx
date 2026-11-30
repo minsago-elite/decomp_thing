@@ -97,7 +97,11 @@ function Catalog({ jobId, basePath, route, onDeleted }: {
     }
   }, [search, refresh]);
   // A deletion or new attempt in another tab re-reads this view rather than leaving stale entries on screen.
-  useEffect(() => onLibraryChange(basePath, () => setRefresh(value => value + 1)), [basePath]);
+  useEffect(() => onLibraryChange(basePath, () => {
+    const from = document.activeElement;
+    if (from && route.current?.contains(from)) moveFocus.current = { from, to: 'list', onlyIfRemoved: true };
+    setRefresh(value => value + 1);
+  }), [basePath, route]);
 
   const run = saved?.run ?? null, revision = saved?.revision ?? null, cursor = saved?.cursor ?? null, artifact = saved?.artifact ?? null;
   const selection = useRef<HTMLElement>(null);
