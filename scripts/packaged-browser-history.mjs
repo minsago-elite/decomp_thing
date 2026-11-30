@@ -348,7 +348,7 @@ async function qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, bro
 
   // A saved Activity window and live activity swap the whole panel; focus follows into the restored panel.
   const activity = `/nested/jobs/${fixture.jobId}/runs/run_fixture_3/activity`;
-  const context = String.raw`?activityCategory=plans&other=%7e\abc`;
+  const context = '?activityCategory=plans&other=%7e%5Cabc';
   const link = text => `[...document.querySelectorAll('a')].find(a => a.textContent === ${JSON.stringify(text)})`;
   await cdp.call('Page.navigate', { url: browserOrigin + activity + context }, tab.sessionId);
   await ready(tab, `${at(activity, context)} && !!(${button('Follow activity')})`, 'live Activity tab');
