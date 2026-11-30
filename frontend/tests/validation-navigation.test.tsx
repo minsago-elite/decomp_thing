@@ -285,6 +285,7 @@ it('treats an over-long routed address without validation keys as absent, and ex
 }, 15000);
 
 it.each([
+  ['a foreign field with a literal backslash', String.raw`?other=\abc`, String.raw`?other=\abc`],
   ['a foreign field with invalid UTF-8', '?x=%ff', '?x=%ff'],
   ['an oversized previous validation page', ('?x=ok&validationPage=').padEnd(4100, '9'), '?x=ok'],
 ])('saves a fitting validation selection alongside %s', async (_label, current, foreign) => {

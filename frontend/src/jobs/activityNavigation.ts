@@ -16,7 +16,7 @@ export function activityWindowLocation(search: string): ActivityWindow | null {
   if (search === '' || search === '?') return null;
   // An over-long address without window keys is another owner's to explain; with them it is too long, not invalid.
   if (search.length > MAX_ADDRESS_QUERY && ownsQuery(search, key => owned.has(key)) === null) return null;
-  if (!search.startsWith('?') || /[^\x21-\x7e]|[#\\]/.test(search)) return invalidActivityWindow();
+  if (!search.startsWith('?') || /[^\x21-\x7e]|#/.test(search)) return invalidActivityWindow();
   // The cursor checks below reject malformed window values without interpreting other panels' values.
   const params = new URLSearchParams(search);
   if (![...owned].some(key => params.has(key))) return null;
@@ -35,6 +35,19 @@ export function activityWindowSearch(window: ActivityWindow): string {
   const search = '?' + params.toString();
   activityWindowLocation(search);
   return search;
+}
+
+/** Keep the original spelling of the rest of the query when opening, selecting or leaving a window. */
+export function activityWindowLinks(path: string, search: string) {
+  const retained = replaceOwnedQuery(search, key => owned.has(key), new URLSearchParams());
+  return {
+    live: retained.length <= MAX_ADDRESS_QUERY ? path + retained : null,
+    saved(window: ActivityWindow): string | null {
+      const selection = activityWindowSearch(window);
+      const query = retained ? retained + '&' + selection.slice(1) : selection;
+      return query.length <= MAX_ADDRESS_QUERY ? path + query : null;
+    },
+  };
 }
 
 /** Refuse an unverified range rather than substituting another page or showing a partial one. */

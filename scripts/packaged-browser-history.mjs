@@ -348,23 +348,32 @@ async function qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, bro
 
   // A saved Activity window and live activity swap the whole panel; focus follows into the restored panel.
   const activity = `/nested/jobs/${fixture.jobId}/runs/run_fixture_3/activity`;
+  const context = String.raw`?activityCategory=plans&other=%7e\abc`;
   const link = text => `[...document.querySelectorAll('a')].find(a => a.textContent === ${JSON.stringify(text)})`;
-  await cdp.call('Page.navigate', { url: browserOrigin + activity }, tab.sessionId);
-  await ready(tab, `${at(activity)} && !!(${button('Follow activity')})`, 'live Activity tab');
+  await cdp.call('Page.navigate', { url: browserOrigin + activity + context }, tab.sessionId);
+  await ready(tab, `${at(activity, context)} && !!(${button('Follow activity')})`, 'live Activity tab');
   await activate(button('Follow activity'));
   await ready(tab, `!!(${link('Open this paused activity window')})`, 'a bounded activity page with its saved-window link');
   await activate(link('Open this paused activity window'));
-  await ready(tab, `location.pathname === ${JSON.stringify(activity)} && /^\\?after=[A-Za-z0-9_-]+&through=[A-Za-z0-9_-]+$/.test(location.search)
+  await ready(tab, `location.pathname === ${JSON.stringify(activity)} && location.search.startsWith(${JSON.stringify(context)}) && /^&after=[A-Za-z0-9_-]+&through=[A-Za-z0-9_-]+$/.test(location.search.slice(${context.length}))
     && !!(${link('Open live activity explicitly')})`, 'keyboard-opened saved activity window');
   const window = await evaluate(tab, 'location.search');
+  const inspect = "[...document.links].find(a => a.textContent.startsWith('Inspect observation '))";
+  await ready(tab, `!!(${inspect})`, 'saved Activity observations');
+  const eventSearch = new URL(await evaluate(tab, `(${inspect}).href`)).search;
+  assert.ok(eventSearch.startsWith(window) && /^&event=[A-Za-z0-9_-]+$/.test(eventSearch.slice(window.length)));
+  await activate(inspect);
+  await ready(tab, `${at(activity, eventSearch)} && !!document.querySelector('.activity-row[aria-current="true"]')`, 'saved Activity event with the original address fields');
+  await traverse(-1);
+  await ready(tab, `${at(activity, window)} && !!(${link('Open live activity explicitly')})`, 'saved Activity window before event selection');
   await activate(link('Open live activity explicitly'));
-  await ready(tab, `${at(activity)} && !!(${button('Follow activity')})`, 'keyboard return to live activity');
+  await ready(tab, `${at(activity, context)} && !!(${button('Follow activity')})`, 'keyboard return to live activity');
   await evaluate(tab, `(${button('Follow activity')}).focus()`);
   await traverse(-1);
   await ready(tab, `${at(activity, window)} && !!(${link('Open live activity explicitly')})`, 'Back restores the saved activity window');
   await expectFocus(link('Open live activity explicitly'), 'Back moves removed focus into the saved window, in view');
   await traverse(1);
-  await ready(tab, `${at(activity)} && !!(${button('Follow activity')})`, 'Forward restores live activity');
+  await ready(tab, `${at(activity, context)} && !!(${button('Follow activity')})`, 'Forward restores live activity');
   await expectFocus(button('Follow activity'), 'Forward moves removed focus into live activity, in view');
 
   const issued = tab.requests.slice(firstRequest);

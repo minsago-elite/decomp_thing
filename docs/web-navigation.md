@@ -460,7 +460,9 @@ On the named attempt Activity route, **Open this paused activity window** explic
 opens `?after={opaqueCursor}&through={opaqueCursor}`. The first cursor is exclusive,
 the last is inclusive; both are server-issued journal positions. An optional
 `event={opaqueCursor}` selects an observation inside that verified window. Ordinary
-live delivery does not write history. Task substring input and retained output do
+live delivery does not write history. Window, event, and return-to-live links preserve the
+other query fields as written. When the resulting query would exceed 4,096 characters,
+the panel explains how to make room for the link. Task substring input and retained output do
 not enter this URL. The legacy combined overview keeps its existing live controls.
 
 Restoration reads one current snapshot and at most four bounded polling pages,

@@ -16,7 +16,7 @@ import { createUsageDisplay, isContextUsageUpdate } from './usageDisplay';
 import { ActivityHistory } from './ActivityHistory';
 import { ActivityStages } from './ActivityStages';
 import { useIdentityDigests } from './activityCorrelation';
-import { activityCategoryLocation, activityCategorySearch, activityWindowLocation, activityWindowSearch,
+import { activityCategoryLocation, activityCategorySearch, activityWindowLocation, activityWindowLinks,
   type ActivityNavigation } from './activityNavigation';
 import { AddressTooLong } from '../shared/addressLength';
 import { useTraversalFocus } from '../shared/traversalFocus';
@@ -48,17 +48,18 @@ function ActivityPanel({ jobId, runId, basePath, navigation, onDeleted }: Activi
   let window: ReturnType<typeof activityWindowLocation>;
   try { window = activityWindowLocation(navigation?.search ?? ''); }
   catch (failure: unknown) {
+    const live = activityWindowLinks(runViewPath(basePath, jobId, runId, 'activity'), navigation?.search ?? '').live;
     return <section aria-labelledby="activity-history-title">
       <h2 id="activity-history-title">{activityHistoryCopy.title}</h2>
       <p role="alert">{failure instanceof AddressTooLong ? activityHistoryCopy.tooLong : activityHistoryCopy.invalid}</p>
-      <a href={runViewPath(basePath, jobId, runId, 'activity')}>{activityHistoryCopy.fresh}</a>
+      {live ? <a href={live}>{activityHistoryCopy.fresh}</a> : <p>{activityHistoryCopy.linkTooLong}</p>}
     </section>;
   }
   return window && navigation ? <ActivityHistory jobId={jobId} runId={runId} basePath={basePath} navigation={navigation} window={window} {...(onDeleted ? { onDeleted } : {})} />
-    : <LiveActivity jobId={jobId} runId={runId} basePath={basePath} windowLinks={navigation !== undefined} {...(onDeleted ? { onDeleted } : {})} />;
+    : <LiveActivity jobId={jobId} runId={runId} basePath={basePath} windowSearch={navigation?.search} {...(onDeleted ? { onDeleted } : {})} />;
 }
 
-function LiveActivity({ jobId, runId, basePath, windowLinks, onDeleted }: { jobId: string; runId: string; basePath: string; windowLinks: boolean; onDeleted?: (failure: unknown) => void }) {
+function LiveActivity({ jobId, runId, basePath, windowSearch, onDeleted }: { jobId: string; runId: string; basePath: string; windowSearch: string | undefined; onDeleted?: (failure: unknown) => void }) {
   const deletedHandler = useRef(onDeleted); deletedHandler.current = onDeleted;
   const session = useContext(PrivateSessionContext);
   const { client, stream } = usePrivateTransport(basePath);
@@ -246,6 +247,10 @@ function LiveActivity({ jobId, runId, basePath, windowLinks, onDeleted }: { jobI
 
   const identities = useIdentityDigests(snapshot?.run ?? null);
   const visible = rows.filter(event => matchesActivity(event, group, taskDigest));
+  const through = rows.at(-1)?.cursor;
+  const pausedWindow = windowSearch !== undefined && !following && pageAfter.current && through && pageAfter.current !== through
+    ? activityWindowLinks(runViewPath(basePath, jobId, runId, 'activity'), windowSearch)
+      .saved({ after: pageAfter.current, through, event: null }) : undefined;
   return <section aria-labelledby="activity-title">
     <h2 id="activity-title">{copy.retainedActivity}</h2>
     <p>{copy.journalObservationsDoNotEstablishValidationOrAcceptanceMessageText}</p>
@@ -262,9 +267,8 @@ function LiveActivity({ jobId, runId, basePath, windowLinks, onDeleted }: { jobI
       position.current = { initialized: false, cursor: null, rows: [], last: null };
       setRows([]); setSnapshot(null); setLastRead(null); setRetry(0); failures.current = 0; streamFailures.current = 0; fallback.current = streamingUnavailable; setPeriodic(streamingUnavailable); reconcile.current = true; setError(''); setReset(value => value + 1); setFollowing(true);
     }}>{copy.readFreshActivityHistory}</button>
-    {windowLinks && !following && pageAfter.current && rows.at(-1)?.cursor && pageAfter.current !== rows.at(-1)!.cursor && <p>
-      <a href={`${runViewPath(basePath, jobId, runId, 'activity')}${activityWindowSearch({ after: pageAfter.current, through: rows.at(-1)!.cursor!, event: null })}`}>{activityHistoryCopy.save}</a>
-    </p>}
+    {pausedWindow !== undefined && <p>{pausedWindow === null ? activityHistoryCopy.linkTooLong
+      : <a href={pausedWindow}>{activityHistoryCopy.save}</a>}</p>}
     <fieldset class="activity-filters">
       <legend>{copy.filterThisActivityPage}</legend>
       {savedCategory?.invalid && <p role="alert">{copy.savedCategoryInvalid}</p>}

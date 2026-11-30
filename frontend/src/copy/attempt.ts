@@ -409,6 +409,7 @@ export const activityHistoryCopy = {
   title: 'Saved activity window',
   boundary: 'This read-only window contains at most 200 observations. It does not follow new events. A saved window may become unavailable when journal retention expires.',
   save: 'Open this paused activity window',
+  linkTooLong: 'Clear another selection from the address to make room for this Activity link within the 4,096-character limit.',
   invalid: 'The saved activity window is invalid or unsupported. Keep this address to inspect its selection, or explicitly open live activity.',
   tooLong: 'This address is longer than 4,096 characters, so the activity window saved in it is not read. Explicitly open live activity, or clear other selections saved in the address.',
   unavailable: 'The requested activity window could not be verified within its read limits. No other window was substituted.',

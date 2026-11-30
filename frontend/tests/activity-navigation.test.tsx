@@ -45,6 +45,13 @@ it('reads only the saved Activity window when another field contains invalid UTF
   expect(() => activityWindowLocation('?after=before&through=%FF')).toThrow();
 });
 
+it('leaves a literal backslash to the panel that owns it', () => {
+  const foreign = String.raw`?other=\abc`;
+  expect(activityWindowLocation(foreign)).toBeNull();
+  expect(activityWindowLocation(foreign + '&' + search.slice(1))).toEqual(window);
+  expect(() => activityWindowLocation(String.raw`?after=a&through=b\c`)).toThrow();
+});
+
 it('validates complete attempt-bound contiguous pages and clips at the requested end', () => {
   const first = appendActivityWindowPage([], page(0, 1).data, window, jobId, runId);
   expect(first.complete).toBe(false); expect(first.next).toBe('cursor_1');
@@ -79,6 +86,23 @@ it('restores one paused saved window with an exact selection and no live or late
     `/jobs/${jobId}/runs/${runId}/events?transport=poll&after=cursor_1&limit=198`,
   ]);
   expect(transport.stream).not.toHaveBeenCalled(); expect(screen.queryByRole('button', { name: 'Follow activity' })).toBeNull();
+});
+
+it.each([false, true])('keeps foreign fields in observation and live links, including at the bound (full=%s)', async full => {
+  const windowQuery = activityWindowSearch({ ...window, event: null }).slice(1);
+  const foreign = '?activityCategory=plans&other=%7e';
+  const retained = full ? foreign.padEnd(4095 - windowQuery.length, '~') : foreign;
+  search = retained + '&' + windowQuery;
+  transport.get.mockResolvedValueOnce(snapshot).mockResolvedValueOnce(page(0, 1, 2));
+  render(view());
+  await screen.findByText('Sequence 2');
+  const path = `/nested/jobs/${jobId}/runs/${runId}/activity`;
+  expect(screen.getByRole('link', { name: 'Open live activity explicitly' }).getAttribute('href')).toBe(path + retained);
+  const inspect = screen.queryByRole('link', { name: 'Inspect observation 2' });
+  if (full) {
+    expect(inspect).toBeNull();
+    expect(screen.getByText(/make room for this Activity link/u)).toBeTruthy();
+  } else expect(inspect?.getAttribute('href')).toBe(path + search + '&event=cursor_2');
 });
 
 it('retains an expired address without fallback and clears saved content on denied retry', async () => {
@@ -123,13 +147,20 @@ it('rejects a late old-window response and aborts across URI restoration and unm
   mounted.unmount(); expect(finalSignal.aborted).toBe(true); expect(transport.stream).not.toHaveBeenCalled();
 });
 
-it('offers a server-cursor window only after explicit live pause without exposing filter input', async () => {
-  search = ''; transport.get.mockResolvedValueOnce(snapshot).mockResolvedValueOnce(page(0, 1, 2)); render(view());
+it.each([false, true])('offers a paused window when its complete address fits (full=%s)', async full => {
+  const foreign = '?activityCategory=plans&other=%7e';
+  search = full ? foreign.padEnd(4096, '~') : foreign; transport.get.mockResolvedValueOnce(snapshot).mockResolvedValueOnce(page(0, 1, 2)); render(view());
   expect(transport.get).not.toHaveBeenCalled(); fireEvent.click(screen.getByRole('button', { name: 'Follow activity' }));
   expect(await screen.findByText('Sequence 2')).toBeTruthy(); expect(screen.queryByRole('link', { name: 'Open this paused activity window' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Pause activity' }));
   fireEvent.input(screen.getByRole('textbox', { name: 'Task digest contains' }), { target: { value: 'private-filter' } });
-  const saved = screen.getByRole('link', { name: 'Open this paused activity window' }).getAttribute('href');
-  expect(saved).toBe(`/nested/jobs/${jobId}/runs/${runId}/activity?after=${snapshot.data.oldestCursor ?? snapshot.data.throughCursor!}&through=cursor_2`);
-  expect(saved).not.toContain('private-filter'); expect(search).toBe(''); expect(transport.get).toHaveBeenCalledTimes(2); expect(transport.stream).not.toHaveBeenCalled();
+  const link = screen.queryByRole('link', { name: 'Open this paused activity window' });
+  if (full) {
+    expect(link).toBeNull();
+    expect(screen.getByText(/make room for this Activity link/u)).toBeTruthy();
+    return;
+  }
+  const saved = link?.getAttribute('href');
+  expect(saved).toBe(`/nested/jobs/${jobId}/runs/${runId}/activity${foreign}&after=${snapshot.data.oldestCursor ?? snapshot.data.throughCursor!}&through=cursor_2`);
+  expect(saved).not.toContain('private-filter'); expect(search).toBe(foreign); expect(transport.get).toHaveBeenCalledTimes(2); expect(transport.stream).not.toHaveBeenCalled();
 });

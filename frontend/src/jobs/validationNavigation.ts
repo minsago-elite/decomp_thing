@@ -99,7 +99,7 @@ export function validationLocationOwner(history: ValidationHistory, selection: V
 function checkRouteQuery(search: string): void {
   if (search === '') return;
   if (search.length > MAX_ADDRESS_QUERY) throw new AddressTooLong();
-  if (!search.startsWith('?') || /[^\x21-\x7e]|[#\\]/.test(search)) return invalid();
+  if (!search.startsWith('?') || /[^\x21-\x7e]|#/.test(search)) return invalid();
 }
 function ownsValidationQuery(key: string): boolean {
   return key.startsWith('validation') || key.startsWith('baseline') || key.startsWith('comparison');
