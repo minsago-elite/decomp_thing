@@ -60,7 +60,8 @@ function failureMessage(failure: unknown): { text: string; refresh: boolean; ren
   if (status === 412) return result(copy.versionConflict, true, true);
   if (status === 409 && code === 'IDEMPOTENCY_CONFLICT') return result(copy.keyConflict, false, true);
   if (status === 409) return result(copy.activeConflict, true, true);
-  if (status === 429) return result(copy.atCapacity, false, false, true);
+  // Workflow admission checks for a recorded key before checking quota. A transport-level 429 skips that lookup.
+  if (status === 429 && code === 'QUOTA_EXCEEDED') return result(copy.atCapacity, false, false, true);
   // A definite refusal for a job this server no longer starts: nothing was recorded, so a later start is a new request.
   if (status === 404 || status === 405 || status === 410) return result(copy.jobUnavailable, true, true);
   if (status === 422 && (code === 'INPUT_REVISION_UNAVAILABLE' || code === 'INPUT_REVISION_REQUIRED')) return result(copy.revisionUnavailable, true, true);
@@ -193,16 +194,15 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
     restoreSettledFocus(settled.from, fallback);
     if (!document.activeElement || document.activeElement === document.body) fallback?.focus();
   });
-  // A newer observation of the same job resets the form, except while a request is outstanding: that command, its key
-  // and the navigation to the attempt it records stay alive, and the next start is bound to the newer version.
+  // Keep the original form and command while a start is pending or its outcome is still unknown after a refresh.
   const formVersion = useRef(job.version);
   useLayoutEffect(() => {
     if (formVersion.current === job.version) return;
     formVersion.current = job.version;
-    if (active.current) return;
+    if (active.current || (intent && !intent.refused && !startedPath)) return;
     settle('heading');
     setSelectedId(null); setLimits(null); setInputRevisionId(''); setNotice(null); setIntent(null); setStartedPath(null);
-  }, [job.version]);
+  }, [job.version, intent, startedPath]);
 
   function choose(option: LaunchOption) {
     if (pending) return;

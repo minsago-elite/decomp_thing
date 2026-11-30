@@ -237,6 +237,7 @@ it.each([
   [409, 'ACTIVE_RUN', /Another attempt became active/, true, true],
   [409, 'IDEMPOTENCY_CONFLICT', /already used for a different configuration/, false, true],
   [429, 'QUOTA_EXCEEDED', /workflow capacity/, false, false],
+  [429, 'SERVER_BUSY', /did not confirm/, false, false],
   [503, 'CAPABILITY_UNAVAILABLE', /not available now/, true, true],
   [404, 'NOT_FOUND', /no longer starts attempts for this job/, true, true],
   [405, 'METHOD_NOT_ALLOWED', /no longer starts attempts for this job/, true, true],
