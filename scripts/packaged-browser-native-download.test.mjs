@@ -4,7 +4,10 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { nativeDownloadByClick } from './packaged-browser-native-download.mjs';
 
-const root = join(process.cwd(), 'build', 'packaged-browser-sources-test');
+const build = join(process.cwd(), 'build');
+await fs.mkdir(build, { recursive: true });
+const root = await fs.mkdtemp(join(build, 'native-download-test-'));
+test.after(() => fs.rm(root, { recursive: true, force: true }));
 const expected = Buffer.from('--- a/x\t\n+++ b/x\t\n');
 const href = 'http://127.0.0.1:1/nested/api/v1/patch';
 const page = 'http://127.0.0.1:1/nested/jobs/j/compare';
@@ -40,7 +43,6 @@ const download = (bytes, extra = {}) => async ({ emit, state }) => {
   emit('Browser.downloadProgress', { guid: 'g', state: 'completed', receivedBytes: bytes.length });
 };
 async function run(onClick, name, activation = 'pointer') {
-  await fs.mkdir(root, { recursive: true });
   const b = browser(onClick);
   const result = nativeDownloadByClick({ ...b, directory: join(root, name), text: 'Download', expected, expectedFilename: 'x.patch', activation });
   return { result, b };
@@ -58,7 +60,7 @@ test('pointer click with completed native download and matching bytes', async ()
 });
 test('missing download times out', async () => {
   const { result, b } = await run(async () => {}, 'missing');
-  await assert.rejects(result, /native download/);
+  await assert.rejects(result, /native download.*"began":0.*"files":0/);
   assert.deepEqual(b.calls.at(-1), ['Browser.setDownloadBehavior', { behavior: 'default' }]);
 });
 test('wrong saved bytes', async () => {
@@ -78,7 +80,12 @@ test('canceled download, other frame, other URL', async () => {
   await assert.rejects((await run(download(expected, { url: href + '2' }), 'url')).result, /clicked link/);
 });
 test('a download stuck in progress never qualifies', async () => {
-  await assert.rejects((await run(async ({ emit }) => { emit('Browser.downloadWillBegin', { guid: 'g', url: href, frameId: 'frame' }); emit('Browser.downloadProgress', { guid: 'g', state: 'inProgress' }); }, 'stuck')).result, /native download/);
+  const { result } = await run(async ({ emit, state }) => {
+    emit('Browser.downloadWillBegin', { guid: 'g', url: href, frameId: 'frame' });
+    await fs.writeFile(join(state.dir, 'g.crdownload'), expected);
+    emit('Browser.downloadProgress', { guid: 'g', state: 'inProgress', receivedBytes: expected.length, totalBytes: expected.length });
+  }, 'stuck');
+  await assert.rejects(result, new RegExp(`native download.*"state":"inProgress","receivedBytes":${expected.length},"totalBytes":${expected.length}.*"partialFiles":1`));
 });
 
 test('Enter on the focused link completes a native download', async () => {
