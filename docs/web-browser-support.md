@@ -160,19 +160,20 @@ private attempt state without replaying mutations; a fresh one-time bootstrap mu
 `serverInstanceId` while retaining the same workflow state, pin policy and activity cursor.
 
 Before the restart, the followed tab is taken offline through DevTools network emulation: it must
-show the activity offline notice, close its stream and send no request for three seconds, then
-resume streaming once online. The server is then held stopped after its graceful exit until the
-tab shows "Reconnecting activity" and two real reads have failed. Every progress read from the stop
-until private state clears must fit the four-retry, ±20%-jittered doubling schedule
-(`assertBoundedJitteredBackoff`), and no mutation may be sent. The offline, reconnecting and
-restarted conditions must each show their own notice and none of the others'. The report records
-the measured gaps in `restart.reconnect` and the notices in `restart.conditions`.
+show the activity offline notice, close its stream and send no progress reads or mutations for
+three seconds, then resume streaming once online. During graceful shutdown the tab shows
+"Reconnecting activity". With the JVM stopped, the tab retries the selected attempt's snapshot
+four times. Each retry must have its own DevTools network failure and follow the ±20%-jittered
+1, 2, 4 and 8 second schedule, with 350 ms of upper timing slack. A leased stream ending cleanly
+can produce an initial failed snapshot before those retries. The JVM stays down for another
+19.55 seconds after session revalidation fails, past the upper bound of a fifth doubling retry.
+The gate checks all progress starts and mutations through that interval. The report records
+the measured gaps in `restart.reconnect` and the distinct notices in `restart.conditions`.
 
-Just before the stop, DevTools holds the first process's 200 answer to one explicit pin read. It is
-released only after the page has cleared that process's private state, and must not be applied:
-no pin policy or retention section may reappear. `restart.lateResponse` records whether the page had
-already abandoned the request. If private state is not cleared automatically, the answer is released
-before the explicit fallback read and the check is recorded as not exercised.
+Just before the stop, DevTools holds the first process's 200 answer to one explicit pin read.
+After retry exhaustion clears the private view, the tab checks its session against the restarted
+server and must receive a 401. Releasing the held response must leave the pin policy and retention
+section absent. `restart.lateResponse` records whether the page already abandoned the request.
 
 Session expiry is not part of this journey. Sign-out and revocation erase the session, so a later
 request reports a missing session, not an expired one. Only the server's monotonic 30-minute idle

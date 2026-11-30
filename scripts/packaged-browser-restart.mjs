@@ -455,6 +455,39 @@ export function assertBoundedJitteredBackoff(startsMs, schedule = ACTIVITY_RETRY
   return { reads: startsMs.length, gapsMs: gapsMs.map(gap => Math.round(gap)), steps };
 }
 
+// Wait past even the upper jitter bound of a hypothetical fifth, doubling retry.
+export const RETRY_QUIET_MS = ACTIVITY_RETRY.baseMs * 2 ** ACTIVITY_RETRY.maxRetries * (1 + ACTIVITY_RETRY.jitter) + RETRY_GAP_SLACK_MS;
+
+export function qualifyStoppedReads({ timed, failed, requests, stream, snapshotUrl }) {
+  assert.equal(summarizeRequests(requests).mutations.length, 0, 'A mutation was sent during the stopped-server observation');
+  const progress = timed.filter(read => read.progress);
+  const retries = ACTIVITY_RETRY.maxRetries;
+  // Short EOF or stream failure starts the retry budget on the already-open stream.
+  // A clean leased EOF instead schedules a fresh read whose failure starts the budget.
+  assert.ok(progress.length === retries || progress.length === retries + 1,
+    `Expected four retries and at most one initial activity read, saw ${progress.length}`);
+  for (const read of progress) {
+    assert.equal(read.method, 'GET');
+    assert.equal(read.url, snapshotUrl, 'Expected the followed attempt reconciliation snapshot');
+    const failure = failed.get(read.requestId);
+    assert.ok(failure && !failure.canceled && /^net::ERR_/.test(failure.errorText) && failure.errorText !== 'net::ERR_ABORTED',
+      'Expected a matching network failure for each stopped-server progress read');
+  }
+  const starts = progress.map(read => read.startMs);
+  if (progress.length === retries) {
+    starts.unshift(stream.endMs);
+  } else {
+    assert.equal(stream.terminalEvent, 'Network.loadingFinished', 'An initial read outside the retry budget requires a clean stream EOF');
+    const reopenMs = starts[0] - stream.endMs;
+    assert.ok(reopenMs >= 2500 && reopenMs <= 2500 + RETRY_GAP_SLACK_MS,
+      'Expected a normal leased-stream reopen before the first failure');
+  }
+  const backoff = assertBoundedJitteredBackoff(starts);
+  return { ...backoff, reads: progress.length, failedReads: progress.length,
+    schedule: ACTIVITY_RETRY, slackMs: RETRY_GAP_SLACK_MS, quietMs: RETRY_QUIET_MS,
+    bootstrapReads: timed.length - progress.length, mutations: 0 };
+}
+
 /** The connection, session and activity notices one document shows; distinct conditions must not share text. */
 export const conditionNoticesExpression = `(() => ({
   connection: document.querySelector('#connection-notice-heading')?.textContent.trim() ?? null,
@@ -496,7 +529,7 @@ export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluat
       // Start times of every progress and bootstrap read, from the browser's monotonic network clock (#525).
       const path = new URL(event.request.url).pathname;
       if (isProgressReadUrl(event.request.url) || path.endsWith('/api/v1/bootstrap')) {
-        tab.timed.push({ method: event.request.method, path, progress: isProgressReadUrl(event.request.url), startMs: event.timestamp * 1000 });
+        tab.timed.push({ requestId: event.requestId, method: event.request.method, url: event.request.url.split('?')[0], progress: isProgressReadUrl(event.request.url), startMs: event.timestamp * 1000 });
       }
       if (event.type === 'Fetch' && new URL(event.request.url).pathname.endsWith('/events') &&
         (event.request.headers.Accept ?? event.request.headers.accept) === 'text/event-stream') {
@@ -507,7 +540,11 @@ export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluat
     for (const eventName of ['Network.loadingFinished', 'Network.loadingFailed']) {
       cdp.on(eventName, event => {
         const stream = tab.eventStreams.get(event.requestId);
-        if (stream) stream.open = false;
+        if (stream) {
+          stream.open = false;
+          stream.endMs = event.timestamp * 1000;
+          stream.terminalEvent = eventName;
+        }
       }, tab.sessionId);
     }
     return tab;
@@ -624,72 +661,52 @@ export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluat
     held.paused ? await releaseHeld() : await cdp.call('Fetch.disable', {}, old.sessionId);
     throw error;
   }
+  const activeStreams = [...old.eventStreams.values()].filter(stream => stream.open);
+  assert.equal(activeStreams.length, 1, 'Restart requires one active foreground stream');
   const stoppedFrom = old.timed.length;
   const stoppedRequestsFrom = old.requests.length;
   const restarted = await restartApplication({ whileStopped: async () => {
     await ready(old, `document.body.innerText.includes(${JSON.stringify(CONDITION_NOTICES.reconnecting)})`,
       'visible reconnecting condition while the server is stopped');
-    await waitFor(() => old.timed.slice(stoppedFrom).filter(read => read.progress).length >= 2,
-      'two failed activity reconnects while the server is stopped', 15000);
     evidence.conditions.push(assertDistinctCondition('reconnecting', await evaluate(old, conditionNoticesExpression), CONDITION_NOTICES));
+    const sessionUnavailable = 'The local session could not be checked.';
+    await waitFor(() => evaluate(old, `document.body.innerText.includes(${JSON.stringify(sessionUnavailable)})`),
+      'stopped-server session revalidation after activity exhaustion', 21000);
+    await delay(RETRY_QUIET_MS);
+    evidence.reconnect = qualifyStoppedReads({ timed: old.timed.slice(stoppedFrom), failed: old.failed,
+      requests: old.requests.slice(stoppedRequestsFrom), stream: activeStreams[0],
+      snapshotUrl: pinUrl.replace(/progress-pin$/, 'snapshot') });
   } });
   assert.equal(restarted.origin, origin, 'Restart did not preserve the origin');
   evidence.shutdown = restarted.exit;
   evidence.sameOrigin = origin;
 
-  // Give reconnects time to invalidate the old session automatically. If the page remains
-  // private, require a deliberate read and an actual 401 before treating it as cleared.
+  // Exhaustion revalidated against the stopped JVM. Check the old cookie against its successor.
   const signInNotice = 'To access private work, open the sign-in link printed by your local application.';
-  let privateClearPath = null;
-  const clearDeadline = Date.now() + 20000;
-  while (Date.now() < clearDeadline) {
-    const state = await evaluate(old, `(() => {
-      const retained = document.querySelector('section[aria-label="Progress retention"]') !== null;
-      const notice = document.body.innerText.includes(${JSON.stringify(signInNotice)});
-      return !retained && notice ? 'cleared' : retained ? 'private' : 'unknown';
-    })()`);
-    if (state === 'cleared') { privateClearPath = 'automatic-server-rejection'; break; }
-    if (state !== 'private') await releaseHeld();
-    assert.equal(state, 'private', 'Old attempt page became indeterminate before session invalidation');
-    await delay(75);
-  }
-  if (privateClearPath === 'automatic-server-rejection') {
-    // The newer state is established; now deliver the obsolete answer if the page still wants it.
-    const delivered = await releaseHeld();
-    await delay(1000);
-    assert.equal(await evaluate(old, `document.querySelector('section[aria-label="Progress retention"]') === null
-      && !document.body.innerText.includes('Progress history is not pinned.')
-      && document.body.innerText.includes(${JSON.stringify(signInNotice)})`), true,
-    'An obsolete first-process pin response was applied after private state was cleared');
-    const failure = old.failed.get(held.paused.networkId) ?? null;
-    evidence.lateResponse = { heldFrom: 'first-process', heldStatus: 200, releasedAfter: 'private-state-cleared',
-      pageAbandonedRequest: failure?.canceled === true, deliveredToPage: delivered, applied: false };
-  } else {
-    // The explicit fallback read needs the pin control, so the held answer is released first; the check is not
-    // claimed on this path.
-    await releaseHeld();
-    evidence.lateResponse = { exercised: false, reason: 'private state was not cleared automatically' };
-  }
-  if (privateClearPath === null) {
-    const readStart = old.requests.length;
-    await readPin(old, 'explicit progress-pin read after restart', signInNotice);
-    const rejectedReads = old.requests.slice(readStart).filter(r => r.method === 'GET' && r.url === pinUrl);
-    assert.equal(rejectedReads.length, 1, 'Session invalidation must follow one deliberate pin GET');
-    assert.equal(matchingResponse(rejectedReads[0], old.responses)?.status, 401,
-      'The deliberate post-restart pin GET must receive an actual HTTP 401');
-    privateClearPath = 'explicit-progress-pin-read-401';
-  }
+  const sessionReadFrom = old.requests.length;
+  await ready(old, `document.querySelector('section[aria-label="Progress retention"]') === null && ${button('Check session')} !== undefined`,
+    'private view cleared after failed session revalidation');
+  await evaluate(old, `${button('Check session')}.click()`);
+  await ready(old, `document.body.innerText.includes(${JSON.stringify(signInNotice)})`, 'old session rejected by restarted server');
+  const sessionReads = old.requests.slice(sessionReadFrom).filter(r => r.method === 'GET' && r.url === origin + basePath + '/api/v1/bootstrap');
+  assert.equal(sessionReads.length, 1, 'Expected one explicit session check');
+  assert.equal(matchingResponse(sessionReads[0], old.responses)?.status, 401, 'Restarted server must reject the old session');
+  const delivered = await releaseHeld();
+  await delay(1000);
+  assert.equal(await evaluate(old, `document.querySelector('section[aria-label="Progress retention"]') === null
+    && !document.body.innerText.includes('Progress history is not pinned.')
+    && document.body.innerText.includes(${JSON.stringify(signInNotice)})`), true,
+  'An obsolete first-process pin response was applied after private state was cleared');
+  const failure = old.failed.get(held.paused.networkId) ?? null;
+  evidence.lateResponse = { heldFrom: 'first-process', heldStatus: 200, releasedAfter: 'private-state-cleared',
+    pageAbandonedRequest: failure?.canceled === true, deliveredToPage: delivered, applied: false };
   assert.equal(await evaluate(old, `document.querySelector('ol[aria-label="Activity observations"]') === null && document.querySelector('section[aria-label="Progress retention"]') === null`), true,
     'Private attempt state survived restart rejection');
   assert.equal(summarizeRequests(old.requests).mutations.length, mutationsBeforeRestart, 'A mutation was replayed during restart');
   assert.equal(summarizeRequests(old.requests.slice(stoppedRequestsFrom)).mutations.length, 0, 'A mutation was sent while reconnecting');
-  const reconnectReads = old.timed.slice(stoppedFrom);
-  evidence.reconnect = { ...assertBoundedJitteredBackoff(reconnectReads.filter(read => read.progress).map(read => read.startMs)),
-    schedule: ACTIVITY_RETRY, slackMs: RETRY_GAP_SLACK_MS, bootstrapReads: reconnectReads.filter(read => !read.progress).length,
-    mutations: 0 };
   assert.equal(await evaluate(old, 'localStorage.length + sessionStorage.length'), 0);
   evidence.privateStateCleared = true;
-  evidence.privateClearPath = privateClearPath;
+  evidence.privateClearPath = 'failed-revalidation-then-explicit-bootstrap-401';
   evidence.automaticMutationReplays = 0;
 
   // The consumed first link stays denied; only a fresh explicit bootstrap authenticates.

@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { recordCleanupTruth } from './packaged-browser-capture.mjs';
-import { ACTIVITY_RETRY, CONDITION_NOTICES, RETRY_GAP_SLACK_MS, assertBoundedJitteredBackoff, assertDistinctCondition, assertGracefulShutdown, bootstrapHashExpression, assertOnlyPinWrites, boundReport, findBootstrap, hasOpenEventStream, isProgressReadUrl, matchingResponse, publishAtomically, publishReport, scrubTokens, summarizeRequests, MAX_REPORT_BYTES, MAX_REPORT_PARTS, REPORT_PART_BYTES } from './packaged-browser-restart.mjs';
+import { qualifyStoppedReads, RETRY_QUIET_MS, ACTIVITY_RETRY, CONDITION_NOTICES, RETRY_GAP_SLACK_MS, assertBoundedJitteredBackoff, assertDistinctCondition, assertGracefulShutdown, bootstrapHashExpression, assertOnlyPinWrites, boundReport, findBootstrap, hasOpenEventStream, isProgressReadUrl, matchingResponse, publishAtomically, publishReport, scrubTokens, summarizeRequests, MAX_REPORT_BYTES, MAX_REPORT_PARTS, REPORT_PART_BYTES } from './packaged-browser-restart.mjs';
 
 const origin = 'http://127.0.0.1:4000';
 
@@ -729,6 +729,31 @@ test('accepts only bounded, doubling, jittered activity reconnect gaps (#525)', 
     const nominal = ACTIVITY_RETRY.baseMs * 2 ** step;
     assert.ok(nominal * (1 + ACTIVITY_RETRY.jitter) + RETRY_GAP_SLACK_MS < 2 * nominal * (1 - ACTIVITY_RETRY.jitter));
   }
+});
+
+test('qualifies four failed snapshot retries from stream closure and rejects excess traffic throughout the quiet window', () => {
+  const snapshotUrl = origin + '/nested/api/v1/jobs/selected/runs/run/snapshot';
+  const timed = [1000, 3000, 7000, 15000].map((startMs, i) => ({
+    requestId: String(i), startMs, progress: true, method: 'GET', url: snapshotUrl,
+  }));
+  const failure = { canceled: false, errorText: 'net::ERR_CONNECTION_REFUSED' };
+  const failed = new Map(timed.map(read => [read.requestId, failure]));
+  const sample = { timed, failed, requests: [], stream: { endMs: 0, terminalEvent: 'Network.loadingFailed' }, snapshotUrl };
+  assert.equal(qualifyStoppedReads(sample).failedReads, 4);
+  const first = { ...timed[0], requestId: 'initial', startMs: 0 };
+  const afterCleanEOF = { ...sample, stream: { endMs: -2500, terminalEvent: 'Network.loadingFinished' }, timed: [first, ...timed], failed: new Map(failed).set('initial', failure) };
+  assert.equal(qualifyStoppedReads(afterCleanEOF).failedReads, 5);
+  assert.throws(() => qualifyStoppedReads({ ...afterCleanEOF, stream: sample.stream }), /clean stream EOF/);
+  assert.ok(RETRY_QUIET_MS > 16000 * 1.2);
+  const excess = { ...first, requestId: 'extra', startMs: 15000 + 16000 };
+  assert.throws(() => qualifyStoppedReads({ ...afterCleanEOF, timed: [...afterCleanEOF.timed, excess] }), /at most one initial/);
+  assert.throws(() => qualifyStoppedReads({ ...sample, timed: timed.slice(1) }), /four retries/);
+  const unrelated = new Map(failed);
+  unrelated.delete('2');
+  unrelated.set('bootstrap', failure);
+  assert.throws(() => qualifyStoppedReads({ ...sample, failed: unrelated }), /matching network failure/);
+  assert.throws(() => qualifyStoppedReads({ ...sample, failed: new Map(failed).set('2', { ...failure, canceled: true }) }), /matching network failure/);
+  assert.throws(() => qualifyStoppedReads({ ...sample, requests: [{ method: 'POST' }] }), /mutation/);
 });
 
 test('requires each connection condition to show its own notice and no other (#525)', () => {
