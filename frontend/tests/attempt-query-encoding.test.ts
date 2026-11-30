@@ -29,3 +29,9 @@ it('setting a category keeps literal tildes and encoded separators within the sh
   expect(activityCategorySearch(original, 'plans')).toBe(original + selected);
   expect(activityCategorySearch('', 'plans')).toBe('?activityCategory=plans');
 });
+
+it('clears oversized validation state when the remaining raw query fits', () => {
+  const foreign = '?other=%FF&padding='.padEnd(4012, '~');
+  const current = (foreign + '&validationPage=').padEnd(4110, '9');
+  expect(validationRouteSearch(current, '')).toBe(foreign);
+});

@@ -39,6 +39,12 @@ it('parses only complete bounded public cursor windows and preserves opaque spel
   expect(activityWindowLocation('?' + 'q'.repeat(4096))).toBeNull();
 });
 
+it('reads only the saved Activity window when another field contains invalid UTF-8', () => {
+  expect(activityWindowLocation('?other=%FF')).toBeNull();
+  expect(activityWindowLocation(search + '&other=%FF')).toEqual(window);
+  expect(() => activityWindowLocation('?after=before&through=%FF')).toThrow();
+});
+
 it('validates complete attempt-bound contiguous pages and clips at the requested end', () => {
   const first = appendActivityWindowPage([], page(0, 1).data, window, jobId, runId);
   expect(first.complete).toBe(false); expect(first.next).toBe('cursor_1');

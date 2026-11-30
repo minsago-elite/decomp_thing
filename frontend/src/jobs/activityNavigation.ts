@@ -17,7 +17,7 @@ export function activityWindowLocation(search: string): ActivityWindow | null {
   // An over-long address without window keys is another owner's to explain; with them it is too long, not invalid.
   if (search.length > MAX_ADDRESS_QUERY && ownsQuery(search, key => owned.has(key)) === null) return null;
   if (!search.startsWith('?') || /[^\x21-\x7e]|[#\\]/.test(search)) return invalidActivityWindow();
-  try { decodeURIComponent(search.replace(/\+/g, ' ')); } catch { return invalidActivityWindow(); }
+  // The cursor checks below reject malformed window values without interpreting other panels' values.
   const params = new URLSearchParams(search);
   if (![...owned].some(key => params.has(key))) return null;
   for (const key of owned) if (params.getAll(key).length > 1) return invalidActivityWindow();
