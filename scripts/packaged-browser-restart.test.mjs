@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { recordCleanupTruth } from './packaged-browser-capture.mjs';
-import { qualifyStoppedReads, RETRY_QUIET_MS, ACTIVITY_RETRY, CONDITION_NOTICES, RETRY_GAP_SLACK_MS, assertBoundedJitteredBackoff, assertDistinctCondition, assertGracefulShutdown, bootstrapHashExpression, assertOnlyPinWrites, boundReport, findBootstrap, hasOpenEventStream, isProgressReadUrl, matchingResponse, publishAtomically, publishReport, scrubTokens, summarizeRequests, MAX_REPORT_BYTES, MAX_REPORT_PARTS, REPORT_PART_BYTES } from './packaged-browser-restart.mjs';
+import { releaseHeldPin, qualifyStoppedReads, RETRY_QUIET_MS, ACTIVITY_RETRY, CONDITION_NOTICES, RETRY_GAP_SLACK_MS, assertBoundedJitteredBackoff, assertDistinctCondition, assertGracefulShutdown, bootstrapHashExpression, assertOnlyPinWrites, boundReport, findBootstrap, hasOpenEventStream, isProgressReadUrl, matchingResponse, publishAtomically, publishReport, scrubTokens, summarizeRequests, MAX_REPORT_BYTES, MAX_REPORT_PARTS, REPORT_PART_BYTES } from './packaged-browser-restart.mjs';
 
 const origin = 'http://127.0.0.1:4000';
 
@@ -754,6 +754,44 @@ test('qualifies four failed snapshot retries from stream closure and rejects exc
   assert.throws(() => qualifyStoppedReads({ ...sample, failed: unrelated }), /matching network failure/);
   assert.throws(() => qualifyStoppedReads({ ...sample, failed: new Map(failed).set('2', { ...failure, canceled: true }) }), /matching network failure/);
   assert.throws(() => qualifyStoppedReads({ ...sample, requests: [{ method: 'POST' }] }), /mutation/);
+});
+
+test('a held pin response needs a matching cancellation before release or a completed 200 after continuation', async () => {
+  const paused = { requestId: 'intercept', networkId: 'held', request: { url: origin + '/progress-pin' } };
+  async function run({ canceledId, responseId = 'held', finishId = 'held', status = 200, failedContinue = false }) {
+    const tab = { sessionId: 'old-tab', responses: [], failed: new Map([[canceledId, { canceled: true }]]) };
+    const calls = [];
+    let listener;
+    const cdp = {
+      on(name, handler, session) {
+        assert.deepEqual([name, session], ['Network.loadingFinished', tab.sessionId]);
+        listener = handler;
+        return () => { listener = null; };
+      },
+      async call(name, params, session) {
+        calls.push(name);
+        assert.equal(session, tab.sessionId);
+        if (name === 'Fetch.continueResponse') {
+          assert.equal(params.requestId, paused.requestId);
+          if (failedContinue) throw new Error('continuation deadline');
+          tab.responses.push({ requestId: responseId, url: paused.request.url, status });
+          listener({ requestId: finishId });
+        }
+      },
+    };
+    try {
+      return await releaseHeldPin({ cdp, tab, paused, waitFor: check => assert.ok(check(), 'no confirmed transfer') });
+    } finally {
+      assert.equal(listener, null);
+      assert.deepEqual(calls, canceledId === 'held' ? ['Fetch.disable'] : ['Fetch.continueResponse', 'Fetch.disable']);
+    }
+  }
+  assert.deepEqual(await run({ canceledId: 'held' }), { pageAbandonedRequest: true, deliveredToPage: false });
+  assert.deepEqual(await run({}), { pageAbandonedRequest: false, deliveredToPage: true });
+  await assert.rejects(run({ canceledId: 'other', failedContinue: true }), /continuation deadline/);
+  await assert.rejects(run({ responseId: 'other' }), /no confirmed transfer/);
+  await assert.rejects(run({ finishId: 'other' }), /no confirmed transfer/);
+  await assert.rejects(run({ status: 401 }), /no confirmed transfer/);
 });
 
 test('requires each connection condition to show its own notice and no other (#525)', () => {

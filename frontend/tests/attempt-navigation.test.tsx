@@ -1761,7 +1761,7 @@ it('R11: a Retry overtaken by a failed Refresh still ends the overview when its 
   expect(document.activeElement).toBe(notice);
 });
 
-it('R11: an organization save whose reread a failed Refresh overtook is still reported as saved', async () => {
+it('R11: an acknowledged save asks for refresh when its readback was never applied', async () => {
   const before = acceptedJob({ latestRunId: 'run_b', version: v('A') });
   const saved = acceptedJob({ label: 'Router firmware', latestRunId: 'run_b', version: v('labelled') });
   let held: (() => void) | undefined;
@@ -1787,7 +1787,9 @@ it('R11: an organization save whose reread a failed Refresh overtook is still re
   await settleReads();
   await act(() => { held!(); });
   await settleReads();
-  expect(screen.getByText(jobOrganizationCopy.saved)).toBeTruthy();
+  expect(screen.getByText(jobOrganizationCopy.savedUnread)).toBeTruthy();
+  expect(screen.queryByRole('heading', { name: 'Router firmware' })).toBeNull();
+  expect(transport.put).toHaveBeenCalledOnce();
   expect(screen.getByText(jobCopy.previousJobMetadataMayBeOutdated)).toBeTruthy();
   expect(reads().filter(kind => kind === 'runs')).toHaveLength(1);
 });

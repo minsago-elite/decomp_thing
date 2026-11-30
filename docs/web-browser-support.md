@@ -173,7 +173,10 @@ the measured gaps in `restart.reconnect` and the distinct notices in `restart.co
 Just before the stop, DevTools holds the first process's 200 answer to one explicit pin read.
 After retry exhaustion clears the private view, the tab checks its session against the restarted
 server and must receive a 401. Releasing the held response must leave the pin policy and retention
-section absent. `restart.lateResponse` records whether the page already abandoned the request.
+section absent. `restart.lateResponse` records whether Chrome had reported cancellation when the
+private view was first observed cleared and before release. Otherwise the gate requires the
+matching 200 response and completed transfer after release. The timing alone does not identify
+what caused Chrome to cancel.
 
 Session expiry is not part of this journey. Sign-out and revocation erase the session, so a later
 request reports a missing session, not an expired one. Only the server's monotonic 30-minute idle

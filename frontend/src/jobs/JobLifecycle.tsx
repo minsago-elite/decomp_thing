@@ -75,9 +75,9 @@ export function JobOrganization({ job, client, basePath, session, onChanged, rea
       }, 'PATCH');
       answered = true; saved = true;
       notifyLibraryChanged(basePath);
-      const readSameJob = await reread(controller.signal);
+      const applied = await reread(controller.signal, 'retry');
       if (controller.signal.aborted) return;
-      setNotice(readSameJob ? copy.saved : copy.savedUnread);
+      setNotice(applied ? copy.saved : copy.savedUnread);
     } catch (failure: unknown) {
       if (controller.signal.aborted) return;
       answered = true;

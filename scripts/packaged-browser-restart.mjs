@@ -402,6 +402,28 @@ export function matchingResponse(request, responses) {
   return responses.find(response => response.requestId === request.requestId) ?? null;
 }
 
+/** Release a paused 200 only after restart rejection, requiring a terminal network outcome for its own request. */
+export async function releaseHeldPin({ cdp, tab, paused, waitFor }) {
+  const { networkId, requestId } = paused;
+  assert.ok(networkId && requestId, 'Expected both network and interception IDs for the held pin response');
+  const canceledBeforeRelease = tab.failed.get(networkId)?.canceled === true;
+  let finished = false;
+  const unsubscribe = cdp.on('Network.loadingFinished', event => {
+    if (event.requestId === networkId) finished = true;
+  }, tab.sessionId);
+  try {
+    if (!canceledBeforeRelease) {
+      await cdp.call('Fetch.continueResponse', { requestId }, tab.sessionId);
+      await waitFor(() => finished && tab.responses.some(response => response.requestId === networkId
+        && response.url === paused.request.url && response.status === 200), 'completed first-process pin response');
+    }
+    return { pageAbandonedRequest: canceledBeforeRelease, deliveredToPage: !canceledBeforeRelease };
+  } finally {
+    unsubscribe();
+    await cdp.call('Fetch.disable', {}, tab.sessionId);
+  }
+}
+
 export function hasOpenEventStream(streams) {
   return [...streams.values()].some(stream => stream.open);
 }
@@ -634,32 +656,23 @@ export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluat
   // backoff of real failed reads. Only reads are sent; nothing is resubmitted.
   // #525 late response: hold the first process's answer to one explicit pin read across the restart. It is released
   // only after the page has cleared that process's private state, and must never be applied.
-  const held = { paused: null, open: true, released: false };
-  cdp.on('Fetch.requestPaused', event => { if (held.open && held.paused === null) held.paused = event; }, old.sessionId);
+  const held = { paused: null, canceledAtObservedPrivateClear: false };
+  const stopPaused = cdp.on('Fetch.requestPaused', event => { held.paused ??= event; }, old.sessionId);
   await cdp.call('Fetch.enable', { patterns: [{ urlPattern: '*/progress-pin', requestStage: 'Response' }] }, old.sessionId);
-  const releaseHeld = async () => {
-    if (held.released) return null;
-    held.released = true; held.open = false;
-    let delivered = false;
-    try {
-      await cdp.call('Fetch.continueResponse', { requestId: held.paused.requestId }, old.sessionId);
-      delivered = true;
-    } catch {
-      // The page already abandoned the request, so the interception no longer exists.
-    }
-    await cdp.call('Fetch.disable', {}, old.sessionId);
-    return delivered;
-  };
   try {
     await ready(old, `[...document.querySelectorAll('button')].some(b => b.textContent === 'Read progress pin' && !b.disabled)`,
       'pin read control before the held response');
     await evaluate(old, `${button('Read progress pin')}.click()`);
     await waitFor(() => held.paused, 'held first-process progress-pin response');
+    assert.equal(held.paused.request.url, pinUrl);
+    assert.ok(held.paused.networkId, 'The held response must identify its network request');
     assert.equal(held.paused.request.method, 'GET', 'The held response must answer the explicit pin read');
     assert.equal(held.paused.responseStatusCode, 200, 'The held first-process pin response must be a real 200');
   } catch (error) {
-    held.paused ? await releaseHeld() : await cdp.call('Fetch.disable', {}, old.sessionId);
+    await cdp.call('Fetch.disable', {}, old.sessionId);
     throw error;
+  } finally {
+    stopPaused();
   }
   const activeStreams = [...old.eventStreams.values()].filter(stream => stream.open);
   assert.equal(activeStreams.length, 1, 'Restart requires one active foreground stream');
@@ -670,8 +683,10 @@ export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluat
       'visible reconnecting condition while the server is stopped');
     evidence.conditions.push(assertDistinctCondition('reconnecting', await evaluate(old, conditionNoticesExpression), CONDITION_NOTICES));
     const sessionUnavailable = 'The local session could not be checked.';
-    await waitFor(() => evaluate(old, `document.body.innerText.includes(${JSON.stringify(sessionUnavailable)})`),
+    await waitFor(() => evaluate(old, `document.body.innerText.includes(${JSON.stringify(sessionUnavailable)})
+      && document.querySelector('section[aria-label="Progress retention"]') === null`),
       'stopped-server session revalidation after activity exhaustion', 21000);
+    held.canceledAtObservedPrivateClear = old.failed.get(held.paused.networkId)?.canceled === true;
     await delay(RETRY_QUIET_MS);
     evidence.reconnect = qualifyStoppedReads({ timed: old.timed.slice(stoppedFrom), failed: old.failed,
       requests: old.requests.slice(stoppedRequestsFrom), stream: activeStreams[0],
@@ -691,15 +706,14 @@ export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluat
   const sessionReads = old.requests.slice(sessionReadFrom).filter(r => r.method === 'GET' && r.url === origin + basePath + '/api/v1/bootstrap');
   assert.equal(sessionReads.length, 1, 'Expected one explicit session check');
   assert.equal(matchingResponse(sessionReads[0], old.responses)?.status, 401, 'Restarted server must reject the old session');
-  const delivered = await releaseHeld();
+  const outcome = await releaseHeldPin({ cdp, tab: old, paused: held.paused, waitFor });
   await delay(1000);
   assert.equal(await evaluate(old, `document.querySelector('section[aria-label="Progress retention"]') === null
     && !document.body.innerText.includes('Progress history is not pinned.')
     && document.body.innerText.includes(${JSON.stringify(signInNotice)})`), true,
   'An obsolete first-process pin response was applied after private state was cleared');
-  const failure = old.failed.get(held.paused.networkId) ?? null;
   evidence.lateResponse = { heldFrom: 'first-process', heldStatus: 200, releasedAfter: 'private-state-cleared',
-    pageAbandonedRequest: failure?.canceled === true, deliveredToPage: delivered, applied: false };
+    canceledAtObservedPrivateClear: held.canceledAtObservedPrivateClear, ...outcome, applied: false };
   assert.equal(await evaluate(old, `document.querySelector('ol[aria-label="Activity observations"]') === null && document.querySelector('section[aria-label="Progress retention"]') === null`), true,
     'Private attempt state survived restart rejection');
   assert.equal(summarizeRequests(old.requests).mutations.length, mutationsBeforeRestart, 'A mutation was replayed during restart');
