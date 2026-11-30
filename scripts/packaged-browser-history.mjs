@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { nativeDownloadByClick } from './packaged-browser-native-download.mjs';
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
@@ -98,7 +99,7 @@ export async function seedHistory(root, { includeAccepted = false } = {}) {
   return { jobId, directory, retained, count: attempts.length, reportPath, exploration, progressPath, progress, acceptedRevision, acceptedSources };
 }
 
-export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready, browserOrigin }) {
+export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready, waitFor, browserOrigin }) {
   const tab = await makeTarget();
   const path = `/nested/jobs/${fixture.jobId}/runs`;
   const { runId, revisionId, sourceSha256 } = fixture.acceptedRevision;
@@ -464,17 +465,14 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   assert.ok(chartAccessibility.nodes.some(node => ['img', 'image'].includes(node.role?.value)
     && node.name?.value === 'Observed output signature counts'), 'The chart must have its accessible image name in the browser accessibility tree');
   assert.equal(await fs.readFile(fixture.reportPath, 'utf8'), fixture.exploration);
-  const downloads = join(fixture.directory, '..', '..', 'browser downloads');
-  await fs.mkdir(downloads, { mode: 0o700 });
-  await cdp.call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
-  await evaluate(tab, `document.querySelector('a[download="exploration.json"]').click()`);
-  const downloaded = join(downloads, 'exploration.json');
-  const deadline = Date.now() + 15000;
-  while (!(await fs.stat(downloaded).then(() => true, () => false))) {
-    assert.ok(Date.now() < deadline, 'Native report download did not complete');
-    await new Promise(resolve => setTimeout(resolve, 50));
-  }
-  assert.equal(await fs.readFile(downloaded, 'utf8'), fixture.exploration);
+  const reportLinkText = 'Download observed exploration JSON';
+  assert.equal(await evaluate(tab, `document.querySelector('a[download="exploration.json"]')?.textContent`), reportLinkText);
+  const reportDownload = await nativeDownloadByClick({
+    cdp, tab, evaluate, waitFor, directory: join(fixture.directory, '..', '..', 'browser downloads'),
+    text: reportLinkText, expectedFilename: 'exploration.json',
+    expected: Buffer.from(fixture.exploration), timeout: 15_000,
+  });
+  assert.equal(await fs.readFile(fixture.reportPath, 'utf8'), fixture.exploration);
   assert.equal(await evaluate(tab, 'location.pathname'), `${path}/run_fixture_3`);
   await evaluate(tab, `[...document.querySelectorAll('a')].find(a => a.textContent === 'Open previous attempt').click()`);
   await ready(tab, `document.body.innerText.includes('PROCESS_INTERRUPTED')`, 'previous interrupted attempt');
@@ -519,7 +517,7 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
     earlierAttemptReload: true, previousInterruptedAttempt: true, exactUnsignedUsage: true,
     unacceptedCandidate: true, explorationSummary: true, explorationChart: { accessibleName: true, reportAndRunIdentityDescribed: true,
       measurementAndDenominatorTable: true, noProgramCoverageClaim: true, accessibilityTreeRole: true },
-    nativeReportDownload: true, downloadedBytesMatch: true, reportBytesUnchanged: true, readPhaseRetainedBytesUnchanged: true,
+    reportDownload, nativeReportDownload: true, downloadedBytesMatch: true, reportBytesUnchanged: true, readPhaseRetainedBytesUnchanged: true,
     pinUi: { readBeforeChange: true, pinAndUnpinReconciled: true, auditedBrowserActor: true, otherAttemptDataPreserved: true },
     mutationRequests: 2, executionStarted: false };
 }
