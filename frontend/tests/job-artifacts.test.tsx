@@ -391,6 +391,60 @@ it('keeps continuation usable on an empty page and focuses the list after cleari
   } finally { auth.dispose(); }
 });
 
+it.each([
+  [catalog({ run: runId }), 'link', 'Show artifacts from every attempt'],
+  [catalog({ cursor: 'expired' }), 'button', 'Return to the first page'],
+] as const)('restores focus when Back or Forward removes the recovery control at %s', async (scoped, role, name) => {
+  const auth = await session();
+  replies.set(`${api}?limit=50&cursor=expired`, problem(410, 'CURSOR_EXPIRED'));
+  history.replaceState(null, '', catalog());
+  history.pushState(null, '', scoped);
+  history.pushState(null, '', catalog());
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText('Showing 2 artifacts on this page.');
+    const overview = screen.getByRole('link', { name: 'Return to job overview' });
+    await traverse('back', scoped);
+    for (const direction of ['back', 'forward'] as const) {
+      const recovery = await screen.findByRole(role, { name });
+      recovery.focus();
+      await traverse(direction, catalog());
+      await screen.findByText('Showing 2 artifacts on this page.');
+      expect(recovery.isConnected).toBe(false);
+      expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Retained artifacts' }));
+      overview.focus();
+      await traverse(direction === 'back' ? 'forward' : 'back', scoped);
+      await screen.findByRole(role, { name });
+      expect(document.activeElement).toBe(overview);
+    }
+  } finally { auth.dispose(); }
+});
+
+it.each([
+  [404, 'NOT_FOUND', true], [409, 'ARTIFACT_CHANGED', true], [409, 'ARTIFACT_CHANGED', false],
+] as const)('hands off only the withdrawn download on delayed %s %s (focused: %s)', async (status, code, focusWithdrawn) => {
+  const auth = await session();
+  serveDownloadableProgress();
+  history.replaceState(null, '', catalog());
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const inspect = await screen.findByRole('link', { name: 'Inspect agent-progress.json from attempt run_example_2' });
+    let settle!: (value: Response) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise<Response>(resolve => { settle = resolve; }));
+    inspect.focus();
+    fireEvent.click(inspect);
+    await waitFor(() => expect(settle).toBeTypeOf('function'));
+    const download = within(list()).getByRole('link', { name: 'Download agent-progress.json' });
+    const other = within(list()).getByRole('link', { name: 'Download exploration.json' });
+    (focusWithdrawn ? download : other).focus();
+    settle(new Response(JSON.stringify(problem(status, code).body), { status,
+      headers: { 'Content-Type': 'application/json', 'X-Request-ID': `request_${code}` } }));
+    const notice = await screen.findByRole('alert');
+    await waitFor(() => expect(download.isConnected).toBe(false));
+    expect(document.activeElement).toBe(focusWithdrawn ? notice : other);
+  } finally { auth.dispose(); }
+});
+
 it('notes a saved artifact outside the current filter instead of hiding or substituting it', async () => {
   const auth = await session();
   history.replaceState(null, '', catalog({ run: runId, artifact: progress.artifactId }));

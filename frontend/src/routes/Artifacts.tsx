@@ -1,3 +1,4 @@
+import type { RefObject } from 'preact';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { useLocation } from 'preact-iso/router';
 import { ApiClientError, withApiFailureReference } from '../api/errors';
@@ -57,7 +58,9 @@ type Read<T, F> = { key: string; loading: boolean; data: T | null; failure: F | 
  * the cleanup of an invalid address or expired page replace the entry. A saved identity the server no longer
  * recognizes is explained in place with that identity, never swapped for another attempt, revision or file.
  */
-function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: string; onDeleted: (failure: unknown) => void }) {
+function Catalog({ jobId, basePath, route, onDeleted }: {
+  jobId: string; basePath: string; route: RefObject<HTMLElement>; onDeleted: (failure: unknown) => void;
+}) {
   const deletedHandler = useRef(onDeleted); deletedHandler.current = onDeleted;
   const location = useLocation();
   const { client } = usePrivateTransport(basePath);
@@ -74,7 +77,7 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
   };
   const listHeading = useRef<HTMLHeadingElement>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
-  const pager = useRef<HTMLElement>(null);
+  const selectedRow = useRef<HTMLLIElement>(null);
   const listRows = useRef<HTMLUListElement>(null);
   const detailError = useRef<HTMLParagraphElement>(null);
   const inspectedByControl = useRef<string | null>(null);
@@ -101,7 +104,7 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
   useLayoutEffect(() => {
     const onHistory = () => {
       const from = document.activeElement;
-      if (!from || window.location.pathname !== jobArtifactsPath(basePath, jobId)) return;
+      if (!from || !route.current?.contains(from) || window.location.pathname !== jobArtifactsPath(basePath, jobId)) return;
       if (window.location.search === search) return;
       const next = new URLSearchParams(window.location.search).get('artifact');
       if (next && listRows.current?.contains(from) && from.getAttribute('data-inspect') === next) {
@@ -110,12 +113,12 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
         moveFocus.current = next === null
           ? { from, to: 'inspect', inspectId: artifact }
           : { from, to: 'detail', inspectId: next, onlyIfRemoved: true };
-      } else if (pager.current?.contains(from) || listRows.current?.contains(from)) {
+      } else {
         moveFocus.current = { from, to: 'list', onlyIfRemoved: true };
       }
     };
     return onRouteTraversal(onHistory);
-  }, [artifact, basePath, jobId, search]);
+  }, [artifact, basePath, jobId, route, search]);
   const listKey = saved === null ? '' : [jobId, run, revision, cursor, refresh].join('/');
   const [list, setList] = useState<Read<ArtifactPage, CatalogFailure>>({ key: '', loading: false, data: null, failure: null, error: null });
   useEffect(() => {
@@ -177,7 +180,11 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
     });
   }, [listKey, page.data, artifact, selected.data, selected.failure]);
   useLayoutEffect(() => {
-    if (artifact && inspectedByControl.current === artifact && selected.failure && document.activeElement === detailHeading.current) {
+    if (!artifact || !selected.failure) return;
+    const from = document.activeElement;
+    const withdrawingDownload = (selected.failure === 'missing' || selected.failure === 'changed')
+      && from instanceof HTMLAnchorElement && from.hasAttribute('download') && selectedRow.current?.contains(from);
+    if (withdrawingDownload || (inspectedByControl.current === artifact && from === detailHeading.current)) {
       detailError.current?.focus();
     }
   }, [artifact, selected.failure]);
@@ -239,7 +246,8 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
       {data.unavailableFiles > 0 && <p><strong>{message(artifactCopy.unavailable, { count: data.unavailableFiles })}</strong></p>}
       <p>{artifactCopy.acceptance}</p>
       <ul ref={listRows} class="job-list" aria-labelledby="artifact-list-title">
-        {data.items.map(item => item.binding.runId !== null && <li key={item.artifactId}>
+        {data.items.map(item => item.binding.runId !== null && <li key={item.artifactId}
+          ref={item.artifactId === artifact ? selectedRow : null}>
           <ArtifactEntry item={item} withdrawn={withdrawn.get(item.artifactId)} />
           <AttemptFact basePath={basePath} jobId={jobId} runId={item.binding.runId} />
           <p class="job-actions">
@@ -255,7 +263,7 @@ function Catalog({ jobId, basePath, onDeleted }: { jobId: string; basePath: stri
           </p>
         </li>)}
       </ul>
-      <nav ref={pager} aria-label={artifactCopy.title}>
+      <nav aria-label={artifactCopy.title}>
         {cursor !== null && <a href={href({ cursor: null })} onClick={event => { focusLink(event, 'list'); }}>{artifactCopy.first}</a>}
         {data.page.nextCursor !== null && <a href={href({ cursor: data.page.nextCursor })}
           onClick={event => { focusLink(event, 'list'); }}>{artifactCopy.next}</a>}
@@ -298,7 +306,7 @@ export default function Artifacts({ jobId, basePath, session }: { jobId: string;
     {title}
     {valid ? <>
       <a href={jobPath(basePath, jobId)}>{copy.returnToJob}</a>
-      {session && viewKey !== null ? <Catalog key={viewKey} jobId={jobId} basePath={basePath} onDeleted={markDeleted} />
+      {session && viewKey !== null ? <Catalog key={viewKey} jobId={jobId} basePath={basePath} route={route} onDeleted={markDeleted} />
         : <p>{copy.connect}</p>}
     </> : <p role="alert">{copy.invalidJob}</p>}
   </section>;

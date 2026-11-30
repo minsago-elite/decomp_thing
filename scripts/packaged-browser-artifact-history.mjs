@@ -118,6 +118,20 @@ export async function qualifyArtifactHistory({ fixture, tab, cdp, evaluate, read
   await transition(click('Show only artifacts of attempt ' + runId), runSearch + '&' + selection,
     list(2) + ` && document.querySelector('${selected} [role="note"]')?.textContent.includes('run_fixture_3')`,
     [[runPage + '&limit=50', 200]], 'attempt filter with out-of-scope selection');
+  const allAttempts = 'Show artifacts from every attempt';
+  await evaluate(tab, link(allAttempts) + '.focus()');
+  await transition(() => evaluate(tab, 'history.back()'), '?' + selection, list(4) + listFocused,
+    [[first, 200]], 'Back restores list focus after removing the attempt filter link');
+  await transition(() => evaluate(tab, 'history.forward()'), runSearch + '&' + selection, list(2),
+    [[runPage + '&limit=50', 200]], 'Forward restores the filtered catalog');
+  await transition(enter(allAttempts), '?' + selection, list(4) + listFocused, [[first, 200]], 'show every attempt');
+  await transition(() => evaluate(tab, 'history.back()'), runSearch + '&' + selection, list(2),
+    [[runPage + '&limit=50', 200]], 'Back restores the filtered catalog');
+  await evaluate(tab, link(allAttempts) + '.focus()');
+  await transition(() => evaluate(tab, 'history.forward()'), '?' + selection, list(4) + listFocused,
+    [[first, 200]], 'Forward restores list focus after removing the attempt filter link');
+  await transition(() => evaluate(tab, 'history.back()'), runSearch + '&' + selection, list(2),
+    [[runPage + '&limit=50', 200]], 'return to the attempt filter before selecting a revision');
   const revisionSearch = runSearch + '&revision=' + revisionId + '&' + selection;
   const revisionPage = runPage + '&revisionId=' + revisionId + '&limit=50';
   await transition(click('Show only files bound to revision ' + revisionId), revisionSearch, list(2),
@@ -138,6 +152,6 @@ export async function qualifyArtifactHistory({ fixture, tab, cdp, evaluate, read
   await transition(reload, revisionSearch, list(2) + ' && ' + shown,
     [[revisionPage, 200], [detail, 200]], 'restored bytes match saved identity');
   return { firstPageEntries: names, nextPageEntries: 0, cursorBackForwardReload: true, pagerTraversalRestoresListFocus: true,
-    runFilter: runId, revisionFilter: revisionId, inspectedReport: 'exploration.json', changedDetailStatus: 409, staleRowDownloadWithdrawn: true, unrelatedDownloadsPreserved: true, closeRestoresInspectFocus: true, backRestoresInspectFocus: true, forwardFocusesDetail: true,
+    scopeRecoveryTraversalRestoresListFocus: true, runFilter: runId, revisionFilter: revisionId, inspectedReport: 'exploration.json', changedDetailStatus: 409, staleRowDownloadWithdrawn: true, unrelatedDownloadsPreserved: true, closeRestoresInspectFocus: true, backRestoresInspectFocus: true, forwardFocusesDetail: true,
     selectedArtifactTraversalRestoresFocus: true, selectedArtifactTraversalPreservesCloseFocus: true };
 }
