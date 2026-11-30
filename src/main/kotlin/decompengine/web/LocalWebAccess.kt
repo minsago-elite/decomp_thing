@@ -54,7 +54,8 @@ class WebReverseProxyProfile(
             "the reverse-proxy public origin must be an exact https://host[:port] origin without a default port, path or credentials"
         }
         val host = uri.host
-        require(host.matches(PUBLIC_DNS_HOST) || host.matches(IPV4_LITERAL) || host.matches(BRACKETED_IPV6)) {
+        val numericEnding = host.substringAfterLast('.').matches(WHATWG_NUMBER_ENDING)
+        require((if (numericEnding) host.matches(IPV4_LITERAL) else host.matches(PUBLIC_DNS_HOST)) || host.matches(BRACKETED_IPV6)) {
             "the reverse-proxy public origin must name a lowercase DNS host or an IP literal"
         }
         if (host.startsWith('[')) {
@@ -130,6 +131,8 @@ class WebReverseProxyProfile(
         /** The forwarding header names a trusted proxy may send; values are verified, never adopted. */
         internal val FORWARDING_HEADERS = setOf("forwarded", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-forwarded-port", "x-real-ip")
         private val PUBLIC_DNS_HOST = Regex("(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*")
+        // WHATWG URL's ends-in-a-number check: decimal or a 0x prefix with zero or more hex digits.
+        private val WHATWG_NUMBER_ENDING = Regex("(?:[0-9]+|0x[0-9a-f]*)")
         private val IPV4_LITERAL = Regex("(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])")
         private val IPV6_LITERAL = Regex("[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,7}")
         private val BRACKETED_IPV6 = Regex("\\[[0-9a-f:.]{2,45}\\]")

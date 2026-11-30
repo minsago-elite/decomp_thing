@@ -112,6 +112,9 @@ TLS edge before SIGTERM, during the outage (502), and after restart on the same 
 streaming/upload behavior through a test-owned buffering HTTP hop. The Caddy configuration
 below is an unqualified example.
 
+Public authorities must use canonical dotted IPv4 when the host ends in a WHATWG numeric
+label; legacy octal, integer, hexadecimal and shortened IPv4 spellings are rejected.
+
 ## Forwarded-header allowlist
 
 Values from trusted peers are verified against the configuration and never adopted: no header

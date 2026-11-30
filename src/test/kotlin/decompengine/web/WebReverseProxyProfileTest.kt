@@ -148,6 +148,22 @@ class WebReverseProxyProfileTest {
     }
 
     @Test
+    fun `public authority rejects WHATWG numeric host spellings unless strict dotted IPv4`() {
+        for (host in listOf("127.0.0.1", "255.255.255.255", "0.0.0.0")) {
+            WebReverseProxyProfile("https://$host:8443", setOf(TRUSTED_PEER), PROXY_SECRET)
+        }
+        for (host in listOf("0177.0.0.1", "127.1", "2130706433", "0x7f000001", "0X7f000001",
+                "1.2.3.999", "1.2.3.0x", "1.2.3.0xg")) {
+            assertFailsWith<IllegalArgumentException>(host) {
+                WebReverseProxyProfile("https://$host", setOf(TRUSTED_PEER), PROXY_SECRET)
+            }
+        }
+        for (host in listOf("decomp.123.example", "decomp.0xg.example", "decomp.x123.example", "decomp.0x.example")) {
+            WebReverseProxyProfile("https://$host", setOf(TRUSTED_PEER), PROXY_SECRET)
+        }
+    }
+
+    @Test
     fun `profile configuration accepts only an exact public HTTPS origin and loopback literal proxy peers`() {
         for (origin in listOf("https://decomp.example", "https://decomp.example:8443", "https://a.b-c.example", "https://192.0.2.10", "https://[2001:db8::1]")) {
             WebReverseProxyProfile(origin, setOf("127.0.0.1"), PROXY_SECRET)
