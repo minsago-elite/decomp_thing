@@ -342,6 +342,13 @@ jobs:
             --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode audit --no-sandbox
       - name: Exercise the single-operator nginx TLS fixture against the packaged JVM
         run: |
+          # Check the fixture owner's actual namespace permissions before building nginx.
+          test "$(id -u)" != 0
+          if ! unshare --user --map-root-user --net ip link set lo up; then
+            echo "::error::The runner must permit the unprivileged fixture owner to create its user/network namespaces and bring up private loopback."
+            sysctl user.max_user_namespaces user.max_net_namespaces kernel.apparmor_restrict_unprivileged_userns || true
+            exit 1
+          fi
           proxy_build="$GITHUB_WORKSPACE/build/nginx-fixture"
           mkdir -p "$proxy_build"
           (

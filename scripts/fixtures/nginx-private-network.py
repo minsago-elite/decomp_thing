@@ -15,9 +15,13 @@ def main():
     listener.set_inheritable(True)
     # nginx's binary-upgrade protocol accepts an existing listening descriptor.
     os.environ["NGINX"] = f"{listener.fileno()};"
+    print("fixture: creating namespaces", file=sys.stderr, flush=True)
     os.execvp("unshare", [
         "unshare", "--user", "--map-root-user", "--net", "/bin/sh", "-ec",
-        'ip link set lo up && exec "$@"', "fixture",
+        'echo "fixture: bringing up loopback" >&2\n'
+        'ip link set lo up\n'
+        'echo "fixture: starting nginx" >&2\n'
+        'exec "$@"', "fixture",
         nginx, "-e", "stderr", "-p", prefix, "-c", "nginx.conf",
     ])
 

@@ -33,7 +33,7 @@ export async function prepareTrustedProxy({ binary, work, repo, edgePort, python
       const template = await readFile(join(repo, 'scripts/fixtures/nginx-single-operator.conf.in'), 'utf8');
       await writePrivate('nginx.conf', template.replace('@EDGE_PORT@', String(edgePort)).replace('@JVM_PORT@', this.upstreamPort));
       return startOwned(python, ['-B', join(repo, 'scripts/fixtures/nginx-private-network.py'), String(edgePort), binary, dir],
-        { cwd: dir, stdio: 'ignore' });
+        { cwd: dir, stdio: ['ignore', 'ignore', 'pipe'] });
     },
   };
 }
@@ -62,15 +62,31 @@ function probeEdge(edge, headers) {
 }
 
 export async function waitForPrivateEdge(edge, child, waitFor) {
-  await waitFor(async () => {
-    if (child.exitCode !== null || child.signalCode !== null) throw new Error('nginx exited before TLS readiness');
-    try {
-      const response = await probeEdge(edge, {});
-      assert.deepEqual(response, { status: 401, code: null, challenge: 'Basic realm="workbench"' });
-      return true;
-    }
-    catch (error) { if (error.code !== 'ECONNREFUSED') throw error; return false; }
-  }, 'nginx Basic authentication challenge');
+  let startup = '';
+  const collect = chunk => { startup = (startup + chunk).slice(-4096); };
+  child.stderr.on('data', collect);
+  try {
+    await waitFor(async () => {
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error('nginx exited before TLS readiness');
+      try {
+        const response = await probeEdge(edge, {});
+        assert.deepEqual(response, { status: 401, code: null, challenge: 'Basic realm="workbench"' });
+        return true;
+      }
+      catch (error) { if (error.code !== 'ECONNREFUSED') throw error; return false; }
+    }, 'nginx Basic authentication challenge');
+  } catch (error) {
+    // Only fixed labels can reach CI. nginx stderr can contain configuration or request data.
+    const stage = ['starting nginx', 'bringing up loopback', 'creating namespaces']
+      .find(label => startup.includes('fixture: ' + label)) ?? 'opening host socket';
+    const reason = ['Operation not permitted', 'Permission denied', 'Address already in use',
+      'No such file or directory', 'not found', 'cannot load certificate', 'unknown directive']
+      .find(label => startup.includes(label)) ?? 'unclassified';
+    throw new Error(`${error.message} (stage: ${stage}, reason: ${reason}, exit: ${child.exitCode}, signal: ${child.signalCode})`, { cause: error });
+  } finally {
+    child.stderr.off('data', collect);
+    child.stderr.resume();
+  }
   const privateNetwork = await readlink(`/proc/${child.pid}/ns/net`);
   assert.notEqual(privateNetwork, await readlink('/proc/self/ns/net'), 'nginx requires a dedicated network namespace');
   const devices = await readFile(`/proc/${child.pid}/net/dev`, 'utf8');
