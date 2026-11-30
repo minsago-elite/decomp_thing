@@ -92,11 +92,16 @@ function LiveActivity({ jobId, runId, basePath, windowSearch, onDeleted }: { job
     if (!routedAddress) { setLocalGroup(next); return true; }
     // A late change from a view the user already left must not rewrite another address.
     if (window.location.pathname !== routedAddress.pathname) return false;
+    const current = window.location.search;
+    if (current === routedAddress.search && savedCategory?.group === next && !savedCategory.invalid && !savedCategory.tooLong) {
+      setOverflow(null);
+      return true;
+    }
     let search: string;
-    try { search = activityCategorySearch(window.location.search, next); }
-    catch { setOverflow(window.location.search); return false; }
+    try { search = activityCategorySearch(current, next); }
+    catch { setOverflow(current); return false; }
     setOverflow(null);
-    if (search !== window.location.search) route.route(`${routedAddress.pathname}${search}`, true);
+    if (search !== current) route.route(`${routedAddress.pathname}${search}`, true);
     return true;
   };
   const [taskDigest, setTaskDigest] = useState('');
@@ -286,7 +291,7 @@ function LiveActivity({ jobId, runId, basePath, windowSearch, onDeleted }: { job
       </label>
       <label>{copy.taskDigestContains}<input value={taskDigest} maxLength={64} onInput={event => setTaskDigest(event.currentTarget.value)} />
       </label>
-      <button type="button" onClick={() => { setGroup('all'); setTaskDigest(''); }}>{copy.clearActivityFilters}</button>
+      <button type="button" onClick={() => { if (setGroup('all')) setTaskDigest(''); }}>{copy.clearActivityFilters}</button>
       <p>{copy.filtersApplyOnlyToTheCurrentPageAndDoNot}</p>
     </fieldset>
     <p role="status">{displayMessage(copy.deliveryStatus, {

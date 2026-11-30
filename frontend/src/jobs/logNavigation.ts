@@ -1,4 +1,4 @@
-import { AddressTooLong, MAX_ADDRESS_QUERY, ownsQuery, replaceOwnedQuery } from '../shared/addressLength';
+import { ownsQuery, replaceOwnedQuery } from '../shared/addressLength';
 
 /**
  * A build-log position saved in the attempt Build log address (#495): the recording's SHA-256 and a one-based line.
@@ -38,7 +38,6 @@ export function logRouteSearch(current: string, next: LogPosition | null): strin
     params.set(LINE_KEY, next.line.toString());
   }
   const search = replaceOwnedQuery(current, key => key === DIGEST_KEY || key === LINE_KEY, params);
-  if (next !== null && search.length > MAX_ADDRESS_QUERY) throw new AddressTooLong();
   if (!samePosition(logLocation(search), next)) return invalidPosition();
   return search;
 }

@@ -19,7 +19,9 @@ export function replaceOwnedQuery(current: string, owns: (key: string) => boolea
   const replacement = next.toString();
   if (replacement) retained.push(replacement);
   const encoded = retained.join('&');
-  return encoded ? '?' + encoded : '';
+  const search = encoded ? '?' + encoded : '';
+  if (search.length > MAX_ADDRESS_QUERY) throw new AddressTooLong();
+  return search;
 }
 
 /**

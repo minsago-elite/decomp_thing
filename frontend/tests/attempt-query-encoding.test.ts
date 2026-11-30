@@ -4,7 +4,7 @@ import { activityCategoryLocation, activityCategorySearch } from '../src/jobs/ac
 import { explorationLocation, explorationRouteSearch } from '../src/jobs/explorationNavigation';
 import { logRouteSearch } from '../src/jobs/logNavigation';
 import { validationRouteSearch } from '../src/jobs/validationNavigation';
-import { MAX_ADDRESS_QUERY } from '../src/shared/addressLength';
+import { AddressTooLong, MAX_ADDRESS_QUERY } from '../src/shared/addressLength';
 
 const panels = [
   { panel: 'Activity', owned: '%61ctivityCategory=stages&activityCategory=plans', clear: (query: string) => activityCategorySearch(query, 'all') },
@@ -13,6 +13,12 @@ const panels = [
   { panel: 'Artifacts', owned: 'artifactCursor=page&%61rtifacts=run', clear: (query: string) => artifactRouteSearch(query, null) },
   { panel: 'Validation', owned: 'baselinePage=2&%76alidationCasePage=1', clear: (query: string) => validationRouteSearch(query, '') },
 ];
+
+it.each(panels)('checks the final length when clearing $panel', ({ owned, clear }) => {
+  const foreign = '?x=%7e&x='.padEnd(MAX_ADDRESS_QUERY, '~');
+  expect(clear(foreign + '&' + owned)).toBe(foreign);
+  expect(() => clear(foreign + '~&' + owned)).toThrow(AddressTooLong);
+});
 
 it.each(panels)('clearing $panel removes only its keys and preserves a saved selection at the query limit', ({ panel, owned, clear }) => {
   const saved = panel === 'Exploration' ? 'activityCategory=plans' : 'exploration=report';

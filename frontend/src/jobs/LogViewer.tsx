@@ -258,7 +258,7 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
     else void newest('end');
   }, [savedKey, read, traversal]);
   /** Whether the address can hold `next`: 'fits', no 'room', or a line outside the server's 'range'. */
-  const placement = (next: LogPosition): 'fits' | 'room' | 'range' => {
+  const placement = (next: LogPosition | null): 'fits' | 'room' | 'range' => {
     if (!route.url) return 'fits';
     try { logRouteSearch(window.location.search, next); return 'fits'; }
     catch (failure: unknown) { return failure instanceof AddressTooLong ? 'room' : 'range'; }
@@ -273,17 +273,19 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
   };
   /** Record a deliberate position in the address; Back then returns to the position it replaced. */
   const publish = (next: LogPosition | null, replace = false) => {
-    if (!route.url || !mounted.current || window.location.pathname !== routePath.current) return;
+    if (!route.url) return true;
+    if (!mounted.current || window.location.pathname !== routePath.current) return false;
     const current = window.location.search;
     let present: LogPosition | null = null, malformed = false;
     try { present = logLocation(current); } catch { replace = true; malformed = true; }
     // Malformed log keys are never the same position: they are removed, with every other query key kept.
-    if (!malformed && samePosition(present, next) && installed.current) return;
+    if (!malformed && samePosition(present, next) && installed.current) return true;
     let search: string;
-    try { search = logRouteSearch(current, next); } catch { setOverflow(current); return; }
+    try { search = logRouteSearch(current, next); } catch { setOverflow(current); return false; }
     setOverflow(null);
     installed.current = { key: positionKey(next), read, traversal };
     if (search !== current) route.route(`${routePath.current}${search}`, replace);
+    return true;
   };
   /**
    * A deliberate read that now shows another recording than the saved position names leaves that position unable to
@@ -394,7 +396,7 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
       <p>{savedIssue.kind === 'changed'
         ? displayMessage(copy.savedChanged, { saved: <code>{savedIssue.saved}</code>, current: <code>{savedIssue.current}</code> })
         : displayMessage(copy.savedPosition, { line: savedIssue.line.toString() })}</p>
-      <button type="button" onClick={() => { publish(null, true); void newest('replace'); }}>{copy.openNewest}</button>
+      <button type="button" onClick={() => { if (publish(null, true)) void newest('replace'); }}>{copy.openNewest}</button>
     </div>}
     {status.state === 'loading' && <p role="status">{copy.loading}</p>}
     {status.state === 'missing' && <>
@@ -403,7 +405,7 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
         <button type="button" ref={checkButton} aria-disabled={recovering || undefined} onClick={() => { recover(); }}>{copy.checkAgain}</button>
         {!finished && <button type="button" onClick={() => {
           // Following waits for the newest recording, which a saved position from another recording must not name.
-          if (follow !== 'on') publish(null, true);
+          if (follow !== 'on' && !publish(null, true)) return;
           pause(follow === 'on' ? 'off' : 'on');
         }}>{follow === 'on' ? copy.pause : copy.follow}</button>}
       </div>
@@ -449,11 +451,14 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
         <button type="button" disabled={lastLine(buffer) >= buffer.totalLines} onClick={() => {
           void read({ fromLine: String(lastLine(buffer) + 1n), limit: String(LOG_PAGE_LINES) }, 'end');
         }}>{copy.loadLater}</button>
-        <button type="button" onClick={() => { void newest('end', () => publish(null)); }}>{copy.newest}</button>
+        <button type="button" onClick={() => {
+          if (savedTooLong && placement(null) === 'room') { setOverflow(window.location.search); return; }
+          void newest('end', () => publish(null));
+        }}>{copy.newest}</button>
         {!finished && <button type="button" onClick={() => {
           if (follow === 'on') { pause(); return; }
           // Following moves to the newest lines; the entry no longer names a saved position.
-          pause('on'); pendingScroll.current = 'end'; setFind(''); publish(null, true);
+          if (publish(null, true)) { pause('on'); pendingScroll.current = 'end'; setFind(''); }
         }}>{follow === 'on' ? copy.pause : follow === 'scrolled' ? copy.resume : copy.follow}</button>}
         <a class="button-link" href={apiPath(basePath, `/jobs/${jobId}/runs/${runId}/logs/build/content`)} download={`build-${runId}.log`}>{copy.download}</a>
       </div>

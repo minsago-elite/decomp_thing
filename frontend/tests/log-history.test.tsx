@@ -657,6 +657,39 @@ it.each([
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
+it.each([4096, 4097])('follows a missing log only when the remaining %i query characters fit', async size => {
+  const auth = await session();
+  const foreign = '?keep=%7e&x='.padEnd(size, '~');
+  const original = foreign + '&log=' + recorded + '&logLine=4';
+  transport.get.mockImplementation(kind => kind === 'run' ? Promise.resolve({ data: run })
+    : Promise.resolve({ data: { ...range(1, 0), attempt: { ...logFixture.attempt, state: 'running', endedAt: null }, state: 'missing' } }));
+  history.replaceState(null, '', logs + original);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const follow = await screen.findByRole('button', { name: 'Follow new lines' });
+    fireEvent.click(follow);
+    if (size === 4097) {
+      expect(await screen.findByText(/too long to also save this build-log position/u)).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Follow new lines' })).toBe(follow);
+    }
+    expect(location.search).toBe(size === 4096 ? foreign : original);
+  } finally { auth.dispose(); cleanup(); }
+});
+
+it('refuses Go to the newest lines before a read if clearing the saved position exceeds the limit', async () => {
+  const auth = await session();
+  const search = '?x='.padEnd(4097, '~') + '&log=' + recorded + '&logLine=4';
+  history.replaceState(null, '', logs + search);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(showing(801, 1000));
+    fireEvent.click(screen.getByRole('button', { name: 'Go to the newest lines' }));
+    expect(await screen.findByText(/too long to also save this build-log position/u)).toBeTruthy();
+    expect(logReads()).toEqual(['?tail=true&limit=200']);
+    expect(location.search).toBe(search);
+  } finally { auth.dispose(); cleanup(); }
+});
+
 it('removes malformed log keys, and only them, when following a missing log', async () => {
   const auth = await session();
   transport.get.mockImplementation((kind, path) => kind === 'run' ? Promise.resolve({ data: run })

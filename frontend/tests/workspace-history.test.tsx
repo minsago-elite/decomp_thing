@@ -232,6 +232,23 @@ it.each(['overview', 'activity'] as const)('refuses a %s category that would mak
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
+it.each([4096, 4097])('clears Activity filters only when the remaining %i query characters fit', async size => {
+  const auth = await session();
+  const foreign = '?keep=%7e&x='.padEnd(size, '~');
+  const original = foreign + '&activityCategory=plans';
+  history.replaceState(null, '', at('activity') + original);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const clear = await screen.findByRole('button', { name: 'Clear activity filters' });
+    const digest = screen.getByRole<HTMLInputElement>('textbox', { name: 'Task digest contains' });
+    fireEvent.input(digest, { target: { value: 'abc' } });
+    fireEvent.click(clear);
+    if (size === 4097) expect(await screen.findByText(/so the filter was not changed/u)).toBeTruthy();
+    expect(location.search).toBe(size === 4096 ? foreign : original);
+    expect(digest.value).toBe(size === 4096 ? '' : 'abc');
+  } finally { auth.dispose(); cleanup(); }
+});
+
 it('treats an over-long Activity address without its keys as absent and explains one that carries them', async () => {
   const auth = await session();
   history.replaceState(null, '', `${at('activity')}?x=${'y'.repeat(4100)}`);
@@ -239,6 +256,10 @@ it('treats an over-long Activity address without its keys as absent and explains
     const view = render(<App basePath="/nested" session={auth} />);
     await shows('activity');
     expect(await screen.findByRole('button', { name: 'Follow activity' })).toBeTruthy();
+    const digest = screen.getByRole<HTMLInputElement>('textbox', { name: 'Task digest contains' });
+    fireEvent.input(digest, { target: { value: 'abc' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Clear activity filters' }));
+    expect(digest.value).toBe('');
     expect(screen.queryByRole('alert')).toBeNull();
     view.unmount();
     history.replaceState(null, '', `${at('activity')}?activityCategory=plans&x=${'y'.repeat(4100)}`);

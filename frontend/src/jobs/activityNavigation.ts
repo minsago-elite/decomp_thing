@@ -39,9 +39,14 @@ export function activityWindowSearch(window: ActivityWindow): string {
 
 /** Keep the original spelling of the rest of the query when opening, selecting or leaving a window. */
 export function activityWindowLinks(path: string, search: string) {
-  const retained = replaceOwnedQuery(search, key => owned.has(key), new URLSearchParams());
+  let retained: string;
+  try { retained = replaceOwnedQuery(search, key => owned.has(key), new URLSearchParams()); }
+  catch (failure) {
+    if (failure instanceof AddressTooLong) return { live: null, saved: () => null };
+    throw failure;
+  }
   return {
-    live: retained.length <= MAX_ADDRESS_QUERY ? path + retained : null,
+    live: path + retained,
     saved(window: ActivityWindow): string | null {
       const selection = activityWindowSearch(window);
       const query = retained ? retained + '&' + selection.slice(1) : selection;
@@ -98,13 +103,10 @@ export function activityCategoryLocation(search: string): { group: 'all' | Activ
 }
 
 /**
- * Replace only the category key, keeping saved windows and every other owner's attempt query state. A category that
- * would take the query past the shared limit throws AddressTooLong; clearing the category is always possible.
+ * Replace only the category key, keeping saved windows and every other owner's attempt query state.
  */
 export function activityCategorySearch(current: string, group: 'all' | ActivityGroup): string {
   const params = new URLSearchParams();
   if (group !== 'all') params.set(CATEGORY_KEY, group);
-  const search = replaceOwnedQuery(current, key => key === CATEGORY_KEY, params);
-  if (group !== 'all' && search.length > MAX_ADDRESS_QUERY) throw new AddressTooLong();
-  return search;
+  return replaceOwnedQuery(current, key => key === CATEGORY_KEY, params);
 }
