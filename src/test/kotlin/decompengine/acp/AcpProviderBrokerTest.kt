@@ -1,5 +1,6 @@
 package decompengine.acp
 
+import decompengine.testing.ChildJvm
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
@@ -91,15 +92,17 @@ class AcpProviderBrokerTest {
         // setsid makes the scenario JVM the leader of its own process group, so cleanup can find every process it
         // started, even one reparented after the JVM exits.
         val process = ProcessBuilder(
-            listOf(
-                "setsid", Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-Xmx512m", "-XX:-UsePerfData",
-                "-Djava.io.tmpdir=$temporary",
-            ) + trustProperties +
+            listOf("setsid") + ChildJvm.command("-Xmx512m", "-Djava.io.tmpdir=$temporary") + trustProperties +
                 listOf("-cp", System.getProperty("java.class.path"), AcpProviderBrokerScenarios::class.java.name, scenario) +
                 stores.map(Path::toString),
         ).directory(File(System.getProperty("user.dir"))).redirectErrorStream(true).redirectOutput(log.toFile())
-            // No ambient operator variables reach the scenario; its own child shell needs only a fixed PATH.
-            .also { it.environment().clear(); it.environment()["PATH"] = "/usr/bin:/bin" }
+            // No ambient operator variables reach the scenario; its own child shell needs only a fixed PATH. TMPDIR
+            // keeps native temporary files, such as libffi's trampoline file, out of /tmp (#2008).
+            .also {
+                it.environment().clear()
+                it.environment()["PATH"] = "/usr/bin:/bin"
+                it.environment()["TMPDIR"] = temporary.toString()
+            }
             .start()
         try {
             if (!process.waitFor(120, TimeUnit.SECONDS)) {
