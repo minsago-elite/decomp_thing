@@ -113,9 +113,8 @@ describe('feature detection (#631)', () => {
     expect(urls.filter(url => url.includes('/events?') && url.includes('transport=poll')).length).toBeGreaterThanOrEqual(3);
   });
 
-  function sourceFixtures() {
+  function sourceFixtures(text = 'int main(void) { return 0; }\n') {
     const metadata = fixture<{ data: RevisionFile }>('revision-file-root').data;
-    const text = 'int main(void) { return 0; }\n';
     const sha256 = createHash('sha256').update(text).digest('hex');
     const binding = { jobId: '1234567890abcdef1234567890abcdef', runId: 'run_example_1', revisionId: 'revision_1' };
     const sizeBytes = String(Buffer.byteLength(text));
@@ -145,6 +144,114 @@ describe('feature detection (#631)', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Copy displayed text range' }));
     await act(async () => { await Promise.resolve(); });
     expect(writeText).toHaveBeenCalledWith('int main(void) { return 0; }\n');
+  });
+
+  it('keeps focus on Copy and suppresses repeat writes until the clipboard settles', async () => {
+    let settle!: () => void;
+    const writeText = vi.fn(() => new Promise<void>(resolve => { settle = resolve; }));
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    preview(sourceFixtures());
+    const copy = await screen.findByRole('button', { name: 'Copy displayed text range' });
+    await vi.waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Source range preview' })));
+    copy.focus();
+    copy.click();
+    copy.click();
+    await vi.waitFor(() => expect(copy.getAttribute('aria-disabled')).toBe('true'));
+    expect(copy.hasAttribute('disabled')).toBe(false);
+    expect(document.activeElement).toBe(copy);
+    copy.click();
+    await act(() => { settle(); });
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(copy);
+    await vi.waitFor(() => expect(copy.getAttribute('aria-disabled')).toBe('false'));
+    copy.click();
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+    await act(() => { settle(); });
+  });
+
+  it('retires a pending clipboard write when paging away and back', async () => {
+    let settle!: () => void;
+    const writeText = vi.fn(() => new Promise<void>(resolve => { settle = resolve; }));
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    preview(sourceFixtures('earlier\n'.repeat(200) + 'last row\n'));
+    const copy = await screen.findByRole('button', { name: 'Copy displayed text range' });
+    copy.click();
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByText('Next rows'));
+    await screen.findByText(/Showing rows 201/);
+    fireEvent.click(screen.getByText('Previous rows'));
+    await screen.findByText(/Showing rows 1–200/);
+    expect(copy.getAttribute('aria-disabled')).toBe('false');
+    const settleRetired = settle;
+    copy.click();
+    await vi.waitFor(() => expect(copy.getAttribute('aria-disabled')).toBe('true'));
+    expect(writeText).toHaveBeenCalledTimes(1);
+    await act(() => { settleRetired(); });
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(2));
+    expect(copy.getAttribute('aria-disabled')).toBe('true');
+    await act(() => { settle(); });
+    await vi.waitFor(() => expect(copy.getAttribute('aria-disabled')).toBe('false'));
+  });
+
+  it('keeps the most recently requested row window on the native clipboard', async () => {
+    let clipboard = '';
+    let finishFirst!: () => void;
+    const writeText = vi.fn(async (text: string) => {
+      if (text.startsWith('earlier')) await new Promise<void>(resolve => { finishFirst = resolve; });
+      clipboard = text;
+    });
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    preview(sourceFixtures('earlier\n'.repeat(200) + 'last row\n'));
+    const copy = await screen.findByRole('button', { name: 'Copy displayed text range' });
+    copy.click();
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByText('Next rows'));
+    await screen.findByText(/Showing rows 201/);
+    await act(() => { copy.click(); });
+    await act(() => { finishFirst(); });
+    await screen.findByText(/Copied only the displayed text range/);
+    expect(clipboard).toBe('last row\n');
+  });
+
+  it('drops a queued copy when its row window closes before the native clipboard is free', async () => {
+    let rejectFirst!: () => void;
+    const writeText = vi.fn(() => new Promise<void>((_, reject) => { rejectFirst = () => reject(new Error('denied')); }));
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    preview(sourceFixtures('earlier\n'.repeat(200) + 'last row\n'));
+    const copy = await screen.findByRole('button', { name: 'Copy displayed text range' });
+    copy.click();
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByText('Next rows'));
+    await screen.findByText(/Showing rows 201/);
+    await act(() => { copy.click(); });
+    fireEvent.click(screen.getByText('Previous rows'));
+    await screen.findByText(/Showing rows 1–200/);
+    await act(() => { rejectFirst(); });
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(copy.getAttribute('aria-disabled')).toBe('false');
+    expect(screen.queryByText(/Copied only the displayed text range/)).toBeNull();
+  });
+
+  it('copies immediately after the next row window renders', async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    preview(sourceFixtures('earlier\n'.repeat(200) + 'last row\n'));
+    const copy = await screen.findByText('Copy displayed text range');
+    const next = screen.getByText('Next rows');
+    const observer = new MutationObserver(() => {
+      if (next.getAttribute('aria-disabled') === 'true') {
+        observer.disconnect();
+        copy.click();
+      }
+    });
+    try {
+      observer.observe(next, { attributes: true, attributeFilter: ['aria-disabled'] });
+      next.click();
+      await vi.waitFor(() => expect(writeText.mock.calls).toEqual([['last row\n']]));
+      await vi.waitFor(() => expect(document.body.textContent).toContain('Copied only the displayed text range.'));
+    } finally {
+      observer.disconnect();
+    }
   });
 });
 

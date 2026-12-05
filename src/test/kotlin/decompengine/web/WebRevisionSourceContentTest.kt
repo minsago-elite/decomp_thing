@@ -33,7 +33,7 @@ class WebRevisionSourceContentTest {
     private fun next(page: JsonObject) = page.getValue("nextOffsetBytes").jsonPrimitive.contentOrNull
 
     @Test fun `UTF8 ranges preserve exact bytes CRLF markup and revision line positions`() {
-        val original = "α😀\r\n<script>\" & x\nfinal".toByteArray()
+        val original = "α😀\r\n<script>\u0000\" & x\nfinal".toByteArray()
         val content = makeContent(original)
         val pages = mutableListOf<JsonObject>(); var offset = "0"
         do {
@@ -98,6 +98,36 @@ class WebRevisionSourceContentTest {
         val first = chunk(content, "maxBytes=4")
         assertEquals("line-too-long", first.getValue("fallbackReason").jsonPrimitive.content)
         assertEquals("78787878", text(first)); assertEquals("4", next(first)); assertContentEquals(over, content.download())
+    }
+
+    /** The served file families, as docs/web-api.md lists them. A new family must update both deliberately. */
+    @Test fun `web source profiles serve only declared generated C build JSON and Markdown text families`() {
+        val profiles = defaultWebSourceProfiles()
+        assertEquals(setOf(GeneratedCMakeReconstructionProfile.PROFILE_ID, GeneratedCNinjaReconstructionProfile.PROFILE_ID),
+            profiles.map { it.id }.toSet())
+        assertEquals(mapOf(
+            GeneratedCMakeReconstructionProfile.PROFILE_ID to "Makefile",
+            GeneratedCNinjaReconstructionProfile.PROFILE_ID to "build.ninja",
+        ), profiles.associate { profile ->
+            profile.id to profile.layout.declarations.single { ProjectFileRole.BUILD_DEFINITION in it.roles }.pathTemplate
+        })
+        val declarations = profiles.flatMap { it.layout.declarations }
+        assertEquals(setOf(
+            "src/modules/{module}.c", "src/main.c",
+            "include/decomp_types.h", "include/modules/{module}.h", "src/modules/{module}_internal.h",
+            "Makefile", "build.ninja",
+            "reports/modules/{module}.json", "reports/agent-executions/{module}.json", "reports/program_model.json",
+            "reports/module_plan.json", "reports/confidence.json", "reports/toolchain.json",
+            "UNRESOLVED.md",
+        ), declarations.map { it.pathTemplate }.toSet())
+        for (declaration in declarations) {
+            // Every family is declared UTF-8 text, previewable and completely downloadable; binary content
+            // inside one is shown through the invalid-UTF-8 fallback, so declared-binary is unreachable here.
+            assertEquals(ProjectContentKind.UTF8_TEXT, declaration.contentKind, declaration.id)
+            assertTrue(ProjectFileRole.VIEWABLE in declaration.roles && ProjectFileRole.ARCHIVE_PAYLOAD in declaration.roles, declaration.id)
+        }
+        // No C++ sources, and build logs stay attempt artifacts read through the attempt log capability.
+        assertTrue(declarations.none { declaration -> listOf(".cpp", ".cc", ".cxx", ".hpp", ".log").any { declaration.pathTemplate.endsWith(it) } })
     }
 
     @Test fun `canonical query bounds character boundaries empty files and metadata expiry are explicit`() {
