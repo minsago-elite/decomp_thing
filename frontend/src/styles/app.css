@@ -433,3 +433,27 @@ main a + button, main button + button, main button + a { margin-inline-start: 0.
 .structure-flag { display: inline-block; font-size: 0.8rem; color: var(--muted); }
 .structure-preview { max-width: 100%; max-height: 24rem; overflow: auto; padding: 0.75rem; border: 1px solid var(--line); background: var(--surface); white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: isolate; }
 ul.job-actions { list-style: none; padding: 0; }
+
+/* Source tree (#188): a disclosure list. Each expanded directory holds only its own explicitly loaded pages. */
+/* The panel must not clip focus rings or controls of nested rows; its own rows still wrap inside it. */
+.source-tree { overflow: visible; }
+.source-tree > li { padding-block: 0.6rem; padding-inline: clamp(0.5rem, 3vw, 1.25rem); }
+.source-tree-row { display: flex; align-items: center; gap: 0.35rem; min-width: 0; }
+/* Links follow toggles and spacers with the row gap only; the general control spacing would misalign them. */
+main .source-tree-row > * { margin-inline-start: 0; }
+.source-tree-row a { min-width: 0; overflow-wrap: anywhere; }
+.source-tree-toggle, .source-tree-spacer { flex: none; width: 2.75rem; min-width: 2.75rem; }
+.source-tree-toggle { padding: 0; border-color: transparent; }
+.source-tree-chevron { display: block; transition: transform 120ms ease; }
+.source-tree-toggle:dir(rtl) .source-tree-chevron { transform: scaleX(-1); }
+.source-tree-toggle[aria-expanded="true"] .source-tree-chevron { transform: rotate(90deg); }
+.source-tree-facts { margin: 0.2rem 0 0; padding-inline-start: 3.1rem; color: var(--muted); font-size: 0.875rem; }
+.source-tree-facts > span + span::before { content: "·"; margin-inline-end: 0.35rem; }
+/* Each level indents by at most about 1.5rem, and only SOURCE_TREE_INDENT_LEVELS levels indent at all. */
+.source-tree-branch { margin-block-start: 0.5rem; margin-inline-start: clamp(0.4rem, 2vw, 0.85rem); padding-inline-start: clamp(0.35rem, 1.5vw, 0.65rem); border-inline-start: 1px solid var(--line); }
+/* Capped levels add no width; a faint closing rule marks where each deep branch ends. */
+.source-tree-branch-capped { margin-inline-start: 0; padding-inline-start: 0; border-inline-start: 0; padding-block-end: 0.35rem; border-block-end: 1px dashed var(--line); }
+.source-tree-depth { color: var(--muted); font-size: 0.875rem; }
+.source-tree-branch > p { margin: 0.5rem 0; }
+.source-tree-children { list-style: none; margin: 0; padding: 0; }
+.source-tree-children > li { padding-block: 0.4rem; }

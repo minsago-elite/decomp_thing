@@ -82,6 +82,8 @@ jobs:
         run: node --test scripts/packaged-browser-lifecycle.test.mjs
       - name: Verify packaged structure evidence controls
         run: node --test scripts/test-packaged-browser-structure.mjs scripts/test-packaged-browser-structure-body-evidence.mjs
+      - name: Verify packaged source-tree evidence controls
+        run: node --test scripts/test-packaged-browser-source-tree.mjs
       - name: Verify packaged DevTools target lifecycle controls
         run: node --test scripts/test-packaged-browser-target-lifecycle.mjs
       - name: Verify packaged browser target setup integration
@@ -160,7 +162,8 @@ jobs:
       NPM_CONFIG_CACHE: ${{ github.workspace }}/build/npm-download-cache
     name: Packaged web contracts and browser
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    # The source-tree D0 step (#188) adds a JVM launch over a 24,999-file revision to a job already near its former 25-minute limit.
+    timeout-minutes: 30
     permissions:
       contents: read
     defaults:
@@ -320,6 +323,12 @@ jobs:
             --archive "$WEB_TEST_ARCHIVE" \
             --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
             --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode structure --no-sandbox
+      - name: Verify lazy source-tree browsing with twenty-five thousand recorded files
+        run: |
+          node scripts/check-packaged-web-browser.mjs \
+            --archive "$WEB_TEST_ARCHIVE" \
+            --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
+            --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode source-tree --no-sandbox
       - name: Qualify large replaced log recordings and browser teardown budgets
         run: |
           node --test scripts/test-packaged-browser-logs.mjs

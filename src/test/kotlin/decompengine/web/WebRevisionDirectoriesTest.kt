@@ -149,6 +149,37 @@ class WebRevisionDirectoriesTest {
         }.code)
     }
 
+    @Test fun `unpreviewable and manifest-only entries stay listed with the declarations that explain them`() {
+        fun entry(path: String, roles: Set<ProjectFileRole>, kind: ProjectContentKind, size: Long?) =
+            WebRevisionSourceFile(GeneratedFileEvidence(path, "d".repeat(64), "fixture", roles = roles, contentKind = kind), size)
+        val snapshot = WebRevisionSourceSnapshot(WebRevisionSourceReference(jobId, runId, revisionId, "a".repeat(64), "version_1"),
+            "b".repeat(64), "c".repeat(64), listOf(
+                entry("lib/blob.o", setOf(ProjectFileRole.BUILD_INPUT), ProjectContentKind.BINARY, 9_000_000),
+                entry("lib/huge.c", setOf(ProjectFileRole.BUILD_INPUT, ProjectFileRole.VIEWABLE), ProjectContentKind.UTF8_TEXT, 8_388_609),
+                entry("lib/main.c", setOf(ProjectFileRole.BUILD_INPUT, ProjectFileRole.VIEWABLE), ProjectContentKind.UTF8_TEXT, 8),
+                entry("lib/UNRESOLVED.md", setOf(ProjectFileRole.VIEWABLE), ProjectContentKind.UTF8_TEXT, null),
+            ))
+        val pages = WebRevisionDirectoryPages { _, _, _ -> snapshot }
+        val lib = id(items(pages.page("owner", jobId, runId, revisionId, "root", null, includeManifest = true)).single())
+        val listed = items(pages.page("owner", jobId, runId, revisionId, lib, null, includeManifest = true))
+            .associateBy { it.getValue("displayName").jsonPrimitive.content }
+        // Excluded representations are explained by declarations and size, never dropped or renamed.
+        assertEquals(listOf("UNRESOLVED.md", "blob.o", "huge.c", "main.c"), listed.keys.toList())
+        val blob = listed.getValue("blob.o")
+        assertFalse(blob.getValue("declaredViewable").jsonPrimitive.boolean)
+        assertFalse(blob.getValue("declaredUtf8Text").jsonPrimitive.boolean)
+        assertEquals("9000000", blob.getValue("sizeBytes").jsonPrimitive.content)
+        assertEquals("8388609", listed.getValue("huge.c").getValue("sizeBytes").jsonPrimitive.content)
+        assertTrue(listed.getValue("huge.c").getValue("declaredViewable").jsonPrimitive.boolean)
+        val note = listed.getValue("UNRESOLVED.md")
+        assertEquals("manifest-digest", note.getValue("commitment").jsonPrimitive.content)
+        assertEquals(JsonNull, note.getValue("sizeBytes"))
+        assertTrue(listed.values.all { it.getValue("fileId").jsonPrimitive.content.startsWith("file_") && !it.getValue("fileId").jsonPrimitive.content.contains('/') })
+        // Without negotiation the manifest-only entry is excluded from this input-only inventory, not substituted.
+        val inputs = items(pages.page("owner", jobId, runId, revisionId, lib, null)).map { it.getValue("displayName").jsonPrimitive.content }
+        assertEquals(listOf("blob.o", "huge.c", "main.c"), inputs)
+    }
+
     @Test fun `maximum labels stay within the response ceiling and foreign captures cannot be serialized`() {
         val snapshot = makeSnapshot((0 until 200).map { "\"".repeat(240) + it.toString().padStart(5, '0') })
         val pages = WebRevisionDirectoryPages { _, _, _ -> snapshot }

@@ -79,7 +79,8 @@ it('lists recorded manifest entries beside committed inputs with explicit empty-
     const list = await screen.findByRole('list', { name: sourceCopy.title }, { timeout: 10000 });
     const note = within(list).getByRole('link', { name: 'UNRESOLVED.md' }).closest('li')!;
     expect(note.textContent).toContain(sourceCopy.commitmentShort['manifest-digest']);
-    expect(note.textContent).toContain(sourceCopy.sizeNotRecorded);
+    // The short commitment already states the unrecorded size, so it is not repeated as a separate fact.
+    expect(note.textContent.toLowerCase().split(sourceCopy.sizeNotRecorded.toLowerCase())).toHaveLength(2);
     expect(within(list).getByRole('link', { name: 'Makefile' }).closest('li')!.textContent).toContain(sourceCopy.commitmentShort['source-input']);
     expect(screen.getByText(sourceCopy.emptyDirectories)).toBeTruthy();
     expect(screen.getByText(sourceCopy.browseLimitation)).toBeTruthy();

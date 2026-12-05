@@ -242,6 +242,42 @@ dialogs remain outside this timing qualification; constrained-profile filter and
 but not gated. CI
 retains its own raw and summary timing evidence.
 
+`node scripts/check-packaged-web-browser.mjs --mode source-tree` (CI `web-packaged`) seeds one
+persisted 24,999-file `generated-c-make-v1` revision: 4,999 modules × five profile files, plus four
+shared files. It opens that revision's lazy source tree in pinned Chrome against the real JVM
+(#188). Each of three passes expands `src`, `include` and `reports`, then their wide `modules`
+directory, and pages it with "Load more entries" until the 500-row budget stops it. The step
+asserts the fallback link to the directory's own page, then collapses. There are 90 measured actions in all.
+Each action is one real click, timed in the page to local feedback (`aria-expanded` or a disabled
+control) and to settled rows. Each records its long tasks (≥50 ms, PerformanceObserver), its single
+bounded `limit=50` directory read, that response's bytes and its server time to first byte. The step asserts p95 feedback ≤100 ms,
+p95 settled data ≤500 ms, p95 longest task ≤50 ms (the D0 append budget) and ≤500 mounted rows.
+It also asserts post-GC JS heap ≤128 MiB at peak mounted rows. That heap is sampled nine times, with
+each wide branch paged to the row budget and still open. It asserts ≤16 MiB retained growth between the
+collapsed checkpoints after the first and third passes, which are seconds apart rather than five minutes. A red
+data budget states the server's time-to-first-byte p95 and the page's p95 separately. A layout phase then fulfils
+a 12-level synthetic chain for a separate revision ID with contract-shaped pages. At 1280 px,
+320 px and 400% zoom (320×200 CSS px at 4×), it requires no sideways page scroll. The deepest
+toggle, link, file and keyboard focus ring must stay inside the viewport and every clipping
+ancestor, and directory and file links must align. Deep levels must state their depth and show a
+closing rule. Forced colours must keep the chevron visible. These are DOM/CDP readiness timings on the reference
+profile only; they do not measure compositor presentation, other engines or the constrained profile.
+
+Known limitation (#2054): settled data includes the JVM's per-request metadata capture of the
+whole 24,999-file manifest, because directory pages keep no snapshot cache. The p95 ≤500 ms data
+budget is therefore server-bound and is not yet repeatable. The budget is unchanged; #2054's manifest
+cache is the planned fix, and #188's gate lands with it. Local runs on a shared 20-core host on 2026-11-29:
+
+| Run (load average) | Data p95 | Server TTFB p95 | Page p95 | Feedback p95 | Longest task p95 | Heap at 457 rows | Retained growth | Gate |
+|---|---|---|---|---|---|---|---|---|
+| 1 (about 34) | 476 ms | 437 ms | 63 ms | 16 ms | 0 ms | not sampled | 50 KB | passed |
+| 2 (about 45) | 1151 ms | not recorded | not recorded | — | — | not sampled | — | failed: data |
+| 3 (about 40) | 669 ms | 641 ms | 66 ms | 17 ms | 0 ms | 3.71 MB | 47 KB | failed: data |
+| 4 (about 35) | 531 ms | 467 ms | 62 ms | 16 ms | 0 ms | 3.70 MB | 46 KB | failed: data |
+| 5 (about 40) | 532 ms | 483 ms | 63 ms | 16 ms | 0 ms | 3.70 MB | 46 KB | failed: data |
+
+Runs 1–2 predate the heap-at-peak sample. In runs 3–5 every other budget and the layout phase passed.
+
 Heavy browser work is bounded rather than deferred: source previews read at most one
 64 KiB chunk and mount at most 200 rows, and syntax highlighting is an explicit action that runs
 in a dedicated module worker with a one-second deadline and is cancelled whenever the row window,
