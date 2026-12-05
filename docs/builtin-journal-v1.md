@@ -32,12 +32,62 @@ The loop records:
 - Completion-validation intent and its result with candidate change hashes and an explicit lack of
   publication authority, then the terminal stop, usage and cleanup outcome.
 
-Declared secrets are redacted in strings and object keys, including the JSON-escaped spelling used
-inside structured text. Overlapping matches are covered; colliding redacted keys fail closed. A full
+Declared secrets are admitted fail closed. Configuration is refused, before any journal file,
+provider call or tool effect, when a secret has fewer than 8 or more than 4096 characters, is a JSON
+literal (`true`, `false`, `null`), contains only digits, contains or is contained in the
+`[REDACTED]` marker, consists only of the `*` evidence mask, contains or is contained in a redaction
+alias spelling (below), or is not valid Unicode text. It is also refused when any of its matched
+spellings occurs in the fixed serialized syntax of the journal and archive: every schema key as
+`"key":` and with each literal it can carry, every record kind and fixed enum value as `"value"` and
+`"key":"value"`, and fixed literals such as `"version":1` and `"schemaVersion":1`. That corpus is
+generated from `BuiltinTranscriptSchema` (enum values from their enum constants), and a drift test
+requires every schema-owned key and fixed value in real journals and archives to be registered there.
+Fixed syntax spanning several fields is not enumerated; the byte scan below fails it closed at write. These
+shapes would let redaction rewrite evidence vocabulary (versions, booleans, counts) or let the
+marker or mask itself spell a declared secret.
+
+This is a compatibility change for every built-in harness configuration, including one with
+journaling disabled: values such as seven-character tokens or numeric PINs that were previously
+accepted (and empty strings, previously ignored) are now refused. Callers must not declare such a
+value; it cannot be protected by this redaction scheme. The refusal is an `IllegalArgumentException`
+with a sanitized reason that never contains the value. It is raised at harness construction, and
+also by direct `BuiltinJournal.open`, `reopenCheckpoint` and archive capture calls, before and
+separately from the generic "Built-in journal unavailable or invalid" failure.
+
+Journal records are schema-owned and the journal never rewrites them. The harness redacts only the
+fields it designates as content: model text, tool-call IDs, names and arguments, tool results,
+message text and call IDs, tool names and descriptions, workspace root and path names, and context
+entry IDs, media types and descriptions. In designated content, keys and strings are redacted and a
+numeric or boolean literal containing a declared spelling becomes exactly the string `[REDACTED]`.
+Matching covers up to three nested layers of JSON string escaping, and each layer uses both
+serializer spellings the harness produces: kotlinx (lowercase `\u001b`) and the built-in Jackson
+writer used for tool pages and provider bodies (uppercase `\u001B`). Every other field, including
+object keys of the harness schema, tool parameter schemas, enum names, hashes, counts, booleans, the
+record kind and the envelope (`version`, `sequence`, `previous`, `sha256`), keeps its exact value.
+Before any byte is written, the complete signed record is checked against the active policy, and a
+declared spelling anywhere fails the append closed. This also catches redaction output that would
+itself spell a declared secret. Because serialization can create a spelling the record tree never
+contained (a real tab written as `\t`, or characters joined across a record separator), the exact
+UTF-8 bytes of each frame, joined to the end of the previous frame, are scanned as well. Reopening a
+checkpoint digests and scans the exact committed bytes in one streamed pass under its lock, and archive
+export stream-scans the raw committed journal bytes and scans the final archive bytes. Streamed scans
+keep only a carry of the longest spelling minus one character, never the whole prefix. Each also checks every committed record,
+envelope included, and refuses a prefix written under older or weaker rules without rewriting it.
+
+Tool-call IDs and tool names are correlation keys, so redaction never collapses two of them into one
+`[REDACTED]`. An ID or name that redaction would change is persisted as a stable alias,
+`[REDACTED-call-N]` or `[REDACTED-tool-N]`, decided by a match-only test on the original value (full
+redaction is never run on an identifier), numbered by first appearance within the invocation
+(`N` has at most six digits, above any journal's 100,000-record bound) and
+reused for every definition, proposal, policy decision, request, result and checkpoint reference to
+it. An original value can never take an alias form, and each alias must itself pass the policy.
+Aliases do not survive suspension: any redacted checkpoint is refused for continuation. Overlapping matches are covered; colliding redacted keys fail closed. A full
 assembled model response is redacted as one payload, so a secret split across streamed deltas cannot
 leak through separate journal records. An interrupted response leaves a pending request without raw
 partial text. Exceptions, credentials, runtime endpoints and environment maps are never recorded.
-Callers must declare their sensitive inputs; arbitrary encodings of secrets are not classified.
+Callers must declare their sensitive inputs; arbitrary encodings of secrets (deeper escaping, other
+JSON escape choices such as `\/` or `\uXXXX` for printable characters, base64 or other
+transformations) are not classified.
 
 Receipts contain only record count, byte count, head digest, terminal-record completeness and an
 indeterminate-operation flag. Completeness means that a terminal record was persisted; it does not
