@@ -876,7 +876,7 @@ class RecordedRepairValidationCasesTest {
         val rendered = html(f, redaction = policy)
         for (secret in listOf(canary, "/home/someone", hexadecimal("CAN".toByteArray()), hexadecimal("/home/someon".toByteArray())))
             assertFalse(secret in rendered, secret)
-        assertTrue("<p>Original: Preview withheld by the server’s privacy policy (${original.size} observed bytes, ${original.size} recorded prefix bytes, 0 visible bytes). Recorded prefix complete.</p>" in rendered)
+        assertTrue("<p>Original: Preview withheld by the server’s redaction policy (${original.size} observed bytes, ${original.size} recorded prefix bytes, 0 visible bytes). Recorded prefix complete.</p>" in rendered)
         assertTrue("clean rebuilt output" in rendered)
         // Matching streams are withheld on both sides; a policy without the credential still hides the host path.
         val same = publicWebApiData("report", apiReport(stdoutPair(original)), WebRedactionPolicy.BASELINE).jsonObject
@@ -905,7 +905,7 @@ class RecordedRepairValidationCasesTest {
         assertEquals(JsonNull, historical.getValue("validationCases"))
         val rendered = html(fixture, redaction = policy)
         for ((label, bytes) in listOf("Original" to original, "Rebuilt" to rebuilt)) {
-            assertTrue("$label: Preview withheld by the server’s privacy policy (${bytes.size} observed bytes, ${bytes.size} recorded prefix bytes, 0 visible bytes)" in rendered)
+            assertTrue("$label: Preview withheld by the server’s redaction policy (${bytes.size} observed bytes, ${bytes.size} recorded prefix bytes, 0 visible bytes)" in rendered)
         }
     }
     @Test fun `a URL password cut before its at sign is withheld from the report its export and the legacy page`() {
@@ -937,7 +937,7 @@ class RecordedRepairValidationCasesTest {
         assertEquals(JsonNull, Json.parseToJsonElement(undeclared.body).jsonObject.getValue("data").jsonObject.getValue("validationCases"))
         val rendered = html(fixture, redaction = policy)
         for (value in hidden) assertFalse(value in rendered, value)
-        assertTrue("<p>Original: Preview withheld by the server’s privacy policy (${original.size} observed bytes, 128 recorded prefix bytes, 0 visible bytes). Recorded prefix truncated.</p>" in rendered)
+        assertTrue("<p>Original: Preview withheld by the server’s redaction policy (${original.size} observed bytes, 128 recorded prefix bytes, 0 visible bytes). Recorded prefix truncated.</p>" in rendered)
         assertTrue("clean rebuilt output" in rendered)
     }
     @Test fun `the reason added for an original v1 client passes through the listener policy`() {
@@ -1065,7 +1065,7 @@ class RecordedRepairValidationCasesTest {
                             assertEquals(200, response.statusCode(), response.body())
                             for (hidden in listOf(secret, "AAAA", "e6 97 a5")) assertFalse(hidden in response.body(), hidden)
                             if (mode == WebUiMode.LEGACY) {
-                                assertTrue("Original: Preview withheld by the server’s privacy policy" in response.body())
+                                assertTrue("Original: Preview withheld by the server’s redaction policy" in response.body())
                             } else {
                                 val data = Json.parseToJsonElement(response.body()).jsonObject.getValue("data").jsonObject
                                 if (capability == null) {
@@ -1164,9 +1164,9 @@ class RecordedRepairValidationCasesTest {
         // The legacy page takes the same decision from the same policy and shows neither spelling.
         val rendered = html(f, redaction = policy)
         for (value in hidden) assertFalse(value in rendered, value)
-        assertEquals(3, Regex(Regex.escape("Preview withheld by the server’s privacy policy (161 observed bytes, 128 recorded prefix bytes, 0 visible bytes). Recorded prefix truncated.")).findAll(rendered).count())
-        assertTrue("<p>Original: Preview withheld by the server’s privacy policy (161 observed bytes, 128 recorded prefix bytes, 0 visible bytes). Recorded prefix truncated.</p>" in rendered)
-        assertTrue("<p>Rebuilt: Preview withheld by the server’s privacy policy (161 observed bytes, 128 recorded prefix bytes, 0 visible bytes). Recorded prefix truncated.</p>" in rendered)
+        assertEquals(3, Regex(Regex.escape("Preview withheld by the server’s redaction policy (161 observed bytes, 128 recorded prefix bytes, 0 visible bytes). Recorded prefix truncated.")).findAll(rendered).count())
+        assertTrue("<p>Original: Preview withheld by the server’s redaction policy (161 observed bytes, 128 recorded prefix bytes, 0 visible bytes). Recorded prefix truncated.</p>" in rendered)
+        assertTrue("<p>Rebuilt: Preview withheld by the server’s redaction policy (161 observed bytes, 128 recorded prefix bytes, 0 visible bytes). Recorded prefix truncated.</p>" in rendered)
         assertTrue("clean rebuilt output" in rendered); assertTrue("Different" in rendered)
         // Without the configured credential nothing here is redactable: the same receipt is shown in full.
         assertTrue("41 41 41 41 e6 97 a5 e6" in html(f))

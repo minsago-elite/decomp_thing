@@ -34,7 +34,7 @@ private fun selectedValidationBinding(page: RepairRecordedHistoryPage): RepairRe
     else page.evidenceAttempts.single().validationObservation
 
 /** Shown wherever a recorded output prefix is withheld instead of its bytes. */
-internal const val RECORDED_VALIDATION_PREVIEW_WITHHELD = "Preview withheld by the server’s privacy policy"
+internal const val RECORDED_VALIDATION_PREVIEW_WITHHELD = "Preview withheld by the server’s redaction policy"
 
 internal const val VALIDATION_PREVIEWS_HEADER = "X-Decomp-Validation-Previews"
 

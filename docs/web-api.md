@@ -2749,9 +2749,8 @@ A withheld preview keeps `totalBytes`, `prefixBytes` and `truncated` and carries
 withheld. Byte counts, comparison flags, the case outcome, the summary and the complete-corpus comparison index are
 unchanged: they describe the retained full-byte observation, which the policy does not alter. Streams recorded as
 equal hold equal bytes, so both of their previews are withheld or neither is; consumers reject a report where they
-differ, and they do not check a withheld prefix against the comparison flag. In place of both spellings the SPA
-shows "Preview withheld by the server’s redaction policy." and the legacy job page shows "Preview withheld by the
-server’s privacy policy".
+differ, and they do not check a withheld prefix against the comparison flag. The SPA and the legacy job page show
+"Preview withheld by the server’s redaction policy" in place of both spellings.
 
 Redaction is unconditional. How a withheld prefix is represented is negotiated, because a v1 client released before
 withheld previews cannot read one: its decoder drops the unknown `withheld` property and then rejects the whole
