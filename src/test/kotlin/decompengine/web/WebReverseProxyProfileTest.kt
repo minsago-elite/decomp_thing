@@ -463,14 +463,21 @@ class WebReverseProxyProfileTest {
             val upstreamIn = BufferedInputStream(upstream.getInputStream())
             val responseHead = head(upstreamIn) ?: return
             val streaming = !alwaysBuffer && responseHead.decodeToString().split("\r\n").any { it.equals("X-Accel-Buffering: no", true) }
+            // Each relay handles exactly one exchange. Declare that on the downstream
+            // connection independently of the upstream's response headers, so the
+            // client never pools a socket that this fixture is about to close.
+            val downstreamHead = responseHead.decodeToString().split("\r\n").filter { line ->
+                line.isNotEmpty() && !line.substringBefore(':').equals("Connection", true) &&
+                    !line.substringBefore(':').equals("Keep-Alive", true)
+            }.joinToString("\r\n", postfix = "\r\nConnection: close\r\n\r\n").toByteArray()
             val out = client.getOutputStream()
             if (streaming) {
-                out.write(responseHead); out.flush()
+                out.write(downstreamHead); out.flush()
                 val buffer = ByteArray(8192)
                 while (true) { val count = upstreamIn.read(buffer); if (count < 0) break; out.write(buffer, 0, count); out.flush() }
             } else {
                 val rest = upstreamIn.readBytes()
-                out.write(responseHead); out.write(rest); out.flush()
+                out.write(downstreamHead); out.write(rest); out.flush()
             }
         }
 
@@ -578,6 +585,7 @@ class WebReverseProxyProfileTest {
             val download = call(href, "application/octet-stream")
             assertEquals(200, download.statusCode()); assertEquals(run.artifact, download.body())
             assertTrue(download.headers().firstValue("Content-Disposition").orElseThrow().startsWith("attachment"))
+            assertEquals("close", download.headers().firstValue("Connection").orElseThrow())
 
             // Uploads stream through with session, exact public Origin and CSRF; the server keeps its own byte ceiling.
             val boundary = "proxy_upload_fixture"
