@@ -98,8 +98,8 @@ it('labels omitted older-server harness facts as not reported without inferring 
   expect(transport.post).not.toHaveBeenCalled();
 });
 
-it('does not send unsupported scope fields to an older v1 server', async () => {
-  transport.post.mockResolvedValue(run({ harnessCapabilityId: 'evidence-only' }));
+it('does not send unsupported scope fields to a pre-scope v1 server', async () => {
+  transport.post.mockImplementation(recorded());
   mount({ capabilities: fixture<Bootstrap>('legacy-bootstrap-before-configuration').capabilities });
   fireEvent.click(screen.getByLabelText('Reconstruction: evidence only'));
   expect(screen.queryByLabelText('Maximum context characters per module')).toBeNull();
@@ -399,8 +399,8 @@ it('explains an unavailable configured agent without enabling another harness in
 });
 
 it('shows the whole-plan reconstruction scope and submits only a server-bounded context budget', async () => {
-  transport.post.mockResolvedValue(run({ runId: 'run_scoped', harnessCapabilityId: 'agent-acp' }));
-  mount({ capabilities: harnessBootstrap.capabilities });
+  transport.post.mockImplementation(recorded({ runId: 'run_scoped', configuration: fixture<Run>('run-configured-agent').configuration ?? null }));
+  const { onStarted } = mount({ capabilities: harnessBootstrap.capabilities });
   fireEvent.click(screen.getByLabelText('Reconstruction: configured agent'));
   const settings = screen.getByRole('group', { name: 'Settings' });
   expect(settings.textContent).toContain('Reconstruction profile: generated-c-make-v1');
@@ -420,10 +420,21 @@ it('shows the whole-plan reconstruction scope and submits only a server-bounded 
   fireEvent.click(start(/Start Reconstruction/));
   await waitFor(() => expect(transport.post).toHaveBeenCalledOnce());
   expect(transport.post.mock.calls[0]?.[3]).toMatchObject({ harnessCapabilityId: 'agent-acp', scope: { maxContextCharacters: '60000' } });
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
   // Evidence-only reconstruction plans the same way but has no agent context to narrow.
   fireEvent.click(screen.getByLabelText('Reconstruction: evidence only'));
   expect(screen.queryByLabelText('Per-module agent context (characters)')).toBeNull();
   expect(screen.getByText('Evidence-only reconstruction uses no agent context budget.')).toBeTruthy();
+});
+
+it('does not open an attempt when the server did not record the requested context budget', async () => {
+  transport.post.mockImplementation(recorded({ configuration: null }));
+  const { onStarted } = mount({ capabilities: harnessBootstrap.capabilities });
+  fireEvent.click(screen.getByLabelText('Reconstruction: configured agent'));
+  fireEvent.input(screen.getByLabelText('Per-module agent context (characters)'), { target: { value: '60000' } });
+  fireEvent.click(start(/Start Reconstruction/));
+  expect(await screen.findByText(/did not confirm/)).toBeTruthy();
+  expect(onStarted).not.toHaveBeenCalled();
 });
 
 it('treats an older producer that omits launch facts like one that reports none', () => {

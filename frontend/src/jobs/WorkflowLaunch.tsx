@@ -88,7 +88,8 @@ function sameSelection(recorded: Run['launchSelection'], submitted: WorkflowStar
 function recordsRequest(run: Run, jobId: string, body: WorkflowStart): boolean {
   return run.jobId === jobId && run.workflow === body.workflow && sameSelection(run.launchSelection, body.launchSelection)
     && run.inputRevisionId === body.inputRevisionId && run.harnessCapabilityId === body.harnessCapabilityId
-    && limitKeys.every(key => run.limits[key] === body.limits[key]);
+    && limitKeys.every(key => run.limits[key] === body.limits[key])
+    && (body.scope == null || run.configuration?.reconstruction?.maxContextCharacters === body.scope.maxContextCharacters);
 }
 
 interface Revision { id: string; label: string }
