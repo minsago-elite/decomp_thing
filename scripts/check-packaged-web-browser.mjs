@@ -669,6 +669,7 @@ async function prepareArchive(archivePath) {
   // Budgeted fixtures run under a fixed heap ceiling so server memory is a property of the application,
   // not of the host's default JVM ergonomics (which size the heap from physical memory).
   if (budgetFixture) environment.JAVA_OPTS = BUDGET_HEAP;
+  if (values.mode === 'scale') report.scaleJvmOptions = environment.JAVA_OPTS;
   for (const name of ['node', 'npm']) assert.notEqual(spawnSync('/bin/sh', ['-c', `command -v ${name}`], { env: environment }).status, 0);
   const data = join(working, 'untouched jobs');
   return { ...setup, archivePath, archiveSha256, work, before, working, environment, data, fixture };
