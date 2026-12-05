@@ -394,7 +394,9 @@ expired one, `readinessObserved` is false: build qualification gates (exploratio
 helpers, module compilation, repair validator) are still judged and reported,
 while runtime prerequisites are neither refused nor claimed current. Options that
 need them report `checkedAtStart`, and the start refreshes readiness and refuses
-or admits them itself. It is not a
+or admits them itself. A current failed or timed-out observation instead reports
+`readinessObserved: true` and `PREREQUISITES_UNKNOWN` for options whose prerequisites
+cannot be established, matching admission. It is not a
 reservation, and job version, key, limits, launch selection and the chosen
 revision are still checked by the command. It has no ETag: its reasons also
 change with other jobs' work, uploads and readiness, which the job version does

@@ -240,12 +240,27 @@ class WebWorkflowStartControlsTest {
                 assertEquals(2, probes.get())
                 // That fresh observation now yields a definite reason.
                 assertEquals("HARNESS_NOT_CONFIGURED", reason()); assertFalse(available()); assertEquals(2, probes.get())
+                // A cached failed or timed-out probe has no prerequisite snapshot, but is still observed.
+                // Both the read and the start must refuse while that observation is current, without another probe.
+                for ((index, failureCode) in listOf("PROBE_FAILED", "PROBE_TIMEOUT").withIndex()) {
+                    environment.set(WebHarnessReadiness("unavailable", failureCode, "Readiness could not be determined."))
+                    expire(); projector.current()
+                    assertEquals(3 + index, probes.get())
+                    assertEquals("true", read().getValue("readinessObserved").toString())
+                    assertEquals("PREREQUISITES_UNKNOWN", reason()); assertFalse(available()); assertFalse(checkedAtStart())
+                    assertEquals("true", option().getValue("prerequisite").jsonObject.getValue("unknown").toString())
+                    val failedStart = http.start(job.id, version(), "probe_unknown_refused_$index")
+                    assertEquals(503, failedStart.statusCode(), failedStart.body())
+                    assertTrue(failedStart.body().contains("CAPABILITY_UNAVAILABLE"))
+                    assertEquals(3 + index, probes.get())
+                }
                 // Restored and expired: never a stale "missing"; the start refreshes and admits.
                 environment.set(supported); expire()
-                assertTrue(available()); assertTrue(checkedAtStart()); assertNull(reason()); assertEquals(2, probes.get())
+                assertEquals("false", read().getValue("readinessObserved").toString())
+                assertTrue(available()); assertTrue(checkedAtStart()); assertNull(reason()); assertEquals(4, probes.get())
                 val admitted = http.start(job.id, version(), "probe_refresh_admitted")
                 assertEquals(202, admitted.statusCode(), admitted.body())
-                assertEquals(3, probes.get())
+                assertEquals(5, probes.get())
             }
         }
     }

@@ -226,6 +226,13 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
     const from = departingFocus();
     settledFrom.current = from && section.current?.contains(from) ? { from, fallback } : null;
   };
+  // A failed or stale reread removes the previous revision list, but does not end the choice.
+  // Capture focus before committing that removal; the settings' input heading survives it.
+  const focused = section.current?.ownerDocument.activeElement;
+  if (selected && listingOption === null && (startControls?.state === 'failed' || startControls?.state === 'stale')
+    && focused?.id === 'launch-input' && section.current?.contains(focused) && !settledFrom.current) {
+    settledFrom.current = { from: focused, fallback: 'input' };
+  }
   useLayoutEffect(() => {
     const settled = settledFrom.current;
     if (!settled) return;

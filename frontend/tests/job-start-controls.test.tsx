@@ -696,6 +696,26 @@ it('moves focus from the revision selector to the heading when a re-read refuses
   expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Start a workflow' }));
 });
 
+it.each<[string, StartControlsView]>([
+  ['failed', { state: 'failed', failureCode: null, retry: vi.fn() }],
+  ['stale', { state: 'stale', retry: vi.fn() }],
+])('moves focus to the input heading when a %s reread removes the revision selector', async (_state, result) => {
+  transport.get.mockImplementation(kind => kind === 'runs'
+    ? Promise.resolve({ data: candidateRuns('revision_candidate_2') }) : Promise.reject(new ApiClientError('timeout')));
+  const { update } = launchForm(ready(available), { ...job, acceptedRevisionId: 'revision_accepted_1' });
+  fireEvent.click(radio('Repair: configured agent'));
+  const select = await screen.findByLabelText<HTMLSelectElement>('Input revision');
+  select.focus();
+  update(ready(available, true));
+  expect(document.activeElement).toBe(select);
+  update(result);
+  expect(screen.queryByLabelText('Input revision')).toBeNull();
+  expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Input revision' }));
+  expect(startButton()).toHaveProperty('disabled', true);
+  submitForm();
+  expect(transport.post).not.toHaveBeenCalled();
+});
+
 it('lands on the refusal notice when the browser blurred the focused limit while the start was pending', async () => {
   let refuse!: (failure: unknown) => void;
   transport.post.mockImplementation(() => new Promise((_, reject) => { refuse = reject; }));

@@ -461,7 +461,8 @@ internal class WebApiController(
                     // one (absent or expired), runtime prerequisites are reported checked at start and the start
                     // refreshes readiness. No ETag: the reasons also change with other jobs' work and readiness.
                     val passive = harnessReadiness.cachedObservation()?.withAgentInspection(agentPreflight.snapshot())
-                    val controls = jobs.workflowStartControls(resource.split('/')[1], passive?.prerequisites)
+                    val controls = jobs.workflowStartControls(resource.split('/')[1], passive?.prerequisites,
+                        readinessObserved = passive != null)
                     sendWebApiResponse(exchange, 200, "workflowStartControls", controls.toJson())
                 }
                 resource.matches(Regex("jobs/[^/]+/runs")) && exchange.requestMethod == "POST" -> {
