@@ -908,6 +908,38 @@ class RecordedRepairValidationCasesTest {
             assertTrue("$label: Preview withheld by the server’s privacy policy (${bytes.size} observed bytes, ${bytes.size} recorded prefix bytes, 0 visible bytes)" in rendered)
         }
     }
+    @Test fun `a URL password cut before its at sign is withheld from the report its export and the legacy page`() {
+        // No credential is configured: only the URL syntax could protect it, and "@" is byte 129.
+        val policy = WebRedactionPolicy.create(emptyMap(), emptyList(), emptyList())
+        val password = "p4ssw0rd-cut"
+        val prefix = ("A".repeat(102) + " https://user:$password").toByteArray()
+        val original = prefix + "@host.test/\n".toByteArray()
+        assertEquals(128, prefix.size); assertEquals('@'.code.toByte(), original[128])
+        val fixture = stdoutPair(original, "clean rebuilt output\n".toByteArray())
+        val recorded = requireNotNull(page(fixture).cases.first().originalStdoutPreview)
+        assertTrue(recorded.truncated); assertTrue(recorded.text.orEmpty().endsWith(password))
+        val hidden = listOf(password, password.toByteArray().joinToString(" ") { "%02x".format(it) })
+        assertTrue(hidden.last() in recorded.hex)
+        val report = apiReport(fixture)
+        // The served document is the only source of the client's JSON export.
+        val served = serveValidationReport(policy, report, previews = listOf("withheld"))
+        assertEquals(200, served.status); for (value in hidden) assertFalse(value in served.body, value)
+        val data = Json.parseToJsonElement(served.body).jsonObject.getValue("data").jsonObject
+        assertEquals(publicRecordedValidationReport(report, policy, withheldAccepted = true), data)
+        val row = data.getValue("validationCases").jsonObject.getValue("items").jsonArray.first().jsonObject
+        assertEquals(buildJsonObject {
+            put("totalBytes", original.size.toString()); put("prefixBytes", 128); put("hex", ""); put("text", JsonNull)
+            put("textBytes", JsonNull); put("truncated", true); put("withheld", true)
+        }, row.getValue("originalStdoutPreview"))
+        assertFalse("withheld" in row.getValue("rebuiltStdoutPreview").jsonObject)
+        val undeclared = serveValidationReport(policy, report)
+        for (value in hidden) assertFalse(value in undeclared.body, value)
+        assertEquals(JsonNull, Json.parseToJsonElement(undeclared.body).jsonObject.getValue("data").jsonObject.getValue("validationCases"))
+        val rendered = html(fixture, redaction = policy)
+        for (value in hidden) assertFalse(value in rendered, value)
+        assertTrue("<p>Original: Preview withheld by the server’s privacy policy (${original.size} observed bytes, 128 recorded prefix bytes, 0 visible bytes). Recorded prefix truncated.</p>" in rendered)
+        assertTrue("clean rebuilt output" in rendered)
+    }
 
     /** One request to the versioned route's own response function, with the listener policy installed. */
     private class ServedReport(val status: Int, val body: String)

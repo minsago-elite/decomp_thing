@@ -2739,7 +2739,9 @@ resolved real path. A complete configured root matches even when its encoding is
 Even a literal embedded in binary data or another word withholds the whole preview.
 When the stream is truncated, a suffix of four or more bytes matching the beginning of one of those sequences
 also withholds it, including cuts inside a character. A one- to three-byte overlap alone leaves the preview
-visible. The byte matcher compares literal encodings directly, without Unicode normalization, alternative
+visible. A truncated prefix is also withheld when one of those readings ends inside possible URL user
+information: a scheme and `://` followed only by characters that a later `@` could turn into a user name or
+password, with no `/`, whitespace, `"`, `<`, `>` or `@` before the cut. The byte matcher compares literal encodings directly, without Unicode normalization, alternative
 separator expansion or decoding of transformed output such as compressed data.
 
 A withheld preview keeps `totalBytes`, `prefixBytes` and `truncated` and carries `withheld: true`, `hex: ""`,

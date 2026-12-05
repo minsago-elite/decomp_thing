@@ -94,7 +94,8 @@ internal class WebRedactionPolicy private constructor(
      * the hexadecimal bytes and must equal [preview] exactly, which fixes the separators, the byte count
      * against the observed total, the escaped text and its consumed byte count. Anything else is withheld.
      * A canonical prefix is then withheld when its bytes, or either spelling as written, carry a redactable
-     * value, or when it is truncated and stops inside a supported encoding of a configured literal or root.
+     * value, or when it is truncated and stops inside a supported encoding of a configured literal or root,
+     * or inside URL user information whose terminating "@" lies beyond the cut.
      */
     fun withholdsBytePreview(preview: RecordedRepairValidationPreview): Boolean {
         val hex = preview.hex
@@ -104,15 +105,18 @@ internal class WebRedactionPolicy private constructor(
             canonicalRecordedValidationPreview(bytes, preview.totalBytes) != preview) return true
         if (leaks(hex) || (preview.text != null && leaks(preview.text))) return true
         if (bytes.isEmpty()) return false
+        // A cut can hide the "@" that makes "scheme://user:password" a credential; nothing after the
+        // scheme is then known to be a host, so a truncated reading that ends there is treated as one.
+        fun leaksOrCuts(reading: String) = leaks(reading) || (preview.truncated && CUT_URL_USER_INFO.containsMatchIn(reading))
         // The single-byte reading preserves ASCII syntax around malformed UTF-8.
-        if (leaks(String(bytes, Charsets.ISO_8859_1)) || leaks(String(bytes, Charsets.UTF_8))) return true
+        if (leaksOrCuts(String(bytes, Charsets.ISO_8859_1)) || leaksOrCuts(String(bytes, Charsets.UTF_8))) return true
         // UTF-16 credential syntax and path separators contain a zero byte. A binary prefix can
         // place the first code unit at either alignment. Read only complete units from each.
         if (0.toByte() in bytes) {
             for (offset in 0..1) {
                 val length = (bytes.size - offset) / 2 * 2
-                if (leaks(String(bytes, offset, length, Charsets.UTF_16LE)) ||
-                    leaks(String(bytes, offset, length, Charsets.UTF_16BE))) return true
+                if (leaksOrCuts(String(bytes, offset, length, Charsets.UTF_16LE)) ||
+                    leaksOrCuts(String(bytes, offset, length, Charsets.UTF_16BE))) return true
             }
         }
         // Match configured bytes at any offset, even in mixed binary output or halfway through a code unit.
@@ -445,7 +449,10 @@ internal class WebRedactionPolicy private constructor(
         private const val CREDENTIAL_KEYS = "api[_-]?key|access[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|" +
             "auth[_-]?token|client[_-]?secret|password|passwd|passphrase|secret|token|(?:proxy-)?authorization"
         private val DOCUMENT_CREDENTIAL_KEY = Regex("(?i)(?:$CREDENTIAL_KEYS|cookie|set-cookie)")
-        private val URL_USER_INFO = Regex("(?i)\\b([a-z][a-z0-9+.-]{1,31}://)[^/\\s:@\"<>]*+(?::[^/\\s@\"<>]*+)?@")
+        private const val URL_SCHEME = "(?i)\\b([a-z][a-z0-9+.-]{1,31}://)"
+        private val URL_USER_INFO = Regex("$URL_SCHEME[^/\\s:@\"<>]*+(?::[^/\\s@\"<>]*+)?@")
+        /** The same field running to the end of a truncated prefix, before any "@" or "/" could end it. */
+        private val CUT_URL_USER_INFO = Regex("$URL_SCHEME[^/\\s@\"<>]*+\\z")
         private val CREDENTIAL_PATTERNS = listOf(
             // Recorded HTTP cookie headers may carry session secrets unknown to the listener's environment.
             // Keep the header name but withhold the entire value (including cookie attributes).

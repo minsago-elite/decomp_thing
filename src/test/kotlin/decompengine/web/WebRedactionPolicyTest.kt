@@ -345,6 +345,27 @@ class WebRedactionPolicyTest {
         }
     }
 
+    @Test fun `a truncated preview that ends inside URL user information is withheld`() {
+        val active = WebRedactionPolicy.create(emptyMap(), emptyList(), emptyList())
+        for (encoding in listOf(Charsets.UTF_8, Charsets.UTF_16LE, Charsets.UTF_16BE)) {
+            fun prefix(ending: String) = ending.toByteArray(encoding).let { tail -> ByteArray(128 - tail.size) { 32 } + tail }
+            // The "@" that makes these a credential is byte 129 or later, outside the recorded prefix.
+            for (ending in listOf(" https://user:p4ssw0rd-cut", " postgres://p4ssw0rd-cut", " https://user:")) {
+                val cut = bytePreview(prefix(ending), total = 140)
+                assertWithheld(cut, active.json(cut), active)
+            }
+            // A path or the end of the whole output shows that no user information is cut.
+            for (clean in listOf(bytePreview(prefix(" https://example.test/pa"), total = 140), bytePreview(prefix(" https://example.test")))) {
+                assertSame(clean, active.json(clean))
+            }
+        }
+        // So does whitespace. (UTF-16BE is excluded: its other alignment reads the same bytes without the last unit.)
+        for (encoding in listOf(Charsets.UTF_8, Charsets.UTF_16LE)) {
+            val spaced = " https://example.test ".toByteArray(encoding).let { tail -> bytePreview(ByteArray(128 - tail.size) { 32 } + tail, total = 140) }
+            assertSame(spaced, active.json(spaced))
+        }
+    }
+
     @Test fun `configured roots and credentials are withheld across byte encodings and cut positions`() {
         val root = Path.of("/設備", "unused", "..", "store")
         val credential = "仮想🔑example-value"
