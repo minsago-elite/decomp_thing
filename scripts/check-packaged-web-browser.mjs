@@ -528,6 +528,11 @@ async function prepareArchive(archivePath) {
   // Gradle uses xargs with its default external echo command while parsing JVM options.
   await fs.symlink('/usr/bin/echo', join(bins, 'echo'));
   const environment = { PATH: bins, JAVA_HOME: javaHome, LANG: 'C.UTF-8' };
+  if (values.mode === 'scale') {
+    // Use the same heap ceiling for each dashboard JVM on both measurement profiles.
+    environment.JAVA_OPTS = '-Xmx512m';
+    report.scaleJvmOptions = environment.JAVA_OPTS;
+  }
   for (const name of ['node', 'npm']) assert.notEqual(spawnSync('/bin/sh', ['-c', `command -v ${name}`], { env: environment }).status, 0);
   const data = join(working, 'untouched jobs');
   return { ...setup, archivePath, archiveSha256, work, before, working, environment, data };
@@ -655,6 +660,12 @@ try {
   const sourcesFixture = values.mode === 'sources' ? await seedSources(data) : null;
   const restartFixture = values.mode === 'restart' ? await seedHistory(data) : null;
   const scaleFixture = values.mode === 'scale' ? await seedScale(data) : null;
+  if (scaleFixture) {
+    // The persisted-library fixture must predate the server's two-second storage freshness check.
+    // Finish fixture preparation before launching any JVM or starting the cold-load measurements.
+    report.scaleFixtureSettleMs = 2_500;
+    await delay(report.scaleFixtureSettleMs);
+  }
   const gitScaleFixture = values.mode === 'git-scale' ? await seedGitScale({ repo, root }) : null;
   const structureFixture = values.mode === 'structure' ? await seedStructure(data) : null;
   const liveFixture = values.mode === 'live' ? await seedLive(data) : null;
