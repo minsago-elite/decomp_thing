@@ -140,6 +140,7 @@ class BuiltinAgentHarness(
         var modelCalls = 0
         var toolCalls = 0
         var reconciledUsage = ModelUsage.ZERO
+        var hasModelUsage = false
         val inputTokens get() = reconciledUsage.inputTokens
         val outputTokens get() = reconciledUsage.outputTokens
         var outputBytes = 0L
@@ -258,6 +259,15 @@ class BuiltinAgentHarness(
                 BuiltinStop.EXHAUSTED -> AgentStopReason.LIMIT_EXHAUSTED
                 else -> null
             }
+            // Known subtotals describe accounted attempts, not an unobserved failed request.
+            // A refused resume must not charge the historical invocation again.
+            val usage = if (!resumeAdmitted) null else {
+                val known = reconciledUsage.takeIf { hasModelUsage || modelCalls == 0 }
+                AgentUsage(known?.inputTokens, known?.outputTokens, toolCalls = toolCalls,
+                    wallClock = Duration.ofNanos(priorWallClockNanos + maxOf(0, System.nanoTime() - started)),
+                    reportedInputTokens = known?.reportedInputTokens, reportedOutputTokens = known?.reportedOutputTokens,
+                    estimatedInputTokens = known?.estimatedInputTokens, estimatedOutputTokens = known?.estimatedOutputTokens)
+            }
             val outcome = if (ordinary == null) AgentExecutionOutcome.Failed(AgentFailure(
                 failureKind ?: if (stop == BuiltinStop.INVALID_ACTION) AgentFailureKind.PROTOCOL else AgentFailureKind.INTERNAL,
                 "Built-in execution ${stop.name.lowercase()}",
@@ -266,12 +276,9 @@ class BuiltinAgentHarness(
                 ordinary, "Built-in execution ${stop.name.lowercase()}; workflow publication requires independent acceptance",
                 changes = changes, session = checkpoint.takeIf { stop == BuiltinStop.SUSPENDED }?.let {
                     AgentSessionReference(implementationIdentifier(), it.headSha256, "${it.records}:${it.headSha256}")
-                }, usage = AgentUsage(inputTokens, outputTokens, toolCalls = toolCalls,
-                    wallClock = Duration.ofNanos(priorWallClockNanos + maxOf(0, System.nanoTime() - started)),
-                    reportedInputTokens = reconciledUsage.reportedInputTokens, reportedOutputTokens = reconciledUsage.reportedOutputTokens,
-                    estimatedInputTokens = reconciledUsage.estimatedInputTokens, estimatedOutputTokens = reconciledUsage.estimatedOutputTokens),
+                }, usage = usage,
             ))
-            return AgentExecutionReceipt(binding, outcome, evidence)
+            return AgentExecutionReceipt(binding, outcome, evidence, failedUsage = usage.takeIf { ordinary == null })
         }
 
         private fun verifyCheckpointIdentity() {
@@ -639,6 +646,7 @@ class BuiltinAgentHarness(
             check(restoredSourceSha256!!.matches(Regex("[a-f0-9]{64}")))
             restoredAuthoritySha256 = value.getValue("toolAuthoritySha256").jsonPrimitive.contentOrNull
             check(restoredAuthoritySha256 == null || restoredAuthoritySha256!!.matches(Regex("[a-f0-9]{64}")))
+            hasModelUsage = modelCalls > 0
         }
 
         /**
@@ -696,6 +704,7 @@ class BuiltinAgentHarness(
         fun chargeUsage(usage: ModelUsage) {
             reconciledUsage = try { reconciledUsage + usage }
                 catch (_: ArithmeticException) { throw BuiltinAbort(BuiltinStop.EXHAUSTED) }
+            hasModelUsage = true
         }
 
         fun usage() = buildJsonObject {

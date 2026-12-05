@@ -1,7 +1,6 @@
 package decompengine.web
 
 import decompengine.agent.AgentExecutionEvent
-import decompengine.agent.AgentExecutionOutcome
 import decompengine.agent.AgentExecutionReceipt
 import decompengine.agent.AgentExecutionRequest
 import decompengine.agent.AgentTaskProgress
@@ -66,7 +65,7 @@ internal class WorkflowExecutionMeter(
 
         fun receipt(receipt: AgentExecutionReceipt) {
             activity()
-            val usage = (receipt.outcome as? AgentExecutionOutcome.Returned)?.result?.usage ?: return
+            val usage = receipt.usage ?: return
             synchronized(this) { usage.toolCalls?.toLong()?.let { reported -> if (reported > counted) count(reported - counted) } }
             fun add(target: AtomicLong, value: Long?) {
                 if (value == null) return

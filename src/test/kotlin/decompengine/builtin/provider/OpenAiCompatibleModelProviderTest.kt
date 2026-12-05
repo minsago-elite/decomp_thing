@@ -2,7 +2,14 @@ package decompengine.builtin.provider
 
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
-import decompengine.agent.AgentCancellationSource
+import decompengine.agent.*
+import decompengine.builtin.*
+import decompengine.jobs.AgentProgressJournal
+import decompengine.web.MeteredWorkflowProgress
+import decompengine.web.WorkflowExecutionMeter
+import org.junit.jupiter.api.io.TempDir
+import java.nio.file.Files
+import java.nio.file.Path
 import kotlinx.serialization.json.*
 import java.net.InetSocketAddress
 import java.time.Duration
@@ -262,13 +269,109 @@ class OpenAiCompatibleModelProviderTest {
         }
     }
 
-    @Test fun `missing DONE after valid finish and final usage retains reported accounting`() = server({ exchange, _ ->
-        exchange.sse(events(text("partial"), chunk(finish = "stop"), usage(41, 7)))
-    }) { provider, count ->
-        val failure = assertFailsWith<ModelProviderException> { provider.generate(request()) {} }
-        assertEquals(ModelFailureKind.MALFORMED_RESPONSE, failure.kind)
-        assertEquals(ModelUsage(41, 7, false), failure.usage)
-        assertEquals(1, count.get())
+    @Test fun `missing DONE after valid finish and final usage retains reported accounting`() {
+        val finishChunk = Json.parseToJsonElement(chunk(finish = "stop")).jsonObject
+        val usageChunk = Json.parseToJsonElement(usage(41, 7)).jsonObject
+        val sameChunk = JsonObject(finishChunk + ("usage" to usageChunk.getValue("usage"))).toString()
+        for (tail in listOf(listOf(chunk(finish = "stop"), usage(41, 7)), listOf(sameChunk))) {
+            server({ exchange, _ ->
+                exchange.sse(events(*(listOf(text("partial")) + tail).toTypedArray()))
+            }) { provider, count ->
+                val failure = assertFailsWith<ModelProviderException> { provider.generate(request()) {} }
+                assertEquals(ModelFailureKind.MALFORMED_RESPONSE, failure.kind)
+                assertEquals(ModelUsage(41, 7, false), failure.usage)
+                assertEquals(1, count.get())
+            }
+        }
+    }
+
+    @Test fun `usage before further output and finish is not final with or without DONE`() {
+        val inputBytes = AtomicInteger()
+        val before = "partial"
+        val after = " more 안녕"
+        for (done in listOf(false, true)) {
+            val chunks = listOf(text(before), usage(41, 7), text(after), chunk(finish = "stop")) +
+                if (done) listOf("[DONE]") else emptyList()
+            server({ exchange, _ ->
+                inputBytes.set(exchange.requestBody.readAllBytes().size)
+                exchange.sse(events(*chunks.toTypedArray()))
+            }) { provider, count ->
+                val charged = if (done) provider.generate(request()) {}.usage else {
+                    val failure = assertFailsWith<ModelProviderException> { provider.generate(request()) {} }
+                    assertEquals(ModelFailureKind.MALFORMED_RESPONSE, failure.kind)
+                    assertNotNull(failure.usage)
+                }
+                assertEquals(ModelUsage(inputBytes.get().toLong(), (before + after).toByteArray(Charsets.UTF_8).size.toLong(), true), charged)
+                assertEquals(1, count.get())
+            }
+        }
+    }
+
+    @Test fun `EOF reported usage reaches failed receipt workflow meter and progress journal`(@TempDir root: Path) {
+        val workspace = Files.createDirectory(root.resolve("workspace"))
+        val reports = Files.createDirectory(root.resolve("reports"))
+        val request = AgentExecutionRequest("measure a failed fixture", listOf(AgentWorkspaceRoot("project", workspace)),
+            accessPolicy = AgentAccessPolicy(emptyList()))
+        val meter = WorkflowExecutionMeter(reports, toolCallsMetered = true)
+        server({ exchange, _ ->
+            exchange.sse(events(text("partial"), chunk(finish = "stop"), usage(41, 7)))
+        }) { provider, count ->
+            AgentProgressJournal(reports, "repair").use { journal ->
+                val progress = MeteredWorkflowProgress(journal, meter)
+                val task = progress.beginTask("truncated", request)
+                val harness = BuiltinAgentHarness(provider, { _, _ -> object : BuiltinToolSession {
+                    override val definitions = emptyList<ModelToolDefinition>()
+                    override fun authorize(call: ModelToolCall, control: BuiltinExecutionControl) = false
+                    override fun execute(call: ModelToolCall, control: BuiltinExecutionControl): BuiltinToolResult = error("unexpected tool call")
+                    override fun changes(control: BuiltinExecutionControl) = emptyList<AgentFileChange>()
+                    override fun close() {}
+                } })
+                val receipt = harness.executeReceipt(request, task::event)
+                assertEquals(AgentFailureKind.PROTOCOL, assertIs<AgentExecutionOutcome.Failed>(receipt.outcome).failure.kind)
+                assertEquals(BuiltinStop.PROVIDER_FAILED, assertIs<BuiltinLoopEvidence>(receipt.providerEvidence).stop)
+                val charged = assertNotNull(receipt.usage)
+                assertEquals(41L, charged.inputTokens)
+                assertEquals(7L, charged.outputTokens)
+                assertEquals(41L, charged.reportedInputTokens)
+                assertEquals(7L, charged.reportedOutputTokens)
+                assertEquals(0L, charged.estimatedInputTokens)
+                assertEquals(0L, charged.estimatedOutputTokens)
+                task.complete(receipt)
+                val failure = AgentExecutionOutcome.Failed(AgentFailure(AgentFailureKind.PROTOCOL, "fixture failure"))
+                progress.beginTask("estimated", request).complete(AgentExecutionReceipt(receipt.requestBinding, failure,
+                    failedUsage = AgentUsage(3, 2, reportedInputTokens = 0, reportedOutputTokens = 0,
+                        estimatedInputTokens = 3, estimatedOutputTokens = 2)))
+                progress.beginTask("unknown-provenance", request).complete(AgentExecutionReceipt(
+                    receipt.requestBinding, failure, failedUsage = AgentUsage(2, 1)))
+                progress.beginTask("unknown-usage", request).complete(AgentExecutionReceipt(receipt.requestBinding, failure))
+            }
+            assertEquals(1, count.get())
+        }
+        val measured = meter.usage(100)
+        assertEquals(46uL, measured.inputTokens)
+        assertEquals(10uL, measured.outputTokens)
+        assertEquals(41uL, measured.reportedInputTokens)
+        assertEquals(7uL, measured.reportedOutputTokens)
+        assertEquals(3uL, measured.estimatedInputTokens)
+        assertEquals(2uL, measured.estimatedOutputTokens)
+        val finished = assertNotNull(AgentProgressJournal.read(reports)).getValue("events").jsonArray
+            .map { it.jsonObject }.filter { it["kind"] == JsonPrimitive("agent_finished") }
+        assertEquals(4, finished.size)
+        assertEquals(JsonPrimitive("protocol"), finished[0]["failureKind"])
+        assertEquals(JsonPrimitive(41), finished[0]["inputTokens"])
+        assertEquals(JsonPrimitive(7), finished[0]["outputTokens"])
+        assertEquals(JsonPrimitive(41), finished[0]["reportedInputTokens"])
+        assertEquals(JsonPrimitive(7), finished[0]["reportedOutputTokens"])
+        assertEquals(JsonPrimitive(0), finished[0]["estimatedInputTokens"])
+        assertEquals(JsonPrimitive(0), finished[0]["estimatedOutputTokens"])
+        assertEquals(JsonPrimitive(3), finished[1]["estimatedInputTokens"])
+        assertEquals(JsonPrimitive(2), finished[1]["estimatedOutputTokens"])
+        assertEquals(JsonPrimitive(0), finished[1]["reportedInputTokens"])
+        assertEquals(JsonPrimitive(2), finished[2]["inputTokens"])
+        assertEquals(JsonPrimitive(1), finished[2]["outputTokens"])
+        val partition = listOf("reportedInputTokens", "reportedOutputTokens", "estimatedInputTokens", "estimatedOutputTokens")
+        assertTrue(partition.none { it in finished[2] })
+        assertTrue((partition + listOf("inputTokens", "outputTokens")).none { it in finished[3] })
     }
 
     @Test fun `partial streams charge UTF-8 bytes even if an uncompleted response reported usage`() {

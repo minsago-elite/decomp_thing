@@ -22,7 +22,8 @@ error-body interpretation. A configured lack of tool support fails before HTTP a
 The OpenAI-compatible adapter uses the documented
 [Chat Completions streaming format](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events).
 It explicitly requests usage. An attempt with validated final usage uses provider-reported counts,
-including a valid finish and final usage chunk followed by a missing DONE marker. Otherwise,
+including usage in the finish chunk or after a valid finish followed by a missing DONE marker.
+Earlier usage followed by additional output cannot be promoted to final usage. Otherwise,
 including failed or retried dispatched attempts without final usage, it charges one
 serialized request UTF-8 byte per input token and one decoded text, refusal or tool-argument
 UTF-8 byte per output token received before failure (before redaction). HTTP errors do not
@@ -36,8 +37,8 @@ is checked for nonnegative counts and the configured output-token ceiling.
 The combined input/output totals retain separate reported and estimated subtotals in shared
 `AgentUsage`, built-in receipt evidence, journal responses/failures, checkpoint state (version 4)
 and invocation archives (schema version 2). Workflow metering and presentation expose the known
-subtotals alongside the combined totals; other invocations with unknown provenance are not
-relabeled. The legacy estimated flag means at least one estimated attempt contributed;
+subtotals alongside the combined totals, including known accounting on failed receipts.
+Unknown counts are not synthesized and counts with unknown provenance are not relabeled. The legacy estimated flag means at least one estimated attempt contributed;
 it does not relabel reported tokens. A failure accounting record does not resolve an indeterminate
 model operation. Older archives remain verifiable without claiming a subtotal they did not retain;
 schema-3 checkpoints remain resumable by rebuilding and validating provenance from their

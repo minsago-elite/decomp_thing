@@ -127,6 +127,11 @@ class BuiltinInvocationArchiveTest {
             val terminal = records.last().getValue("payload").jsonObject.getValue("usage").jsonObject
             assertEquals(expected, readModelUsage(terminal))
             if (ending == "failed") {
+                // Captured repair wraps the underlying receipt but must retain its failure accounting.
+                val shared = assertNotNull(invocation.receipt.usage)
+                assertEquals(180L, shared.inputTokens)
+                assertEquals(80L, shared.estimatedInputTokens)
+                assertEquals(100L, shared.reportedInputTokens)
                 val failure = records.single { it["kind"] == JsonPrimitive("MODEL_FAILURE") }
                 assertEquals(ModelUsage(80, 7, true), readModelUsage(failure.getValue("payload").jsonObject.getValue("usage").jsonObject))
                 assertTrue(document.verified.indeterminate)

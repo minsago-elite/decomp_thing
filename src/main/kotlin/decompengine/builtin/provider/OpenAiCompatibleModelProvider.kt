@@ -207,7 +207,7 @@ class OpenAiCompatibleModelProvider(private val configuration: OpenAiCompatibleC
         }
         val tools = sortedMapOf<Int, PartialTool>()
         var finish: ModelFinishReason? = null
-        var usage: ModelUsage? = null
+        var sawUsage = false
         var done = false
         val parser = SseParser(limits.maxEventBytes) { payload ->
             checkActive(request, deadline)
@@ -220,13 +220,14 @@ class OpenAiCompatibleModelProvider(private val configuration: OpenAiCompatibleC
                 try {
                 val chunk = parseProviderObject(payload, limits.maxEventBytes)
                 if ("error" in chunk) fail(ModelFailureKind.MALFORMED_RESPONSE)
-                chunk["usage"]?.takeUnless { it == JsonNull }?.jsonObject?.let {
-                    if (usage != null) fail(ModelFailureKind.MALFORMED_RESPONSE)
-                    usage = ModelUsage(it.getValue("prompt_tokens").jsonPrimitive.long,
+                val chunkUsage = chunk["usage"]?.takeUnless { it == JsonNull }?.jsonObject?.let {
+                    if (sawUsage) fail(ModelFailureKind.MALFORMED_RESPONSE)
+                    sawUsage = true
+                    ModelUsage(it.getValue("prompt_tokens").jsonPrimitive.long,
                         it.getValue("completion_tokens").jsonPrimitive.long, false)
                 }
                 val choices = chunk.getValue("choices").jsonArray
-                if (choices.size > 1 || (choices.isEmpty() && usage == null)) fail(ModelFailureKind.MALFORMED_RESPONSE)
+                if (choices.size > 1 || (choices.isEmpty() && !sawUsage)) fail(ModelFailureKind.MALFORMED_RESPONSE)
                 choices.singleOrNull()?.jsonObject?.let { choice ->
                     if (choice.getValue("index").jsonPrimitive.int != 0 || finish != null) fail(ModelFailureKind.MALFORMED_RESPONSE)
                     val delta = choice.getValue("delta").jsonObject
@@ -269,7 +270,7 @@ class OpenAiCompatibleModelProvider(private val configuration: OpenAiCompatibleC
                     }
                 }
                 // A valid finish plus final usage is authoritative for accounting, even without DONE.
-                if (finish != null && usage != null) accounting.finalUsage = usage
+                if (finish != null && chunkUsage != null) accounting.finalUsage = chunkUsage
             } catch (failure: ModelProviderException) { throw failure }
             catch (_: Exception) { fail(ModelFailureKind.MALFORMED_RESPONSE) }
                 // Consumer cancellation/budget exceptions are not malformed provider JSON.
@@ -296,7 +297,7 @@ class OpenAiCompatibleModelProvider(private val configuration: OpenAiCompatibleC
         if (calls.map { it.id }.distinct().size != calls.size ||
             (finish == ModelFinishReason.TOOL_CALLS) != calls.isNotEmpty()) fail(ModelFailureKind.MALFORMED_RESPONSE)
         // Unknown tokenizers use one UTF-8 byte per token as a conservative estimate.
-        val measured = usage ?: accounting.estimate()
+        val measured = accounting.knownUsage()
         if (measured.outputTokens > limits.maxOutputTokens) fail(ModelFailureKind.RESOURCE_EXHAUSTED)
         calls.forEach { onEvent(ModelEvent.ToolCall(it)) }
         return ModelResponse(text.toString(), calls, finish, measured, attempt)

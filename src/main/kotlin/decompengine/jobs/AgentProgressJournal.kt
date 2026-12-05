@@ -258,23 +258,23 @@ class AgentProgressJournal private constructor(
                         is AgentExecutionOutcome.Returned -> {
                             put("stopReason", outcome.result.stopReason.name.lowercase())
                             outcome.result.session?.let { put("sessionIdSha256", digest(it.sessionId)) }
-                            outcome.result.usage?.let { usage ->
-                                usage.inputTokens?.let { put("inputTokens", it) }
-                                usage.outputTokens?.let { put("outputTokens", it) }
-                                usage.reportedInputTokens?.let { put("reportedInputTokens", it) }
-                                usage.reportedOutputTokens?.let { put("reportedOutputTokens", it) }
-                                usage.estimatedInputTokens?.let { put("estimatedInputTokens", it) }
-                                usage.estimatedOutputTokens?.let { put("estimatedOutputTokens", it) }
-                                usage.cachedInputTokens?.let { put("cachedInputTokens", it) }
-                                usage.toolCalls?.let { put("toolCalls", it) }
-                                usage.wallClock?.let { put("wallClock", it.toString()) }
-                            }
                         }
                         is AgentExecutionOutcome.Failed -> {
                             put("failureKind", outcome.failure.kind.name.lowercase())
                             outcome.failure.session?.let { put("sessionIdSha256", digest(it.sessionId)) }
                             // Arbitrary exception text can contain credentials; retain classification.
                         }
+                    }
+                    receipt.usage?.let { usage ->
+                        usage.inputTokens?.let { put("inputTokens", it) }
+                        usage.outputTokens?.let { put("outputTokens", it) }
+                        usage.reportedInputTokens?.let { put("reportedInputTokens", it) }
+                        usage.reportedOutputTokens?.let { put("reportedOutputTokens", it) }
+                        usage.estimatedInputTokens?.let { put("estimatedInputTokens", it) }
+                        usage.estimatedOutputTokens?.let { put("estimatedOutputTokens", it) }
+                        usage.cachedInputTokens?.let { put("cachedInputTokens", it) }
+                        usage.toolCalls?.let { put("toolCalls", it) }
+                        usage.wallClock?.let { put("wallClock", it.toString()) }
                     }
                 }
             }

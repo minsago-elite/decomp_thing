@@ -82,6 +82,10 @@ class BuiltinAgentHarnessTest {
         }, tools).executeReceipt(request()) {}
         assertEquals(BuiltinStop.PROVIDER_FAILED, evidence(receipt).stop)
         assertEquals(ModelUsage(95, 17, true, 75, 7), evidence(receipt).reconciledUsage)
+        assertEquals(95L, receipt.usage!!.inputTokens)
+        assertEquals(20L, receipt.usage!!.reportedInputTokens)
+        assertEquals(75L, receipt.usage!!.estimatedInputTokens)
+        assertEquals(7L, receipt.usage!!.estimatedOutputTokens)
         assertEquals(1, tools.executions)
         assertTrue(tools.closed)
         assertIs<AgentExecutionOutcome.Failed>(receipt.outcome)
@@ -251,6 +255,9 @@ class BuiltinAgentHarnessTest {
             .executeReceipt(request()) {}
         assertEquals(BuiltinStop.PROVIDER_FAILED, evidence(failedProvider).stop)
         assertEquals(AgentFailureKind.AUTHENTICATION, assertIs<AgentExecutionOutcome.Failed>(failedProvider.outcome).failure.kind)
+        assertNull(failedProvider.usage!!.inputTokens)
+        assertNull(failedProvider.usage!!.reportedInputTokens)
+        assertNull(failedProvider.usage!!.estimatedInputTokens)
         val failedCleanup = harness(script(response()), Session(failClose = true)).executeReceipt(request()) {}
         assertEquals(BuiltinStop.TOOL_FAILED, evidence(failedCleanup).stop)
         assertFalse(evidence(failedCleanup).cleanupComplete)
