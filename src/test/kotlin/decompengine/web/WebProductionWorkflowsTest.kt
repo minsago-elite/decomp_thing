@@ -226,6 +226,54 @@ class WebProductionWorkflowsTest {
         assertEquals(2, engines.calls.get())
     }
 
+    @Test
+    fun `prepared owner binding survives a lost repair publication acknowledgement`() = withRoot { root ->
+        val store = JobStore(root)
+        val job = store.createFromUpload("binding-crash.elf", elfFixture())
+        val faultArmed = AtomicBoolean(false)
+        val publicationWrites = AtomicInteger()
+        val engines = FakeEngines().also {
+            it.ownedRepair = { project, owner ->
+                commitFixtureObservation(project, owner).also { faultArmed.set(true) }
+            }
+        }
+        val factory: (Path) -> WorkflowAttemptStore = { storage ->
+            WorkflowAttemptStore.open(storage, Clock.systemUTC(), WorkflowStoreFaultInjector { point ->
+                if (faultArmed.get() && point == WorkflowStoreFaultPoint.BEFORE_RENAME &&
+                    publicationWrites.incrementAndGet() == 2 && faultArmed.compareAndSet(true, false)) {
+                    throw java.io.IOException("lost terminal acknowledgement")
+                }
+            })
+        }
+        val runId = service(store, adapters(engines), storeFaultInjector = factory).use { service ->
+            service.initializeExistingStorage()
+            val input = service.requestDurableStart(job.id, version(service, job.id),
+                NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, WebWorkflowDefaults.RECONSTRUCT_EVIDENCE,
+                    harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY), "bound_crash_reconstruct").attempt
+            val repair = service.requestDurableStart(job.id, version(service, job.id),
+                NewWorkflowAttempt(WorkflowKind.REPAIR, WebWorkflowDefaults.REPAIR, input.candidate!!.revisionId,
+                    "agent-acp"), "bound_crash_repair").attempt
+            assertTrue(store.runReportsDirectory(job.id, repair.runId).resolve(ReconstructionOutputWorkspace.PUBLICATION).exists())
+            repair.runId
+        }
+        val prepared = WorkflowAttemptStore.open(store.storageRoot).use { owner ->
+            val attempt = (owner.inspect(job.id) as WorkflowJobInspection.Available).snapshot.attempts.last()
+            assertNotNull(attempt.repairPublicationReceipt)
+        }
+        assertNotNull(prepared.binding)
+        service(store, adapters(engines)).use { reopened ->
+            reopened.initializeExistingStorage()
+            val recovered = reopened.getAttempt(job.id, runId)
+            assertEquals(WorkflowRunState.COMPLETED, recovered.state)
+            assertEquals(prepared.binding, recovered.repairBinding)
+            assertEquals(prepared.usage, recovered.usage)
+            assertNull(recovered.repairPublicationReceipt)
+            assertNull(recovered.acceptedRevision)
+            assertFalse(store.runReportsDirectory(job.id, runId).resolve(ReconstructionOutputWorkspace.PUBLICATION).exists())
+        }
+        assertEquals(2, engines.calls.get())
+    }
+
     /** Inert owner-side graph metadata. The receipt is deliberately opaque to a binding producer. */
     private fun commitFixtureObservation(project: Path, owner: RepairPublicationOwner): RepairPublicationCommitment =
         ModuleRevisionGraph.open(project, PROFILE).use { graph ->
