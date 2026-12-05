@@ -1,5 +1,6 @@
 package decompengine.oracle.gcc
 
+import decompengine.testing.ChildJvm
 import decompengine.analysis.BundledGhidra
 import decompengine.oracle.core.OracleArtifacts
 import decompengine.oracle.core.OracleJson
@@ -102,6 +103,8 @@ class GccBundledGhidraDeploymentReferenceTest {
         val deployment = GccBundledGhidraDeploymentReference.open()
         try {
             val reference = deployment.reference
+            assertEquals("0ee91d684d310357363cbf8516b2dc65b5f56c4b38c62d4c9e09304eb3ecafaf", reference.exporterSha256,
+                "retained profile-17 admissions must continue loading their exact approved exporter")
             assertTrue(deployment.bundleRoot.isAbsolute)
             assertTrue(reference.entries.values.any { it.kind == "file" && it.bytes == 0L })
             assertEquals(BRIDGE, reference.classPath.first())
@@ -396,7 +399,7 @@ class GccBundledGhidraDeploymentReferenceTest {
             Files.writeString(exporter, GccBundledGhidraInstalledReferenceProbe.SHADOW_EXPORTER)
             Files.writeString(shadow.resolve("ghidra_scripts/ExportNativeCallsV1.java"), GccBundledGhidraInstalledReferenceProbe.SHADOW_NATIVE_COLLECTOR)
             val command = listOf(
-                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                Path.of(System.getProperty("java.home"), "bin", "java").toString(), ChildJvm.NO_PERF_DATA,
                 "-Djava.io.tmpdir=$temporary",
                 "-Ddecompengine.oracle.nativeLibraryDirectory=${installed.resolve("libexec/oracle-native")}",
                 "-cp", (listOf(tests, shadow) + jars).joinToString(File.pathSeparator),

@@ -1,7 +1,22 @@
+import java.nio.charset.CodingErrorAction
+import java.nio.charset.StandardCharsets
+import java.nio.charset.MalformedInputException
+import java.util.concurrent.Executors
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.StandardOpenOption
+import java.nio.channels.FileChannel
+import java.nio.file.attribute.FileTime
+import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFileAttributes
+import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.UserPrincipal
 import java.io.File
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -9,7 +24,6 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.time.Duration
-import java.util.concurrent.TimeUnit
 import java.util.Properties
 import java.util.zip.ZipFile
 import java.util.jar.Attributes
@@ -29,6 +43,13 @@ version = "0.1.0"
 // Reuse compilation only. Qualification results must be produced by this build.
 allprojects {
     tasks.configureEach {
+        if (path == ":ghidra-bridge:fetchGhidra" &&
+            providers.gradleProperty("ghidraInstallOverlapPrivateCache").isPresent) {
+            // This task already always executes and verifies the pinned archive. With a
+            // private Gradle home beneath build/, stale-output cleanup would otherwise
+            // delete its seeded cache before that verification can run (including offline).
+            doNotTrackState("Qualification uses a preseeded private archive cache beneath build")
+        }
         if (this !is org.gradle.api.tasks.compile.JavaCompile &&
             this !is org.jetbrains.kotlin.gradle.tasks.KotlinCompile
         ) {
@@ -41,9 +62,45 @@ kotlin {
     jvmToolchain(21)
 }
 
+// ./gradlew sources gradle/repository-temp.sh to keep build-tool temporary files in the
+// repository (#2008). Regenerating the wrapper rewrites ./gradlew, so re-add that line here.
+tasks.named<Wrapper>("wrapper") {
+    doLast {
+        val script = scriptFile.toPath()
+        val hook = ". \"\$APP_HOME/gradle/repository-temp.sh\""
+        val lines = Files.readAllLines(script)
+        val anchor = lines.indices.filter { lines[it].startsWith("DEFAULT_JVM_OPTS=") }
+        check(anchor.size == 1) { "expected one DEFAULT_JVM_OPTS assignment in $script, found ${anchor.size}" }
+        if (lines.getOrNull(anchor.single() + 1) != hook) {
+            Files.write(script, lines.toMutableList().apply { add(anchor.single() + 1, hook) })
+        }
+    }
+}
+
 application {
     mainClass.set("decompengine.MainKt")
     applicationName = "llm_bin_patch"
+}
+
+tasks.named<CreateStartScripts>("startScripts") {
+    // HotSpot's perf-data setup saves the working directory with a read-only open and changes into
+    // /tmp/hsperfdata_<user>; from an unreadable directory it cannot change back. Only that launch disables
+    // perf data, so ordinary launches keep jps, jcmd and jstat monitoring. The physical launch directory is
+    // captured before Java starts and exported for the GCC CLI's working-directory binding.
+    doLast {
+        val script = unixScript
+        // The leading newline anchors the marker to a complete assignment line, never a commented-out copy.
+        val defaults = "\nDEFAULT_JVM_OPTS=\"\"\n"
+        val text = script.readText()
+        check(text.split(defaults).size == 2) { "generated start script no longer has one empty DEFAULT_JVM_OPTS line" }
+        script.writeText(text.replace(defaults, defaults + """
+            |[ -r . ] || DEFAULT_JVM_OPTS='"-XX:-UsePerfData"'
+            |LLM_BIN_PATCH_LAUNCH_DIRECTORY=${'$'}( pwd -P && printf x ) || die "cannot determine the physical launch working directory"
+            |LLM_BIN_PATCH_LAUNCH_DIRECTORY=${'$'}{LLM_BIN_PATCH_LAUNCH_DIRECTORY%x}
+            |LLM_BIN_PATCH_LAUNCH_DIRECTORY=${'$'}{LLM_BIN_PATCH_LAUNCH_DIRECTORY%?}
+            |export LLM_BIN_PATCH_LAUNCH_DIRECTORY
+            |""".trimMargin()))
+    }
 }
 
 val frontendDirectory = layout.projectDirectory.dir("frontend")
@@ -401,6 +458,18 @@ registerOracleJavaExecTask(
 )
 
 registerOracleJavaExecTask(
+    taskName = "gccMetadataReference",
+    taskDescription = "Stages or captures the fixed GCC metadata reference with explicit trusted deployment provisioning",
+    entryPoint = "decompengine.oracle.gcc.GccMetadataReferenceCli",
+)
+
+registerOracleJavaExecTask(
+    taskName = "verifyLlvmBehaviorQualificationTiers",
+    taskDescription = "Authenticates bounded CI smoke and full LLVM behavior qualification tiers; --args='--event <github event> --tier <tier>'",
+    entryPoint = "decompengine.oracle.behavior.LlvmBehaviorQualificationTiersCli",
+)
+
+registerOracleJavaExecTask(
     taskName = "generateLlvmBehaviorReferenceInputPlanV2",
     taskDescription = "Generates the Python-free LLVM behavior reference input plan with Kotlin/JVM authority",
     entryPoint = "decompengine.oracle.behavior.LlvmBehaviorReferenceInputPlanV2GeneratorCli",
@@ -428,6 +497,11 @@ val acpGateHelperSource = layout.projectDirectory.file("src/main/c/decomp_acp_ga
 val acpGateHelperBinary = layout.buildDirectory.file("native/acp/decomp-acp-gate-helper")
 val acpGateHelperChecksum = layout.buildDirectory.file("native/acp/decomp-acp-gate-helper.sha256")
 val acpGateHelperCompiler = providers.gradleProperty("acpGateHelperCompiler").orElse("/usr/bin/cc")
+val exportSupervisorSource = layout.projectDirectory.file("src/main/c/decomp_export_supervisor.c")
+val exportSupervisorBinary = layout.buildDirectory.file("native/export/decomp-export-supervisor")
+val exportSupervisorChecksum = layout.buildDirectory.file("native/export/decomp-export-supervisor.sha256")
+val exportSupervisorReferenceDirectory = layout.buildDirectory.dir("native/export/export-supervisor")
+val exportSupervisorCompiler = providers.gradleProperty("exportSupervisorCompiler").orElse("/usr/bin/cc")
 val llvmBehaviorHelperSource = layout.projectDirectory.file("src/main/c/decomp_llvm_behavior_helper.c")
 val llvmBehaviorHelperBinary = layout.buildDirectory.file("native/behavior/decomp-llvm-behavior-helper")
 val llvmBehaviorHelperChecksum = layout.buildDirectory.file("native/behavior/decomp-llvm-behavior-helper.sha256")
@@ -493,6 +567,148 @@ val llvmHostedWorkerClasspathReference =
     layout.buildDirectory.file(
         "generated/oracle/behavior/llvm-behavior-hosted-worker-classpath-reference-v1.json",
     )
+
+class GhidraPublicationHooks(
+    val onPublished: (String) -> Unit = {},
+    val onDeleted: (String) -> Unit = {},
+    val atomicMove: (Path, Path) -> Unit = { source, target ->
+        Files.move(source, target, StandardCopyOption.ATOMIC_MOVE,
+            StandardCopyOption.REPLACE_EXISTING)
+    },
+    val expectedOwner: UserPrincipal? = null,
+)
+
+// Per-file atomic publication; runtime inventory authentication rejects mixed generations.
+fun publishGhidraBundle(staged: Path, installed: Path, hooks: GhidraPublicationHooks = GhidraPublicationHooks()) {
+    val nofollow = LinkOption.NOFOLLOW_LINKS
+    val timestamp = FileTime.fromMillis(315532800000L)
+    val root = installed.toAbsolutePath().normalize()
+    fun attributes(path: Path) = Files.readAttributes(path, PosixFileAttributes::class.java, nofollow)
+    fun inventory(path: Path): Map<String, Path> {
+        val result = sortedMapOf<String, Path>()
+        Files.walk(path).use { paths -> paths.forEach { entry ->
+            val attr = attributes(entry)
+            require(attr.isDirectory || attr.isRegularFile) { "Unsafe bundle entry: $entry" }
+            if (attr.isRegularFile) result[path.relativize(entry).toString()] = entry
+        } }
+        return result
+    }
+    require(attributes(staged).isDirectory)
+    val stagedFiles = inventory(staged)
+    val stagedDirectories = Files.walk(staged).use { paths ->
+        paths.filter { attributes(it).isDirectory }.map { staged.relativize(it).toString() }.toList().toSet()
+    }
+    val manifestPath = staged.resolve("bundle.sha256")
+    require(Files.size(manifestPath) <= 4 * 1024 * 1024)
+    val manifest = Files.newInputStream(manifestPath, nofollow).use { it.readNBytes(4 * 1024 * 1024 + 1) }
+    require(manifest.size <= 4 * 1024 * 1024)
+    val records = sortedMapOf<String, String>()
+    val manifestText = StandardCharsets.UTF_8.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPORT)
+        .onUnmappableCharacter(CodingErrorAction.REPORT)
+        .decode(ByteBuffer.wrap(manifest)).toString()
+    manifestText.reader().buffered().readLines().forEach { line ->
+        require(Regex("[0-9a-f]{64}  .+").matches(line)) { "Invalid manifest record" }
+        val name = line.substring(66)
+        require(name != "bundle.sha256" && !name.contains('\u0000') &&
+            !Path.of(name).isAbsolute && name.split('/').all { it.isNotEmpty() && it != "." && it != ".." })
+        require(records.put(name, line.substring(0, 64)) == null) { "Duplicate record" }
+    }
+    require(records.isNotEmpty() && stagedFiles.keys == records.keys + "bundle.sha256") { "Staged inventory mismatch" }
+    val modes = records.mapValues { (_, _) -> emptySet<PosixFilePermission>() }.toMutableMap()
+    records.forEach { (name, hash) ->
+        require(sha256(staged.resolve(name)) == hash) { "Unauthenticated staged entry: $name" }
+        // Match the distribution CopySpec's executable-access decision exactly.
+        modes[name] = PosixFilePermissions.fromString(if (staged.resolve(name).toFile().canExecute())
+            "rwxr-xr-x" else "rw-r--r--")
+    }
+    var ancestor: Path? = root
+    while (ancestor != null) {
+        if (Files.exists(ancestor, nofollow)) require(attributes(ancestor).isDirectory) { "Unsafe ancestor: $ancestor" }
+        ancestor = ancestor.parent
+    }
+    val owner = hooks.expectedOwner ?: root.fileSystem.userPrincipalLookupService.lookupPrincipalByName(System.getProperty("user.name"))
+    val old = if (Files.exists(root, nofollow)) inventory(root) else emptyMap()
+    if (Files.exists(root, nofollow)) Files.walk(root).use { paths -> paths.forEach {
+        require(attributes(it).owner() == owner) { "Unexpected bundle owner: $it" }
+    } }
+    (records.keys + "bundle.sha256").forEach { name ->
+        val target = root.resolve(name)
+        if (Files.exists(target, nofollow)) require(attributes(target).isRegularFile) { "File/directory conflict: $target" }
+        var parent = target.parent
+        while (parent != root) {
+            if (Files.exists(parent, nofollow)) require(attributes(parent).isDirectory) { "File/directory conflict: $parent" }
+            parent = parent.parent
+        }
+    }
+    stagedDirectories.forEach { name ->
+        val target = root.resolve(name)
+        if (Files.exists(target, nofollow)) require(attributes(target).isDirectory) {
+            "File/directory conflict: $target"
+        }
+    }
+    fun syncDirectory(path: Path) { FileChannel.open(path, StandardOpenOption.READ).use { it.force(true) } }
+    fun normalize(path: Path, mode: Set<PosixFilePermission>) {
+        val attr = attributes(path)
+        if (attr.permissions() != mode) Files.setPosixFilePermissions(path, mode)
+        if (attr.lastModifiedTime() != timestamp) Files.setLastModifiedTime(path, timestamp)
+    }
+    Files.createDirectories(root)
+    val directoryMode = PosixFilePermissions.fromString("rwxr-xr-x")
+    stagedDirectories.forEach { name ->
+        val target = root.resolve(name)
+        Files.createDirectories(target)
+        if (attributes(target).permissions() != directoryMode) Files.setPosixFilePermissions(target, directoryMode)
+    }
+    fun publish(name: String, hash: String, bytes: ByteArray? = null) {
+        val target = root.resolve(name)
+        val mode = modes[name] ?: PosixFilePermissions.fromString("rw-r--r--")
+        if (Files.exists(target, nofollow) && sha256(target) == hash) {
+            normalize(target, mode)
+            return
+        }
+        Files.createDirectories(target.parent)
+        val temp = Files.createTempFile(target.parent, ".ghidra-publication-", ".tmp")
+        try {
+            if (bytes != null) Files.write(temp, bytes) else {
+                require(attributes(staged.resolve(name)).isRegularFile)
+                Files.newInputStream(staged.resolve(name), nofollow).use { input ->
+                    Files.newOutputStream(temp).use { output -> input.copyTo(output) }
+                }
+                require(sha256(staged.resolve(name)) == hash) { "Staged entry changed: $name" }
+            }
+            require(sha256(temp) == hash) { "Copied entry changed: $name" }
+            normalize(temp, mode)
+            FileChannel.open(temp, StandardOpenOption.WRITE).use { it.force(true) }
+            hooks.atomicMove(temp, target)
+            syncDirectory(target.parent)
+            hooks.onPublished(name)
+        } finally { Files.deleteIfExists(temp) }
+    }
+    records.forEach { (name, hash) -> publish(name, hash) }
+    val manifestHash = MessageDigest.getInstance("SHA-256").digest(manifest).joinToString("") { "%02x".format(it) }
+    publish("bundle.sha256", manifestHash, manifest)
+    old.filterKeys { it !in records && it != "bundle.sha256" }.forEach { (name, path) ->
+        require(attributes(path).isRegularFile && attributes(path).owner() == owner)
+        Files.delete(path); syncDirectory(path.parent); hooks.onDeleted(name)
+    }
+    Files.walk(root).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { path ->
+        if (path != root && attributes(path).isDirectory && root.relativize(path).toString() !in stagedDirectories) {
+            val empty = Files.newDirectoryStream(path).use { !it.iterator().hasNext() }
+            if (empty) { Files.delete(path); syncDirectory(path.parent) }
+        }
+    } }
+    val expected = records + ("bundle.sha256" to manifestHash)
+    require(inventory(root).keys == expected.keys)
+    require(Files.walk(root).use { paths ->
+        paths.filter { attributes(it).isDirectory }.map { root.relativize(it).toString() }.toList().toSet()
+    } == stagedDirectories) { "Installed bundle directory inventory differs" }
+    expected.forEach { (name, hash) ->
+        val path = root.resolve(name)
+        require(sha256(path) == hash && attributes(path).permissions() ==
+            (modes[name] ?: PosixFilePermissions.fromString("rw-r--r--")) && attributes(path).lastModifiedTime() == timestamp)
+    }
+}
 
 fun sha256(path: java.nio.file.Path): String {
     val digest = MessageDigest.getInstance("SHA-256")
@@ -1133,6 +1349,9 @@ val buildAcpGateHelper = tasks.register<Exec>("buildAcpGateHelper") {
         }
         val output = acpGateHelperBinary.get().asFile.toPath()
         Files.createDirectories(output.parent)
+        // The compiler driver's cc*.s/cc*.o intermediates otherwise land in the system temp directory.
+        // Resolve temporaryDir here, not at configuration: `clean` may delete it in between (#2008).
+        environment("TMPDIR", temporaryDir.absolutePath)
         commandLine(
             compiler.toString(),
             "-std=c11",
@@ -1152,6 +1371,36 @@ val buildAcpGateHelper = tasks.register<Exec>("buildAcpGateHelper") {
             acpGateHelperBinary.get().asFile.toPath(),
             PosixFilePermissions.fromString("rwxr-xr-x"),
         )
+    }
+}
+
+val buildExportSupervisor = tasks.register<Exec>("buildExportSupervisor") {
+    group = "build"
+    description = "Builds the static subreaper that owns each bundled Ghidra export worker tree"
+    inputs.file(exportSupervisorSource)
+    inputs.property("compiler", exportSupervisorCompiler)
+    inputs.property("hostArchitecture", providers.systemProperty("os.arch"))
+    outputs.file(exportSupervisorBinary)
+    // A compiler upgrade is security-relevant but is not visible to Gradle's path-based inputs.
+    outputs.upToDateWhen { false }
+
+    doFirst {
+        val osName = System.getProperty("os.name", "").lowercase()
+        val architecture = System.getProperty("os.arch", "")
+        require("linux" in osName && architecture in setOf("amd64", "x86_64", "aarch64")) {
+            "the export supervisor supports only Linux x86-64 or aarch64"
+        }
+        val compiler = file(exportSupervisorCompiler.get()).toPath().toAbsolutePath().normalize().toRealPath()
+        require(Files.isRegularFile(compiler, LinkOption.NOFOLLOW_LINKS) && Files.isExecutable(compiler)) {
+            "export supervisor compiler is not an executable regular file: $compiler"
+        }
+        val output = exportSupervisorBinary.get().asFile.toPath()
+        Files.createDirectories(output.parent)
+        commandLine(compiler.toString(), "-std=c11", "-O2", "-static", "-no-pie", "-Wall", "-Wextra", "-Werror",
+            "-Wl,--build-id=none", exportSupervisorSource.asFile.absolutePath, "-o", output.toString())
+    }
+    doLast {
+        Files.setPosixFilePermissions(exportSupervisorBinary.get().asFile.toPath(), PosixFilePermissions.fromString("rwxr-xr-x"))
     }
 }
 
@@ -1320,6 +1569,34 @@ val verifyAcpGateHelper = tasks.register("verifyAcpGateHelper") {
     }
 }
 
+val verifyExportSupervisor = tasks.register("verifyExportSupervisor") {
+    group = "verification"
+    description = "Verifies the export supervisor's static ELF and that it starts no worker without a permit"
+    dependsOn(buildExportSupervisor)
+    inputs.file(exportSupervisorBinary)
+
+    doLast {
+        val helper = exportSupervisorBinary.get().asFile.toPath()
+        requireStaticElfExecutable(helper, "export supervisor")
+        fun probe(arguments: List<String>): Int {
+            // Output is discarded, not read, so a stuck helper cannot outlast the timed wait below.
+            val process = ProcessBuilder(listOf(helper.toString()) + arguments).also { it.environment().clear() }
+                .redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD).start()
+            process.outputStream.close()
+            val exited = process.waitFor(5, TimeUnit.SECONDS)
+            if (!exited) {
+                process.destroyForcibly()
+                process.waitFor(2, TimeUnit.SECONDS)
+            }
+            require(exited) { "export supervisor did not exit on a closed control channel" }
+            return process.exitValue()
+        }
+        require(probe(emptyList()) == 121) { "export supervisor accepted a missing worker" }
+        require(probe(listOf("1001", "/bin/true")) == 121) { "export supervisor accepted an unbounded leftover grace" }
+        require(probe(listOf("1000", "/bin/true")) == 120) { "export supervisor started a worker without its launch permit" }
+    }
+}
+
 val verifyLlvmBehaviorHelper = tasks.register("verifyLlvmBehaviorHelper") {
     group = "verification"
     description = "Verifies the LLVM behavior helper's static ELF and fail-closed v2 contract"
@@ -1440,6 +1717,48 @@ val generateAcpGateHelperChecksum = tasks.register("generateAcpGateHelperChecksu
     }
 }
 
+val generateExportSupervisorChecksum = tasks.register("generateExportSupervisorChecksum") {
+    group = "distribution"
+    description = "Writes the content digest shipped with the export supervisor"
+    dependsOn(verifyExportSupervisor)
+    inputs.file(exportSupervisorBinary)
+    outputs.file(exportSupervisorChecksum)
+
+    doLast {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(Files.readAllBytes(exportSupervisorBinary.get().asFile.toPath()))
+            .joinToString("") { byte -> "%02x".format(byte) }
+        Files.writeString(exportSupervisorChecksum.get().asFile.toPath(), "$digest  decomp-export-supervisor\n")
+    }
+}
+
+val generateExportSupervisorReference = tasks.register("generateExportSupervisorReference") {
+    group = "build"
+    description = "Writes the reference the application uses to authenticate its packaged export supervisor"
+    dependsOn(verifyExportSupervisor)
+    inputs.files(exportSupervisorBinary, exportSupervisorSource)
+    outputs.dir(exportSupervisorReferenceDirectory)
+
+    doLast {
+        fun sha256(path: Path) = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path))
+            .joinToString("") { byte -> "%02x".format(byte) }
+        val helper = exportSupervisorBinary.get().asFile.toPath()
+        require(System.getProperty("os.arch", "") in setOf("amd64", "x86_64")) {
+            "the export supervisor reference is qualified only for Linux x86-64"
+        }
+        val directory = exportSupervisorReferenceDirectory.get().asFile.toPath()
+        Files.createDirectories(directory)
+        Files.writeString(directory.resolve("decomp-export-supervisor-v1.properties"), listOf(
+            "schemaVersion=1",
+            "binaryName=decomp-export-supervisor",
+            "architecture=linux-x86-64",
+            "helperBytes=${Files.size(helper)}",
+            "helperSha256=${sha256(helper)}",
+            "sourceSha256=${sha256(exportSupervisorSource.asFile.toPath())}",
+        ).joinToString("\n", postfix = "\n"))
+    }
+}
+
 val generateLlvmBehaviorHelperChecksum = tasks.register("generateLlvmBehaviorHelperChecksum") {
     group = "distribution"
     description = "Writes the digest shipped with the static LLVM behavior helper prerequisite"
@@ -1469,6 +1788,14 @@ distributions {
                 filePermissions { unix("rwxr-xr-x") }
             }
             from(acpGateHelperChecksum) {
+                into("libexec")
+                filePermissions { unix("rw-r--r--") }
+            }
+            from(exportSupervisorBinary) {
+                into("libexec")
+                filePermissions { unix("rwxr-xr-x") }
+            }
+            from(exportSupervisorChecksum) {
                 into("libexec")
                 filePermissions { unix("rw-r--r--") }
             }
@@ -1536,6 +1863,51 @@ private val isolateV3BoundaryTests = providers.gradleProperty("isolateV3Boundary
     .orElse(false)
 private val gccCompilerEnginePlanningTestClass = "decompengine.oracle.gcc.GccCompilerEnginePlanningTest"
 
+/** Requires a bounded little-endian ELF64 executable for the build host with no interpreter or DT_NEEDED. */
+fun requireStaticElfExecutable(helper: Path, label: String) {
+    val size = Files.size(helper)
+    require(size in 64L..(4L * 1024 * 1024)) { "$label must be a bounded ELF64 executable" }
+    val bytes = Files.readAllBytes(helper)
+    require(bytes[0] == 0x7f.toByte() && bytes[1] == 'E'.code.toByte() && bytes[2] == 'L'.code.toByte() &&
+        bytes[3] == 'F'.code.toByte() && bytes[4] == 2.toByte() && bytes[5] == 1.toByte()) {
+        "$label must be a little-endian ELF64 executable"
+    }
+    val elf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+    val expectedMachine = when (System.getProperty("os.arch", "")) {
+        "amd64", "x86_64" -> 62
+        "aarch64" -> 183
+        else -> error("unsupported $label architecture")
+    }
+    require(elf.getShort(18).toInt() and 0xffff == expectedMachine) { "$label architecture does not match the build host" }
+    val programOffset = elf.getLong(32)
+    val programEntrySize = elf.getShort(54).toInt() and 0xffff
+    val programCount = elf.getShort(56).toInt() and 0xffff
+    require(programOffset >= 0 && programEntrySize >= 56 && programCount > 0) { "$label has an invalid ELF program-header table" }
+    repeat(programCount) { index ->
+        val offset = Math.addExact(programOffset, Math.multiplyExact(index.toLong(), programEntrySize.toLong()))
+        require(offset <= bytes.size.toLong() - programEntrySize) { "$label program headers exceed the artifact" }
+        when (elf.getInt(offset.toInt())) {
+            3 -> error("$label must not contain PT_INTERP")
+            2 -> {
+                val dynamicOffset = elf.getLong(offset.toInt() + 8)
+                val dynamicSize = elf.getLong(offset.toInt() + 32)
+                require(dynamicOffset >= 0 && dynamicSize >= 0 && dynamicSize % 16L == 0L &&
+                    dynamicOffset <= bytes.size.toLong() - dynamicSize) { "$label dynamic table is malformed" }
+                var cursor = dynamicOffset
+                var terminated = false
+                while (cursor < dynamicOffset + dynamicSize) {
+                    when (elf.getLong(cursor.toInt())) {
+                        0L -> { terminated = true; break }
+                        1L -> error("$label must not contain DT_NEEDED")
+                    }
+                    cursor += 16L
+                }
+                require(terminated) { "$label dynamic table is unterminated" }
+            }
+        }
+    }
+}
+
 private fun configureOracleTestRuntime(testTask: Test) {
     if (providers.environmentVariable("DECOMP_REQUIRE_GCC_ENGINE_CLI").orNull == "true") {
         // The test JVM retains large captured records; this is not aggregate RSS qualification.
@@ -1565,6 +1937,8 @@ private fun configureOracleTestRuntime(testTask: Test) {
     }
     if (testInstalledGhidra) testTask.dependsOn("installDist")
     testTask.dependsOn(generateAcpGateHelperChecksum)
+    testTask.dependsOn(generateExportSupervisorChecksum)
+    testTask.inputs.files(exportSupervisorBinary, exportSupervisorChecksum)
     testTask.dependsOn(generateLlvmBehaviorHelperChecksum)
     testTask.dependsOn(buildAnalysisIoHelper)
     testTask.inputs.files(analysisIoHelperBinary, analysisIoHelperChecksum)
@@ -1604,6 +1978,7 @@ private fun configureOracleTestRuntime(testTask: Test) {
             "decompengine.acp.gateHelperChecksum",
             acpGateHelperChecksum.get().asFile.absolutePath,
         )
+        testTask.systemProperty("decompengine.export.supervisorExecutable", exportSupervisorBinary.get().asFile.absolutePath)
         testTask.systemProperty(
             "decompengine.oracle.behavior.nativeHelperExecutable",
             llvmBehaviorHelperBinary.get().asFile.absolutePath,
@@ -1676,6 +2051,87 @@ tasks.register<Test>("realAngrQualification") {
     }
 }
 
+// JUnit can silently omit expression-bodied Kotlin tests with non-void JVM returns.
+// Inspect compiled metadata before every root Test route; do not alter selection or worker bounds.
+val junitSignatureEvidence = layout.buildDirectory.dir("reports/junit-signatures")
+val junitSignatureCompiler = javaToolchains.compilerFor {
+    languageVersion.set(JavaLanguageVersion.of(21))
+}
+val verifyJunitSignatureGuard = tasks.register<Exec>("verifyJunitSignatureGuard") {
+    group = "verification"
+    description = "Exercises compiled JUnit signature validation with real authored javac fixtures"
+    inputs.files("scripts/check-junit-signatures.py", "scripts/test-junit-signatures.py")
+    outputs.file(junitSignatureEvidence.map { it.file("controls.json") })
+    outputs.upToDateWhen { false }
+    timeout.set(Duration.ofMinutes(2))
+    doFirst {
+        commandLine("python3", "-B", "scripts/test-junit-signatures.py",
+            "--javac", junitSignatureCompiler.get().executablePath.asFile.absolutePath,
+            "--work-root", layout.buildDirectory.dir("junit-signature-controls").get().asFile.absolutePath,
+            "--report", junitSignatureEvidence.get().file("controls.json").asFile.absolutePath)
+    }
+}
+val verifyCompiledJunitSignatures = tasks.register<Exec>("verifyCompiledJunitSignatures") {
+    group = "verification"
+    description = "Rejects non-void ordinary JUnit methods before discovery can silently omit them"
+    dependsOn(tasks.named("testClasses"), verifyJunitSignatureGuard)
+    inputs.file("scripts/check-junit-signatures.py")
+    inputs.files(sourceSets["test"].output.classesDirs)
+    outputs.file(junitSignatureEvidence.map { it.file("compiled-signatures.json") })
+    outputs.upToDateWhen { false }
+    timeout.set(Duration.ofMinutes(2))
+    doFirst {
+        // Java's NO-SOURCE output directory need not exist; at least one compiled root is mandatory.
+        val roots = sourceSets["test"].output.classesDirs.files.filter { it.exists() }.sortedBy { it.absolutePath }
+        require(roots.isNotEmpty()) { "No root-project compiled test classes exist for JUnit signature verification" }
+        commandLine(listOf("python3", "-B", "scripts/check-junit-signatures.py",
+            "--report", junitSignatureEvidence.get().file("compiled-signatures.json").asFile.absolutePath) +
+            roots.flatMap { listOf("--class-root", it.absolutePath) })
+    }
+}
+// Each Test task execution gets a fresh, owner-only temporary root build/t/<base36 counter>, created
+// with an exclusive mkdir so an existing root (or a link planted at that name) is skipped, never reused.
+// Nothing here deletes or traverses test temporary roots: JUnit already deletes @TempDir contents after
+// each test, and the per-execution roots left behind accumulate only under the gitignored build/ until
+// `./gradlew clean` removes them. A counter rather than a random name keeps the root to one or two
+// characters, because Unix socket fixtures under it must fit Linux's 108-byte sun_path even in nested
+// worktrees (RepositoryTemporaryRootTest binds the longest fixture socket path).
+// Assumes build/ and build/t are not attacker-planted links: createDirectories follows them, the same trust
+// boundary as every other Gradle output under build/.
+fun createTestTemporaryRoot(parent: Path): Path {
+    Files.createDirectories(parent)
+    val ownerOnly = PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------"))
+    for (index in 0 until 36 * 36) {
+        try {
+            return Files.createDirectory(parent.resolve(index.toString(36)), ownerOnly)
+        } catch (_: FileAlreadyExistsException) {
+            // Taken by an earlier or concurrent execution; try the next name.
+        }
+    }
+    error("no unused test temporary root under $parent; run ./gradlew clean")
+}
+tasks.withType<Test>().configureEach {
+    dependsOn(verifyCompiledJunitSignatures)
+    // HotSpot otherwise writes /tmp/hsperfdata_<user>/<pid> for every worker regardless of java.io.tmpdir.
+    jvmArgs("-XX:-UsePerfData")
+    // Keep @TempDir, Files.createTempDirectory and native temp files inside the repository.
+    // Specialized tasks that already choose java.io.tmpdir keep their own roots; whichever
+    // doFirst runs first, the explicit override wins. Set at execution time so the absolute
+    // path never becomes a cache-key input.
+    val repositoryTemporaryParent = layout.buildDirectory.dir("t")
+    val testRepositoryRoot = layout.projectDirectory.asFile.absolutePath
+    doFirst {
+        val testTask = this as Test
+        testTask.systemProperty("decompengine.test.repositoryRoot", testRepositoryRoot)
+        if (!testTask.systemProperties.containsKey("java.io.tmpdir")) {
+            val root = createTestTemporaryRoot(repositoryTemporaryParent.get().asFile.toPath()).toFile()
+            testTask.systemProperty("java.io.tmpdir", root.absolutePath)
+            testTask.systemProperty("jna.tmpdir", root.absolutePath)
+            testTask.environment("TMPDIR", root.absolutePath)
+        }
+    }
+}
+
 tasks.test {
     // The authenticated model boundary returns a real 512 MiB array in the largest ordinary test.
     maxHeapSize = "2g"
@@ -1727,6 +2183,33 @@ tasks.test {
         dependsOn("gccCompilerEnginePlanningIsolated")
     }
     configureOracleTestRuntime(this)
+}
+
+tasks.register<Test>("gccSignedSourceQualification") {
+    group = "verification"
+    description = "Requires the exact signed GCC release and source-only boundary controls"
+    testClassesDirs = sourceSets["test"].output.classesDirs
+    classpath = sourceSets["test"].runtimeClasspath
+    useJUnitPlatform()
+    filter {
+        listOf("GccSourceOpenPgpTest", "GccSourceArchiveTest", "GccSignedSourceTest", "GccSignedSourceQualificationTest")
+            .forEach { includeTestsMatching("decompengine.oracle.gcc.$it") }
+        isFailOnNoMatchingTests = true
+    }
+    dependsOn(stageOracleNativeLibraries)
+    doFirst {
+        systemProperty("decompengine.oracle.nativeLibraryDirectory", oracleNativeLibraryDirectory.get().asFile.absolutePath)
+        check(temporaryDir.isDirectory || temporaryDir.mkdirs())
+        systemProperty("java.io.tmpdir", temporaryDir.absolutePath)
+        systemProperty("jna.tmpdir", temporaryDir.absolutePath)
+        environment("TMPDIR", temporaryDir.absolutePath)
+    }
+    environment("DECOMP_REQUIRE_GCC_SIGNED_SOURCE", "1")
+    maxParallelForks = 1
+    maxHeapSize = "512m"
+    timeout.set(Duration.ofMinutes(15))
+    outputs.upToDateWhen { false }
+    outputs.cacheIf("signed GCC source qualification must execute") { false }
 }
 
 // Select the entire class, including future methods, in a worker with no earlier suite RSS peak.
@@ -1803,6 +2286,11 @@ dependencies {
 }
 
 tasks.processResources {
+    dependsOn(generateExportSupervisorReference)
+    from(exportSupervisorReferenceDirectory) {
+        into("export-supervisor")
+        duplicatesStrategy = DuplicatesStrategy.FAIL
+    }
     dependsOn(buildAnalysisIoHelper)
     from(analysisIoHelperMetadata) {
         into("analysis-native-io")
@@ -1830,6 +2318,7 @@ tasks.processResources {
 
 listOf("installDist", "distZip", "distTar").forEach { taskName ->
     tasks.named(taskName) { dependsOn(buildAnalysisIoHelper) }
+    tasks.named(taskName) { dependsOn(generateExportSupervisorChecksum) }
     tasks.named(taskName) {
         dependsOn(":ghidra-bridge:stageBundle")
         dependsOn(stageOracleNativeLibraries)
@@ -1847,17 +2336,63 @@ tasks.named<JavaExec>("run") {
     systemProperty("decompengine.ghidra.bundle", project(":ghidra-bridge").layout.buildDirectory.dir("bundle").get().asFile.absolutePath)
 }
 
-tasks.named<Sync>("installDist") {
-    doLast {
-        destinationDir.resolve("libexec/ghidra").walkTopDown().filter { it.isFile }.forEach { file ->
-            check(file.setLastModified(315532800000L)) { "Could not normalize installed Ghidra timestamp: $file" }
+// Explicit qualification only. No analysis/runtime behavior or ordinary task outcome changes.
+val ghidraOverlapEvidence = providers.gradleProperty("ghidraInstallOverlapEvidence").map { value ->
+    val directory = file(value).toPath().toAbsolutePath().normalize()
+    require(directory.startsWith(layout.buildDirectory.get().asFile.toPath().toAbsolutePath().normalize()))
+    require(Files.isDirectory(directory) && !Files.isSymbolicLink(directory))
+    directory
+}
+fun ghidraOverlapEvent(directory: Path, event: String, detail: String = "") {
+    Files.writeString(directory.resolve("publisher.jsonl"), groovy.json.JsonOutput.toJson(mapOf(
+        "event" to event, "monotonicNs" to System.nanoTime(),
+        "pid" to ProcessHandle.current().pid(), "detail" to detail,
+    )) + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND)
+}
+if (ghidraOverlapEvidence.isPresent) {
+    gradle.taskGraph.afterTask(org.gradle.api.Action<Task> {
+        val task = this
+        if (task.path == ":installDist") {
+            Files.writeString(ghidraOverlapEvidence.get().resolve("task-outcomes.jsonl"),
+                groovy.json.JsonOutput.toJson(mapOf("task" to task.path, "didWork" to task.state.didWork,
+                    "skipped" to task.state.skipped, "skipMessage" to task.state.skipMessage,
+                    "failure" to task.state.failure?.toString())) + "\n",
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND)
         }
+    })
+}
+tasks.named<Sync>("installDist") {
+    inputs.property("atomicGhidraBundlePublicationVersion", 1)
+    preserve { include("libexec/ghidra", "libexec/ghidra/**") }
+    eachFile { if (path.startsWith("libexec/ghidra/")) exclude() }
+    if (ghidraOverlapEvidence.isPresent) {
+        outputs.upToDateWhen { false }
+        doFirst { ghidraOverlapEvent(ghidraOverlapEvidence.get(), "installDist-executing") }
+    }
+    doLast {
+        val evidence = ghidraOverlapEvidence.orNull
+        if (evidence != null) {
+            ghidraOverlapEvent(evidence, "publisher-entry")
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(180)
+            while (!Files.exists(evidence.resolve("publisher-release"))) {
+                check(System.nanoTime() < deadline) { "Ghidra overlap publisher barrier timed out" }
+                Thread.sleep(20)
+            }
+            ghidraOverlapEvent(evidence, "publication-start")
+        }
+        publishGhidraBundle(project(":ghidra-bridge").layout.buildDirectory.dir("bundle").get().asFile.toPath(),
+            destinationDir.resolve("libexec/ghidra").toPath(), if (evidence == null) GhidraPublicationHooks() else
+                GhidraPublicationHooks(
+                    onPublished = { ghidraOverlapEvent(evidence, "replaced", it) },
+                    onDeleted = { ghidraOverlapEvent(evidence, "deleted", it) },
+                ))
+        if (evidence != null) ghidraOverlapEvent(evidence, "publication-end")
     }
 }
 
 tasks.register("verifyGhidraDistributionArchives") {
     group = "verification"
-    description = "Verifies complete bundled Ghidra bytes and executable modes in ZIP and TAR distributions"
+    description = "Verifies complete bundled Ghidra file/directory inventory and modes in ZIP and TAR distributions"
     dependsOn("installDist", "distZip", "distTar")
     doLast {
         fun digest(input: java.io.InputStream): String {
@@ -1873,6 +2408,26 @@ tasks.register("verifyGhidraDistributionArchives") {
             return hash.digest().joinToString("") { byte -> "%02x".format(byte) }
         }
         val staged = project(":ghidra-bridge").layout.buildDirectory.dir("bundle").get().asFile
+        fun posixMode(path: Path): Int {
+            val permissions = Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS)
+            var mode = 0
+            if (PosixFilePermission.OWNER_READ in permissions) mode = mode or 0x100
+            if (PosixFilePermission.OWNER_WRITE in permissions) mode = mode or 0x080
+            if (PosixFilePermission.OWNER_EXECUTE in permissions) mode = mode or 0x040
+            if (PosixFilePermission.GROUP_READ in permissions) mode = mode or 0x020
+            if (PosixFilePermission.GROUP_WRITE in permissions) mode = mode or 0x010
+            if (PosixFilePermission.GROUP_EXECUTE in permissions) mode = mode or 0x008
+            if (PosixFilePermission.OTHERS_READ in permissions) mode = mode or 0x004
+            if (PosixFilePermission.OTHERS_WRITE in permissions) mode = mode or 0x002
+            if (PosixFilePermission.OTHERS_EXECUTE in permissions) mode = mode or 0x001
+            return mode
+        }
+        val expectedDirectories = Files.walk(staged.toPath()).use { paths ->
+            paths.filter { Files.isDirectory(it, LinkOption.NOFOLLOW_LINKS) }
+                .map { staged.toPath().relativize(it).toString().replace(File.separatorChar, '/')
+                    .ifEmpty { "." } }
+                .toList().toSet()
+        }
         val manifest = staged.resolve("bundle.sha256")
         val expected = manifest.readLines().associate { it.substring(66) to it.substring(0, 64) } +
             ("bundle.sha256" to digest(manifest.inputStream()))
@@ -1889,8 +2444,10 @@ tasks.register("verifyGhidraDistributionArchives") {
             zipTree(tasks.named<Zip>("distZip").get().archiveFile),
             tarTree(tasks.named<Tar>("distTar").get().archiveFile),
         )
-        archiveTrees.forEach { tree ->
+        val verification = mutableListOf<Map<String, Any>>()
+        archiveTrees.forEachIndexed { archiveIndex, tree ->
             val observed = mutableSetOf<String>()
+            val observedDirectories = mutableSetOf<String>()
             var referenceObserved = false
             tree.visit {
                 if (!isDirectory && path == referencePath) {
@@ -1899,17 +2456,89 @@ tasks.register("verifyGhidraDistributionArchives") {
                     }
                     referenceObserved = true
                 }
+                if (isDirectory && (path == prefix.trimEnd('/') || path.startsWith(prefix))) {
+                    val relative = if (path == prefix.trimEnd('/')) "."
+                        else path.removePrefix(prefix).trimEnd('/').ifEmpty { "." }
+                    require(observedDirectories.add(relative) && relative in expectedDirectories) {
+                        "Unexpected or duplicate Ghidra archive directory: $relative"
+                    }
+                    val stagedDirectory = if (relative == ".") staged else staged.resolve(relative)
+                    val actualMode = permissions.toUnixNumeric()
+                    require(actualMode == posixMode(stagedDirectory.toPath())) {
+                        "Lost Ghidra archive directory mode: $relative"
+                    }
+                    verification += mapOf("archive" to if (archiveIndex == 0) "zip" else "tar",
+                        "type" to "directory", "path" to relative, "size" to size,
+                        "mode" to actualMode, "lastModifiedMillis" to lastModified)
+                }
                 if (!isDirectory && path.startsWith(prefix)) {
                     val relative = path.removePrefix(prefix)
                     require(observed.add(relative) && relative in expected) { "Unexpected Ghidra archive member: $relative" }
-                    require(digest(open()) == expected.getValue(relative)) { "Changed Ghidra archive member: $relative" }
+                    val actualDigest = digest(open())
+                    require(actualDigest == expected.getValue(relative)) { "Changed Ghidra archive member: $relative" }
                     val expectedMode = if (staged.resolve(relative).canExecute()) 0x1ed else 0x1a4
                     require(permissions.toUnixNumeric() == expectedMode) { "Lost Ghidra archive permissions: $relative" }
+                    verification += mapOf("archive" to if (archiveIndex == 0) "zip" else "tar",
+                        "type" to "file", "path" to relative, "size" to size,
+                        "sha256" to actualDigest, "mode" to permissions.toUnixNumeric(),
+                        "lastModifiedMillis" to lastModified)
                 }
             }
             require(observed == expected.keys) { "Distribution omits bundled Ghidra files" }
+            val implicitDirectories = expectedDirectories - observedDirectories
+            require(implicitDirectories.isEmpty() || implicitDirectories == setOf(".")) {
+                "Distribution omits bundled Ghidra directory entries: ${implicitDirectories.sorted().take(5)}"
+            }
+            if (implicitDirectories.isNotEmpty()) {
+                val rootMode = posixMode(staged.toPath())
+                require(rootMode == 0x1ed) { "Implicit TAR root directory mode is not normalized 0755" }
+                verification += mapOf("archive" to if (archiveIndex == 0) "zip" else "tar",
+                    "type" to "directory", "path" to ".", "size" to 0L,
+                    "mode" to rootMode, "implicit" to true, "lastModifiedMillis" to 0L)
+            }
+            require(observedDirectories + implicitDirectories == expectedDirectories) {
+                "Distribution directory inventory differs from staged bundle"
+            }
             require(referenceObserved) { "Distribution omits the bundled Ghidra deployment reference" }
         }
+        val report = layout.buildDirectory.file("reports/ghidra-distribution-archives.json").get().asFile
+        report.parentFile.mkdirs()
+        report.writeText(groovy.json.JsonOutput.toJson(mapOf("verified" to true, "entries" to verification,
+            "files" to verification.filter { it["type"] == "file" },
+            "directories" to verification.filter { it["type"] == "directory" },
+            "directoryCounts" to verification.filter { it["type"] == "directory" }
+                .groupingBy { it["archive"] }.eachCount())))
+    }
+}
+
+// Compile only this probe against the installed runtime; unrelated test implementations
+// and development main classes must not enter its compile or launch classpath.
+val ghidraOverlapProbeSources = sourceSets.create("ghidraOverlapProbe")
+kotlin.sourceSets.getByName("ghidraOverlapProbe").kotlin.apply {
+    setSrcDirs(listOf("src/test/kotlin"))
+    include("decompengine/project/InstalledGhidraOverlapProbe.kt")
+}
+dependencies {
+    add(ghidraOverlapProbeSources.implementationConfigurationName,
+        files(provider {
+            fileTree(layout.buildDirectory.dir("install/llm_bin_patch/lib")) { include("*.jar") }
+        }).builtBy("installDist"))
+}
+tasks.register("prepareGhidraInstallOverlapProbe") {
+    group = "verification"
+    description = "Builds the test-only probe and records the installed runtime launch inputs"
+    dependsOn("installDist", ghidraOverlapProbeSources.classesTaskName)
+    doLast {
+        val report = layout.buildDirectory.file("ghidra-install-overlap-probe.json").get().asFile
+        report.writeText(groovy.json.JsonOutput.toJson(mapOf(
+            "java" to javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(21)) }
+                .get().executablePath.asFile.absolutePath,
+            "gradleVersion" to gradle.gradleVersion,
+            "kotlinVersion" to "2.4.0",
+            "archive" to File(gradle.gradleUserHomeDir,
+                "caches/decomp-ghidra/ghidra_12.1.3_PUBLIC_20260817.zip").absolutePath,
+            "testClasses" to ghidraOverlapProbeSources.output.classesDirs.files.map { it.absolutePath },
+        )))
     }
 }
 
@@ -1950,6 +2579,45 @@ val verifyAnalysisIoHelperInstalled = tasks.register<JavaExec>("verifyAnalysisIo
         environment("XDG_CACHE_HOME", fixture.resolve("jvm-cache").toString())
         jvmArgs("-XX:-UsePerfData", "-XX:+ErrorFileToStderr", "-XX:-CreateCoredumpOnCrash",
             "-XX:-DumpReplayDataOnError", "-Djava.io.tmpdir=$scratch", "-Djna.tmpdir=$scratch", "-Duser.home=$home")
+        setArgs(listOf(fixture.toString()))
+    }
+}
+
+val verifyExportSupervisorInstalled = tasks.register<JavaExec>("verifyExportSupervisorInstalled") {
+    group = "verification"
+    description = "Authenticates the installed export supervisor from the installed JAR and supervises one worker"
+    dependsOn("installDist", "testClasses")
+    mainClass.set("decompengine.project.GhidraExportSupervisorTest\$InstalledProbe")
+    // Installed application/dependency JARs precede test classes. Only dependency JARs enter from
+    // the test configuration: neither development main classes nor development resources qualify.
+    classpath = files(layout.buildDirectory.dir("install/llm_bin_patch/lib").map {
+        fileTree(it.asFile) { include("*.jar") }
+    }, sourceSets["test"].output.classesDirs,
+        configurations.testRuntimeClasspath.map { entries -> entries.filter { it.isFile && it.extension == "jar" } })
+    doFirst {
+        val installed = layout.buildDirectory.dir("install/llm_bin_patch/libexec").get().asFile.toPath()
+        val helper = installed.resolve("decomp-export-supervisor")
+        val checksum = installed.resolve("decomp-export-supervisor.sha256")
+        require(Files.isRegularFile(helper, LinkOption.NOFOLLOW_LINKS) && Files.size(helper) in 64L..(4L * 1024 * 1024))
+        val helperSha256 = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(helper))
+            .joinToString("") { "%02x".format(it) }
+        require(Files.isRegularFile(checksum, LinkOption.NOFOLLOW_LINKS) &&
+            Files.readString(checksum) == "$helperSha256  decomp-export-supervisor\n" &&
+            Files.getPosixFilePermissions(checksum) == PosixFilePermissions.fromString("rw-r--r--") &&
+            Files.getPosixFilePermissions(helper) == PosixFilePermissions.fromString("rwxr-xr-x")) {
+            "installDist changed the export supervisor, its checksum or their permissions"
+        }
+        val fixture = layout.buildDirectory.dir("export-supervisor-installed-check").get().asFile.toPath()
+            .toAbsolutePath().normalize()
+        val home = fixture.resolve("jvm-home")
+        val scratch = fixture.resolve("jvm-tmp")
+        listOf(fixture, home, scratch).forEach { Files.createDirectories(it) }
+        systemProperties.remove("decompengine.export.supervisor")
+        listOf("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS").forEach { environment.remove(it) }
+        environment("HOME", home.toString())
+        environment("TMPDIR", scratch.toString())
+        jvmArgs("-XX:-UsePerfData", "-XX:+ErrorFileToStderr", "-XX:-CreateCoredumpOnCrash",
+            "-XX:-DumpReplayDataOnError", "-Djava.io.tmpdir=$scratch", "-Duser.home=$home")
         setArgs(listOf(fixture.toString()))
     }
 }
@@ -2060,3 +2728,194 @@ tasks.named("check") {
     dependsOn(verifyLlvmBehaviorHelperDistribution)
     dependsOn(verifyKotlinBootClasspathDistribution)
 }
+
+val verifyAtomicGhidraBundlePublication = tasks.register("verifyAtomicGhidraBundlePublication") {
+    group = "verification"
+    doLast {
+        val base = layout.buildDirectory.dir("1903-publication/fixture").get().asFile.toPath()
+        if (Files.exists(base)) Files.walk(base).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) } }
+        val staged = base.resolve("staged")
+        val installed = base.resolve("installed")
+        Files.createDirectories(staged.resolve("a")); Files.createDirectories(staged.resolve("bin"))
+        Files.createDirectories(staged.resolve("declared-empty/nested"))
+        Files.setPosixFilePermissions(staged.resolve("declared-empty/nested"), PosixFilePermissions.fromString("rwx------"))
+        Files.writeString(staged.resolve("a/x"), "fixture")
+        Files.writeString(staged.resolve("bin/tool"), "tool")
+        Files.setPosixFilePermissions(staged.resolve("bin/tool"), PosixFilePermissions.fromString("rwxr-xr-x"))
+        fun manifest() { Files.writeString(staged.resolve("bundle.sha256"), listOf("a/x", "bin/tool").joinToString("") {
+            "${sha256(staged.resolve(it))}  $it\n"
+        }) }
+        manifest()
+        var assertions = 0
+        fun verify(value: Boolean) { check(value); assertions++ }
+        val published = mutableListOf<String>()
+        publishGhidraBundle(staged, installed, GhidraPublicationHooks(onPublished = { published.add(it) }))
+        verify(published == listOf("a/x", "bin/tool", "bundle.sha256"))
+        verify(Files.isDirectory(installed.resolve("declared-empty/nested")))
+        verify(Files.getPosixFilePermissions(installed.resolve("declared-empty/nested")) == PosixFilePermissions.fromString("rwxr-xr-x"))
+        fun snapshot() = Files.walk(installed).use { paths -> paths.filter { Files.isRegularFile(it) }.toList().associate {
+            installed.relativize(it).toString() to Triple(sha256(it), Files.readAttributes(it, BasicFileAttributes::class.java).fileKey(), Files.getLastModifiedTime(it))
+        } }
+        val first = snapshot(); published.clear()
+        publishGhidraBundle(staged, installed, GhidraPublicationHooks(onPublished = { published.add(it) }))
+        verify(published.isEmpty()); verify(snapshot() == first)
+        verify(Files.isDirectory(installed.resolve("declared-empty/nested")))
+        Files.writeString(installed.resolve("obsolete"), "obsolete")
+        publishGhidraBundle(staged, installed)
+        verify(snapshot() == first)
+        Files.writeString(staged.resolve("a/x"), "changed")
+        val before = snapshot()
+        verify(runCatching { publishGhidraBundle(staged, installed) }.isFailure)
+        verify(snapshot() == before)
+        manifest()
+        verify(runCatching { publishGhidraBundle(staged, installed, GhidraPublicationHooks(atomicMove = { a, b ->
+            throw AtomicMoveNotSupportedException(a.toString(), b.toString(), "fixture")
+        })) }.isFailure)
+        verify(snapshot() == before)
+        publishGhidraBundle(staged, installed)
+        verify(sha256(installed.resolve("a/x")) == sha256(staged.resolve("a/x")))
+        fun fullSnapshot(root: Path): Map<String, List<Any?>> = Files.walk(root).use { paths ->
+            paths.toList().associate { path ->
+                val a = Files.readAttributes(path, PosixFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                root.relativize(path).toString() to listOf(a.fileKey(), a.permissions(), a.owner(),
+                    a.isDirectory, a.isRegularFile, a.isSymbolicLink, a.isOther,
+                    if (a.isRegularFile) sha256(path) else if (a.isSymbolicLink) Files.readSymbolicLink(path).toString() else null)
+            }
+        }
+        fun noTemps() = Files.walk(installed).use { paths ->
+            paths.noneMatch { it.fileName.toString().startsWith(".ghidra-publication-") }
+        }
+        fun refusal(label: String, reason: String?, type: Class<out Throwable> = IllegalArgumentException::class.java,
+                    hooks: GhidraPublicationHooks = GhidraPublicationHooks(), target: Path = installed) {
+            val snapshot = fullSnapshot(installed)
+            val error = runCatching { publishGhidraBundle(staged, target, hooks) }.exceptionOrNull()
+            verify(error != null && type.isInstance(error) && (reason == null || error.message.orEmpty().contains(reason)))
+            verify(fullSnapshot(installed) == snapshot)
+            verify(noTemps())
+            logger.lifecycle("control: $label")
+        }
+        val validManifest = Files.readAllBytes(staged.resolve("bundle.sha256"))
+        val record = String(validManifest).lineSequence().first()
+        listOf("missing entry" to "$record\n", "blank record" to (String(validManifest) + "\n"),
+            "duplicate" to (String(validManifest) + "$record\n"),
+            "traversal" to (record.take(66) + "../escape\n"),
+            "absolute" to (record.take(66) + "/escape\n")).forEach { (label, text) ->
+            Files.writeString(staged.resolve("bundle.sha256"), text)
+            refusal(label, when(label) { "missing entry" -> "Staged inventory mismatch"; "blank record" -> "Invalid manifest record"; "duplicate" -> "Duplicate record"; else -> "Failed requirement" })
+        }
+        Files.write(staged.resolve("bundle.sha256"), byteArrayOf(0xc3.toByte(), 0x28))
+        refusal("malformed UTF8", null, MalformedInputException::class.java)
+        Files.write(staged.resolve("bundle.sha256"), validManifest)
+        val outside = base.resolve("outside")
+        Files.writeString(outside, "independent target")
+        Files.createSymbolicLink(installed.resolve("link"), outside.toAbsolutePath())
+        refusal("symlink target", "Unsafe bundle entry")
+        verify(Files.readString(outside) == "independent target")
+        Files.delete(installed.resolve("link"))
+        val linked = base.resolve("linked")
+        Files.createSymbolicLink(linked, installed.toAbsolutePath())
+        refusal("linked ancestor", "Unsafe ancestor", target = linked.resolve("nested"))
+        Files.delete(linked)
+        val fifo = installed.resolve("fifo")
+        val process = ProcessBuilder("mkfifo", fifo.toString()).start()
+        check(process.waitFor(10, TimeUnit.SECONDS) && process.exitValue() == 0)
+        refusal("FIFO", "Unsafe bundle entry")
+        Files.delete(fifo)
+        Files.createSymbolicLink(staged.resolve("link"), outside.toAbsolutePath())
+        refusal("staged symlink", "Unsafe bundle entry")
+        Files.delete(staged.resolve("link"))
+        refusal("wrong owner", "Unexpected bundle owner", hooks = GhidraPublicationHooks(
+            expectedOwner = object : UserPrincipal { override fun getName() = "synthetic-wrong-owner" }))
+        Files.delete(installed.resolve("a/x")); Files.createDirectory(installed.resolve("a/x"))
+        refusal("file directory conflict", "File/directory conflict")
+        Files.delete(installed.resolve("a/x")); publishGhidraBundle(staged, installed)
+        Files.delete(installed.resolve("declared-empty/nested"))
+        Files.writeString(installed.resolve("declared-empty/nested"), "directory conflict")
+        refusal("declared empty directory conflicts with file", "File/directory conflict")
+        Files.delete(installed.resolve("declared-empty/nested")); Files.createDirectory(installed.resolve("declared-empty/nested"))
+        Files.writeString(staged.resolve("a/x"), "atomic unsupported")
+        manifest()
+        refusal("unsupported atomic move", "synthetic unsupported", AtomicMoveNotSupportedException::class.java,
+            GhidraPublicationHooks(atomicMove = { a, b -> throw AtomicMoveNotSupportedException(a.toString(), b.toString(), "synthetic unsupported") }))
+        publishGhidraBundle(staged, installed)
+        Files.createDirectories(installed.resolve("empty/nested"))
+        Files.writeString(installed.resolve("obsolete"), "old")
+        Files.writeString(installed.resolve(".ghidra-publication-stale.tmp"), "stale")
+        Files.writeString(staged.resolve("a/x"), "ordered x")
+        Files.writeString(staged.resolve("bin/tool"), "ordered tool")
+        manifest()
+        val events = mutableListOf<String>()
+        publishGhidraBundle(staged, installed, GhidraPublicationHooks(
+            onPublished = { events.add("publish:$it") }, onDeleted = { events.add("delete:$it") }))
+        verify(events.take(3) == listOf("publish:a/x", "publish:bin/tool", "publish:bundle.sha256"))
+        verify(events.drop(3).toSet() == setOf("delete:obsolete", "delete:.ghidra-publication-stale.tmp"))
+        verify(!Files.exists(installed.resolve("empty")))
+        verify(fullSnapshot(installed).keys == setOf("", "a", "a/x", "bin", "bin/tool", "bundle.sha256",
+            "declared-empty", "declared-empty/nested"))
+        verify(Files.getPosixFilePermissions(installed.resolve("bin/tool")) == PosixFilePermissions.fromString("rwxr-xr-x"))
+        verify(Files.getPosixFilePermissions(installed.resolve("a/x")) == PosixFilePermissions.fromString("rw-r--r--"))
+        logger.lifecycle("control: changed manifest publication and cleanup ordering, inventory and modes")
+        Files.writeString(staged.resolve("a/x"), "authenticated first")
+        Files.writeString(staged.resolve("bin/tool"), "authenticated second")
+        manifest()
+        val oldTool = sha256(installed.resolve("bin/tool"))
+        val oldManifest = sha256(installed.resolve("bundle.sha256"))
+        val mutation = runCatching { publishGhidraBundle(staged, installed, GhidraPublicationHooks(onPublished = {
+            if (it == "a/x") Files.writeString(staged.resolve("bin/tool"), "unauthenticated mutation")
+        })) }.exceptionOrNull()
+        verify(mutation is IllegalArgumentException && mutation.message.orEmpty().contains("Staged entry changed"))
+        verify(sha256(installed.resolve("a/x")) == sha256(staged.resolve("a/x")))
+        verify(sha256(installed.resolve("bin/tool")) == oldTool && sha256(installed.resolve("bundle.sha256")) == oldManifest)
+        verify(noTemps())
+        logger.lifecycle("control: staged mutation refuses changed bytes after earlier atomic publication")
+        val oldBytes = ByteArray(8 * 1024 * 1024) { (it * 31).toByte() }
+        val newBytes = ByteArray(oldBytes.size) { (it * 17 + 7).toByte() }
+        Files.write(staged.resolve("a/x"), oldBytes); manifest(); publishGhidraBundle(staged, installed)
+        val oldHash = sha256(installed.resolve("a/x"))
+        val oldKey = Files.readAttributes(installed.resolve("a/x"), BasicFileAttributes::class.java).fileKey()
+        Files.write(staged.resolve("a/x"), newBytes); manifest()
+        val newHash = sha256(staged.resolve("a/x"))
+        val ready = CountDownLatch(1)
+        val start = CountDownLatch(1)
+        val moved = CountDownLatch(1)
+        val executor = Executors.newSingleThreadExecutor()
+        Files.newInputStream(installed.resolve("a/x")).use { held ->
+            val reader = executor.submit<List<String>> {
+                val hashes = mutableListOf(sha256(installed.resolve("a/x")))
+                ready.countDown()
+                check(start.await(30, TimeUnit.SECONDS))
+                repeat(16) { hashes.add(sha256(installed.resolve("a/x"))) }
+                check(moved.await(30, TimeUnit.SECONDS))
+                hashes.add(sha256(installed.resolve("a/x")))
+                hashes
+            }
+            try {
+                check(ready.await(30, TimeUnit.SECONDS))
+                publishGhidraBundle(staged, installed, GhidraPublicationHooks(atomicMove = { a, b ->
+                    if (b == installed.toAbsolutePath().resolve("a/x")) start.countDown()
+                    Files.move(a, b, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                    if (b == installed.toAbsolutePath().resolve("a/x")) moved.countDown()
+                }))
+                verify(held.readAllBytes().contentEquals(oldBytes))
+                val hashes = reader.get(30, TimeUnit.SECONDS)
+                verify(hashes.first() == oldHash && hashes.last() == newHash && hashes.all { it == oldHash || it == newHash })
+                verify(sha256(installed.resolve("a/x")) == newHash)
+                verify(Files.readAttributes(installed.resolve("a/x"), BasicFileAttributes::class.java).fileKey() != oldKey)
+            } finally {
+                start.countDown(); moved.countDown(); reader.cancel(true); executor.shutdownNow()
+                check(executor.awaitTermination(30, TimeUnit.SECONDS))
+            }
+        }
+        verify(noTemps())
+        logger.lifecycle("control: 8MiB held stream and concurrent fresh opens, post-publication hash and inode")
+        Files.setPosixFilePermissions(staged.resolve("a/x"), PosixFilePermissions.fromString("rw-r----x"))
+        val distributionMode = PosixFilePermissions.fromString(
+            if (staged.resolve("a/x").toFile().canExecute()) "rwxr-xr-x" else "rw-r--r--")
+        publishGhidraBundle(staged, installed)
+        verify(Files.getPosixFilePermissions(installed.resolve("a/x")) == distributionMode)
+        logger.lifecycle("control: executable mode matches distribution access semantics")
+        logger.lifecycle("source SHA-256: ${sha256(project.file("build.gradle.kts").toPath())}")
+        logger.lifecycle("verifyAtomicGhidraBundlePublication: $assertions assertions passed")
+    }
+}
+tasks.named("check") { dependsOn(verifyAtomicGhidraBundlePublication) }
