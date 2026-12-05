@@ -197,23 +197,43 @@ it('explains when other attempt query state leaves no room for the catalog in th
   } finally { auth.dispose(); cleanup(); }
 });
 
-it('keeps the browser scroll position when a restored list takes focus, but not after an explicit read', async () => {
+it('restores the applied artifact checkbox after each refused filter change', async () => {
   const auth = await session();
-  const focus = vi.spyOn(HTMLElement.prototype, 'focus');
-  const headingFocus = () => focus.mock.contexts.flatMap((element, index) =>
-    (element as HTMLElement).id === 'artifact-catalog-title' ? [focus.mock.calls[index]![0]] : []);
-  history.replaceState(null, '', `${overview}?${validation}&artifacts=run`);
+  const search = '?artifacts=run&note='.padEnd(4096, 'a');
+  history.replaceState(null, '', overview + search);
   try {
     render(<App basePath="/nested" session={auth} />);
-    expect(await screen.findByText('Showing 3 artifacts on this page.')).toBeTruthy();
-    await waitFor(() => expect(headingFocus()).toEqual([{ preventScroll: true }]));
-    fireEvent.click(screen.getByRole('button', { name: 'Next artifact page' }));
-    expect(await screen.findByText('Showing 1 artifacts on this page.')).toBeTruthy();
-    await waitFor(() => expect(headingFocus()).toEqual([{ preventScroll: true }, undefined]));
-    await traverse('back', `${overview}?${validation}&artifacts=run`);
-    expect(await screen.findByText('Showing 3 artifacts on this page.')).toBeTruthy();
-    await waitFor(() => expect(headingFocus()).toEqual([{ preventScroll: true }, undefined, { preventScroll: true }]));
-  } finally { focus.mockRestore(); auth.dispose(); cleanup(); }
+    await screen.findByText('Showing 3 artifacts on this page.');
+    const entries = history.length;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      fireEvent.click(revisionFilter());
+      await screen.findByText(/^The address is too long to also save the artifact list/u);
+      expect(revisionFilter()).toHaveProperty('checked', false);
+      expect(location.search).toBe(search);
+      expect(history.length).toBe(entries);
+      expect(artifactReads()).toEqual([catalog('')]);
+    }
+  } finally { auth.dispose(); cleanup(); }
+});
+
+it('restores the list opener when Back removes the focused page control and preserves unrelated focus on Forward', async () => {
+  const auth = await session();
+  history.replaceState(null, '', overview);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'List retained artifacts' }));
+    await screen.findByText('Showing 3 artifacts on this page.');
+    const heading = screen.getByRole('heading', { name: 'Retained artifacts' });
+    expect(document.activeElement).toBe(heading);
+    screen.getByRole('button', { name: 'Next artifact page' }).focus();
+    await traverse('back', overview);
+    expect(document.activeElement).toBe(await screen.findByRole('button', { name: 'List retained artifacts' }));
+    const otherPanel = screen.getByRole('link', { name: 'Evidence' });
+    otherPanel.focus();
+    await traverse('forward', overview + '?artifacts=run');
+    await screen.findByText('Showing 3 artifacts on this page.');
+    expect(document.activeElement).toBe(otherPanel);
+  } finally { auth.dispose(); cleanup(); }
 });
 
 it('parses only the closed catalog keys and preserves other attempt query state', () => {
@@ -229,3 +249,20 @@ it('parses only the closed catalog keys and preserves other attempt query state'
   expect(artifactRouteSearch('', { scope: 'revision', cursor: null })).toBe('?artifacts=revision');
   expect(() => artifactRouteSearch('', { scope: 'run', cursor: '../x' })).toThrow();
 });
+
+it('treats an over-long address without catalog keys as absent, and explains one that carries them', async () => {
+  const auth = await session();
+  history.replaceState(null, '', `${overview}?x=${'y'.repeat(4100)}`);
+  try {
+    const view = render(<App basePath="/nested" session={auth} />);
+    expect(await screen.findByRole('button', { name: 'List retained artifacts' })).toBeTruthy();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(screen.queryByRole('alert')).toBeNull();
+    view.unmount();
+    history.replaceState(null, '', `${overview}?artifacts=run&x=${'y'.repeat(4100)}`);
+    render(<App basePath="/nested" session={auth} />);
+    expect(await screen.findByText(/The address is too long to also save the artifact list/u)).toBeTruthy();
+    expect(screen.queryByText(/invalid or no longer applies/u)).toBeNull();
+    expect(artifactReads()).toEqual([]);
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);

@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { assertAudit, auditFixtures, auditProfileEvidence, auditViewports, captureOutputSignatureChart, chartCaptureSets, engineSupplementalInteractionContexts, measureContrast, measureFocus, measureOutputSignatureChart, measurePage } from './packaged-browser-audit.mjs';
-import { isPlaywrightScreenshotCspViolation, openEngineAuditPage, serveEngineAuditFixtures } from './packaged-browser-engine-adapter.mjs';
+import { checkActivityTraversalFocus, isPlaywrightScreenshotCspViolation, openEngineAuditPage, serveEngineAuditFixtures } from './packaged-browser-engine-adapter.mjs';
 import { attachExceptionContext, summarizeExceptionContexts } from './packaged-browser-exception-context.mjs';
 
 // Cross-engine packaged smoke and audit (#631). The DevTools-based check-packaged-web-browser.mjs
@@ -644,7 +644,11 @@ async function auditWithFixtures(origin, fixtures, fulfilled, unmapped) {
         }
         throw new Error(`Tab did not reach ${label}`);
       };
-      keyboard = { steps: [] };
+      record.exceptionContext.auditPhase = 'activity traversal focus';
+      const traversalPage = await created.newPage();
+      await checkActivityTraversalFocus(traversalPage, origin, fixtures.pages.find(page => page.name === 'attempt activity').path);
+      await traversalPage.close();
+      keyboard = { steps: [], activityTraversalFocus: true };
       const overview = fixtures.pages.find((page) => page.name === 'attempt overview');
       await open(target, overview, 'keyboard commands');
       for (const [mode, command, key, done] of [['retry', 'Retry as a new attempt', ' ', `Open new attempt ${fixtures.retriedRunId}`],

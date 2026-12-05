@@ -2,6 +2,7 @@ import { activityCopy as copy, activityHistoryCopy, runCopy } from '../copy/atte
 import { message as displayMessage } from '../shared/messages';
 import { PrivateSessionContext, usePrivateTransport } from '../session/PrivateTransport';
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useLocation } from 'preact-iso/router';
 import { ApiClientError, withApiFailureReference } from '../api/client';
 import type { Snapshot, WebEvent } from '../api/generated';
 import { ActivityReceiptAge } from './ActivityReceiptAge';
@@ -15,7 +16,10 @@ import { createUsageDisplay, isContextUsageUpdate } from './usageDisplay';
 import { ActivityHistory } from './ActivityHistory';
 import { ActivityStages } from './ActivityStages';
 import { useIdentityDigests } from './activityCorrelation';
-import { activityWindowLocation, activityWindowSearch, type ActivityNavigation } from './activityNavigation';
+import { activityCategoryLocation, activityCategorySearch, activityWindowLocation, activityWindowLinks,
+  type ActivityNavigation } from './activityNavigation';
+import { AddressTooLong } from '../shared/addressLength';
+import { useTraversalFocus } from '../shared/traversalFocus';
 import { appPath, runViewPath } from '../app/paths';
 import { isDeletedJob } from '../shared/retainMetadata';
 import { jobCopy } from '../copy/job';
@@ -24,26 +28,38 @@ const capacity = 200;
 type ActivityPosition = { initialized: boolean; cursor: string | null; rows: WebEvent[]; last: WebEvent | null };
 type ActivityDisplay = { position: ActivityPosition; receipt: ActivityReceiptTime };
 
-/** Retained journal observations are display evidence, never acceptance receipts. */
-export function Activity({ jobId, runId, basePath, navigation, onDeleted }: {
+type ActivityProps = {
   jobId: string; runId: string; basePath: string; navigation?: ActivityNavigation;
   /** A confirmed RESOURCE_GONE tombstone (never an ordinary EVENT_GAP) ends the whole routed attempt. */
   onDeleted?: (failure: unknown) => void;
-}) {
+};
+
+/** Retained journal observations are display evidence, never acceptance receipts. */
+export function Activity(props: ActivityProps) {
+  // Back or Forward between a saved window and live activity swaps the whole panel; this root survives the swap, so
+  // focus removed with one panel lands on the first available control of the panel restored (#495).
+  const root = useRef<HTMLDivElement>(null);
+  useTraversalFocus(root, props.navigation?.search ?? '',
+    () => root.current?.querySelector<HTMLElement>('button:not(:disabled), select:not(:disabled), a[href]'));
+  return <div ref={root}><ActivityPanel {...props} /></div>;
+}
+
+function ActivityPanel({ jobId, runId, basePath, navigation, onDeleted }: ActivityProps) {
   let window: ReturnType<typeof activityWindowLocation>;
   try { window = activityWindowLocation(navigation?.search ?? ''); }
-  catch {
+  catch (failure: unknown) {
+    const live = activityWindowLinks(runViewPath(basePath, jobId, runId, 'activity'), navigation?.search ?? '').live;
     return <section aria-labelledby="activity-history-title">
       <h2 id="activity-history-title">{activityHistoryCopy.title}</h2>
-      <p role="alert">{activityHistoryCopy.invalid}</p>
-      <a href={runViewPath(basePath, jobId, runId, 'activity')}>{activityHistoryCopy.fresh}</a>
+      <p role="alert">{failure instanceof AddressTooLong ? activityHistoryCopy.tooLong : activityHistoryCopy.invalid}</p>
+      {live ? <a href={live}>{activityHistoryCopy.fresh}</a> : <p>{activityHistoryCopy.linkTooLong}</p>}
     </section>;
   }
   return window && navigation ? <ActivityHistory jobId={jobId} runId={runId} basePath={basePath} navigation={navigation} window={window} {...(onDeleted ? { onDeleted } : {})} />
-    : <LiveActivity jobId={jobId} runId={runId} basePath={basePath} windowLinks={navigation !== undefined} {...(onDeleted ? { onDeleted } : {})} />;
+    : <LiveActivity jobId={jobId} runId={runId} basePath={basePath} windowSearch={navigation?.search} {...(onDeleted ? { onDeleted } : {})} />;
 }
 
-function LiveActivity({ jobId, runId, basePath, windowLinks, onDeleted }: { jobId: string; runId: string; basePath: string; windowLinks: boolean; onDeleted?: (failure: unknown) => void }) {
+function LiveActivity({ jobId, runId, basePath, windowSearch, onDeleted }: { jobId: string; runId: string; basePath: string; windowSearch: string | undefined; onDeleted?: (failure: unknown) => void }) {
   const deletedHandler = useRef(onDeleted); deletedHandler.current = onDeleted;
   const session = useContext(PrivateSessionContext);
   const { client, stream } = usePrivateTransport(basePath);
@@ -62,7 +78,32 @@ function LiveActivity({ jobId, runId, basePath, windowLinks, onDeleted }: { jobI
   const [rows, setRows] = useState<WebEvent[]>([]);
   const [error, setError] = useState('');
   const [deleted, setDeleted] = useState(false);
-  const [group, setGroup] = useState<'all' | ActivityGroup>('all');
+  // On the routed Overview and Activity views the category filter is attempt URL state, replaced in place as it is
+  // refined (#495). The task digest input stays in this view only. The router-less embedding keeps both locally.
+  const route = useLocation();
+  const routedAddress = route.url ? new URL(route.url, window.location.origin) : null;
+  const savedCategory = routedAddress ? activityCategoryLocation(routedAddress.search) : null;
+  const [localGroup, setLocalGroup] = useState<'all' | ActivityGroup>('all');
+  // A category that would make the address too long is refused in place; the filter and address stay as they were.
+  const [overflow, setOverflow] = useState<string | null>(null);
+  const group = savedCategory ? savedCategory.group : localGroup;
+  /** Applies the category, or refuses it in place and returns false so the control shows the applied one again. */
+  const setGroup = (next: 'all' | ActivityGroup): boolean => {
+    if (!routedAddress) { setLocalGroup(next); return true; }
+    // A late change from a view the user already left must not rewrite another address.
+    if (window.location.pathname !== routedAddress.pathname) return false;
+    const current = window.location.search;
+    if (current === routedAddress.search && savedCategory?.group === next && !savedCategory.invalid && !savedCategory.tooLong) {
+      setOverflow(null);
+      return true;
+    }
+    let search: string;
+    try { search = activityCategorySearch(current, next); }
+    catch { setOverflow(current); return false; }
+    setOverflow(null);
+    if (search !== current) route.route(`${routedAddress.pathname}${search}`, true);
+    return true;
+  };
   const [taskDigest, setTaskDigest] = useState('');
   const [reset, setReset] = useState(0);
   const pageAfter = useRef<string | null>(null);
@@ -211,6 +252,10 @@ function LiveActivity({ jobId, runId, basePath, windowLinks, onDeleted }: { jobI
 
   const identities = useIdentityDigests(snapshot?.run ?? null);
   const visible = rows.filter(event => matchesActivity(event, group, taskDigest));
+  const through = rows.at(-1)?.cursor;
+  const pausedWindow = windowSearch !== undefined && !following && pageAfter.current && through && pageAfter.current !== through
+    ? activityWindowLinks(runViewPath(basePath, jobId, runId, 'activity'), windowSearch)
+      .saved({ after: pageAfter.current, through, event: null }) : undefined;
   return <section aria-labelledby="activity-title">
     <h2 id="activity-title">{copy.retainedActivity}</h2>
     <p>{copy.journalObservationsDoNotEstablishValidationOrAcceptanceMessageText}</p>
@@ -227,12 +272,18 @@ function LiveActivity({ jobId, runId, basePath, windowLinks, onDeleted }: { jobI
       position.current = { initialized: false, cursor: null, rows: [], last: null };
       setRows([]); setSnapshot(null); setLastRead(null); setRetry(0); failures.current = 0; streamFailures.current = 0; fallback.current = streamingUnavailable; setPeriodic(streamingUnavailable); reconcile.current = true; setError(''); setReset(value => value + 1); setFollowing(true);
     }}>{copy.readFreshActivityHistory}</button>
-    {windowLinks && !following && pageAfter.current && rows.at(-1)?.cursor && pageAfter.current !== rows.at(-1)!.cursor && <p>
-      <a href={`${runViewPath(basePath, jobId, runId, 'activity')}${activityWindowSearch({ after: pageAfter.current, through: rows.at(-1)!.cursor!, event: null })}`}>{activityHistoryCopy.save}</a>
-    </p>}
+    {pausedWindow !== undefined && <p>{pausedWindow === null ? activityHistoryCopy.linkTooLong
+      : <a href={pausedWindow}>{activityHistoryCopy.save}</a>}</p>}
     <fieldset class="activity-filters">
       <legend>{copy.filterThisActivityPage}</legend>
-      <label>{copy.observationCategory}<select value={group} onChange={event => setGroup(event.currentTarget.value as 'all' | ActivityGroup)}>
+      {savedCategory?.invalid && <p role="alert">{copy.savedCategoryInvalid}</p>}
+      {savedCategory?.tooLong && <p role="alert">{copy.savedCategoryTooLong}</p>}
+      {overflow !== null && overflow === routedAddress?.search && <p role="alert">{copy.categoryAddressTooLong}</p>}
+      <label>{copy.observationCategory}<select value={group} onChange={event => {
+        // A refused change leaves no state change to re-render, so the control is reset to the applied category here.
+        const control = event.currentTarget;
+        if (!setGroup(control.value as 'all' | ActivityGroup)) control.value = group;
+      }}>
           <option value="all">{copy.allObservations}</option><option value="stages">{copy.stages}</option>
           <option value="messages">{copy.messageMetadata}</option><option value="plans">{copy.planMetadata}</option>
           <option value="usage">{copy.usageAndAgentOutcomes}</option><option value="tools">{copy.toolsAndChanges}</option><option value="other">{copy.otherObservations}</option>
@@ -240,7 +291,7 @@ function LiveActivity({ jobId, runId, basePath, windowLinks, onDeleted }: { jobI
       </label>
       <label>{copy.taskDigestContains}<input value={taskDigest} maxLength={64} onInput={event => setTaskDigest(event.currentTarget.value)} />
       </label>
-      <button type="button" onClick={() => { setGroup('all'); setTaskDigest(''); }}>{copy.clearActivityFilters}</button>
+      <button type="button" onClick={() => { if (setGroup('all')) setTaskDigest(''); }}>{copy.clearActivityFilters}</button>
       <p>{copy.filtersApplyOnlyToTheCurrentPageAndDoNot}</p>
     </fieldset>
     <p role="status">{displayMessage(copy.deliveryStatus, {

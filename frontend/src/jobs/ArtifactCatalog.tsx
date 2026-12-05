@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
+import { useTraversalFocus } from '../shared/traversalFocus';
 import { useLocation } from 'preact-iso/router';
 import type { Artifacts } from '../api/generated';
 import { ApiClientError, withApiFailureReference } from '../api/errors';
@@ -7,6 +8,7 @@ import { message, textMessage } from '../shared/messages';
 import { usePrivateTransport } from '../session/PrivateTransport';
 import { formatExactBytes } from './metadataFormat';
 import { isDeletedJob } from '../shared/retainMetadata';
+import { AddressTooLong, ownsQuery, replaceOwnedQuery } from '../shared/addressLength';
 
 const ARTIFACT_PAGE_LIMIT = 50;
 
@@ -38,8 +40,10 @@ function invalidLocation(): never { throw new Error('The saved artifact selectio
 
 /** Read only this catalog's keys; other attempt query state, such as validation selection, is left to its owner. */
 export function artifactLocation(search: string): ArtifactLocation {
-  if (search.length > 4096) return invalidLocation();
-  const params = new URLSearchParams(search), scopes = params.getAll(SCOPE_KEY), cursors = params.getAll(CURSOR_KEY);
+  // An over-long address without catalog keys is another owner's; with them it throws AddressTooLong, not invalid.
+  const params = ownsQuery(search, key => key === SCOPE_KEY || key === CURSOR_KEY);
+  if (params === null) return null;
+  const scopes = params.getAll(SCOPE_KEY), cursors = params.getAll(CURSOR_KEY);
   if (scopes.length === 0) return cursors.length === 0 ? null : invalidLocation();
   const [scope] = scopes, [cursor] = cursors;
   if (scopes.length !== 1 || cursors.length > 1 || (scope !== 'run' && scope !== 'revision')
@@ -49,13 +53,12 @@ export function artifactLocation(search: string): ArtifactLocation {
 
 /** Replace only the catalog keys in the current attempt query. */
 export function artifactRouteSearch(current: string, next: ArtifactLocation): string {
-  const params = new URLSearchParams(current);
-  params.delete(SCOPE_KEY); params.delete(CURSOR_KEY);
+  const params = new URLSearchParams();
   if (next !== null) {
     params.set(SCOPE_KEY, next.scope);
     if (next.cursor !== null) params.set(CURSOR_KEY, next.cursor);
   }
-  const encoded = params.toString(), search = encoded ? `?${encoded}` : '';
+  const search = replaceOwnedQuery(current, key => key === SCOPE_KEY || key === CURSOR_KEY, params);
   artifactLocation(search);
   return search;
 }
@@ -68,7 +71,7 @@ type Selection = { request: number; revisionOnly: boolean; cursor: string | null
  * embedding has no router and keeps the same selection in component state.
  */
 function useCatalogSelection(revisionId: string | null): {
-  selection: Selection; invalid: boolean; tooLong: boolean; select: (next: Selection, replace?: boolean) => void;
+  search: string; selection: Selection; invalid: boolean; tooLong: boolean; select: (next: Selection, replace?: boolean) => void;
   /** Set by an explicit control so the next completed read moves focus with scrolling; restores keep the browser's scroll. */
   activated: { current: boolean };
 } {
@@ -77,16 +80,16 @@ function useCatalogSelection(revisionId: string | null): {
   const [refresh, setRefresh] = useState(0);
   const [overflow, setOverflow] = useState<string | null>(null);
   const activated = useRef(false);
-  if (!route.url) return { selection: local, invalid: false, tooLong: false, activated, select: next => { activated.current = true; setLocal(next); } };
+  if (!route.url) return { search: '', selection: local, invalid: false, tooLong: false, activated, select: next => { activated.current = true; setLocal(next); } };
   const address = new URL(route.url, window.location.origin);
-  let saved: ArtifactLocation = null, invalid = false;
+  let saved: ArtifactLocation = null, invalid = false, savedTooLong = false;
   try {
     saved = artifactLocation(address.search);
     if (saved?.scope === 'revision' && revisionId === null) { saved = null; invalid = true; }
-  } catch { invalid = true; }
+  } catch (failure: unknown) { if (failure instanceof AddressTooLong) savedTooLong = true; else invalid = true; }
   const selection = saved === null ? { request: 0, revisionOnly: false, cursor: null }
     : { request: 1 + refresh, revisionOnly: saved.scope === 'revision', cursor: saved.cursor };
-  return { selection, invalid, tooLong: overflow === address.search, activated, select: (next, replace = false) => {
+  return { search: address.search, selection, invalid, tooLong: savedTooLong || overflow === address.search, activated, select: (next, replace = false) => {
     // A late click from a view the user already left must not rewrite another address.
     if (window.location.pathname !== address.pathname) return;
     const current = window.location.search;
@@ -125,19 +128,22 @@ export function ArtifactCatalog({ jobId, runId, revisionId, basePath, onDeleted 
   const { client } = usePrivateTransport(basePath);
   const deletedHandler = useRef(onDeleted); deletedHandler.current = onDeleted;
   const heading = useRef<HTMLHeadingElement>(null);
-  const { selection, invalid, tooLong, select, activated } = useCatalogSelection(revisionId);
+  const section = useRef<HTMLElement>(null);
+  const readControl = useRef<HTMLButtonElement>(null);
+  const { search, selection, invalid, tooLong, select, activated } = useCatalogSelection(revisionId);
   const [state, setState] = useState<{ key: string; loading: boolean; data: Artifacts | null; error: string }>({ key: '', loading: false, data: null, error: '' });
   const filter = selection.revisionOnly ? revisionId : null;
   const key = [jobId, runId, filter, selection.cursor, selection.request].join('/');
   useEffect(() => {
     if (!selection.request) return undefined;
     const controller = new AbortController(), explicit = activated.current;
+    const origin = document.activeElement;
     activated.current = false;
     setState({ key, loading: true, data: null, error: '' });
     void client.get('artifacts', artifactCatalogRoute(jobId, runId, filter, selection.cursor), { signal: controller.signal }).then(response => {
       if (controller.signal.aborted) return;
       setState({ key, loading: false, data: bindArtifactCatalog(response.data, jobId, runId, filter), error: '' });
-      heading.current?.focus(explicit ? undefined : { preventScroll: true });
+      if (explicit && (document.activeElement === origin || document.activeElement === document.body)) heading.current?.focus();
     }).catch((failure: unknown) => {
       if (controller.signal.aborted) return;
       if (isDeletedJob(failure) && deletedHandler.current) { deletedHandler.current(failure); return; }
@@ -147,14 +153,21 @@ export function ArtifactCatalog({ jobId, runId, revisionId, basePath, onDeleted 
   }, [client, key]);
   const current = state.key === key ? state : { key, loading: selection.request > 0, data: null, error: '' };
   const data = current.data;
-  return <section aria-labelledby="artifact-catalog-title" class="artifact-catalog">
+  useTraversalFocus(section, search, () => selection.request ? heading.current : readControl.current, !current.loading);
+  return <section ref={section} aria-labelledby="artifact-catalog-title" class="artifact-catalog">
     <h2 id="artifact-catalog-title" ref={heading} tabIndex={-1}>{copy.title}</h2>
     <p>{copy.boundary}</p>
     {invalid && <p role="alert">{copy.invalidSaved}</p>}
     {tooLong && <p role="alert">{copy.addressTooLong}</p>}
     {revisionId !== null && <label><input type="checkbox" checked={selection.revisionOnly} disabled={current.loading}
-      onChange={event => { select({ request: selection.request || 1, revisionOnly: (event.target as HTMLInputElement).checked, cursor: null }); }} /> {copy.revisionOnly}</label>}
-    <button type="button" disabled={current.loading} onClick={() => { select({ ...selection, request: selection.request + 1, cursor: null }, selection.request > 0); }}>
+      onChange={event => {
+        const checkbox = event.currentTarget, revisionOnly = checkbox.checked;
+        // The browser toggled this control before the event. Keep it at the applied value
+        // until selection succeeds, including repeat refusals that cause no render.
+        checkbox.checked = selection.revisionOnly;
+        select({ request: selection.request || 1, revisionOnly, cursor: null });
+      }} /> {copy.revisionOnly}</label>}
+    <button ref={readControl} type="button" disabled={current.loading} onClick={() => { select({ ...selection, request: selection.request + 1, cursor: null }, selection.request > 0); }}>
       {selection.request ? copy.refresh : copy.read}</button>
     {current.loading && <p role="status">{copy.loading}</p>}
     {current.error && <p role="alert">{current.error}</p>}
