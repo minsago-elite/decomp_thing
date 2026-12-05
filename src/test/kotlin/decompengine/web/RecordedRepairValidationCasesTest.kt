@@ -1143,7 +1143,6 @@ class RecordedRepairValidationCasesTest {
             for (name in listOf("summary", "validationCases", "validationFailure")) assertEquals(JsonNull, fallback.getValue(name), name)
             assertEquals(listOf(JsonPrimitive(VALIDATION_PREVIEWS_UNSUPPORTED_LIMITATION)) + report.getValue("limitations").jsonArray,
                 fallback.getValue("limitations").jsonArray.toList())
-            assertTrue(RECORDED_VALIDATION_PREVIEW_WITHHELD in VALIDATION_PREVIEWS_UNSUPPORTED_LIMITATION)
             assertTrue(VALIDATION_PREVIEWS_UNSUPPORTED_LIMITATION.length <= 500)
             // Identity, binding and every authority field are the declared report's: only the detail is absent.
             val detail = setOf("state", "summary", "validationCases", "limitations")

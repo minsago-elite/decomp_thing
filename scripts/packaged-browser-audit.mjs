@@ -368,7 +368,7 @@ export function auditFixtures(repo, buildId) {
   const validation = bound('report-validation-withheld-previews', { jobId, runId, revisionId: owner.candidateId });
   // A read that does not declare withheld previews gets the report without case detail, as from the server.
   const validationFallback = bound('report-validation-withheld-previews-v1-fallback', { jobId, runId, revisionId: owner.candidateId });
-  const withheldPreview = 'Preview withheld by the server’s privacy policy.';
+  const withheldPreview = 'Preview withheld by the server’s redaction policy.';
   const routes = [
     [/^\/bootstrap$/, () => ok(bootstrap)],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}/controls$`), () => ok(controlsFor())],

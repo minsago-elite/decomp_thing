@@ -21,7 +21,7 @@ const declaredWire = wire('report-validation-withheld-previews');
 const fallbackWire = wire('report-validation-withheld-previews-v1-fallback');
 const historyWire = wire('validation-history-withheld-previews');
 const cleanWire = wire('report-normal-cases');
-const withheldText = 'Preview withheld by the server’s privacy policy';
+const withheldText = 'Preview withheld by the server’s redaction policy';
 // The credential, its cut bytes and the output around them, in every spelling a preview could show.
 const recordedBytes = ['日', 'e6 97 a5', '41 41', 'AAAA', 'canary-for-validation'];
 
@@ -80,9 +80,9 @@ describe('withheld validation previews across client versions', () => {
     const fallback = originalDecode(fallbackWire).data, declared = decodeResponse(declaredWire, 'report').data;
     expect(fallback.state).toBe('partial');
     expect(fallback.summary).toBeNull(); expect(fallback.validationCases).toBeNull(); expect(fallback.validationFailure).toBeNull();
-    expect(fallback.limitations[0]).toContain(withheldText);
+    expect(fallback.limitations[0]).toContain('An output preview on this page is withheld by the server’s redaction policy, and this client did not declare that it can display one');
     expect(fallback.limitations[0]).toContain('forward the X-Decomp-Validation-Previews request header');
-    expect(fallback.limitations[0]).toContain('No output bytes are served and no case result is inferred');
+    expect(fallback.limitations[0]).toContain('The recorded validation is unchanged. Reload the workbench to read the other case facts; the withheld bytes are not served to any client.');
     expect(fallback.limitations.slice(1)).toEqual(declared.limitations);
     // Identity, binding and authority are those of the report a declaring client reads.
     for (const key of ['reportId', 'binding', 'reportType', 'adapterVersion', 'producerSchemaVersion', 'authority',
@@ -96,7 +96,7 @@ describe('withheld validation previews across client versions', () => {
     // The consumer's admission of a report is unchanged since the original client; only the decoder differs.
     const { view } = await inspect(JSON.stringify(originalDecode(fallbackWire)));
     expect(screen.getByText('Report state: partial')).toBeTruthy();
-    expect(screen.getByText(new RegExp(`^${withheldText}: the server did not receive a request for withheld previews`))).toBeTruthy();
+    expect(screen.getByText(/^An output preview on this page is withheld by the server’s redaction policy, and this client did not declare that it can display one, so the page’s case rows and result summary are omitted here\./)).toBeTruthy();
     expect(screen.getByText('Verified case details are unavailable for this receipt. No case result is inferred.')).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.queryByRole('table', { name: 'Recorded validation cases' })).toBeNull();

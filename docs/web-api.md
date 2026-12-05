@@ -2749,8 +2749,9 @@ A withheld preview keeps `totalBytes`, `prefixBytes` and `truncated` and carries
 withheld. Byte counts, comparison flags, the case outcome, the summary and the complete-corpus comparison index are
 unchanged: they describe the retained full-byte observation, which the policy does not alter. Streams recorded as
 equal hold equal bytes, so both of their previews are withheld or neither is; consumers reject a report where they
-differ, and they do not check a withheld prefix against the comparison flag. The SPA and the legacy job page show
-"Preview withheld by the server’s privacy policy" in place of both spellings.
+differ, and they do not check a withheld prefix against the comparison flag. In place of both spellings the SPA
+shows "Preview withheld by the server’s redaction policy." and the legacy job page shows "Preview withheld by the
+server’s privacy policy".
 
 Redaction is unconditional. How a withheld prefix is represented is negotiated, because a v1 client released before
 withheld previews cannot read one: its decoder drops the unknown `withheld` property and then rejects the whole
@@ -2769,9 +2770,12 @@ Reopening the selection requests that page of the same report.
 
 The original v1 contract has no value for an absent prefix of a compared stream, requires every row of a case page
 and requires a `partial` report to carry no summary, so the undeclared response cannot keep part of the page. It
-keeps the report identity, binding, authority and acceptance fields, and its first limitation states that previews
-were withheld by the server’s privacy policy, that no output bytes are served and that no case result is
-inferred; the declared report's limitations follow it. It never carries placeholder bytes. Pages of the same
+keeps the report identity, binding, authority and acceptance fields, and its first limitation states that an output
+preview on the page is withheld by the server’s redaction policy, that the client did not declare it can display
+one so the page’s case rows and result summary are omitted, that the recorded validation is unchanged and that
+the withheld bytes are not served to any client. It tells the reader to reload the workbench and, if a current
+workbench shows it, to ask an administrator to forward the request header; the declared report's limitations
+follow it. It never carries placeholder bytes. Pages of the same
 receipt without a withheld prefix stay fully available to both kinds of client, including the summary and the
 complete-corpus comparison index.
 
