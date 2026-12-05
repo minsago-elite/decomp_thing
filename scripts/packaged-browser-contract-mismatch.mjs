@@ -38,6 +38,7 @@ export async function captureScreenshotEvidence(target, name, capture, readPng) 
 export function incompatibleBootstrapEnvelope(now = Date.now()) {
   assert.ok(Number.isSafeInteger(now) && now >= 0, 'Bootstrap fixture clock must be a nonnegative safe integer');
   const data = structuredClone(bootstrapFixture.data);
+  data.basePath = '/nested/';
   data.apiVersions = [2];
   data.sessionExpiresAt = new Date(now + 300_000).toISOString();
   const requestId = '123e4567-e89b-42d3-a456-426614174099';

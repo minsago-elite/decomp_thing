@@ -47,6 +47,7 @@ test('constructs a source-bound unsupported bootstrap without changing its envel
   const parsed = JSON.parse(envelope.body);
   assert.equal(parsed.apiVersion, 1);
   assert.equal(parsed.kind, 'bootstrap');
+  assert.equal(parsed.data.basePath, '/nested/');
   assert.deepEqual(parsed.data.apiVersions, [2]);
   assert.equal(Date.parse(parsed.data.sessionExpiresAt), 1_800_000_300_000);
   assert.equal(envelope.sha256.length, 64);

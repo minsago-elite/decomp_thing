@@ -2,7 +2,7 @@ import { assetRecoveryNoticeCopy as copy, buildMismatchCopy, contractMismatchCop
 import { message as displayMessage } from './messages';
 import { useContext, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { PrivateSessionContext } from '../session/PrivateTransport';
-import type { BrowserSession, SessionState } from '../session/session';
+import { useSession } from '../session/useSession';
 import type { AssetRecovery } from '../app/assetRecovery';
 import type { BuildIdentity } from '../app/buildIdentity';
 import type { ReloadGuard } from '../app/reloadGuard';
@@ -74,16 +74,6 @@ export function BuildMismatchNotice({ identity, serverBuild, reload, guard }: {
   );
 }
 
-function useSessionState(session: BrowserSession | null): SessionState | null {
-  const [state, setState] = useState<SessionState | null>(() => session?.snapshot() ?? null);
-  useLayoutEffect(() => {
-    if (!session) { setState(null); return undefined; }
-    setState(session.snapshot());
-    return session.subscribe(setState);
-  }, [session]);
-  return state;
-}
-
 /**
  * #632: after the server answers with a contract this page cannot read, the session status
  * (which owns the announcement) advises a reload. This adds the one explicit, guarded reload it
@@ -95,7 +85,7 @@ function ContractMismatchAction({ identity, reload, guard }: {
   reload: () => void;
   guard: ReloadGuard | undefined;
 }) {
-  const state = useSessionState(useContext(PrivateSessionContext));
+  const state = useSession(useContext(PrivateSessionContext));
   const [phase, setPhase] = useState<'idle' | 'reloading' | 'manual'>('idle');
   const [exhausted] = useState(() => guard?.reloadDidNotHelp(identity.uiBuildId) ?? false);
   const started = useRef(false);

@@ -1,8 +1,10 @@
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/preact';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { Bootstrap } from '../src/api/generated';
+import { decodeResponse } from '../src/api/decode';
+import type { Bootstrap, ResponseOf } from '../src/api/generated';
 import { App } from '../src/app/App';
 import { createReloadGuard } from '../src/app/reloadGuard';
 import { createSessionGateway } from '../src/session/gateway';
@@ -43,6 +45,20 @@ const action = () => screen.queryAllByRole<HTMLButtonElement>('button', { name: 
 
 beforeEach(() => { calls = []; sessionStorage.clear(); });
 afterEach(() => { cleanup(); for (const s of sessions.splice(0)) s.dispose(); vi.restoreAllMocks(); vi.unstubAllGlobals(); sessionStorage.clear(); });
+
+it('isolates the packaged mismatch stimulus to the unsupported API version list at the nested mount', () => {
+  // Exercise the exact Node-only browser-driver fixture, not a parallel frontend fixture.
+  const body = execFileSync(process.execPath, ['--input-type=module', '--eval',
+    "import { incompatibleBootstrapEnvelope } from './scripts/packaged-browser-contract-mismatch.mjs'; process.stdout.write(incompatibleBootstrapEnvelope(1_800_000_000_000).body);"],
+  { cwd: resolve(process.cwd(), '..'), encoding: 'utf8' });
+  const compatible = JSON.parse(body) as ResponseOf<'bootstrap'>;
+  compatible.data.apiVersions = [1];
+  const decode = (text: string) => decodeResponse(text, 'bootstrap', undefined, '/nested/');
+  expect(decode(JSON.stringify(compatible)).data).toMatchObject({ basePath: '/nested/', apiVersions: [1] });
+  compatible.data.apiVersions = [2];
+  expect(JSON.parse(body) as unknown).toEqual(compatible);
+  expect(() => decode(body)).toThrow(expect.objectContaining({ code: 'unsupported_contract' }));
+});
 
 it('offers one explicit reload for an incompatible API without any request or reload of its own', async () => {
   recordFetch(() => Promise.resolve(incompatibleBootstrap()));
