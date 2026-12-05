@@ -72,17 +72,17 @@ it.each([
   ['session', () => Promise.resolve(errorResponse('SESSION_EXPIRED', 401)),
     'Reconnect the local session to read validation evidence.', 'Reference ID: 0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f'],
   ['denied', () => Promise.resolve(errorResponse('ACCESS_DENIED', 403)),
-    'Access to validation evidence was denied. Check local permissions.', 'Reference ID: 0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f'],
+    'Access to validation evidence was denied. Check the local session and server permissions.', 'Reference ID: 0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f'],
   ['missing', () => Promise.resolve(errorResponse('NOT_FOUND', 404)),
-    'Validation evidence is unavailable at this job and attempt. Read current history to choose another retained observation.', 'Reference ID: 0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f'],
+    'Validation evidence is unavailable for this job and attempt. Read validation evidence to choose another retained observation.', 'Reference ID: 0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f'],
   ['unsupported', () => Promise.resolve(new Response(JSON.stringify({ apiVersion: 2, kind: 'validationHistory', requestId: 'request_example_1', data: {} }),
     { status: 200, headers: { 'Content-Type': 'application/json', 'X-Request-ID': 'request_example_1' } })),
-    'This interface cannot read the validation evidence format. Update the application before retrying.', null],
+    'This interface cannot read the validation evidence format. Reload the application to load a matching version.', null],
   ['unverified', () => Promise.resolve(new Response('{ malformed', { status: 200,
     headers: { 'Content-Type': 'application/json', 'X-Request-ID': 'request_example_1' } })),
-    'Validation evidence could not be verified. No result is inferred; read history to retry.', null],
+    'Validation evidence could not be verified. No result is inferred; read validation evidence to retry.', null],
   ['failed', () => Promise.reject(new Error('private network diagnostic')),
-    'Validation evidence could not be read. Retry the safe history read.', null],
+    'Validation evidence could not be read. Read validation evidence again.', null],
 ] as const)('distinguishes %s validation-history failures without leaking diagnostics', async (_kind, outcome, message, reference) => {
   const fetcher = vi.fn<typeof fetch>().mockImplementationOnce(outcome);
   vi.stubGlobal('fetch', fetcher); mount();
@@ -301,6 +301,35 @@ it('exports the checked selected case page with exact identities comparisons and
   expect(download.bytes).toBeLessThanOrEqual(MAX_VALIDATION_EXPORT_BYTES);
   expect(validationPageDownload(report, selected)?.href).toBe(download.href);
   expect(saved.limitations.join(' ')).toContain('not a complete receipt');
+});
+
+it('exports exact stream byte totals above JavaScript safe integers with their retained provenance', () => {
+  for (const exact of ['9007199254740993', '9223372036854775807']) {
+    const report = reportFixture().data;
+    const cases = report.validationCases!;
+    const row = cases.items[0]!;
+    const hexLine = Array(16).fill('78').join(' ');
+    for (const side of ['originalStdout', 'rebuiltStdout', 'originalStderr', 'rebuiltStderr'] as const) {
+      row[`${side}Bytes`] = exact;
+      const preview = row[`${side}Preview`]!;
+      preview.totalBytes = exact;
+      preview.truncated = true;
+      preview.prefixBytes = 128;
+      preview.hex = Array(8).fill(hexLine).join('\n');
+      preview.text = 'x'.repeat(128);
+      preview.textBytes = 128;
+    }
+    const download = validationPageDownload(report, exportSelection());
+    if (!download) throw new Error('Exact byte totals were not exported');
+    const saved = savedValidation(download.href);
+    expect(saved.validationCases).toEqual(cases);
+    expect(saved.binding).toEqual(report.binding);
+    expect(saved.reportId).toBe(report.reportId);
+    for (const side of ['originalStdout', 'rebuiltStdout', 'originalStderr', 'rebuiltStderr'] as const) {
+      expect(saved.validationCases!.items[0]![`${side}Bytes`]).toBe(exact);
+      expect(saved.validationCases!.items[0]![`${side}Preview`]!.totalBytes).toBe(exact);
+    }
+  }
 });
 
 it('exports failed-operation producer reports losslessly without inventing case outcomes', () => {
@@ -637,15 +666,15 @@ it.each([
   ['session', () => Promise.resolve(errorResponse('SESSION_EXPIRED', 401)),
   'Reconnect the local session to resolve this validation source.', 'Reference ID: 0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f'],
   ['denied', () => Promise.resolve(errorResponse('ACCESS_DENIED', 403)),
-  'Access to the validation source was denied. Check local permissions.', 'Reference ID: 0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f'],
+  'Access to the validation source was denied. Check the local session and server permissions.', 'Reference ID: 0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f'],
   ['missing', () => Promise.resolve(errorResponse('NOT_FOUND', 404)),
   'The retained source is unavailable. No link is available.', 'Reference ID: 0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f'],
   ['unsupported', () => Promise.resolve(new Response(JSON.stringify({ apiVersion: 2, kind: 'run', requestId: 'request_example_1', data: {} }),
     { status: 200, headers: { 'Content-Type': 'application/json', 'X-Request-ID': 'request_example_1' } })),
-  'This interface cannot read the source response format. Update the application before retrying.', null],
+  'This interface cannot read the validation source format. Reload the application to load a matching version.', null],
   ['unverified', () => Promise.resolve(new Response('{ malformed', { status: 200, headers: { 'Content-Type': 'application/json', 'X-Request-ID': 'request_example_1' } })),
   'The source could not be verified against this validation. No link is available.', null],
-  ['failed', () => Promise.reject(new Error('private network diagnostic')), 'The source could not be read. Retry the lookup; no link is available.', null],
+  ['failed', () => Promise.reject(new Error('private network diagnostic')), 'The source could not be read; no link is available. Find matching source snapshot to retry.', null],
 ] as const)('distinguishes %s source lookup failure without exposing server diagnostics', async (_kind, outcome, message, reference) => {
   const fetcher = vi.fn<typeof fetch>().mockImplementationOnce(outcome);
   vi.stubGlobal('fetch', fetcher);

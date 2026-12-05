@@ -54,27 +54,27 @@ it.each([
   expect(screen.queryByText(/queued tasks/)).toBeNull();
 });
 
-it('discards an earlier sample when a refresh fails or answers for another attempt', async () => {
+it.each([{ jobId: 'job_other' }, { runId: 'run_other_1' }])('discards an earlier sample on a read failure or mismatched %o binding', async mismatch => {
   transport.get.mockResolvedValueOnce({ data: queued }).mockRejectedValueOnce(new ApiClientError('network_error'))
-    .mockResolvedValueOnce({ data: { ...queued, runId: 'run_other_1' } });
+    .mockResolvedValueOnce({ data: { ...queued, ...mismatch } });
   render(<QueuePosition jobId={queued.jobId} runId={queued.runId} basePath="/nested" />);
   fireEvent.click(screen.getByRole('button', { name: 'Check queue position' }));
   await screen.findByText(/About 3 of 5/);
   fireEvent.click(screen.getByRole('button', { name: 'Check queue position' }));
-  expect(await screen.findByRole('alert')).toBeTruthy();
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'Queue position could not be read. The attempt state above remains the authority. Check queue position to retry.');
   expect(screen.queryByText(/About 3 of 5/)).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Check queue position' }));
-  await screen.findByRole('alert');
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'Queue position could not be verified. The attempt state above remains the authority.');
   expect(screen.queryByText(/About 3 of 5/)).toBeNull();
 });
 
 it.each([
   [new ApiClientError('http_error', { status: 401, serverCode: 'SESSION_EXPIRED', requestId: '0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f' }), 'Reconnect the local session before checking queue position.', 'Reference ID: 0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f'],
-  [new ApiClientError('http_error', { status: 403, serverCode: 'ACCESS_DENIED', requestId: '0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f' }), 'This session cannot inspect queue position. Check local permissions.', 'Reference ID: 0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f'],
-  [new ApiClientError('http_error', { status: 404, serverCode: 'NOT_FOUND', requestId: '0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f' }), 'Queue position is unavailable for this attempt. Check the job and attempt.', 'Reference ID: 0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f'],
-  [new ApiClientError('unsupported_contract'), 'This interface cannot read the queue-position response format. Update the application before retrying.', null],
+  [new ApiClientError('http_error', { status: 403, serverCode: 'ACCESS_DENIED', requestId: '0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f' }), 'This session cannot inspect queue position. Check the local session and server permissions.', 'Reference ID: 0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f'],
+  [new ApiClientError('http_error', { status: 404, serverCode: 'NOT_FOUND', requestId: '0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f' }), 'Queue position is unavailable for this job and attempt. Check that the job and attempt still exist.', 'Reference ID: 0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f'],
+  [new ApiClientError('unsupported_contract'), 'This interface cannot read the queue-position format. Reload the application to load a matching version.', null],
   [new ApiClientError('http_error', { status: 500, serverCode: 'CORRUPT_WORKFLOW_STATE', requestId: '0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f' }), 'Queue position could not be verified. The attempt state above remains the authority.', 'Reference ID: 0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f'],
-  [new ApiClientError('http_error', { status: 503, serverCode: 'INTERNAL_ERROR', requestId: '0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f' }), 'Queue position could not be read. The attempt state above remains the authority. Retry this read.', 'Reference ID: 0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f'],
+  [new ApiClientError('http_error', { status: 503, serverCode: 'INTERNAL_ERROR', requestId: '0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f' }), 'Queue position could not be read. The attempt state above remains the authority. Check queue position to retry.', 'Reference ID: 0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f'],
 ] as const)('shows fixed %o queue-read guidance and keeps diagnostics out of the panel', async (failure, message, reference) => {
   transport.get.mockRejectedValueOnce(failure);
   render(<QueuePosition jobId={queued.jobId} runId={queued.runId} basePath="/nested" />);

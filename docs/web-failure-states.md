@@ -45,7 +45,7 @@ read failure sends no initialization request.
 
 A failure that came from an HTTP 400–599 response with a canonical server UUID appends
 `Reference ID: <uuid>.` (`withApiFailureReference`); no server code, message, stack, URL or
-token is displayed. `frontend/tests/resilience.test.tsx` drives every class through the job library, job overview, attempt history, attempt overview, saved activity window, source directory and source file
+token is displayed. `frontend/tests/resilience.test.tsx` drives every class through the job library, job overview, attempt history, attempt overview, attempt evidence, saved activity window, source directory and source file
 routes. It requires six distinct messages per route, the reference only where one exists, no
 leaked diagnostics, and a still-navigable route (route heading and main navigation present).
 
@@ -58,7 +58,7 @@ hide validation evidence or activity. Panels are also wrapped in `PanelBoundary`
 sibling panels, shows no exception text, and offers "Show this section again", which only
 re-renders the panel (repeating its own reads). Wrapped panels: upload, the job list, workflow
 availability, attempt actions, progress pin, activity, exploration and validation evidence,
-source preview, download digest check, runtime scheduler summary, runtime progress-retention
+source preview, download digest check, run logs, artifact catalog, recovery files, runtime scheduler summary, runtime progress-retention
 summary, and runtime storage summary. `frontend/tests/panel-isolation.test.tsx`
 forces a panel to throw and checks the notice, the absence of private detail, the surviving
 siblings, axe, and that retry sends no command.

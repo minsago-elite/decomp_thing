@@ -116,7 +116,7 @@ export async function qualifyGitInitIdentity({ repo, origin, makeTarget, cdp, ev
         await ready(tab, "document.body.innerText.includes('The initialization could not be confirmed.') && [...document.querySelectorAll('.git-repository button')].every(button => !button.disabled)",
           'refused mismatched acknowledgement and settled command');
       } else {
-        await ready(tab, "document.body.innerText.includes('Branch packaged-init') && [...document.querySelectorAll('.git-repository button')].every(button => !button.disabled)",
+        await ready(tab, "document.body.innerText.includes('Branch packaged-init') && document.body.innerText.includes('Repository state was read from the server.') && [...document.querySelectorAll('.git-repository button')].every(button => !button.disabled)",
           'successful packaged initialization readback');
       }
     } catch (failure) {
@@ -174,6 +174,7 @@ export async function qualifyGitInitIdentity({ repo, origin, makeTarget, cdp, ev
   }
   const refused = await runCase(true);
   const accepted = await runCase(false);
-  return { packagedJobRoute: true, authenticatedFixtureApi: true, ...refused, ...accepted,
+  return { packagedJobRoute: true, authenticatedFixtureApi: true,
+    mismatchedAcknowledgement: refused, matchingAcknowledgement: accepted,
     csrfMatchesSession: true, ifMatch: true, idempotencyKey: true, noAutomaticRetry: true };
 }

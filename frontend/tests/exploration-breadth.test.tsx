@@ -28,6 +28,17 @@ function read(value: Report) {
 }
 const table = () => screen.findByRole('table', { name: 'Output signature counts reported by the producer' });
 
+it('retains the numeric summary without mounting an unavailable report case reader', async () => {
+  const value = (JSON.parse(readFileSync(resolve(process.cwd(), '../contracts/web/v1/fixtures/report-exploration-unavailable.json'), 'utf8')) as ResponseOf<'report'>).data;
+  expect(value.sourceArtifact!.content?.projection).toBe('unavailable');
+  const { fetcher } = read(value);
+  await table();
+  expect(screen.getByText(/Download and retained case details withheld/)).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Read retained case details' })).toBeNull();
+  expect(screen.queryByRole('link', { name: 'Download observed exploration JSON' })).toBeNull();
+  expect(fetcher).toHaveBeenCalledOnce();
+});
+
 it('presents frozen repeated-signature sample counts with their real denominator and report binding', async () => {
   const value = report(); const { fetcher } = read(value); const grid = await table();
   const expanded = within(grid).getByRole('row', { name: /Expanded distinct exit\/output signatures/ });
@@ -220,7 +231,8 @@ it('rejects unknown or authority-changing failure projections through the real d
   for (const mismatch of ['future', 'available', 'numeric', 'authority', 'acceptance-artifact'] as const) {
     const value = report(); value.state = 'partial'; value.producerSchemaVersion = 1;
     if (mismatch !== 'numeric') value.summary = null;
-    if (mismatch === 'future') value.producerSchemaVersion = 2;
+    // Version two is a recognized partial producer; an unrecognized future version is still rejected.
+    if (mismatch === 'future') value.producerSchemaVersion = 3;
     else if (mismatch === 'available') value.state = 'available';
     else if (mismatch === 'authority') value.authority = 'canonical-validation';
     else if (mismatch === 'acceptance-artifact') value.acceptanceArtifactId = 'artifact_claim';

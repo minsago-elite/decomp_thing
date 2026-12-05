@@ -7,7 +7,8 @@ const owned = new Set(['after', 'through', 'event', 'log']);
 export const activityWindowCapacity = 200;
 export const activityWindowPageLimit = 4;
 
-export function invalidActivityWindow(): never { throw new Error('Unverified activity window'); }
+export class InvalidActivityWindowError extends Error {}
+export function invalidActivityWindow(): never { throw new InvalidActivityWindowError('Unverified activity window'); }
 
 /** These are opaque public journal cursors, never source text or task search input. */
 export function activityWindowLocation(search: string): ActivityWindow | null {

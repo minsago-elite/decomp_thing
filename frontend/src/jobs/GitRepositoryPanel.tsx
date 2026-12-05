@@ -4,6 +4,7 @@ import { usePrivateTransport } from '../session/PrivateTransport';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { ApiClientError, withApiFailureReference } from '../api/client';
 import type { Capability, GitRepositories, GitWorkspace, Job, Operation } from '../api/generated';
+import { isDeletedJob } from '../shared/retainMetadata';
 import type { BrowserSession } from '../session/session';
 import { metadataFailureKind } from '../shared/retainMetadata';
 
@@ -34,8 +35,9 @@ function sleep(milliseconds: number, signal: AbortSignal) {
  * and one explicit initialization from the latest attempt's recorded candidate. Nothing here
  * commits, fetches or reports validation.
  */
-export function GitRepositoryPanel({ job, capabilities, basePath, session, pollIntervalMs = defaultPollIntervalMs }: {
+export function GitRepositoryPanel({ job, capabilities, basePath, session, onDeleted, pollIntervalMs = defaultPollIntervalMs }: {
   job: Job; capabilities: readonly Capability[]; basePath: string; session: Pick<BrowserSession, 'csrf'>; pollIntervalMs?: number;
+  onDeleted?: (failure: unknown) => void;
 }) {
   const { client } = usePrivateTransport(basePath);
   const capability = capabilities.find(item => item.id === 'git');
@@ -108,14 +110,18 @@ export function GitRepositoryPanel({ job, capabilities, basePath, session, pollI
         : copy.noRepository);
     } catch (failure: unknown) {
       if (controller.signal.aborted) return;
+      if (onDeleted && isDeletedJob(failure)) { onDeleted(failure); return; }
       setObserved(null);
       const status = failure instanceof ApiClientError ? failure.status ?? 0 : 0;
+      const serverCode = failure instanceof ApiClientError && failure.code === 'http_error' ? failure.serverCode ?? '' : '';
       const message = initialize
         ? status === 401 || status === 403 ? copy.accessDenied
           : status === 412 ? copy.jobChanged
           : status === 409 ? copy.conflict
           : status === 503 ? copy.unavailableNow
           : copy.initializationUnconfirmed
+        : ['REPOSITORY_CORRUPT', 'REPOSITORY_CONFIG_UNTRUSTED'].includes(serverCode) ? copy.readUnverified
+        : ['CAPABILITY_UNAVAILABLE', 'STORAGE_UNAVAILABLE', 'REPOSITORY_UNSUPPORTED', 'REPOSITORY_UNAVAILABLE'].includes(serverCode) ? copy.unavailableNow
         : {
           session: copy.readSessionExpired,
           denied: copy.readDenied,

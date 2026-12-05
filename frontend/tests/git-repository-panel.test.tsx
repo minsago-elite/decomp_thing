@@ -322,10 +322,15 @@ it('distinguishes sanitized repository-read failure classes without enabling ini
   const failures: [string, ApiClientError, string, boolean][] = [
     ['session', new ApiClientError('http_error', { status: 401, serverCode: 'SESSION_EXPIRED', requestId: reference }), 'The local session expired.', true],
     ['denied', new ApiClientError('http_error', { status: 403, serverCode: 'ACCESS_DENIED', requestId: reference }), 'Repository state access was denied.', true],
-    ['missing', new ApiClientError('http_error', { status: 404, serverCode: 'NOT_FOUND', requestId: reference }), 'Repository state is unavailable at this address.', true],
-    ['unsupported', new ApiClientError('unsupported_contract', { serverCode: 'PRIVATE_DIAGNOSTIC' }), 'This application cannot read the repository response format.', false],
-    ['corrupt', new ApiClientError('http_error', { status: 500, serverCode: 'CORRUPT_WORKFLOW_STATE', requestId: reference }), 'Repository state could not be verified.', true],
-    ['server', new ApiClientError('http_error', { status: 503, serverCode: 'INTERNAL_ERROR', requestId: reference }), 'Repository state could not be read.', true],
+    ['missing', new ApiClientError('http_error', { status: 404, serverCode: 'NOT_FOUND', requestId: reference }), 'Repository state is unavailable for this job.', true],
+    ['unsupported', new ApiClientError('unsupported_contract', { serverCode: 'PRIVATE_DIAGNOSTIC' }), 'This interface cannot read the repository format.', false],
+    ['corrupt', new ApiClientError('http_error', { status: 503, serverCode: 'REPOSITORY_CORRUPT', requestId: reference }), 'Repository state could not be verified.', true],
+    ['untrusted', new ApiClientError('http_error', { status: 503, serverCode: 'REPOSITORY_CONFIG_UNTRUSTED', requestId: reference }), 'Repository state could not be verified.', true],
+    ['capability', new ApiClientError('http_error', { status: 503, serverCode: 'CAPABILITY_UNAVAILABLE', requestId: reference }), 'Git or repository storage is unavailable on the server.', true],
+    ['storage', new ApiClientError('http_error', { status: 503, serverCode: 'STORAGE_UNAVAILABLE', requestId: reference }), 'Git or repository storage is unavailable on the server.', true],
+    ['unsupported repository', new ApiClientError('http_error', { status: 503, serverCode: 'REPOSITORY_UNSUPPORTED', requestId: reference }), 'Git or repository storage is unavailable on the server.', true],
+    ['unavailable repository', new ApiClientError('http_error', { status: 503, serverCode: 'REPOSITORY_UNAVAILABLE', requestId: reference }), 'Git or repository storage is unavailable on the server.', true],
+    ['server', new ApiClientError('http_error', { status: 500, serverCode: 'INTERNAL_ERROR', requestId: reference }), 'Repository state could not be read.', true],
   ];
   const messages = new Set<string>();
 
@@ -339,7 +344,8 @@ it('distinguishes sanitized repository-read failure classes without enabling ini
     messages.add(text.replace(` Reference ID: ${reference}.`, ''));
     expect(text.includes(`Reference ID: ${reference}.`)).toBe(hasReference);
     for (const leaked of ['SESSION_EXPIRED', 'ACCESS_DENIED', 'NOT_FOUND', 'PRIVATE_DIAGNOSTIC',
-      'CORRUPT_WORKFLOW_STATE', 'INTERNAL_ERROR', 'ApiClientError', 'Web API request failed'])
+      'CORRUPT_WORKFLOW_STATE', 'INTERNAL_ERROR', 'REPOSITORY_CORRUPT', 'REPOSITORY_CONFIG_UNTRUSTED',
+      'CAPABILITY_UNAVAILABLE', 'STORAGE_UNAVAILABLE', 'REPOSITORY_UNSUPPORTED', 'REPOSITORY_UNAVAILABLE', 'ApiClientError', 'Web API request failed'])
       expect(text).not.toContain(leaked);
     expect(text).not.toMatch(/\n\s+at\s/);
     expect(screen.getByRole('heading', { name: 'Source repository' })).toBeTruthy();
@@ -349,7 +355,7 @@ it('distinguishes sanitized repository-read failure classes without enabling ini
     expect(transport.post).not.toHaveBeenCalled();
     view.unmount();
   }
-  expect(messages.size).toBe(failures.length);
+  expect(messages.size).toBe(new Set(failures.map(([, , expected]) => expected)).size);
 });
 
 function readbackFetcher(final: Record<string, unknown>, after: { repositories: unknown[]; operations: unknown[] }, polls = { count: 0 }) {

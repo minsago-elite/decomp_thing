@@ -10,11 +10,12 @@ import { bindDirectory, directoryReadRoute } from '../sources/navigation';
 import { receive } from '../shared/receiptTime';
 import type { Received } from '../shared/receiptTime';
 import { MetadataReceipt } from '../shared/MetadataReceipt';
-import { metadataFailureKind } from '../shared/retainMetadata';
+import { isDeletedJob, metadataFailureKind } from '../shared/retainMetadata';
 
 /** Resolve the durable workflow candidate by its exact source commitment, without equating revision namespaces. */
-export function ValidationSourceSnapshot({ jobId, runId, validationRevisionId, sourceSha256, basePath }: {
+export function ValidationSourceSnapshot({ jobId, runId, validationRevisionId, sourceSha256, basePath, onDeleted }: {
   jobId: string; runId: string; validationRevisionId: string; sourceSha256: string; basePath: string;
+  onDeleted?: (failure: unknown) => void;
 }) {
   const { client } = usePrivateTransport(basePath);
   const binding = useMemo(() => ({ client, jobId, runId, validationRevisionId, sourceSha256, active: null as AbortController | null }),
@@ -40,7 +41,9 @@ export function ValidationSourceSnapshot({ jobId, runId, validationRevisionId, s
         { sourceSha256, metadataVersion: directory.metadataVersion });
       setStored(current => current?.binding === binding ? { binding, data: receive({ href, revisionId: selected.revisionId }), loading: false, error: '' } : current);
     } catch (failure: unknown) {
-      if (!controller.signal.aborted) setStored(current => current?.binding === binding ? { binding, data: null, loading: false,
+      if (controller.signal.aborted) return;
+      if (isDeletedJob(failure) && onDeleted) { onDeleted(failure); return; }
+      setStored(current => current?.binding === binding ? { binding, data: null, loading: false,
         error: withApiFailureReference({
           session: copy.sourceSessionExpired,
           denied: copy.sourceAccessDenied,

@@ -95,14 +95,21 @@ it('retains a saved window only for transient failures and classifies unsupporte
   }));
   fireEvent.click(screen.getByRole('button', { name: 'Retry saved activity window' }));
   expect(await screen.findByRole('alert')).toHaveProperty('textContent',
-    'The requested activity window could not be verified within its read limits. No other window was substituted. Reference ID: 123e4567-e89b-42d3-a456-426614174000.');
+    'The saved activity window could not be read. Retry this window; no other window was substituted. Reference ID: 123e4567-e89b-42d3-a456-426614174000.');
+  expect(screen.getAllByRole('listitem')).toHaveLength(3);
+  expect(screen.getByText('Previously verified observations may be stale.')).toBeTruthy();
+
+  transport.get.mockRejectedValueOnce(new ApiClientError('network_error'));
+  fireEvent.click(screen.getByRole('button', { name: 'Retry saved activity window' }));
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent',
+    'The saved activity window could not be read. Retry this window; no other window was substituted.');
   expect(screen.getAllByRole('listitem')).toHaveLength(3);
   expect(screen.getByText('Previously verified observations may be stale.')).toBeTruthy();
 
   transport.get.mockResolvedValueOnce(snapshot).mockRejectedValueOnce(new ApiClientError('unsupported_contract'));
   fireEvent.click(screen.getByRole('button', { name: 'Retry saved activity window' }));
   expect(await screen.findByRole('alert')).toHaveProperty('textContent',
-    'This server version cannot verify the saved activity window. No other window was substituted.');
+    'This interface cannot read the saved activity window format. Reload the application to load a matching version; no other window was substituted.');
   expect(screen.queryAllByRole('listitem')).toHaveLength(0);
   expect(screen.queryByText(/Current snapshot state:/)).toBeNull();
   expect(transport.stream).not.toHaveBeenCalled();
