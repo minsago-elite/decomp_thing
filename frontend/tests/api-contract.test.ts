@@ -38,13 +38,14 @@ describe('generated v1 contract pipeline', () => {
       const document = decodeContract(fixture(name), { mode: 'producer' });
       if (document.kind !== 'run' || !document.data.configuration) throw Error('Expected configured run fixture');
       const configuration = document.data.configuration;
-      expect(configuration.profileId).toBeNull();
+      const profileId = name === 'run-configured-agent' ? 'generated-c-make-v1' : null;
+      expect(configuration.profileId).toBe(profileId);
       const projected = validateSchema(configuration, legacy, true) as Record<string, unknown>;
-      expect(projected.profileId).toBeNull();
+      expect(projected.profileId).toBe(profileId);
       expect(projected).not.toHaveProperty('reconstruction');
       // This field omission is the actual old-client failure, even with additive-response projection.
       const { profileId: omitted, ...withoutPlaceholder } = configuration;
-      expect(omitted).toBeNull();
+      expect(omitted).toBe(profileId);
       expect(() => validateSchema(withoutPlaceholder, legacy, true)).toThrow(ApiClientError);
       expect(decodeContract(fixture(name), { mode: 'response' })).toEqual(document);
     }

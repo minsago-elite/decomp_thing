@@ -56,7 +56,7 @@
         "profileSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "maxContextCharacters": "60000"
       },
-      "profileId": null
+      "profileId": "generated-c-make-v1"
     }
   }
 }

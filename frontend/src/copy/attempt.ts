@@ -395,16 +395,17 @@ export const runCopy = {
 export const recordedConfigurationCopy = {
   title: 'Recorded configuration',
   source: 'Source: the configuration the server validated and recorded when it admitted this attempt. It is never rewritten; a later server configuration change is recorded on a new attempt. Configuration values, paths and credentials are never recorded.',
-  notRecorded: 'This attempt was recorded before admission configuration was retained. Only its harness capability and limits above are recorded.',
+  notRecorded: 'This attempt was recorded before admission configuration was retained. Its harness capability, any recorded launch selection and its limits are shown elsewhere on this page.',
   option: 'Workflow option', mode: 'Mode', executesBinary: 'Runs the uploaded binary', contactsAgent: 'Contacts an agent',
   requiredTools: 'Required tools', input: 'Input policy', limitsAdjustable: 'Limits adjustable at start', profile: 'Reconstruction profile',
   profileDigest: 'Profile digest (SHA-256)', contextBudget: 'Per-module agent context budget (characters)',
-  yes: 'Yes', no: 'No', none: 'None', notApplicable: 'Not applicable',
+  yes: 'Yes', no: 'No', none: 'None', notApplicable: 'Not applicable', valueNotRecorded: 'Not recorded', listSeparator: ', ',
   harness: 'Agent harness', harnessKind: 'Harness kind', implementation: 'Implementation', contract: 'Agent contract version',
   protocol: 'Harness protocol version', sdk: 'Harness SDK version', configurationDigest: 'Configuration digest (SHA-256)',
   status: 'Harness status', current: 'Current', deprecated: 'Deprecated (retained for compatibility)',
   unresolved: 'Not resolved at admission', noHarness: 'No agent harness: this attempt never contacts an agent.',
   digestBoundary: 'The digest identifies the canonical harness configuration the server resolved; it is not the configuration and does not prove that an agent session ran.',
+  refusedHarnessChange: 'If the server refused this attempt because its agent harness configuration changed after the attempt was admitted, nothing ran under the changed configuration. Start a new attempt to use the current configuration.',
 } as const;
 
 export const moduleProgressCopy = {
@@ -417,7 +418,7 @@ export const moduleProgressCopy = {
   stages: 'Reconstruction stages',
   analysis: 'Analysis', planning: 'Planning', generation: 'Module generation', validation: 'Build validation', publication: 'Revision publication',
   pending: 'Pending', active: 'In progress', completed: 'Completed', stopped: 'Stopped when the attempt ended', 'not-reached': 'Not reached',
-  units: '{completed} of {total} modules',
+  stageStatus: '{stage}: {state}', units: ' ({completed} of {total} modules)', stageOutcome: '; {outcome}',
   'plan-recorded': 'plan recorded', 'build-passed': 'build passed', 'build-failed': 'build failed',
   'candidate-recorded': 'candidate revision recorded, not accepted', accepted: 'accepted revision',
   lastGeneratedModule: 'Last generated module: {module}. Remaining modules are still generating.',
@@ -437,6 +438,7 @@ export const moduleProgressCopy = {
   retained: '{modules} module checkpoints were retained before the attempt ended.',
   recordedContext: 'Recorded per-module context budget: {characters} characters.',
   compatibilityIntro: 'How each current reconstruction option relates to this retained plan. The core generator still verifies every checkpoint before reusing it.',
+  optionStatus: '{option}: {status}',
   compatible: 'Compatible: the plan and its module checkpoints match this option.',
   stale: 'Stale: the plan still applies, but its module checkpoints would be regenerated.',
   incompatible: 'Incompatible: this option would produce a different plan.',

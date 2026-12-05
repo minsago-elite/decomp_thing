@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { beforeEach, expect, it, vi } from 'vitest';
 import type * as ClientModule from '../src/api/client';
 import type { Bootstrap, Run, Report, ResponseOf, RevisionDirectory, RevisionFile } from '../src/api/generated';
@@ -131,6 +131,23 @@ it.each(Object.keys(stopOutcomeCopy) as (keyof typeof stopOutcomeCopy)[])(
     } finally { auth.dispose(); }
   },
 );
+
+it('names the server among possible refusers and explains a changed harness for a refused attempt with a recorded configuration', async () => {
+  const auth = await session();
+  const configured = (JSON.parse(readFileSync(resolve(process.cwd(), '../contracts/web/v1/fixtures/run-configured-agent.json'), 'utf8')) as { data: Run }).data;
+  transport.get.mockResolvedValue({ data: { ...configured, jobId: sample.jobId, runId: sample.runId, state: 'failed', resultRevisionId: null,
+    terminalReason: 'REFUSED' } });
+  history.replaceState(null, '', `/nested/jobs/${sample.jobId}/runs/${sample.runId}`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const code = await screen.findByText('REFUSED', { selector: 'code' });
+    expect(code.closest('dd')!.textContent).toBe('Refused. The agent, the scheduler or the server refused the work; no workflow outcome was produced. '
+      + 'Recorded code REFUSED.');
+    const recorded = within(screen.getByRole('region', { name: 'Recorded configuration' }));
+    expect(recorded.getByText('acp', { selector: 'code' })).toBeTruthy();
+    expect(recorded.getByRole('note').textContent).toMatch(/^If the server refused this attempt because its agent harness configuration changed after the attempt was admitted, nothing ran under the changed configuration\./);
+  } finally { auth.dispose(); }
+});
 
 it('shows a canonical reference on an attempt read failure without exposing its server code', async () => {
   const auth = await session();

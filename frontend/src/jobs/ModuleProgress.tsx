@@ -18,9 +18,9 @@ const compatibilityLabels = { compatible: copy.compatible, stale: copy.stale, in
 
 function Stage({ item }: { item: ModuleStage }) {
   return <li>
-    <strong>{stageLabels[item.stage]}</strong>{': '}{stateLabels[item.state]}
-    {item.completedUnits !== null && item.totalUnits !== null && <>{' ('}{textMessage(copy.units, { completed: item.completedUnits, total: item.totalUnits })}{')'}</>}
-    {item.outcome && <>{'; '}{outcomeLabels[item.outcome]}</>}
+    {message(copy.stageStatus, { stage: <strong>{stageLabels[item.stage]}</strong>, state: stateLabels[item.state] })}
+    {item.completedUnits !== null && item.totalUnits !== null && textMessage(copy.units, { completed: item.completedUnits, total: item.totalUnits })}
+    {item.outcome && textMessage(copy.stageOutcome, { outcome: outcomeLabels[item.outcome] })}
   </li>;
 }
 
@@ -84,7 +84,7 @@ export function ModuleProgress({ jobId, runId, basePath, onDeleted }: { jobId: s
           {recovery.recordedContextCharacters !== null && <p>{textMessage(copy.recordedContext, { characters: recovery.recordedContextCharacters })}</p>}
           <p>{copy.compatibilityIntro}</p>
           <ul aria-label={copy.recoveryTitle}>{recovery.options.map(option => <li key={option.optionId}>
-            <code>{option.optionId}</code>{': '}{compatibilityLabels[option.compatibility]}
+            {message(copy.optionStatus, { option: <code>{option.optionId}</code>, status: compatibilityLabels[option.compatibility] })}
             {option.reasonCode && <>{' '}{copy.reasons[option.reasonCode]}</>}
           </li>)}</ul>
         </>}
