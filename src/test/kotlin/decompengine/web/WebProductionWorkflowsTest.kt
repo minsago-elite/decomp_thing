@@ -1161,7 +1161,7 @@ class WebProductionWorkflowsTest {
             }
             engines.repairBody = {
                 val admitted = assertNotNull(engines.harnesses.last())
-                decompengine.acp.AcpHarnessFactory.resolveAdmitted(environment, admitted.expectedDescriptor)
+                decompengine.acp.AcpHarnessFactory.fromEnvironment(environment, admitted.expectedDescriptor)
                 error("removed configuration resolved")
             }
             for ((index, request) in listOf(

@@ -74,14 +74,14 @@ class AcpHarnessFactoryTest {
         try {
             val environment = mapOf("ACP_CONFIG_FILE" to config.toString(), "TEST_ACP_SECRET" to "fixture-secret")
             val descriptor = AcpHarnessFactory.fromEnvironment(environment).provenance.stableDescriptor
-            assertEquals(descriptor, AcpHarnessFactory.resolveAdmitted(environment, descriptor).provenance.stableDescriptor)
+            assertEquals(descriptor, AcpHarnessFactory.fromEnvironment(environment, descriptor).provenance.stableDescriptor)
             Files.delete(config)
-            assertFailsWith<AcpHarnessConfigurationChanged> { AcpHarnessFactory.resolveAdmitted(environment, descriptor) }
+            assertFailsWith<AcpHarnessConfigurationChanged> { AcpHarnessFactory.fromEnvironment(environment, descriptor) }
             // Historical unresolved attempts retain the ordinary factory diagnostic.
-            assertFailsWith<IllegalArgumentException> { AcpHarnessFactory.resolveAdmitted(environment, null) }
+            assertFailsWith<IllegalArgumentException> { AcpHarnessFactory.fromEnvironment(environment, null) }
             config.writeText("{}")
             makePrivate(config)
-            assertFailsWith<AcpHarnessConfigurationChanged> { AcpHarnessFactory.resolveAdmitted(environment, descriptor) }
+            assertFailsWith<AcpHarnessConfigurationChanged> { AcpHarnessFactory.fromEnvironment(environment, descriptor) }
         } finally {
             Files.deleteIfExists(config)
         }

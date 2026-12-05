@@ -63,9 +63,9 @@ public final class SecureRepairRuntime {
             overridden.put("ACP_HARNESS", harnessOverride);
             effectiveEnvironment = Map.copyOf(overridden);
         }
-        // This is the sole repair harness selection. The caller supplies at most an exact string;
-        // it never receives or injects a transport, filesystem authority, or constructed harness.
-        AcpHarnessSelection harnessSelection = AcpHarnessFactory.INSTANCE.resolveAdmitted(
+        // This is the sole repair harness selection. The caller supplies only the exact selector
+        // and optional comparison commitment, never a transport, filesystem authority, or constructed harness.
+        AcpHarnessSelection harnessSelection = AcpHarnessFactory.INSTANCE.fromEnvironment(
             effectiveEnvironment, configuration.getExpectedHarnessDescriptor()
         );
         AgentHarness harness = harnessSelection.createHarness();

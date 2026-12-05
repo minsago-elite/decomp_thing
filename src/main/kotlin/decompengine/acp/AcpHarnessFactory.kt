@@ -100,7 +100,7 @@ class AcpHarnessConfigurationChanged : IllegalStateException("the agent harness 
 object AcpHarnessFactory {
     /** Resolve once through the same strict factory, checking an admission commitment before any
      * harness construction. Historical callers without a commitment retain their original diagnostics. */
-    fun resolveAdmitted(environment: Map<String, String>, expectedDescriptor: String?): AcpHarnessSelection {
+    fun fromEnvironment(environment: Map<String, String>, expectedDescriptor: String?): AcpHarnessSelection {
         val selection = try {
             fromEnvironment(environment)
         } catch (failure: IllegalArgumentException) {

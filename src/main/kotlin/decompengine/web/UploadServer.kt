@@ -140,7 +140,7 @@ internal fun selectWebReconstructionStrategy(
     val configuredMode = environment[WEB_RECONSTRUCTION_MODE_ENVIRONMENT] ?: WebReconstructionMode.AGENT.configurationValue
     return when (configuredMode) {
         WebReconstructionMode.AGENT.configurationValue -> {
-            val selection = AcpHarnessFactory.resolveAdmitted(environment, expectedHarnessDescriptor)
+            val selection = AcpHarnessFactory.fromEnvironment(environment, expectedHarnessDescriptor)
             WebReconstructionStrategy(
                 WebReconstructionMode.AGENT,
                 BoundedLlmModuleReconstructor(
