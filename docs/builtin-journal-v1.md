@@ -28,6 +28,9 @@ The loop records:
 - The initial context checkpoint, full structured messages/tool schemas, context hash, usage and
   remaining limits, linked to START's source/stage/provider/revision identities.
 - Every state transition and model request, retry, assembled response, tool proposal and usage.
+  MODEL_RESPONSE usage reconciles all attempts of that call. A MODEL_FAILURE record carries
+  known accounting when the call fails; the request remains indeterminate. Both retain the
+  reported and estimated input/output subtotals, as do checkpoints and TERMINAL.
 - Tool policy decisions and full tool intent before execution, followed by bounded results.
 - Completion-validation intent and its result with candidate change hashes and an explicit lack of
   publication authority, then the terminal stop, usage and cleanup outcome.

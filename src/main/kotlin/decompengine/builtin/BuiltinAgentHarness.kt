@@ -87,9 +87,7 @@ class BuiltinLoopEvidence(
     records: List<BuiltinTraceRecord>,
     val modelCalls: Int,
     val toolCalls: Int,
-    val inputTokens: Long,
-    val outputTokens: Long,
-    val estimatedUsage: Boolean,
+    val reconciledUsage: ModelUsage,
     val cleanupComplete: Boolean,
     contextEntries: List<BuiltinContextEntry> = emptyList(),
     val journal: BuiltinJournalEvidence? = null,
@@ -98,6 +96,9 @@ class BuiltinLoopEvidence(
 ) : AgentExecutionProviderEvidence {
     override val providerId = "builtin"
     override val schemaVersion = 1
+    val inputTokens get() = reconciledUsage.inputTokens
+    val outputTokens get() = reconciledUsage.outputTokens
+    val estimatedUsage get() = reconciledUsage.estimated
     val records: List<BuiltinTraceRecord> = Collections.unmodifiableList(ArrayList(records))
     val contextEntries: List<BuiltinContextEntry> = Collections.unmodifiableList(ArrayList(contextEntries))
     val candidateChanges: List<AgentFileChange> = Collections.unmodifiableList(ArrayList(candidateChanges))
@@ -138,9 +139,10 @@ class BuiltinAgentHarness(
         val messages = mutableListOf<ModelMessage>()
         var modelCalls = 0
         var toolCalls = 0
-        var inputTokens = 0L
-        var outputTokens = 0L
-        var estimated = false
+        var reconciledUsage = ModelUsage.ZERO
+        var hasModelUsage = false
+        val inputTokens get() = reconciledUsage.inputTokens
+        val outputTokens get() = reconciledUsage.outputTokens
         var outputBytes = 0L
         var eventSequence = 0L
         var priorWallClockNanos = 0L
@@ -183,9 +185,9 @@ class BuiltinAgentHarness(
                 if (resume == null) journal = journalConfiguration?.let { BuiltinJournal.open(it, request, secrets) }
                 else {
                     val commitment = checkpointStore.read(resume)
-                    val (opened, payload) = BuiltinJournal.reopenCheckpoint(checkNotNull(journalConfiguration), request, commitment, secrets)
+                    val (opened, payload, committedRecords) = BuiltinJournal.reopenCheckpoint(checkNotNull(journalConfiguration), request, commitment, secrets)
                     journal = opened
-                    restoreCheckpoint(payload)
+                    restoreCheckpoint(payload, committedRecords)
                 }
                 stop = loop()
             } catch (abort: BuiltinAbort) {
@@ -204,6 +206,9 @@ class BuiltinAgentHarness(
                     ModelFailureKind.MODEL_UNAVAILABLE, ModelFailureKind.RATE_LIMIT -> AgentFailureKind.UNAVAILABLE
                     else -> AgentFailureKind.PROTOCOL
                 }
+            } catch (_: BuiltinCheckpointUsageMismatch) {
+                stop = BuiltinStop.INVALID_ACTION
+                failureKind = AgentFailureKind.PROTOCOL
             } catch (_: Exception) {
                 stop = BuiltinStop.TOOL_FAILED
                 failureKind = AgentFailureKind.INTERNAL
@@ -244,7 +249,7 @@ class BuiltinAgentHarness(
             } catch (_: Exception) { stop = BuiltinStop.TOOL_FAILED; failureKind = AgentFailureKind.INTERNAL }
             try { journal?.close() } catch (_: Exception) { stop = BuiltinStop.TOOL_FAILED; failureKind = AgentFailureKind.INTERNAL }
             records += BuiltinTraceRecord(records.size, BuiltinLoopState.TERMINATED)
-            val evidence = BuiltinLoopEvidence(stop, records, modelCalls, toolCalls, inputTokens, outputTokens, estimated, cleanup, contextEntries,
+            val evidence = BuiltinLoopEvidence(stop, records, modelCalls, toolCalls, reconciledUsage, cleanup, contextEntries,
                 journal?.evidence, checkpoint.takeIf { stop == BuiltinStop.SUSPENDED }, changes)
             val ordinary = when (stop) {
                 BuiltinStop.COMPLETED, BuiltinStop.VALIDATION_REQUIRED -> AgentStopReason.COMPLETED
@@ -254,6 +259,15 @@ class BuiltinAgentHarness(
                 BuiltinStop.EXHAUSTED -> AgentStopReason.LIMIT_EXHAUSTED
                 else -> null
             }
+            // Known subtotals describe accounted attempts, not an unobserved failed request.
+            // A refused resume must not charge the historical invocation again.
+            val usage = if (!resumeAdmitted) null else {
+                val known = reconciledUsage.takeIf { hasModelUsage || modelCalls == 0 }
+                AgentUsage(known?.inputTokens, known?.outputTokens, toolCalls = toolCalls,
+                    wallClock = Duration.ofNanos(priorWallClockNanos + maxOf(0, System.nanoTime() - started)),
+                    reportedInputTokens = known?.reportedInputTokens, reportedOutputTokens = known?.reportedOutputTokens,
+                    estimatedInputTokens = known?.estimatedInputTokens, estimatedOutputTokens = known?.estimatedOutputTokens)
+            }
             val outcome = if (ordinary == null) AgentExecutionOutcome.Failed(AgentFailure(
                 failureKind ?: if (stop == BuiltinStop.INVALID_ACTION) AgentFailureKind.PROTOCOL else AgentFailureKind.INTERNAL,
                 "Built-in execution ${stop.name.lowercase()}",
@@ -262,10 +276,9 @@ class BuiltinAgentHarness(
                 ordinary, "Built-in execution ${stop.name.lowercase()}; workflow publication requires independent acceptance",
                 changes = changes, session = checkpoint.takeIf { stop == BuiltinStop.SUSPENDED }?.let {
                     AgentSessionReference(implementationIdentifier(), it.headSha256, "${it.records}:${it.headSha256}")
-                }, usage = AgentUsage(inputTokens, outputTokens, toolCalls = toolCalls,
-                    wallClock = Duration.ofNanos(priorWallClockNanos + maxOf(0, System.nanoTime() - started))),
+                }, usage = usage,
             ))
-            return AgentExecutionReceipt(binding, outcome, evidence)
+            return AgentExecutionReceipt(binding, outcome, evidence, failedUsage = usage.takeIf { ordinary == null })
         }
 
         private fun verifyCheckpointIdentity() {
@@ -385,42 +398,51 @@ class BuiltinAgentHarness(
                         put("maxRetryDelayNanos", providerLimits.maxRetryDelay.toNanos())
                     })
                 })
-                val response = provider.generate(ModelRequest(messages, definitions, providerLimits, control.cancellation, secrets)) { event ->
-                    control.checkpoint()
-                    when (event) {
-                        is ModelEvent.TextDelta -> {
-                            if (event.text.length.toLong() > streamBudget - streamedBytes)
-                                throw BuiltinAbort(BuiltinStop.EXHAUSTED)
-                            streamedBytes += event.text.toByteArray().size
-                            if (streamedBytes > streamBudget) throw BuiltinAbort(BuiltinStop.EXHAUSTED)
-                            streamed.append(event.text); redactor.append(event.text)
+                var observedUsage: ModelUsage? = null
+                val response = try {
+                    provider.generate(ModelRequest(messages, definitions, providerLimits, control.cancellation, secrets, inputTokenAllowance = inputRemaining)) { event ->
+                        // Accounting can arrive while unwinding a consumer cancellation; capture before checking control.
+                        if (event is ModelEvent.Usage) observedUsage = event.usage
+                        control.checkpoint()
+                        when (event) {
+                            is ModelEvent.TextDelta -> {
+                                if (event.text.length.toLong() > streamBudget - streamedBytes)
+                                    throw BuiltinAbort(BuiltinStop.EXHAUSTED)
+                                streamedBytes += event.text.toByteArray().size
+                                if (streamedBytes > streamBudget) throw BuiltinAbort(BuiltinStop.EXHAUSTED)
+                                streamed.append(event.text); redactor.append(event.text)
+                            }
+                            is ModelEvent.Retrying -> {
+                                journal?.append(BuiltinJournalKind.MODEL_RETRY, buildJsonObject {
+                                    put("attempt", event.attempt); put("kind", event.kind.name); put("delayNanos", event.delay.toNanos())
+                                })
+                                if (modelCalls >= request.limits.maxTurns) throw BuiltinAbort(BuiltinStop.EXHAUSTED)
+                                modelCalls++
+                            }
+                            else -> Unit // Streamed tool/finish proposals cannot cause side effects or acceptance.
                         }
-                        is ModelEvent.Retrying -> {
-                            journal?.append(BuiltinJournalKind.MODEL_RETRY, buildJsonObject {
-                                put("attempt", event.attempt); put("kind", event.kind.name); put("delayNanos", event.delay.toNanos())
-                            })
-                            if (modelCalls >= request.limits.maxTurns) throw BuiltinAbort(BuiltinStop.EXHAUSTED)
-                            modelCalls++
-                        }
-                        else -> Unit // Streamed tool/finish proposals cannot cause side effects or acceptance.
                     }
+                } catch (failure: Exception) {
+                    ((failure as? ModelProviderException)?.usage ?: observedUsage)?.let { charged ->
+                        chargeUsage(charged)
+                        // Preserve indeterminate operation semantics: accounting is not a completed response.
+                        journal?.append(BuiltinJournalKind.MODEL_FAILURE, buildJsonObject {
+                            put("usage", buildJsonObject { putModelUsage(charged) })
+                        })
+                    }
+                    throw failure
                 }
+                chargeUsage(response.usage)
                 journal?.append(BuiltinJournalKind.MODEL_RESPONSE, buildJsonObject {
                     put("text", content(response.text)); put("calls", JsonArray(response.toolCalls.map(::journalCall)))
                     put("finishReason", response.finishReason.name); put("attempts", response.attempts)
-                    put("usage", buildJsonObject {
-                        put("inputTokens", response.usage.inputTokens); put("outputTokens", response.usage.outputTokens)
-                        put("estimated", response.usage.estimated)
-                    })
+                    put("usage", buildJsonObject { putModelUsage(response.usage) })
                 })
                 control.checkpoint()
                 if (response.attempts != modelCalls - beforeCallCount) throw BuiltinAbort(BuiltinStop.INVALID_ACTION)
                 if (streamed.isEmpty() && response.text.isNotEmpty()) redactor.append(response.text)
                 else if (streamed.toString() != response.text) throw BuiltinAbort(BuiltinStop.INVALID_ACTION)
                 redactor.finish()
-                inputTokens = checkedUsage(inputTokens, response.usage.inputTokens)
-                outputTokens = checkedUsage(outputTokens, response.usage.outputTokens)
-                estimated = estimated || response.usage.estimated
                 if (response.usage.inputTokens > inputRemaining || response.usage.outputTokens > outputRemaining)
                     throw BuiltinAbort(BuiltinStop.EXHAUSTED)
                 messages += ModelMessage(ModelRole.ASSISTANT, response.text, response.toolCalls)
@@ -551,7 +573,7 @@ class BuiltinAgentHarness(
             return checkpointConfiguration!!.decide(modelCalls, toolCalls) == BuiltinCheckpointAction.SUSPEND
         }
 
-        fun restoreCheckpoint(payload: JsonObject) {
+        fun restoreCheckpoint(payload: JsonObject, committedRecords: List<JsonObject>) {
             check(payload.keys == setOf("resumeState", "stateSha256"))
             val value = payload.getValue("resumeState").jsonObject
             // A redacted checkpoint is evidence only. Never feed replacement text back as original context/source.
@@ -559,7 +581,9 @@ class BuiltinAgentHarness(
             val required = setOf("version", "state", "provider", "model", "stageSha256", "acceptedRevisionSha256", "loopLimitsSha256", "context", "contextSha256", "sourceSha256", "toolAuthoritySha256", "usage",
                 "eventSequence", "remainingWallClockNanos", "deadlineEpochMillis", "elapsedWallClockNanos", "usedCallIds", "repeated", "records", "contextEntries")
             check(value.keys == required || value.keys == required + "toolAudit")
-            check(value["version"] == JsonPrimitive(BUILTIN_CHECKPOINT_STATE_VERSION) && value["state"] == JsonPrimitive("READY_FOR_MODEL"))
+            val legacyUsage = value["version"] == JsonPrimitive(3)
+            check((legacyUsage || value["version"] == JsonPrimitive(BUILTIN_CHECKPOINT_STATE_VERSION)) &&
+                value["state"] == JsonPrimitive("READY_FOR_MODEL"))
             val identity = journalConfiguration!!.identity
             val providerIdentity = checkNotNull(configuredProviderIdentity)
             check(value["provider"] == JsonPrimitive(providerIdentity.provider) && providerIdentity.provider == identity.provider)
@@ -580,10 +604,8 @@ class BuiltinAgentHarness(
             val usage = value.getValue("usage").jsonObject
             modelCalls = usage.getValue("modelCalls").jsonPrimitive.int
             toolCalls = usage.getValue("toolCalls").jsonPrimitive.int
-            inputTokens = usage.getValue("inputTokens").jsonPrimitive.long
-            outputTokens = usage.getValue("outputTokens").jsonPrimitive.long
+            reconciledUsage = if (legacyUsage) rebuildLegacyCheckpointUsage(committedRecords, usage) else readModelUsage(usage)
             outputBytes = usage.getValue("outputBytes").jsonPrimitive.long
-            estimated = usage.getValue("estimated").jsonPrimitive.boolean
             check(modelCalls in 0..request.limits.maxTurns && toolCalls in 0..request.limits.maxToolCalls)
             check(inputTokens in 0..minOf(limits.maxInputTokens, request.limits.maxInputTokens ?: Long.MAX_VALUE))
             check(outputTokens in 0..minOf(limits.maxOutputTokens, request.limits.maxOutputTokens ?: Long.MAX_VALUE))
@@ -639,6 +661,7 @@ class BuiltinAgentHarness(
             check(restoredSourceSha256!!.matches(Regex("[a-f0-9]{64}")))
             restoredAuthoritySha256 = value.getValue("toolAuthoritySha256").jsonPrimitive.contentOrNull
             check(restoredAuthoritySha256 == null || restoredAuthoritySha256!!.matches(Regex("[a-f0-9]{64}")))
+            hasModelUsage = modelCalls > 0
         }
 
         /**
@@ -697,9 +720,15 @@ class BuiltinAgentHarness(
             put("bytes", entry.bytes); put("description", content(entry.description, redact)); put("included", entry.included)
         } })
 
+        fun chargeUsage(usage: ModelUsage) {
+            reconciledUsage = try { reconciledUsage + usage }
+                catch (_: ArithmeticException) { throw BuiltinAbort(BuiltinStop.EXHAUSTED) }
+            hasModelUsage = true
+        }
+
         fun usage() = buildJsonObject {
-            put("modelCalls", modelCalls); put("toolCalls", toolCalls); put("inputTokens", inputTokens)
-            put("outputTokens", outputTokens); put("outputBytes", outputBytes); put("estimated", estimated)
+            put("modelCalls", modelCalls); put("toolCalls", toolCalls); put("outputBytes", outputBytes)
+            putModelUsage(reconciledUsage)
         }
 
         fun remainingLimits() = buildJsonObject {
@@ -745,10 +774,6 @@ class BuiltinAgentHarness(
 }
 
 private class BuiltinAbort(val stop: BuiltinStop) : RuntimeException(stop.name)
-private fun checkedUsage(total: Long, increment: Long): Long {
-    if (increment > Long.MAX_VALUE - total) throw BuiltinAbort(BuiltinStop.EXHAUSTED)
-    return total + increment
-}
 private fun canonical(value: JsonElement, depth: Int = 0): JsonElement {
     if (depth > 64) throw BuiltinAbort(BuiltinStop.INVALID_ACTION)
     return when (value) {

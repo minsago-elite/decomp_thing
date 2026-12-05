@@ -54,7 +54,7 @@ data class BuiltinJournalCommitment(val records: Int, val bytes: Long, val headS
 data class BuiltinJournalEvidence(val commitment: BuiltinJournalCommitment, val complete: Boolean, val indeterminate: Boolean)
 
 internal enum class BuiltinJournalKind {
-    START, STATE, CHECKPOINT, RESUME, MODEL_REQUEST, MODEL_RETRY, MODEL_RESPONSE, POLICY,
+    START, STATE, CHECKPOINT, RESUME, MODEL_REQUEST, MODEL_RETRY, MODEL_RESPONSE, MODEL_FAILURE, POLICY,
     TOOL_REQUEST, TOOL_RESULT, VALIDATION_REQUEST, VALIDATION_RESULT, TERMINAL,
 }
 
@@ -306,7 +306,7 @@ internal class BuiltinJournal private constructor(
 
         /** Revalidate the entire inspected file under a new exclusive lock before retaining append authority. */
         fun reopenCheckpoint(configuration: BuiltinJournalConfiguration, request: AgentExecutionRequest,
-            expected: BuiltinJournalCommitment, secrets: List<String>): Pair<BuiltinJournal, JsonObject> {
+            expected: BuiltinJournalCommitment, secrets: List<String>): Triple<BuiltinJournal, JsonObject, List<JsonObject>> {
             var lease: BuiltinJournalLeases.Lease? = null
             var channel: FileChannel? = null
             var transferred = false
@@ -332,7 +332,7 @@ internal class BuiltinJournal private constructor(
                 val journal = BuiltinJournal(configuration, lease, channel, lock, key, redactor)
                 journal.count = expected.records; journal.bytes = expected.bytes; journal.head = expected.headSha256
                 journal.tail = scanned.carry
-                val restored = journal to inspection.records.last().getValue("payload").jsonObject
+                val restored = Triple(journal, inspection.records.last().getValue("payload").jsonObject, inspection.records)
                 transferred = true
                 return restored
             } catch (refused: BuiltinSecretAdmissionException) {
@@ -353,7 +353,7 @@ internal class BuiltinJournal private constructor(
                     check(pending == null); kind
                 }
                 BuiltinJournalKind.MODEL_RESPONSE -> { check(pending == BuiltinJournalKind.MODEL_REQUEST); null }
-                BuiltinJournalKind.MODEL_RETRY -> { check(pending == BuiltinJournalKind.MODEL_REQUEST); pending }
+                BuiltinJournalKind.MODEL_RETRY, BuiltinJournalKind.MODEL_FAILURE -> { check(pending == BuiltinJournalKind.MODEL_REQUEST); pending }
                 BuiltinJournalKind.TOOL_RESULT -> { check(pending == BuiltinJournalKind.TOOL_REQUEST); null }
                 BuiltinJournalKind.VALIDATION_RESULT -> { check(pending == BuiltinJournalKind.VALIDATION_REQUEST); null }
                 BuiltinJournalKind.CHECKPOINT -> { check(pending == null); null }

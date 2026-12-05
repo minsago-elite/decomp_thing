@@ -147,6 +147,10 @@ function Details({ jobId, runId, basePath, session, view, navigation, onDeleted,
       {run.usage ? <dl class="job-facts">
         <dt>{copy.inputTokens}</dt><dd>{run.usage.inputTokens ?? copy.notReported}</dd>
         <dt>{copy.outputTokens}</dt><dd>{run.usage.outputTokens ?? copy.notReported}</dd>
+        {run.usage.reportedInputTokens != null && <><dt>{copy.reportedInputTokens}</dt><dd>{run.usage.reportedInputTokens}</dd></>}
+        {run.usage.reportedOutputTokens != null && <><dt>{copy.reportedOutputTokens}</dt><dd>{run.usage.reportedOutputTokens}</dd></>}
+        {run.usage.estimatedInputTokens != null && <><dt>{copy.estimatedInputTokens}</dt><dd>{run.usage.estimatedInputTokens}</dd></>}
+        {run.usage.estimatedOutputTokens != null && <><dt>{copy.estimatedOutputTokens}</dt><dd>{run.usage.estimatedOutputTokens}</dd></>}
         <dt>{copy.cachedInputTokens}</dt><dd>{run.usage.cachedInputTokens ?? copy.notReported}</dd>
         <dt>{copy.toolCalls}</dt><dd>{run.usage.toolCalls ?? copy.notReported}</dd>
         <dt>{copy.wallClockUsage2}</dt><dd>{run.usage.wallClockMs === null ? copy.notReported : displayMessage(copy.wallClockUsage, { value: run.usage.wallClockMs })}</dd>

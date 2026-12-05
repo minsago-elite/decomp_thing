@@ -252,6 +252,6 @@ class BuiltinCapturedRepairHarness(
         val records = audit.snapshot()
         return AgentExecutionReceipt(receipt.requestBinding, outcome,
             BuiltinCapturedExecutionEvidence(receipt.providerEvidence as BuiltinLoopEvidence, records.drop(restorationRecords), changes,
-                contextTools?.audit().orEmpty(), records.take(restorationRecords)))
+                contextTools?.audit().orEmpty(), records.take(restorationRecords)), failedUsage = receipt.failedUsage)
     }
 }

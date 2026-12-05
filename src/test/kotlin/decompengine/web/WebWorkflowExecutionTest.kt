@@ -1,8 +1,7 @@
 package decompengine.web
 
 import decompengine.jobs.WorkflowExecutionLimits
-import decompengine.agent.AgentToolEvent
-import decompengine.agent.AgentToolStatus
+import decompengine.agent.*
 import decompengine.testing.RecoveryMatrixEvidence
 import decompengine.testing.recoveryMatrixTempDirectory
 import org.junit.jupiter.api.AfterEach
@@ -81,6 +80,27 @@ class WebWorkflowExecutionTest {
         ) { throw failure }
 
         assertSame(failure, assertIs<BoundedWorkflowResult.Threw>(result).failure)
+    }
+
+    @Test
+    fun `meter combines totals while keeping known reported and estimated subtotals`() {
+        val meter = meter(root)
+        val request = AgentExecutionRequest("measure fixture", listOf(AgentWorkspaceRoot("root", root)),
+            accessPolicy = AgentAccessPolicy(emptyList()))
+        fun add(usage: AgentUsage) {
+            meter.invocation().receipt(AgentExecutionReceipt(AgentExecutionRequestBinding.capture(request),
+                AgentExecutionOutcome.Returned(AgentExecutionResult(AgentStopReason.NO_CHANGES, usage = usage))))
+        }
+        add(AgentUsage(20, 10, reportedInputTokens = 20, reportedOutputTokens = 10, estimatedInputTokens = 0, estimatedOutputTokens = 0))
+        add(AgentUsage(35, 7, reportedInputTokens = 0, reportedOutputTokens = 0, estimatedInputTokens = 35, estimatedOutputTokens = 7))
+        add(AgentUsage(2, 1)) // historical/unknown provenance is not relabeled.
+        val usage = meter.usage(100)
+        assertEquals(57uL, usage.inputTokens)
+        assertEquals(18uL, usage.outputTokens)
+        assertEquals(20uL, usage.reportedInputTokens)
+        assertEquals(10uL, usage.reportedOutputTokens)
+        assertEquals(35uL, usage.estimatedInputTokens)
+        assertEquals(7uL, usage.estimatedOutputTokens)
     }
 
     private fun meter(path: Path, toolCallsMetered: Boolean = false) =

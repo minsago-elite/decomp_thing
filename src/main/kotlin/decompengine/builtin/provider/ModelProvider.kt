@@ -22,6 +22,8 @@ class ModelProviderException(
     val kind: ModelFailureKind,
     val retryable: Boolean = false,
     val httpStatus: Int? = null,
+    /** Aggregate accounting for dispatched attempts, if known; no wire content. */
+    val usage: ModelUsage? = null,
 ) : RuntimeException("Model provider: ${kind.name.lowercase()}" + (httpStatus?.let { " (HTTP $it)" } ?: ""))
 
 /**
@@ -111,20 +113,45 @@ class ModelRequest(
     val limits: ModelCallLimits = ModelCallLimits(),
     val cancellation: AgentCancellation = AgentCancellation.NONE,
     secrets: Collection<String> = emptyList(),
+    /** Aggregate input allowance for this call, including retries; distinct from per-wire byte cap. */
+    val inputTokenAllowance: Long? = null,
 ) {
     val schemaVersion = MODEL_PROVIDER_CONTRACT_VERSION
     val messages: List<ModelMessage> = Collections.unmodifiableList(ArrayList(messages))
     val tools: List<ModelToolDefinition> = Collections.unmodifiableList(ArrayList(tools))
     internal val secrets: List<String> = Collections.unmodifiableList(secrets.filter { it.isNotEmpty() }.distinct())
     init {
+        require(inputTokenAllowance == null || inputTokenAllowance >= 0)
         require(this.messages.isNotEmpty()) { "Model request requires messages" }
         require(this.tools.map { it.name }.distinct().size == this.tools.size) { "Duplicate model tool" }
     }
     override fun toString() = "ModelRequest(schemaVersion=$schemaVersion, content=redacted)"
 }
 
-data class ModelUsage(val inputTokens: Long, val outputTokens: Long, val estimated: Boolean) {
-    init { require(inputTokens >= 0 && outputTokens >= 0) }
+/** Totals and provenance partition; estimates never become provider-reported usage. */
+data class ModelUsage(
+    val inputTokens: Long,
+    val outputTokens: Long,
+    val estimated: Boolean,
+    val estimatedInputTokens: Long = if (estimated) inputTokens else 0,
+    val estimatedOutputTokens: Long = if (estimated) outputTokens else 0,
+) {
+    init {
+        require(inputTokens >= 0 && outputTokens >= 0)
+        require(estimatedInputTokens in 0..inputTokens && estimatedOutputTokens in 0..outputTokens)
+        require(estimated || (estimatedInputTokens == 0L && estimatedOutputTokens == 0L))
+    }
+    val reportedInputTokens: Long get() = inputTokens - estimatedInputTokens
+    val reportedOutputTokens: Long get() = outputTokens - estimatedOutputTokens
+
+    operator fun plus(other: ModelUsage) = ModelUsage(
+        Math.addExact(inputTokens, other.inputTokens), Math.addExact(outputTokens, other.outputTokens),
+        estimated || other.estimated,
+        Math.addExact(estimatedInputTokens, other.estimatedInputTokens),
+        Math.addExact(estimatedOutputTokens, other.estimatedOutputTokens),
+    )
+
+    companion object { val ZERO = ModelUsage(0, 0, false) }
 }
 
 /** Stable configured identity exposed by the provider instance that performs the request. */
@@ -139,6 +166,7 @@ class ModelProviderIdentity(val provider: String, val model: String) {
 sealed interface ModelEvent {
     class TextDelta(val text: String) : ModelEvent { override fun toString() = "TextDelta(redacted)" }
     class ToolCall(val call: ModelToolCall) : ModelEvent { override fun toString() = "ToolCall(redacted)" }
+    /** Final call accounting (all attempts), not an incremental delta. */
     data class Usage(val usage: ModelUsage) : ModelEvent
     data class Finished(val reason: ModelFinishReason) : ModelEvent
     data class Retrying(val attempt: Int, val kind: ModelFailureKind, val delay: Duration) : ModelEvent

@@ -72,7 +72,7 @@ internal object BuiltinTranscriptSchema {
         "callIdSha256", "methodSha256", "requestedPathSha256", "policyPath", "rootSha256", "pathSha256", "outcome", "reason",
         "toolSha256", "resultSha256", "schemaVersion", "identity", "releaseQualified", "receipt", "commitment", "headSha256",
         "journalComplete", "indeterminate",
-    )
+    ) + BUILTIN_USAGE_SUBTOTAL_KEYS
 
     /** Fixed string values carried by a schema key, generated from enum constants and the built-in tool schemas. */
     val values: Map<String, Set<String>> get() = (schemaValues.keys + tools.strings.keys).associateWith {
@@ -101,7 +101,7 @@ internal object BuiltinTranscriptSchema {
         fixedNumbers[it].orEmpty() + tools.literals[it].orEmpty()
     }
     private val fixedNumbers: Map<String, Set<String>> = mapOf(
-        "version" to setOf("1", BUILTIN_CHECKPOINT_STATE_VERSION.toString()), "schemaVersion" to setOf("1"),
+        "version" to setOf("1", "3", BUILTIN_CHECKPOINT_STATE_VERSION.toString()), "schemaVersion" to setOf("1", "2"),
         "contractVersion" to setOf(AGENT_EXECUTION_CONTRACT_VERSION.toString()),
     )
 
@@ -112,7 +112,7 @@ internal object BuiltinTranscriptSchema {
         "modelCall", "maxRequestBytes", "maxResponseBytes", "maxEventBytes", "maxToolCalls", "maxOutputTokens", "maxRetries",
         "connectTimeoutNanos", "requestTimeoutNanos", "streamIdleTimeoutNanos", "overallTimeoutNanos", "retryBaseDelayNanos",
         "maxRetryDelayNanos", "attempt", "delayNanos", "attempts",
-    )
+    ) + BUILTIN_USAGE_SUBTOTAL_KEYS
 
     /**
      * Serialized fixed syntax with JSON punctuation: each key as `"key":` and with every literal it can
