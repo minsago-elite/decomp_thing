@@ -110,6 +110,101 @@ class FullTreeBaselineRegressionCliTest {
             }
         }
 
+    @Test
+    fun `allowed new mismatch cannot downgrade a partial global to missing`() =
+        inControlTemporaryDirectory { root ->
+            val scratch = Files.createDirectory(root.resolve("scratch"))
+            val manifest = read("pass")
+            val accepted = acceptedReport(manifest, "data")
+            val mismatches = accepted.controlArray("mismatches").controlObjects("fixture mismatches")
+            val partial = mismatches.single {
+                it.controlString("dimension") == "globals" && it.controlString("kind") == "partial"
+            }
+            val identity = JsonObject(mapOf(
+                "dimension" to partial.getValue("dimension"),
+                "kind" to JsonPrimitive("missing"),
+                "truthId" to partial.getValue("truthId"),
+            ))
+            val id = "missing-global-" + OracleArtifacts.sha256(OracleJson.canonicalBytes(identity)).take(32)
+            val missing = JsonObject(partial + mapOf(
+                "id" to JsonPrimitive(id), "kind" to JsonPrimitive("missing"),
+                "reasonCode" to JsonPrimitive("dwarf-address-without-elf-object"),
+            ))
+            fun downgrade(container: JsonObject): JsonObject {
+                val metric = container.controlObject("globals")
+                return JsonObject(container + ("globals" to JsonObject(metric + mapOf(
+                    "partial" to JsonPrimitive(metric.controlLong("partial") - 1),
+                    "missing" to JsonPrimitive(metric.controlLong("missing") + 1),
+                ))))
+            }
+            val candidate = JsonObject(accepted + mapOf(
+                "aggregate" to downgrade(accepted.controlObject("aggregate")),
+                "shards" to JsonArray(accepted.controlArray("shards").controlObjects("shards").map {
+                    if (it.controlString("id") == partial.controlString("shardId")) downgrade(it) else it
+                }),
+                "mismatches" to JsonArray((mismatches.filter { it != partial } + missing).sortedBy { it.controlString("id") }),
+            ))
+            val changed = bindCandidate(manifest, "data", candidate, root.resolve("candidate.json"))
+            val allowance = JsonObject(mapOf(id to JsonObject(mapOf(
+                "reason" to JsonPrimitive("reviewed fixture substitution"),
+                "reviewReference" to JsonPrimitive("#831 Astra reproduction"),
+            ))))
+            val explained = JsonObject(changed + ("data" to JsonObject(
+                changed.controlObject("data") + ("allowances" to allowance),
+            )))
+            val result = FullTreeBaselineRegressionCli.compare(explained, fixture, scratch)
+            assertFalse(result.passed)
+            val data = result.comparisons.single { it.subsystem == "data" }
+            assertEquals(BaselineGateStatus.FAILED, data.status)
+            assertTrue("globals baseline regressed" in data.detail, data.toString())
+        }
+
+    @Test
+    fun `truth index drift fails for all three subsystems even with recomputed hashes`() =
+        inControlTemporaryDirectory { root ->
+            val scratch = Files.createDirectory(root.resolve("scratch"))
+            val manifest = read("pass")
+            for (subsystem in listOf("function", "data", "call")) {
+                val field = if (subsystem == "data") "dataTruthIndexSha256" else "truthIndexSha256"
+                val changedTruth = "9".repeat(64)
+                val candidate = JsonObject(acceptedReport(manifest, subsystem) + (field to JsonPrimitive(changedTruth)))
+                val changed = bindCandidate(manifest, subsystem, candidate, root.resolve("$subsystem.json"))
+                val result = FullTreeBaselineRegressionCli.compare(changed, fixture, scratch)
+                assertFalse(result.passed, "$subsystem: $result")
+                assertEquals(listOf(subsystem), result.comparisons.filter { it.status == BaselineGateStatus.FAILED }.map { it.subsystem })
+                if (subsystem != "data") {
+                    // Even changing the external current truth binding cannot make it match the accepted population.
+                    val pair = changed.controlObject(subsystem)
+                    val current = JsonObject(pair.controlObject("current") + ("truthIndexSha256" to JsonPrimitive(changedTruth)))
+                    val rebound = JsonObject(changed + (subsystem to JsonObject(pair + ("current" to current))))
+                    val reboundResult = FullTreeBaselineRegressionCli.compare(rebound, fixture, scratch)
+                    assertFalse(reboundResult.passed)
+                    assertTrue("truth population differs" in reboundResult.comparisons.single { it.subsystem == subsystem }.detail)
+                } else {
+                    assertTrue("truth population differs" in result.comparisons.single { it.subsystem == subsystem }.detail)
+                }
+            }
+            assertEquals(emptyList(), Files.list(scratch).use { it.toList() })
+        }
+
+    private fun acceptedReport(manifest: JsonObject, subsystem: String): JsonObject =
+        OracleJson.parse(Files.readAllBytes(fixture.resolve(manifest.controlObject(subsystem)
+            .controlObject("accepted").controlString("path")))) as JsonObject
+
+    private fun bindCandidate(manifest: JsonObject, subsystem: String, candidate: JsonObject, path: Path): JsonObject {
+        val unsigned = JsonObject(candidate - "reportSha256")
+        val rebound = JsonObject(unsigned + ("reportSha256" to JsonPrimitive(
+            OracleArtifacts.sha256(OracleJson.canonicalBytes(unsigned)),
+        )))
+        val bytes = OracleJson.canonicalBytes(rebound)
+        Files.write(path, bytes)
+        val pair = manifest.controlObject(subsystem)
+        val current = JsonObject(pair.controlObject("current") + mapOf(
+            "path" to JsonPrimitive(path.toString()), "artifactSha256" to JsonPrimitive(OracleArtifacts.sha256(bytes)),
+        ))
+        return JsonObject(manifest + (subsystem to JsonObject(pair + ("current" to current))))
+    }
+
     private fun read(name: String): JsonObject =
         OracleJson.parse(Files.readAllBytes(fixture.resolve("$name.json"))) as JsonObject
 }

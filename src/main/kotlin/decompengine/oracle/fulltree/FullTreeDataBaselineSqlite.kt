@@ -220,10 +220,10 @@ object FullTreeDataBaselineSqlite {
                 try {
                     createComparisonSchema(connection)
                     val insert = connection.prepareStatement(
-                        "INSERT INTO current_metrics(shard_id, dimension, denominator, exact, fabricated, excluded) " +
-                            "VALUES (?, ?, ?, ?, ?, ?)",
+                        "INSERT INTO current_metrics(shard_id, dimension, denominator, exact, fabricated, excluded, missing) " +
+                            "VALUES (?, ?, ?, ?, ?, ?, ?)",
                     )
-                    insert.use { currentInsert ->
+                    val currentBinding = insert.use { currentInsert ->
                         val validation = StreamValidation(connection, "current")
                         validation.use { currentValidation ->
                             streamBaseline(
@@ -241,19 +241,20 @@ object FullTreeDataBaselineSqlite {
                                     currentInsert.setLong(4, metric.requiredLong("exact"))
                                     currentInsert.setLong(5, metric.requiredLong("fabricated"))
                                     currentInsert.setLong(6, metric.requiredLong("excluded"))
+                                    currentInsert.setLong(7, metric.requiredLong("missing"))
                                     insertExactlyOnce(currentInsert, "current baseline shard metric")
                                 }
                             }
                         }
                     }
                     val lookup = connection.prepareStatement(
-                        "SELECT denominator, exact, fabricated, excluded FROM current_metrics " +
+                        "SELECT denominator, exact, fabricated, excluded, missing FROM current_metrics " +
                             "WHERE shard_id = ? AND dimension = ?",
                     )
                     val mark = connection.prepareStatement(
                         "UPDATE current_metrics SET seen = 1 WHERE shard_id = ? AND dimension = ?",
                     )
-                    try {
+                    val acceptedBinding = try {
                         val validation = StreamValidation(connection, "accepted")
                         validation.use { acceptedValidation ->
                             streamBaseline(
@@ -277,6 +278,7 @@ object FullTreeDataBaselineSqlite {
                                         val exact = rows.getLong(2)
                                         val fabricated = rows.getLong(3)
                                         val excluded = rows.getLong(4)
+                                        val missing = rows.getLong(5)
                                         if (rows.next()) {
                                             throw FullTreeDataBaselineException(
                                                 "data baseline metric identity is duplicated",
@@ -291,7 +293,8 @@ object FullTreeDataBaselineSqlite {
                                             throw FullTreeDataBaselineException("$dimension excluded population drifted for ${shard.requiredString("id")}")
                                         }
                                         if (exact < prior.requiredLong("exact") ||
-                                            fabricated > prior.requiredLong("fabricated")
+                                            fabricated > prior.requiredLong("fabricated") ||
+                                            missing > prior.requiredLong("missing")
                                         ) {
                                             throw FullTreeDataBaselineException(
                                                 "$dimension baseline regressed for ${shard.requiredString("id")}",
@@ -309,6 +312,9 @@ object FullTreeDataBaselineSqlite {
                     } finally {
                         lookup.close()
                         mark.close()
+                    }
+                    if (currentBinding.dataTruthIndexSha256 != acceptedBinding.dataTruthIndexSha256) {
+                        throw FullTreeDataBaselineException("data baseline truth population differs from the accepted baseline")
                     }
                     connection.createStatement().use { statement ->
                         statement.executeQuery("SELECT COUNT(*) FROM current_metrics WHERE seen = 0").use { rows ->
@@ -1218,6 +1224,7 @@ object FullTreeDataBaselineSqlite {
                     "exact INTEGER NOT NULL CHECK(exact >= 0), " +
                     "fabricated INTEGER NOT NULL CHECK(fabricated >= 0), " +
                     "excluded INTEGER NOT NULL CHECK(excluded >= 0), " +
+                    "missing INTEGER NOT NULL CHECK(missing >= 0), " +
                     "seen INTEGER NOT NULL DEFAULT 0 CHECK(seen IN (0,1)), " +
                     "PRIMARY KEY(shard_id, dimension)) WITHOUT ROWID",
             )
