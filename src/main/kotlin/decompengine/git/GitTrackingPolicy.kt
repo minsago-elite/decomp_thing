@@ -67,13 +67,14 @@ object GitTrackingPolicy {
      * server-owned scratch repository whose only ignore source is this policy, with `--no-index`, so
      * nothing a repository contains can override it. Staging enforces this result.
      */
-    fun excluded(runner: GitCommandRunner, paths: Collection<String>): Set<String> {
+    fun excluded(runner: GitCommandRunner, paths: Collection<String>, readOnly: Boolean = false): Set<String> {
         if (paths.isEmpty()) return emptySet()
-        val (gitDir, workTree) = policyRepository(runner)
+        val (gitDir, workTree) = policyRepository(runner, readOnly)
         val excluded = HashSet<String>()
         fun check(batch: List<String>) = runner.run(GitInvocation("check-ignore", listOf("--no-index", "--") + batch, gitDir = gitDir,
             workTree = workTree, allowedExitCodes = setOf(0, 1),
-            limits = GitExecutionLimits(java.time.Duration.ofSeconds(20), 4 * 1024 * 1024, 16 * 1024)))
+            limits = GitExecutionLimits(java.time.Duration.ofSeconds(20), 4 * 1024 * 1024, 16 * 1024,
+                maxAddressSpaceBytes = GitExecutionLimits.MANAGED_READ_MEMORY_BYTES)))
         // Plain names are matched in batches by their exact output lines; names Git would quote are
         // decided one at a time by exit status, so no output parsing can confuse two names.
         val (plain, quoted) = paths.distinct().partition { path -> path.all { it.code in 0x20..0x7e && it != '"' && it != '\\' } }
@@ -85,7 +86,7 @@ object GitTrackingPolicy {
         return excluded
     }
 
-    private fun policyRepository(runner: GitCommandRunner): Pair<java.nio.file.Path, java.nio.file.Path> = synchronized(policyLock) {
+    private fun policyRepository(runner: GitCommandRunner, readOnly: Boolean = false): Pair<java.nio.file.Path, java.nio.file.Path> = synchronized(policyLock) {
         val root = runner.environment.root.resolve("policy-$VERSION")
         val gitDir = root.resolve("repository.git")
         val workTree = root.resolve("empty")
@@ -93,6 +94,7 @@ object GitTrackingPolicy {
         val ready = java.nio.file.Files.isRegularFile(exclude, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
             java.nio.file.Files.readString(exclude) == excludeFile()
         if (!ready) {
+            if (readOnly) throw java.io.IOException("The server-owned tracking policy is unavailable.")
             java.nio.file.Files.createDirectories(workTree)
             if (!java.nio.file.Files.exists(gitDir.resolve("HEAD"), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
                 runner.run(GitInvocation("init", listOf("--quiet", "--bare", gitDir.toString())))
