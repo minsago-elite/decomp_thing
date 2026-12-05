@@ -1944,8 +1944,9 @@ session (`429 DOWNLOAD_LIMIT`), preserving workers for lightweight status/contro
 Admission is released on success, failure or cancellation. A client abort, stalled reader,
 deadline or shutdown interrupt closes the exchange and releases descriptors and admission.
 Authorization runs under the job service monitor, but streaming does not hold it, so
-workflow publication, retention and deletion are never blocked by a reader. A deleted file
-ends an in-progress download short of its length.
+workflow execution and publication can proceed during a download. Job deletion observes
+a `DOWNLOAD_IN_PROGRESS` retention hold while the response is active. Closing or aborting
+the response releases its hold. Deletion can proceed once all holds have cleared.
 
 The attempt evidence view lists the catalog only after an explicit action. It can restrict
 the list to the result revision, pages with explicit controls, shows exact size, SHA-256,
@@ -1956,7 +1957,16 @@ binding and expiry, page budgets, verification and change refusal. A real-listen
 streams a 24 MiB archive with range, precondition, HEAD and change semantics. Other
 real-listener tests abort and run concurrent downloads, checking that admission and file
 descriptors are released, and change bytes during a 48 MiB stream to confirm the download
-never completes. Physical D0 throughput and heap budgets are not measured.
+never completes. The packaged browser driver’s `--mode artifacts` seeds a stored ZIP
+larger than 128 MiB before startup and checks the JVM’s effective 64 MiB heap ceiling.
+It interrupts two partial responses, checks the server's open file descriptors, and
+activates the retained attempt’s download link in Chrome. The driver hashes the saved file
+in chunks and compares its length and SHA-256 with the fixture before server startup.
+The resulting report records both hashes, the suggested filename and URL/history preservation.
+Two local runs with Chrome 149.0.7827.55 each saved the same 134,217,866 bytes and
+released all six observed archive descriptors after the clients disconnected.
+[Retained measurements and package identity](evidence/web-large-artifact-download-20261129.json).
+Physical D0 throughput is a separate qualification.
 
 ## SPA workflow launch form
 
