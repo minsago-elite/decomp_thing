@@ -44,6 +44,8 @@ internal class WebSourceCatalogEvidence(
     private val compareArtifact: ((String, String, Long, StableRegularFile) -> StableComparison)? = null,
     /** Bounded streaming SHA-256 receipt of one report artifact; absent adapters capture the file instead. */
     private val digestArtifact: ((String, String, Long) -> decompengine.repair.StableFileDigest)? = null,
+    /** Streams one committed record under its digest and size fences; absent adapters capture the file instead. */
+    private val streamArtifact: ((String, String, Long, String, Long, (java.io.InputStream) -> Unit) -> Unit)? = null,
 ) {
     constructor(profiles: List<ReconstructionProfile>, readInput: (String) -> StableRegularFile,
         readArtifact: (String, String, Long) -> StableRegularFile) :
@@ -146,23 +148,23 @@ internal class WebSourceCatalogEvidence(
      * same input digest and stable manifest/descriptor captures; every read rechecks all three commitments.
      */
     fun <T> readStructure(reference: WebRevisionSourceReference, cache: WebProgramStructureCache,
-        project: (WebProgramStructureIndex, () -> ByteArray) -> T): T =
+        project: (WebProgramStructureIndex, WebStructureRecordReader) -> T): T =
         readStructureMeasured(reference, cache, null, project)
 
     /** Optional in-process diagnostics for bounded qualification; timings never enter the wire response. */
     internal fun <T> readStructureMeasured(reference: WebRevisionSourceReference, cache: WebProgramStructureCache,
-        timing: ((String, Long) -> Unit)?, project: (WebProgramStructureIndex, () -> ByteArray) -> T): T =
+        timing: ((String, Long) -> Unit)?, project: (WebProgramStructureIndex, WebStructureRecordReader) -> T): T =
         readStructureDiagnosed(reference, cache, timing, null, project)
 
     internal fun <T> readStructureDiagnosed(reference: WebRevisionSourceReference, cache: WebProgramStructureCache,
         timing: ((String, Long) -> Unit)?, retention: ((WebStructureRetention) -> Unit)?,
-        project: (WebProgramStructureIndex, () -> ByteArray) -> T): T =
+        project: (WebProgramStructureIndex, WebStructureRecordReader) -> T): T =
         readStructureDiagnosed(reference, cache, timing, retention, null, project)
 
     internal fun <T> readStructureDiagnosed(reference: WebRevisionSourceReference, cache: WebProgramStructureCache,
         timing: ((String, Long) -> Unit)?, retention: ((WebStructureRetention) -> Unit)?,
         manifestProbe: SourceTreeManifestProbe?,
-        project: (WebProgramStructureIndex, () -> ByteArray) -> T): T {
+        project: (WebProgramStructureIndex, WebStructureRecordReader) -> T): T {
         fun <V> measured(phase: String, action: () -> V): V {
             if (timing == null) return action()
             val started = System.nanoTime()
@@ -209,12 +211,25 @@ internal class WebSourceCatalogEvidence(
             // only on the keyed commitments, so it stays valid for the current reference.
             check(index.reference.copy(attemptVersion = reference.attemptVersion, structureProjection = reference.structureProjection) == reference &&
                 index.manifestSha256 == captured.sha256 && index.descriptorSha256 == descriptor.sha256 && index.inputSha256 == input.sha256)
-            val result = measured("project-page") { project(index) {
-                val model = checkNotNull(index.model)
-                val record = readArtifact(reference.jobId, "$root/${model.path}", WebProgramStructureBuilder.MAXIMUM_MODEL_BYTES.toLong())
-                if (record.sha256 != model.sha256) revisionSourceChanged()
-                record.bytes
-            } }
+            val result = measured("project-page") { project(index, object : WebStructureRecordReader {
+                override fun read(record: WebStructureRecord, maximumBytes: Int): ByteArray {
+                    val read = readArtifact(reference.jobId, "$root/${record.path}", maximumBytes.toLong())
+                    if (read.bytes.size > maximumBytes) throw RepairBudgetExceededException("Structure record exceeds its byte bound.")
+                    if (read.sha256 != record.sha256 || WebExplorationArtifact.sha256(read.bytes) != record.sha256) revisionSourceChanged()
+                    return read.bytes
+                }
+                override fun entity(record: WebStructureRecord, maximumBytes: Int, offset: Long,
+                    policy: WebRedactionPolicy): WebStructureEntityFields {
+                    val stream = streamArtifact ?: return super.entity(record, maximumBytes, offset, policy)
+                    require(offset in 0 until record.sizeBytes)
+                    var fields: WebStructureEntityFields? = null
+                    stream(reference.jobId, "$root/${record.path}", maximumBytes.toLong(), record.sha256, record.sizeBytes) { input ->
+                        input.skipNBytes(offset)
+                        fields = readWebStructureEntity(input, policy = policy)
+                    }
+                    return checkNotNull(fields)
+                }
+            }) }
             measured("verify-descriptor") { verifyCapturedArtifact(reference.jobId, descriptorPath, descriptor) }
             measured("verify-manifest") { verifyCapturedArtifact(reference.jobId, manifestPath, captured) }
             measured("verify-input") { verifyCapturedInput(reference.jobId, input) }
@@ -253,9 +268,9 @@ internal class WebSourceCatalogEvidence(
             charges = built
             retention?.invoke(built)
         }
-        val facts = WebStructureManifestFacts(WebProgramStructureBuilder.evidenceFile(profile, manifest, "confidence-evidence"),
-            WebProgramStructureBuilder.declaredPath(profile, "confidence-evidence") != null,
-            manifest.unresolvedEntityIds.size, manifest.unresolvedImplementationIds.size)
+        // The builder joined these from the validated manifest; the sidecar carries exactly the canonical index's facts.
+        val facts = WebStructureManifestFacts(index.confidenceFile, index.confidenceDeclared,
+            index.manifestUnresolvedEntities, index.manifestUnresolvedImplementations)
         return CanonicalBuild(index, profile, checkNotNull(charges), facts)
     }
 

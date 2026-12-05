@@ -22,7 +22,10 @@ class WebStructureStreamingStoreTest {
         fun read(service: WebJobService) = service.readProgramStructure(job, run, revision) { index, _ -> index }
     }
 
-    private fun withFixture(action: (Fixture) -> Unit) {
+    private fun defaultModel(inputSha: String) = RecoveredProgramModel(2, inputSha,
+        listOf(RecoveredFunction("fn_0000000000401000", "main", 0x401000u, "int main(void)", null)), emptyList(), emptyList())
+
+    private fun withFixture(model: (String) -> RecoveredProgramModel = ::defaultModel, action: (Fixture) -> Unit) {
         val root = Files.createTempDirectory(Files.createDirectories(Path.of("build/536-cache-streaming/tmp")), "store-")
         try {
             val store = JobStore(root)
@@ -38,8 +41,7 @@ class WebStructureStreamingStoreTest {
             val sources = sortedMapOf("Makefile" to "all:\n".toByteArray(), "include/decomp_types.h" to "// types\n".toByteArray())
             val sourceSha = sha(sources.entries.joinToString("") { (path, bytes) -> "${path.length}:$path:${bytes.size}:${sha(bytes)}\n" }.toByteArray())
             val revision = webSourceRevisionId(sourceSha)
-            val records = sources + ("reports/program_model.json" to RecoveredProgramModel(2, sha(input),
-                listOf(RecoveredFunction("fn_0000000000401000", "main", 0x401000u, "int main(void)", null)), emptyList(), emptyList()).toJson().toByteArray())
+            val records = sources + ("reports/program_model.json" to model(sha(input)).toJson().toByteArray())
             val sourceRoot = Files.createDirectories(root.resolve("${job.id}/reports/runs/${attempt.runId}/source-tree"))
             for ((path, bytes) in records) Files.write(Files.createDirectories(sourceRoot.resolve(path).parent).resolve(Path.of(path).fileName), bytes)
             val manifest = Files.writeString(sourceRoot.resolve("source_tree_manifest.json"), SourceTreeManifest(
@@ -152,5 +154,36 @@ class WebStructureStreamingStoreTest {
                 }
             }
         }
+    }
+
+    @Test fun `projected entity detail streams through the production adapters exactly like a canonical read`() = withFixture({ inputSha ->
+        RecoveredProgramModel(2, inputSha, listOf(
+            RecoveredFunction("fn_0000000000401000", "main", 0x401000u, "int main(void)", "int main(void) {\n  return helper(counter);\n}\n",
+                calls = setOf("fn_0000000000401100"), referencedGlobals = setOf("global_0000000000404000"), strings = setOf("usage: main")),
+            RecoveredFunction("fn_0000000000401100", "helper", 0x401100u, "int helper(int value)", "int helper(int value) {\n  return value + 1;\n}\n",
+                status = RecoveryStatus.PARTIAL)),
+            listOf(RecoveredGlobal("global_0000000000404000", "counter", 0x404000u, "int", "0")), emptyList())
+    }) { fixture ->
+        val selections = listOf(WebStructureKind.FUNCTION to "fn_0000000000401000", WebStructureKind.FUNCTION to "fn_0000000000401100",
+            WebStructureKind.GLOBAL to "global_0000000000404000")
+        fun details(service: WebJobService): List<String> {
+            val pages = WebProgramStructurePages { job, run, revision, project -> service.readProgramStructure(job, run, revision, project) }
+            return selections.map { (kind, id) -> pages.entity(kind, fixture.job, fixture.run, fixture.revision, id, null).toString() } +
+                pages.functions("owner", fixture.job, fixture.run, fixture.revision, null).toString()
+        }
+        val canonical = fixture.service().use { service ->
+            val counts = count(service)
+            details(service).also { assertTrue(counts.events.any { it.startsWith("read:") && it.endsWith("/program_model.json") }, "${counts.events}") }
+        }
+        // The production publication path encodes, stages and commits the sidecar to the attempt record.
+        fixture.service().use { service -> assertNotNull(service.publishStructureProjection(fixture.job, fixture.run)?.structureProjection) }
+        fixture.service().use { service ->
+            val counts = count(service)
+            // Entity fields stream from the committed model at the decoded offsets, through streamSourceCatalogArtifact.
+            assertEquals(canonical, details(service))
+            assertTrue(counts.events.any { it.startsWith("read:") && it.endsWith("/" + WebStructureProjectionCodec.FILE_NAME) }, "${counts.events}")
+            assertTrue(counts.events.none { it.startsWith("read:") && it.endsWith("/program_model.json") }, "${counts.events}")
+        }
+        assertTrue(canonical.first().contains("return helper(counter);"), canonical.first())
     }
 }
