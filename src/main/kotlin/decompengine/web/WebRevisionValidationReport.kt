@@ -40,7 +40,7 @@ internal const val VALIDATION_PREVIEWS_HEADER = "X-Decomp-Validation-Previews"
 
 /**
  * Explicit opt-in to withheld previews. A v1 client that does not send the header predates them: its decoder
- * drops the marker and then rejects the whole report, so it receives [recordedValidationReportWithoutCaseDetail].
+ * drops the marker and then rejects the whole report, so it receives the report without case detail.
  */
 internal fun validationPreviewsMayBeWithheld(values: List<String>?): Boolean {
     if (values == null) return false
@@ -62,24 +62,27 @@ internal const val VALIDATION_PREVIEWS_UNSUPPORTED_LIMITATION =
  * contract's existing partial report: same identity and binding, no case detail, no summary, and a stated
  * reason. Pages without a withheld prefix are identical for both kinds of client.
  */
-internal fun publicRecordedValidationReport(report: JsonObject, policy: WebRedactionPolicy, withheldAccepted: Boolean): JsonObject {
-    val public = publicWebApiData("report", report, policy).jsonObject
+internal fun publicRecordedValidationReport(report: JsonObject, policy: WebRedactionPolicy, withheldAccepted: Boolean): JsonObject =
+    negotiatedRecordedValidationReport(publicWebApiData("report", report, policy).jsonObject, policy, withheldAccepted)
+
+/** The selection alone, over an already projected report. */
+private fun negotiatedRecordedValidationReport(public: JsonObject, policy: WebRedactionPolicy, withheldAccepted: Boolean): JsonObject {
     if (withheldAccepted) return public
     val rows = (public["validationCases"] as? JsonObject)?.get("items") as? JsonArray ?: return public
     val withheld = rows.any { row -> validationPreviewFields.any { field ->
         ((row as? JsonObject)?.get(field) as? JsonObject)?.get("withheld") == JsonPrimitive(true) } }
-    return if (withheld) recordedValidationReportWithoutCaseDetail(public) else public
+    // The stated reason is the one string added after projection, so it is projected here.
+    return if (withheld) JsonObject(public + mapOf(
+        "state" to JsonPrimitive("partial"), "summary" to JsonNull, "validationCases" to JsonNull, "validationFailure" to JsonNull,
+        "limitations" to JsonArray(listOf(JsonPrimitive(policy.text(VALIDATION_PREVIEWS_UNSUPPORTED_LIMITATION))) +
+            (public["limitations"] as? JsonArray).orEmpty().take(31)))) else public
 }
 
-private fun recordedValidationReportWithoutCaseDetail(public: JsonObject): JsonObject = JsonObject(public + mapOf(
-    "state" to JsonPrimitive("partial"), "summary" to JsonNull, "validationCases" to JsonNull, "validationFailure" to JsonNull,
-    "limitations" to JsonArray(listOf(JsonPrimitive(VALIDATION_PREVIEWS_UNSUPPORTED_LIMITATION)) +
-        (public["limitations"] as? JsonArray).orEmpty().take(31))))
-
-/** The versioned route's response: the header is checked before any receipt is read. */
+/** The versioned route's response: the header is checked before any receipt is read, and the report is projected once. */
 internal fun sendRecordedValidationReport(exchange: com.sun.net.httpserver.HttpExchange, read: () -> JsonObject) {
     val withheldAccepted = validationPreviewsMayBeWithheld(exchange.requestHeaders[VALIDATION_PREVIEWS_HEADER])
-    sendWebApiResponse(exchange, 200, "report", publicRecordedValidationReport(read(), WebRedactionPolicy.of(exchange), withheldAccepted))
+    val policy = WebRedactionPolicy.of(exchange)
+    sendWebApiResponse(exchange, 200, "report", read()) { negotiatedRecordedValidationReport(it.jsonObject, policy, withheldAccepted) }
 }
 
 /** One capture/projection at a time; callbacks also permit authored in-memory boundary controls. */

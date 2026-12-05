@@ -940,6 +940,14 @@ class RecordedRepairValidationCasesTest {
         assertTrue("<p>Original: Preview withheld by the server’s privacy policy (${original.size} observed bytes, 128 recorded prefix bytes, 0 visible bytes). Recorded prefix truncated.</p>" in rendered)
         assertTrue("clean rebuilt output" in rendered)
     }
+    @Test fun `the reason added for an original v1 client passes through the listener policy`() {
+        val worded = "forward the X-Decomp-Validation-Previews"
+        assertTrue(worded in VALIDATION_PREVIEWS_UNSUPPORTED_LIMITATION)
+        val policy = WebRedactionPolicy.create(mapOf("DECOMP_TEST_TOKEN" to worded), emptyList(), emptyList())
+        val served = serveValidationReport(policy, apiReport(stdoutPair("/home/fixture/output".toByteArray())))
+        assertEquals(200, served.status); assertFalse(worded in served.body)
+        assertEquals(JsonPrimitive("partial"), Json.parseToJsonElement(served.body).jsonObject.getValue("data").jsonObject.getValue("state"))
+    }
 
     /** One request to the versioned route's own response function, with the listener policy installed. */
     private class ServedReport(val status: Int, val body: String)

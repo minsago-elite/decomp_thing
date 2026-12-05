@@ -26,9 +26,14 @@ private val committedContentKinds = setOf("sourceChunk", "revisionDirectory", "r
 internal fun publicWebApiData(kind: String, data: JsonElement, policy: WebRedactionPolicy): JsonElement =
     if (kind in committedContentKinds) data else policy.json(data)
 
-internal fun sendWebApiResponse(exchange: HttpExchange, status: Int, kind: String, data: JsonElement) {
+/**
+ * [select] chooses a representation of the already projected payload. It may drop parts of it; any text it
+ * adds must pass through the listener policy itself, because nothing projects the payload again.
+ */
+internal fun sendWebApiResponse(exchange: HttpExchange, status: Int, kind: String, data: JsonElement,
+    select: (JsonElement) -> JsonElement = { it }) {
     val requestId = UUID.randomUUID().toString()
-    val public = publicWebApiData(kind, data, WebRedactionPolicy.of(exchange))
+    val public = select(publicWebApiData(kind, data, WebRedactionPolicy.of(exchange)))
     val body = buildJsonObject {
         put("apiVersion", 1)
         put("kind", kind)
