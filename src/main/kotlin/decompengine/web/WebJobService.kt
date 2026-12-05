@@ -2476,8 +2476,9 @@ class WebJobService(
                     started = true
                     worker = Thread.currentThread()
                     attempt = checkNotNull(attempts).transition(jobId, attempt.runId, attempt.version, WorkflowTransition.Start).attempt
-                    DurableWebWorkflowContext(job, attempt, store.runReportsDirectory(jobId, attempt.runId, create = true),
-                        inputSourceTree = inputSourceTree)
+                    val reports = store.runReportsDirectory(jobId, attempt.runId, create = true,
+                        forceParents = adapter.launch?.mode == DurableWebWorkflowMode.EVIDENCE_ONLY)
+                    DurableWebWorkflowContext(job, attempt, reports, inputSourceTree = inputSourceTree)
                 }
                 val outcome = when {
                     !matchesAdmission(context.attempt) -> DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.REFUSED)
@@ -2487,8 +2488,8 @@ class WebJobService(
                 synchronized(this@WebJobService) {
                     if (closed || stopping || (Thread.currentThread().isInterrupted && !cancellationRequested)) finish(interrupted())
                     else finish(when (outcome) {
-                        is DurableWebWorkflowOutcome.Completed -> WorkflowTransition.Finish(WorkflowRunState.COMPLETED, outcome.reason, outcome.candidate, outcome.usage, outcome.binding)
-                        is DurableWebWorkflowOutcome.Failed -> WorkflowTransition.Finish(WorkflowRunState.FAILED, outcome.reason, outcome.candidate, outcome.usage)
+                        is DurableWebWorkflowOutcome.Completed -> WorkflowTransition.Finish(WorkflowRunState.COMPLETED, outcome.reason, outcome.candidate, outcome.usage, outcome.evidenceModel, outcome.binding)
+                        is DurableWebWorkflowOutcome.Failed -> WorkflowTransition.Finish(WorkflowRunState.FAILED, outcome.reason, outcome.candidate, outcome.usage, outcome.evidenceModel)
                     })
                 }
                 // Still owned: no new attempt can supersede this one while its acceptance is verified.

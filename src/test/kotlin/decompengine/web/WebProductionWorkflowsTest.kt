@@ -410,6 +410,7 @@ class WebProductionWorkflowsTest {
     fun `agent reconstruction meters distinct tool calls and records only a canonical candidate`() = withRoot { root ->
         val engines = FakeEngines()
         val modes = mutableListOf<WebReconstructionMode>()
+        engines.modelBytes = "{}".toByteArray()
         engines.reconstructBody = { reports, mode, progress ->
             modes += mode
             val task = progress.beginTask("module", request(root))
@@ -423,13 +424,308 @@ class WebProductionWorkflowsTest {
         assertLimitExhausted(exhausted)
         assertEquals(baseCandidate(), (exhausted as DurableWebWorkflowOutcome.Failed).candidate, "candidate output is retained, not accepted")
         val completed = assertIs<DurableWebWorkflowOutcome.Completed>(agent.execute(context(root, root.resolve("agent"), WebWorkflowDefaults.RECONSTRUCT_AGENT)))
+        assertNull(completed.evidenceModel)
         assertEquals(baseCandidate(), completed.candidate); assertEquals(3uL, completed.usage?.toolCalls)
         val evidence = ReconstructWorkflowAdapter(engines, FAST, WebReconstructionMode.EVIDENCE_ONLY, EVIDENCE_ONLY_CAPABILITY, emptyList())
         assertFalse(checkNotNull(evidence.launch).contactsAgent); assertTrue(checkNotNull(agent.launch).contactsAgent)
         engines.reconstructBody = { reports, mode, _ -> modes += mode; Files.createDirectories(reports) }
+        engines.modelBytes = ByteArray(VerifiedWebCheckpoint.MAX_BYTES + 1)
         val missing = assertIs<DurableWebWorkflowOutcome.Completed>(evidence.execute(context(root, root.resolve("evidence"), WebWorkflowDefaults.RECONSTRUCT_EVIDENCE)))
+        assertNull(missing.evidenceModel)
         assertNull(missing.candidate, "no build contract, no candidate identity")
         assertEquals(listOf(WebReconstructionMode.AGENT, WebReconstructionMode.AGENT, WebReconstructionMode.EVIDENCE_ONLY), modes)
+    }
+
+    @Test
+    fun `model commitment checks the selected upload independently and survives a later output limit`() = withRoot { root ->
+        val bytes = elfFixture()
+        val job = JobStore(root).createFromUpload("model-input.elf", bytes)
+        val model = "{}".toByteArray()
+        val engines = FakeEngines().apply {
+            reconstructBody = { reports, _, _ -> Files.write(reports.resolve("output"), ByteArray(65_536)) }
+        }
+        val adapter = ReconstructWorkflowAdapter(engines, FAST, WebReconstructionMode.EVIDENCE_ONLY, EVIDENCE_ONLY_CAPABILITY, emptyList())
+        fun execute(name: String, limits: WorkflowExecutionLimits): DurableWebWorkflowOutcome {
+            val fixture = context(root, root.resolve(name), limits)
+            return adapter.execute(fixture.copy(job = job, attempt = fixture.attempt.copy(
+                jobId = job.id, workflow = WorkflowKind.RECONSTRUCT, harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY)))
+        }
+        val limited = adapter.limits.copy(maxOutputBytes = 32_768uL)
+        val before = assertIs<DurableWebWorkflowOutcome.Failed>(execute("no-model", limited))
+        assertLimitExhausted(before)
+        assertNull(before.evidenceModel)
+
+        engines.modelBytes = model
+        val after = assertIs<DurableWebWorkflowOutcome.Failed>(execute("published-model", limited))
+        assertLimitExhausted(after)
+        val retained = assertNotNull(after.evidenceModel)
+        assertEquals(sha256(bytes), retained.inputSha256)
+        assertEquals(sha256(model), retained.modelSha256)
+
+        engines.modelInputDigest = sha256("another input".toByteArray())
+        val foreign = assertIs<DurableWebWorkflowOutcome.Completed>(execute("different-input", adapter.limits))
+        assertNull(foreign.evidenceModel)
+    }
+
+    @Test
+    fun `model commitment requires the imported Program digest to match the verified upload`() = withRoot { root ->
+        val bytes = elfFixture()
+        val job = JobStore(root).createFromUpload("imported-input.elf", bytes)
+        val engines = FakeEngines().apply { modelBytes = "{}".toByteArray() }
+        val adapter = ReconstructWorkflowAdapter(engines, FAST, WebReconstructionMode.EVIDENCE_ONLY, EVIDENCE_ONLY_CAPABILITY, emptyList())
+        fun execute(name: String): DurableWebWorkflowOutcome.Completed {
+            val fixture = context(root, root.resolve(name), adapter.limits)
+            return assertIs(adapter.execute(fixture.copy(job = job, attempt = fixture.attempt.copy(
+                jobId = job.id, workflow = WorkflowKind.RECONSTRUCT, harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY))))
+        }
+
+        val matched = assertNotNull(execute("imported-match").evidenceModel)
+        assertEquals(sha256(bytes), matched.inputSha256)
+        assertEquals(sha256("{}".toByteArray()), matched.modelSha256)
+
+        // Both path reads agree with the upload, but Ghidra reports different imported bytes.
+        engines.importedProgramDigest = sha256("different imported bytes".toByteArray())
+        assertNull(execute("imported-mismatch").evidenceModel)
+
+        engines.importedProgramDigest = null
+        assertNull(execute("imported-missing").evidenceModel)
+    }
+
+    @Test
+    fun `evidence-only import consumes an owner snapshot that later upload replacement cannot reach`() = withRoot { root ->
+        val original = elfFixture()
+        val replacement = elfFixture().also { it[it.size - 1] = 0x55 }
+        val tampered = elfFixture().also { it[it.size - 1] = 0x66 }
+        val job = JobStore(root).createFromUpload("snapshot-input.elf", original)
+        val consumed = mutableListOf<Pair<Path, ByteArray>>()
+        var forgeAfterTamper = false
+        val engines = FakeEngines().apply {
+            importer = { binary, _, published ->
+                val directory = Files.readAttributes(binary.parent, java.nio.file.attribute.PosixFileAttributes::class.java,
+                    java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                assertEquals("rwx------", java.nio.file.attribute.PosixFilePermissions.toString(directory.permissions()))
+                assertEquals("r--------", java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(binary)))
+                // An untrusted writer replaces the original upload path after the snapshot, before the import reads.
+                replaceUpload(job.binaryPath, replacement)
+                if (forgeAfterTamper) {
+                    val owned = Files.readAllBytes(binary)
+                    Files.setPosixFilePermissions(binary, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
+                    Files.write(binary, tampered)
+                    Files.setPosixFilePermissions(binary, java.nio.file.attribute.PosixFilePermissions.fromString("r--------"))
+                    // The importer claims the snapshot's digest although the snapshot no longer holds those bytes.
+                    published(PublishedEvidenceModel(sha256(owned), sha256(owned), "{}".toByteArray(), "f".repeat(64)))
+                } else {
+                    val bytes = Files.readAllBytes(binary)
+                    consumed += binary to bytes
+                    published(PublishedEvidenceModel(sha256(bytes), sha256(bytes), "{}".toByteArray(), "f".repeat(64)))
+                }
+            }
+        }
+        val adapter = ReconstructWorkflowAdapter(engines, FAST, WebReconstructionMode.EVIDENCE_ONLY, EVIDENCE_ONLY_CAPABILITY, emptyList())
+        fun execute(name: String): DurableWebWorkflowOutcome.Completed {
+            val fixture = context(root, root.resolve(name), adapter.limits)
+            return assertIs(adapter.execute(fixture.copy(job = job, attempt = fixture.attempt.copy(
+                jobId = job.id, workflow = WorkflowKind.RECONSTRUCT, harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY))))
+        }
+
+        val committed = assertNotNull(execute("snapshot").evidenceModel)
+        val (path, bytes) = consumed.single()
+        assertNotEquals(job.binaryPath, path)
+        assertEquals(job.binaryPath.parent, path.parent.parent)
+        assertTrue(path.parent.fileName.toString().startsWith("input-snapshot-"))
+        assertContentEquals(original, bytes, "the importer consumed the owner's snapshot, not the replaced upload")
+        assertEquals(sha256(bytes), committed.inputSha256)
+        assertNotEquals(sha256(Files.readAllBytes(job.binaryPath)), committed.inputSha256)
+        assertFalse(Files.exists(path.parent, java.nio.file.LinkOption.NOFOLLOW_LINKS), "the snapshot is removed after import")
+
+        // The upload was replaced before this attempt's snapshot: the commitment binds what was imported.
+        val later = assertNotNull(execute("replaced-before-snapshot").evidenceModel)
+        assertContentEquals(replacement, consumed.last().second)
+        assertEquals(sha256(replacement), later.inputSha256)
+
+        forgeAfterTamper = true
+        assertNull(execute("snapshot-changed").evidenceModel, "a changed snapshot is refused even when the importer agrees")
+    }
+
+    @Test
+    fun `active input snapshot is excluded from report accounting and removed on engine failure`() = withRoot { root ->
+        val bytes = elfFixture().copyOf(256 * 1024)
+        val store = JobStore(root)
+        val job = store.createFromUpload("accounting.elf", bytes)
+        val reports = store.runReportsDirectory(job.id, "run_fixture", create = true)
+        var snapshot: Path? = null
+        val engines = FakeEngines().apply {
+            importer = { path, _, _ ->
+                snapshot = path
+                assertFalse(path.startsWith(reports))
+                assertEquals(bytes.size.toLong(), Files.size(path))
+                Files.write(reports.resolve("report"), byteArrayOf(42))
+                assertTrue(assertNotNull(WorkflowExecutionMeter(reports, false).outputBytes()) in 1L..32768L)
+                throw java.io.IOException("fixture import failed")
+            }
+        }
+        val adapter = ReconstructWorkflowAdapter(engines, FAST, WebReconstructionMode.EVIDENCE_ONLY, EVIDENCE_ONLY_CAPABILITY, emptyList())
+        val outcome = adapter.execute(context(root, reports, adapter.limits.copy(maxOutputBytes = 32768uL)).copy(job = job))
+        val failed = assertIs<DurableWebWorkflowOutcome.Failed>(outcome)
+        assertNotEquals(WorkflowTerminalReason.LIMIT_EXHAUSTED, failed.reason)
+        assertNull(failed.evidenceModel)
+        assertFalse(Files.exists(assertNotNull(snapshot).parent))
+    }
+
+    @Test
+    fun `snapshot recheck rejects replacement and growth and cancels between chunks`() = withRoot { root ->
+        val bytes = elfFixture().copyOf(256 * 1024)
+        val job = JobStore(root).createFromUpload("bounded.elf", bytes)
+        val directory = assertNotNull(WebInputSnapshot.create(job, root.resolve("reports"))).use { snapshot ->
+            var checks = 0
+            assertFailsWith<InterruptedException> {
+                snapshot.unchanged { if (++checks == 3) throw InterruptedException("cancel recheck") }
+            }
+            assertTrue(snapshot.unchanged())
+            val readOnly = Files.getPosixFilePermissions(snapshot.path)
+            Files.setPosixFilePermissions(snapshot.path, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
+            Files.write(snapshot.path, byteArrayOf(0), java.nio.file.StandardOpenOption.APPEND)
+            Files.setPosixFilePermissions(snapshot.path, readOnly)
+            checks = 0
+            assertFalse(snapshot.unchanged { check(++checks == 1) { "oversized snapshot reached the read loop" } })
+            assertEquals(1, checks)
+            Files.setPosixFilePermissions(snapshot.path, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
+            Files.write(snapshot.path, bytes)
+            Files.setPosixFilePermissions(snapshot.path, readOnly)
+            assertTrue(snapshot.unchanged())
+            // Rebind the name to an identical file while the original descriptor is being hashed.
+            checks = 0
+            assertFalse(snapshot.unchanged {
+                if (++checks == 3) {
+                    replaceUpload(snapshot.path, bytes)
+                    Files.setPosixFilePermissions(snapshot.path, readOnly)
+                }
+            })
+            assertTrue(checks >= 3)
+            assertFalse(snapshot.unchanged())
+            snapshot.path.parent
+        }
+        assertFalse(Files.exists(directory))
+    }
+
+    @Test
+    fun `opt in real bundled Ghidra imports the owner snapshot while the upload path is replaced`() = withRoot { root ->
+        // The hosted bundled-ghidra job sets this, so a run that cannot import fails instead of passing or skipping.
+        val required = System.getenv("DECOMP_REQUIRE_REAL_GHIDRA_WEB_SNAPSHOT") == "true"
+        if (System.getenv("RUN_REAL_GHIDRA") != "true") {
+            assertFalse(required, "the required real snapshot import needs RUN_REAL_GHIDRA=true")
+            return@withRoot
+        }
+        // Ghidra refuses a project path with a dot-prefixed element, as in a local `.t3` worktree. Skip there,
+        // except where the import is required.
+        val hidden = root.toRealPath().firstOrNull { it.toString().startsWith(".") }
+        val incompatible = "Ghidra refuses project paths with a dot-prefixed element ($hidden in $root); run from a checkout without one"
+        if (hidden != null && required) fail(incompatible)
+        org.junit.jupiter.api.Assumptions.assumeTrue(hidden == null, incompatible)
+        // GCC writes intermediates under TMPDIR; keep them inside the fixture root.
+        val compilerTemporary = root.resolve("compiler-tmp").createDirectories()
+        fun compile(name: String, result: Int): ByteArray {
+            val source = root.resolve("$name.c").also { it.writeText("int main(void) { return $result; }\n") }
+            val binary = root.resolve(name)
+            val compiler = ProcessBuilder("gcc", "-O0", source.toString(), "-o", binary.toString()).redirectErrorStream(true)
+                .apply { environment()["TMPDIR"] = compilerTemporary.toString() }.start()
+            val output = compiler.inputStream.bufferedReader().readText()
+            check(compiler.waitFor() == 0) { output }
+            return Files.readAllBytes(binary)
+        }
+        val original = compile("original", 7)
+        val replacement = compile("replacement", 9)
+        check(!original.contentEquals(replacement))
+        val job = JobStore(root).createFromUpload("real-snapshot.elf", original)
+        val analyzer = decompengine.project.GhidraHeadlessProgramModelAnalyzer()
+        val reported = AtomicReference<PublishedEvidenceModel>()
+        val engines = FakeEngines().apply {
+            importer = { binary, reports, published ->
+                replaceUpload(job.binaryPath, replacement)
+                val stop = AtomicBoolean()
+                // Keep replacing the original upload path for the whole import.
+                val mutator = Thread {
+                    var flip = false
+                    while (!stop.get()) {
+                        replaceUpload(job.binaryPath, if (flip) original else replacement)
+                        flip = !flip
+                        Thread.sleep(5)
+                    }
+                }.apply { isDaemon = true; start() }
+                try {
+                    analyzer.analyzeWithPublishedModel(binary, reports.resolve("analysis")) { input, imported, model ->
+                        PublishedEvidenceModel(input, imported, model, "f".repeat(64)).also(reported::set).also(published)
+                    }
+                } finally {
+                    stop.set(true)
+                    mutator.join(5_000)
+                    replaceUpload(job.binaryPath, replacement)
+                }
+            }
+        }
+        val adapter = ReconstructWorkflowAdapter(engines, FAST, WebReconstructionMode.EVIDENCE_ONLY, EVIDENCE_ONLY_CAPABILITY, emptyList())
+        val fixture = context(root, root.resolve("reports"), adapter.limits)
+        val outcome = assertIs<DurableWebWorkflowOutcome.Completed>(adapter.execute(fixture.copy(job = job, attempt = fixture.attempt.copy(
+            jobId = job.id, workflow = WorkflowKind.RECONSTRUCT, harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY))))
+        val published = assertNotNull(reported.get())
+        assertEquals(sha256(original), published.importedProgramSha256, "Ghidra's own Program digest names the snapshot bytes")
+        assertEquals(sha256(original), published.inputSha256)
+        val committed = assertNotNull(outcome.evidenceModel)
+        assertEquals(sha256(original), committed.inputSha256)
+        assertEquals(published.sha256, committed.modelSha256)
+        assertEquals(sha256(replacement), sha256(Files.readAllBytes(job.binaryPath)))
+    }
+
+    @Test
+    fun `a model candidate replaced after the worker attested it is never committed`() = withRoot { root ->
+        val job = JobStore(root).createFromUpload("replaced-candidate.elf", elfFixture())
+        fun model(name: String) = root.resolve("$name.json").also {
+            it.writeText(decompengine.project.RecoveredProgramModel(inputSha256 = sha256(elfFixture()), functions = listOf(
+                decompengine.project.RecoveredFunction(id = "fn_0000000000001000", name = name, address = 0x1000UL,
+                    prototype = "int $name(void)"))).toJson())
+        }
+        val written = model("written")
+        val replacement = model("replacement")
+        val replace = root.resolve("replace-after-attestation")
+        // The worker attests the digest of the bytes it wrote; another writer then replaces the published candidate.
+        val worker = root.resolve("fake-worker").also {
+            it.writeText("""
+                #!/bin/sh
+                for last do :; done
+                cp '$written' "${'$'}last"
+                ln "${'$'}last" "${'$'}PWD/worker-link"
+                imported=${'$'}(sha256sum "${'$'}4" | cut -d' ' -f1)
+                printf '\n${decompengine.project.IMPORTED_PROGRAM_FRAME} %s %s %s\n' "${'$'}{last##*/}" "${'$'}imported" '${sha256(Files.readAllBytes(written))}'
+                if [ -e '$replace' ]; then cp '$replacement' "${'$'}last.next" && mv -f "${'$'}last.next" "${'$'}last"; fi
+            """.trimIndent() + "\n")
+            it.toFile().setExecutable(true)
+        }
+        val engines = FakeEngines().apply {
+            importer = { binary, reports, published ->
+                decompengine.project.GhidraHeadlessProgramModelAnalyzer(decompengine.analysis.fakeGhidraCommand(worker))
+                    .analyzeWithPublishedModel(binary, reports.resolve("analysis")) { input, imported, bytes ->
+                        published(PublishedEvidenceModel(input, imported, bytes, "f".repeat(64)))
+                    }
+            }
+        }
+        val adapter = ReconstructWorkflowAdapter(engines, FAST, WebReconstructionMode.EVIDENCE_ONLY, EVIDENCE_ONLY_CAPABILITY, emptyList())
+        fun execute(name: String): DurableWebWorkflowOutcome.Completed {
+            val fixture = context(root, root.resolve(name), adapter.limits)
+            return assertIs(adapter.execute(fixture.copy(job = job, attempt = fixture.attempt.copy(
+                jobId = job.id, workflow = WorkflowKind.RECONSTRUCT, harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY))))
+        }
+
+        val committed = assertNotNull(execute("attested").evidenceModel, "the unreplaced candidate is committed")
+        assertEquals(sha256(elfFixture()), committed.inputSha256)
+        assertEquals(sha256(Files.readAllBytes(written)), committed.modelSha256)
+
+        val analysis = root.resolve("attested/analysis")
+        Files.writeString(analysis.resolve("worker-link"), "changed after publication")
+        assertEquals(committed.modelSha256, sha256(Files.readAllBytes(analysis.resolve("reports/program_model.json"))))
+        Files.createFile(replace)
+        assertNull(execute("replaced").evidenceModel, "a candidate replaced after attestation is refused")
+        assertContentEquals(Files.readAllBytes(replacement), Files.readAllBytes(root.resolve("replaced/analysis/reports/program_model.json")),
+            "the replacement was what the owner read")
     }
 
     @Test
@@ -454,7 +750,7 @@ class WebProductionWorkflowsTest {
     @Test
     fun `admission requires an explicit ready option, server-approved bounds and the declared input`() = withRoot { root ->
         val store = JobStore(root); val job = store.createFromUpload("admission.elf", elfFixture())
-        val engines = FakeEngines()
+        val engines = FakeEngines().apply { modelBytes = "{}".toByteArray() }
         service(store, adapters(engines)).use { service ->
             service.initializeExistingStorage()
             val agentMissing = WebWorkflowPrerequisites(WebPrerequisite(false, "HARNESS_NOT_CONFIGURED", "No agent harness is configured."),
@@ -482,6 +778,8 @@ class WebProductionWorkflowsTest {
                 "evidence_only_reconstruction", agentMissing)
             assertEquals(WorkflowRunState.COMPLETED, evidence.attempt.state); assertEquals(lowered, evidence.attempt.limits)
             assertEquals(EVIDENCE_ONLY_CAPABILITY, evidence.attempt.harnessCapabilityId)
+            assertEquals(decompengine.jobs.WorkflowEvidenceModel(evidence.attempt.jobId, evidence.attempt.runId,
+                sha256(elfFixture()), sha256("{}".toByteArray()), 2, "f".repeat(64)), evidence.attempt.evidenceModel)
             assertEquals(listOf(WebReconstructionMode.EVIDENCE_ONLY), engines.modes)
             assertEquals(baseCandidate(), evidence.attempt.candidate); assertNull(evidence.attempt.acceptedRevision)
         }
@@ -903,11 +1201,19 @@ class WebProductionWorkflowsTest {
         var ownedRepair: ((Path, RepairPublicationOwner) -> RepairPublicationCommitment)? = null
         var lastPublication: RepairPublicationCommitment? = null
         var repairBody: (Path) -> Unit = { project -> acceptRepairGraph(project) }
+        var modelBytes: ByteArray? = null
+        var modelInputDigest = sha256(elfFixture())
+        var importedProgramDigest: String? = sha256(elfFixture())
+        /** Stands in for the bundled importer: receives the path it must import and the attempt's reports directory. */
+        var importer: ((Path, Path, (PublishedEvidenceModel) -> Unit) -> Unit)? = null
         var activity: () -> Unit = {}
         override fun explore(binary: Path, reportsDirectory: Path, activity: () -> Unit) {
             calls.incrementAndGet(); this.activity = activity; exploreBody(reportsDirectory)
         }
-        override fun reconstruct(binary: Path, reportsDirectory: Path, mode: WebReconstructionMode, progress: AgentWorkflowProgress) {
+        override fun reconstruct(binary: Path, reportsDirectory: Path, mode: WebReconstructionMode, progress: AgentWorkflowProgress,
+            published: (PublishedEvidenceModel) -> Unit) {
+            importer?.invoke(binary, reportsDirectory, published)
+                ?: modelBytes?.let { published(PublishedEvidenceModel(modelInputDigest, importedProgramDigest, it, "f".repeat(64))) }
             calls.incrementAndGet(); reconstructBody(reportsDirectory, mode, progress)
         }
         override fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: String,
@@ -944,6 +1250,11 @@ class WebProductionWorkflowsTest {
     private fun assertCode(code: String, operation: () -> Unit) = assertEquals(code, assertFailsWith<WebJobServiceException> { operation() }.code)
     private fun assertLimitExhausted(outcome: DurableWebWorkflowOutcome) =
         assertEquals(WorkflowTerminalReason.LIMIT_EXHAUSTED, assertIs<DurableWebWorkflowOutcome.Failed>(outcome).reason)
+    /** Atomically replaces an upload path, as another writer to the job directory could. */
+    private fun replaceUpload(upload: Path, bytes: ByteArray) {
+        val staged = Files.write(upload.resolveSibling(".replace-${java.util.UUID.randomUUID()}"), bytes)
+        Files.move(staged, upload, java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    }
     private fun withRoot(operation: (Path) -> Unit) {
         val root = createTempDirectory("production-workflows-")
         try { operation(root) } finally { root.toFile().deleteRecursively() }

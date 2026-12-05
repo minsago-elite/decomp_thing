@@ -11,10 +11,14 @@ import decompengine.analysis.ExportSupervisorHelper
 import decompengine.analysis.GhidraAnalysisException
 import decompengine.analysis.GhidraInvocation
 import decompengine.analysis.GhidraPostScript
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.time.Duration
 import java.util.LinkedHashSet
@@ -185,6 +189,16 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
     override fun analyze(binaryPath: Path, workDir: Path): RecoveredProgramModel =
         analyzeInternal(binaryPath, workDir, false, null).first
 
+    /**
+     * Receives, only after publication of the model, its inputSha256, the isolated worker's report of the digest
+     * Ghidra recorded for the bytes it imported, and the validated model bytes. The report arrives over the
+     * worker's stdout pipe and binds the model candidate's digest; it is null unless exactly one well-formed
+     * frame names this candidate and matches the model bytes read here.
+     */
+    internal fun analyzeWithPublishedModel(binaryPath: Path, workDir: Path,
+        published: (String, String?, ByteArray) -> Unit): RecoveredProgramModel =
+        analyzeInternal(binaryPath, workDir, false, null, published).first
+
     internal fun analyzeWithDeadline(binaryPath: Path, workDir: Path, deadline: AnalysisDeadline): RecoveredProgramModel =
         analyzeInternal(binaryPath, workDir, false, deadline).first
 
@@ -198,6 +212,7 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
         workDir: Path,
         includeCallSites: Boolean,
         parentDeadline: AnalysisDeadline?,
+        published: ((String, String?, ByteArray) -> Unit)? = null,
     ): Pair<RecoveredProgramModel, RecoveredCallSiteReceipt?> {
         val deadline = AnalysisDeadline.start(
             limits.wallClockTimeout.toNanos(), "Ghidra program recovery", parentDeadline,
@@ -240,8 +255,9 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
             deadline.checkpoint("before constructing export command")
             val command = commandFactory(GhidraInvocation(project, "archival_reconstruction", binaryPath, scripts, postScripts), deadline::checkpoint)
             deadline.checkpoint("after constructing export command")
+            var workerStdout = ByteArray(0)
             val exitCode = executeExport(command, workDir, reports, deadline,
-                listOfNotNull(modelCandidate, callCandidate))
+                listOfNotNull(modelCandidate, callCandidate)) { workerStdout = it }
             deadline.checkpoint("before export result validation")
             require(exitCode == 0) {
                 "Ghidra program recovery failed with exit code $exitCode; see ${reports.resolve("ghidra_stderr.log")}"
@@ -249,6 +265,7 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
             val modelBytes = readStableProgramModel(modelCandidate, deadline)
             val model = ProgramModelJson.readCanonical(modelBytes, deadline::checkpoint)
             deadline.checkpoint("after canonical model validation")
+            val importedProgramSha256 = importedProgramAttestation(workerStdout, modelCandidate.fileName.toString(), sha256(modelBytes))
             val calls = callScriptBytes?.let { script ->
                 val callLimits = RecoveredCallSiteLimits()
                 val callCandidatePath = checkNotNull(callCandidate)
@@ -280,11 +297,18 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
             }
             deadline.checkpoint("before publishing validated export candidates")
             deadline.checkpoint("before publishing validated program model")
-            moveExportCandidate(modelCandidate, output)
+            if (published == null) {
+                moveExportCandidate(modelCandidate, output)
+            } else {
+                // Only detached bytes from the validated read may back the publication callback.
+                Files.deleteIfExists(modelCandidate)
+                publishVerifiedModel(modelBytes, output, workDir, deadline::checkpoint)
+            }
             if (callCandidate != null) {
                 deadline.checkpoint("before publishing validated call-site evidence")
                 moveExportCandidate(callCandidate, callOutput)
             }
+            published?.invoke(model.inputSha256, importedProgramSha256, modelBytes)
             model to calls?.copy(path = callOutput.toAbsolutePath().normalize())
         }
     }
@@ -295,6 +319,7 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
         reports: Path,
         deadline: AnalysisDeadline,
         outputCandidates: List<Path>,
+        capturedStdout: (ByteArray) -> Unit = {},
     ): Int {
         val remainingNanosAtLaunch = deadline.remainingNanos("before worker launch")
         val process = processLaunch.start(
@@ -412,6 +437,7 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
             val stderrBytes = await(stderrTask)
             await(memoryMonitor)
             publishDiagnostics(stdoutBytes, stderrBytes)
+            capturedStdout(stdoutBytes)
             if (memoryExceeded.get()) throw GhidraAnalysisException(
                 "Ghidra program recovery exceeded ${limits.maximumResidentBytes} resident bytes; " +
                     "rerun with the same output directory to resume durable function checkpoints",
@@ -715,6 +741,59 @@ private fun uniqueExportCandidate(target: Path, kind: String): Path {
     val candidate = target.resolveSibling(".${target.fileName}-$kind-$EXPORT_CANDIDATE_NONCE-${sequence.toString(16)}.candidate")
     require(!Files.exists(candidate, LinkOption.NOFOLLOW_LINKS)) { "export candidate path already exists" }
     return candidate
+}
+
+internal const val IMPORTED_PROGRAM_FRAME = "DECOMP_IMPORTED_PROGRAM_V1"
+
+/**
+ * The worker's imported-Program digest, from its stdout pipe: only the worker holds that pipe's write end, so a
+ * writer to the candidate directory cannot forge it. The worker writes one frame naming its candidate and the
+ * digest of the model it assembled. Any other count of frames, another candidate, "none", or a model digest
+ * that differs from the bytes the owner read (a replaced candidate) leaves the import unattested.
+ */
+internal fun importedProgramAttestation(stdout: ByteArray, candidateName: String, modelSha256: String): String? {
+    val frames = stdout.toString(Charsets.ISO_8859_1).split('\n').filter { it.startsWith(IMPORTED_PROGRAM_FRAME) }
+    val fields = frames.singleOrNull()?.split(' ') ?: return null
+    if (fields.size != 4 || fields[0] != IMPORTED_PROGRAM_FRAME || fields[1] != candidateName || fields[3] != modelSha256) return null
+    return fields[2].takeIf { it.matches(Regex("[0-9a-f]{64}")) }
+}
+
+/** Publish independently of the worker inode. The enclosing run directory already has a durable name. */
+internal fun publishVerifiedModel(
+    bytes: ByteArray,
+    target: Path,
+    workDirectory: Path,
+    checkpoint: (String) -> Unit,
+    forceDirectory: (Path) -> Unit = { dir ->
+        FileChannel.open(dir, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS).use { it.force(true) }
+    },
+) {
+    val work = workDirectory.toAbsolutePath().normalize()
+    val destination = target.toAbsolutePath().normalize()
+    require(destination.parent.parent == work)
+    val staging = Files.createTempDirectory(work, "model-publication-",
+        PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+    val file = staging.resolve("model")
+    try {
+        FileChannel.open(file, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { channel ->
+            val buffer = ByteBuffer.wrap(bytes)
+            while (buffer.hasRemaining()) {
+                checkpoint("while staging verified program model")
+                buffer.limit(buffer.position() + minOf(bytes.size - buffer.position(), 64 * 1024))
+                channel.write(buffer)
+                buffer.limit(bytes.size)
+            }
+            channel.force(true)
+        }
+        checkpoint("before installing verified program model")
+        Files.move(file, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    } finally {
+        Files.deleteIfExists(file)
+        Files.deleteIfExists(staging)
+    }
+    forceDirectory(destination.parent)
+    forceDirectory(work)
+    forceDirectory(work.parent)
 }
 
 private fun moveExportCandidate(candidate: Path, target: Path) {
