@@ -416,6 +416,11 @@ class GitBranchesWorktreesTest {
             assertTrue(service.retentionHolds(jobId).isEmpty())
         }
         f.raw("update-index", "--add", "--cacheinfo", "160000,$base,vendor", worktree = path, gitDir = admin)
+        // A staged gitlink has no directory, and ordinary status deliberately suppresses it.
+        assertFalse(path.resolve("vendor").exists())
+        assertTrue(service.workspace(jobId, repositoryId, linked).observation.status.entries.isEmpty())
+        held()
+        refused("WORKTREE_DIRTY", GitRefRequest(GitOperationAction.WORKTREE_REMOVE, linked, guards(linked).second))
         f.raw("commit", "-q", "-m", "gitlink", worktree = path, gitDir = admin)
         val tip = f.raw("rev-parse", "HEAD", worktree = path, gitDir = admin).trim()
         f.raw("update-ref", "refs/remotes/origin/linked", tip)
@@ -646,29 +651,42 @@ class GitBranchesWorktreesTest {
         }.code)
     }
 
-    @Test fun `restart preserves a matching branch when queued work-tree add never ran`(): Unit = Fixture().use { f ->
-        val base = f.prepare()
-        val primary = service.workspace(jobId, repositoryId).worktreeId
-        f.hook = { point ->
-            if (point == GitOperationCrashPoint.AFTER_RUNNING) {
-                f.repositories.git("--git-dir=${f.gitDir()}", "update-ref", "refs/heads/experiment", base)
-                throw SimulatedGitCrash()
+    @Test fun `restart preserves externally created matching branch and checkout when queued add never ran`() {
+        for (external in listOf("branch", "named-checkout", "detached-checkout")) Fixture().use { f ->
+            val base = f.prepare()
+            val primary = service.workspace(jobId, repositoryId).worktreeId
+            val branch = "experiment".takeUnless { external == "detached-checkout" }
+            f.hook = { point -> if (point == GitOperationCrashPoint.AFTER_RUNNING) throw SimulatedGitCrash() }
+            val admission = service.requestWorkspace(jobId, repositoryId, GitRefRequest(GitOperationAction.WORKTREE_ADD,
+                primary, guards().second, name = branch, objectId = base), "queued_worktree_race_01")
+            assertTrue(service.awaitIdle(60_000))
+            service.close(); f.hook = {}
+            val checkoutRoot = Files.createDirectories(f.gitDir().parent.resolve("worktrees"))
+            val checkout = checkoutRoot.resolve(admission.operation.worktreeId)
+            val admin = f.gitDir().resolve("worktrees/${admission.operation.worktreeId}")
+            // Synthetic externally owned fixtures: an identical result without a server creation receipt.
+            when (external) {
+                "branch" -> f.raw("update-ref", "refs/heads/experiment", base)
+                "named-checkout" -> f.repositories.git("--git-dir=${f.gitDir()}", "worktree", "add", "-q", "-b", "experiment", checkout.toString(), base)
+                "detached-checkout" -> f.repositories.git("--git-dir=${f.gitDir()}", "worktree", "add", "-q", "--detach", checkout.toString(), base)
             }
+            service = f.open()
+            val operationPath = f.store.resolve("$jobId/git/operations/${admission.operation.operationId}.json")
+            val persisted = kotlinx.serialization.json.Json.parseToJsonElement(Files.readString(operationPath)) as kotlinx.serialization.json.JsonObject
+            assertEquals("recovery-required", (persisted.getValue("state") as kotlinx.serialization.json.JsonPrimitive).content, external)
+            val expected = if (external == "branch") "WORKTREE_BRANCH_OWNERSHIP_UNKNOWN" else "WORKTREE_OWNERSHIP_UNKNOWN"
+            assertEquals(expected, (persisted.getValue("failureCode") as kotlinx.serialization.json.JsonPrimitive).content, external)
+            if (branch != null) assertEquals(base, GitRefOperations.refObject(f.repositories.runner, f.gitDir(), GitObjectFormat.SHA1, "refs/heads/experiment"))
+            if (external != "branch") {
+                assertEquals("int main(void) { return 0; }\n", Files.readString(checkout.resolve("src/main.c")))
+                assertTrue(admin.exists())
+                assertEquals(base, f.raw("rev-parse", "HEAD", worktree = checkout, gitDir = admin).trim())
+            }
+            assertEquals("STORAGE_UNAVAILABLE", assertFailsWith<ManagedGitException> {
+                service.operation(jobId, repositoryId, admission.operation.operationId)
+            }.code)
+            assertTrue(service.retentionHolds(jobId).isNotEmpty(), external)
         }
-        val admission = service.requestWorkspace(jobId, repositoryId,
-            GitRefRequest(GitOperationAction.WORKTREE_ADD, primary, guards().second, name = "experiment", objectId = base),
-            "queued_worktree_race_01")
-        assertTrue(service.awaitIdle(60_000))
-        service.close(); f.hook = {}; service = f.open()
-        val operationPath = f.store.resolve("$jobId/git/operations/${admission.operation.operationId}.json")
-        val persisted = kotlinx.serialization.json.Json.parseToJsonElement(Files.readString(operationPath)) as kotlinx.serialization.json.JsonObject
-        assertEquals("recovery-required", (persisted.getValue("state") as kotlinx.serialization.json.JsonPrimitive).content)
-        assertEquals("WORKTREE_BRANCH_OWNERSHIP_UNKNOWN",
-            (persisted.getValue("failureCode") as kotlinx.serialization.json.JsonPrimitive).content)
-        assertEquals(base, GitRefOperations.refObject(f.repositories.runner, f.gitDir(), GitObjectFormat.SHA1, "refs/heads/experiment"))
-        assertEquals("STORAGE_UNAVAILABLE", assertFailsWith<ManagedGitException> {
-            service.operation(jobId, repositoryId, admission.operation.operationId)
-        }.code)
     }
 
     @Test fun `checkout and removal exclude workflow admission in both orders`(): Unit {

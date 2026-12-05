@@ -13,12 +13,16 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.nio.file.NoSuchFileException
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.StandardOpenOption.WRITE
 import java.security.SecureRandom
 import java.time.Clock
 import java.time.Instant
@@ -1246,6 +1250,16 @@ class ManagedGitRepositories(
                 // From this point even a command exception may have published part of the intent.
                 worktreeAddStarting()
                 GitRefOperations.addWorktree(runner, located.commonDir, path, objectId, request.name)
+                // The durable admission already binds operation, target identity and reviewed
+                // intent. Only a successful Git add may publish its matching ownership receipt.
+                // A crash before this receipt leaves any checkout/branch for operator review.
+                val admin = located.commonDir.resolve("worktrees").resolve(operation.worktreeId)
+                GitConfigurationAudit.requireManagedLinkedCheckout(runner, located.commonDir, admin, path)
+                val head = GitRepositoryInspector.head(runner, admin, format)
+                if (head.objectId != objectId || head.refName != request.name?.let { "refs/heads/$it" }) {
+                    GitRefOperations.refuse("WORKTREE_OWNERSHIP_UNKNOWN", "The new checkout's reviewed identity could not be confirmed. Preserve it for review.")
+                }
+                writeWorktreeAddReceipt(admin, operation)
                 crash(GitOperationCrashPoint.AFTER_STAGING)
                 val records = GitStorage.directories(directory, WORKTREE_RECORDS)
                 GitStorage.replaceAtomically(records.resolve("${operation.worktreeId}.json"), GitRefOperations.encodeWorktree(
@@ -1369,6 +1383,26 @@ class ManagedGitRepositories(
             "Interrupted by a server restart after HEAD moved. Inspect the latest history entry before any new commit.", head)
     }
 
+    /** Fixed receipt bound to the exact durable admission, including the request's normalized guards and identity. */
+    private fun worktreeAddReceipt(operation: GitOperationRecord): ByteArray =
+        ("decomp-worktree-add-v1\n${operation.jobId}\n${operation.repositoryId}\n${operation.worktreeId}\n" +
+            "${operation.operationId}\n${operation.request.digest}\n").toByteArray(Charsets.UTF_8)
+
+    private fun writeWorktreeAddReceipt(admin: Path, operation: GitOperationRecord) {
+        // Create exclusively, never overwrite an existing receipt. A partial write is not proof.
+        FileChannel.open(admin.resolve(WORKTREE_ADD_RECEIPT), CREATE_NEW, WRITE, NOFOLLOW_LINKS).use { channel ->
+            val bytes = ByteBuffer.wrap(worktreeAddReceipt(operation))
+            while (bytes.hasRemaining()) channel.write(bytes)
+            channel.force(true)
+        }
+        GitStorage.forceDirectory(admin)
+        GitStorage.forceDirectory(admin.parent)
+    }
+
+    private fun hasWorktreeAddReceipt(admin: Path, operation: GitOperationRecord): Boolean = try {
+        GitStorage.read(admin.resolve(WORKTREE_ADD_RECEIPT), MAX_RECORD_BYTES).contentEquals(worktreeAddReceipt(operation))
+    } catch (_: IOException) { false }
+
     /**
      * Compare a branch, tag or work-tree intent with the actual refs after a restart. An effect that
      * is fully present completes the operation; an absent effect makes it `interrupted`; anything
@@ -1459,6 +1493,12 @@ class ManagedGitRepositories(
                             "The work-tree registration could not be confirmed. Preserve the checkout and inspect ownership.")
                         completed("The work tree was created before the server restarted.", request.objectId)
                     } else {
+                        // Matching pointers identify a checkout, not its creator. No rollback
+                        // is authorized without the post-success receipt for THIS admission.
+                        if (owned && !hasWorktreeAddReceipt(worktreeAdmin, operation)) {
+                            return recovery("WORKTREE_OWNERSHIP_UNKNOWN",
+                                "No operation-owned creation receipt identifies this checkout. Preserve it and any branch for review.")
+                        }
                         val branch = request.name?.let { "refs/heads/$it" }
                         val tip = branch?.let { GitRefOperations.refObject(runner, commonDir, format, it) }
                         when {
@@ -1934,6 +1974,7 @@ class ManagedGitRepositories(
         const val WORK_TREE = "worktree"
         const val LINKED_WORK_TREES = "worktrees"
         const val WORKTREE_RECORDS = "worktree-records"
+        private const val WORKTREE_ADD_RECEIPT = "decomp-worktree-add.receipt"
         const val RECORD = "repository.json"
         const val MAX_OPERATIONS = 64
         const val MAX_LISTED_OPERATIONS = 20

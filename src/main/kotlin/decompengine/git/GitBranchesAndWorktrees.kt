@@ -181,6 +181,14 @@ internal object GitRefOperations {
      */
     fun hasLocalFiles(runner: GitCommandRunner, gitDir: Path, workTree: Path, observation: GitWorkspaceObservation): Boolean {
         if (!observation.status.complete || observation.status.entries.isNotEmpty()) return true
+        // Ordinary status suppresses even staged gitlink changes. Compare against the reviewed
+        // HEAD using the same complete cached-diff gate as commit, including absent directories.
+        try {
+            GitWorkspaceMutations.requireNoStagedGitlinks(runner, gitDir, workTree, observation.head.objectId)
+        } catch (refusal: GitOperationRefusal) {
+            if (refusal.code in setOf("EXCLUDED_PATH", "STATUS_INCOMPLETE")) return true
+            throw refusal
+        }
         val flags = runner.run(GitInvocation("ls-files", listOf("-v", "-z"), gitDir = gitDir, workTree = workTree, limits = LIMITS))
         if (flags.stdoutTruncated || flags.stdout.toString(Charsets.ISO_8859_1).split('\u0000').any { entry ->
                 val tag = entry.firstOrNull()
