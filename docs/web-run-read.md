@@ -204,9 +204,10 @@ view also links the exploration and validation reports.
 
 Each history row also links its attempt's artifacts. The Evidence view opens with
 `?artifacts=run` and reads the catalog bound to that `runId`. When a read started by
-the link succeeds, it focuses the catalog heading and scrolls it into view if focus
-is free or still belongs to the route heading, the catalog heading, or the control
-that started the read. On Back, Forward, and reload, any focus the catalog moves
+the link succeeds, the catalog requests focus for its heading if focus is free or
+still belongs to the route heading, the catalog heading, or the control that started
+the read. This allows the browser to scroll the heading into view. On Back, Forward,
+and reload, any focus the catalog moves
 leaves scroll restoration to the browser. If the browser blurs a focused Compare
 button when it becomes disabled, focus returns to the button when it is enabled
 again, provided focus is still available. A page whose binding names another
