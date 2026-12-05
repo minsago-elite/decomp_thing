@@ -32,9 +32,14 @@ The launcher creates that staging directory, and removing it is best-effort: it
 can delete only what this diagnostic created. Removal happens solely after the
 worker exited by itself having published (0) or conflicted (73). It never lists
 or recurses into the directory. It checks that the path is still the very
-directory it created, so a symbolic link or replacement is never followed,
-deletes the staged census by its exact name, then deletes the directory itself,
-which fails harmlessly if anything else is inside. After a timeout (124), a
+directory it created, so a symbolic link or replacement is never followed. A
+file is unlinked only when it is provably this run's own: after a publication the
+staged name and the destination are one file (the worker's hard link), so the
+staged name is removed only if it is a regular file with the destination's
+device and inode; after a conflict nothing is unlinked by name. The launcher then
+deletes the directory itself, which fails harmlessly if anything is inside. A
+capture that completed its census but lost the publication therefore keeps its
+staged census, and the path is printed. After a timeout (124), a
 worker that could not start, an interrupted launcher or any other worker exit,
 the directory is left in place and its path is printed (`staging retained at
 ...`); there is no shutdown-hook cleanup. A leftover in an ephemeral runner

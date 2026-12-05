@@ -109,40 +109,74 @@ class GhidraEntryCensusDiagnosticTest {
     @Test
     fun `removes its private staging only after the worker itself published or conflicted`() = withWork { root ->
         val request = GhidraEntryCensusDiagnostic.parse(arguments(root))
+        val output = request.invocation.output
+        val name = GhidraEntryCensusInvocation.STAGED_NAME
         val stagings = mutableListOf<Path>()
-        // The worker sees an existing, empty, private directory beside the destination and stages its one file there.
-        fun worker(exit: Int, also: String = ""): (GhidraEntryCensusInvocation, Path) -> List<String> = { invocation, staging ->
-            assertEquals(request.invocation, invocation)
-            assertEquals(invocation.output.parent, staging.parent)
-            assertTrue(Files.isDirectory(staging, LinkOption.NOFOLLOW_LINKS) && names(staging).isEmpty())
-            assertEquals(invocation.arguments(staging)[6], staging.toString())
-            stagings.add(staging)
-            shell("echo staged > \"\$1/\$2\"; $also exit $exit", staging)
-        }
-        assertEquals(73, GhidraEntryCensusDiagnostic.PUBLICATION_CONFLICT_EXIT_CODE)
-        assertEquals("function-census.json", GhidraEntryCensusInvocation.STAGED_NAME)
-        // Normal path: the worker exited by itself with a publication or a conflict.
-        for (exit in listOf(0, GhidraEntryCensusDiagnostic.PUBLICATION_CONFLICT_EXIT_CODE)) {
+        // The worker sees an existing, empty, private directory beside the destination; `$3` is that destination.
+        fun capture(script: String): Triple<Path, String, Int> {
             val diagnostics = Diagnostics()
-            assertEquals(exit, GhidraEntryCensusDiagnostic.run(request, diagnostics = diagnostics.stream, commandFactory = worker(exit)))
-            assertEquals(emptyList(), stagingLeftovers(root), "exit $exit")
-            assertEquals("", diagnostics.text())
+            val code = GhidraEntryCensusDiagnostic.run(request, diagnostics = diagnostics.stream) { invocation, staging ->
+                assertEquals(request.invocation, invocation)
+                assertEquals(invocation.output.parent, staging.parent)
+                assertTrue(Files.isDirectory(staging, LinkOption.NOFOLLOW_LINKS) && names(staging).isEmpty())
+                assertEquals(invocation.arguments(staging)[6], staging.toString())
+                stagings.add(staging)
+                shell(script, staging, invocation.output)
+            }
+            return Triple(stagings.last(), diagnostics.text(), code)
         }
-        assertFalse(Files.exists(request.invocation.output, LinkOption.NOFOLLOW_LINKS), "the launcher itself never publishes")
+        val stage = "echo staged > \"\$1/\$2\";"
+        val publish = "$stage ln \"\$1/\$2\" \"\$3\";"
+        assertEquals(73, GhidraEntryCensusDiagnostic.PUBLICATION_CONFLICT_EXIT_CODE)
+        assertEquals("function-census.json", name)
+
+        // Published: the staged name is the destination's own file, so it and the directory are removed.
+        val (published, publishedReport, publishedCode) = capture("$publish exit 0")
+        assertEquals(0, publishedCode)
+        assertFalse(Files.exists(published, LinkOption.NOFOLLOW_LINKS))
+        assertEquals("staged\n", output.readText(), "removing the staged name leaves the publication")
+        assertEquals("", publishedReport)
+        // Conflicted before staging anything: the empty directory is removed.
+        val (early, earlyReport, earlyCode) = capture("exit 73")
+        assertEquals(73, earlyCode)
+        assertFalse(Files.exists(early, LinkOption.NOFOLLOW_LINKS))
+        assertEquals("", earlyReport)
+        assertEquals(emptyList(), stagingLeftovers(root))
+        assertEquals("staged\n", output.readText())
+
+        // Conflicted after completing its own census: nothing is unlinked by name, so the directory stays and is reported.
+        val (late, lateReport, lateCode) = capture("$stage exit 73")
+        assertEquals(73, lateCode)
+        assertEquals("staged\n", late.resolve(name).readText())
+        assertTrue(lateReport.contains("could not be removed") && lateReport.contains("staging retained at $late\n"), lateReport)
+        // Exit 0 does not by itself prove ownership: a staged name that is not the destination's file survives.
+        val (foreign, foreignReport, foreignCode) = capture("echo foreign > \"\$1/\$2\"; exit 0")
+        assertEquals(0, foreignCode)
+        assertEquals("foreign\n", foreign.resolve(name).readText())
+        assertTrue(foreignReport.contains("its staged census is not the census this run published; staging retained at $foreign\n"), foreignReport)
+        assertEquals("staged\n", output.readText())
+        Files.delete(output)
+        val (unpublished, unpublishedReport, unpublishedCode) = capture("$stage exit 0")
+        assertEquals(0, unpublishedCode)
+        assertEquals("staged\n", unpublished.resolve(name).readText())
+        assertTrue(unpublishedReport.contains("its staged census is not the census this run published; staging retained at $unpublished\n"),
+            unpublishedReport)
+        assertFalse(Files.exists(output, LinkOption.NOFOLLOW_LINKS), "the launcher itself never publishes")
         // Any other worker outcome keeps the directory, untouched, and reports where it is.
-        val failed = Diagnostics()
-        assertEquals(7, GhidraEntryCensusDiagnostic.run(request, diagnostics = failed.stream, commandFactory = worker(7)))
-        assertEquals("staged\n", stagings.last().resolve(GhidraEntryCensusInvocation.STAGED_NAME).readText())
-        assertTrue(failed.text().contains("worker exited 7; staging retained at ${stagings.last()}\n"), failed.text())
-        // Only the exact staged name is ever deleted: a directory holding anything else stays, with that content.
-        val populated = Diagnostics()
-        assertEquals(0, GhidraEntryCensusDiagnostic.run(request, diagnostics = populated.stream,
-            commandFactory = worker(0, "echo keep > \"\$1/.function-census-1.json\"; mkdir \"\$1/nested\"; echo deep > \"\$1/nested/file\";")))
-        assertEquals(listOf(".function-census-1.json", "nested"), names(stagings.last()))
-        assertEquals("keep\n", stagings.last().resolve(".function-census-1.json").readText())
-        assertEquals("deep\n", stagings.last().resolve("nested/file").readText())
-        assertTrue(populated.text().contains("could not be removed") &&
-            populated.text().contains("staging retained at ${stagings.last()}\n"), populated.text())
+        val (failed, failedReport, failedCode) = capture("$stage exit 7")
+        assertEquals(7, failedCode)
+        assertEquals("staged\n", failed.resolve(name).readText())
+        assertTrue(failedReport.contains("worker exited 7; staging retained at $failed\n"), failedReport)
+        // Beyond its own published census nothing is ever deleted: a directory holding anything else stays, with that content.
+        val (populated, populatedReport, populatedCode) = capture(
+            "$publish echo keep > \"\$1/.function-census-1.json\"; mkdir \"\$1/nested\"; echo deep > \"\$1/nested/file\"; exit 0")
+        assertEquals(0, populatedCode)
+        assertEquals(listOf(".function-census-1.json", "nested"), names(populated))
+        assertEquals("keep\n", populated.resolve(".function-census-1.json").readText())
+        assertEquals("deep\n", populated.resolve("nested/file").readText())
+        assertEquals("staged\n", output.readText())
+        assertTrue(populatedReport.contains("could not be removed") &&
+            populatedReport.contains("staging retained at $populated\n"), populatedReport)
         // A worker that cannot be started leaves its staging in place and says where.
         val unstarted = Diagnostics()
         assertFailsWith<IllegalStateException> {
@@ -175,6 +209,43 @@ class GhidraEntryCensusDiagnosticTest {
                 "\${JAVA_TOOL_OPTIONS+set}\${JDK_JAVA_OPTIONS+set}\${_JAVA_OPTIONS+set}\" && echo clean > '$environment'")
         }))
         assertEquals("clean\n", environment.readText())
+    }
+
+    @Test
+    fun `an early conflict never unlinks a foreign file at the staged name in the real staging directory`() = withWork { root ->
+        // The real worker source behind the complete command; it exits 73 before it ever stages a census.
+        val classes = EntryCensusWorkerDoubles.compile(root.resolve("doubles").createDirectories())
+        val temporary = root.resolve("tmp").createDirectories()
+        val published = root.resolve("published").createDirectories()
+        val output = published.resolve("function-census.json").also { it.writeText("earlier capture\n") }
+        val command = arguments(root).chunked(2).filter { it[0] != "--output" }.flatten() + listOf("--output", output.toString())
+        val name = GhidraEntryCensusInvocation.STAGED_NAME
+        val diagnostics = Diagnostics()
+        var staging: Path? = null
+        assertEquals(73, GhidraEntryCensusDiagnostic.execute(command, diagnostics = diagnostics.stream) { invocation, directory ->
+            staging = directory
+            // Another writer places a regular file at the staged name inside the genuine staging directory.
+            directory.resolve(name).writeText("another writer's file\n")
+            EntryCensusWorkerDoubles.command(classes, temporary, emptyMap(), invocation.arguments(directory))
+        })
+        val retained = checkNotNull(staging)
+        assertEquals(listOf(name), names(retained))
+        assertEquals("another writer's file\n", retained.resolve(name).readText())
+        assertTrue(diagnostics.text().contains("finished with exit 73") &&
+            diagnostics.text().contains("staging retained at $retained\n"), diagnostics.text())
+        assertEquals("earlier capture\n", output.readText())
+        assertEquals(listOf(retained.fileName.toString(), "function-census.json"), names(published))
+        // The same holds when that file is a hard link to the earlier publication itself.
+        diagnostics.stream.flush()
+        var linked: Path? = null
+        assertEquals(73, GhidraEntryCensusDiagnostic.execute(command, diagnostics = diagnostics.stream) { invocation, directory ->
+            linked = directory
+            Files.createLink(directory.resolve(name), output)
+            EntryCensusWorkerDoubles.command(classes, temporary, emptyMap(), invocation.arguments(directory))
+        })
+        assertEquals("earlier capture\n", checkNotNull(linked).resolve(name).readText())
+        assertTrue(diagnostics.text().contains("staging retained at $linked\n"), diagnostics.text())
+        assertEquals("earlier capture\n", output.readText())
     }
 
     @Test
@@ -253,11 +324,13 @@ class GhidraEntryCensusDiagnosticTest {
             assertEquals(exit, genuineCode)
             assertTrue(Files.isSymbolicLink(genuine.resolve(name)), "a linked staged name is not deleted")
             assertUntouched(target)
-            assertTrue(genuineReport.contains("its staged census is not a regular file; staging retained at $genuine\n"), genuineReport)
+            assertTrue(genuineReport.contains("staging retained at $genuine\n"), genuineReport)
+            if (exit == 0) assertTrue(genuineReport.contains("its staged census is not a regular file;"), genuineReport)
             val (nested, nestedReport, nestedCode) = capture(exit, "rm \"\$1/\$2\"; mkdir \"\$1/\$2\"; echo inner > \"\$1/\$2/file\";", root)
             assertEquals(exit, nestedCode)
             assertEquals("inner\n", nested.resolve(name).resolve("file").readText())
-            assertTrue(nestedReport.contains("its staged census is not a regular file; staging retained at $nested\n"), nestedReport)
+            assertTrue(nestedReport.contains("staging retained at $nested\n"), nestedReport)
+            if (exit == 0) assertTrue(nestedReport.contains("its staged census is not a regular file;"), nestedReport)
         }
     }
 

@@ -5,6 +5,7 @@ import java.io.IOException
 import java.io.PrintStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import java.time.Duration
@@ -143,7 +144,9 @@ internal object GhidraEntryCensusDiagnostic {
             retained("worker exited $exitCode")
             return exitCode
         }
-        removeOwnStaging(staging, created)?.let { reason -> retained("finished with exit $exitCode, but $reason") }
+        // Only a publication proves which staged file is this run's own; a conflict unlinks nothing by name.
+        removeOwnStaging(staging, created, invocation.output.takeIf { exitCode == 0 })
+            ?.let { reason -> retained("finished with exit $exitCode, but $reason") }
         return exitCode
     }
 
@@ -156,28 +159,45 @@ internal object GhidraEntryCensusDiagnostic {
     }
 
     /**
-     * Best-effort and unable to delete anything this diagnostic did not create. It never enumerates or recurses:
-     * it removes only the worker's staged census by its exact name, then the directory itself, non-recursively.
+     * Best-effort and unable to delete anything this diagnostic did not create. It never enumerates or recurses.
      * The path must still be the very directory this launcher created, so a symbolic link or replacement directory
-     * is never followed; and because a non-empty directory cannot be deleted, one holding anything else (such as a
-     * temporary file the census script did not remove itself) is preserved. Returns why the directory remains.
+     * is never followed.
+     *
+     * A file is unlinked only when it is provably this run's own: after a publication ([published] is the
+     * destination), the worker's no-replace hard link made the staged name and the destination one file, so the
+     * staged name is removed only if it is a regular file with the destination's identity. After a conflict
+     * ([published] is null) nothing is unlinked by name. The directory itself is then deleted non-recursively, which
+     * fails and preserves it when anything is inside. Returns why the directory remains, or null once it is gone.
      */
-    private fun removeOwnStaging(staging: Path, created: Any?): String? = try {
-        val attributes = Files.readAttributes(staging, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-        val staged = staging.resolve(GhidraEntryCensusInvocation.STAGED_NAME)
-        when {
-            created == null || !attributes.isDirectory || attributes.fileKey() != created ->
-                "the staging path is no longer the directory this launcher created"
-            Files.exists(staged, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(staged, LinkOption.NOFOLLOW_LINKS) ->
-                "its staged census is not a regular file"
-            else -> {
-                Files.deleteIfExists(staged)
-                Files.delete(staging)
-                null
-            }
+    private fun removeOwnStaging(staging: Path, created: Any?, published: Path?): String? {
+        fun attributes(path: Path): BasicFileAttributes? = try {
+            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            null
         }
-    } catch (failure: IOException) {
-        "the staging directory could not be removed ($failure)"
+        return try {
+            val directory = attributes(staging)
+            if (created == null || directory == null || !directory.isDirectory || directory.fileKey() != created) {
+                return "the staging path is no longer the directory this launcher created"
+            }
+            if (published != null) {
+                val staged = staging.resolve(GhidraEntryCensusInvocation.STAGED_NAME)
+                val own = attributes(staged)
+                if (own != null) {
+                    if (!own.isRegularFile) return "its staged census is not a regular file"
+                    val destination = attributes(published)
+                    if (own.fileKey() == null || destination == null || !destination.isRegularFile ||
+                        own.fileKey() != destination.fileKey()) {
+                        return "its staged census is not the census this run published"
+                    }
+                    Files.delete(staged)
+                }
+            }
+            Files.delete(staging)
+            null
+        } catch (failure: IOException) {
+            "the staging directory could not be removed ($failure)"
+        }
     }
 
     private const val TERMINATION_WAIT_SECONDS = 10L
