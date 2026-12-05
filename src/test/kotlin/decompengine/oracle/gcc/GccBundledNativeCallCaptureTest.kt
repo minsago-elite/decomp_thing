@@ -207,11 +207,12 @@ class GccBundledNativeCallCaptureTest {
             LinuxFilesystemSyscalls.openRoot(root).use { run ->
                 LinuxFilesystemSyscalls.openDirectoryAt(run.fd, "reports").use { reportsDescriptor ->
                     privateDirectory(Files.createDirectory(reports.resolve("native-calls-v1")))
-                    val model = GccBundledFullExportCapture.captureWithNativeCallSibling(run, reportsDescriptor.identity, artifacts())
-                    LinuxFilesystemSyscalls.openDirectoryAt(run.fd, CONTROL).use { control ->
-                        val fixture = Fixture(root, run, reportsDescriptor.identity, control.identity, model)
-                        fixture.writeNative()
-                        action(fixture)
+                    GccBundledFullExportCapture.captureWithNativeCallSibling(run, reportsDescriptor.identity, artifacts()).use { model ->
+                        LinuxFilesystemSyscalls.openDirectoryAt(run.fd, CONTROL).use { control ->
+                            val fixture = Fixture(root, run, reportsDescriptor.identity, control.identity, model)
+                            fixture.writeNative()
+                            action(fixture)
+                        }
                     }
                 }
             }

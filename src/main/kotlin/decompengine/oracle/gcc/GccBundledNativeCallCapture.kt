@@ -200,10 +200,11 @@ internal object GccBundledNativeCallCapture {
     ) {
         val runIdentity = LinuxFilesystemSyscalls.identity(run.fd)
         checkpoint()
-        val current = GccBundledFullExportCapture.captureWithNativeCallSibling(run, captured.reportsIdentity, artifacts,
-            checkpoint = checkpoint)
-        require(current.assessmentBytes.contentEquals(model.assessmentBytes) &&
-            current.sidecarManifest.contentEquals(model.sidecarManifest)) { "native paired model tree changed" }
+        GccBundledFullExportCapture.captureWithNativeCallSibling(run, captured.reportsIdentity, artifacts,
+            checkpoint = checkpoint).use { current ->
+            require(current.assessmentBytes.contentEquals(model.assessmentBytes) &&
+                current.sidecarManifest.contentEquals(model.sidecarManifest)) { "native paired model tree changed" }
+        }
         LinuxFilesystemSyscalls.openDirectoryAt(run.fd, "reports").use { reports ->
             requireNamedDirectory(run, "reports", captured.reportsIdentity)
             requireNamedDirectory(run, captured.controlName, captured.controlIdentity)

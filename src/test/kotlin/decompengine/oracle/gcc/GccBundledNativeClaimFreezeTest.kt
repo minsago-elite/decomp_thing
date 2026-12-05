@@ -120,15 +120,20 @@ class GccBundledNativeClaimFreezeTest {
                         if (++seen == checkpoints) {
                             val directory = fixture.root.resolve("reports/program_model.json.export/$name")
                             if (replaceDirectory) {
-                                // Preserve final names and directory link counts, not merely the bytes.
-                                val original = directory.resolveSibling("original-sidecar-directory")
-                                Files.move(directory, original)
-                                privateDirectory(Files.createDirectory(directory))
-                                Files.list(original).use { paths ->
-                                    paths.forEach { Files.copy(it, directory.resolve(it.fileName), StandardCopyOption.COPY_ATTRIBUTES) }
+                                // Delete the old directory first, leaving only the captured open descriptor.
+                                val originalFiles = Files.list(directory).use { paths ->
+                                    paths.map { Triple(it.fileName, Files.readAllBytes(it), Files.getPosixFilePermissions(it)) }.toList()
                                 }
-                                Files.walk(original).use { paths ->
+                                Files.walk(directory).use { paths ->
                                     paths.sorted(Comparator.reverseOrder()).forEach(Files::delete)
+                                }
+                                assertFalse(Files.exists(directory))
+                                assertTrue("$directory (deleted)" in sidecarDescriptorTargets(fixture.root),
+                                    "the original unlinked directory must still be pinned")
+                                privateDirectory(Files.createDirectory(directory))
+                                for ((file, bytes, permissions) in originalFiles) {
+                                    Files.write(directory.resolve(file), bytes)
+                                    Files.setPosixFilePermissions(directory.resolve(file), permissions)
                                 }
                             } else {
                                 Files.writeString(directory.resolve("unexpected.json"), "{}")
@@ -140,6 +145,50 @@ class GccBundledNativeClaimFreezeTest {
                 assertTrue(mutated, "the final checkpoint must be reached")
             }
         }
+    }
+
+    @Test
+    fun `retained sidecar descriptors survive repeated validation and retire with the original snapshot`() = fixture { fixture ->
+        val export = fixture.root.resolve("reports/program_model.json.export")
+        val expected = listOf("planning-batches", "functions", "globals", "types", "failures")
+            .map { export.resolve(it).toString() }.sorted()
+        assertEquals(expected, sidecarDescriptorTargets(fixture.root).sorted())
+        val captured = fixture.capture()
+        fixture.freeze(captured)
+        fixture.requireUnchanged(captured)
+        assertEquals(expected, sidecarDescriptorTargets(fixture.root).sorted(), "temporary recaptures must not leak descriptors")
+        fixture.model.close()
+        assertTrue(sidecarDescriptorTargets(fixture.root).isEmpty())
+        assertFails { fixture.freeze(captured) }
+        assertTrue(sidecarDescriptorTargets(fixture.root).isEmpty(), "failed revalidation must retire temporary pins")
+    }
+
+    @Test
+    fun `coordinator issuance token and freeze constructor are private on the JVM`() {
+        val coordinator = GccBundledOperationCoordinator::class.java
+        val owner = GccBundledPreparedOperation::class.java
+        val freeze = GccBundledNativeClaimFreezeOperation::class.java
+        for (type in listOf(coordinator, owner)) {
+            val permit = type.getDeclaredField("constructionPermit")
+            assertTrue(java.lang.reflect.Modifier.isPrivate(permit.modifiers), "${type.simpleName} token must be JVM-private")
+            assertTrue(java.lang.reflect.Modifier.isFinal(permit.modifiers))
+            assertTrue(type.declaredMethods.none {
+                it.name.contains("constructionPermit", ignoreCase = true) &&
+                    it.returnType == Any::class.java && !java.lang.reflect.Modifier.isPrivate(it.modifiers)
+            }, "no non-private token accessor, including a compiler-generated one")
+        }
+        assertFailsWith<ClassNotFoundException> {
+            Class.forName("decompengine.oracle.gcc.GCC_BUNDLED_PREPARED_OPERATION_PERMIT")
+        }
+        val primary = freeze.declaredConstructors.single { !it.isSynthetic }
+        assertTrue(java.lang.reflect.Modifier.isPrivate(primary.modifiers))
+        val issuer = GccBundledNativeClaimFreezeOperation.Companion::class.java.declaredMethods
+            .single { it.name.substringBefore('$') == "issue" }
+        assertTrue(issuer.isSynthetic, "Java-source callers must not see the guarded Kotlin issuance factory")
+        for (bridge in freeze.declaredConstructors.filter { it.isSynthetic }) {
+            assertTrue(Any::class.java in bridge.parameterTypes, "synthetic bridge must still require the token")
+        }
+        assertFalse(GccBundledOperationCoordinator.ownsConstructionPermit(Any()))
     }
 
     @Test
@@ -358,11 +407,15 @@ class GccBundledNativeClaimFreezeTest {
         val guards = listOf(GccBundledNativeClaimFreezeOperation::class.java to GccBundledNativeCallOperation::class.java,
             GccBundledMachineCallReplayOperation::class.java to GccBundledNativeClaimFreezeOperation::class.java)
         for ((wrapper, requiredGuard) in guards) {
-            val constructors = wrapper.constructors
-            assertTrue(constructors.isNotEmpty(), "exercise the actual public JVM constructor surface")
+            val constructors = wrapper.declaredConstructors
+            assertTrue(constructors.isNotEmpty(), "exercise the actual JVM constructor surface")
             for (constructor in constructors) {
                 assertTrue(requiredGuard in constructor.parameterTypes.toList(), "${wrapper.simpleName} must consume its guarded predecessor")
                 assertFalse(Boolean::class.javaPrimitiveType in constructor.parameterTypes.toList())
+                if (!java.lang.reflect.Modifier.isPublic(constructor.modifiers)) {
+                    assertTrue(java.lang.reflect.Modifier.isPrivate(constructor.modifiers))
+                    continue
+                }
                 for (substitute in listOf(null, Any(), "serialized-production-verified")) {
                     val arguments = constructor.parameterTypes.map { type ->
                         when (type) {
@@ -375,6 +428,14 @@ class GccBundledNativeClaimFreezeTest {
                     assertFails { constructor.newInstance(*arguments) }
                 }
             }
+        }
+    }
+
+    private fun sidecarDescriptorTargets(root: Path): List<String> {
+        val prefix = root.resolve("reports/program_model.json.export").toString() + "/"
+        return Files.list(Path.of("/proc/self/fd")).use { entries ->
+            entries.toList().mapNotNull { fd -> runCatching { Files.readSymbolicLink(fd).toString() }.getOrNull() }
+                .filter { it.startsWith(prefix) }
         }
     }
 
@@ -458,11 +519,12 @@ class GccBundledNativeClaimFreezeTest {
             LinuxFilesystemSyscalls.openRoot(root).use { run ->
                 LinuxFilesystemSyscalls.openDirectoryAt(run.fd, "reports").use { reportsDescriptor ->
                     privateDirectory(Files.createDirectory(reports.resolve("native-calls-v1")))
-                    val model = GccBundledFullExportCapture.captureWithNativeCallSibling(run, reportsDescriptor.identity, artifacts())
-                    LinuxFilesystemSyscalls.openDirectoryAt(run.fd, CONTROL).use { control ->
-                        val fixture = Fixture(root, run, reportsDescriptor.identity, control.identity, model)
-                        fixture.writeNative()
-                        action(fixture)
+                    GccBundledFullExportCapture.captureWithNativeCallSibling(run, reportsDescriptor.identity, artifacts()).use { model ->
+                        LinuxFilesystemSyscalls.openDirectoryAt(run.fd, CONTROL).use { control ->
+                            val fixture = Fixture(root, run, reportsDescriptor.identity, control.identity, model)
+                            fixture.writeNative()
+                            action(fixture)
+                        }
                     }
                 }
             }
