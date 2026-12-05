@@ -8,8 +8,9 @@ resource processing and the JAR task itself. Every entry is also scanned for the
 absolute path and for the producers' private build-directory names. Shipped helper JSON records
 are additionally closed over path text: a string that contains "/" anywhere must be either an
 exact fixed platform recipe constant in its own field or a whole `${BUILD_ROOT}/<name>` logical
-location, and no string may contain a backslash or a drive designator such as `C:`. Member
-names are held to the same rule as values. That refuses compiler locations outside the checkout
+location, and no string may contain a backslash, a percent-encoded separator or a drive
+designator such as `C:`. Member names are held to the same rule as values, and a repeated
+member name is refused. That refuses compiler locations outside the checkout
 (for example a user-local toolchain) and POSIX, drive-letter or UNC paths that are quoted or
 embedded in other text such as a compiler banner.
 """
@@ -37,10 +38,27 @@ PLATFORM_PATHS = {
 }
 # The only slash-bearing spelling a producer writes besides the constants above. Each component
 # is a plain name, so `..`, a second root, or surrounding text cannot ride along with the token.
-# Windows spellings: any backslash, or one letter and a colon that does not continue a longer
-# word or number (so `/usr/bin:/bin` and `4:14.2` are not drive designators).
-FOREIGN_PATH_TEXT = re.compile(r"\\|(?<![A-Za-z0-9])[A-Za-z]:")
+# Spellings without a forward slash: any backslash, a percent-encoded separator, or a drive
+# designator. A drive designator is one ASCII letter and a colon directly followed by more of the
+# same token (`C:\\x`, `D:sdk`). The letter must start a word or be attached to an option such as
+# `-I` or `-isystem` (`-ID:sdk`), so `/usr/bin:/bin` and `4:14.2` do not count. A colon followed by
+# whitespace or the end of the text is an ordinary label (`v: 1.0`); a label written without a
+# space (`v:1.0`) cannot be told from a drive-relative path and is refused, as the producers
+# neutralize it. This must stay the same rule as the producers' and verifiers' Kotlin pattern.
+FOREIGN_PATH_TEXT = re.compile(
+    r"\\|%2[fF]|%5[cC]|(?<![A-Za-z0-9])(?:-{1,2}[A-Za-z]*)?[A-Za-z]:(?=\S)", re.ASCII)
 BUILD_ROOT_LOCATION = re.compile(r"\$\{BUILD_ROOT\}(?:/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)+")
+
+
+class DuplicateMemberName(ValueError):
+    """A repeated name would hide every earlier value, and its member names, from the scan."""
+
+
+def closed_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    document = dict(pairs)
+    if len(document) != len(pairs):
+        raise DuplicateMemberName()
+    return document
 
 
 def build_record_path_failures(archive: dict[str, bytes]) -> list[str]:
@@ -67,7 +85,7 @@ def build_record_path_failures(archive: dict[str, bytes]) -> list[str]:
             failures.append("missing shipped build record: " + name)
             continue
         try:
-            visit(json.loads(archive[name]), ())
+            visit(json.loads(archive[name], object_pairs_hook=closed_object), ())
         except (ValueError, UnicodeError) as error:
             failures.append(f"invalid shipped build record {name}: {type(error).__name__}")
     return failures

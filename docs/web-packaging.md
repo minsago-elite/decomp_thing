@@ -465,10 +465,14 @@ then relocate identical wrapper bytes, requiring byte-identical metadata without
 
 The compiler's `--version` banner is free text and can name an installation, SDK or include
 root. The records keep its first line, but both producers replace every whitespace-delimited
-run that contains `/`, `\` or a drive designator such as `C:` with the fixed token
-`${REDACTED_PATH}`. That covers bare, quoted and embedded spellings such as `'/home/…'`,
-`-I/home/…`, `C:\Users\…`, `\\host\share` and URLs. A colon that continues a longer word or a
-number, as in `4:14.2`, is not a drive designator. The recorded `version` is
+run that contains `/`, `\`, a percent-encoded separator (`%2F`, `%5C`) or a drive designator
+such as `C:` with the fixed token `${REDACTED_PATH}`. That covers bare, quoted and embedded
+spellings such as `'/home/…'`, `-I/home/…`, `C:\Users\…`, `\\host\share`, `-ID:sdk`,
+`%2Fhome%2F…` and URLs. A drive designator is one letter and a colon directly followed by more
+of the same token, where the letter starts a word or is attached to an option such as `-I`. A
+colon that continues a longer word or a number (`4:14.2`), or that ends its token (`v: 1.0`),
+is ordinary text. A label written without a space (`v:1.0`) cannot be told from a
+drive-relative path and is neutralized too. The recorded `version` is
 therefore a neutralized projection of the banner, not its exact bytes; the exact `--version`
 output stays committed by the recorded stdout size and SHA-256. The installed analysis
 verifier, the deployment-reference parser and the sandbox draft verifier refuse a `version`
@@ -487,8 +491,9 @@ if the digests differ, naming the changed entries. It also fails if any entry em
 repository's absolute path, or a resource names a producer's private build directory. It also
 closes all three shipped helper JSON records over path text: any string containing `/` must be
 a whole `${BUILD_ROOT}/<name>` location or the exact fixed platform working directory or search
-path above in its specific field, and no string may contain a backslash or a drive designator.
-Member names are held to the same rule as values. That refuses compiler locations outside the
+path above in its specific field, and no string may contain a backslash, a percent-encoded
+separator or a drive designator. Member names are held to the same rule as values, and a
+repeated member name is refused. That refuses compiler locations outside the
 checkout and quoted, embedded or relative paths in version text. Fast positive/negative controls
 run via `python3 -B scripts/test-reproducible-jar.py`; the full rebuild check runs in the packaged
 web CI job.

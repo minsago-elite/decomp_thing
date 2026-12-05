@@ -64,15 +64,19 @@ class LlvmBehaviorNativeSandboxPolicyV2Test {
     @Test
     fun `compiler version must not carry path text even with rebound digests`() = withFixture { fixture ->
         for (version in listOf("cc 1.0 ('/home/developer/sdk')", "cc 1.0 -I/home/developer/include", "cc 1.0 sdk/bin",
-            "cc SDK C:\\Users\\developer\\sdk", "cc \\\\buildhost\\share\\sdk", "cc sdk\\bin", "cc D:sdk")) {
+            "cc SDK C:\\Users\\developer\\sdk", "cc \\\\buildhost\\share\\sdk", "cc sdk\\bin", "cc D:sdk",
+            "cc %2Fhome%2Fdeveloper%2Fsdk", "cc %5cUsers%5cdeveloper", "cc -ID:sdk", "cc -isystemD:sdk", "cc v:1.0")) {
             fixture.writeBuildRecord(compilerVersion = version)
             fixture.writePolicy(fixture.validPolicy())
             val failure = assertFailsWith<LlvmBehaviorNativeSandboxPolicyV2Exception> { fixture.verify() }
             assertTrue(failure.message.orEmpty().contains("must not carry path text"), failure.message)
         }
-        fixture.writeBuildRecord(compilerVersion = "cc 1.0 $NATIVE_HELPER_RECORDED_REDACTED_PATH")
-        fixture.writePolicy(fixture.validPolicy())
-        fixture.verify()
+        // The neutralized token and a label whose colon ends its token are not path text.
+        for (version in listOf("cc 1.0 $NATIVE_HELPER_RECORDED_REDACTED_PATH", "cc v: 1.0", "cc 1.0 v:")) {
+            fixture.writeBuildRecord(compilerVersion = version)
+            fixture.writePolicy(fixture.validPolicy())
+            fixture.verify()
+        }
     }
 
     @Test

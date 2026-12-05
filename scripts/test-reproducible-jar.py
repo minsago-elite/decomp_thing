@@ -61,7 +61,9 @@ class BuildRecordPathsTest(unittest.TestCase):
                    "cc 1.0 --sysroot=/opt/sdk", "cc 1.0 [/opt/sdk]", "cc 1.0 prefix:/opt/sdk", "cc 1.0 ~/sdk",
                    "cc 1.0 sdk/bin", "cc 1.0 (file:///home/builder/sdk)", "cc 1.0 ${BUILD_ROOT}/compiler",
                    "cc SDK C:\\Users\\builder\\sdk", "cc SDK 'C:\\Users\\builder\\sdk'", "cc -IC:\\sdk",
-                   "cc \\\\buildhost\\share\\sdk", "cc sdk\\bin", "cc D:sdk", "cc (D:sdk)", "cc --sysroot=D:sdk")
+                   "cc \\\\buildhost\\share\\sdk", "cc sdk\\bin", "cc D:sdk", "cc (D:sdk)", "cc --sysroot=D:sdk",
+                   "cc %2Fhome%2Fbuilder%2Fsdk", "cc %2fhome%2fbuilder", "cc %5CUsers%5cbuilder", "cc -ID:sdk",
+                   "cc -LD:sdk", "cc -isystemD:sdk", "cc '-ID:sdk'", "cc v:1.0")
         for name in reproducible_jar.BUILD_RECORDS:
             for banner in banners:
                 with self.subTest(name=name, banner=banner):
@@ -87,7 +89,11 @@ class BuildRecordPathsTest(unittest.TestCase):
                                  reproducible_jar.build_record_path_failures(archive))
 
     def test_neutralized_and_colon_bearing_plain_banners_pass(self):
-        for banner in ("cc 1.0 ${REDACTED_PATH}", "cc: (Distribution 4:14.2.0-1) 14.2.0", "cc 1.0 target:x86_64"):
+        # Only a letter-colon directly followed by text counts as a drive; `v:1.0` above is the
+        # accepted over-refusal, while a label whose colon ends its token stays ordinary text.
+        for banner in ("cc 1.0 ${REDACTED_PATH}", "cc: (Distribution 4:14.2.0-1) 14.2.0", "cc 1.0 target:x86_64",
+                       "cc v: 1.0", "cc 1.0 v:", "cc C: 1.0", "cc -v: 1.0",
+                       "x86_64-pc-linux-gnu-gcc:release (Distribution 100% 2F) 16.2.1"):
             with self.subTest(banner=banner):
                 archive = records()
                 for name in reproducible_jar.BUILD_RECORDS:
@@ -123,6 +129,18 @@ class BuildRecordPathsTest(unittest.TestCase):
                     document["compilation"]["environment"][key] = {"nested": ["${BUILD_ROOT}/home"]}
                     archive[name] = json.dumps(document).encode()
                     self.assertEqual([f"build-host path text in {name}: member name 3 of compilation.environment"],
+                                     reproducible_jar.build_record_path_failures(archive))
+
+    def test_duplicate_member_names_cannot_hide_an_earlier_value(self):
+        hidden = ('{"group":{"sdk/foo":0},"group":{}}', '{"version":"/home/builder/sdk","version":"cc 1.0"}',
+                  '{"compiler":{"path":"/home/builder/cc","path":"${BUILD_ROOT}/compiler"}}',
+                  '{"outer":[{"deep":{"k":"C:\\\\sdk","k":""}}]}', '{"same":1,"same":1}')
+        for name in reproducible_jar.BUILD_RECORDS:
+            for text in hidden:
+                with self.subTest(name=name, text=text):
+                    archive = records()
+                    archive[name] = text.encode()
+                    self.assertEqual([f"invalid shipped build record {name}: DuplicateMemberName"],
                                      reproducible_jar.build_record_path_failures(archive))
 
     def test_missing_or_invalid_records_fail_closed(self):
