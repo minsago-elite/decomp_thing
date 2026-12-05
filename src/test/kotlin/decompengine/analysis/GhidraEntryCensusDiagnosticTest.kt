@@ -91,37 +91,78 @@ class GhidraEntryCensusDiagnosticTest {
         assertFailsWith<IllegalArgumentException> { GhidraEntryCensusDiagnostic.parse(orphan) }
     }
 
+    private fun names(directory: Path): List<String> = Files.list(directory).use { paths ->
+        paths.map { it.fileName.toString() }.sorted().toList()
+    }
+
+    private class Diagnostics {
+        private val bytes = java.io.ByteArrayOutputStream()
+        val stream = java.io.PrintStream(bytes, true, Charsets.UTF_8)
+        fun text(): String = bytes.toString(Charsets.UTF_8)
+    }
+
+    /** A stand-in worker: `$1` is its staging directory, `$2` the staged census name, `$3` an optional extra path. */
+    private fun shell(script: String, staging: Path, extra: Path? = null): List<String> =
+        listOf("/bin/sh", "-c", script, "sh", staging.toString(), GhidraEntryCensusInvocation.STAGED_NAME) +
+            listOfNotNull(extra?.toString())
+
     @Test
-    fun `returns the worker outcome with a private staging directory that it removes on every exit`() = withWork { root ->
+    fun `removes its private staging only after the worker itself published or conflicted`() = withWork { root ->
         val request = GhidraEntryCensusDiagnostic.parse(arguments(root))
-        val observed = root.resolve("observed.txt")
         val stagings = mutableListOf<Path>()
-        // The worker sees an existing, empty, private directory beside the destination and leaves files in it.
-        fun worker(exit: Int): (GhidraEntryCensusInvocation, Path) -> List<String> = { invocation, staging ->
+        // The worker sees an existing, empty, private directory beside the destination and stages its one file there.
+        fun worker(exit: Int, also: String = ""): (GhidraEntryCensusInvocation, Path) -> List<String> = { invocation, staging ->
             assertEquals(request.invocation, invocation)
             assertEquals(invocation.output.parent, staging.parent)
-            assertTrue(Files.isDirectory(staging, LinkOption.NOFOLLOW_LINKS) && Files.list(staging).use { it.findAny().isEmpty })
+            assertTrue(Files.isDirectory(staging, LinkOption.NOFOLLOW_LINKS) && names(staging).isEmpty())
             assertEquals(invocation.arguments(staging)[6], staging.toString())
             stagings.add(staging)
-            listOf("/bin/sh", "-c", "test -d '$staging' && echo staged > '$staging/function-census.json' && " +
-                "echo temporary > '$staging/.function-census-1.json' && echo '$staging' >> '$observed'; exit $exit")
-        }
-        for (exit in listOf(0, 7, GhidraEntryCensusDiagnostic.PUBLICATION_CONFLICT_EXIT_CODE)) {
-            assertEquals(exit, GhidraEntryCensusDiagnostic.run(request, commandFactory = worker(exit)))
-            assertEquals(emptyList(), stagingLeftovers(root), "exit $exit")
+            shell("echo staged > \"\$1/\$2\"; $also exit $exit", staging)
         }
         assertEquals(73, GhidraEntryCensusDiagnostic.PUBLICATION_CONFLICT_EXIT_CODE)
-        assertEquals(3, stagings.distinct().size, "every invocation has its own staging directory")
-        assertEquals(stagings.map(Path::toString), observed.readText().lines().filter(String::isNotEmpty))
+        assertEquals("function-census.json", GhidraEntryCensusInvocation.STAGED_NAME)
+        // Normal path: the worker exited by itself with a publication or a conflict.
+        for (exit in listOf(0, GhidraEntryCensusDiagnostic.PUBLICATION_CONFLICT_EXIT_CODE)) {
+            val diagnostics = Diagnostics()
+            assertEquals(exit, GhidraEntryCensusDiagnostic.run(request, diagnostics = diagnostics.stream, commandFactory = worker(exit)))
+            assertEquals(emptyList(), stagingLeftovers(root), "exit $exit")
+            assertEquals("", diagnostics.text())
+        }
         assertFalse(Files.exists(request.invocation.output, LinkOption.NOFOLLOW_LINKS), "the launcher itself never publishes")
-        // A worker that cannot be started leaves no staging behind either.
+        // Any other worker outcome keeps the directory, untouched, and reports where it is.
+        val failed = Diagnostics()
+        assertEquals(7, GhidraEntryCensusDiagnostic.run(request, diagnostics = failed.stream, commandFactory = worker(7)))
+        assertEquals("staged\n", stagings.last().resolve(GhidraEntryCensusInvocation.STAGED_NAME).readText())
+        assertTrue(failed.text().contains("worker exited 7; staging retained at ${stagings.last()}\n"), failed.text())
+        // Only the exact staged name is ever deleted: a directory holding anything else stays, with that content.
+        val populated = Diagnostics()
+        assertEquals(0, GhidraEntryCensusDiagnostic.run(request, diagnostics = populated.stream,
+            commandFactory = worker(0, "echo keep > \"\$1/.function-census-1.json\"; mkdir \"\$1/nested\"; echo deep > \"\$1/nested/file\";")))
+        assertEquals(listOf(".function-census-1.json", "nested"), names(stagings.last()))
+        assertEquals("keep\n", stagings.last().resolve(".function-census-1.json").readText())
+        assertEquals("deep\n", stagings.last().resolve("nested/file").readText())
+        assertTrue(populated.text().contains("could not be removed") &&
+            populated.text().contains("staging retained at ${stagings.last()}\n"), populated.text())
+        // A worker that cannot be started leaves its staging in place and says where.
+        val unstarted = Diagnostics()
         assertFailsWith<IllegalStateException> {
-            GhidraEntryCensusDiagnostic.run(request) { _, _ -> throw IllegalStateException("bundle unavailable") }
+            GhidraEntryCensusDiagnostic.run(request, diagnostics = unstarted.stream) { _, staging ->
+                stagings.add(staging)
+                throw IllegalStateException("bundle unavailable")
+            }
         }
         assertFailsWith<java.io.IOException> {
-            GhidraEntryCensusDiagnostic.run(request) { _, _ -> listOf(root.resolve("absent-java").toString()) }
+            GhidraEntryCensusDiagnostic.run(request, diagnostics = unstarted.stream) { _, staging ->
+                stagings.add(staging)
+                listOf(root.resolve("absent-java").toString())
+            }
         }
-        assertEquals(emptyList(), stagingLeftovers(root))
+        for (staging in stagings.takeLast(2)) {
+            assertEquals(emptyList(), names(staging))
+            assertTrue(unstarted.text().contains("worker was not started; staging retained at $staging\n"), unstarted.text())
+        }
+        assertEquals(stagings.size, stagings.distinct().size, "every invocation has its own staging directory")
+        assertEquals(stagings.drop(2).map { it.fileName.toString() }.sorted(), stagingLeftovers(root))
         // The launcher never forwards an external installation selector or inherited JVM options to the worker.
         val environment = root.resolve("environment.txt")
         val parent = System.getenv() + mapOf(
@@ -137,26 +178,87 @@ class GhidraEntryCensusDiagnosticTest {
     }
 
     @Test
-    fun `a worker stopped at its bound after staging began leaves neither a process nor a staging directory`() = withWork { root ->
+    fun `a worker stopped at its bound after staging began is gone while its staging is preserved and reported`() = withWork { root ->
         val request = GhidraEntryCensusDiagnostic.parse(arguments(root))
         val pidFile = root.resolve("worker.pid")
         val begun = root.resolve("staging-begun")
         var staging: Path? = null
+        val diagnostics = Diagnostics()
         val started = System.nanoTime()
         val bounded = request.copy(timeout = Duration.ofSeconds(5))
-        assertEquals(GhidraEntryCensusDiagnostic.TIMEOUT_EXIT_CODE, GhidraEntryCensusDiagnostic.run(bounded) { _, directory ->
-            staging = directory
-            // Mid-capture state: the script's temporary file and a staged census exist, and a child still runs.
-            listOf("/bin/sh", "-c", "echo \$\$ > '$pidFile'; echo temporary > '$directory/.function-census-1.json'; " +
-                "echo staged > '$directory/function-census.json'; echo begun > '$begun'; sleep 120 & wait")
-        })
+        assertEquals(GhidraEntryCensusDiagnostic.TIMEOUT_EXIT_CODE,
+            GhidraEntryCensusDiagnostic.run(bounded, diagnostics = diagnostics.stream) { _, directory ->
+                staging = directory
+                // Mid-capture state: the script's temporary file and a staged census exist, and a child still runs.
+                shell("echo \$\$ > \"\$3\"; echo temporary > \"\$1/.function-census-1.json\"; echo staged > \"\$1/\$2\"; " +
+                    "echo begun > '$begun'; sleep 120 & wait", directory, pidFile)
+            })
         assertTrue(Duration.ofNanos(System.nanoTime() - started) < Duration.ofSeconds(60))
         assertEquals("begun\n", begun.readText(), "the worker must have staged before the bound stopped it")
         val worker = ProcessHandle.of(pidFile.readText().trim().toLong())
         assertFalse(worker.isPresent && worker.get().isAlive, "a timed-out worker must not outlive the launcher")
-        assertFalse(Files.exists(checkNotNull(staging), LinkOption.NOFOLLOW_LINKS), "the stopped worker's staging must be removed")
-        assertEquals(emptyList(), stagingLeftovers(root))
+        // Nothing is cleaned up after a stop: the directory and both files remain, and its path is reported.
+        val retained = checkNotNull(staging)
+        assertEquals(listOf(".function-census-1.json", GhidraEntryCensusInvocation.STAGED_NAME), names(retained))
+        assertEquals("staged\n", retained.resolve(GhidraEntryCensusInvocation.STAGED_NAME).readText())
+        assertEquals("temporary\n", retained.resolve(".function-census-1.json").readText())
+        assertTrue(diagnostics.text().contains("bound and its worker was stopped; staging retained at $retained\n"), diagnostics.text())
         assertFalse(Files.exists(request.invocation.output, LinkOption.NOFOLLOW_LINKS), "a stopped capture publishes nothing")
+    }
+
+    @Test
+    fun `a symbolic link or replacement at the staging path is never followed and its contents are untouched`() = withWork { root ->
+        val request = GhidraEntryCensusDiagnostic.parse(arguments(root))
+        val name = GhidraEntryCensusInvocation.STAGED_NAME
+        fun victim(label: String): Path = root.resolve("victim-$label").createDirectories().also {
+            it.resolve(name).writeText("victim census\n")
+            it.resolve("other").writeText("victim data\n")
+        }
+        fun assertUntouched(directory: Path) {
+            assertEquals(listOf(name, "other"), names(directory))
+            assertEquals("victim census\n", directory.resolve(name).readText())
+            assertEquals("victim data\n", directory.resolve("other").readText())
+        }
+        fun capture(exit: Int, script: String, extra: Path): Triple<Path, String, Int> {
+            var staging: Path? = null
+            val diagnostics = Diagnostics()
+            val code = GhidraEntryCensusDiagnostic.run(request, diagnostics = diagnostics.stream) { _, directory ->
+                staging = directory
+                shell("echo staged > \"\$1/\$2\"; $script exit $exit", directory, extra)
+            }
+            return Triple(checkNotNull(staging), diagnostics.text(), code)
+        }
+        for (exit in listOf(0, GhidraEntryCensusDiagnostic.PUBLICATION_CONFLICT_EXIT_CODE)) {
+            // The staging path becomes a symbolic link to another directory that holds the same file name.
+            val linked = victim("linked-$exit")
+            val (link, linkReport, linkCode) = capture(exit, "mv \"\$1\" \"\$1.aside\"; ln -s \"\$3\" \"\$1\";", linked)
+            assertEquals(exit, linkCode)
+            assertTrue(Files.isSymbolicLink(link), "the link itself is left alone")
+            assertUntouched(linked)
+            assertEquals("staged\n", Path.of("$link.aside").resolve(name).readText())
+            assertTrue(linkReport.contains("no longer the directory this launcher created; staging retained at $link\n"), linkReport)
+
+            // The staging path becomes a different directory that holds the same file name.
+            val (replaced, replacedReport, replacedCode) = capture(exit,
+                "mv \"\$1\" \"\$1.aside\"; mkdir \"\$1\"; echo replacement > \"\$1/\$2\"; echo more > \"\$1/other\";", root)
+            assertEquals(exit, replacedCode)
+            assertEquals(listOf(name, "other"), names(replaced))
+            assertEquals("replacement\n", replaced.resolve(name).readText())
+            assertEquals("more\n", replaced.resolve("other").readText())
+            assertTrue(replacedReport.contains("no longer the directory this launcher created; staging retained at $replaced\n"), replacedReport)
+
+            // Inside the genuine directory, the staged name becomes a link to another file, or a directory.
+            val target = victim("target-$exit")
+            val (genuine, genuineReport, genuineCode) = capture(exit, "rm \"\$1/\$2\"; ln -s \"\$3/\$2\" \"\$1/\$2\";", target)
+            assertEquals(exit, genuineCode)
+            assertTrue(Files.isSymbolicLink(genuine.resolve(name)), "a linked staged name is not deleted")
+            assertUntouched(target)
+            assertTrue(genuineReport.contains("its staged census is not a regular file; staging retained at $genuine\n"), genuineReport)
+            val (nested, nestedReport, nestedCode) = capture(exit, "rm \"\$1/\$2\"; mkdir \"\$1/\$2\"; echo inner > \"\$1/\$2/file\";", root)
+            assertEquals(exit, nestedCode)
+            assertEquals("inner\n", nested.resolve(name).resolve("file").readText())
+            assertTrue(nestedReport.contains("its staged census is not a regular file; staging retained at $nested\n"), nestedReport)
+        }
     }
 
     @Test
@@ -171,21 +273,32 @@ class GhidraEntryCensusDiagnosticTest {
         val base = arguments(root).chunked(2).filter { it[0] != "--output" }.flatten()
         val output = published.resolve("function-census.json")
         val command = base + listOf("--output", output.toString())
+        val diagnostics = Diagnostics()
+        fun execute(args: List<String>) = GhidraEntryCensusDiagnostic.execute(args, diagnostics = diagnostics.stream, commandFactory = worker)
         output.writeText("earlier capture\n")
-        assertEquals(73, GhidraEntryCensusDiagnostic.execute(command, commandFactory = worker))
+        assertEquals(73, execute(command))
         assertEquals("earlier capture\n", output.readText())
-        assertEquals(listOf("function-census.json"), Files.list(published).use { paths -> paths.map { it.fileName.toString() }.toList() })
-        // The same command against a fresh destination publishes exactly its own census and cleans up.
+        assertEquals(listOf("function-census.json"), names(published))
+        // The same command against a fresh destination publishes exactly its own census and removes its staging.
         Files.delete(output)
-        assertEquals(0, GhidraEntryCensusDiagnostic.execute(command, commandFactory = worker))
+        assertEquals(0, execute(command))
         assertEquals("census of experiment\n", output.readText())
-        assertEquals(listOf("function-census.json"), Files.list(published).use { paths -> paths.map { it.fileName.toString() }.toList() })
-        assertEquals(73, GhidraEntryCensusDiagnostic.execute(command, commandFactory = worker))
+        assertEquals(listOf("function-census.json"), names(published))
+        assertEquals(73, execute(command))
         assertEquals("census of experiment\n", output.readText())
-        // Usage errors and a worker that cannot start keep their own codes.
-        assertEquals(2, GhidraEntryCensusDiagnostic.execute(command + "--disable", commandFactory = worker))
-        assertEquals(1, GhidraEntryCensusDiagnostic.execute(command) { _, _ -> throw IllegalStateException("bundle unavailable") })
+        assertEquals(listOf("function-census.json"), names(published))
+        assertEquals("", diagnostics.text(), "normal outcomes retain nothing and report nothing")
+        // Usage errors and a worker that cannot start keep their own codes; the latter reports its retained staging.
+        assertEquals(2, execute(command + "--disable"))
+        assertTrue(diagnostics.text().contains(GhidraEntryCensusDiagnostic.USAGE))
         assertEquals(emptyList(), stagingLeftovers(published))
+        assertEquals(1, GhidraEntryCensusDiagnostic.execute(command, diagnostics = diagnostics.stream) { _, _ ->
+            throw IllegalStateException("bundle unavailable")
+        })
+        val leftover = published.resolve(stagingLeftovers(published).single())
+        assertTrue(diagnostics.text().contains("worker was not started; staging retained at $leftover\n") &&
+            diagnostics.text().contains("could not start: bundle unavailable"), diagnostics.text())
+        assertEquals("census of experiment\n", output.readText())
     }
 
     @Test

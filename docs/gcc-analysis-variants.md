@@ -28,13 +28,19 @@ existing destination. It exits 0 only when its own staged census was published,
 73 when the destination already holds another publication (before or after
 analysis), and 1 for every other failure.
 
-The launcher creates and owns that staging directory, because a worker stopped at
-its bound cannot clean up after itself. On every exit, including the timeout
-(124) and a cancelled launcher, it stops the worker and its descendants, confirms
-they have terminated, and only then removes the directory; if termination cannot
-be confirmed it leaves the directory in place and says so. The launcher does not
-judge the destination: a census that already exists is the worker's conflict
-(73) however early another capture published it, never a usage error (2).
+The launcher creates that staging directory, and removing it is best-effort: it
+can delete only what this diagnostic created. Removal happens solely after the
+worker exited by itself having published (0) or conflicted (73). It never lists
+or recurses into the directory. It checks that the path is still the very
+directory it created, so a symbolic link or replacement is never followed,
+deletes the staged census by its exact name, then deletes the directory itself,
+which fails harmlessly if anything else is inside. After a timeout (124), a
+worker that could not start, an interrupted launcher or any other worker exit,
+the directory is left in place and its path is printed (`staging retained at
+...`); there is no shutdown-hook cleanup. A leftover in an ephemeral runner
+workspace is harmless and is never read as a census. The launcher does not judge
+the destination: a census that already exists is the worker's conflict (73)
+however early another capture published it, never a usage error (2).
 
 Each variant now retains `function-census.json` beside `headless.log` (the
 worker's combined output) and `capture-identity.txt`, which records the source

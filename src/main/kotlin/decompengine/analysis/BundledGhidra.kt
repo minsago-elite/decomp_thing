@@ -67,6 +67,8 @@ internal data class GhidraEntryCensusInvocation(
     companion object {
         const val OPERATION = "analyze-entry-census-v1"
         const val STAGING_PREFIX = ".entry-census-staging-"
+        /** The one file the worker writes into its staging directory. */
+        const val STAGED_NAME = "function-census.json"
         const val MAXIMUM_ANALYSIS_THREADS = 64
         val SCRIPTS = listOf("DisableAnalyzers.java", "FunctionCensus.java")
     }

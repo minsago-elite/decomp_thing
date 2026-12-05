@@ -1,12 +1,14 @@
 package decompengine.analysis
 
 import java.io.File
+import java.io.IOException
+import java.io.PrintStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
 import java.time.Duration
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 
 internal data class GhidraEntryCensusRequest(val invocation: GhidraEntryCensusInvocation, val timeout: Duration)
 
@@ -73,19 +75,20 @@ internal object GhidraEntryCensusDiagnostic {
     fun execute(
         args: List<String>,
         parentEnvironment: Map<String, String> = System.getenv(),
+        diagnostics: PrintStream = System.err,
         commandFactory: (GhidraEntryCensusInvocation, Path) -> List<String> = DEFAULT_COMMAND_FACTORY,
     ): Int {
         val request = try {
             parse(args)
         } catch (failure: IllegalArgumentException) {
-            System.err.println(failure.message)
-            System.err.println(USAGE)
+            diagnostics.println(failure.message)
+            diagnostics.println(USAGE)
             return 2
         }
         return try {
-            run(request, parentEnvironment, commandFactory)
+            run(request, parentEnvironment, diagnostics, commandFactory)
         } catch (failure: Exception) {
-            System.err.println("bundled Ghidra entry census could not start: ${failure.message}")
+            diagnostics.println("bundled Ghidra entry census could not start: ${failure.message}")
             1
         }
     }
@@ -95,73 +98,86 @@ internal object GhidraEntryCensusDiagnostic {
      * The worker alone publishes, atomically and without replacement, and reports
      * [PUBLICATION_CONFLICT_EXIT_CODE] when another capture holds the destination, whenever that capture published.
      *
-     * This launcher owns the invocation's private staging directory beside the destination. A worker that is
-     * stopped cannot clean up after itself, so the directory is removed here, on every exit, once the worker
-     * and its descendants are confirmed terminated; if that cannot be confirmed it is retained and reported.
+     * The launcher creates the invocation's private staging directory beside the destination. Removing it is
+     * best-effort and can delete only what this diagnostic created: it happens solely after the worker exited by
+     * itself having published or conflicted, see [removeOwnStaging]. After a timeout, a stop, a start failure or
+     * any other outcome the directory is left in place and its path is reported.
      */
     fun run(
         request: GhidraEntryCensusRequest,
         parentEnvironment: Map<String, String> = System.getenv(),
+        diagnostics: PrintStream = System.err,
         commandFactory: (GhidraEntryCensusInvocation, Path) -> List<String> = DEFAULT_COMMAND_FACTORY,
     ): Int {
         val invocation = request.invocation
         val staging = Files.createTempDirectory(invocation.output.parent, GhidraEntryCensusInvocation.STAGING_PREFIX)
-        var process: Process? = null
-        val settled = AtomicBoolean()
-        fun settle() {
-            if (!settled.compareAndSet(false, true)) return
-            if (process?.let(::stop) ?: true) removeStaging(staging)
-            else System.err.println("bundled Ghidra entry-census worker termination is unconfirmed; staging retained at $staging")
-        }
-        // A cancelled or terminated launcher must not leave the analysis worker or its staging behind.
-        val settleOnExit = Thread { settle() }
-        Runtime.getRuntime().addShutdownHook(settleOnExit)
-        try {
-            val started = ProcessBuilder(commandFactory(invocation, staging)).apply {
+        val created = Files.readAttributes(staging, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS).fileKey()
+        fun retained(outcome: String) = diagnostics.println("bundled Ghidra entry census $outcome; staging retained at $staging")
+        val process = try {
+            ProcessBuilder(commandFactory(invocation, staging)).apply {
                 environment().clear()
                 environment().putAll(parentEnvironment - CLEARED_VARIABLES.toSet())
                 redirectInput(ProcessBuilder.Redirect.from(File("/dev/null")))
                 redirectOutput(ProcessBuilder.Redirect.INHERIT)
                 redirectError(ProcessBuilder.Redirect.INHERIT)
             }.start()
-            process = started
-            if (started.waitFor(request.timeout.toMillis(), TimeUnit.MILLISECONDS)) return started.exitValue()
-            System.err.println("bundled Ghidra entry census exceeded its ${request.timeout.toMinutes()}-minute bound")
-            return TIMEOUT_EXIT_CODE
-        } finally {
-            settle()
-            runCatching { Runtime.getRuntime().removeShutdownHook(settleOnExit) }
+        } catch (failure: Exception) {
+            retained("worker was not started")
+            throw failure
         }
+        val exited = try {
+            process.waitFor(request.timeout.toMillis(), TimeUnit.MILLISECONDS)
+        } catch (interrupted: InterruptedException) {
+            stop(process)
+            retained("was interrupted and its worker stopped")
+            throw interrupted
+        }
+        if (!exited) {
+            val stopped = stop(process)
+            retained("exceeded its ${request.timeout.toMinutes()}-minute bound and its worker " +
+                if (stopped) "was stopped" else "could not be confirmed stopped")
+            return TIMEOUT_EXIT_CODE
+        }
+        val exitCode = process.exitValue()
+        if (exitCode != 0 && exitCode != PUBLICATION_CONFLICT_EXIT_CODE) {
+            retained("worker exited $exitCode")
+            return exitCode
+        }
+        removeOwnStaging(staging, created)?.let { reason -> retained("finished with exit $exitCode, but $reason") }
+        return exitCode
     }
 
-    /** Stops the worker tree and reports whether every member is confirmed terminated. */
+    /** Stops a worker that outlived its bound, with the descendants it had; true when the worker itself is gone. */
     private fun stop(process: Process): Boolean {
         val descendants = process.descendants().toList()
         process.destroyForcibly()
         descendants.forEach { it.destroyForcibly() }
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TERMINATION_WAIT_SECONDS)
-        if (!process.waitFor(TERMINATION_WAIT_SECONDS, TimeUnit.SECONDS)) return false
-        for (descendant in descendants) {
-            val remaining = deadline - System.nanoTime()
-            if (!descendant.isAlive) continue
-            if (remaining <= 0) return false
-            try {
-                descendant.onExit().get(remaining, TimeUnit.NANOSECONDS)
-            } catch (_: java.util.concurrent.TimeoutException) {
-                return false
-            }
-        }
-        return true
+        return process.waitFor(TERMINATION_WAIT_SECONDS, TimeUnit.SECONDS)
     }
 
-    /** Only the worker's staged census and the script's own temporary file can be here; neither is the publication. */
-    private fun removeStaging(staging: Path) {
-        try {
-            Files.list(staging).use { entries -> entries.forEach(Files::delete) }
-            Files.delete(staging)
-        } catch (failure: Exception) {
-            System.err.println("bundled Ghidra entry-census staging could not be removed at $staging: ${failure.message}")
+    /**
+     * Best-effort and unable to delete anything this diagnostic did not create. It never enumerates or recurses:
+     * it removes only the worker's staged census by its exact name, then the directory itself, non-recursively.
+     * The path must still be the very directory this launcher created, so a symbolic link or replacement directory
+     * is never followed; and because a non-empty directory cannot be deleted, one holding anything else (such as a
+     * temporary file the census script did not remove itself) is preserved. Returns why the directory remains.
+     */
+    private fun removeOwnStaging(staging: Path, created: Any?): String? = try {
+        val attributes = Files.readAttributes(staging, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        val staged = staging.resolve(GhidraEntryCensusInvocation.STAGED_NAME)
+        when {
+            created == null || !attributes.isDirectory || attributes.fileKey() != created ->
+                "the staging path is no longer the directory this launcher created"
+            Files.exists(staged, LinkOption.NOFOLLOW_LINKS) && !Files.isRegularFile(staged, LinkOption.NOFOLLOW_LINKS) ->
+                "its staged census is not a regular file"
+            else -> {
+                Files.deleteIfExists(staged)
+                Files.delete(staging)
+                null
+            }
         }
+    } catch (failure: IOException) {
+        "the staging directory could not be removed ($failure)"
     }
 
     private const val TERMINATION_WAIT_SECONDS = 10L

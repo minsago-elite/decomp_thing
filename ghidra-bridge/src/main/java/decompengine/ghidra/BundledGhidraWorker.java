@@ -168,8 +168,9 @@ public final class BundledGhidraWorker {
      * run's own staged census can make it succeed; a destination that another publisher holds is a
      * distinct conflict, never this run's result.
      *
-     * The launcher creates and owns the staging directory: it removes it once this process has
-     * terminated, including after a forced stop that no cleanup here could survive.
+     * The launcher creates the staging directory and this worker writes exactly one name into it.
+     * Nothing here creates or removes the directory; the launcher removes it, with that one name,
+     * only after this process exited by itself having published or conflicted.
      */
     private static void runEntryCensus(String[] arguments) throws Exception {
         if (arguments.length < 8 || arguments.length > 9) {
@@ -191,9 +192,6 @@ public final class BundledGhidraWorker {
             !Files.isDirectory(staging, LinkOption.NOFOLLOW_LINKS)) {
             throw new IllegalArgumentException("Entry-census staging must be an existing private directory beside the output");
         }
-        try (var entries = Files.list(staging)) {
-            if (entries.findAny().isPresent()) throw new IllegalArgumentException("Entry-census staging directory is not empty");
-        }
         if (Files.exists(output, LinkOption.NOFOLLOW_LINKS)) {
             throw new EntryCensusPublicationConflict("Entry-census output already exists", null);
         }
@@ -201,7 +199,11 @@ public final class BundledGhidraWorker {
         if (selection.length == 1 && selection[0].isBlank()) {
             throw new IllegalArgumentException("Entry-census disabled analyzer selection is blank");
         }
+        // The staging directory is never enumerated; only the one name this worker writes is examined.
         Path staged = staging.resolve(ENTRY_CENSUS_STAGED_NAME);
+        if (Files.exists(staged, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IllegalArgumentException("Entry-census staging directory already holds a staged census");
+        }
         String[] census = new String[1 + selection.length];
         census[0] = staged.toString();
         System.arraycopy(selection, 0, census, 1, selection.length);
