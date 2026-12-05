@@ -278,15 +278,7 @@ class AgentSessionJournal private constructor(
                 val state = if (Files.exists(path, NOFOLLOW_LINKS)) {
                     requirePrivate(path, directory = false)
                     require(Files.size(path) <= MAXIMUM_BYTES) { "session journal exceeds its byte bound" }
-                    val parsed = OracleJson.parseCanonical(Files.readAllBytes(path), limits).jsonObject
-                    require(parsed.keys == keys + "sha256") { "session journal has unknown or missing fields" }
-                    val inner = JsonObject(parsed - "sha256")
-                    require(parsed.getValue("sha256").jsonPrimitive.content == sessionDigest(OracleJson.canonicalBytes(inner))) {
-                        "session journal commitment mismatch"
-                    }
-                    require(inner.getValue("schemaVersion") == JsonPrimitive(1))
-                    require(inner.getValue("turns").jsonArray.size <= MAXIMUM_RECORDS && inner.getValue("decisions").jsonArray.size <= MAXIMUM_RECORDS)
-                    parseFiles(inner.getValue("workspaceFiles").jsonArray)
+                    val inner = decode(Files.readAllBytes(path))
                     require(inner.getValue("workflowSha256").jsonPrimitive.content == continuation.workflowSha256 &&
                         inner.getValue("taskId").jsonPrimitive.content == continuation.taskId) {
                         "session journal belongs to a different workflow or task"
@@ -376,6 +368,36 @@ class AgentSessionJournal private constructor(
                 journal.change("workspaceFiles" to filesJson(continuation.workspaceFiles))
             }
         }
+
+        /** Verifies the commitment and structure of one journal record; the caller binds its identity. */
+        internal fun decode(bytes: ByteArray): JsonObject {
+            val parsed = OracleJson.parseCanonical(bytes, limits).jsonObject
+            require(parsed.keys == keys + "sha256") { "session journal has unknown or missing fields" }
+            val inner = JsonObject(parsed - "sha256")
+            require(parsed.getValue("sha256").jsonPrimitive.content == sessionDigest(OracleJson.canonicalBytes(inner))) {
+                "session journal commitment mismatch"
+            }
+            require(inner.getValue("schemaVersion") == JsonPrimitive(1))
+            require(inner.getValue("turns").jsonArray.size <= MAXIMUM_RECORDS && inner.getValue("decisions").jsonArray.size <= MAXIMUM_RECORDS)
+            parseFiles(inner.getValue("workspaceFiles").jsonArray)
+            return inner
+        }
+
+        /**
+         * Read-only recovery classification of one retained journal directory; see [AgentSessionInspector].
+         * It never creates, locks, renames or rewrites anything, so no journal, lock, quarantine manifest or
+         * decision is recorded. [binding], when given, must match the record's workflow and task identity.
+         * [checkActive] is polled throughout; [InterruptedException] and [AgentSessionInspectionDeadlineException]
+         * always propagate and are never mapped to a refusal.
+         */
+        fun inspect(
+            directory: Path,
+            roots: List<AgentWorkspaceRoot>,
+            checkActive: () -> Unit = {},
+            binding: AgentSessionJournalBinding? = null,
+        ): AgentSessionInspection = AgentSessionInspector.inspect(directory, roots, checkActive, binding)
+
+        internal const val MAXIMUM_RECORD_BYTES = MAXIMUM_BYTES
 
         private fun encoded(state: JsonObject): ByteArray = OracleJson.canonicalBytes(JsonObject(state + (
             "sha256" to JsonPrimitive(sessionDigest(OracleJson.canonicalBytes(state)))
@@ -477,7 +499,7 @@ private fun filesJson(files: Map<AgentWorkspacePath, String?>): JsonArray = Json
     },
 )
 
-private fun parseFiles(array: JsonArray): Map<AgentWorkspacePath, String?> {
+internal fun parseFiles(array: JsonArray): Map<AgentWorkspacePath, String?> {
     require(array.size in 1..4096)
     val result = linkedMapOf<AgentWorkspacePath, String?>()
     array.forEach { element ->
@@ -496,6 +518,6 @@ private fun parseFiles(array: JsonArray): Map<AgentWorkspacePath, String?> {
 private fun JsonObject.optionalText(key: String): String? = getValue(key).let {
     if (it == JsonNull) null else it.jsonPrimitive.content
 }
-private fun requireSessionDigest(value: String) = require(value.matches(Regex("[a-f0-9]{64}"))) { "invalid session digest" }
-private fun sessionDigest(bytes: ByteArray): String =
+internal fun requireSessionDigest(value: String) = require(value.matches(Regex("[a-f0-9]{64}"))) { "invalid session digest" }
+internal fun sessionDigest(bytes: ByteArray): String =
     MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }

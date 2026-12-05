@@ -41,6 +41,8 @@ class BuiltinExecutionControl internal constructor(private val request: AgentExe
         if (System.nanoTime() >= deadline) throw BuiltinAbort(BuiltinStop.EXHAUSTED)
     }
     fun remaining(): Duration { checkpoint(); return Duration.ofNanos(maxOf(1, deadline - System.nanoTime())) }
+    /** Whole-body digests computed once by context assembly, reused by retrieval tools for every page. */
+    internal var evidenceDigests: Map<String, String> = emptyMap()
     internal fun constrainRemaining(nanos: Long) {
         require(nanos > 0 && nanos <= Duration.ofDays(1).toNanos())
         deadline = minOf(deadline, System.nanoTime() + nanos)
@@ -111,7 +113,8 @@ class BuiltinAgentHarness(
     private val checkpointConfiguration: BuiltinCheckpointConfiguration? = null,
 ) : AgentHarness {
     init { require(checkpointConfiguration == null || journalConfiguration != null) }
-    private val secrets = secrets.filter { it.isNotEmpty() }.distinct().sortedByDescending { it.length }
+    // Refuse inadmissible declared secrets before any provider, tool or journal effect.
+    private val secrets = admitBuiltinSecrets(secrets)
     override fun implementationIdentifier() = "builtin-loop-v1"
     override fun execute(request: AgentExecutionRequest, onEvent: (AgentExecutionEvent) -> Unit): AgentExecutionResult =
         executeReceipt(request, onEvent).requireResult()
@@ -307,11 +310,14 @@ class BuiltinAgentHarness(
                 control) { candidate -> contextBytes(definitions, candidate) }
                 messages.clear(); messages += context.messages
                 contextEntries = context.entries
+                control.evidenceDigests = context.entries.associate { it.id to it.sha256 }
             } else {
                 check(journalContext(definitions) == restoredContext)
                 check(tools.checkpointAuthoritySha256(control) == restoredAuthoritySha256)
                 tools.restoreCheckpointStage(checkNotNull(restoredSourceSha256), control)
                 check(tools.checkpointSnapshot(control)?.sha256 == restoredSourceSha256)
+                // Restored entries are bound by the validated checkpoint digest; reuse their body digests.
+                control.evidenceDigests = contextEntries.associate { it.id to it.sha256 }
                 journal!!.append(BuiltinJournalKind.RESUME, buildJsonObject {
                     put("checkpointHeadSha256", resume.headSha256); put("checkpointRecords", resume.records)
                 })
@@ -398,7 +404,7 @@ class BuiltinAgentHarness(
                     }
                 }
                 journal?.append(BuiltinJournalKind.MODEL_RESPONSE, buildJsonObject {
-                    put("text", response.text); put("calls", JsonArray(response.toolCalls.map(::journalCall)))
+                    put("text", content(response.text)); put("calls", JsonArray(response.toolCalls.map(::journalCall)))
                     put("finishReason", response.finishReason.name); put("attempts", response.attempts)
                     put("usage", buildJsonObject {
                         put("inputTokens", response.usage.inputTokens); put("outputTokens", response.usage.outputTokens)
@@ -428,7 +434,7 @@ class BuiltinAgentHarness(
                         journal?.append(BuiltinJournalKind.VALIDATION_RESULT, buildJsonObject {
                             put("validation", validation.name)
                             put("candidateChanges", JsonArray(changes.map { change -> buildJsonObject {
-                                put("root", change.path.rootId); put("path", change.path.relativePath); put("kind", change.kind.name)
+                                put("root", content(change.path.rootId)); put("path", content(change.path.relativePath)); put("kind", change.kind.name)
                                 put("beforeSha256", change.beforeSha256); put("afterSha256", change.afterSha256)
                             } }))
                             put("publicationAuthorized", false)
@@ -474,7 +480,7 @@ class BuiltinAgentHarness(
                     if (result.content.length > limits.maxToolResultBytes || result.content.toByteArray().size > limits.maxToolResultBytes)
                         throw BuiltinAbort(BuiltinStop.EXHAUSTED)
                     journal?.append(BuiltinJournalKind.TOOL_RESULT, buildJsonObject {
-                        put("callId", call.id); put("content", result.content); put("failed", result.failed)
+                        put("callId", identifier("call", call.id)); put("content", content(result.content)); put("failed", result.failed)
                     })
                     control.checkpoint()
                     chargeOutput(result.content)
@@ -497,11 +503,11 @@ class BuiltinAgentHarness(
             val value = buildJsonObject {
                 val identity = journalConfiguration!!.identity
                 val providerIdentity = checkNotNull(configuredProviderIdentity)
-                put("version", 3); put("state", "READY_FOR_MODEL")
+                put("version", BUILTIN_CHECKPOINT_STATE_VERSION); put("state", "READY_FOR_MODEL")
                 put("provider", providerIdentity.provider); put("model", providerIdentity.model)
                 put("stageSha256", identity.stageSha256); put("acceptedRevisionSha256", identity.acceptedRevisionSha256)
                 put("loopLimitsSha256", digest(limits.toString().toByteArray()))
-                put("context", journalContext(definitions)); put("contextSha256", digest(context)); put("sourceSha256", snapshot.sha256)
+                put("context", journalContext(definitions, redact = false)); put("contextSha256", digest(context)); put("sourceSha256", snapshot.sha256)
                 val authority = tools.checkpointAuthoritySha256(control)
                 check(authority == null || authority.matches(Regex("[a-f0-9]{64}")))
                 put("toolAuthoritySha256", authority)
@@ -510,20 +516,26 @@ class BuiltinAgentHarness(
                 put("remainingWallClockNanos", remainingNanos)
                 put("deadlineEpochMillis", checkpointConfiguration!!.clock.millis() + remainingNanos / 1_000_000)
                 put("elapsedWallClockNanos", priorWallClockNanos + maxOf(0, System.nanoTime() - started))
-                put("usedCallIds", JsonArray(usedCallIds.sorted().map(::JsonPrimitive)))
+                put("usedCallIds", usedCallIdsJson(redact = false))
                 put("repeated", JsonObject(repeated.toSortedMap().mapValues { JsonPrimitive(it.value) }))
                 put("records", JsonArray(records.map { record -> buildJsonObject {
                     put("sequence", record.sequence); put("state", record.state.name); put("evidenceSha256", record.evidenceSha256)
                 } }))
-                put("contextEntries", JsonArray(contextEntries.map { entry -> buildJsonObject {
-                    put("id", entry.id); put("mediaType", entry.mediaType); put("sha256", entry.sha256)
-                    put("bytes", entry.bytes); put("description", entry.description); put("included", entry.included)
-                } }))
+                put("contextEntries", contextEntriesJson(redact = false))
             }
+            // The digest binds the original state; persisted content fields are redacted afterwards, so any
+            // redaction is detected on restore and redacted text never becomes restored model context.
+            val persisted = JsonObject(value + mapOf("context" to journalContext(definitions),
+                "usedCallIds" to usedCallIdsJson(), "contextEntries" to contextEntriesJson()))
+            // Redaction or aliasing changed the state, so restore would reject it: record it as evidence only,
+            // publish no resume reference, and keep the live run going instead of suspending.
+            val resumable = persisted == value
             journal!!.append(BuiltinJournalKind.CHECKPOINT, buildJsonObject {
-                put("resumeState", value)
+                put("resumeState", persisted)
                 put("stateSha256", checkpointStateHash(value, journalConfiguration!!.maximumRecordBytes))
+                if (!resumable) put("resumable", false)
             })
+            if (!resumable) return false
             checkpoint = checkpointStore.publish(journal!!.evidence.commitment)
             return checkpointConfiguration!!.decide(modelCalls, toolCalls) == BuiltinCheckpointAction.SUSPEND
         }
@@ -536,7 +548,7 @@ class BuiltinAgentHarness(
             val required = setOf("version", "state", "provider", "model", "stageSha256", "acceptedRevisionSha256", "loopLimitsSha256", "context", "contextSha256", "sourceSha256", "toolAuthoritySha256", "usage",
                 "eventSequence", "remainingWallClockNanos", "deadlineEpochMillis", "elapsedWallClockNanos", "usedCallIds", "repeated", "records", "contextEntries")
             check(value.keys == required || value.keys == required + "toolAudit")
-            check(value["version"] == JsonPrimitive(3) && value["state"] == JsonPrimitive("READY_FOR_MODEL"))
+            check(value["version"] == JsonPrimitive(BUILTIN_CHECKPOINT_STATE_VERSION) && value["state"] == JsonPrimitive("READY_FOR_MODEL"))
             val identity = journalConfiguration!!.identity
             val providerIdentity = checkNotNull(configuredProviderIdentity)
             check(value["provider"] == JsonPrimitive(providerIdentity.provider) && providerIdentity.provider == identity.provider)
@@ -614,19 +626,57 @@ class BuiltinAgentHarness(
             check(restoredAuthoritySha256 == null || restoredAuthoritySha256!!.matches(Regex("[a-f0-9]{64}")))
         }
 
-        fun journalCall(call: ModelToolCall) = buildJsonObject {
-            put("id", call.id); put("name", call.name); put("arguments", canonical(call.arguments))
+        /**
+         * Journal payloads are schema-owned. Only values named here as provider, tool or caller content
+         * are redacted (keys, strings and literals); every other field reaches the journal unchanged and
+         * fails the append closed if it contains a declared secret.
+         */
+        fun content(value: JsonElement, redact: Boolean = true): JsonElement = if (redact) journal?.content(value) ?: value else value
+        fun content(value: String?, redact: Boolean = true): JsonElement = content(JsonPrimitive(value), redact)
+
+        /**
+         * Call IDs and tool names are correlation keys. One changed by redaction is persisted as a stable
+         * alias numbered by first appearance in this invocation, so distinct values never collapse.
+         */
+        val aliases = mapOf("call" to mutableMapOf<String, String>(), "tool" to mutableMapOf())
+        fun identifier(kind: String, value: String?, redact: Boolean = true): JsonElement {
+            val original = JsonPrimitive(value)
+            val active = journal
+            if (value == null || !redact || active == null) return original
+            check(!BUILTIN_REDACTION_ALIAS.containsMatchIn(value)) // An original can never impersonate an alias.
+            // Decide with a match-only predicate on the original; never run full redaction on an identifier.
+            if (!active.declares(value)) return original
+            val names = aliases.getValue(kind)
+            val alias = names.getOrPut(value) { builtinRedactionAlias(kind, names.size + 1) }
+            check(!active.declares(alias))
+            return JsonPrimitive(alias)
         }
 
-        fun journalContext(definitions: List<ModelToolDefinition>) = buildJsonObject {
+        /** Tool calls are provider-originated: argument keys/values are content; id and name are aliased identifiers. */
+        fun journalCall(call: ModelToolCall, redact: Boolean = true) = buildJsonObject {
+            put("id", identifier("call", call.id, redact)); put("name", identifier("tool", call.name, redact))
+            put("arguments", content(canonical(call.arguments), redact))
+        }
+
+        /** Message text, call IDs and tool names/descriptions are content; tool parameter schemas are schema-owned. */
+        fun journalContext(definitions: List<ModelToolDefinition>, redact: Boolean = true) = buildJsonObject {
             put("messages", JsonArray(messages.map { message -> buildJsonObject {
-                put("role", message.role.name); put("content", message.content)
-                put("toolCallId", message.toolCallId); put("toolCalls", JsonArray(message.toolCalls.map(::journalCall)))
+                put("role", message.role.name); put("content", content(message.content, redact))
+                put("toolCallId", identifier("call", message.toolCallId, redact))
+                put("toolCalls", JsonArray(message.toolCalls.map { journalCall(it, redact) }))
             } }))
             put("tools", JsonArray(definitions.sortedBy { it.name }.map { definition -> buildJsonObject {
-                put("name", definition.name); put("description", definition.description); put("parameters", canonical(definition.parameters))
+                put("name", identifier("tool", definition.name, redact)); put("description", content(definition.description, redact))
+                put("parameters", canonical(definition.parameters))
             } }))
         }
+
+        fun usedCallIdsJson(redact: Boolean = true) = JsonArray(usedCallIds.sorted().map { identifier("call", it, redact) })
+
+        fun contextEntriesJson(redact: Boolean = true) = JsonArray(contextEntries.map { entry -> buildJsonObject {
+            put("id", content(entry.id, redact)); put("mediaType", content(entry.mediaType, redact)); put("sha256", entry.sha256)
+            put("bytes", entry.bytes); put("description", content(entry.description, redact)); put("included", entry.included)
+        } })
 
         fun usage() = buildJsonObject {
             put("modelCalls", modelCalls); put("toolCalls", toolCalls); put("inputTokens", inputTokens)
