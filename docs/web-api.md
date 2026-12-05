@@ -495,7 +495,8 @@ reports become visible together after its writers stop. A successor records a ch
 the verified model and its destination directories have been synchronized.
 
 Agent reconstruction registers no continuation, so `POST R/recover` and
-`GET R/controls` report its resume as `RESUME_UNSUPPORTED`. Its read-only checkpoint policy, `AgentSessionCheckpointPolicy`, reconciles each module
+`GET R/controls` report its resume as `RESUME_UNSUPPORTED`. Its read-only checkpoint
+policy, `AgentSessionCheckpointPolicy`, reconciles each module
 journal under the predecessor's `.decomp-agent-sessions` through
 `AgentSessionJournal.inspect`. Inspection is bounded and read-only: it never locks,
 quarantines or records a decision. A quarantined or failed-load session maps to
@@ -516,11 +517,10 @@ rewrite anything there; for example, renaming the lock inode over `session.json`
 between the alias check and the read could release the owner's lock, and the owner
 protocol never does that. A verified result authorizes nothing by itself: any future
 live resume ([#2020](https://github.com/minsago-elite/decomp_thing/issues/2020), B2)
-must revalidate the journal under the owner's own lock before acting on it. Agent execution also stays fenced by module-compilation
-containment. Live agent-session resume is pending B2 in
-[#2020](https://github.com/minsago-elite/decomp_thing/issues/2020). 
-An explicit retry starts a
-fresh linked attempt with the predecessor's own option and recorded (possibly
+must revalidate the journal under the owner's own lock before acting on it. Agent
+execution also stays fenced by module-compilation containment.
+
+An explicit retry starts a fresh linked attempt with the predecessor's own option and recorded (possibly
 lowered) limits; recovery never raises them. A new recovery command passes the same
 runtime-prerequisite admission as a fresh start, including the bounded sandbox check
 at submission, while a keyed replay stays read-only. A repair retry
