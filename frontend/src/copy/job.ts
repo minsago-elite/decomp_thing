@@ -10,6 +10,7 @@ export const jobCopy = {
   "incompatibleJobResponse": "This interface cannot read the server's response format. Refresh the page before trying to read this job again.",
   "refreshJob": "Refresh job",
   "browseAttemptHistory": "Browse attempt history",
+  "browseJobArtifacts": "Browse retained artifacts",
   "openLatestRecordedAttempt": "Open latest recorded attempt",
   "binaryMetadata": "Binary metadata",
   "format": "Format",

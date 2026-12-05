@@ -524,6 +524,8 @@ it('retains job navigation through a transient metadata refresh and explicit rec
     render(<App basePath="/nested" session={auth} />);
     expect(await screen.findByRole('heading', { name: selected.displayFilename })).toBeTruthy();
     const historyLink = screen.getByRole('link', { name: 'Browse attempt history' });
+    // The job overview opens the job-wide artifact catalog by identity only (#551).
+    expect(screen.getByRole('link', { name: 'Browse retained artifacts' }).getAttribute('href')).toBe(`/nested/jobs/${selected.jobId}/artifacts`);
     fireEvent.click(screen.getByRole('button', { name: 'Refresh job' }));
     await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(2));
     historyLink.focus();

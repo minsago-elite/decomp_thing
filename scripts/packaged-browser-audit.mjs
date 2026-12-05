@@ -9,7 +9,7 @@ import { join } from 'node:path';
 // contract fixtures, because inert seeding cannot persist source revisions; every
 // response is a schema fixture the SPA validates exactly as it would a server response.
 
-export const auditPageNames = ['workspace', 'upload', 'runtime', 'job detail', 'attempt history',
+export const auditPageNames = ['workspace', 'upload', 'runtime', 'job detail', 'job artifacts', 'attempt history',
   'attempt overview', 'attempt activity', 'attempt evidence', 'source directory', 'source search form', 'source search results', 'source file', 'structure functions'];
 export const auditTokenKinds = ['plain', 'keyword', 'string', 'comment', 'number'];
 export const focusInteractionContexts = Object.freeze(['focus light', 'focus dark']);
@@ -342,6 +342,10 @@ export function auditFixtures(repo, buildId) {
   Object.assign(retried.data, { jobId, previousRunId: runId });
   const cancelling = structuredClone(run);
   Object.assign(cancelling.data, { state: 'cancelling', terminalReason: null, endedAt: null, version: 'run_version_cancelling' });
+  const artifacts = load('artifacts-job-partial');
+  artifacts.data.page.limit = 50;
+  artifacts.data.page.nextCursor = null;
+  for (const item of artifacts.data.items) item.contentHref = `/nested${item.contentHref}`;
   const exploration = bound('report-exploration', selected);
   exploration.data.sourceArtifact.binding = selected;
   exploration.data.sourceArtifact.contentHref = `/nested${exploration.data.sourceArtifact.contentHref}`;
@@ -376,6 +380,7 @@ export function auditFixtures(repo, buildId) {
     [/^\/jobs$/, (accept, query) => query === jobFilter.filteredQuery ? ok(filteredJobs)
       : query === null || query === jobFilter.unfilteredQuery ? ok(jobs) : error(404, 'NOT_FOUND')],
     [new RegExp(`^/jobs/${jobId}$`), () => ok(job)],
+    [new RegExp(`^/jobs/${jobId}/artifacts$`), (accept, query) => query === 'limit=50' ? ok(artifacts) : error(404, 'NOT_FOUND')],
     [new RegExp(`^/jobs/${jobId}/runs$`), () => ok(load('runs-page'))],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}$`), () => ok(run)],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}/snapshot$`), () => ok(load('snapshot'))],
@@ -421,6 +426,7 @@ export function auditFixtures(repo, buildId) {
     { name: 'upload', path: '/nested/upload', rendered: 'Binary file' },
     { name: 'runtime', path: '/nested/runtime', rendered: 'Page build identity' },
     { name: 'job detail', path: `/nested/jobs/${jobId}`, rendered: 'Binary metadata' },
+    { name: 'job artifacts', path: `/nested/jobs/${jobId}/artifacts`, rendered: 'Showing 2 artifacts on this page.' },
     { name: 'attempt history', path: `/nested/jobs/${jobId}/runs`, rendered: runId },
     { name: 'attempt overview', path: base, rendered: 'Attempt identity', preparation: [...activity, ...evidence] },
     { name: 'attempt activity', path: `${base}/activity`, rendered: 'Attempt identity', preparation: activity },
@@ -1052,7 +1058,7 @@ export async function qualifyAudit({ origin, repo, manifest, evidenceDirectory, 
       const pathname = url.pathname.slice('/nested/api/v1'.length);
       const headers = Object.fromEntries(Object.entries(event.request.headers).map(([name, value]) => [name.toLowerCase(), value]));
       const query = url.search.slice(1);
-      const response = fixtures.respond(event.request.method, pathname, headers.accept ?? '', pathname === '/jobs' ? query : null);
+      const response = fixtures.respond(event.request.method, pathname, headers.accept ?? '', query);
       if (response.status === 404) unmapped.push(`${event.request.method} ${pathname}`);
       const evidence = { method: event.request.method, path: pathname, status: response.status };
       if (pathname === '/jobs') Object.assign(evidence, { query,

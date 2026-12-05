@@ -1,3 +1,4 @@
+import { notifyRouteTraversal } from '../shared/departingFocus';
 import { appCopy as copy } from '../copy/shell';
 import { sourceTitleCopy } from '../copy/sourceTitles';
 import { structureTitles } from '../copy/structureTitles';
@@ -68,6 +69,7 @@ function Shell({ basePath, guard, identity, recovery, reload, session }: ShellPr
   const UploadPage = useMemo(() => lazyRoute(() => import('../routes/UploadPage'), recovery), [recovery]);
   const Job = useMemo(() => lazyRoute(() => import('../routes/Job'), recovery), [recovery]);
   const RunHistory = useMemo(() => lazyRoute(() => import('../routes/RunHistory'), recovery), [recovery]);
+  const JobArtifacts = useMemo(() => lazyRoute(() => import('../routes/Artifacts'), recovery), [recovery]);
   const Run = useMemo(() => lazyRoute(() => import('../routes/Run'), recovery), [recovery]);
   const Runtime = useMemo(() => lazyRoute(() => import('../routes/Runtime'), recovery), [recovery]);
   const Sources = useMemo(() => lazyRoute(() => import('../routes/Sources'), recovery), [recovery]);
@@ -83,6 +85,7 @@ function Shell({ basePath, guard, identity, recovery, reload, session }: ShellPr
   const historyFocusPath = useRef<string | null>(null);
   useLayoutEffect(() => {
     const traversed = () => {
+      notifyRouteTraversal();
       historyFocusPath.current = window.location.pathname.replace(/\/+$/g, '') || '/';
     };
     window.addEventListener('popstate', traversed, true);
@@ -101,6 +104,7 @@ function Shell({ basePath, guard, identity, recovery, reload, session }: ShellPr
   const isRunEvidence = location.path.startsWith(`${basePath}/jobs/`) && /\/runs\/[^/]+\/evidence$/.test(location.path);
   const isRunLogs = location.path.startsWith(`${basePath}/jobs/`) && /\/runs\/[^/]+\/logs$/.test(location.path);
   const isHistory = location.path.startsWith(`${basePath}/jobs/`) && /^[^/]+\/runs$/.test(location.path.slice(`${basePath}/jobs/`.length));
+  const isArtifacts = location.path.startsWith(`${basePath}/jobs/`) && /^[^/]+\/artifacts$/.test(location.path.slice(`${basePath}/jobs/`.length));
   const isSourceDirectory = new RegExp(`^${basePath}/jobs/[^/]+/runs/[^/]+/revisions/[^/]+/sources/[^/]+$`).test(location.path);
   const isSourceFile = new RegExp(`^${basePath}/jobs/[^/]+/runs/[^/]+/revisions/[^/]+/source-files/[^/]+$`).test(location.path);
   const isSourceSearch = new RegExp(`^${basePath}/jobs/[^/]+/runs/[^/]+/revisions/[^/]+/source-search$`).test(location.path);
@@ -114,7 +118,7 @@ function Shell({ basePath, guard, identity, recovery, reload, session }: ShellPr
   const pageTitle = atHome ? copy.jobs : location.path === uploadPath ? copy.uploadABinary
     : location.path === runtimePath ? copy.runtimeStatus : isJob ? copy.jobOverview
       : isRunActivity ? copy.attemptActivity : isRunEvidence ? copy.attemptEvidence : isRunLogs ? copy.attemptLogs
-        : isRun ? copy.workflowAttempt : isHistory ? copy.attemptHistory
+        : isRun ? copy.workflowAttempt : isHistory ? copy.attemptHistory : isArtifacts ? copy.jobArtifacts
       : isSourceDirectory ? sourceTitleCopy.title : isSourceFile ? sourceTitleCopy.fileTitle : isSourceSearch ? sourceTitleCopy.searchTitle
         : isSourceDiff ? sourceTitleCopy.diffTitle : isSourceFileDiff ? sourceTitleCopy.fileDiffTitle : structureTitle ?? copy.pageUnavailable;
 
@@ -235,6 +239,7 @@ function Shell({ basePath, guard, identity, recovery, reload, session }: ShellPr
               <Route path={`${basePath}/jobs/:jobId/runs/:runId/revisions/:revisionId/globals/:selector`} component={Structure} view="global" basePath={basePath} session={session} />
               <Route path={`${basePath}/jobs/:jobId/runs/:runId/revisions/:revisionId/types/:selector`} component={Structure} view="type" basePath={basePath} session={session} />
               <Route path={`${basePath}/jobs/:jobId/runs`} component={RunHistory} basePath={basePath} session={session} />
+              <Route path={`${basePath}/jobs/:jobId/artifacts`} component={JobArtifacts} basePath={basePath} session={session} />
               <Route path={`${basePath}/jobs/:jobId/runs/:runId/activity`} component={Run} view="activity" basePath={basePath} session={session} />
               <Route path={`${basePath}/jobs/:jobId/runs/:runId/evidence`} component={Run} view="evidence" basePath={basePath} session={session} />
               <Route path={`${basePath}/jobs/:jobId/runs/:runId/logs`} component={Run} view="logs" basePath={basePath} session={session} />

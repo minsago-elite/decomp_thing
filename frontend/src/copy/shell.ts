@@ -24,6 +24,7 @@ export const appCopy = {
   "attemptEvidence": "Attempt evidence",
   "attemptLogs": "Attempt build log",
   "attemptHistory": "Attempt history",
+  "jobArtifacts": "Job artifacts",
   "pageUnavailable": "Page unavailable",
   "openingView": "Opening view…",
   "connectionStatus": "Connection status",

@@ -66,6 +66,9 @@ it('keeps the catalog scope and page in the attempt URL so Back, Forward, tab ch
     const view = render(<App basePath="/nested" session={auth} />);
     await screen.findByRole('heading', { level: 1, name: 'Workflow attempt' });
     expect(artifactReads()).toEqual([]);
+    // The attempt catalog links to the job catalog filtered to this attempt (#551).
+    expect((await screen.findByRole('link', { name: 'Open this attempt in the job artifact catalog' })).getAttribute('href'))
+      .toBe(`/nested/jobs/${run.jobId}/artifacts?run=${run.runId}`);
     const entries = history.length;
 
     fireEvent.click(await screen.findByRole('button', { name: 'List retained artifacts' }));

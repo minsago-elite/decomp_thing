@@ -1,3 +1,4 @@
+import { jobArtifactsPath } from '../jobs/artifactAddress';
 import { jobCopy as copy, jobDeletionCopy } from '../copy/job';
 import { message as displayMessage } from '../shared/messages';
 import { usePrivateTransport } from '../session/PrivateTransport';
@@ -223,6 +224,7 @@ function JobDetails({ jobId, basePath, runtime, runtimeReceipt, session, generat
       <p>{displayMessage(copy.identity, { identity: <code>{job.jobId}</code> })}</p>
       <JobSummary job={job} />
       <p><a href={`${jobPath(basePath, job.jobId)}/runs`}>{copy.browseAttemptHistory}</a></p>
+      <p><a href={jobArtifactsPath(basePath, job.jobId)}>{copy.browseJobArtifacts}</a></p>
       {job.latestRunId && <a href={runPath(basePath, job.jobId, job.latestRunId)}>{copy.openLatestRecordedAttempt}</a>}
       {/* Kept mounted across acceptances so focus on a replaced accepted link can follow to its replacement. */}
       <AcceptedWork key={job.jobId} job={job} observed={observed} basePath={basePath} readJob={readJob} readHistory={readHistory} />
