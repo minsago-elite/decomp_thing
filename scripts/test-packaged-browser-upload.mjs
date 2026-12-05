@@ -47,7 +47,7 @@ function fixture(t, { markup = '', route = '/nested/', connected = true, onTick 
   const target = { sessionId: 'authored-upload-tab' };
   const context = vm.createContext({
     Date: { now: () => state.elapsed },
-    application: undefined, browser: undefined, vite: undefined, launchErrors: new WeakMap(),
+    application: undefined, browser: undefined, vite: undefined, nginx: undefined, launchErrors: new WeakMap(),
     delay: async milliseconds => {
       state.delays.push(milliseconds);
       state.elapsed += milliseconds;

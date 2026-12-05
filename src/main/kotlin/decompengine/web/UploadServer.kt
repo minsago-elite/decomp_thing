@@ -203,6 +203,8 @@ class UploadServer(
     uiMode: WebUiMode = WebUiMode.LEGACY,
     basePath: String = "/",
     devFrontendOrigin: String? = null,
+    // Optional #216 reverse-proxy profile; null keeps the default loopback-only, no-forwarding policy.
+    reverseProxy: WebReverseProxyProfile? = null,
     sourceProfiles: List<ReconstructionProfile> = defaultWebSourceProfiles(),
     sensitiveValues: Collection<String> = System.getenv().values,
     // Credential-named variables are redacted from every public representation (see WebRedactionPolicy).
@@ -242,15 +244,17 @@ class UploadServer(
     private val spaAssets = when (uiMode) {
         WebUiMode.SPA -> {
             require(java.net.InetAddress.getByName(host).isLoopbackAddress) {
-                "the SPA preview currently requires a loopback host"
+                if (reverseProxy == null) "the SPA preview currently requires a loopback host"
+                else "the reverse-proxy profile keeps the JVM listener on a loopback host; run the TLS proxy on the same host"
             }
             // Validate the explicit origin spelling before binding, including
             // when an ephemeral port is requested. No origin comes from HTTP.
             LocalWebAccessConfiguration(webOrigin(host, port.takeIf { it != 0 } ?: 1), basePath,
-                setOfNotNull(devFrontendOrigin))
+                setOfNotNull(devFrontendOrigin), reverseProxy)
             EmbeddedWebAssets.load(basePath = basePath)
         }
         WebUiMode.LEGACY -> {
+            require(reverseProxy == null) { "the reverse-proxy profile requires --ui spa" }
             require(java.net.InetAddress.getByName(host).isLoopbackAddress) {
                 "legacy browser access requires a loopback host until a remote access profile is qualified"
             }
@@ -295,7 +299,7 @@ class UploadServer(
     private val sourceEvidence = WebSourceEvidence(store, admittedSourceProfiles, jobs::readArtifact)
     private val archiveEvidence = WebArchiveEvidence(store, sourceEvidence, jobs::readArtifact)
     private val access = LocalWebAccess(LocalWebAccessConfiguration(webOrigin(host, server.address.port), basePath,
-        setOfNotNull(devFrontendOrigin)), webAccessClock ?: SystemWebAccessClock,
+        setOfNotNull(devFrontendOrigin), reverseProxy), webAccessClock ?: SystemWebAccessClock,
         requestDiagnosticOutput = requestDiagnosticOutput)
     private val jobMutations = WebJobMutationBoundary(access, jobs)
     internal val audit = WebAuditLog(dataDir, prepareStorage = ownership::ensureLockFile)
@@ -380,7 +384,7 @@ class UploadServer(
             jobs.configureUploadStorageLimitForTests(maximumBytes)
         }
     }
-    val browserOrigin: String = devFrontendOrigin ?: webOrigin(host, serverPort)
+    val browserOrigin: String = reverseProxy?.publicOrigin ?: devFrontendOrigin ?: webOrigin(host, serverPort)
 
     /** In-module coordination for deterministic bounded-admission tests; not part of the HTTP API. */
     internal fun requestPoolSaturatedForTest(): Boolean =
@@ -782,6 +786,7 @@ class UploadServer(
     private fun routeAdmitted(exchange: HttpExchange) {
         spaAssets?.let { assets ->
             try {
+                if (access.configuration.reverseProxy != null) access.validateTransport(exchange)
                 if (api?.route(exchange) == true) return
                 checkNotNull(access).authorize(exchange, WebEndpointPolicy.publicRead())
                 routeSpaPreview(exchange, assets)
