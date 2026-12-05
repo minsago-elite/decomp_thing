@@ -5,6 +5,8 @@ import decompengine.acp.LinuxDescriptor
 import decompengine.acp.LinuxFileIdentity
 import decompengine.acp.LinuxFilesystemSyscalls
 import decompengine.repair.readStableRegularFile
+import decompengine.jobs.AtomicJobMetadataPublisher
+import decompengine.jobs.ForcedJobStoreDirectories
 import decompengine.agent.AgentAccessPolicy
 import decompengine.agent.AgentContextInput
 import decompengine.agent.AgentExecutionRequest
@@ -693,7 +695,7 @@ object SourceTreeGenerator {
         // can retain checkpoints even though the final manifest and confidence report do not exist.
         val modulePlanPath = profile.layout.declaration("module-plan-evidence").materialize()
         val modulePlanJson = plan.toJson()
-        writeAtomically(projectDir.resolve(modulePlanPath), modulePlanJson)
+        writeDurableModulePlan(projectDir.resolve(modulePlanPath), modulePlanJson)
         onGenerationStart(plan.modules.size)
         moduleDependencyOrder(dependenciesByModule).map(moduleById::getValue).forEachIndexed { index, module ->
             val dependencies = dependenciesByModule.getValue(module.id)
@@ -1072,8 +1074,6 @@ object SourceTreeGenerator {
         val toolchainPath = profile.layout.declaration("toolchain-evidence").materialize()
         val unresolvedPath = profile.layout.declaration("unresolved-evidence").materialize()
         projectDir.resolve(programModelPath).also { it.parent.createDirectories() }.writeText(model.toJson())
-        // Reassert the same canonical evidence at final publication, atomically as at generation start.
-        writeAtomically(projectDir.resolve(modulePlanPath), modulePlanJson)
         generated += evidence(profile, programModelPath, model.toJson(), "analysis", model.functions.map { it.id } + model.globals.map { it.id })
         generated += evidence(profile, modulePlanPath, modulePlanJson, "planner", model.functions.map { it.id } + model.globals.map { it.id })
         val confidence = renderConfidence(
@@ -1679,6 +1679,26 @@ object SourceTreeGenerator {
         }
         issues += adapter.assess(module, model, reconstructed.generator, source, profile)
         return issues.distinctBy { Triple(it.code, it.message, it.entityIds.sorted()) }
+    }
+
+    /** The plan is durable before generation is announced; ordinary-move fallback is forbidden. */
+    private fun writeDurableModulePlan(path: Path, content: String) {
+        val parent = requireNotNull(path.parent)
+        // Confirm every containing directory, including entries created by header writes or an
+        // earlier interrupted attempt; the directory helper repeats confirmation on retries.
+        ForcedJobStoreDirectories.prepare(parent)
+        require(!Files.isSymbolicLink(path)) { "module plan target must not be a symbolic link" }
+        val temporary = Files.createTempFile(parent, ".${path.fileName}.", ".tmp")
+        try {
+            // Reuse the durable job metadata publication primitives while retaining the existing
+            // private, unique temporary file. Both the file force and the strict atomic replacement
+            // must succeed, followed by a directory force, before any generation callback runs.
+            AtomicJobMetadataPublisher.writeAndForce(temporary, content.toByteArray(Charsets.UTF_8))
+            AtomicJobMetadataPublisher.replace(temporary, path)
+            AtomicJobMetadataPublisher.confirmDirectory(parent)
+        } finally {
+            Files.deleteIfExists(temporary)
+        }
     }
 
     private fun writeAtomically(path: Path, content: String) {

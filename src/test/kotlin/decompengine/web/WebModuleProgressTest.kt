@@ -236,8 +236,9 @@ class WebModuleProgressTest {
         assertEquals(mapOf("workflow-reconstruct-agent-acp" to ("compatible" to null),
             "workflow-reconstruct-evidence-only" to ("incompatible" to "PROFILE_CHANGED")), options(same))
         // The same harness kind under a changed configuration keeps the plan but regenerates its checkpoints.
-        val changed = recovery(interrupted, harness = acp.copy(configurationSha256 = "b".repeat(64),
-            stableDescriptor = acp.stableDescriptor.replace("a".repeat(64), "b".repeat(64))))
+        val changedHarness = acp.copy(configurationSha256 = "b".repeat(64),
+            stableDescriptor = acp.stableDescriptor.replace("a".repeat(64), "b".repeat(64)))
+        val changed = recovery(interrupted, harness = changedHarness)
         assertEquals("stale" to "HARNESS_CONFIGURATION_CHANGED", options(changed)["workflow-reconstruct-agent-acp"])
         assertEquals("unknown" to "HARNESS_UNRESOLVED", options(recovery(interrupted, harness = null))["workflow-reconstruct-agent-acp"])
         val narrower = attempt(WorkflowRunState.FAILED, reason = WorkflowTerminalReason.LIMIT_EXHAUSTED,
@@ -249,6 +250,9 @@ class WebModuleProgressTest {
         }
         assertEquals("unknown" to "CONTEXT_DIFFERS",
             options(recovery(narrower, optionsToCompare = listOf(tighter)))["workflow-reconstruct-agent-acp"])
+        assertEquals("unknown" to "CONTEXT_DIFFERS",
+            options(recovery(narrower, harness = changedHarness, optionsToCompare = listOf(tighter)))["workflow-reconstruct-agent-acp"],
+            "budget refusal must precede a changed harness configuration")
         val upgraded = attempt(WorkflowRunState.CANCELLED, reason = WorkflowTerminalReason.CANCELLED,
             configuration = recorded.copy(reconstruction = recorded.reconstruction!!.copy(profileSha256 = "f".repeat(64))))
         assertEquals("incompatible" to "PROFILE_CHANGED", options(recovery(upgraded))["workflow-reconstruct-agent-acp"])

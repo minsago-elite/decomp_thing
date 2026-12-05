@@ -895,12 +895,39 @@ class SourceTreeTest {
     }
 
     @Test
+    fun `generation is not announced if plan publication fails`() {
+        val project = createTempDirectory("source-tree-plan-refused-").resolve("new-parent/source-tree")
+        val planPath = project.resolve("reports/module_plan.json")
+        planPath.createDirectories()
+        var announced = false
+        assertFailsWith<java.io.IOException> {
+            SourceTreeGenerator.generateObserved(model(), project, ReconstructionHostSafetyLimits.DEFAULT, null, null, emptyMap(),
+                null, GeneratedCMakeReconstructionProfile.descriptor, AgentWorkflowProgress.NONE,
+                { announced = true }) { _, _, _ -> error("generation started despite failed plan publication") }
+        }
+        assertFalse(announced)
+        assertTrue(Files.isDirectory(planPath))
+        assertFalse(project.resolve("source_tree_manifest.json").exists())
+    }
+
+    @Test
     fun `generator emits buildable multi-module tree and provenance manifest`() {
-        val project = createTempDirectory("source-tree-")
+        val project = createTempDirectory("source-tree-").resolve("new-parent/source-tree")
         val progress = mutableListOf<String>()
+        val planPath = project.resolve("reports/module_plan.json")
+        var publishedPlanIdentity: Any? = null
+        val canonicalPlan = DeterministicModulePlanner.forProfile(GeneratedCMakeReconstructionProfile.descriptor).plan(model()).toJson()
         val manifest = SourceTreeGenerator.generateObserved(model(), project, ReconstructionHostSafetyLimits.DEFAULT, null, null, emptyMap(),
             null, GeneratedCMakeReconstructionProfile.descriptor, decompengine.agent.AgentWorkflowProgress.NONE,
-            { total -> progress += "start:$total" }) { _, _, module -> progress += module }
+            { total ->
+                assertEquals(canonicalPlan, planPath.readText())
+                assertEquals(java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"), Files.getPosixFilePermissions(planPath))
+                publishedPlanIdentity = checkNotNull(Files.readAttributes(planPath, java.nio.file.attribute.BasicFileAttributes::class.java).fileKey())
+                progress += "start:$total"
+            }) { _, _, module -> progress += module }
+        assertEquals(canonicalPlan, planPath.readText())
+        assertEquals(publishedPlanIdentity, Files.readAttributes(planPath, java.nio.file.attribute.BasicFileAttributes::class.java).fileKey(),
+            "the published plan must not be replaced again during final manifest creation")
         // Generation start is reported once, before any module finishes.
         assertEquals("start:2", progress.first()); assertEquals(1, progress.count { it.startsWith("start:") })
         progress.removeAt(0)

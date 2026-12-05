@@ -1010,6 +1010,8 @@ class WebProductionWorkflowsTest {
         assertEquals(60_000uL, failed.configuration?.reconstruction?.maxContextCharacters)
         // A changed option must refuse the recorded scope, not silently reset it to a new default.
         val agent = adapters(engines)[1]
+        val changed = ACP_PROVENANCE.copy(configurationSha256 = "b".repeat(64),
+            stableDescriptor = ACP_PROVENANCE.stableDescriptor.replace("a".repeat(64), "b".repeat(64)))
         val tighter = object : DurableWebWorkflowAdapter by agent {
             override val reconstruction = assertNotNull(agent.reconstruction).copy(defaultContextCharacters = 50_000)
         }
@@ -1017,13 +1019,11 @@ class WebProductionWorkflowsTest {
             service.initializeExistingStorage()
             assertCode("RECONSTRUCTION_SCOPE_UNAVAILABLE") {
                 service.requestDurableRecovery(job.id, failed.runId, failed.version, WorkflowRecoveryMode.RETRY,
-                    null, "retry_scope_refused", harnessPrerequisites(acp = ACP_PROVENANCE))
+                    null, "retry_scope_refused", harnessPrerequisites(acp = changed))
             }
             assertEquals(1, engines.calls.get(), "a refused scope executed an engine")
             assertEquals(1, service.presentation(job.id).snapshot!!.attempts.size)
         }
-        val changed = ACP_PROVENANCE.copy(configurationSha256 = "b".repeat(64),
-            stableDescriptor = ACP_PROVENANCE.stableDescriptor.replace("a".repeat(64), "b".repeat(64)))
         val retried = service(store, adapters(engines)).use { service ->
             service.initializeExistingStorage()
             // A ready selected legacy agent cannot satisfy the retry's recorded ACP choice.

@@ -182,6 +182,13 @@ internal fun webPlanCompatibility(attempt: WorkflowAttempt, adapter: DurableWebW
     val scope = adapter.reconstruction ?: return result("incompatible", "PROFILE_CHANGED")
     // A different profile digest means the deterministic planner would produce a different plan.
     if (scope.profileSha256 != reconstruction.profileSha256) return result("incompatible", "PROFILE_CHANGED")
+    val recoveryContext = try { scope.effectiveContext(recoveryReconstructionScope(attempt))?.toULong() }
+    catch (failure: WebJobServiceException) {
+        if (failure.code != "RECONSTRUCTION_SCOPE_UNAVAILABLE") throw failure
+        // Admission would refuse this option, so do not claim its checkpoints would be regenerated.
+        return result("unknown", "CONTEXT_DIFFERS")
+    }
+    if (recoveryContext != reconstruction.maxContextCharacters) return result("stale", "CONTEXT_DIFFERS")
     val harness = adapter.launch?.harness
     val recordedHarness = recorded.harness
     if ((harness == null) != (recordedHarness == null) || harness != null && harness.wireName != recordedHarness?.kind)
@@ -191,13 +198,6 @@ internal fun webPlanCompatibility(attempt: WorkflowAttempt, adapter: DurableWebW
         if (current.stableDescriptor != WebAdmittedHarness.of(harness, recordedHarness).expectedDescriptor)
             return result("stale", "HARNESS_CONFIGURATION_CHANGED")
     }
-    val recoveryContext = try { scope.effectiveContext(recoveryReconstructionScope(attempt))?.toULong() }
-    catch (failure: WebJobServiceException) {
-        if (failure.code != "RECONSTRUCTION_SCOPE_UNAVAILABLE") throw failure
-        // Admission would refuse this option, so do not claim its checkpoints would be regenerated.
-        return result("unknown", "CONTEXT_DIFFERS")
-    }
-    if (recoveryContext != reconstruction.maxContextCharacters) return result("stale", "CONTEXT_DIFFERS")
     return result("compatible", null)
 }
 
