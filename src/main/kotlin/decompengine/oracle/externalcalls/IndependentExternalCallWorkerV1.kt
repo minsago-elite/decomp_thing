@@ -85,6 +85,7 @@ internal data class IndependentExternalCallRequestV2(
     val outputPath get() = legacy.outputPath
     val limits get() = legacy.limits
     init {
+        require(legacy.runtime == runtime) { "external runtime commitments differ" }
         require(controlRoot.isAbsolute && controlRoot.normalize() == controlRoot &&
             controlRoot == legacy.outputPath.parent?.parent && legacy.outputPath ==
                 controlRoot.resolve("reports/independent-external-call-observations.json")) {
@@ -131,7 +132,9 @@ object IndependentExternalCallWorkerV1 {
             require(requestFile.authenticatedSha256 == requestSha256) { "external-call request commitment differs" }
             val request = IndependentExternalCallRequestV2.parse(requestFile.readExactly(0, requestFile.size.toInt(), "external-call request"))
             val legacy = request.legacy
-            require(legacy.outputPath != requestPath) { "external-call output overlaps its request" }
+            require(requestPath != legacy.outputPath && requestPath !in listOf(legacy.richFile.path, legacy.sourceReport.path, legacy.sourceRequest.path,
+                request.runtime.ghidraArchivePath, request.runtime.bridgeSnapshot.path, request.runtime.bundleManifestSnapshot.path) &&
+                !requestPath.startsWith(request.runtime.bundleRoot)) { "external-call output overlaps its request" }
             val started = System.nanoTime()
             val checkpoint: (String) -> Unit = { stage ->
                 check(!Thread.currentThread().isInterrupted) { "external-call worker interrupted: $stage" }

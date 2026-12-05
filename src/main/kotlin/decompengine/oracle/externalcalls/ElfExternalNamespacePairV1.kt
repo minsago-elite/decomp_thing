@@ -274,14 +274,16 @@ private class LogicalInventory(val inventory: ElfDynamicBindingInventoryV1, val 
     private fun requirement(v: ElfVersionRequirementV1): JsonObject = pairObject(
         "table" to sectionIdentity(v.sectionIndex), "strings" to sectionIdentity(v.stringSectionIndex),
         "recordAddress" to pairHex(runtime(v.sectionIndex, v.recordOffset)), "auxiliaryAddress" to pairHex(runtime(v.sectionIndex, v.auxiliaryOffset)),
-        "providerRequest" to pairString(v.providerRequest), "name" to pairString(v.name), "rawIndex" to pairNumber(v.rawIndex),
+        "providerRequest" to pairString(v.providerRequest), "providerRequestOffset" to pairNumber(v.providerRequestOffset),
+        "name" to pairString(v.name), "nameOffset" to pairNumber(v.nameOffset), "rawIndex" to pairNumber(v.rawIndex),
         "index" to pairNumber(v.index), "flags" to pairNumber(v.flags), "hash" to pairNumber(v.hash))
     private fun definition(v: ElfVersionDefinitionV1): JsonObject = pairObject(
         "table" to sectionIdentity(v.sectionIndex), "strings" to sectionIdentity(v.stringSectionIndex),
         "recordAddress" to pairHex(runtime(v.sectionIndex, v.recordOffset)), "rawIndex" to pairNumber(v.rawIndex),
         "index" to pairNumber(v.index), "flags" to pairNumber(v.flags), "hash" to pairNumber(v.hash), "name" to pairString(v.name),
         "parentNames" to pairArray(v.parentNames.map { budget.step("version parent"); pairString(it) }),
-        "auxiliaryAddresses" to pairArray(v.auxiliaryOffsets.map { budget.step("version auxiliary"); pairHex(runtime(v.sectionIndex, it)) }))
+        "auxiliaryAddresses" to pairArray(v.auxiliaryOffsets.map { budget.step("version auxiliary"); pairHex(runtime(v.sectionIndex, it)) }),
+        "auxiliaryNameOffsets" to pairArray(v.auxiliaryNameOffsets.map { budget.step("version auxiliary name"); pairNumber(it) }))
     private fun runtime(index: Int, offset: Long): ULong {
         val s = allocated(index); require(offset >= s.offset); return pairAdd(s.address, (offset - s.offset).toULong())
     }

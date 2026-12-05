@@ -6,10 +6,8 @@ import decompengine.oracle.core.OracleJson
 import decompengine.oracle.gcc.GccKotlinBootClasspathReference
 import decompengine.oracle.machinecalls.IndependentMachineCallWorkerV1
 import decompengine.oracle.machinecalls.IndependentMachineCallReportV1
-import decompengine.oracle.machinecalls.IndependentMachineCallRequestV1
 import decompengine.oracle.machinecalls.IndependentMachineCallRequestV2
 import decompengine.oracle.machinecalls.MachineCallFileV1
-import decompengine.oracle.machinecalls.MachineCallRuntimeV1
 import decompengine.oracle.machinecalls.MachineCallRuntimeV2
 import java.net.URLClassLoader
 import java.io.File
@@ -36,20 +34,11 @@ class IndependentExternalCallWorkerV1Test {
         Files.createDirectories(control.resolve("reports"))
         Files.createDirectories(control.resolve("runtime"))
         val legacy = request.copy(outputPath = control.resolve("reports/independent-external-call-observations.json"))
-        return IndependentExternalCallRequestV2(legacy, runtimeV2(legacy.runtime, control, materializeRuntime), control)
+        val runtime = runtimeV2(legacy.runtime, control, materializeRuntime)
+        return IndependentExternalCallRequestV2(legacy.copy(runtime = runtime), runtime, control)
     }
 
-    private fun liveMachine(request: IndependentMachineCallRequestV1, root: Path, name: String,
-        materializeRuntime: Boolean = false): IndependentMachineCallRequestV2 {
-        val control = Files.createDirectories(root.resolve("$name-control"))
-        Files.createDirectories(control.resolve("reports"))
-        Files.createDirectories(control.resolve("runtime"))
-        val legacy = request.copy(outputPath = control.resolve("reports/independent-machine-call-observations.json"))
-        return IndependentMachineCallRequestV2(legacy.richFile, legacy.canonicalOracle, legacy.manifestSha256,
-            runtimeV2(legacy.runtime, control, materializeRuntime), control, legacy.outputPath, legacy.limits)
-    }
-
-    private fun runtimeV2(runtime: MachineCallRuntimeV1, control: Path, materialize: Boolean): MachineCallRuntimeV2 {
+    private fun runtimeV2(runtime: MachineCallRuntimeV2, control: Path, materialize: Boolean): MachineCallRuntimeV2 {
         fun snapshot(role: decompengine.oracle.fulltree.FullTreeFunctionObservationRuntimeArtifactRole): MachineCallFileV1 {
             val source = runtime.bundleRoot.resolve(role.sourceName)
             val destination = control.resolve("runtime/${role.snapshotName}")
@@ -79,7 +68,7 @@ class IndependentExternalCallWorkerV1Test {
             base.runtime.languageId, base.runtime.languageVersion,
             MachineCallFileV1(control.resolve("runtime/ghidra-bridge.runtime"), 1, base.runtime.bridgeSha256),
             MachineCallFileV1(control.resolve("runtime/ghidra-bundle-manifest.runtime"), 1, base.runtime.bundleManifestSha256))
-        val live = IndependentExternalCallRequestV2(base, runtime, control)
+        val live = IndependentExternalCallRequestV2(base.copy(runtime = runtime), runtime, control)
         val parsed = IndependentExternalCallRequestV2.parse(live.canonicalBytes)
         assertEquals(live, parsed)
         assertContentEquals(live.canonicalBytes, parsed.canonicalBytes)
@@ -223,6 +212,7 @@ class IndependentExternalCallWorkerV1Test {
         val manifestSource = bundle.resolve("bundle.sha256")
         val bridgeSnapshot = Files.copy(bridgeSource, runtimeFiles.resolve("ghidra-bridge.runtime"))
         val manifestSnapshot = Files.copy(manifestSource, runtimeFiles.resolve("ghidra-bundle-manifest.runtime"))
+        for (snapshot in listOf(bridgeSnapshot, manifestSnapshot)) Files.setPosixFilePermissions(snapshot, PosixFilePermissions.fromString("r--------"))
         val bridgeSha = OracleArtifacts.sha256(Files.readAllBytes(bridgeSource))
         val manifestSha = OracleArtifacts.sha256(Files.readAllBytes(manifestSource))
         val runtime = MachineCallRuntimeV2(bundle, archive, BundledGhidra.ARCHIVE_SHA256, 569445154L,
@@ -239,10 +229,10 @@ class IndependentExternalCallWorkerV1Test {
         val sourceRequestPath = Files.write(root.resolve("authenticated-source-request.json"), sourceRequest.canonicalBytes)
         val sourceRequestSha = OracleArtifacts.sha256(sourceRequest.canonicalBytes)
         freshWorker(root, "source", classpath, IndependentMachineCallWorkerV1::class.java.name, sourceRequestPath, sourceRequestSha)
-        val sourceReportBytes = Files.readAllBytes(sourceRequestLegacy.outputPath)
+        val sourceReportBytes = Files.readAllBytes(sourceRequest.outputPath)
         IndependentMachineCallReportV1.validateWorker(OracleJson.parseCanonical(sourceReportBytes) as JsonObject, sourceRequestSha, sourceRequest)
-        val legacy = IndependentExternalCallRequestV1(sourceRequestLegacy.richFile,
-            MachineCallFileV1(sourceRequestLegacy.outputPath, sourceReportBytes.size.toLong(), OracleArtifacts.sha256(sourceReportBytes)),
+        val legacy = IndependentExternalCallRequestV1(sourceRequest.richFile,
+            MachineCallFileV1(sourceRequest.outputPath, sourceReportBytes.size.toLong(), OracleArtifacts.sha256(sourceReportBytes)),
             MachineCallFileV1(sourceRequestPath, Files.size(sourceRequestPath), sourceRequestSha), runtime,
             root.resolve("external-control/reports/independent-external-call-observations.json"))
         val request = live(legacy, root, "external", materializeRuntime = true)

@@ -23,9 +23,7 @@ import decompengine.oracle.machinecalls.IndependentMachineCallWorkerV1
 import decompengine.oracle.machinecalls.MachineCallFileV1
 import decompengine.oracle.machinecalls.MachineCallLimitsV1
 import decompengine.oracle.externalcalls.*
-import decompengine.oracle.machinecalls.IndependentMachineCallRequestV2
 import decompengine.oracle.machinecalls.MachineCallRuntimeV2
-import decompengine.oracle.machinecalls.MachineCallRuntimeV1
 import decompengine.oracle.fulltree.FullTreeFunctionObservationRuntimeArtifact
 import decompengine.oracle.fulltree.FullTreeFunctionObservationRuntimeArtifactRole
 import decompengine.oracle.fulltree.StableControlFile
@@ -280,12 +278,10 @@ internal class GccBundledExternalCallReplayOperation(
         check(GccBundledOperationCoordinator.ownsConstructionPermit(constructionPermit)) {
             "external call replay requires retained live coordinator ownership"
         }
-        val reportRuntime = MachineCallRuntimeV1(machine.request.runtime.bundleRoot, machine.request.runtime.ghidraArchivePath,
-            machine.request.runtime.archiveSha256, machine.request.runtime.archiveBytes, machine.request.runtime.bridgeSha256,
-            machine.request.runtime.bundleManifestSha256, machine.request.runtime.languageId, machine.request.runtime.languageVersion)
+        val reportRuntime = machine.request.runtime.reportJson()
         require(independentRequest.sourceReport.sha256 == OracleArtifacts.sha256(machine.capture.reportBytes) &&
             independentRequest.sourceRequest.sha256 == OracleArtifacts.sha256(machine.request.canonicalBytes) &&
-            independentRequest.runtime == reportRuntime && recoveredRequest.runtime == reportRuntime &&
+            independentRequest.runtime.reportJson() == reportRuntime && recoveredRequest.runtime.reportJson() == reportRuntime &&
             recoveredRequest.expectedNativeBindings == machine.native.snapshot.summary.bindings &&
             independentRequest.richFile == machine.request.richFile && recoveredRequest.richFile == machine.request.richFile)
         require(independentLiveRequest.legacy == independentRequest && recoveredLiveRequest.legacy == recoveredRequest)
@@ -1410,14 +1406,11 @@ internal class GccBundledPreparedOperation internal constructor(
                         bridge.bytes, bridge.sha256),
                     MachineCallFileV1(controlRoot.resolve("runtime").resolve(FullTreeFunctionObservationRuntimeArtifactRole.GHIDRA_BUNDLE_MANIFEST.snapshotName),
                         bundleManifest.bytes, bundleManifest.sha256))
+                val independentRuntime = externalRuntime(independentRoot)
                 val independent = IndependentExternalCallRequestV1(machine.request.richFile, sourceReport, sourceRequest,
-                    MachineCallRuntimeV1(machine.request.runtime.bundleRoot, machine.request.runtime.ghidraArchivePath,
-                        machine.request.runtime.archiveSha256, machine.request.runtime.archiveBytes,
-                        machine.request.runtime.bridgeSha256, machine.request.runtime.bundleManifestSha256,
-                        machine.request.runtime.languageId, machine.request.runtime.languageVersion), independentRoot.resolve("reports")
+                    independentRuntime, independentRoot.resolve("reports")
                         .resolve(GccBundledExternalCallReplayOutputCapture.INDEPENDENT_NAME),
                     ExternalCallLimitsV1(maximumWallMillis = deadline.remainingWholeSecondsMillis(300_000)))
-                val independentRuntime = externalRuntime(independentRoot)
                 val independentLive = IndependentExternalCallRequestV2(independent, independentRuntime, independentRoot)
                 requireExternalRuntimeSnapshotBindings(independentRuntime, independentRoot, configuration)
                 data class Executed(val attachment: ByteArray, val execution: ByteArray, val capture: GccBundledExternalCallReplayCapture)
@@ -1496,16 +1489,13 @@ internal class GccBundledPreparedOperation internal constructor(
                 }
                 val recoveredControl = control("recovered-external-calls-v1")
                 val recoveredRoot = original.outputLease.path.resolve(recoveredControl)
+                val recoveredRuntime = externalRuntime(recoveredRoot)
                 val recoveredLegacy = RecoveredExternalNamespaceRequestV1(nativeManifest, nativeObservations, artifactManifest,
                     machine.request.richFile, strippedFile, machine.native.snapshot.summary.bindings,
-                    MachineCallRuntimeV1(machine.request.runtime.bundleRoot, machine.request.runtime.ghidraArchivePath,
-                        machine.request.runtime.archiveSha256, machine.request.runtime.archiveBytes,
-                        machine.request.runtime.bridgeSha256, machine.request.runtime.bundleManifestSha256,
-                        machine.request.runtime.languageId, machine.request.runtime.languageVersion),
+                    recoveredRuntime,
                     recoveredRoot.resolve("reports")
                         .resolve(GccBundledExternalCallReplayOutputCapture.RECOVERED_NAME),
                     RecoveredExternalNamespaceLimitsV1(maximumWallMillis = deadline.remainingWholeSecondsMillis(300_000)))
-                val recoveredRuntime = externalRuntime(recoveredRoot)
                 val recoveredLive = RecoveredExternalNamespaceRequestV2(recoveredLegacy, recoveredRuntime, recoveredRoot)
                 requireExternalRuntimeSnapshotBindings(recoveredRuntime, recoveredRoot, configuration)
                 // Raw native files are visible through the retained read-only reports directory; no call-oracle input is supplied.

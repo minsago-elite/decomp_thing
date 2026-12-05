@@ -69,7 +69,7 @@ internal fun v2ExternalRequestBytes(
 internal fun legacyExternalRequestBytes(value: JsonObject, runtime: MachineCallRuntimeV2, kindV1: String): ByteArray =
     OracleJson.canonicalBytes(JsonObject(value - "controlRoot" + mapOf(
         "schemaVersion" to JsonPrimitive(1), "kind" to JsonPrimitive(kindV1),
-        "runtime" to runtime.reportJson(),
+        "runtime" to runtime.json(),
     )))
 
 private fun JsonObject.string(key: String): String =

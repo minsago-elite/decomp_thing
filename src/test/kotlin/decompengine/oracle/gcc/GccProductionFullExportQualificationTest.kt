@@ -1495,8 +1495,10 @@ class GccProductionFullExportQualificationTest {
         val frozen = decompengine.oracle.structural.NativeRecoveredCallPopulationV1.freeze(
             nativeManifestBytes, retainedObservations, retainedModel, nativeBindings)
         assertContentEquals(frozen.canonicalEvidenceBytes, claimsBytes)
+        val externalFrozen = decompengine.oracle.externalcalls.FrozenNativeExternalClaimsV1.freeze(frozen.rawManifestBytes,
+            frozen.rawObservationBytes, nativeBindings)
         verifyRetainedNativeClaimFreezeReceipt(freezeBytes, nativeBindingBytes, nativeManifestBytes,
-            retainedObservations, retainedModel, frozen)
+            retainedObservations, retainedModel, frozen, externalFrozen)
         val projection = decompengine.oracle.structural.StructuralSelectedBoundaryProjectionV1.fromReport(scoreBytes)
         assertContentEquals(frozen.project(projection), populationBytes)
         val population = OracleJson.parseCanonical(populationBytes, TREE_MANIFEST_LIMITS).jsonObject
@@ -1597,10 +1599,7 @@ class GccProductionFullExportQualificationTest {
         for (field in listOf("scored", "complete", "releaseEligible", "negativeCompleteness", "sourceCallPopulationComplete"))
             assertFalse(externalBinding.getValue(field).jsonPrimitive.boolean)
         val externalClaimsBytes = retain(GccBundledExternalCallEvidenceV1.EXTERNAL_CLAIMS_NAME, 64 * 1024 * 1024)
-        val externalFrozen = decompengine.oracle.externalcalls.FrozenNativeExternalClaimsV1.freeze(frozen.rawManifestBytes,
-            frozen.rawObservationBytes, nativeBindings)
         assertContentEquals(externalFrozen.canonicalEvidenceBytes, externalClaimsBytes)
-        assertEquals(externalFrozen.evidenceSha256, freeze.requiredText("externalClaimsSha256"))
         assertEquals(externalFrozen.evidenceSha256, externalBinding.requiredText("externalClaimsSha256"))
         val independentRequestBytes = retain("independent-external-call-request.json")
         val recoveredRequestBytes = retain("recovered-external-call-request.json")
@@ -2321,10 +2320,11 @@ internal fun verifyRetainedNativeClaimFreezeReceipt(
     observations: ByteArray,
     model: ByteArray,
     frozen: decompengine.oracle.structural.FrozenNativeRecoveredCallPopulationV1,
+    external: decompengine.oracle.externalcalls.FrozenNativeExternalClaimsSnapshotV1? = null,
 ) {
     val expected = OracleJson.canonicalBytes(JsonObject(mapOf(
-        "provider" to JsonPrimitive("gcc-native-recovered-claim-freeze-v1"),
-        "schemaVersion" to JsonPrimitive(1),
+        "provider" to JsonPrimitive(if (external == null) "gcc-native-recovered-claim-freeze-v1" else "gcc-native-recovered-claim-freeze-v2"),
+        "schemaVersion" to JsonPrimitive(if (external == null) 1 else 2),
         "phase" to JsonPrimitive("after-native-absence-before-boundary-oracle"),
         "nativeBindingSha256" to JsonPrimitive(OracleArtifacts.sha256(nativeBindingBytes)),
         "inputSha256" to JsonPrimitive(frozen.inputSha256),
@@ -2341,7 +2341,11 @@ internal fun verifyRetainedNativeClaimFreezeReceipt(
         "scored" to JsonPrimitive(false),
         "complete" to JsonPrimitive(false),
         "releaseEligible" to JsonPrimitive(false),
-    )))
+    ) + (external?.let { mapOf(
+        "externalClaimsSha256" to JsonPrimitive(it.evidenceSha256),
+        "externalClaimsBytes" to JsonPrimitive(it.evidenceBytes),
+        "externalClaimsPolicySha256" to JsonPrimitive(it.policySha256),
+    ) } ?: emptyMap())))
     assertContentEquals(expected, receipt,
         "native claim freeze receipt must equal the independently reconstructed retained-artifact commitments")
 }

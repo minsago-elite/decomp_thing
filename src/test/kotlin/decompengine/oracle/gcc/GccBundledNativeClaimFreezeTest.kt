@@ -245,6 +245,22 @@ class GccBundledNativeClaimFreezeTest {
             assertFails(field) { verify(JsonObject(expected - field)) }
         }
         assertFails { verify(JsonObject(expected + ("unexpected" to JsonPrimitive(true)))) }
+        val external = FrozenNativeExternalClaimsV1.freeze(manifest, observations, fixture.capture().summary.bindings)
+        val dual = JsonObject(expected + mapOf(
+            "provider" to JsonPrimitive("gcc-native-recovered-claim-freeze-v2"),
+            "schemaVersion" to JsonPrimitive(2),
+            "externalClaimsSha256" to JsonPrimitive(external.evidenceSha256),
+            "externalClaimsBytes" to JsonPrimitive(external.evidenceBytes),
+            "externalClaimsPolicySha256" to JsonPrimitive(external.policySha256),
+        ))
+        fun verifyDual(document: JsonObject) = verifyRetainedNativeClaimFreezeReceipt(OracleJson.canonicalBytes(document),
+            binding, manifest, observations, model, frozen, external)
+        verifyDual(dual)
+        for (field in dual.keys) {
+            assertFails(field) { verifyDual(JsonObject(dual + (field to JsonPrimitive("substituted")))) }
+            assertFails(field) { verifyDual(JsonObject(dual - field)) }
+        }
+        assertFails { verifyDual(JsonObject(dual + ("unexpected" to JsonPrimitive(true)))) }
     }
 
     @Test

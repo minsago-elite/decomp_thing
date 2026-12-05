@@ -5,7 +5,6 @@ import decompengine.oracle.core.OracleArtifacts
 import decompengine.oracle.core.OracleJson
 import decompengine.oracle.gcc.GccKotlinBootClasspathReference
 import decompengine.oracle.machinecalls.MachineCallFileV1
-import decompengine.oracle.machinecalls.MachineCallRuntimeV1
 import decompengine.oracle.machinecalls.MachineCallRuntimeV2
 import java.io.File
 import java.nio.file.Files
@@ -49,7 +48,7 @@ class RecoveredExternalNamespaceWorkerV1Test {
             legacy.runtime.bundleManifestSha256, legacy.runtime.languageId, legacy.runtime.languageVersion,
             snapshot(decompengine.oracle.fulltree.FullTreeFunctionObservationRuntimeArtifactRole.GHIDRA_BRIDGE),
             snapshot(decompengine.oracle.fulltree.FullTreeFunctionObservationRuntimeArtifactRole.GHIDRA_BUNDLE_MANIFEST))
-        return RecoveredExternalNamespaceRequestV2(legacy, runtime, control)
+        return RecoveredExternalNamespaceRequestV2(legacy.copy(runtime = runtime), runtime, control)
     }
 
     @Test fun `live v2 recovered request binds each snapshot and report to its owned control root`() = fixture { root ->
@@ -61,7 +60,7 @@ class RecoveredExternalNamespaceWorkerV1Test {
             legacy.runtime.languageId, legacy.runtime.languageVersion,
             MachineCallFileV1(control.resolve("runtime/ghidra-bridge.runtime"), 1, legacy.runtime.bridgeSha256),
             MachineCallFileV1(control.resolve("runtime/ghidra-bundle-manifest.runtime"), 1, legacy.runtime.bundleManifestSha256))
-        val live = RecoveredExternalNamespaceRequestV2(legacy, runtime, control)
+        val live = RecoveredExternalNamespaceRequestV2(legacy.copy(runtime = runtime), runtime, control)
         val parsed = RecoveredExternalNamespaceRequestV2.parse(live.canonicalBytes)
         assertEquals(live, parsed)
         assertContentEquals(live.canonicalBytes, parsed.canonicalBytes)
@@ -98,6 +97,14 @@ class RecoveredExternalNamespaceWorkerV1Test {
             val inner = document.getValue(key) as JsonObject
             for (field in inner.keys) assertFails("$key.$field") { parse(JsonObject(document + (key to JsonObject(inner - field)))) }
         }
+        val runtime = document.getValue("runtime") as JsonObject
+        for (key in listOf("bridgeSnapshot", "bundleManifestSnapshot")) {
+            val snapshot = runtime.getValue(key) as JsonObject
+            assertFails("runtime.$key.unknown") { parse(JsonObject(document + ("runtime" to JsonObject(runtime +
+                (key to JsonObject(snapshot + ("unknown" to JsonPrimitive(1)))))))) }
+            for (field in snapshot.keys) assertFails("runtime.$key.$field") { parse(JsonObject(document + ("runtime" to JsonObject(runtime +
+                (key to JsonObject(snapshot - field)))))) }
+        }
         val bindings = document.getValue("expectedNativeBindings") as JsonObject
         val base = bindings.getValue("imageBase") as JsonObject
         assertFails { parse(JsonObject(document + ("expectedNativeBindings" to JsonObject(bindings +
@@ -116,6 +123,10 @@ class RecoveredExternalNamespaceWorkerV1Test {
         for (input in listOf(request.nativeManifest, request.nativeObservations, request.artifactManifest, request.richFile, request.strippedFile))
             assertFails { request.copy(outputPath = input.path) }
         assertFails { request.copy(outputPath = request.runtime.ghidraArchivePath) }
+        assertFails { request.copy(outputPath = request.runtime.bridgeSnapshot.path) }
+        assertFails { request.copy(outputPath = request.runtime.bundleManifestSnapshot.path) }
+        assertFails { request.runtime.copy(bridgeSnapshot = request.runtime.bridgeSnapshot.copy(sha256 = "f".repeat(64))) }
+        assertFails { request.runtime.copy(bundleManifestSnapshot = request.runtime.bundleManifestSnapshot.copy(sha256 = "f".repeat(64))) }
         assertFails { request.copy(outputPath = request.runtime.bundleRoot.resolve("output.json")) }
         assertFails { request.copy(outputPath = root.resolve("unused/../output.json")) }
         assertFails { request.copy(outputPath = Path.of("relative.json")) }
@@ -224,7 +235,7 @@ class RecoveredExternalNamespaceWorkerV1Test {
 
     @Test fun `fresh authenticated worker refines existing claims with actual byte witnesses and preserves unknown census`(): Unit =
         withRecoveredExternalFixtureV1 { files, original ->
-            val runtime = actualRuntime()
+            val runtime = actualRuntime(files.root)
             val native = runtimeBound(original, runtime)
             val request = live(nativeRequest(files.root, native, runtime).copy(
                 artifactManifest = pin(files.manifest), richFile = pin(files.rich), strippedFile = pin(files.stripped)),
@@ -304,7 +315,7 @@ class RecoveredExternalNamespaceWorkerV1Test {
             native.bindings, runtime, root.resolve("output.json"))
     }
 
-    private fun nativeRequest(root: Path, native: NativeExternalFixtureV1, runtime: MachineCallRuntimeV1 = runtime(root)): RecoveredExternalNamespaceRequestV1 {
+    private fun nativeRequest(root: Path, native: NativeExternalFixtureV1, runtime: MachineCallRuntimeV2 = runtime(root)): RecoveredExternalNamespaceRequestV1 {
         val observations = Files.write(root.resolve("native-calls.json"), native.observationBytes())
         val manifest = Files.write(root.resolve("native-manifest.json"), native.manifestBytes())
         return request(root).copy(nativeManifest = pin(manifest), nativeObservations = pin(observations),
@@ -312,21 +323,28 @@ class RecoveredExternalNamespaceWorkerV1Test {
             expectedNativeBindings = native.bindings, runtime = runtime)
     }
 
-    private fun runtimeBound(native: NativeExternalFixtureV1, runtime: MachineCallRuntimeV1): NativeExternalFixtureV1 {
+    private fun runtimeBound(native: NativeExternalFixtureV1, runtime: MachineCallRuntimeV2): NativeExternalFixtureV1 {
         val bindings = native.bindings.copy(ghidraArchiveSha256 = runtime.archiveSha256, languageId = runtime.languageId)
         val raw = native.document.getValue("bindings") as JsonObject
         return native.copy(bindings = bindings, document = JsonObject(native.document + ("bindings" to JsonObject(raw + mapOf(
             "ghidraArchiveSha256" to JsonPrimitive(bindings.ghidraArchiveSha256), "languageId" to JsonPrimitive(bindings.languageId))))))
     }
 
-    private fun runtime(root: Path) = MachineCallRuntimeV1(root.resolve("bundle"), root.resolve("ghidra.zip"), BundledGhidra.ARCHIVE_SHA256,
-        569445154L, "6".repeat(64), "7".repeat(64), "x86:LE:64:default", "4.8")
-    private fun actualRuntime(): MachineCallRuntimeV1 {
+    private fun runtime(root: Path) = MachineCallRuntimeV2(root.resolve("bundle"), root.resolve("ghidra.zip"), BundledGhidra.ARCHIVE_SHA256,
+        569445154L, "6".repeat(64), "7".repeat(64), "x86:LE:64:default", "4.8",
+        MachineCallFileV1(root.resolve("request-runtime/bridge.runtime"), 3, "6".repeat(64)),
+        MachineCallFileV1(root.resolve("request-runtime/manifest.runtime"), 3, "7".repeat(64)))
+    /** Pinned bridge and bundle-manifest snapshots live outside the bundle root, as master's external-call worker requires. */
+    private fun actualRuntime(root: Path): MachineCallRuntimeV2 {
         val bundle = Path.of(requireNotNull(System.getProperty("decompengine.ghidra.bundle"))).toAbsolutePath().normalize()
         val archive = Path.of(requireNotNull(System.getProperty("decompengine.ghidra.provenanceArchive"))).toAbsolutePath().normalize()
-        return MachineCallRuntimeV1(bundle, archive, BundledGhidra.ARCHIVE_SHA256, 569445154L,
-            sha(Files.readAllBytes(bundle.resolve("decomp-ghidra-bridge.jar"))), sha(Files.readAllBytes(bundle.resolve("bundle.sha256"))),
-            "x86:LE:64:default", "4.8")
+        val snapshots = Files.createDirectories(root.resolve("runtime"))
+        val bridge = Files.copy(bundle.resolve("decomp-ghidra-bridge.jar"), snapshots.resolve("ghidra-bridge.runtime"))
+        val manifest = Files.copy(bundle.resolve("bundle.sha256"), snapshots.resolve("ghidra-bundle-manifest.runtime"))
+        val bridgePin = pin(bridge)
+        val manifestPin = pin(manifest)
+        return MachineCallRuntimeV2(bundle, archive, BundledGhidra.ARCHIVE_SHA256, 569445154L,
+            bridgePin.sha256, manifestPin.sha256, "x86:LE:64:default", "4.8", bridgePin, manifestPin)
     }
     private fun pin(path: Path) = MachineCallFileV1(path, Files.size(path), sha(Files.readAllBytes(path)))
     private fun sha(bytes: ByteArray) = OracleArtifacts.sha256(bytes)

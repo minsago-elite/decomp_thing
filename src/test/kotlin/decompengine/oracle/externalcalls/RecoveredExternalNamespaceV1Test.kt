@@ -126,6 +126,50 @@ class RecoveredExternalNamespaceV1Test {
         } }
     }
 
+    @Test fun `slot call memory receipt is bound to the retained physical instruction`() {
+        withRecoveredExternalFixtureV1 { files, native -> files.withPair { pair ->
+            val frozen = freeze(native)
+            val result = compose(frozen, pair)
+            val slotCall = result.sites()[1]
+            assertEquals(JsonPrimitive(6), (slotCall.getValue("physicalInstruction") as JsonObject)["length"])
+            assertEquals(JsonPrimitive("ff15ea050000"), (slotCall.getValue("memoryTransfer") as JsonObject)["bytes"])
+            // Only the memory receipt and its byte prefix shrink; the six-byte physical receipt is untouched.
+            val shortened = JsonObject(result + ("sites" to JsonArray(result.sites().mapIndexed { index, row ->
+                if (index != 1) row else JsonObject(row + ("memoryTransfer" to JsonObject((row.getValue("memoryTransfer") as JsonObject) +
+                    mapOf("length" to JsonPrimitive(1), "bytes" to JsonPrimitive("ff")))))
+            })))
+            assertFails { RecoveredExternalNamespaceV1.validate(shortened, frozen, pair) }
+            RecoveredExternalNamespaceV1.validate(result, frozen, pair)
+        } }
+    }
+
+    @Test fun `overlength native instruction claim stays one unresolved site without a code proof`() {
+        withRecoveredExternalFixtureV1 { files, original -> files.withPair { pair ->
+            // The native observation validator retains up to 4,096 bytes; the code-proof API accepts 1..15.
+            val native = original.withSite(1) { it + mapOf("listedLength" to JsonPrimitive(16),
+                "instructionBytes" to JsonPrimitive("ff15ea050000" + "90".repeat(10))) }
+            val frozen = freeze(native)
+            val decodedAt = mutableListOf<ULong>()
+            val result = RecoveredExternalNamespaceV1.compose(frozen, pair,
+                MachineInstructionDecoderV1 { address, bytes -> decodedAt += address; BASIC.decode(address, bytes) }, MEMORY)
+            val sites = result.sites()
+            assertEquals(listOf("verified-object-local-import-request", "unresolved-native-instruction-correspondence",
+                "unresolved-frozen-native-claim"), sites.map { it.text("disposition") })
+            assertFalse(0x400210UL in decodedAt, "an overlength claim must not reach the decoder")
+            for (key in listOf("physicalInstruction", "memoryTransfer", "slotPair", "candidateImportRequestId", "externalTargetId", "decoderRefusal"))
+                assertEquals(JsonNull, sites[1][key], key)
+            RecoveredExternalNamespaceV1.validate(result, frozen, pair)
+            val forgedSites = sites.mapIndexed { index, row -> if (index != 1) row else JsonObject(row + mapOf(
+                "disposition" to JsonPrimitive("unresolved-byte-decoder-refusal"), "decoderRefusal" to JsonPrimitive("unsupported-flow"))) }
+            val forged = JsonObject(result + mapOf("sites" to JsonArray(forgedSites), "counts" to JsonObject(mapOf(
+                "rawSites" to JsonPrimitive(frozen.rawSiteCount), "projectedSites" to JsonPrimitive(forgedSites.size),
+                "dispositions" to JsonObject(forgedSites.groupingBy { it.text("disposition") }.eachCount().toSortedMap().mapValues { JsonPrimitive(it.value) })))))
+            val failure = assertFailsWith<IllegalArgumentException> { RecoveredExternalNamespaceV1.validate(forged, frozen, pair) }
+            assertFalse(failure.message.orEmpty().contains("code receipt must contain one bounded instruction"),
+                "an overlength claim is classified before any code proof is requested: $failure")
+        } }
+    }
+
     @Test fun `bounds cancellation and malformed decoder receipt fail closed`() {
         withRecoveredExternalFixtureV1 { files, native -> files.withPair { pair ->
             val frozen = freeze(native)
