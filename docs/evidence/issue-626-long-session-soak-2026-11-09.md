@@ -1,6 +1,6 @@
 # #626 packaged long-session soak — local evidence
 
-This is a passing local packaged-fixture run for the long-session slice of #626. It is not hosted CI or production qualification, and it does not complete the broader #220 scope. Keep #626 and #220 open.
+This is a passing local packaged-fixture run for the long-session slice of #626. It is not hosted CI or production qualification, and it does not complete the broader #220 scope. Keep #626 and #220 open. This historical result predates the integration with current master and is not evidence of a pass for the merged tree.
 
 ## Run identity
 

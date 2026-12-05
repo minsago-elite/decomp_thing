@@ -65,19 +65,35 @@ jobs:
           } > "$RUNNER_TEMP/frontend-ci/toolchain.txt"
           npm --prefix frontend ci --ignore-scripts --no-audit --no-fund
           python3 -m pip install --requirement requirements/oracle-generation.txt
-      - name: Verify packaged upgrade and cache evidence controls
-        run: node scripts/test-packaged-browser-upgrade.mjs
+      - name: Verify packaged upgrade, cache and live storage evidence controls
+        run: |
+          node --test scripts/test-packaged-browser-upgrade.mjs scripts/test-packaged-browser-live.mjs
+          node --test scripts/packaged-browser-live.test.mjs
       - name: Verify packaged accessibility and asset audit controls
         run: |
           node scripts/test-packaged-browser-audit.mjs
           node scripts/test-browser-engine-input.mjs
           node scripts/test-packaged-browser-engine-adapter.mjs
+          node --test scripts/test-packaged-browser-exception-context.mjs
           node --check scripts/packaged-browser-engines.mjs
       - name: Verify packaged upload route readiness controls
         run: node scripts/test-packaged-browser-upload.mjs
+      - name: Verify packaged deletion verdict controls
+        run: node --test scripts/packaged-browser-lifecycle.test.mjs
+      - name: Verify packaged structure evidence controls
+        run: node --test scripts/test-packaged-browser-structure.mjs scripts/test-packaged-browser-structure-body-evidence.mjs
+      - name: Verify packaged DevTools target lifecycle controls
+        run: node --test scripts/test-packaged-browser-target-lifecycle.mjs
+      - name: Verify packaged browser target setup integration
+        run: node scripts/test-packaged-browser-target-setup-integration.mjs
+      - name: Verify packaged logs failure-phase evidence controls
+        run: node --test scripts/test-packaged-browser-logs-phase-evidence.mjs scripts/test-packaged-browser-log-projection-evidence.mjs scripts/packaged-browser-log-server-phases.test.mjs
       - name: Verify bounded archival cleanup controls
         timeout-minutes: 1
         run: python3 -B scripts/test-archival-diagnostics.py --verbose
+      - name: Verify bounded archival image capture controls
+        timeout-minutes: 1
+        run: python3 -B scripts/test-archival-image-capture.py --verbose
       - name: Verify bounded sanitizer invocation controls
         timeout-minutes: 1
         run: python3 -B scripts/test-clang-sanitizer.py --verbose
@@ -94,7 +110,14 @@ jobs:
           node --test scripts/generate-web-api.test.mjs scripts/legacy-session.test.mjs \
             | tee "$RUNNER_TEMP/frontend-ci/api-drift-tests.txt"
       - name: Verify generated large web fixtures
-        run: node --test scripts/web-scale-fixtures.test.mjs | tee "$RUNNER_TEMP/frontend-ci/scale-fixtures-tests.txt"
+        run: node --test scripts/web-scale-fixtures.test.mjs scripts/packaged-browser-scale.test.mjs | tee "$RUNNER_TEMP/frontend-ci/scale-fixtures-tests.txt"
+      - name: Verify packaged Git API scale controls
+        timeout-minutes: 1
+        run: |
+          node --test scripts/generate-git-scale-repo.test.mjs scripts/packaged-browser-git-scale.test.mjs
+          node --check scripts/packaged-browser-git-scale.mjs
+      - name: Verify live dashboard audit preservation controls
+        run: node --test scripts/packaged-browser-live.test.mjs | tee "$RUNNER_TEMP/frontend-ci/live-audit-tests.txt"
       - name: Check frontend freshness diagnostic controls
         timeout-minutes: 1
         run: python3 -B scripts/test-frontend-freshness.py --verbose
@@ -137,7 +160,8 @@ jobs:
       NPM_CONFIG_CACHE: ${{ github.workspace }}/build/npm-download-cache
     name: Packaged web contracts and browser
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    # Build, both dashboard scale profiles, and the remaining journeys share one runner.
+    timeout-minutes: 35
     permissions:
       contents: read
     defaults:
@@ -189,17 +213,25 @@ jobs:
           node --test scripts/packaged-browser-upload.test.mjs
           node --check scripts/packaged-browser-restart.mjs
           node --test scripts/packaged-browser-restart.test.mjs
-          node --check scripts/packaged-browser-soak.mjs
-          node --check scripts/soak626/resources.mjs
-          node --test scripts/soak626/*.test.mjs
           node --check scripts/packaged-browser-cdp-diagnostics.mjs
           node --test scripts/packaged-browser-cdp-diagnostics.test.mjs
+          node --check scripts/packaged-browser-session-semantics.mjs
+          node --test scripts/packaged-browser-session-semantics.test.mjs
+          node --check scripts/packaged-browser-capture.mjs
+          node --test scripts/packaged-browser-capture.test.mjs
+          node --test scripts/packaged-browser-native-download.test.mjs
       - name: Build archives and verify browser expiry and distribution contents
         env:
           DECOMP_BROWSER_CHROME: ${{ runner.temp }}/web-test-browser/chrome
           DECOMP_BROWSER_JS_RUNTIME: ${{ runner.temp }}/frontend-node/bin/node
         run: |
-          ./gradlew --no-daemon test --tests 'decompengine.web.BrowserSessionExpiryTest' \
+          # Use the archival build's bounded resolver backoff for cold dependency acquisition.
+          ./gradlew --no-daemon \
+            -Dorg.gradle.internal.repository.max.tentatives=5 \
+            -Dorg.gradle.internal.repository.initial.backoff=2000 \
+            -Dorg.gradle.internal.http.connectionTimeout=30000 \
+            -Dorg.gradle.internal.http.socketTimeout=60000 \
+            test --tests 'decompengine.web.BrowserSessionExpiryTest' \
             installDist distZip distTar verifyPackagedWeb verifyGhidraDistributionArchives \
             verifyAcpGateHelperDistribution verifyLlvmBehaviorHelperDistribution \
             verifyKotlinBootClasspathDistribution
@@ -246,30 +278,62 @@ jobs:
             --archive "$WEB_TEST_ARCHIVE" \
             --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
             --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode metadata --no-sandbox
+      - name: Browse, preview, highlight and compare retained sources by keyboard
+        run: |
+          node scripts/check-packaged-web-browser.mjs \
+            --archive "$WEB_TEST_ARCHIVE" \
+            --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
+            --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode sources --no-sandbox
       - name: Preserve focused dashboard rows during actual background updates
         run: |
           node scripts/check-packaged-web-browser.mjs \
             --archive "$WEB_TEST_ARCHIVE" \
             --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
             --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode live --no-sandbox
+      - name: Verify packaged job history and browser Back and Forward in pinned Chrome
+        run: |
+          node scripts/check-packaged-web-browser.mjs \
+            --archive "$WEB_TEST_ARCHIVE" \
+            --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
+            --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode history --no-sandbox
       - name: Verify bounded dashboard paging with ten thousand persisted jobs
         run: |
           node scripts/check-packaged-web-browser.mjs \
             --archive "$WEB_TEST_ARCHIVE" \
             --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
             --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode scale --no-sandbox
+      - name: Verify constrained-profile dashboard budgets with ten thousand persisted jobs
+        run: |
+          node scripts/check-packaged-web-browser.mjs \
+            --archive "$WEB_TEST_ARCHIVE" \
+            --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
+            --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" \
+            --mode scale --profile constrained --no-sandbox
+      - name: Verify bounded Git history and diff API with ten thousand commits
+        run: |
+          node scripts/check-packaged-web-browser.mjs \
+            --archive "$WEB_TEST_ARCHIVE" \
+            --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
+            --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode git-scale --no-sandbox
+      - name: Verify bounded program-structure views with one hundred thousand recorded functions
+        run: |
+          node scripts/check-packaged-web-browser.mjs \
+            --archive "$WEB_TEST_ARCHIVE" \
+            --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
+            --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode structure --no-sandbox
+      - name: Qualify large replaced log recordings and browser teardown budgets
+        run: |
+          node --test scripts/test-packaged-browser-logs.mjs
+          node scripts/check-packaged-web-browser.mjs \
+            --archive "$WEB_TEST_ARCHIVE" \
+            --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
+            --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode logs --no-sandbox
       - name: Exercise same-origin JVM restart and two-tab stale progress pin
         run: |
           xvfb-run -a node scripts/check-packaged-web-browser.mjs \
             --archive "$WEB_TEST_ARCHIVE" \
             --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
             --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode restart --no-sandbox
-      - name: Qualify the authenticated 20-minute job, source, and activity soak
-        run: |
-          xvfb-run -a node scripts/check-packaged-web-browser.mjs \
-            --archive "$WEB_TEST_ARCHIVE" \
-            --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
-            --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode soak --no-sandbox
       - name: Audit packaged routes for reflow, contrast, focus, assets under CSP and timing
         run: |
           node scripts/check-packaged-web-browser.mjs \
@@ -293,10 +357,100 @@ jobs:
           path: |
             build/packaged-web-ci
             build/packaged-browser-*/report.json
+            build/packaged-browser-*/report.full.part-*
             build/packaged-browser-*/*.png
             build/reports/tests/test
             build/test-results/test
             build/reports/junit-signatures
+
+  web-packaged-soak:
+    needs: frontend
+    env:
+      NPM_CONFIG_CACHE: ${{ github.workspace }}/build/npm-download-cache
+    name: Packaged long-session soak
+    runs-on: ubuntu-24.04
+    # Keep the existing 35-minute packaged-browser job deadline; isolate the 20-minute soak.
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: ./.github/actions/setup-gradle-compiler-cache
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/master' }}
+      - name: Cache locked frontend package downloads
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/build/npm-download-cache/_cacache
+          key: frontend-npm-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('frontend/package-lock.json', 'frontend/package.json', 'frontend/.npmrc', '.node-version', 'scripts/install-frontend-node.sh', 'scripts/frontend-node-sha256.txt') }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements/oracle-generation.txt
+      - name: Cache reviewed frontend Node downloads
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/build/frontend-node-downloads
+          key: frontend-node-archives-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-frontend-node.sh', 'scripts/frontend-node-sha256.txt', '.node-version', 'frontend/package.json') }}
+      - name: Install pinned build and browser tools
+        env:
+          DECOMP_FRONTEND_NODE_DOWNLOAD_CACHE: '1'
+        run: |
+          bash scripts/install-frontend-node.sh "$RUNNER_TEMP/frontend-node"
+          echo "$RUNNER_TEMP/frontend-node/bin" >> "$GITHUB_PATH"
+          python3 scripts/install-web-test-browser.py "$RUNNER_TEMP/web-test-browser"
+          sudo apt-get update
+          mapfile -t web_browser_dependencies < "$RUNNER_TEMP/web-test-browser/deb.deps"
+          sudo apt-get satisfy -y --no-install-recommends "${web_browser_dependencies[@]}"
+          sudo apt-get install -y --no-install-recommends xvfb
+          python3 -m pip install --requirement requirements/oracle-generation.txt
+      - name: Record browser pin and check soak driver
+        run: |
+          mkdir -p build/packaged-web-soak-ci
+          cp scripts/web-test-browser.json build/packaged-web-soak-ci/browser-lock.json
+          "$RUNNER_TEMP/web-test-browser/chrome" --version | tee build/packaged-web-soak-ci/browser-version.txt
+          node --check scripts/check-packaged-web-browser.mjs
+          node --check scripts/packaged-browser-soak.mjs
+          node --check scripts/soak626/resources.mjs
+          node --test scripts/soak626/*.test.mjs
+      - name: Build exact packaged archive
+        run: |
+          ./gradlew --no-daemon \
+            -Dorg.gradle.internal.repository.max.tentatives=5 \
+            -Dorg.gradle.internal.repository.initial.backoff=2000 \
+            -Dorg.gradle.internal.http.connectionTimeout=30000 \
+            -Dorg.gradle.internal.http.socketTimeout=60000 \
+            distZip verifyPackagedWeb
+          web_distribution=("$GITHUB_WORKSPACE"/build/distributions/*.zip)
+          test "${#web_distribution[@]}" -eq 1
+          test -f "${web_distribution[0]}"
+          echo "WEB_TEST_ARCHIVE=${web_distribution[0]}" >> "$GITHUB_ENV"
+      - name: Qualify the authenticated 20-minute job, source, and activity soak
+        run: |
+          xvfb-run -a node scripts/check-packaged-web-browser.mjs \
+            --archive "$WEB_TEST_ARCHIVE" \
+            --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
+            --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode soak --no-sandbox
+      - name: Retain sanitized soak evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: packaged-web-soak-verification
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            build/packaged-web-soak-ci
+            build/packaged-browser-*/report.json
+            build/packaged-browser-*/report.full.part-*
+            build/packaged-browser-*/*.png
 
   kotlin-suite:
     needs: frontend
@@ -328,6 +482,7 @@ jobs:
       - uses: ./.github/actions/setup-gradle-compiler-cache
         id: gradle-cache
         with:
+          matrix: ${{ toJSON(matrix) }}
           cache-read-only: ${{ github.ref != 'refs/heads/master' }}
       - name: Cache locked frontend package downloads
         uses: actions/cache@v6
@@ -348,8 +503,29 @@ jobs:
       - name: Install sandbox host prerequisites
         timeout-minutes: 10
         run: |
-          # Bound stalled mirrors without changing required packages or test budgets.
+          # Use an isolated Ubuntu-signed distro view; leave runner repositories intact.
+          . /etc/os-release
+          test "$ID" = ubuntu
+          test "$VERSION_CODENAME" = noble
+          test -r /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          case "$(dpkg --print-architecture)" in
+            amd64) ubuntu_archive=https://archive.ubuntu.com/ubuntu; ubuntu_security=https://security.ubuntu.com/ubuntu ;;
+            arm64) ubuntu_archive=https://ports.ubuntu.com/ubuntu-ports; ubuntu_security=$ubuntu_archive ;;
+            *) echo 'Unsupported hosted runner architecture' >&2; exit 1 ;;
+          esac
+          mkdir -p "$GITHUB_WORKSPACE/build"
+          apt_root=$(mktemp -d "$GITHUB_WORKSPACE/build/sandbox-apt.XXXXXXXX")
+          trap 'sudo rm -rf -- "$apt_root"' EXIT
+          chmod 755 "$apt_root"
+          mkdir -p "$apt_root/lists/partial" "$apt_root/empty"
+          for suite in noble noble-updates noble-backports; do
+            echo "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] $ubuntu_archive $suite main restricted universe multiverse"
+          done > "$apt_root/ubuntu.list"
+          echo "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] $ubuntu_security noble-security main restricted universe multiverse" >> "$apt_root/ubuntu.list"
           apt_acquire_options=(
+            -o "Dir::Etc::sourcelist=$apt_root/ubuntu.list"
+            -o "Dir::Etc::sourceparts=$apt_root/empty"
+            -o "Dir::State::lists=$apt_root/lists"
             -o Acquire::Retries=2
             -o Acquire::http::Timeout=30
             -o Acquire::https::Timeout=30
@@ -409,8 +585,9 @@ jobs:
           --session "${{ github.run_id }}-${{ github.run_attempt }}-kotlin-${{ matrix.shard }}"
           --root "$GITHUB_WORKSPACE"
           --root "$GITHUB_WORKSPACE/build"
+      # The first Gradle build in this job, so no earlier build can leak into /tmp unobserved (#2008).
       - name: Prepare root-owned oracle JVM and system libraries
-        run: bash scripts/ci-prepare-oracle-runtime.sh
+        run: python3 -B scripts/check-system-temp-isolation.py --label prepare-oracle-runtime -- bash scripts/ci-prepare-oracle-runtime.sh
       - name: Prepare required live ACP sandbox host
         run: scripts/ci-prepare-acp-sandbox.sh
       - name: Prepare finite ACP quota fixture
@@ -423,8 +600,10 @@ jobs:
         run: bash scripts/ci-prepare-oracle-ext4-scratch.sh --bundled-ghidra-resume
       - name: Prepare separate bundled resume fresh-control scratch
         run: bash scripts/ci-prepare-oracle-ext4-scratch.sh --bundled-ghidra-resume-control
+      - name: Prepare separate bundled later-owner recovery scratch
+        run: bash scripts/ci-prepare-oracle-ext4-scratch.sh --bundled-ghidra-recovery
       - name: Prepare executable root-owned application-bundled Ghidra
-        run: bash scripts/ci-prepare-bundled-ghidra-runtime.sh
+        run: python3 -B scripts/check-system-temp-isolation.py --label prepare-bundled-ghidra -- bash scripts/ci-prepare-bundled-ghidra-runtime.sh
       - name: Cache verified pinned Goose archive
         uses: actions/cache@v6
         if: matrix.shard == 'live'
@@ -469,12 +648,36 @@ jobs:
             build/angr-qualification
             build/test-results/realAngrQualification
             build/reports/tests/realAngrQualification
+      - name: Check build-tool temporary directory controls
+        if: matrix.shard == 'core'
+        run: python3 -B scripts/test-gradle-temp-isolation.py
       - name: Run JVM and Kotlin checks
         env:
           DECOMP_REQUIRE_ORACLE_EXT4_SCRATCH: "true"
           DECOMP_REQUIRE_BUNDLED_GHIDRA_EXECUTION: "true"
+          DECOMP_REQUIRE_EXPORT_SUPERVISOR_NAMESPACES: "true"
           DECOMP_CI_TEST_SHARD: ${{ matrix.test-shard }}
-        run: scripts/ci.sh
+        # The core-main and core-oracle shards together are -PciTestShard=core; their process
+        # trees must not write to /tmp (#2008).
+        run: |
+          case "$DECOMP_CI_TEST_SHARD" in
+            core-main|core-oracle)
+              bash scripts/ci-prepare-make.sh
+              export PATH="$PWD/.gradle/ci-make/bin:$PATH"
+              python3 -B scripts/check-system-temp-isolation.py --label "kotlin-$DECOMP_CI_TEST_SHARD" -- scripts/ci.sh ;;
+            *) scripts/ci.sh ;;
+          esac
+      - name: Retain system temporary directory observations
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: system-temp-isolation-${{ matrix.shard }}
+          retention-days: 14
+          if-no-files-found: ignore
+          # Reports only; observed-tmp holds whatever a failing build leaked.
+          path: |
+            .ci-observations/system-temp-isolation/*/summary.json
+            .ci-observations/system-temp-isolation/*/*.txt
       - name: Require every source-declared recovery scenario in core reports
         if: always() && matrix.shard == 'core'
         run: >-
@@ -510,6 +713,9 @@ jobs:
       - name: Release bundled resume fresh-control scratch
         if: always()
         run: bash scripts/ci-release-oracle-ext4-scratch.sh --bundled-ghidra-resume-control
+      - name: Release bundled later-owner recovery scratch
+        if: always()
+        run: bash scripts/ci-release-oracle-ext4-scratch.sh --bundled-ghidra-recovery
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -522,6 +728,7 @@ jobs:
             build/test-results/test
             build/reports/junit-signatures
             build/web-job-recovery-inventory.json
+            build/reports/web-resource-baseline
             build/reports/tests/v3BoundaryFinalStagingIsolated
             build/test-results/v3BoundaryFinalStagingIsolated
             build/reports/tests/v3BoundaryPublicationIsolated
@@ -550,6 +757,22 @@ jobs:
           python3 -B scripts/ci-observe-host-mount-events.py stop
           --workspace "$GITHUB_WORKSPACE"
           --session "${{ github.run_id }}-${{ github.run_attempt }}-kotlin-${{ matrix.shard }}"
+      - name: Summarize host mount churn restart telemetry
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 1
+        run: >-
+          bash scripts/ci-summarize-host-mount-churn-restarts.sh
+          "build/acp-host-mount-churn-restarts/github-${{ github.run_id }}-${{ github.run_attempt }}"
+      - name: Retain per-run host mount churn restart counts
+        uses: actions/upload-artifact@v7
+        if: always()
+        continue-on-error: true
+        with:
+          name: kotlin-${{ matrix.shard }}-host-mount-churn-restarts-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          retention-days: 14
+          path: build/acp-host-mount-churn-restarts/github-${{ github.run_id }}-${{ github.run_attempt }}/
       - name: Retain passive host mount diagnostics
         uses: actions/upload-artifact@v7
         if: always()
@@ -689,6 +912,8 @@ jobs:
         run: ./gradlew --no-daemon --offline verifyGhidraDistributionArchives
       - name: Verify atomic bundle publication and refusal controls
         run: ./gradlew --no-daemon --offline verifyAtomicGhidraBundlePublication
+      - name: Verify the installed export supervisor authenticates and supervises a worker
+        run: ./gradlew --no-daemon --offline verifyExportSupervisorInstalled
       - name: Verify installed Ghidra publication overlap coordinator controls
         run: python3 scripts/qualify-ghidra-install-overlap.py --self-test
       - name: Qualify real installed reconstruction during same-bundle publication
@@ -723,6 +948,7 @@ jobs:
   archival-ghidra:
     needs: frontend
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:

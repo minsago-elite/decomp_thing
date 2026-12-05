@@ -15,6 +15,9 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.Path
 import kotlin.io.path.createDirectories
 import kotlin.io.path.createTempDirectory
 import kotlin.io.path.exists
@@ -168,10 +171,13 @@ class ArchivalReconstructionTest {
             )
         }
 
+        val make = System.getenv("PATH").split(File.pathSeparatorChar)
+            .map { Path.of(it, "make") }
+            .first { Files.isRegularFile(it) && Files.isExecutable(it) }.toRealPath().toString()
         val base = GeneratedCMakeReconstructionProfile.descriptor
         val profile = ReconstructionProfile(base.schemaVersion, base.id, base.layout, base.budgets,
             base.adapterConfiguration + mapOf(
-                "build-executable" to listOf("/usr/bin/make"),
+                "build-executable" to listOf(make),
                 "compiler-driver" to listOf("/usr/bin/cc"),
             ))
         val phases = mutableListOf<AgentWorkflowPhase>()
@@ -200,7 +206,7 @@ class ArchivalReconstructionTest {
         assertEquals("unresolved", savedProgress.getValue("phase").jsonPrimitive.content)
 
         assertEquals(0, result.build.returnCode)
-        assertEquals("/usr/bin/make", result.build.command.first())
+        assertEquals(make, result.build.command.first())
         assertTrue("CC=/usr/bin/cc" in result.build.command)
         assertTrue(result.projectDir.resolve("src/modules/decomp.c").exists())
         assertTrue(result.bundle.archivePath.exists())
