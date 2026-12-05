@@ -129,7 +129,10 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
     const category = metadataFailureKind(failure);
     let message: string;
     let retainPrevious: boolean;
-    if (serverCode === 'LISTING_BUSY') {
+    if (category === 'session' || category === 'denied') {
+      message = category === 'session' ? copy.jobLibrarySessionExpiredReconnectToRead : copy.jobLibraryAccessDeniedCheckPermissions;
+      retainPrevious = false;
+    } else if (serverCode === 'LISTING_BUSY') {
       message = copy.anotherJobListingIsInProgressWaitAMomentThen;
       retainPrevious = true;
     } else if (serverCode === 'LISTING_LIMIT') {
@@ -145,8 +148,6 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
       retainPrevious = false;
     } else {
       message = {
-        session: copy.jobLibrarySessionExpiredReconnectToRead,
-        denied: copy.jobLibraryAccessDeniedCheckPermissions,
         missing: copy.jobLibraryRouteUnavailableCheckServerVersion,
         unsupported: copy.jobLibraryResponseUnsupportedUpdateApplication,
         unverified: copy.storedJobsCouldNotBeListedCompletelyTheServerHas,

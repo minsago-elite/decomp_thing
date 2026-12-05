@@ -22,6 +22,7 @@ export const appCopy = {
   "workflowAttempt": "Workflow attempt",
   "attemptActivity": "Attempt activity",
   "attemptEvidence": "Attempt evidence",
+  "attemptLogs": "Attempt build log",
   "attemptHistory": "Attempt history",
   "pageUnavailable": "Page unavailable",
   "openingView": "Opening view…",
@@ -94,6 +95,7 @@ export const panelBoundaryCopy = {
     exploration: 'Exploration evidence', validation: 'Validation evidence',
     sourcePreview: 'Source preview', digestCheck: 'Download digest check', storage: 'Stored data',
     scheduler: 'Web workflow scheduler', progressRetention: 'Progress history retention', recovery: 'Recovery files',
+    logs: 'Run logs', artifacts: 'Artifact catalog',
   },
 } as const;
 
