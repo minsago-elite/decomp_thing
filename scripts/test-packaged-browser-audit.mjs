@@ -1159,7 +1159,7 @@ test('qualifyAudit prepares every fresh layout/contrast/focus navigation before 
         assert.ok(page, params.url);
         counts.navigations++;
         current = contentModel(page, { onRead(path) {
-          onRequest({ requestId: 'modeled', request: { url: `${origin}/nested/api/v1${path}`,
+          onRequest({ requestId: 'modeled', request: { url: `${origin}/nested/api/v1${path}${path.endsWith('/logs/build') ? '?beforeLine=41&limit=500' : ''}`,
             method: 'GET', headers: { Accept: 'application/json' } } });
         } });
       }
