@@ -5,7 +5,7 @@ import decompengine.oracle.core.OracleArtifacts
 import decompengine.oracle.core.OracleJson
 import decompengine.oracle.externalcalls.*
 import decompengine.oracle.machinecalls.MachineCallFileV1
-import decompengine.oracle.machinecalls.MachineCallRuntimeV1
+import decompengine.oracle.machinecalls.MachineCallRuntimeV2
 import decompengine.analysis.BundledGhidra
 import java.nio.file.Files
 import java.nio.file.Path
@@ -89,12 +89,14 @@ class GccBundledExternalCallReplayCaptureTest {
                     MachineCallFileV1(files.manifest, Files.size(files.manifest), files.manifestSha),
                     MachineCallFileV1(files.rich, Files.size(files.rich), files.richSha),
                     MachineCallFileV1(files.stripped, Files.size(files.stripped), files.strippedSha), bindings,
-                    MachineCallRuntimeV1(files.root.resolve("bundle"), files.root.resolve("archive"), BundledGhidra.ARCHIVE_SHA256,
-                        569445154, "a".repeat(64), "b".repeat(64), "x86:LE:64:default", "4.8"),
+                    MachineCallRuntimeV2(files.root.resolve("bundle"), files.root.resolve("archive"), BundledGhidra.ARCHIVE_SHA256,
+                        569445154, "a".repeat(64), "b".repeat(64), "x86:LE:64:default", "4.8",
+                        MachineCallFileV1(root.resolve("bridge.runtime"), 1, "a".repeat(64)),
+                        MachineCallFileV1(root.resolve("manifest.runtime"), 1, "b".repeat(64))),
                     reports.resolve(GccBundledExternalCallReplayOutputCapture.RECOVERED_NAME))
                 val component = RecoveredExternalNamespaceV1.compose(frozen, pair, ExternalCallFixtureV1.decoder, ExternalCallFixtureV1.memory)
                 val worker = JsonObject(component + mapOf("requestSha256" to JsonPrimitive(OracleArtifacts.sha256(request.canonicalBytes)),
-                    "runtime" to request.runtime.json(), "decoderAuthentication" to JsonPrimitive("authenticated-bundled-worker-v1"),
+                    "runtime" to request.runtime.reportJson(), "decoderAuthentication" to JsonPrimitive("authenticated-bundled-worker-v1"),
                     "containmentStatus" to JsonPrimitive("external-owner-required")))
                 val bytes = OracleJson.canonicalBytes(worker)
                 input(request.outputPath, bytes)
@@ -151,7 +153,7 @@ class GccBundledExternalCallReplayCaptureTest {
             MachineCallFileV1(component.sourceRequest, Files.size(component.sourceRequest), component.requestSha),
             component.runtime, reports.resolve(GccBundledExternalCallReplayOutputCapture.INDEPENDENT_NAME))
         val bytes = OracleJson.canonicalBytes(JsonObject(component.produce() + mapOf(
-            "requestSha256" to JsonPrimitive(OracleArtifacts.sha256(request.canonicalBytes)), "runtime" to request.runtime.json(),
+            "requestSha256" to JsonPrimitive(OracleArtifacts.sha256(request.canonicalBytes)), "runtime" to request.runtime.reportJson(),
             "decoderAuthentication" to JsonPrimitive("authenticated-bundled-worker-v1"),
             "containmentStatus" to JsonPrimitive("external-owner-required"))))
         Files.write(request.outputPath, bytes)

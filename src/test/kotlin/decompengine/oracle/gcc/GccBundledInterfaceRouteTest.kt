@@ -18,6 +18,7 @@ class GccBundledInterfaceRouteTest {
         assertFalse(selected.fullRecoveryExport)
         assertFalse(selected.runtimeDiagnostics)
         assertEquals(null, selected.resumeAfterCheckpoint)
+        assertEquals(null, selected.recoverOperationId)
         assertEquals(64L * 1024 * 1024 * 1024, selected.diskPolicy.maximumFilesystemBytes)
         assertEquals(1_000_000L, selected.diskPolicy.maximumFilesystemInodes)
         assertEquals("driver", GccBundledCliOptions.engineUsage(false, nativeInterfaceObservations = true))
@@ -39,6 +40,12 @@ class GccBundledInterfaceRouteTest {
         }
         assertFailsWith<IllegalArgumentException> {
             GccBundledCliOptions.parse(arguments() + listOf("--resume-after-checkpoint", "512"), nativeInterfaceObservations = true)
+        }
+        for (recovery in listOf(listOf("--recover-operation", "a".repeat(64)),
+            listOf("--resume-after-checkpoint", "512", "--recover-operation", "a".repeat(64)))) {
+            assertFailsWith<IllegalArgumentException> {
+                GccBundledCliOptions.parse(arguments() + recovery, nativeInterfaceObservations = true)
+            }
         }
     }
 

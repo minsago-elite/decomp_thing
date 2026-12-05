@@ -18,7 +18,7 @@ public final class RunBundledExports extends GhidraScript {
         // not replace or reset the collector's own lifetime, which starts before hashing.
         boolean interfacePhases = arguments.length == 27 &&
             arguments[14].equals("ExportInferredInterfacesV1.class");
-        Set<String> exporters = Set.of("ExportProgramModel.java", "ExportRecoveredCallSites.java", "ExportDecompiledC.java", "ExportNativeCallsV1.class", "ExportNativeInterfacesV1.class", "ExportInferredInterfacesV1.class");
+        Set<String> exporters = Set.of("ExportProgramModel.java", "ExportProgramModelOwned.java", "ExportRecoveredCallSites.java", "ExportDecompiledC.java", "ExportNativeCallsV1.class", "ExportNativeInterfacesV1.class", "ExportInferredInterfacesV1.class");
         for (int index = 0; index < arguments.length;) {
             String name = arguments[index++];
             if (!exporters.contains(name) || index == arguments.length) {

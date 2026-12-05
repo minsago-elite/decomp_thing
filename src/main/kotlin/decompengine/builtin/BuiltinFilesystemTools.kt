@@ -16,12 +16,7 @@ internal class BuiltinFilesystemDispatcher(
     private val filesystem: AcpFilesystemSession,
     private val maximumResultBytes: Int,
 ) {
-    val definitions = listOf(
-        definition("read_text", "Read a bounded authorized UTF-8 file", emptyMap()),
-        definition("write_text", "Replace authorized candidate text atomically", mapOf("content" to stringSchema())),
-        definition("search_text", "Find literal text in one authorized file, returning at most 100 lines",
-            mapOf("query" to buildJsonObject { put("type", "string"); put("minLength", 1); put("maxLength", 1024) })),
-    )
+    val definitions = DEFINITIONS
 
     fun execute(call: ModelToolCall, control: BuiltinExecutionControl): BuiltinToolResult {
         control.checkpoint()
@@ -77,13 +72,22 @@ internal class BuiltinFilesystemDispatcher(
         }.decodeToString()
     }
 
-    private fun definition(name: String, description: String, extra: Map<String, JsonObject>) = ModelToolDefinition(name, description,
-        buildJsonObject {
-            put("type", "object"); put("additionalProperties", false)
-            putJsonObject("properties") { put("root", stringSchema()); put("path", stringSchema()); extra.forEach { (key, value) -> put(key, value) } }
-            putJsonArray("required") { add("root"); add("path"); extra.keys.forEach { add(it) } }
-        })
-    private fun stringSchema() = buildJsonObject { put("type", "string") }
+    internal companion object {
+        private fun definition(name: String, description: String, extra: Map<String, JsonObject>) = ModelToolDefinition(name, description,
+            buildJsonObject {
+                put("type", "object"); put("additionalProperties", false)
+                putJsonObject("properties") { put("root", stringSchema()); put("path", stringSchema()); extra.forEach { (key, value) -> put(key, value) } }
+                putJsonArray("required") { add("root"); add("path"); extra.keys.forEach { add(it) } }
+            })
+        private fun stringSchema() = buildJsonObject { put("type", "string") }
+        /** Stateless definitions; also the source of the transcript schema's tool vocabulary. */
+        val DEFINITIONS = listOf(
+            definition("read_text", "Read a bounded authorized UTF-8 file", emptyMap()),
+            definition("write_text", "Replace authorized candidate text atomically", mapOf("content" to stringSchema())),
+            definition("search_text", "Find literal text in one authorized file, returning at most 100 lines",
+                mapOf("query" to buildJsonObject { put("type", "string"); put("minLength", 1); put("maxLength", 1024) })),
+        )
+    }
 }
 
 class BuiltinCapturedExecutionEvidence(
@@ -113,13 +117,15 @@ class BuiltinCapturedRepairHarness(
     private val resume: BuiltinCapturedResume? = null,
     secrets: Collection<String> = emptyList(),
     private val sourceStoreConfiguration: BuiltinSourceStoreConfiguration? = null,
+    private val expectedAcceptedRevisionSha256: String? = null,
 ) : CapturedRepairAgentHarness {
-    private val secrets = secrets.toList()
+    private val secrets = admitBuiltinSecrets(secrets)
     init {
         require(checkpointConfiguration == null || journalConfiguration != null)
         require(resume == null || checkpointConfiguration != null)
         require(sourceStoreConfiguration == null || checkpointConfiguration != null)
         require(resume == null || !resume.requiresSourceStore || sourceStoreConfiguration != null)
+        require(resume == null || expectedAcceptedRevisionSha256?.matches(Regex("[a-f0-9]{64}")) == true)
     }
     override fun implementationIdentifier() = "builtin-captured-repair-v1"
     override fun execute(request: AgentExecutionRequest, onEvent: (AgentExecutionEvent) -> Unit) =
@@ -148,7 +154,8 @@ class BuiltinCapturedRepairHarness(
             val captured = AcpCapturedRepairFilesystem(initialFiles, output)
             val fileLimits = AcpFilesystemLimits(limits.maxToolResultBytes, limits.maxToolResultBytes)
             captured.preflight(invocation, fileLimits)
-            val context = BuiltinCapturedContextTools(invocation, initialFiles.keys, limits.maxToolResultBytes, limits.maxTraceRecords)
+            val context = BuiltinCapturedContextTools(invocation, initialFiles.keys, limits.maxToolResultBytes, limits.maxTraceRecords,
+                BuiltinRedactor(secrets))
                 .also { contextTools = it }
             val session = captured.open(invocation, fileLimits, audit)
             openedCapture = captured
@@ -233,7 +240,7 @@ class BuiltinCapturedRepairHarness(
             }
         }, limits, secrets, journalConfiguration, checkpointConfiguration)
         val receipt = if (resume == null) harness.executeReceipt(request, onEvent)
-            else harness.resumeReceipt(request, resume.checkpoint, onEvent)
+            else harness.resumeReceipt(request, resume.checkpoint, checkNotNull(expectedAcceptedRevisionSha256), onEvent)
         val changes = openedCapture?.changes() ?: emptyList()
         // Interrupted or refused turns can still have staged edits. Retain them without accepting them.
         val outcome = when (val terminal = receipt.outcome) {

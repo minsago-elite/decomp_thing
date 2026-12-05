@@ -61,7 +61,8 @@ internal object RecoveredExternalNamespaceV1 {
                 status = "unresolved-native-instruction-correspondence"
                 val siteRva = rva(site.address)
                 val claimedBytes = requireNotNull(site.instructionBytes).chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-                val code = siteRva?.let { pair.proveCodeBytes(it, claimedBytes) }
+                // An overlength native claim is one unresolved site, never a publication-wide proof failure.
+                val code = siteRva?.takeIf { provableInstruction(claimedBytes) }?.let { pair.proveCodeBytes(it, claimedBytes) }
                 if (code != null) {
                     val address = requireNotNull(linked(site.address))
                     try {
@@ -86,7 +87,8 @@ internal object RecoveredExternalNamespaceV1 {
                                 val basic = instructionDecoder.decode(probeAddress, bytes.copyOf())
                                 requireReceipt(basic, probeAddress, bytes, exact = false)
                                 val transfer = memoryDecoder.decode(probeAddress, bytes.copyOf())
-                                requireMemoryReceipt(transfer, basic, bytes)
+                                // A slot-based call reads its slot in the physical call instruction itself.
+                                requireMemoryReceipt(transfer, if (direct) basic else decoded, bytes)
                                 memory = transferJson(transfer)
                                 val desired = if (direct) "indirect-jump" else "indirect-call"
                                 val slot = transfer.pointerSlotAddress
@@ -223,9 +225,11 @@ internal object RecoveredExternalNamespaceV1 {
                 require(memory.address == probe)
                 val owned = pair.codeWindowAtRva(memory.address - base)
                 require(owned != null && memory.length <= owned.bytes.size && memory.bytes.contentEquals(owned.bytes.copyOf(memory.length)))
-                // This validates the closed receipt, not SLEIGH execution or runtime provenance.
-                requireMemoryReceipt(memory, MachineInstructionV1(memory.address, memory.length, memory.bytes,
-                    memory.classification, null, emptyList(), null, memory.contextStatus), owned.bytes)
+                // This validates the closed receipt, not SLEIGH execution or runtime provenance. A slot-based
+                // call reads its slot in the retained physical instruction, so that receipt is the reference;
+                // only a thunk probe, which retains no physical receipt of its own, is checked for closure.
+                requireMemoryReceipt(memory, if (candidate is NativeExternalCandidateV1.Thunk) MachineInstructionV1(memory.address,
+                    memory.length, memory.bytes, memory.classification, null, emptyList(), null, memory.contextStatus) else physical, owned.bytes)
             }
             val slot = memory?.pointerSlotAddress
             val paired = if (slot != null && slot >= base) pair.slotAtRva(slot - base) else null
@@ -255,7 +259,7 @@ internal object RecoveredExternalNamespaceV1 {
                     require(memory == null && site["slotPair"] == JsonNull)
                     val address = linked(original.address)
                     val bytes = requireNotNull(original.instructionBytes).chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-                    val owned = address?.let { pair.proveCodeBytes(it - base, bytes) }
+                    val owned = address?.takeIf { provableInstruction(bytes) }?.let { pair.proveCodeBytes(it - base, bytes) }
                     if (refusal != null) {
                         require(owned != null)
                         "unresolved-byte-decoder-refusal"
@@ -333,6 +337,8 @@ internal fun nativeExternalBindingsJsonV1(bindings: NativeCallBindingsV1): JsonO
         "offsetBits" to JsonPrimitive(requireNotNull(bindings.imageBase.offsetBits)))),
 ))
 
+/** The code-proof API accepts exactly one bounded instruction; native observations may retain up to 4,096 bytes. */
+private fun provableInstruction(bytes: ByteArray): Boolean = bytes.size in 1..15
 private fun requireReceipt(decoded: MachineInstructionV1, address: ULong, bytes: ByteArray, exact: Boolean = true) {
     require(decoded.address == address && decoded.length in 1..15 && decoded.length <= bytes.size &&
         (!exact || decoded.length == bytes.size) && decoded.bytes.contentEquals(bytes.copyOf(decoded.length))) { "byte decoder receipt differs" }

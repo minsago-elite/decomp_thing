@@ -151,6 +151,32 @@ class ElfExternalNamespacePairV1Test {
         }
 
     @Test
+    fun `version provider and name string-table offsets are part of the logical pairing proof`(): Unit {
+        // vn_file, vna_name, vd_aux[0].vda_name and vd_aux[1].vda_name in the authored version tables.
+        val records = listOf(0x724 to "libc.so.6", 0x738 to "GLIBC_X", 0x774 to "LIB_TEST_1", 0x77c to "BASE_VERSION")
+        fun duplicates(fixture: ElfExternalNamespacePairFixtureV1) = listOf(fixture.richElf, fixture.strippedElf).map { elf ->
+            records.associate { (_, name) -> name to pairFixtureDuplicateString(elf, name) }
+        }
+        withElfExternalNamespacePairFixtureV1 { fixture ->
+            val offsets = duplicates(fixture)
+            // Identical relocation of every reference to the duplicate copies is the same logical layout.
+            listOf(fixture.richElf, fixture.strippedElf).forEachIndexed { twin, elf ->
+                records.forEach { (record, name) -> elf.word32(record, offsets[twin].getValue(name).toLong()) }
+            }
+            fixture.write()
+            fixture.withPair { pair -> assertTrue(pair.slotAtRva(0x800UL)!!.eligible) }
+        }
+        for ((record, name) in records) withElfExternalNamespacePairFixtureV1 { fixture ->
+            val offsets = duplicates(fixture)
+            // Both twins carry byte-identical string tables; only the stripped record selects the duplicate spelling.
+            fixture.strippedElf.word32(record, offsets[1].getValue(name).toLong())
+            fixture.write()
+            val error = assertFailsWith<IllegalArgumentException>(name) { fixture.withPair {} }
+            assertTrue(error.message!!.contains("logical dynamic metadata differs"), "$name: $error")
+        }
+    }
+
+    @Test
     fun `code proof is bounded byte correspondence and never invents ownership or hidden instruction boundaries`(): Unit =
         withElfExternalNamespacePairFixtureV1 { fixture ->
             fixture.strippedElf.bytes[0x206] = 1
@@ -338,6 +364,16 @@ private fun pairFixtureAddNeededOnly(elf: DynamicBindingElfFixtureV1): Int {
     elf.word64(elf.section(10) + 32, 288UL)
     elf.word64(0x98, 288UL); elf.word64(0xa0, 288UL)
     return 0x300 + size
+}
+/** Appends a second spelling of an existing dynamic string and returns its string-table offset. */
+private fun pairFixtureDuplicateString(elf: DynamicBindingElfFixtureV1, value: String): Int {
+    val size = pairFixtureRead32(elf.bytes, elf.section(2) + 32)
+    val encoded = value.toByteArray()
+    encoded.copyInto(elf.bytes, 0x300 + size)
+    elf.bytes[0x300 + size + encoded.size] = 0
+    val total = (size + encoded.size + 1).toULong()
+    elf.word64(elf.section(2) + 32, total); elf.tag(10UL, total)
+    return size
 }
 private fun pairFixtureReindexSymbols(elf: DynamicBindingElfFixtureV1) {
     val first = elf.bytes.copyOfRange(0x418, 0x430)

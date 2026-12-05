@@ -50,12 +50,13 @@ class GccBundledFullExportCaptureTest {
         Files.createDirectory(root.resolve("reports/native-calls-v1"),
             PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
         assertFails { GccBundledFullExportCapture.capture(run, reports, artifacts()) }
-        val native = GccBundledFullExportCapture.captureWithNativeCallSibling(run, reports, artifacts())
-        assertContentEquals(original.programModel, native.programModel)
-        assertContentEquals(original.sidecarManifest, native.sidecarManifest)
-        assertContentEquals(original.assessmentBytes, native.assessmentBytes)
+        GccBundledFullExportCapture.captureWithNativeCallSibling(run, reports, artifacts()).use { native ->
+            assertContentEquals(original.programModel, native.programModel)
+            assertContentEquals(original.sidecarManifest, native.sidecarManifest)
+            assertContentEquals(original.assessmentBytes, native.assessmentBytes)
+        }
         Files.writeString(root.resolve("reports/unexpected"), "x")
-        assertFails { GccBundledFullExportCapture.captureWithNativeCallSibling(run, reports, artifacts()) }
+        assertFails { GccBundledFullExportCapture.captureWithNativeCallSibling(run, reports, artifacts()).use { } }
     }
 
     @Test
