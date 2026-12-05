@@ -10,6 +10,16 @@ const percentile95 = (values) => {
   if (!Array.isArray(values) || !values.length || values.some(value => !Number.isFinite(value) || value < 0)) return NaN;
   return [...values].sort((a, b) => a - b)[Math.ceil(values.length * 0.95) - 1];
 };
+/** Include every recorded descriptor measurement, including boundary samples. */
+export function descriptorPeak({ baseline, samples, checkpoints, finalProcessFdCount, postLogoutQuiescent }) {
+  const counts = [baseline.fdCount, ...samples.map(sample => sample.fdCount),
+    ...checkpoints.map(checkpoint => checkpoint.fdCount)];
+  if (finalProcessFdCount !== undefined) counts.push(finalProcessFdCount);
+  if (postLogoutQuiescent !== undefined) counts.push(postLogoutQuiescent.fdCount);
+  if (counts.some(count => !Number.isSafeInteger(count) || count < 0)) fail('missing or invalid descriptor telemetry');
+  return Math.max(...counts);
+}
+
 export function evaluate(report, baseline = {}) {
   if (!report || report.telemetryTruncated || !Array.isArray(report.samples) || !report.samples.length) fail('missing or truncated telemetry');
   if (report.applicationJvmProfile !== 'default' || !Array.isArray(report.applicationJvmOptions) || report.applicationJvmOptions.length !== 0) {
@@ -116,7 +126,9 @@ export function evaluate(report, baseline = {}) {
     const prior = report.baseline.pids?.[s.pid] ?? baseline.pids?.[s.pid];
     if (prior !== undefined && prior !== s.startTime) fail('PID reused with changed start identity');
   }
-  if (report.fdPeak !== Math.max(report.baseline.fdCount, ...report.samples.map(sample => sample.fdCount))) fail('descriptor peak does not match samples');
+  if (!Number.isSafeInteger(report.finalProcessFdCount) || report.finalProcessFdCount < 0) fail('missing final descriptor telemetry');
+  const measuredPeak = descriptorPeak(report);
+  if (report.fdPeak !== measuredPeak) fail('descriptor peak does not match measurements');
   if (!Array.isArray(report.leaseRenewals) || report.leaseRenewals.length !== 4 || report.leaseRenewals.some(renewal =>
       !Number.isFinite(renewal.dwellMs) || renewal.dwellMs < 35_000 || renewal.streamOpensAfter <= renewal.streamOpensBefore)) fail('natural stream renewal evidence is incomplete');
   if (report.fdPeak > report.baseline.fdCount + LIMITS.fdPeak || report.fdQuiescent > LIMITS.fdQuiescent) fail('proposed #626 descriptor profile limit exceeded');

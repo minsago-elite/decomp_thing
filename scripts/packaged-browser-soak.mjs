@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { sampleProcessTree } from './soak626/resources.mjs';
 import { waitForSuccessfulStreamOpen } from './soak626/stream-renewal.mjs';
 import { routeFeedbackExpression } from './soak626/route-feedback.mjs';
-import { LIMITS } from './soak626/evaluate.mjs';
+import { LIMITS, descriptorPeak } from './soak626/evaluate.mjs';
 import { sampleRetention } from './soak626/listener-retention.mjs';
 import { createDashboardListingTracker } from './soak626/dashboard-listing.mjs';
 
@@ -117,8 +117,8 @@ async function publishProgress(path, value) {
 }
 
 /** Repeated same-document navigation and real authenticated history/activity reads. */
-export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, origin, applicationPid, delay,
-  durationMs = 20 * 60_000, onProgress = () => {}, onPartial = () => {} }) {
+export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, makeTarget, origin, applicationPid, delay,
+  sampleProcess = sampleProcessTree, durationMs = 20 * 60_000, onProgress = () => {}, onPartial = () => {} }) {
   assert.equal(fixture.jobs.length, 4);
   const slotMs = 10_000;
   const slots = Math.ceil(durationMs / slotMs);
@@ -144,7 +144,7 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, origin, 
   const retentionSamples = [];
   const openStreams = new Set();
   const pendingEventStreams = new Set();
-  const dashboardListingTracker = createDashboardListingTracker({ cdp, sessionId: tab.sessionId, origin });
+  const dashboardListingTracker = createDashboardListingTracker({ cdp, sessionId: tab.sessionId, origin, delay: ms => delay(ms) });
   let streamLimitResponses = 0;
   let successfulStreamOpens = 0;
   const leaseRenewals = [];
@@ -183,7 +183,7 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, origin, 
   const initialHeap = await cdp.call('Performance.getMetrics', {}, tab.sessionId);
   const initialBrowserHeapMiB = (initialHeap.metrics.find(metric => metric.name === 'JSHeapUsedSize')?.value ?? NaN) / (1024 * 1024);
   assert.ok(Number.isFinite(initialBrowserHeapMiB), 'Initial renderer heap measurement is missing');
-  const baselineProcess = await sampleProcessTree(applicationPid);
+  const baselineProcess = await sampleProcess(applicationPid);
   const baseline = { jvmTreeRssMiB: baselineProcess.jvmTreeRssBytes / (1024 * 1024), fdCount: baselineProcess.fdCount,
     pids: Object.fromEntries(baselineProcess.processIdentities.map(process => [process.pid, process.startTime])) };
   const samplingOrigin = performance.now();
@@ -197,22 +197,28 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, origin, 
     jobSwitches: Math.max(0, selectedJobs.length - 1), sameDocument: true, identityViolation, sourceReads,
     initialBrowserHeapMiB, finalBrowserHeapMiB: null, baseline, samples, checkpoints, leaseRenewals,
     retention: { version: 1, sampleEverySlots: 5, samples: retentionSamples, complete: false },
-    fdPeak: Math.max(...samples.map(sample => sample.fdCount), baseline.fdCount), fdQuiescent: null, drainSeconds,
+    fdPeak: descriptorPeak({ baseline, samples, checkpoints }), fdQuiescent: null, drainSeconds,
     coverage: { activityRows: activityRowsDelivered, fourJobs: delivered.size === 4, slots: selectedJobs.length,
       reconnects, reconnectDeliveries, visibilityTransitions, naturalLeaseRenewals: leaseRenewals.length,
       retentionGapRecovered, sourceReads, streamLimitResponses, successfulStreamOpens,
       listenerRetentionSamples: retentionSamples.length, retentionNavigations: retentionSamples.length,
       finalCleanup: openStreams.size === 0 } });
+  let activeScheduleMs = 0;
+  const samplerFailure = new AbortController();
+  const signal = samplerFailure.signal;
+  const rawCdp = cdp;
+  const rawDelay = delay;
+  const rawSampleProcess = sampleProcess;
   const sampleTask = (async () => {
     const observedIdentities = new Map(Object.entries(baseline.pids).map(([pid, start]) => [Number(pid), start]));
     while (sampling) {
-      const process = await sampleProcessTree(applicationPid);
+      const process = await rawSampleProcess(applicationPid);
       for (const identity of process.processIdentities) {
         const previous = observedIdentities.get(identity.pid);
         if (previous !== undefined && previous !== identity.startTime) throw new Error('PID reused with a different process start identity');
         observedIdentities.set(identity.pid, identity.startTime);
       }
-      const metrics = await cdp.call('Performance.getMetrics', {}, tab.sessionId);
+      const metrics = await rawCdp.call('Performance.getMetrics', {}, tab.sessionId);
       const heap = metrics.metrics.find(metric => metric.name === 'JSHeapUsedSize')?.value;
       if (!Number.isFinite(heap)) throw new Error('Renderer heap telemetry is missing');
       samples.push({ pid: process.rootPid, startTime: process.rootStartTime,
@@ -221,10 +227,32 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, origin, 
         eventLatencyMs: latestEventMs, routeLatencyMs: latestRouteMs, sampledAtMonotonicMs: performance.now() - samplingOrigin });
       if (samples.length > durationMs / 1000 + 360) throw new Error('Resource telemetry exceeded the bounded sample envelope');
       publishPartial();
-      await delay(1000);
+      await rawDelay(1000);
     }
-  })();
-  let activeScheduleMs = 0;
+  })().catch(error => {
+    // Register the rejection handler before starting any workload operation. The
+    // original failure is retained even if a concurrent workload await also fails.
+    sampling = false;
+    samplerFailure.abort(error);
+  });
+  // Stop at asynchronous operation boundaries; do not leave a detached workload
+  // running against the browser while the driver cleans up and publishes evidence.
+  const guard = operation => async (...args) => {
+    signal.throwIfAborted();
+    const result = await operation(...args);
+    signal.throwIfAborted();
+    return result;
+  };
+  const rawReady = ready;
+  evaluate = guard(evaluate);
+  ready = guard((target, expression, label, timeout) => rawReady(target, expression, label, timeout, signal));
+  cdp = { call: guard(rawCdp.call.bind(rawCdp)) };
+  delay = guard(ms => rawDelay(ms, signal));
+  makeTarget = guard(makeTarget);
+  sampleProcess = guard(rawSampleProcess);
+  onProgress = guard(onProgress);
+  const readProgress = guard(path => fs.readFile(path, 'utf8'));
+  const writeProgress = guard(publishProgress);
   const drainAtCheckpoint = async (label) => {
     await clickHref(tab, evaluate, '/nested/runtime');
     await ready(tab, `location.pathname === '/nested/runtime' && document.querySelector('#server-runtime-title')`, `Runtime checkpoint ${label}`);
@@ -337,7 +365,7 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, origin, 
     firstDataSamples.push(firstDataMs);
     const firstRows = await evaluate(tab, activityRows);
     assert.equal(firstRows[0], 'Sequence 0');
-    const nextSequence = JSON.parse(await fs.readFile(job.progressPath, 'utf8')).nextSequence;
+    const nextSequence = JSON.parse(await readProgress(job.progressPath)).nextSequence;
     const expectedTail = Array.from({ length: Math.min(200, Math.max(0, nextSequence - 200)) }, (_, i) => `Sequence ${i + 200}`);
     let continuedRows = [];
     // Every slot reads the bounded 200-row page. Continue to the tail on the initial and every
@@ -365,11 +393,11 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, origin, 
       const appended = { ...original, nextSequence: OBSERVATIONS + 1,
         events: [...original.events, { ...original.events.at(-1), sequence: OBSERVATIONS,
           time: new Date().toISOString(), text: 'Synthetic soak gap probe' }] };
-      await publishProgress(job.progressPath, appended);
+      await writeProgress(job.progressPath, appended);
       await ready(tab, `(${activityRows}).includes('Sequence ${OBSERVATIONS}')`, 'retention probe delivered');
       await evaluate(tab, `[...document.querySelectorAll('button')].find(button => button.textContent === 'Pause activity').click()`);
       await ready(tab, `document.body.innerText.includes('Activity paused.')`, 'pause before retention reset');
-      await publishProgress(job.progressPath, original);
+      await writeProgress(job.progressPath, original);
       await evaluate(tab, `[...document.querySelectorAll('button')].find(button => button.textContent === 'Resume activity').click()`);
       await ready(tab, `document.querySelector('[role="alert"]')?.textContent.includes('Retained history has a gap')`, 'retained Activity gap surfaced');
       await evaluate(tab, `[...document.querySelectorAll('button')].find(button => button.textContent === 'Read fresh activity history').click()`);
@@ -383,13 +411,13 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, origin, 
       await cdp.call('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }, tab.sessionId);
       await ready(tab, `document.body.innerText.includes('Following retained activity.')`, 'activity reconnect recovery', 15000);
       await ready(tab, `window.__soakSnapshotReads > ${snapshotsBefore}`, 'post-reconnect snapshot reconciliation', 15000);
-      const persisted = JSON.parse(await fs.readFile(job.progressPath, 'utf8'));
+      const persisted = JSON.parse(await readProgress(job.progressPath));
       const sequence = persisted.nextSequence;
       const occurredAt = new Date().toISOString();
       persisted.nextSequence = sequence + 1;
       persisted.events.push({ ...persisted.events.at(-1), sequence, time: occurredAt,
         text: `Synthetic reconnect delivery ${reconnects + 1}` });
-      await publishProgress(job.progressPath, persisted);
+      await writeProgress(job.progressPath, persisted);
       await ready(tab, `(${activityRows}).includes('Sequence ${sequence}')`, 'new observation after reconnect', 15000);
       // The shell schedules authenticated session revalidation shortly after the browser's
       // online event. Let that bounded refresh finish before the next private source read.
@@ -399,9 +427,8 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, origin, 
       reconnectDeliveries++;
     }
     if (slot % 12 === 11) {
-      const peer = await cdp.call('Target.createTarget', { url: 'about:blank' });
-      const attached = await cdp.call('Target.attachToTarget', { targetId: peer.targetId, flatten: true });
-      await cdp.call('Page.bringToFront', {}, attached.sessionId);
+      const peer = await makeTarget({ stage: 'peer' });
+      await cdp.call('Page.bringToFront', {}, peer.sessionId);
       await ready(tab, `document.visibilityState === 'hidden'`, 'background activity suspension');
       await cdp.call('Page.bringToFront', {}, tab.sessionId);
       await ready(tab, `document.visibilityState === 'visible'`, 'foreground activity reconciliation');
@@ -443,7 +470,7 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, origin, 
       await cdp.call('HeapProfiler.collectGarbage', {}, tab.sessionId);
       const checkpointHeap = await cdp.call('Performance.getMetrics', {}, tab.sessionId);
       const browserHeapMiB = (checkpointHeap.metrics.find(metric => metric.name === 'JSHeapUsedSize')?.value ?? NaN) / (1024 * 1024);
-      const checkpointProcess = await sampleProcessTree(applicationPid);
+      const checkpointProcess = await sampleProcess(applicationPid);
       checkpoints.push({ minute, browserHeapMiB, jvmTreeRssMiB: checkpointProcess.jvmTreeRssBytes / (1024 * 1024),
         fdCount: checkpointProcess.fdCount, processCount: checkpointProcess.processCount });
       await onProgress({ minute, slot: slot + 1, slots, elapsedMs: activeScheduleMs, wallElapsedMs: Date.now() - startedAt });
@@ -501,7 +528,7 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, origin, 
     const streamStart = successfulStreamOpens;
     // The stream response can arrive before either first-page or rendered-tail readiness settles.
     await evaluate(tab, `document.activeElement.click()`);
-    const finalNextSequence = JSON.parse(await fs.readFile(finalJob.progressPath, 'utf8')).nextSequence;
+    const finalNextSequence = JSON.parse(await readProgress(finalJob.progressPath)).nextSequence;
     const finalTailCount = Math.min(200, Math.max(0, finalNextSequence - 200));
     await ready(tab, `(${activityRows}).length === ${finalTailCount} && document.body.innerText.includes('Following retained activity.')`, 'final live Activity stream');
     const streamOpened = await waitForSuccessfulStreamOpen({ startCount: streamStart, getCount: () => successfulStreamOpens,
@@ -523,12 +550,18 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, origin, 
   } finally {
     sampling = false;
     await sampleTask;
+    if (signal.aborted) {
+      // Retain the latest partial telemetry even if the very first sample failed.
+      // A publication callback error must not replace the sampler's primary error.
+      try { publishPartial(); } catch { /* driver still retains its prior evidence */ }
+      signal.throwIfAborted();
+    }
   }
   assert.equal(selectedJobs.length, slots);
   assert.equal(new Set(selectedJobs).size, 4);
   assert.equal(tab.documentRequests.length, initialDocumentCount, 'In-app soak navigation must retain one browser document');
   assert.equal(tab.instrumentationTruncated, false, 'Bounded browser observation storage truncated during the soak');
-  const finalProcess = await sampleProcessTree(applicationPid);
+  const finalProcess = await sampleProcess(applicationPid);
   const finalMetrics = await cdp.call('Performance.getMetrics', {}, tab.sessionId);
   const finalBrowserHeapMiB = (finalMetrics.metrics.find(metric => metric.name === 'JSHeapUsedSize')?.value ?? NaN) / (1024 * 1024);
   assert.ok(Number.isFinite(finalBrowserHeapMiB), 'Final renderer heap measurement is missing');
@@ -538,7 +571,8 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, origin, 
     firstDataLatencyMs: Math.max(...firstDataSamples),
     jobSwitches: slots - 1, sameDocument: true, sourceReads,
     initialBrowserHeapMiB, finalBrowserHeapMiB, baseline, samples, checkpoints, leaseRenewals,
-    fdPeak: Math.max(...samples.map(s => s.fdCount), baseline.fdCount),
+    finalProcessFdCount: finalProcess.fdCount,
+    fdPeak: descriptorPeak({ baseline, samples, checkpoints, finalProcessFdCount: finalProcess.fdCount }),
     fdQuiescent: finalProcess.fdCount - baseline.fdCount, drainSeconds,
     retention: { version: 1, sampleEverySlots: 5, samples: retentionSamples, complete: true },
     coverage: { activityRows: activityRowsDelivered, fourJobs: delivered.size === 4, slots, reconnects, visibilityTransitions,

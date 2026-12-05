@@ -1,7 +1,8 @@
 # Actions compiler cache
 
-The ordinary Gradle jobs use the open-source basic provider for dependencies and
-wrapper validation. A separate workspace directory, `build/ci-compiler-cache`,
+The ordinary Gradle jobs use the pinned open-source `minsago-elite/gradle-cache-action`
+for Gradle dependency caching and a separately pinned `gradle/actions/wrapper-validation`
+step for wrapper authentication. A separate workspace directory, `build/ci-compiler-cache`,
 holds Gradle task outputs. `DECOMP_CI_COMPILER_CACHE=1` selects that directory only
 in these Actions jobs; other invocations keep their existing local cache path.
 
@@ -27,8 +28,47 @@ per-partition duplication. It refuses publication above one GiB; retained entrie
 also remain subject to GitHub's repository cache quota and eviction. Dependency
 caches are not copied into this directory or duplicated for each source revision.
 
-The existing basic provider's read-only policy is preserved. Manually selected
-LLVM observation/qualification jobs are unchanged and do not use this wrapper.
+Dependency cache writes are restricted to the repository default branch, with
+existing read-only callers remaining read-only. All consumers use
+`cache-family: decomp-gradle-dependencies-v1`, allowing a read-only workflow or PR
+job to fall back to a default-branch manifest from another workflow. Default-branch
+CI jobs such as `web-packaged` and the Kotlin partitions can publish these manifests.
+The first cross-workflow restore requires a manifest and its content units to be
+available in the repository cache. Matrix jobs pass `${{ toJSON(matrix) }}`; the
+composite defaults to `{}` for non-matrix jobs. Generated and metadata cache keys
+include the publishing job's scope. On family fallback, the action restores the
+units referenced by the publishing job's manifest.
+
+Manually selected LLVM observation jobs retain their explicit private Gradle homes
+and read-only policy. Offline Ghidra verification still prepares inputs online
+before copying dependency caches into its separate private replay home. No new
+cache ownership is introduced for deliberately cold jobs or private replay homes.
+The dependency action excludes `build/ci-compiler-cache`; its shared family never
+changes the single default-branch compiler publisher or the one-GiB limit.
+
+## Archival image Gradle resolution
+
+The `archival-ghidra` job builds its image with BuildKit, whose `/root/.gradle`
+cache mount starts empty on a hosted runner, so the image's single `installDist`
+invocation resolves every plugin and dependency from its repository. The job does
+not restore the runner dependency cache into the image build. GitHub can serve a
+pull request a cache entry saved from that pull request's own merge ref, and the
+copied resolution metadata has no integrity check independent of the cache. A
+restored entry could therefore change which dependencies or plugins resolve. Reusing
+it safely would need repository-wide Gradle dependency verification metadata, which
+the build does not have.
+
+`scripts/archival-gradle-install.sh` is the only place that sets the resolver retry
+properties for that invocation. On a transient repository failure, including HTTP
+429, Gradle sends up to 8 requests per resource. It sleeps the initial backoff, then
+double that, and so on. Each build draws the initial backoff uniformly from 3000 to
+5000 ms, so concurrent builds do not retry in lockstep. The sleeps total 127 times
+the initial backoff, so one throttled resource waits 381 to 635 seconds (6.4 to 10.6
+minutes) before the build fails. The earlier window was 30 seconds: 5 requests from
+a fixed 2000 ms. The 45-minute timeout bounds the whole invocation, and the image
+build capture keeps its 2700-second deadline inside the job's 60-minute timeout.
+`scripts/test-archival-gradle-resolution.py` checks the window, the jitter and the
+original resolver failure cases.
 
 ## Evidence
 
@@ -40,7 +80,8 @@ release, and no fixed CI or CPU improvement is claimed.
 
 Provider contracts:
 
-- [Pinned basic Gradle provider](https://github.com/gradle/actions/blob/3f5f9adaf7d9fecd50b5935e54106014257a94e6/docs/setup-gradle.md#basic-caching)
+- [Gradle dependency cache contract](https://github.com/minsago-elite/gradle-cache-action/blob/6dea8fd64949676aa3da5d1e107d8efaaca7e05a/README.md)
+- [Pinned wrapper validation](https://github.com/gradle/actions/blob/8da46b539cd8fe6ab27ca75128919a18d757604c/wrapper-validation/action.yml)
 - [Pinned restore-only action](https://github.com/actions/cache/blob/55cc8345863c7cc4c66a329aec7e433d2d1c52a9/restore/action.yml)
 - [Pinned save-only action](https://github.com/actions/cache/blob/55cc8345863c7cc4c66a329aec7e433d2d1c52a9/save/action.yml)
 - [Gradle build cache input validation](https://docs.gradle.org/current/userguide/build_cache.html)
