@@ -18,8 +18,15 @@ clears `GHIDRA_HOME`, `GHIDRA_INSTALL_DIR`, `CLASSPATH` and inherited JVM option
 variables from the worker's environment. The analysis thread count
 (`--analysis-threads 4`) and the worker's wall-clock bound
 (`--timeout-minutes 170`, inside the unchanged 180-minute job limit) are explicit
-arguments. The worker exits nonzero unless this run published a census, because
-Ghidra logs a failed script without throwing.
+arguments.
+
+Ghidra logs a failed script without throwing, and two captures may be given the
+same destination. The census script therefore writes only to a fresh path in a
+staging directory private to its invocation, beside the destination. The worker
+alone publishes that staged file, with an atomic hard link that never replaces an
+existing destination, and removes the staging directory. It exits 0 only when its
+own staged census was published, 73 when the destination already holds another
+publication (before or after analysis), and 1 for every other failure.
 
 Each variant now retains `function-census.json` beside `headless.log` (the
 worker's combined output) and `capture-identity.txt`, which records the source

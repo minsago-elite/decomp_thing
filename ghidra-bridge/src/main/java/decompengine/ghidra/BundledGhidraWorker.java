@@ -5,6 +5,7 @@ import ghidra.GhidraApplicationLayout;
 import ghidra.app.util.headless.HeadlessAnalyzer;
 import ghidra.framework.Application;
 import ghidra.framework.HeadlessGhidraApplicationConfiguration;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -16,6 +17,9 @@ public final class BundledGhidraWorker {
     private static final String ENTRY_CENSUS_OPERATION = "analyze-entry-census-v1";
     private static final String ENTRY_CENSUS_SELECTION_SCRIPT = "DisableAnalyzers.java";
     private static final String ENTRY_CENSUS_SCRIPT = "FunctionCensus.java";
+    private static final String ENTRY_CENSUS_STAGED_NAME = "function-census.json";
+    /** Distinct from every other failure: the requested census destination already holds another publication. */
+    static final int ENTRY_CENSUS_CONFLICT_EXIT_CODE = 73;
     private static boolean exportsCompleted;
     private static JvmMxBeanDiagnostics diagnostics;
 
@@ -54,6 +58,9 @@ public final class BundledGhidraWorker {
             }
             run(arguments);
             System.exit(0);
+        } catch (EntryCensusPublicationConflict conflict) {
+            conflict.printStackTrace(System.err);
+            System.exit(ENTRY_CENSUS_CONFLICT_EXIT_CODE);
         } catch (Exception failure) {
             failure.printStackTrace(System.err);
             System.exit(1);
@@ -153,8 +160,12 @@ public final class BundledGhidraWorker {
     /**
      * Diagnostic-only analyzer-variant census. The two script names are fixed; no exporter runs,
      * no program model is produced and the export guard's completion is neither used nor set.
-     * Ghidra logs script failures without throwing, so only a census published by this run
-     * (the path must be absent beforehand and the script never overwrites) is a success.
+     *
+     * Ghidra logs script failures without throwing, and concurrent captures may share a destination.
+     * The script therefore writes only to a fresh path in a staging directory private to this
+     * invocation, and this worker alone publishes that file with an atomic no-replace link. Only this
+     * run's own staged census can make it succeed; a destination that another publisher holds is a
+     * distinct conflict, never this run's result.
      */
     private static void runEntryCensus(String[] arguments) throws Exception {
         if (arguments.length < 7 || arguments.length > 8) {
@@ -169,26 +180,59 @@ public final class BundledGhidraWorker {
                 throw new IllegalArgumentException("Entry-census paths must be absolute and normalized");
             }
         }
+        if (output.getParent() == null) throw new IllegalArgumentException("Entry-census output has no parent directory");
         if (Files.exists(output, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IllegalArgumentException("Entry-census output already exists");
+            throw new EntryCensusPublicationConflict("Entry-census output already exists", null);
         }
         String[] selection = arguments.length == 8 ? new String[] {arguments[7]} : new String[0];
         if (selection.length == 1 && selection[0].isBlank()) {
             throw new IllegalArgumentException("Entry-census disabled analyzer selection is blank");
         }
-        String[] census = new String[1 + selection.length];
-        census[0] = output.toString();
-        System.arraycopy(selection, 0, census, 1, selection.length);
-        Files.createDirectories(project);
-        HeadlessAnalyzer analyzer = HeadlessAnalyzer.getInstance();
-        analyzer.getOptions().setScriptDirectories(List.of(scripts.toString()));
-        analyzer.getOptions().setPreScriptsWithArgs(List.of(new Pair<>(ENTRY_CENSUS_SELECTION_SCRIPT, selection)));
-        analyzer.getOptions().setPostScriptsWithArgs(List.of(new Pair<>(ENTRY_CENSUS_SCRIPT, census)));
-        analyzer.processLocal(project.toString(), arguments[3], "/", List.of(binary.toFile()));
-        if (analyzer.checkAnalysisTimedOut()) throw new IllegalStateException("Ghidra analysis timed out");
-        if (!Files.isRegularFile(output, LinkOption.NOFOLLOW_LINKS) || Files.size(output) == 0) {
-            throw new IllegalStateException("Bundled Ghidra import, analyzer selection or entry census failed; no census was published");
+        // Beside the destination, so the publication link stays within one filesystem.
+        Path staging = Files.createTempDirectory(output.getParent(), ".entry-census-staging-");
+        try {
+            Path staged = staging.resolve(ENTRY_CENSUS_STAGED_NAME);
+            String[] census = new String[1 + selection.length];
+            census[0] = staged.toString();
+            System.arraycopy(selection, 0, census, 1, selection.length);
+            Files.createDirectories(project);
+            HeadlessAnalyzer analyzer = HeadlessAnalyzer.getInstance();
+            analyzer.getOptions().setScriptDirectories(List.of(scripts.toString()));
+            analyzer.getOptions().setPreScriptsWithArgs(List.of(new Pair<>(ENTRY_CENSUS_SELECTION_SCRIPT, selection)));
+            analyzer.getOptions().setPostScriptsWithArgs(List.of(new Pair<>(ENTRY_CENSUS_SCRIPT, census)));
+            analyzer.processLocal(project.toString(), arguments[3], "/", List.of(binary.toFile()));
+            if (analyzer.checkAnalysisTimedOut()) throw new IllegalStateException("Ghidra analysis timed out");
+            if (!Files.isRegularFile(staged, LinkOption.NOFOLLOW_LINKS) || Files.size(staged) == 0) {
+                throw new IllegalStateException("Bundled Ghidra import, analyzer selection or entry census failed; no census was staged");
+            }
+            try {
+                Files.createLink(output, staged);
+            } catch (FileAlreadyExistsException conflict) {
+                throw new EntryCensusPublicationConflict(
+                    "Entry-census output was published by another capture; this run's census was not published", conflict);
+            }
+        } finally {
+            deleteEntryCensusStaging(staging);
         }
+    }
+
+    /** Removes only this invocation's staging directory; a published destination link is unaffected. */
+    private static void deleteEntryCensusStaging(Path staging) {
+        try (var entries = Files.list(staging)) {
+            for (Path entry : (Iterable<Path>) entries::iterator) Files.deleteIfExists(entry);
+        } catch (java.io.IOException | RuntimeException retained) {
+            // Cleanup cannot change the capture's outcome; a leftover is never read as a census.
+        }
+        try {
+            Files.deleteIfExists(staging);
+        } catch (java.io.IOException | RuntimeException retained) {
+            // As above.
+        }
+    }
+
+    private static final class EntryCensusPublicationConflict extends Exception {
+        private static final long serialVersionUID = 1L;
+        EntryCensusPublicationConflict(String message, Throwable cause) { super(message, cause); }
     }
 
     private static void validateNativeCallInvocation(String[] arguments) {

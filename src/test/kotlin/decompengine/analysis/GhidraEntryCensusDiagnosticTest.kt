@@ -90,6 +90,10 @@ class GhidraEntryCensusDiagnosticTest {
         assertEquals(0, GhidraEntryCensusDiagnostic.run(request) { received = it; listOf("/bin/sh", "-c", "exit 0") })
         assertEquals(request.invocation, received)
         assertEquals(7, GhidraEntryCensusDiagnostic.run(request) { listOf("/bin/sh", "-c", "exit 7") })
+        // The worker's distinct publication-conflict outcome reaches the caller unchanged.
+        assertEquals(73, GhidraEntryCensusDiagnostic.PUBLICATION_CONFLICT_EXIT_CODE)
+        assertEquals(GhidraEntryCensusDiagnostic.PUBLICATION_CONFLICT_EXIT_CODE,
+            GhidraEntryCensusDiagnostic.run(request) { listOf("/bin/sh", "-c", "exit 73") })
         // The launcher never forwards an external installation selector or inherited JVM options to the worker.
         val environment = root.resolve("environment.txt")
         val parent = System.getenv() + mapOf(

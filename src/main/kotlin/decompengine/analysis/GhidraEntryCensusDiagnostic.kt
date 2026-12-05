@@ -19,6 +19,8 @@ internal object GhidraEntryCensusDiagnostic {
     const val USAGE = "usage: llm_bin_patch $COMMAND --input <elf> --scripts <directory> --project <directory> " +
         "--output <fresh-census.json> --timeout-minutes <1..180> --analysis-threads <1..64> [--disable <analyzer>[,<analyzer>...]]"
     const val TIMEOUT_EXIT_CODE = 124
+    /** The worker's distinct outcome when the destination holds another capture's publication. */
+    const val PUBLICATION_CONFLICT_EXIT_CODE = 73
     private const val MAXIMUM_TIMEOUT_MINUTES = 180L
     private val OPTIONS = setOf(
         "--input", "--scripts", "--project", "--output", "--timeout-minutes", "--analysis-threads", "--disable",
@@ -66,7 +68,11 @@ internal object GhidraEntryCensusDiagnostic {
         )
     }
 
-    /** Returns the worker's exit code, or [TIMEOUT_EXIT_CODE] after stopping a worker that outlived its bound. */
+    /**
+     * Returns the worker's exit code, or [TIMEOUT_EXIT_CODE] after stopping a worker that outlived its bound.
+     * [parse]'s destination check is advisory: the worker alone publishes, atomically and without replacement,
+     * and reports [PUBLICATION_CONFLICT_EXIT_CODE] when another capture holds the destination.
+     */
     fun run(
         request: GhidraEntryCensusRequest,
         parentEnvironment: Map<String, String> = System.getenv(),

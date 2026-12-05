@@ -238,6 +238,195 @@ class BundledGhidraTest {
     }
 
     @Test
+    fun `concurrent entry censuses sharing a destination have exactly one publisher and a distinct loser`() {
+        val root = Path.of("build/bundled-entry-census-tests").toAbsolutePath().createDirectories()
+        val work = Files.createTempDirectory(root, "census-")
+        try {
+            fun source(name: String, text: String): Path = work.resolve("stubs").resolve(name).also {
+                it.parent.createDirectories()
+                it.writeText(text.trimIndent())
+            }
+            val stubs = listOf(
+                source("generic/stl/Pair.java", """
+                    package generic.stl;
+                    public class Pair<A, B> {
+                        public final A first; public final B second;
+                        public Pair(A first, B second) { this.first = first; this.second = second; }
+                    }
+                """),
+                source("ghidra/GhidraApplicationLayout.java", """
+                    package ghidra;
+                    public class GhidraApplicationLayout { public GhidraApplicationLayout(java.io.File bundle) {} }
+                """),
+                source("ghidra/framework/HeadlessGhidraApplicationConfiguration.java", """
+                    package ghidra.framework;
+                    public class HeadlessGhidraApplicationConfiguration {}
+                """),
+                source("ghidra/framework/Application.java", """
+                    package ghidra.framework;
+                    public class Application {
+                        public static void initializeApplication(Object layout, Object configuration) {}
+                        public static String getApplicationVersion() { return "stub"; }
+                    }
+                """),
+                source("ghidra/program/util/DefaultLanguageService.java", """
+                    package ghidra.program.util;
+                    public class DefaultLanguageService {
+                        public static DefaultLanguageService getLanguageService() { return new DefaultLanguageService(); }
+                        public java.util.List<Object> getLanguageDescriptions(boolean deprecated) { return java.util.List.of(1); }
+                    }
+                """),
+                // Stands in for Ghidra plus the census script: it publishes as the script does (a complete
+                // staged file and a no-replace link) and, like Ghidra, logs a script failure and returns normally.
+                source("ghidra/app/util/headless/HeadlessAnalyzer.java", """
+                    package ghidra.app.util.headless;
+                    import generic.stl.Pair;
+                    import java.nio.file.Files;
+                    import java.nio.file.LinkOption;
+                    import java.nio.file.Path;
+                    import java.util.List;
+                    public class HeadlessAnalyzer {
+                        public static class Options {
+                            List<String> directories; List<Pair<String, String[]>> pre, post;
+                            public void enableOverwriteOnConflict(boolean value) {}
+                            public void setScriptDirectories(List<String> value) { directories = value; }
+                            public void setPreScriptsWithArgs(List<Pair<String, String[]>> value) { pre = value; }
+                            public void setPostScriptsWithArgs(List<Pair<String, String[]>> value) { post = value; }
+                        }
+                        private static final HeadlessAnalyzer INSTANCE = new HeadlessAnalyzer();
+                        private final Options options = new Options();
+                        public static HeadlessAnalyzer getInstance() { return INSTANCE; }
+                        public Options getOptions() { return options; }
+                        public boolean checkAnalysisTimedOut() { return false; }
+                        public void processLocal(String location, String name, String folder, List<java.io.File> files) throws Exception {
+                            if (!options.pre.get(0).first.equals("DisableAnalyzers.java") || options.pre.size() != 1 ||
+                                !options.post.get(0).first.equals("FunctionCensus.java") || options.post.size() != 1) {
+                                throw new IllegalStateException("unexpected census scripts");
+                            }
+                            // Every capture has passed its destination check before any may publish.
+                            Path gate = Path.of(System.getProperty("census.stub.gate"));
+                            Files.createFile(gate.resolve("ready-" + name));
+                            long deadline = System.nanoTime() + 60_000_000_000L;
+                            while (!Files.exists(gate.resolve("go"))) {
+                                if (System.nanoTime() > deadline) throw new IllegalStateException("gate timed out");
+                                Thread.sleep(5);
+                            }
+                            try {
+                                if (System.getProperty("census.stub.mode", "publish").equals("fail")) {
+                                    throw new IllegalArgumentException("disabled analyzer was not verified");
+                                }
+                                Path output = Path.of(options.post.get(0).second[0]);
+                                if (Files.exists(output, LinkOption.NOFOLLOW_LINKS)) {
+                                    throw new IllegalArgumentException("census output already exists");
+                                }
+                                Path staged = Files.createTempFile(output.getParent(), ".function-census-", ".json");
+                                try {
+                                    Files.writeString(staged, "census of " + name + "\n");
+                                    Files.createLink(output, staged);
+                                } finally {
+                                    Files.deleteIfExists(staged);
+                                }
+                            } catch (Exception scriptFailure) {
+                                System.err.println("ERROR REPORT SCRIPT ERROR: " + scriptFailure);
+                            }
+                        }
+                    }
+                """),
+            )
+            val classes = work.resolve("classes").createDirectories()
+            val worker = Path.of("ghidra-bridge/src/main/java/decompengine/ghidra/BundledGhidraWorker.java").toAbsolutePath()
+            val compilerOutput = java.io.ByteArrayOutputStream()
+            val compiler = checkNotNull(javax.tools.ToolProvider.getSystemJavaCompiler())
+            assertEquals(0, compiler.run(null, compilerOutput, compilerOutput, "-proc:none", "-encoding", "UTF-8",
+                "-d", classes.toString(), worker.toString(), *stubs.map(Path::toString).toTypedArray()),
+                compilerOutput.toString(Charsets.UTF_8))
+            val temporary = work.resolve("tmp").createDirectories()
+            val input = work.resolve("input.elf").also { it.writeText("fixture") }
+            val scripts = work.resolve("scripts").createDirectories()
+
+            class Capture(val name: String, val process: Process, val log: Path)
+            fun start(case: Path, name: String, output: Path, mode: String = "publish"): Capture {
+                val log = case.resolve("$name.log")
+                val command = listOf(
+                    Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-Xmx64m", "-XX:-UsePerfData",
+                    "-Duser.home=$temporary", "-Djava.io.tmpdir=$temporary", "-Dcensus.stub.gate=$case", "-Dcensus.stub.mode=$mode",
+                    "-cp", classes.toString(), BundledGhidra.WORKER_CLASS, work.resolve("bundle").toString(),
+                    GhidraEntryCensusInvocation.OPERATION, case.resolve("project-$name").toString(), name,
+                    input.toString(), scripts.toString(), output.toString(),
+                )
+                val process = ProcessBuilder(command).directory(case.toFile()).apply {
+                    for (variable in listOf("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH")) environment().remove(variable)
+                    environment()["TMPDIR"] = temporary.toString()
+                    redirectErrorStream(true)
+                    redirectOutput(log.toFile())
+                }.start()
+                return Capture(name, process, log)
+            }
+            fun finish(case: Path, captures: List<Capture>): Map<String, Int> {
+                try {
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(90)
+                    while (captures.any { !Files.exists(case.resolve("ready-${it.name}")) && it.process.isAlive }) {
+                        assertTrue(System.nanoTime() < deadline, "captures did not reach analysis")
+                        Thread.sleep(10)
+                    }
+                    Files.createFile(case.resolve("go"))
+                    captures.forEach { assertTrue(it.process.waitFor(90, TimeUnit.SECONDS), "${it.name} capture timed out") }
+                    return captures.associate { it.name to it.process.exitValue() }
+                } finally {
+                    captures.forEach { if (it.process.isAlive) it.process.destroyForcibly() }
+                }
+            }
+            fun leftovers(directory: Path): List<String> = Files.list(directory).use { paths ->
+                paths.map { it.fileName.toString() }.filter { it.startsWith(".") }.sorted().toList()
+            }
+
+            repeat(3) { round ->
+                val case = work.resolve("race-$round").createDirectories()
+                val published = case.resolve("published").createDirectories()
+                val output = published.resolve("function-census.json")
+                val captures = listOf("a", "b").map { start(case, "capture-$it", output) }
+                val exits = finish(case, captures)
+                val diagnostics = captures.joinToString("\n") { "${it.name}: ${it.log.readText()}" }
+                // Exactly one publisher; the other fails with the distinct conflict code, not a generic failure.
+                assertEquals(listOf(0, 73), exits.values.sorted(), diagnostics)
+                val winner = exits.entries.single { it.value == 0 }.key
+                val loser = captures.single { it.name != winner }
+                assertEquals("census of $winner\n", output.readText(), diagnostics)
+                assertTrue(loser.log.readText().contains("published by another capture; this run's census was not published"), diagnostics)
+                assertFalse(captures.single { it.name == winner }.log.readText().contains("another capture"), diagnostics)
+                assertEquals(listOf("function-census.json"), Files.list(published).use { paths ->
+                    paths.map { it.fileName.toString() }.sorted().toList()
+                }, "no staged census or staging directory may remain beside the published one")
+            }
+
+            // A destination that already exists is the same distinct conflict, and is never replaced.
+            val existing = work.resolve("existing").createDirectories()
+            val retained = existing.resolve("function-census.json").also { it.writeText("earlier capture\n") }
+            val refused = start(existing, "capture-late", retained)
+            assertTrue(refused.process.waitFor(90, TimeUnit.SECONDS))
+            assertEquals(73, refused.process.exitValue(), refused.log.readText())
+            assertEquals("earlier capture\n", retained.readText())
+            assertEquals(emptyList(), leftovers(existing))
+
+            // A failed script that publishes nothing is an ordinary failure, even after another capture succeeded.
+            val failing = work.resolve("failing").createDirectories()
+            val failedOutput = failing.resolve("published").createDirectories().resolve("function-census.json")
+            assertEquals(mapOf("capture-failed" to 1), finish(failing, listOf(start(failing, "capture-failed", failedOutput, "fail"))))
+            assertFalse(Files.exists(failedOutput, LinkOption.NOFOLLOW_LINKS))
+            assertEquals(emptyList(), leftovers(failedOutput.parent))
+            val lateFailure = work.resolve("late-failure").createDirectories()
+            val sharedOutput = lateFailure.resolve("published").createDirectories().resolve("function-census.json")
+            val pair = listOf(start(lateFailure, "capture-good", sharedOutput), start(lateFailure, "capture-bad", sharedOutput, "fail"))
+            val outcome = finish(lateFailure, pair)
+            // The failing capture must not read the other capture's census as its own success.
+            assertEquals(mapOf("capture-good" to 0, "capture-bad" to 1), outcome, pair.joinToString("\n") { it.log.readText() })
+            assertEquals("census of capture-good\n", sharedOutput.readText())
+        } finally {
+            Files.walk(work).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach(Files::delete) }
+        }
+    }
+
+    @Test
     fun `shared worker command rejects empty duplicate and ambiguous classpaths`() {
         val java = Path.of("/runtime/bin/java")
         val release = Path.of("/application/ghidra")
