@@ -32,6 +32,13 @@ _FIELDS = {
 }
 _HEX = re.compile(r"0x(?:0|[1-9a-f][0-9a-f]{0,15})\Z")
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
+# Ghidra identifiers: `processor:endian:size:variant` (e.g. x86:LE:64:default; a variant may
+# contain single interior spaces, as in "Real Mode") and a compiler specification id (gcc).
+_TOKEN = r"[A-Za-z0-9][A-Za-z0-9_.+-]*"
+_PROVENANCE = {
+    "languageId": re.compile(rf"{_TOKEN}:(?:LE|BE):[1-9][0-9]{{0,2}}:{_TOKEN}(?: {_TOKEN})*\Z"),
+    "compilerSpecId": re.compile(rf"{_TOKEN}\Z"),
+}
 
 
 def _address(value: Any) -> int:
@@ -92,9 +99,9 @@ def load_census(path: Path, *, variant: str, artifact: Any) -> tuple[dict, dict,
         raise ScoringError("census is not diagnostic entry evidence")
     if census["inputSha256"] != artifact.input_sha256 or _address(census["imageBase"]) != artifact.elf_image_base:
         raise ScoringError("census input or image base differs from the manifest")
-    for field in ("languageId", "compilerSpecId"):
+    for field, pattern in _PROVENANCE.items():
         value = census[field]
-        if not isinstance(value, str) or not 1 <= len(value) <= 256 or any(ord(c) < 32 for c in value):
+        if not isinstance(value, str) or not 1 <= len(value) <= 256 or not pattern.fullmatch(value):
             raise ScoringError(f"invalid census {field}")
     if census["disabledAnalyzers"] != list(VARIANTS[variant]):
         raise ScoringError("census does not prove the requested variant's exact disabled options")

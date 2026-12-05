@@ -94,12 +94,42 @@ class AnalysisVariantComparisonTest(unittest.TestCase):
                     self.compare()
 
     def test_wrong_language_and_compiler_refused(self):
-        for field in ("languageId", "compilerSpecId"):
+        for field, different in (("languageId", "x86:LE:32:default"), ("compilerSpecId", "default")):
             with self.subTest(field=field):
                 self.variant = self.write_census("no-switch", [self.start])
-                self.mutate(field, "different")
+                self.mutate(field, different)
                 with self.assertRaisesRegex(ScoringError, "language/compiler"):
                     self.compare()
+
+    def test_matching_malformed_language_or_compiler_provenance_refused(self):
+        # Equal values on both sides pass the cross-variant check, so each census must validate its own.
+        malformed = {
+            "languageId": (" ", "", "x86", "x86:LE:64", "x86:LE:64:default ", " x86:LE:64:default",
+                           "x86:XX:64:default", "x86:LE:0:default", "x86:LE:64:", "x86:LE:64:Real  Mode",
+                           "x86:LE:64:default:extra", "x86:LE:64:de\u00e9fault", "x86:LE:64:" + "a" * 256, 1, None),
+            "compilerSpecId": (" ", "", "gcc ", " gcc", "g cc", "gcc:default", "gc\u00e7", "g" * 257, 1, None),
+        }
+        for field, values in malformed.items():
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    for name in ("baseline", "no-switch"):
+                        path = self.write_census(name, [self.start])
+                        document = json.loads(path.read_bytes())
+                        document[field] = value
+                        path.write_text(json.dumps(document))
+                    with self.assertRaisesRegex(ScoringError, f"invalid census {field}"):
+                        self.compare()
+
+    def test_matching_wellformed_ghidra_identifiers_accepted(self):
+        for field, value in (("languageId", "x86:LE:16:Real Mode"), ("languageId", "PowerPC:BE:64:A2-32addr"),
+                             ("compilerSpecId", "default")):
+            with self.subTest(field=field, value=value):
+                for name in ("baseline", "no-switch"):
+                    path = self.write_census(name, [self.start])
+                    document = json.loads(path.read_bytes())
+                    document[field] = value
+                    path.write_text(json.dumps(document))
+                self.assertEqual("gcc-analyzer-entry-comparison-v1", self.compare()["kind"])
 
     def test_noncanonical_duplicate_unsorted_and_overflow_entries_refused(self):
         for entries in (["0x00"], [self.start, self.start], [self.start + 1, self.start], [1 << 64]):
