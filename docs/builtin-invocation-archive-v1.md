@@ -33,7 +33,10 @@ pairing, terminal metadata, changes, audit schemas and usage. For a successful c
 also rebuilds request/retry counts, usage totals, proposed/authorized tool calls, result correlation,
 unique executed IDs and completion validation. Only the finite object/string/integer/enum/length/range
 schema vocabulary used by current built-in tools is interpreted; archive-authored references, regexes
-and other executable or unsupported schema extensions are rejected.
+and other executable or unsupported schema extensions are rejected. Archive schema 2 additionally
+reconciles reported and estimated input/output subtotals from MODEL_RESPONSE and MODEL_FAILURE
+records against every checkpoint and the terminal receipt, including failed invocations. Schema 1
+artifacts remain verifiable with their original aggregate-only accounting; no subtotals are inferred.
 
 The verifier performs no filesystem access or tool execution. The resulting immutable artifact can
 be verified after its runtime journal is removed. Edits, missing/reordered/duplicate records, altered

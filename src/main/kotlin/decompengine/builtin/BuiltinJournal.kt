@@ -54,7 +54,7 @@ data class BuiltinJournalCommitment(val records: Int, val bytes: Long, val headS
 data class BuiltinJournalEvidence(val commitment: BuiltinJournalCommitment, val complete: Boolean, val indeterminate: Boolean)
 
 internal enum class BuiltinJournalKind {
-    START, STATE, CHECKPOINT, RESUME, MODEL_REQUEST, MODEL_RETRY, MODEL_RESPONSE, POLICY,
+    START, STATE, CHECKPOINT, RESUME, MODEL_REQUEST, MODEL_RETRY, MODEL_RESPONSE, MODEL_FAILURE, POLICY,
     TOOL_REQUEST, TOOL_RESULT, VALIDATION_REQUEST, VALIDATION_RESULT, TERMINAL,
 }
 
@@ -353,7 +353,7 @@ internal class BuiltinJournal private constructor(
                     check(pending == null); kind
                 }
                 BuiltinJournalKind.MODEL_RESPONSE -> { check(pending == BuiltinJournalKind.MODEL_REQUEST); null }
-                BuiltinJournalKind.MODEL_RETRY -> { check(pending == BuiltinJournalKind.MODEL_REQUEST); pending }
+                BuiltinJournalKind.MODEL_RETRY, BuiltinJournalKind.MODEL_FAILURE -> { check(pending == BuiltinJournalKind.MODEL_REQUEST); pending }
                 BuiltinJournalKind.TOOL_RESULT -> { check(pending == BuiltinJournalKind.TOOL_REQUEST); null }
                 BuiltinJournalKind.VALIDATION_RESULT -> { check(pending == BuiltinJournalKind.VALIDATION_REQUEST); null }
                 BuiltinJournalKind.CHECKPOINT -> { check(pending == null); null }

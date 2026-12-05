@@ -87,9 +87,7 @@ class BuiltinLoopEvidence(
     records: List<BuiltinTraceRecord>,
     val modelCalls: Int,
     val toolCalls: Int,
-    val inputTokens: Long,
-    val outputTokens: Long,
-    val estimatedUsage: Boolean,
+    val reconciledUsage: ModelUsage,
     val cleanupComplete: Boolean,
     contextEntries: List<BuiltinContextEntry> = emptyList(),
     val journal: BuiltinJournalEvidence? = null,
@@ -98,6 +96,9 @@ class BuiltinLoopEvidence(
 ) : AgentExecutionProviderEvidence {
     override val providerId = "builtin"
     override val schemaVersion = 1
+    val inputTokens get() = reconciledUsage.inputTokens
+    val outputTokens get() = reconciledUsage.outputTokens
+    val estimatedUsage get() = reconciledUsage.estimated
     val records: List<BuiltinTraceRecord> = Collections.unmodifiableList(ArrayList(records))
     val contextEntries: List<BuiltinContextEntry> = Collections.unmodifiableList(ArrayList(contextEntries))
     val candidateChanges: List<AgentFileChange> = Collections.unmodifiableList(ArrayList(candidateChanges))
@@ -138,9 +139,9 @@ class BuiltinAgentHarness(
         val messages = mutableListOf<ModelMessage>()
         var modelCalls = 0
         var toolCalls = 0
-        var inputTokens = 0L
-        var outputTokens = 0L
-        var estimated = false
+        var reconciledUsage = ModelUsage.ZERO
+        val inputTokens get() = reconciledUsage.inputTokens
+        val outputTokens get() = reconciledUsage.outputTokens
         var outputBytes = 0L
         var eventSequence = 0L
         var priorWallClockNanos = 0L
@@ -244,7 +245,7 @@ class BuiltinAgentHarness(
             } catch (_: Exception) { stop = BuiltinStop.TOOL_FAILED; failureKind = AgentFailureKind.INTERNAL }
             try { journal?.close() } catch (_: Exception) { stop = BuiltinStop.TOOL_FAILED; failureKind = AgentFailureKind.INTERNAL }
             records += BuiltinTraceRecord(records.size, BuiltinLoopState.TERMINATED)
-            val evidence = BuiltinLoopEvidence(stop, records, modelCalls, toolCalls, inputTokens, outputTokens, estimated, cleanup, contextEntries,
+            val evidence = BuiltinLoopEvidence(stop, records, modelCalls, toolCalls, reconciledUsage, cleanup, contextEntries,
                 journal?.evidence, checkpoint.takeIf { stop == BuiltinStop.SUSPENDED }, changes)
             val ordinary = when (stop) {
                 BuiltinStop.COMPLETED, BuiltinStop.VALIDATION_REQUIRED -> AgentStopReason.COMPLETED
@@ -383,42 +384,51 @@ class BuiltinAgentHarness(
                         put("maxRetryDelayNanos", providerLimits.maxRetryDelay.toNanos())
                     })
                 })
-                val response = provider.generate(ModelRequest(messages, definitions, providerLimits, control.cancellation, secrets)) { event ->
-                    control.checkpoint()
-                    when (event) {
-                        is ModelEvent.TextDelta -> {
-                            if (event.text.length.toLong() > streamBudget - streamedBytes)
-                                throw BuiltinAbort(BuiltinStop.EXHAUSTED)
-                            streamedBytes += event.text.toByteArray().size
-                            if (streamedBytes > streamBudget) throw BuiltinAbort(BuiltinStop.EXHAUSTED)
-                            streamed.append(event.text); redactor.append(event.text)
+                var observedUsage: ModelUsage? = null
+                val response = try {
+                    provider.generate(ModelRequest(messages, definitions, providerLimits, control.cancellation, secrets)) { event ->
+                        // Accounting can arrive while unwinding a consumer cancellation; capture before checking control.
+                        if (event is ModelEvent.Usage) observedUsage = event.usage
+                        control.checkpoint()
+                        when (event) {
+                            is ModelEvent.TextDelta -> {
+                                if (event.text.length.toLong() > streamBudget - streamedBytes)
+                                    throw BuiltinAbort(BuiltinStop.EXHAUSTED)
+                                streamedBytes += event.text.toByteArray().size
+                                if (streamedBytes > streamBudget) throw BuiltinAbort(BuiltinStop.EXHAUSTED)
+                                streamed.append(event.text); redactor.append(event.text)
+                            }
+                            is ModelEvent.Retrying -> {
+                                journal?.append(BuiltinJournalKind.MODEL_RETRY, buildJsonObject {
+                                    put("attempt", event.attempt); put("kind", event.kind.name); put("delayNanos", event.delay.toNanos())
+                                })
+                                if (modelCalls >= request.limits.maxTurns) throw BuiltinAbort(BuiltinStop.EXHAUSTED)
+                                modelCalls++
+                            }
+                            else -> Unit // Streamed tool/finish proposals cannot cause side effects or acceptance.
                         }
-                        is ModelEvent.Retrying -> {
-                            journal?.append(BuiltinJournalKind.MODEL_RETRY, buildJsonObject {
-                                put("attempt", event.attempt); put("kind", event.kind.name); put("delayNanos", event.delay.toNanos())
-                            })
-                            if (modelCalls >= request.limits.maxTurns) throw BuiltinAbort(BuiltinStop.EXHAUSTED)
-                            modelCalls++
-                        }
-                        else -> Unit // Streamed tool/finish proposals cannot cause side effects or acceptance.
                     }
+                } catch (failure: Exception) {
+                    ((failure as? ModelProviderException)?.usage ?: observedUsage)?.let { charged ->
+                        chargeUsage(charged)
+                        // Preserve indeterminate operation semantics: accounting is not a completed response.
+                        journal?.append(BuiltinJournalKind.MODEL_FAILURE, buildJsonObject {
+                            put("usage", buildJsonObject { putModelUsage(charged) })
+                        })
+                    }
+                    throw failure
                 }
+                chargeUsage(response.usage)
                 journal?.append(BuiltinJournalKind.MODEL_RESPONSE, buildJsonObject {
                     put("text", content(response.text)); put("calls", JsonArray(response.toolCalls.map(::journalCall)))
                     put("finishReason", response.finishReason.name); put("attempts", response.attempts)
-                    put("usage", buildJsonObject {
-                        put("inputTokens", response.usage.inputTokens); put("outputTokens", response.usage.outputTokens)
-                        put("estimated", response.usage.estimated)
-                    })
+                    put("usage", buildJsonObject { putModelUsage(response.usage) })
                 })
                 control.checkpoint()
                 if (response.attempts != modelCalls - beforeCallCount) throw BuiltinAbort(BuiltinStop.INVALID_ACTION)
                 if (streamed.isEmpty() && response.text.isNotEmpty()) redactor.append(response.text)
                 else if (streamed.toString() != response.text) throw BuiltinAbort(BuiltinStop.INVALID_ACTION)
                 redactor.finish()
-                inputTokens = checkedUsage(inputTokens, response.usage.inputTokens)
-                outputTokens = checkedUsage(outputTokens, response.usage.outputTokens)
-                estimated = estimated || response.usage.estimated
                 if (response.usage.inputTokens > inputRemaining || response.usage.outputTokens > outputRemaining)
                     throw BuiltinAbort(BuiltinStop.EXHAUSTED)
                 messages += ModelMessage(ModelRole.ASSISTANT, response.text, response.toolCalls)
@@ -569,10 +579,8 @@ class BuiltinAgentHarness(
             val usage = value.getValue("usage").jsonObject
             modelCalls = usage.getValue("modelCalls").jsonPrimitive.int
             toolCalls = usage.getValue("toolCalls").jsonPrimitive.int
-            inputTokens = usage.getValue("inputTokens").jsonPrimitive.long
-            outputTokens = usage.getValue("outputTokens").jsonPrimitive.long
+            reconciledUsage = readModelUsage(usage)
             outputBytes = usage.getValue("outputBytes").jsonPrimitive.long
-            estimated = usage.getValue("estimated").jsonPrimitive.boolean
             check(modelCalls in 0..request.limits.maxTurns && toolCalls in 0..request.limits.maxToolCalls)
             check(inputTokens in 0..minOf(limits.maxInputTokens, request.limits.maxInputTokens ?: Long.MAX_VALUE))
             check(outputTokens in 0..minOf(limits.maxOutputTokens, request.limits.maxOutputTokens ?: Long.MAX_VALUE))
@@ -678,9 +686,14 @@ class BuiltinAgentHarness(
             put("bytes", entry.bytes); put("description", content(entry.description, redact)); put("included", entry.included)
         } })
 
+        fun chargeUsage(usage: ModelUsage) {
+            reconciledUsage = try { reconciledUsage + usage }
+                catch (_: ArithmeticException) { throw BuiltinAbort(BuiltinStop.EXHAUSTED) }
+        }
+
         fun usage() = buildJsonObject {
-            put("modelCalls", modelCalls); put("toolCalls", toolCalls); put("inputTokens", inputTokens)
-            put("outputTokens", outputTokens); put("outputBytes", outputBytes); put("estimated", estimated)
+            put("modelCalls", modelCalls); put("toolCalls", toolCalls); put("outputBytes", outputBytes)
+            putModelUsage(reconciledUsage)
         }
 
         fun remainingLimits() = buildJsonObject {
@@ -721,10 +734,6 @@ class BuiltinAgentHarness(
 }
 
 private class BuiltinAbort(val stop: BuiltinStop) : RuntimeException(stop.name)
-private fun checkedUsage(total: Long, increment: Long): Long {
-    if (increment > Long.MAX_VALUE - total) throw BuiltinAbort(BuiltinStop.EXHAUSTED)
-    return total + increment
-}
 private fun canonical(value: JsonElement, depth: Int = 0): JsonElement {
     if (depth > 64) throw BuiltinAbort(BuiltinStop.INVALID_ACTION)
     return when (value) {

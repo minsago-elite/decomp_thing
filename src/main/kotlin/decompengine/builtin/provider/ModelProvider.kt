@@ -21,6 +21,8 @@ class ModelProviderException(
     val kind: ModelFailureKind,
     val retryable: Boolean = false,
     val httpStatus: Int? = null,
+    /** Aggregate accounting for dispatched attempts, if known; no wire content. */
+    val usage: ModelUsage? = null,
 ) : RuntimeException("Model provider: ${kind.name.lowercase()}" + (httpStatus?.let { " (HTTP $it)" } ?: ""))
 
 class ModelToolDefinition(val name: String, val description: String, parameters: JsonObject) {
@@ -97,8 +99,30 @@ class ModelRequest(
     override fun toString() = "ModelRequest(schemaVersion=$schemaVersion, content=redacted)"
 }
 
-data class ModelUsage(val inputTokens: Long, val outputTokens: Long, val estimated: Boolean) {
-    init { require(inputTokens >= 0 && outputTokens >= 0) }
+/** Totals and provenance partition; estimates never become provider-reported usage. */
+data class ModelUsage(
+    val inputTokens: Long,
+    val outputTokens: Long,
+    val estimated: Boolean,
+    val estimatedInputTokens: Long = if (estimated) inputTokens else 0,
+    val estimatedOutputTokens: Long = if (estimated) outputTokens else 0,
+) {
+    init {
+        require(inputTokens >= 0 && outputTokens >= 0)
+        require(estimatedInputTokens in 0..inputTokens && estimatedOutputTokens in 0..outputTokens)
+        require(estimated || (estimatedInputTokens == 0L && estimatedOutputTokens == 0L))
+    }
+    val reportedInputTokens: Long get() = inputTokens - estimatedInputTokens
+    val reportedOutputTokens: Long get() = outputTokens - estimatedOutputTokens
+
+    operator fun plus(other: ModelUsage) = ModelUsage(
+        Math.addExact(inputTokens, other.inputTokens), Math.addExact(outputTokens, other.outputTokens),
+        estimated || other.estimated,
+        Math.addExact(estimatedInputTokens, other.estimatedInputTokens),
+        Math.addExact(estimatedOutputTokens, other.estimatedOutputTokens),
+    )
+
+    companion object { val ZERO = ModelUsage(0, 0, false) }
 }
 
 /** Stable configured identity exposed by the provider instance that performs the request. */
@@ -113,6 +137,7 @@ class ModelProviderIdentity(val provider: String, val model: String) {
 sealed interface ModelEvent {
     class TextDelta(val text: String) : ModelEvent { override fun toString() = "TextDelta(redacted)" }
     class ToolCall(val call: ModelToolCall) : ModelEvent { override fun toString() = "ToolCall(redacted)" }
+    /** Final call accounting (all attempts), not an incremental delta. */
     data class Usage(val usage: ModelUsage) : ModelEvent
     data class Finished(val reason: ModelFinishReason) : ModelEvent
     data class Retrying(val attempt: Int, val kind: ModelFailureKind, val delay: Duration) : ModelEvent

@@ -54,6 +54,10 @@ class OpenAiCompatibleModelProviderTest {
         val response = provider.generate(request()) { seen += it }
         assertEquals("안녕", response.text)
         assertEquals(ModelUsage(5, 2, false), response.usage)
+        assertEquals(5L, response.usage.reportedInputTokens)
+        assertEquals(2L, response.usage.reportedOutputTokens)
+        assertEquals(0L, response.usage.estimatedInputTokens)
+        assertEquals(0L, response.usage.estimatedOutputTokens)
         assertEquals(ModelFinishReason.STOP, response.finishReason)
         assertIs<ModelEvent.TextDelta>(seen.first())
         assertIs<ModelEvent.Finished>(seen.last())
@@ -62,7 +66,9 @@ class OpenAiCompatibleModelProviderTest {
 
     @Test fun `text callback occurs while server is still generating`() {
         val observed = CountDownLatch(1)
+        val inputBytes = AtomicInteger()
         server({ exchange, _ ->
+            inputBytes.set(exchange.requestBody.readAllBytes().size)
             exchange.beginSse()
             exchange.responseBody.write(events(text("first")).toByteArray()); exchange.responseBody.flush()
             assertTrue(observed.await(3, TimeUnit.SECONDS))
@@ -72,6 +78,9 @@ class OpenAiCompatibleModelProviderTest {
             assertEquals("firstsecond", response.text)
             assertTrue(response.usage.estimated)
             assertEquals(11, response.usage.outputTokens)
+            assertEquals(ModelUsage(inputBytes.get().toLong(), 11, true), response.usage)
+            assertEquals(0L, response.usage.reportedInputTokens)
+            assertEquals(0L, response.usage.reportedOutputTokens)
         }
     }
 
@@ -114,23 +123,39 @@ class OpenAiCompatibleModelProviderTest {
         }
     }
 
-    @Test fun `bounded transient retries honor retry guidance`() = server({ exchange, count ->
-        if (count < 3) { exchange.responseHeaders.set("Retry-After", "0"); exchange.reply(429, key) }
-        else exchange.sse(success())
-    }) { provider, count ->
-        val seen = mutableListOf<ModelEvent>()
-        val limits = ModelCallLimits(retryBaseDelay = Duration.ofMillis(2), maxRetryDelay = Duration.ofMillis(10))
-        val response = provider.generate(request(limits)) { seen += it }
-        assertEquals(3, response.attempts)
-        assertEquals(3, count.get())
-        assertEquals(listOf(1, 2), seen.filterIsInstance<ModelEvent.Retrying>().map { it.attempt })
+    @Test fun `bounded transient retries honor retry guidance`() {
+        val estimatedInput = AtomicInteger()
+        server({ exchange, count ->
+            val size = exchange.requestBody.readAllBytes().size
+            if (count < 3) {
+                estimatedInput.addAndGet(size)
+                exchange.responseHeaders.set("Retry-After", "0"); exchange.reply(429, key)
+            } else exchange.sse(success())
+        }) { provider, count ->
+            val seen = mutableListOf<ModelEvent>()
+            val limits = ModelCallLimits(retryBaseDelay = Duration.ofMillis(2), maxRetryDelay = Duration.ofMillis(10))
+            val response = provider.generate(request(limits)) { seen += it }
+            assertEquals(3, response.attempts)
+            assertEquals(3, count.get())
+            assertEquals(listOf(1, 2), seen.filterIsInstance<ModelEvent.Retrying>().map { it.attempt })
+            assertTrue(response.usage.estimated)
+            assertEquals(ModelUsage(estimatedInput.get().toLong() + 5, 2, true, estimatedInput.get().toLong(), 0), response.usage)
+            assertEquals(response.usage, seen.filterIsInstance<ModelEvent.Usage>().single().usage)
+            assertEquals(5L, response.usage.reportedInputTokens)
+            assertEquals(2L, response.usage.reportedOutputTokens)
+        }
     }
 
     @Test fun `retry exhaustion fails after its bounded final request`() {
-        server({ exchange, _ -> exchange.reply(503, key) }) { provider, count ->
+        val inputBytes = AtomicInteger()
+        server({ exchange, _ ->
+            inputBytes.addAndGet(exchange.requestBody.readAllBytes().size)
+            exchange.reply(503, key)
+        }) { provider, count ->
             val limits = ModelCallLimits(maxRetries = 1, retryBaseDelay = Duration.ofMillis(1))
             val failure = assertFailsWith<ModelProviderException> { provider.generate(request(limits)) {} }
             assertTrue(failure.retryable); assertEquals(2, count.get())
+            assertEquals(ModelUsage(inputBytes.get().toLong(), 0, true), failure.usage)
         }
     }
 
@@ -213,6 +238,47 @@ class OpenAiCompatibleModelProviderTest {
                 assertFailsWith<ModelProviderException> { provider.generate(request()) {} }
                 assertEquals(1, count.get())
             }
+        }
+    }
+
+    @Test fun `partial streams charge UTF-8 bytes even if an uncompleted response reported usage`() {
+        val inputBytes = AtomicInteger()
+        val partialText = "안녕"
+        val partialArguments = "{\"path\":\"é"
+        server({ exchange, _ ->
+            inputBytes.set(exchange.requestBody.readAllBytes().size)
+            exchange.sse(events(text(partialText), call(args = partialArguments), usage(999, 888)))
+        }) { provider, count ->
+            val failure = assertFailsWith<ModelProviderException> {
+                provider.generate(request(tools = listOf(tool()))) {}
+            }
+            assertEquals(ModelFailureKind.MALFORMED_RESPONSE, failure.kind)
+            assertEquals(1, count.get())
+            val expectedOutput = (partialText.toByteArray(Charsets.UTF_8).size +
+                partialArguments.toByteArray(Charsets.UTF_8).size).toLong()
+            assertEquals(ModelUsage(inputBytes.get().toLong(), expectedOutput, true), failure.usage)
+        }
+    }
+
+    @Test fun `consumer abort preserves its exception and receives accounted streamed bytes`() {
+        val inputBytes = AtomicInteger()
+        server({ exchange, _ ->
+            inputBytes.set(exchange.requestBody.readAllBytes().size)
+            exchange.sse(success("안녕"))
+        }) { provider, _ ->
+            val original = IllegalStateException("consumer stopped")
+            var charged: ModelUsage? = null
+            val failure = assertFailsWith<IllegalStateException> {
+                provider.generate(request()) { event ->
+                    when (event) {
+                        is ModelEvent.TextDelta -> throw original
+                        is ModelEvent.Usage -> charged = event.usage
+                        else -> Unit
+                    }
+                }
+            }
+            assertSame(original, failure)
+            assertEquals(ModelUsage(inputBytes.get().toLong(), 6, true), charged)
         }
     }
 

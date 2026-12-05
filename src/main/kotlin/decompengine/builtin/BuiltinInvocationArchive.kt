@@ -4,6 +4,7 @@ import decompengine.agent.*
 import decompengine.acp.AcpFilesystemAuditRecord
 import decompengine.acp.AcpFilesystemAuditOutcome
 import decompengine.acp.AcpFilesystemAuditReason
+import decompengine.builtin.provider.ModelUsage
 import decompengine.builtin.provider.boundedProviderJson
 import decompengine.builtin.provider.parseProviderObject
 import decompengine.builtin.provider.writeProviderValue
@@ -117,13 +118,13 @@ internal class BuiltinInvocationArchiveDocument private constructor(raw: ByteArr
                 is AgentExecutionOutcome.Failed -> "failed-${value.failure.kind.name}"
             }
             val json = buildJsonObject {
-                put("schemaVersion", 1); put("kind", "builtin-invocation-archive")
+                put("schemaVersion", 2); put("kind", "builtin-invocation-archive")
                 put("identity", archiveIdentity); put("releaseQualified", false)
                 putJsonObject("receipt") {
                     put("outcome", outcome); put("stop", loop.stop.name); put("cleanupComplete", loop.cleanupComplete)
                     put("failureKind", (receipt.outcome as? AgentExecutionOutcome.Failed)?.failure?.kind?.name)
                     put("modelCalls", loop.modelCalls); put("toolCalls", loop.toolCalls)
-                    put("inputTokens", loop.inputTokens); put("outputTokens", loop.outputTokens); put("estimated", loop.estimatedUsage)
+                    putModelUsage(loop.reconciledUsage)
                     put("candidateChanges", builtinChangeJson(candidates))
                     put("toolAudit", (provider as? BuiltinCapturedExecutionEvidence)?.let {
                         builtinCapturedAuditJson(it.filesystemAudit, it.restorationAudit, it.contextAudit)
@@ -168,7 +169,8 @@ internal fun verifyBuiltinInvocationArchive(bytes: ByteArray, identity: BuiltinI
     check(bytes.size <= limits.maximumBytes)
     val root = parseProviderObject(bytes.decodeToString(throwOnInvalidSequence = true), limits.maximumBytes)
     check(root.keys == setOf("schemaVersion", "kind", "identity", "releaseQualified", "receipt", "commitment", "records"))
-    check(root["schemaVersion"] == JsonPrimitive(1) && root["kind"] == JsonPrimitive("builtin-invocation-archive"))
+    val reconciled = root["schemaVersion"] == JsonPrimitive(2)
+    check((reconciled || root["schemaVersion"] == JsonPrimitive(1)) && root["kind"] == JsonPrimitive("builtin-invocation-archive"))
     check(root["identity"] == identity.json() && root["releaseQualified"] == JsonPrimitive(false))
     val committed = root.getValue("commitment").jsonObject
     check(committed.keys == setOf("records", "bytes", "headSha256"))
@@ -185,7 +187,8 @@ internal fun verifyBuiltinInvocationArchive(bytes: ByteArray, identity: BuiltinI
     }
     val receipt = root.getValue("receipt").jsonObject
     check(receipt.keys == setOf("outcome", "stop", "cleanupComplete", "modelCalls", "toolCalls", "inputTokens", "outputTokens",
-        "estimated", "candidateChanges", "toolAudit", "resultChangesSha256", "journalComplete", "indeterminate", "failureKind"))
+        "estimated", "candidateChanges", "toolAudit", "resultChangesSha256", "journalComplete", "indeterminate", "failureKind") +
+        if (reconciled) BUILTIN_USAGE_SUBTOTAL_KEYS else emptySet())
     val stop = BuiltinStop.valueOf(receipt.getValue("stop").jsonPrimitive.content)
     val outcome = receipt.getValue("outcome").jsonPrimitive.content
     val failureKind = receipt.getValue("failureKind").jsonPrimitive.contentOrNull
@@ -244,16 +247,18 @@ internal fun verifyBuiltinInvocationArchive(bytes: ByteArray, identity: BuiltinI
         check(receipt.getValue(key).jsonPrimitive.long >= 0 && receipt[key] == usage[key])
     }
     check(receipt.getValue("estimated").jsonPrimitive.boolean == usage.getValue("estimated").jsonPrimitive.boolean)
+    if (reconciled) check(readModelUsage(receipt) == readModelUsage(usage))
+    else check(usage.keys.intersect(BUILTIN_USAGE_SUBTOTAL_KEYS).isEmpty())
     if (outcome.startsWith("failed-")) check(resultDigest == agentFileChangeSetSha256(emptyList()))
     val candidateComplete = inspection.complete && !inspection.indeterminate && cleanup && expectedStop == AgentStopReason.COMPLETED
-    verifyBuiltinArchiveActions(inspection.records, receipt, candidateComplete)
+    verifyBuiltinArchiveActions(inspection.records, receipt, candidateComplete, reconciled)
     VerifiedBuiltinInvocationArchive(identity.binding.requestSha256, identity.promptSha256, resultDigest, outcome,
         candidateComplete,
         inspection.indeterminate, changes, commitment)
 }
 
 /** Rebuild action correlation and successful-invocation accounting without trusting receipt claims. */
-private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: JsonObject, candidateComplete: Boolean) {
+private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: JsonObject, candidateComplete: Boolean, reconciled: Boolean) {
     var definitions = emptyMap<String, JsonObject>()
     var proposals = emptyList<JsonObject>()
     var policy: JsonObject? = null
@@ -264,20 +269,24 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
     var attempts = 0
     var inputTokens = 0L
     var outputTokens = 0L
+    var reconciledUsage = ModelUsage.ZERO
+    var failureRecorded = false
     var finish: String? = null
     var validation: String? = null
     records.forEach { record ->
         val value = record.getValue("payload").jsonObject
         when (BuiltinJournalKind.valueOf(record.getValue("kind").jsonPrimitive.content)) {
             BuiltinJournalKind.MODEL_REQUEST -> {
+                check(!failureRecorded)
                 modelCalls++; attempts = 1
                 val tools = value.getValue("context").jsonObject.getValue("tools").jsonArray.map { it.jsonObject }
                 check(tools.map { it.getValue("name").jsonPrimitive.content }.distinct().size == tools.size)
                 definitions = tools.associate { it.getValue("name").jsonPrimitive.content to it.getValue("parameters").jsonObject }
                 proposals = emptyList(); policy = null
             }
-            BuiltinJournalKind.MODEL_RETRY -> { modelCalls++; attempts++ }
+            BuiltinJournalKind.MODEL_RETRY -> { check(!failureRecorded); modelCalls++; attempts++ }
             BuiltinJournalKind.MODEL_RESPONSE -> {
+                check(!failureRecorded)
                 if (candidateComplete) check(value.getValue("attempts") == JsonPrimitive(attempts))
                 proposals = value.getValue("calls").jsonArray.map { it.jsonObject }
                 val usage = value.getValue("usage").jsonObject
@@ -285,7 +294,20 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
                 val output = usage.getValue("outputTokens").jsonPrimitive.long
                 check(input >= 0 && output >= 0)
                 inputTokens = Math.addExact(inputTokens, input); outputTokens = Math.addExact(outputTokens, output)
+                if (reconciled) reconciledUsage += readModelUsage(usage)
+                else check(usage.keys.intersect(BUILTIN_USAGE_SUBTOTAL_KEYS).isEmpty())
                 finish = value.getValue("finishReason").jsonPrimitive.content
+            }
+            BuiltinJournalKind.MODEL_FAILURE -> {
+                check(reconciled && !failureRecorded)
+                failureRecorded = true
+                reconciledUsage += readModelUsage(value.getValue("usage").jsonObject)
+            }
+            BuiltinJournalKind.CHECKPOINT -> {
+                if (reconciled) {
+                    val checkpoint = value["resumeState"]?.jsonObject ?: value
+                    check(readModelUsage(checkpoint.getValue("usage").jsonObject) == reconciledUsage)
+                }
             }
             BuiltinJournalKind.POLICY -> { policy = value; policyCalls++ }
             BuiltinJournalKind.TOOL_REQUEST -> {
@@ -307,6 +329,7 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
             else -> Unit
         }
     }
+    if (reconciled) check(readModelUsage(receipt) == reconciledUsage)
     if (candidateComplete) {
         check(receipt["modelCalls"] == JsonPrimitive(modelCalls) && receipt["toolCalls"] == JsonPrimitive(policyCalls))
         check(receipt["inputTokens"] == JsonPrimitive(inputTokens) && receipt["outputTokens"] == JsonPrimitive(outputTokens))

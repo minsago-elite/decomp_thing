@@ -52,56 +52,88 @@ class OpenAiCompatibleModelProvider(private val configuration: OpenAiCompatibleC
         val body = encode(request)
         if (body.size > limits.maxRequestBytes) fail(ModelFailureKind.RESOURCE_EXHAUSTED)
         val secrets = (request.secrets + configuration.apiKey).distinct().sortedByDescending { it.length }
-        HttpClient.newBuilder().connectTimeout(limits.connectTimeout).followRedirects(HttpClient.Redirect.NEVER)
-            .build().use { client ->
-                for (attempt in 1..limits.maxRetries + 1) {
-                    checkActive(request, deadline)
-                    val attemptDeadline = minOf(deadline, System.nanoTime() + limits.requestTimeout.toNanos())
-                    val wire = HttpRequest.newBuilder(configuration.endpoint)
-                        .header("Authorization", "Bearer ${configuration.apiKey}")
-                        .header("Content-Type", "application/json").header("Accept", "text/event-stream")
-                        .timeout(minOf(limits.requestTimeout, remaining(deadline)))
-                        .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build()
-                    val stream = BoundedBody(limits.maxResponseBytes)
-                    val exchange = try { client.sendAsync(wire) { stream } }
-                    catch (_: Exception) { fail(ModelFailureKind.TRANSPORT) }
-                    try {
-                        val response = await(exchange, request, attemptDeadline)
-                        val status = response.statusCode()
-                        if (status != 200) {
-                            val kind = when (status) {
-                                401 -> ModelFailureKind.AUTHENTICATION
-                                403 -> ModelFailureKind.AUTHORIZATION
-                                404 -> ModelFailureKind.MODEL_UNAVAILABLE
-                                408, 504 -> ModelFailureKind.TIMEOUT
-                                429 -> ModelFailureKind.RATE_LIMIT
-                                400, 422 -> ModelFailureKind.INVALID_REQUEST
-                                501 -> ModelFailureKind.UNSUPPORTED_FEATURE
-                                else -> ModelFailureKind.TRANSPORT
+        var settled = ModelUsage.ZERO
+        var activeAttempt: AttemptUsage? = null
+        var usageDelivered = false
+        fun accumulated() = activeAttempt?.let { settled + it.estimate() } ?: settled
+        try {
+            HttpClient.newBuilder().connectTimeout(limits.connectTimeout).followRedirects(HttpClient.Redirect.NEVER)
+                .build().use { client ->
+                    for (attempt in 1..limits.maxRetries + 1) {
+                        checkActive(request, deadline)
+                        val attemptDeadline = minOf(deadline, System.nanoTime() + limits.requestTimeout.toNanos())
+                        val wire = HttpRequest.newBuilder(configuration.endpoint)
+                            .header("Authorization", "Bearer ${configuration.apiKey}")
+                            .header("Content-Type", "application/json").header("Accept", "text/event-stream")
+                            .timeout(minOf(limits.requestTimeout, remaining(deadline)))
+                            .POST(HttpRequest.BodyPublishers.ofByteArray(body)).build()
+                        val stream = BoundedBody(limits.maxResponseBytes)
+                        val accounting = AttemptUsage(body.size.toLong())
+                        activeAttempt = accounting
+                        val exchange = try { client.sendAsync(wire) { stream } }
+                        catch (_: Exception) { fail(ModelFailureKind.TRANSPORT) }
+                        try {
+                            val response = await(exchange, request, attemptDeadline)
+                            val status = response.statusCode()
+                            if (status != 200) {
+                                val kind = when (status) {
+                                    401 -> ModelFailureKind.AUTHENTICATION
+                                    403 -> ModelFailureKind.AUTHORIZATION
+                                    404 -> ModelFailureKind.MODEL_UNAVAILABLE
+                                    408, 504 -> ModelFailureKind.TIMEOUT
+                                    429 -> ModelFailureKind.RATE_LIMIT
+                                    400, 422 -> ModelFailureKind.INVALID_REQUEST
+                                    501 -> ModelFailureKind.UNSUPPORTED_FEATURE
+                                    else -> ModelFailureKind.TRANSPORT
+                                }
+                                val transient = status in setOf(408, 429, 500, 502, 503, 504)
+                                stream.close() // Never consume or retain error bodies, even when they echo secrets.
+                                if (!transient || attempt > limits.maxRetries) {
+                                    throw ModelProviderException(kind, transient, status)
+                                }
+                                val guidance = response.headers().firstValue("Retry-After").orElse(null)
+                                val delay = retryDelay(guidance, attempt, limits, kind, status)
+                                if (delay >= remaining(deadline)) throw ModelProviderException(kind, true, status)
+                                settled += accounting.estimate()
+                                activeAttempt = null
+                                onEvent(ModelEvent.Retrying(attempt, kind, delay))
+                                pause(delay, request, deadline)
+                                continue
                             }
-                            val transient = status in setOf(408, 429, 500, 502, 503, 504)
-                            stream.close() // Never consume or retain error bodies, even when they echo secrets.
-                            if (!transient || attempt > limits.maxRetries) {
-                                throw ModelProviderException(kind, transient, status)
-                            }
-                            val guidance = response.headers().firstValue("Retry-After").orElse(null)
-                            val delay = retryDelay(guidance, attempt, limits, kind, status)
-                            if (delay >= remaining(deadline)) throw ModelProviderException(kind, true, status)
-                            onEvent(ModelEvent.Retrying(attempt, kind, delay))
-                            pause(delay, request, deadline)
-                            continue
+                            if (response.headers().firstValue("Content-Type").orElse("").substringBefore(';').trim()
+                                .lowercase() != "text/event-stream") fail(ModelFailureKind.MALFORMED_RESPONSE)
+                            val answer = decode(stream, request, attemptDeadline, accounting, secrets, attempt, onEvent)
+                            settled = try { settled + answer.usage }
+                                catch (_: ArithmeticException) { fail(ModelFailureKind.RESOURCE_EXHAUSTED) }
+                            activeAttempt = null
+                            usageDelivered = true
+                            onEvent(ModelEvent.Usage(settled))
+                            onEvent(ModelEvent.Finished(answer.finishReason))
+                            return ModelResponse(answer.text, answer.toolCalls, answer.finishReason, settled, attempt)
+                        } finally {
+                            // Own the subscriber before headers arrive, including cancellation races.
+                            stream.close()
+                            if (!exchange.isDone) exchange.cancel(true)
                         }
-                        if (response.headers().firstValue("Content-Type").orElse("").substringBefore(';').trim()
-                            .lowercase() != "text/event-stream") fail(ModelFailureKind.MALFORMED_RESPONSE)
-                        return decode(stream, request, attemptDeadline, body.size, secrets, attempt, onEvent)
-                    } finally {
-                        // Own the subscriber before headers arrive, including cancellation races.
-                        stream.close()
-                        if (!exchange.isDone) exchange.cancel(true)
                     }
                 }
+            error("Unreachable provider retry state")
+        } catch (failure: ModelProviderException) {
+            // Invalid/incomplete responses cannot supply trusted reported usage.
+            throw ModelProviderException(failure.kind, failure.retryable, failure.httpStatus, accumulated())
+        } catch (failure: Exception) {
+            // A consumer may stop streaming (e.g. cancellation or a receipt byte limit).
+            // Preserve its exception, but give the consumer one final accounting event.
+            if (!usageDelivered) {
+                try { onEvent(ModelEvent.Usage(accumulated())) } catch (_: Exception) { }
             }
-        error("Unreachable provider retry state")
+            throw failure
+        }
+    }
+
+    private class AttemptUsage(private val inputBytes: Long) {
+        var outputBytes = 0L
+        fun estimate() = ModelUsage(inputBytes, outputBytes, true)
     }
 
     private fun sha256(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
@@ -151,7 +183,7 @@ class OpenAiCompatibleModelProvider(private val configuration: OpenAiCompatibleC
     }
 
     private fun decode(
-        stream: BoundedBody, request: ModelRequest, deadline: Long, inputBytes: Int,
+        stream: BoundedBody, request: ModelRequest, deadline: Long, accounting: AttemptUsage,
         secrets: List<String>, attempt: Int, onEvent: (ModelEvent) -> Unit,
     ): ModelResponse {
         val limits = request.limits
@@ -163,7 +195,6 @@ class OpenAiCompatibleModelProvider(private val configuration: OpenAiCompatibleC
         var finish: ModelFinishReason? = null
         var usage: ModelUsage? = null
         var done = false
-        var outputBytes = 0L
         val parser = SseParser(limits.maxEventBytes) { payload ->
             checkActive(request, deadline)
             if (done) fail(ModelFailureKind.MALFORMED_RESPONSE)
@@ -188,12 +219,12 @@ class OpenAiCompatibleModelProvider(private val configuration: OpenAiCompatibleC
                     delta["role"]?.let { if (it.jsonPrimitive.content != "assistant") fail(ModelFailureKind.MALFORMED_RESPONSE) }
                     delta["content"]?.takeUnless { it == JsonNull }?.let {
                         val value = it.jsonPrimitive.also { p -> require(p.isString) }.content
-                        outputBytes += value.toByteArray().size
+                        accounting.outputBytes += value.toByteArray(Charsets.UTF_8).size
                         textDeltas += value
                     }
                     delta["refusal"]?.takeUnless { it == JsonNull }?.let {
                         val value = it.jsonPrimitive.also { p -> require(p.isString) }.content
-                        outputBytes += value.toByteArray().size
+                        accounting.outputBytes += value.toByteArray(Charsets.UTF_8).size
                         textDeltas += value
                     }
                     if ("function_call" in delta) fail(ModelFailureKind.UNSUPPORTED_FEATURE)
@@ -208,7 +239,7 @@ class OpenAiCompatibleModelProvider(private val configuration: OpenAiCompatibleC
                             function["name"]?.let { partial.name.append(it.jsonPrimitive.content) }
                             function["arguments"]?.let {
                                 val value = it.jsonPrimitive.also { p -> require(p.isString) }.content
-                                outputBytes += value.toByteArray().size
+                                accounting.outputBytes += value.toByteArray(Charsets.UTF_8).size
                                 partial.arguments.append(value)
                             }
                         }
@@ -248,12 +279,10 @@ class OpenAiCompatibleModelProvider(private val configuration: OpenAiCompatibleC
         catch (_: Exception) { fail(ModelFailureKind.MALFORMED_RESPONSE) }
         if (calls.map { it.id }.distinct().size != calls.size ||
             (finish == ModelFinishReason.TOOL_CALLS) != calls.isNotEmpty()) fail(ModelFailureKind.MALFORMED_RESPONSE)
-        // Unknown tokenizers use one UTF-8 byte per token as a conservative measured equivalent.
-        val measured = usage ?: ModelUsage(inputBytes.toLong(), outputBytes, true)
+        // Unknown tokenizers use one UTF-8 byte per token as a conservative estimate.
+        val measured = usage ?: accounting.estimate()
         if (measured.outputTokens > limits.maxOutputTokens) fail(ModelFailureKind.RESOURCE_EXHAUSTED)
         calls.forEach { onEvent(ModelEvent.ToolCall(it)) }
-        onEvent(ModelEvent.Usage(measured))
-        onEvent(ModelEvent.Finished(finish))
         return ModelResponse(text.toString(), calls, finish, measured, attempt)
     }
 

@@ -21,11 +21,22 @@ error-body interpretation. A configured lack of tool support fails before HTTP a
 
 The OpenAI-compatible adapter uses the documented
 [Chat Completions streaming format](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events).
-It explicitly requests usage. When usage is missing, the result marks estimates and charges one
-serialized request UTF-8 byte per input token and one decoded text/argument byte per output token.
-This measured equivalent is deliberately conservative, not a claim of tokenizer accuracy. Reported
-usage is checked for nonnegative counts and the configured output-token ceiling. A hierarchical
-reservation/cost ledger remains #82 work.
+It explicitly requests usage. A successfully completed attempt uses provider-reported counts when
+available. Otherwise, and for each dispatched attempt that fails or is retried, it charges one
+serialized request UTF-8 byte per input token and one decoded text, refusal or tool-argument
+UTF-8 byte per output token received before failure (before redaction). HTTP errors do not
+contribute error-body bytes. Rejected pre-dispatch requests incur no estimated charge.
+This estimate is deliberately conservative, not a claim of tokenizer accuracy. A successful retry
+adds its own usage to the failed attempts’ estimates; each attempt is counted once. Reported usage
+is checked for nonnegative counts and the configured output-token ceiling.
+
+The combined input/output totals retain separate reported and estimated subtotals in the built-in
+receipt evidence, journal responses/failures, checkpoint state (version 4) and invocation archive
+(schema version 2). The legacy estimated flag means at least one estimated attempt contributed;
+it does not relabel reported tokens. A failure accounting record does not resolve an indeterminate
+model operation. Older archives remain verifiable without claiming a subtotal they did not retain;
+older checkpoints cannot resume under the new usage schema. A hierarchical reservation/cost ledger
+remains #82 work.
 
 Connection establishment, each full HTTP attempt, stream inactivity and the enclosing call have
 separate deadlines. Cancellation is polled during headers, streamed body reads and retry waits.
