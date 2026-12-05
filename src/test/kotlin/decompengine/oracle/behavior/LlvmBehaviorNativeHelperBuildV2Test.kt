@@ -81,7 +81,8 @@ class LlvmBehaviorNativeHelperBuildV2Test {
     @Test fun `compiler banner path text is neutralized in both shipped records while the raw output stays committed`() = withNativeHelperTestDirectory { root ->
         // A toolchain may print its installation, SDK or include roots in `--version`; none of that
         // is under the checkout, so only the producer can keep it out of the shipped records.
-        val banner = "cc 1.0 ('/home/builder/sdk') -I/home/builder/include \"/opt/sdk\"\nInstalledDir: /home/builder/sdk/bin\n"
+        val banner = "cc 1.0 ('/home/builder/sdk') -I/home/builder/include \"/opt/sdk\" C:\\Users\\builder\\sdk " +
+            "\\\\buildhost\\share\\sdk D:sdk\nInstalledDir: /home/builder/sdk/bin\n"
         val compilerExecutable = root.resolve("cc")
         Files.writeString(compilerExecutable, "#!/bin/sh\nif [ \"\$1\" = --version ]; then cat <<'BANNER'\n${banner}BANNER\nexit 0; fi\n" +
             "exec '${nativeHelperTestCompiler().toString().replace("'", "'\\''")}' \"\$@\"\n")
@@ -96,16 +97,18 @@ class LlvmBehaviorNativeHelperBuildV2Test {
         val deployment = OracleJson.parseCanonical(reference) as JsonObject
         val compiler = deployment.getValue("compiler") as JsonObject
         val token = NATIVE_HELPER_RECORDED_REDACTED_PATH
-        val recorded = JsonPrimitive("cc 1.0 $token $token $token")
+        val recorded = JsonPrimitive("cc 1.0 $token $token $token $token $token $token")
         assertEquals(recorded, compiler["version"])
         assertEquals(recorded, (record.getValue("compiler") as JsonObject)["version"])
         assertEquals(helperFileRecord("stdout", banner.encodeToByteArray()), (compiler.getValue("result") as JsonObject)["stdout"])
         for (bytes in listOf(build, reference)) {
             val text = bytes.decodeToString()
             assertTrue("builder" !in text && "/opt" !in text && root.toString() !in text, text)
+            assertTrue('\\' !in text && "buildhost" !in text && "Users" !in text && "D:sdk" !in text, text)
         }
         // Rebinding the build-record identity and closure cannot reintroduce the raw banner.
-        for (version in listOf(banner.lineSequence().first(), "cc 1.0 -I/home/builder/include", "cc 1.0 sdk/bin")) {
+        for (version in listOf(banner.lineSequence().first(), "cc 1.0 -I/home/builder/include", "cc 1.0 sdk/bin",
+            "cc SDK C:\\Users\\builder\\sdk", "cc \\\\buildhost\\share\\sdk", "cc sdk\\bin", "cc D:sdk", "cc ('C:sdk')")) {
             val rewrittenBuild = OracleJson.canonicalBytes(JsonObject(record + ("compiler" to JsonObject(
                 (record.getValue("compiler") as JsonObject) + ("version" to JsonPrimitive(version))))))
             val unsigned = JsonObject(deployment - "closureSha256" + ("compiler" to JsonObject(compiler + ("version" to JsonPrimitive(version)))) +
@@ -121,10 +124,16 @@ class LlvmBehaviorNativeHelperBuildV2Test {
         val token = NATIVE_HELPER_RECORDED_REDACTED_PATH
         assertEquals("cc (Distribution 14.2.0-1) 14.2.0", nativeHelperRecordedCompilerVersion("cc (Distribution 14.2.0-1) 14.2.0"))
         for (run in listOf("/home/builder/sdk", "'/home/builder/sdk'", "(\"/home/builder/sdk\")", "-I/home/builder/sdk", "--sysroot=/opt/sdk",
-            "~/sdk", "sdk/bin", "file:///home/builder/sdk", "https://example.invalid/toolchain.git", "/")) {
+            "~/sdk", "sdk/bin", "file:///home/builder/sdk", "https://example.invalid/toolchain.git", "/",
+            "C:\\Users\\builder\\sdk", "'C:\\Users\\builder\\sdk'", "-IC:\\sdk", "\\\\buildhost\\share\\sdk", "sdk\\bin", "\\", "D:sdk",
+            "(D:sdk)", "--sysroot=D:sdk", "C:")) {
             assertEquals("cc 1.0 $token end", nativeHelperRecordedCompilerVersion("cc 1.0 $run end"), run)
         }
         assertEquals("$token $token", nativeHelperRecordedCompilerVersion("/home/my user/sdk"))
+        // A colon after a longer word or a number is ordinary banner text, not a drive designator.
+        for (plain in listOf("cc: (Distribution 4:14.2.0-1) 14.2.0", "cc 1.0 target:x86_64 epoch 1:2")) {
+            assertEquals(plain, nativeHelperRecordedCompilerVersion(plain))
+        }
         assertFailsWith<IllegalArgumentException> { nativeHelperRecordedCompilerVersion("/ ".repeat(2048)) }
     }
 

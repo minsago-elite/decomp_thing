@@ -465,13 +465,16 @@ then relocate identical wrapper bytes, requiring byte-identical metadata without
 
 The compiler's `--version` banner is free text and can name an installation, SDK or include
 root. The records keep its first line, but both producers replace every whitespace-delimited
-run that contains `/` with the fixed token `${REDACTED_PATH}`. That covers bare, quoted and
-embedded spellings such as `'/home/…'`, `-I/home/…` and URLs. The recorded `version` is
+run that contains `/`, `\` or a drive designator such as `C:` with the fixed token
+`${REDACTED_PATH}`. That covers bare, quoted and embedded spellings such as `'/home/…'`,
+`-I/home/…`, `C:\Users\…`, `\\host\share` and URLs. A colon that continues a longer word or a
+number, as in `4:14.2`, is not a drive designator. The recorded `version` is
 therefore a neutralized projection of the banner, not its exact bytes; the exact `--version`
 output stays committed by the recorded stdout size and SHA-256. The installed analysis
 verifier, the deployment-reference parser and the sandbox draft verifier refuse a `version`
-containing `/`. A producer control builds with a wrapper whose banner prints quoted and
-embedded absolute paths outside the checkout and requires the neutralized records.
+containing any of those spellings. A producer control builds with a wrapper whose banner
+prints quoted and embedded POSIX, drive-letter and UNC paths outside the checkout and requires
+the neutralized records.
 These records remain passive provenance; they do not authenticate an implicit toolchain
 closure or confer execution authority.
 
@@ -484,8 +487,9 @@ if the digests differ, naming the changed entries. It also fails if any entry em
 repository's absolute path, or a resource names a producer's private build directory. It also
 closes all three shipped helper JSON records over path text: any string containing `/` must be
 a whole `${BUILD_ROOT}/<name>` location or the exact fixed platform working directory or search
-path above in its specific field. That refuses compiler locations outside the checkout and
-quoted, embedded or relative paths in version text. Fast positive/negative controls
+path above in its specific field, and no string may contain a backslash or a drive designator.
+Member names are held to the same rule as values. That refuses compiler locations outside the
+checkout and quoted, embedded or relative paths in version text. Fast positive/negative controls
 run via `python3 -B scripts/test-reproducible-jar.py`; the full rebuild check runs in the packaged
 web CI job.
 

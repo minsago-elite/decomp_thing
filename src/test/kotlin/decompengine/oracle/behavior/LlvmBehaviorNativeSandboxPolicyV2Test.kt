@@ -63,7 +63,8 @@ class LlvmBehaviorNativeSandboxPolicyV2Test {
 
     @Test
     fun `compiler version must not carry path text even with rebound digests`() = withFixture { fixture ->
-        for (version in listOf("cc 1.0 ('/home/developer/sdk')", "cc 1.0 -I/home/developer/include", "cc 1.0 sdk/bin")) {
+        for (version in listOf("cc 1.0 ('/home/developer/sdk')", "cc 1.0 -I/home/developer/include", "cc 1.0 sdk/bin",
+            "cc SDK C:\\Users\\developer\\sdk", "cc \\\\buildhost\\share\\sdk", "cc sdk\\bin", "cc D:sdk")) {
             fixture.writeBuildRecord(compilerVersion = version)
             fixture.writePolicy(fixture.validPolicy())
             val failure = assertFailsWith<LlvmBehaviorNativeSandboxPolicyV2Exception> { fixture.verify() }

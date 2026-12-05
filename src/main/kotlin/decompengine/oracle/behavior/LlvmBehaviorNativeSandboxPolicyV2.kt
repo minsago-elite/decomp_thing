@@ -328,7 +328,7 @@ private fun verifyBuildRecord(record: JsonObject, facts: RawPolicyFacts) {
     ) {
         policyFail("native sandbox helper compiler version is invalid")
     }
-    if ('/' in version) {
+    if (nativeHelperVersionCarriesPathText(version)) {
         policyFail("native sandbox helper compiler version must not carry path text")
     }
     rejectForbiddenRuntimeText(version, "native sandbox helper compiler version")

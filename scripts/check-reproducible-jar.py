@@ -8,8 +8,10 @@ resource processing and the JAR task itself. Every entry is also scanned for the
 absolute path and for the producers' private build-directory names. Shipped helper JSON records
 are additionally closed over path text: a string that contains "/" anywhere must be either an
 exact fixed platform recipe constant in its own field or a whole `${BUILD_ROOT}/<name>` logical
-location. That refuses compiler locations outside the checkout (for example a user-local
-toolchain) and paths that are quoted or embedded in other text such as a compiler banner.
+location, and no string may contain a backslash or a drive designator such as `C:`. Member
+names are held to the same rule as values. That refuses compiler locations outside the checkout
+(for example a user-local toolchain) and POSIX, drive-letter or UNC paths that are quoted or
+embedded in other text such as a compiler banner.
 """
 
 import argparse
@@ -35,6 +37,9 @@ PLATFORM_PATHS = {
 }
 # The only slash-bearing spelling a producer writes besides the constants above. Each component
 # is a plain name, so `..`, a second root, or surrounding text cannot ride along with the token.
+# Windows spellings: any backslash, or one letter and a colon that does not continue a longer
+# word or number (so `/usr/bin:/bin` and `4:14.2` are not drive designators).
+FOREIGN_PATH_TEXT = re.compile(r"\\|(?<![A-Za-z0-9])[A-Za-z]:")
 BUILD_ROOT_LOCATION = re.compile(r"\$\{BUILD_ROOT\}(?:/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)+")
 
 
@@ -43,12 +48,17 @@ def build_record_path_failures(archive: dict[str, bytes]) -> list[str]:
 
     def visit(value, path: tuple[str, ...]) -> None:
         if isinstance(value, dict):
-            for key, child in value.items():
+            for index, (key, child) in enumerate(value.items()):
+                if "/" in key or FOREIGN_PATH_TEXT.search(key):
+                    # The name is itself the leak, so report its position rather than repeat it.
+                    failures.append("build-host path text in " + name + ": member name " + str(index) +
+                                    " of " + (".".join(path) or "the document"))
+                    continue
                 visit(child, (*path, key))
         elif isinstance(value, list):
             for index, child in enumerate(value):
                 visit(child, (*path, str(index)))
-        elif isinstance(value, str) and "/" in value:
+        elif isinstance(value, str) and ("/" in value or FOREIGN_PATH_TEXT.search(value)):
             if PLATFORM_PATHS.get(path) != value and not BUILD_ROOT_LOCATION.fullmatch(value):
                 failures.append("build-host path text in " + name + ": " + ".".join(path))
 

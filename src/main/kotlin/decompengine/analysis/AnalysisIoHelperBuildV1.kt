@@ -162,15 +162,21 @@ internal const val ANALYSIS_IO_RECORDED_COMPILER = "$ANALYSIS_IO_RECORDED_BUILD_
 /**
  * A compiler banner is free text and may name its installation, SDK or source checkout. The
  * shipped record keeps the banner's first line but replaces every whitespace-delimited run
- * containing `/` with this fixed token, so no host path (bare, quoted, embedded as `-I/...` or
- * inside a URL) can ship. The raw `--version` output stays committed by its size and SHA-256.
+ * containing `/`, `\` or a drive designator such as `C:` with this fixed token, so no host path
+ * (POSIX, drive-letter or UNC; bare, quoted, embedded as `-I/...` or inside a URL) can ship. The
+ * raw `--version` output stays committed by its size and SHA-256.
  */
 internal const val ANALYSIS_IO_RECORDED_REDACTED_PATH = "\${REDACTED_PATH}"
-private val analysisSlashBearingRun = Regex("""\S*/\S*""")
+// A drive designator is one letter and a colon that does not continue a longer word or number.
+private val analysisPathText = Regex("""[/\\]|(?<![A-Za-z0-9])[A-Za-z]:""")
+private val analysisPathTextRun = Regex("""\S*(?:[/\\]|(?<![A-Za-z0-9])[A-Za-z]:)\S*""")
+
+/** Shared by the producer and its verifiers: a recorded version may carry none of these. */
+internal fun analysisVersionCarriesPathText(version: String): Boolean = analysisPathText.containsMatchIn(version)
 
 internal fun analysisRecordedCompilerVersion(firstLine: String): String =
-    analysisSlashBearingRun.replace(firstLine, Regex.escapeReplacement(ANALYSIS_IO_RECORDED_REDACTED_PATH)).also {
-        require('/' !in it && it.encodeToByteArray().size <= 4096) { "compiler version is not bounded text" }
+    analysisPathTextRun.replace(firstLine, Regex.escapeReplacement(ANALYSIS_IO_RECORDED_REDACTED_PATH)).also {
+        require(!analysisVersionCarriesPathText(it) && it.encodeToByteArray().size <= 4096) { "compiler version is not bounded text" }
     }
 
 internal fun analysisRecordedArguments(): List<String> =

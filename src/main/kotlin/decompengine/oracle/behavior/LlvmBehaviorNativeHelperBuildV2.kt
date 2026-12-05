@@ -154,15 +154,21 @@ internal const val NATIVE_HELPER_RECORDED_COMPILER = "$NATIVE_HELPER_RECORDED_BU
 /**
  * A compiler banner is free text and may name its installation, SDK or source checkout. Both
  * shipped records keep the banner's first line but replace every whitespace-delimited run
- * containing `/` with this fixed token, so no host path (bare, quoted, embedded as `-I/...` or
- * inside a URL) can ship. The raw `--version` output stays committed by its size and SHA-256.
+ * containing `/`, `\` or a drive designator such as `C:` with this fixed token, so no host path
+ * (POSIX, drive-letter or UNC; bare, quoted, embedded as `-I/...` or inside a URL) can ship. The
+ * raw `--version` output stays committed by its size and SHA-256.
  */
 internal const val NATIVE_HELPER_RECORDED_REDACTED_PATH = "\${REDACTED_PATH}"
-private val nativeHelperSlashBearingRun = Regex("""\S*/\S*""")
+// A drive designator is one letter and a colon that does not continue a longer word or number.
+private val nativeHelperPathText = Regex("""[/\\]|(?<![A-Za-z0-9])[A-Za-z]:""")
+private val nativeHelperPathTextRun = Regex("""\S*(?:[/\\]|(?<![A-Za-z0-9])[A-Za-z]:)\S*""")
+
+/** Shared by the producer and its verifiers: a recorded version may carry none of these. */
+internal fun nativeHelperVersionCarriesPathText(version: String): Boolean = nativeHelperPathText.containsMatchIn(version)
 
 internal fun nativeHelperRecordedCompilerVersion(firstLine: String): String =
-    nativeHelperSlashBearingRun.replace(firstLine, Regex.escapeReplacement(NATIVE_HELPER_RECORDED_REDACTED_PATH)).also {
-        require('/' !in it && it.encodeToByteArray().size <= 4096) { "compiler version is invalid" }
+    nativeHelperPathTextRun.replace(firstLine, Regex.escapeReplacement(NATIVE_HELPER_RECORDED_REDACTED_PATH)).also {
+        require(!nativeHelperVersionCarriesPathText(it) && it.encodeToByteArray().size <= 4096) { "compiler version is invalid" }
     }
 
 internal fun nativeHelperRecordedArguments(): List<String> =

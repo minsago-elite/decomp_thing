@@ -334,7 +334,7 @@ internal object AnalysisNativeIoHelper {
         val compilerPath = compiler.string("path")
         require(compilerPath == ANALYSIS_IO_RECORDED_COMPILER && compiler.number("bytes") in 1..(512L * 1024 * 1024) &&
             sha256Pattern.matches(compiler.string("sha256")) && compiler.string("version").isNotBlank() &&
-            '/' !in compiler.string("version"))
+            !analysisVersionCarriesPathText(compiler.string("version")))
         require(compiler.array("versionCommand").map(::jsonString) == listOf(compilerPath, "--version"))
         verifySuccessfulResult(compiler.obj("result"))
         val compilation = root.obj("compilation")

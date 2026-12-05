@@ -59,7 +59,9 @@ class BuildRecordPathsTest(unittest.TestCase):
     def test_quoted_embedded_and_relative_path_text_fails_in_any_field(self):
         banners = ("cc 1.0 ('/home/builder/sdk')", 'cc 1.0 "/home/builder/sdk"', "cc 1.0 -I/home/builder/sdk",
                    "cc 1.0 --sysroot=/opt/sdk", "cc 1.0 [/opt/sdk]", "cc 1.0 prefix:/opt/sdk", "cc 1.0 ~/sdk",
-                   "cc 1.0 sdk/bin", "cc 1.0 (file:///home/builder/sdk)", "cc 1.0 ${BUILD_ROOT}/compiler")
+                   "cc 1.0 sdk/bin", "cc 1.0 (file:///home/builder/sdk)", "cc 1.0 ${BUILD_ROOT}/compiler",
+                   "cc SDK C:\\Users\\builder\\sdk", "cc SDK 'C:\\Users\\builder\\sdk'", "cc -IC:\\sdk",
+                   "cc \\\\buildhost\\share\\sdk", "cc sdk\\bin", "cc D:sdk", "cc (D:sdk)", "cc --sysroot=D:sdk")
         for name in reproducible_jar.BUILD_RECORDS:
             for banner in banners:
                 with self.subTest(name=name, banner=banner):
@@ -84,13 +86,44 @@ class BuildRecordPathsTest(unittest.TestCase):
                 self.assertEqual([f"build-host path text in {name}: compilation.environment.HOME"],
                                  reproducible_jar.build_record_path_failures(archive))
 
-    def test_neutralized_banner_passes(self):
-        archive = records()
+    def test_neutralized_and_colon_bearing_plain_banners_pass(self):
+        for banner in ("cc 1.0 ${REDACTED_PATH}", "cc: (Distribution 4:14.2.0-1) 14.2.0", "cc 1.0 target:x86_64"):
+            with self.subTest(banner=banner):
+                archive = records()
+                for name in reproducible_jar.BUILD_RECORDS:
+                    document = json.loads(archive[name])
+                    document["compiler"]["version"] = banner
+                    archive[name] = json.dumps(document).encode()
+                self.assertEqual([], reproducible_jar.build_record_path_failures(archive))
+
+    def test_windows_spellings_fail_in_recipe_fields_too(self):
+        for field, value in (("HOME", "C:\\Users\\builder"), ("TMPDIR", "${BUILD_ROOT}\\tmp"), ("PATH", "C:/usr/bin:/bin")):
+            with self.subTest(field=field):
+                archive = records()
+                name = reproducible_jar.BUILD_RECORDS[0]
+                document = json.loads(archive[name])
+                document["compilation"]["environment"][field] = value
+                archive[name] = json.dumps(document).encode()
+                self.assertEqual([f"build-host path text in {name}: compilation.environment.{field}"],
+                                 reproducible_jar.build_record_path_failures(archive))
+
+    def test_member_names_are_scanned_like_values(self):
         for name in reproducible_jar.BUILD_RECORDS:
-            document = json.loads(archive[name])
-            document["compiler"]["version"] = "cc 1.0 ${REDACTED_PATH}"
-            archive[name] = json.dumps(document).encode()
-        self.assertEqual([], reproducible_jar.build_record_path_failures(archive))
+            for key in ("/home/builder/sdk", "sdk/bin", "C:\\Users\\builder\\sdk", "\\\\buildhost\\share", "D:sdk",
+                        "${BUILD_ROOT}/compiler"):
+                with self.subTest(name=name, key=key, place="document"):
+                    archive = records()
+                    archive[name] = json.dumps({key: True}).encode()
+                    self.assertEqual([f"build-host path text in {name}: member name 0 of the document"],
+                                     reproducible_jar.build_record_path_failures(archive))
+                with self.subTest(name=name, key=key, place="nested"):
+                    archive = records()
+                    document = json.loads(archive[name])
+                    # A clean value or a nested object under the name must not excuse it.
+                    document["compilation"]["environment"][key] = {"nested": ["${BUILD_ROOT}/home"]}
+                    archive[name] = json.dumps(document).encode()
+                    self.assertEqual([f"build-host path text in {name}: member name 3 of compilation.environment"],
+                                     reproducible_jar.build_record_path_failures(archive))
 
     def test_missing_or_invalid_records_fail_closed(self):
         self.assertEqual(3, len(reproducible_jar.build_record_path_failures({})))

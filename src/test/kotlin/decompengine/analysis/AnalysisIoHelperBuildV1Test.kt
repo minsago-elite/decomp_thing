@@ -85,7 +85,8 @@ class AnalysisIoHelperBuildV1Test {
     @Test fun `compiler banner path text is neutralized in shipped metadata while the raw output stays committed`() = withAnalysisBuildDirectory { root ->
         // A toolchain may print its installation, SDK or include roots in `--version`; none of that
         // is under the checkout, so only the producer can keep it out of the shipped record.
-        val banner = "cc 1.0 ('/home/builder/sdk') -I/home/builder/include \"/opt/sdk\"\nInstalledDir: /home/builder/sdk/bin\n"
+        val banner = "cc 1.0 ('/home/builder/sdk') -I/home/builder/include \"/opt/sdk\" C:\\Users\\builder\\sdk " +
+            "\\\\buildhost\\share\\sdk D:sdk\nInstalledDir: /home/builder/sdk/bin\n"
         val compilerExecutable = root.resolve("cc")
         Files.writeString(compilerExecutable, "#!/bin/sh\nif [ \"\$1\" = --version ]; then cat <<'BANNER'\n${banner}BANNER\nexit 0; fi\n" +
             "exec '${analysisTestCompiler().toString().replace("'", "'\\''")}' \"\$@\"\n")
@@ -95,19 +96,21 @@ class AnalysisIoHelperBuildV1Test {
         val record = OracleJson.parseCanonical(recordBytes) as JsonObject
         val compiler = record.getValue("compiler") as JsonObject
         val token = ANALYSIS_IO_RECORDED_REDACTED_PATH
-        assertEquals(JsonPrimitive("cc 1.0 $token $token $token"), compiler["version"])
+        assertEquals(JsonPrimitive("cc 1.0 $token $token $token $token $token $token"), compiler["version"])
         val result = compiler.getValue("result") as JsonObject
         assertEquals(JsonPrimitive(banner.encodeToByteArray().size), result["stdoutBytes"])
         assertEquals(JsonPrimitive(analysisBuildSha256(banner.encodeToByteArray())), result["stdoutSha256"])
         for (name in listOf("build-v1.json", tuple.fileName.toString())) {
             val text = Files.readString(tuple.resolveSibling(name))
             assertTrue("builder" !in text && "/opt" !in text && root.toString() !in text, text)
+            assertTrue('\\' !in text && "buildhost" !in text && "Users" !in text && "D:sdk" !in text, text)
         }
         // The installed verifier accepts the neutralized record and refuses the raw banner even
         // when the tuple's record size and digest are rebound to the rewritten bytes.
         val properties = AnalysisNativeIoHelper.parseProperties(Files.readAllBytes(tuple))
         AnalysisNativeIoHelper.verifyBuildRecord(recordBytes, properties)
-        for (version in listOf(banner.lineSequence().first(), "cc 1.0 -I/home/builder/include", "cc 1.0 sdk/bin")) {
+        for (version in listOf(banner.lineSequence().first(), "cc 1.0 -I/home/builder/include", "cc 1.0 sdk/bin",
+            "cc SDK C:\\Users\\builder\\sdk", "cc \\\\buildhost\\share\\sdk", "cc sdk\\bin", "cc D:sdk", "cc ('C:sdk')")) {
             val rewritten = OracleJson.canonicalBytes(JsonObject(record + ("compiler" to JsonObject(compiler + ("version" to JsonPrimitive(version))))))
             val rebound = properties + mapOf("buildRecordBytes" to rewritten.size.toString(), "buildRecordSha256" to analysisBuildSha256(rewritten))
             assertFailsWith<IllegalArgumentException>(version) { AnalysisNativeIoHelper.verifyBuildRecord(rewritten, rebound) }
@@ -118,10 +121,16 @@ class AnalysisIoHelperBuildV1Test {
         val token = ANALYSIS_IO_RECORDED_REDACTED_PATH
         assertEquals("cc (Distribution 14.2.0-1) 14.2.0", analysisRecordedCompilerVersion("cc (Distribution 14.2.0-1) 14.2.0"))
         for (run in listOf("/home/builder/sdk", "'/home/builder/sdk'", "(\"/home/builder/sdk\")", "-I/home/builder/sdk", "--sysroot=/opt/sdk",
-            "~/sdk", "sdk/bin", "file:///home/builder/sdk", "https://example.invalid/toolchain.git", "/")) {
+            "~/sdk", "sdk/bin", "file:///home/builder/sdk", "https://example.invalid/toolchain.git", "/",
+            "C:\\Users\\builder\\sdk", "'C:\\Users\\builder\\sdk'", "-IC:\\sdk", "\\\\buildhost\\share\\sdk", "sdk\\bin", "\\", "D:sdk",
+            "(D:sdk)", "--sysroot=D:sdk", "C:")) {
             assertEquals("cc 1.0 $token end", analysisRecordedCompilerVersion("cc 1.0 $run end"), run)
         }
         assertEquals("$token $token", analysisRecordedCompilerVersion("/home/my user/sdk"))
+        // A colon after a longer word or a number is ordinary banner text, not a drive designator.
+        for (plain in listOf("cc: (Distribution 4:14.2.0-1) 14.2.0", "cc 1.0 target:x86_64 epoch 1:2")) {
+            assertEquals(plain, analysisRecordedCompilerVersion(plain))
+        }
         assertFailsWith<IllegalArgumentException> { analysisRecordedCompilerVersion("/ ".repeat(2048)) }
     }
 
