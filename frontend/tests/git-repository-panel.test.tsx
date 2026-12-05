@@ -95,6 +95,8 @@ it('distinguishes sanitized repository-read failure classes without enabling ini
     ['untrusted', new ApiClientError('http_error', { status: 503, serverCode: 'REPOSITORY_CONFIG_UNTRUSTED', requestId: reference }), 'Repository state could not be verified.', true],
     ['capability', new ApiClientError('http_error', { status: 503, serverCode: 'CAPABILITY_UNAVAILABLE', requestId: reference }), 'Git or repository storage is unavailable on the server.', true],
     ['storage', new ApiClientError('http_error', { status: 503, serverCode: 'STORAGE_UNAVAILABLE', requestId: reference }), 'Git or repository storage is unavailable on the server.', true],
+    ['unsupported repository', new ApiClientError('http_error', { status: 503, serverCode: 'REPOSITORY_UNSUPPORTED', requestId: reference }), 'Git or repository storage is unavailable on the server.', true],
+    ['unavailable repository', new ApiClientError('http_error', { status: 503, serverCode: 'REPOSITORY_UNAVAILABLE', requestId: reference }), 'Git or repository storage is unavailable on the server.', true],
     ['server', new ApiClientError('http_error', { status: 500, serverCode: 'INTERNAL_ERROR', requestId: reference }), 'Repository state could not be read.', true],
   ];
   const messages = new Set<string>();
@@ -110,7 +112,7 @@ it('distinguishes sanitized repository-read failure classes without enabling ini
     expect(text.includes(`Reference ID: ${reference}.`)).toBe(hasReference);
     for (const leaked of ['SESSION_EXPIRED', 'ACCESS_DENIED', 'NOT_FOUND', 'PRIVATE_DIAGNOSTIC',
       'CORRUPT_WORKFLOW_STATE', 'INTERNAL_ERROR', 'REPOSITORY_CORRUPT', 'REPOSITORY_CONFIG_UNTRUSTED',
-      'CAPABILITY_UNAVAILABLE', 'STORAGE_UNAVAILABLE', 'ApiClientError', 'Web API request failed'])
+      'CAPABILITY_UNAVAILABLE', 'STORAGE_UNAVAILABLE', 'REPOSITORY_UNSUPPORTED', 'REPOSITORY_UNAVAILABLE', 'ApiClientError', 'Web API request failed'])
       expect(text).not.toContain(leaked);
     expect(text).not.toMatch(/\n\s+at\s/);
     expect(screen.getByRole('heading', { name: 'Source repository' })).toBeTruthy();

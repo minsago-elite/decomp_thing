@@ -106,7 +106,7 @@ export function GitRepositoryPanel({ job, capabilities, basePath, session, onDel
           : status === 503 ? copy.unavailableNow
           : copy.initializationUnconfirmed
         : ['REPOSITORY_CORRUPT', 'REPOSITORY_CONFIG_UNTRUSTED'].includes(serverCode) ? copy.readUnverified
-        : ['CAPABILITY_UNAVAILABLE', 'STORAGE_UNAVAILABLE'].includes(serverCode) ? copy.unavailableNow
+        : ['CAPABILITY_UNAVAILABLE', 'STORAGE_UNAVAILABLE', 'REPOSITORY_UNSUPPORTED', 'REPOSITORY_UNAVAILABLE'].includes(serverCode) ? copy.unavailableNow
         : {
           session: copy.readSessionExpired,
           denied: copy.readDenied,
