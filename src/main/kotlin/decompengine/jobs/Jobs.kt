@@ -35,7 +35,17 @@ import kotlin.io.path.isRegularFile
 open class JobStoreException(message: String) : RuntimeException(message)
 
 /** A contained read saw its file or a path binding change (concurrent publication or deletion). */
-class ArtifactChangedException(message: String) : JobStoreException(message)
+open class ArtifactChangedException(message: String) : JobStoreException(message)
+
+/**
+ * What existing capture callers always saw for an unavailable artifact, carrying evidence that it changed
+ * (replaced, vanished or a different object during authentication, or a pinned directory gone). Only a
+ * fail-closed projection receipt treats it as a change.
+ */
+internal class ArtifactObservedChangeException(message: String) : JobStoreException(message)
+
+/** What existing capture callers always saw for a failed path revalidation, without evidence of a change. */
+internal class ArtifactRevalidationUnavailableException(message: String) : ArtifactChangedException(message)
 
 /**
  * A passive, verification-scoped metadata receipt for one contained regular file. [sha256] is the
@@ -269,6 +279,23 @@ class JobStore internal constructor(
         return current
     }
 
+    /**
+     * Stages one reserved run-level sidecar beside the run's reports (written and forced, not yet visible under
+     * its name). The caller rechecks its authority, then [StagedRunSidecar.publish]es it atomically and commits
+     * its digest; a crash leaves at most an uncommitted file or a staging file, both reserved names.
+     */
+    internal fun stageRunSidecar(jobId: String, runId: String, name: String, bytes: ByteArray): StagedRunSidecar {
+        require(name in RunSidecars.NAMES) { "unreserved run sidecar name" }
+        val directory = runReportsDirectory(jobId, runId)
+        val temporary = Files.createTempFile(directory, RunSidecars.stagingPrefix(name), RunSidecars.STAGING_SUFFIX)
+        try { AtomicJobMetadataPublisher.writeAndForce(temporary, bytes) }
+        catch (failure: Throwable) {
+            try { Files.deleteIfExists(temporary) } catch (cleanup: Exception) { failure.addSuppressed(cleanup) }
+            throw failure
+        }
+        return StagedRunSidecar(temporary, directory.resolve(name), directory)
+    }
+
     internal fun resolveRunArtifact(jobId: String, runId: String, relativePath: String): Path {
         require(relativePath.isNotBlank() && !relativePath.contains('\\')) { "invalid workflow artifact path" }
         val segments = relativePath.split('/')
@@ -314,10 +341,16 @@ class JobStore internal constructor(
                 parts.size <= 32 && parts.none { it.isBlank() || it == "." || it == ".." }
             }
         ) { "artifact path must be a canonical report path" }
+        val hooks = artifactCaptureHooks
         return contained("artifact", preserveInitialAbsence = distinguishInitialAbsence) {
-            readStableRegularFile(root, "$jobId/$relativePath", maximumBytes).requireSingleName("artifact")
+            readStableRegularFile(root, "$jobId/$relativePath", maximumBytes, afterAuthorization = hooks?.afterAuthorization,
+                cancellationCheck = hooks?.cancellationCheck ?: {}).requireSingleName("artifact")
         }
     }
+
+    /** Test seam only (null in production): drives the real pinned reader of this store's artifact captures. */
+    internal class ArtifactCaptureHooks(val afterAuthorization: (() -> Unit)?, val cancellationCheck: () -> Unit)
+    @Volatile internal var artifactCaptureHooks: ArtifactCaptureHooks? = null
 
     /**
      * The one containment boundary for job storage reads: every report, input, source and archive
@@ -332,10 +365,16 @@ class JobStore internal constructor(
     } catch (missing: decompengine.repair.StableRegularFileAbsentException) {
         if (preserveInitialAbsence) throw missing
         throw JobStoreException("$subject is unavailable or its path changed")
+    } catch (_: decompengine.repair.StableRevalidationUnavailableException) {
+        throw ArtifactRevalidationUnavailableException("$subject changed while it was read")
     } catch (_: decompengine.repair.StableFileChangedException) {
         throw ArtifactChangedException("$subject changed while it was read")
     } catch (_: decompengine.repair.StableFileUnavailableException) {
         throw JobStoreException("$subject is unavailable")
+    } catch (_: decompengine.acp.LinuxRegularFileChangedException) {
+        throw ArtifactObservedChangeException("$subject is unavailable or its path changed")
+    } catch (_: decompengine.acp.LinuxPinnedBindingChangedException) {
+        throw ArtifactObservedChangeException("$subject is unavailable or its path changed")
     } catch (_: IOException) {
         throw JobStoreException("$subject is unavailable or its path changed")
     }
@@ -467,6 +506,41 @@ class JobStore internal constructor(
             relativePath.split('/').let { parts -> parts.size <= 32 && parts.none { it.isBlank() || it == "." || it == ".." } }
         ) { "artifact path must be a canonical report path" }
         return streamContainedFile(jobId, relativePath, declaredSize, consume, cancellationCheck)
+    }
+
+    /**
+     * A bounded streaming SHA-256 receipt of one canonical report artifact: the same pinned-descriptor, single-name
+     * and revalidation rules as [streamArtifact], without retaining or classifying the body.
+     */
+    internal fun digestArtifact(jobId: String, relativePath: String, maximumBytes: Long,
+        namedOpenProbe: ((String) -> Unit)? = null): decompengine.repair.StableFileDigest {
+        jobDirectory(jobId)
+        requireCanonicalReportPath(relativePath)
+        var authorized = -1L
+        return try {
+            decompengine.repair.hashStableRegularFile(root, "$jobId/$relativePath", { size ->
+                if (size > maximumBytes) throw decompengine.repair.RepairBudgetExceededException("receipt exceeds read limit")
+                authorized = size
+            }, { _, total ->
+                if (total > authorized) throw decompengine.repair.StableFileChangedException("artifact grew while it was read")
+            }, {},
+                validateMetadata = { descriptor ->
+                    if (descriptor.identity.linkCount != 1) throw JobStoreException("artifact has more than one filesystem name")
+                }, classifyUtf8 = false, chunkBytes = 256 * 1024, namedOpenProbe = namedOpenProbe)
+        } catch (_: decompengine.repair.StableRevalidationUnavailableException) {
+            // Revalidation failed without evidence of a change (descriptor exhaustion, an I/O fault): unavailable.
+            throw JobStoreException("artifact is unavailable or its path changed")
+        } catch (_: decompengine.repair.StableFileChangedException) {
+            // A change observed while hashing is never "unavailable".
+            throw ArtifactChangedException("artifact changed while it was hashed")
+        } catch (_: decompengine.acp.LinuxRegularFileChangedException) {
+            // Substitution or disappearance during named authentication, or a different object on reopen.
+            throw ArtifactChangedException("artifact changed while it was authenticated")
+        } catch (_: decompengine.repair.StableFileUnavailableException) {
+            throw JobStoreException("artifact is unavailable")
+        } catch (_: IOException) {
+            throw JobStoreException("artifact is unavailable or its path changed")
+        }
     }
 
     /** Inventory input reads retain the store's private upload ceiling, with the same admission accounting. */
@@ -794,3 +868,31 @@ private fun JsonObject.long(name: String): Long = getValue(name).jsonPrimitive.l
     requireNotNull(it.longOrNull) { "job metadata requires a JSON integer" }
 }
 private fun JsonObject.jsonObject(name: String): JsonObject = getValue(name).jsonObject
+
+/** A staged run sidecar: [publish] atomically replaces its final name; [discard] removes whatever is still staged. */
+internal class StagedRunSidecar internal constructor(private val temporary: Path, private val destination: Path, private val directory: Path) {
+    fun publish() {
+        AtomicJobMetadataPublisher.replace(temporary, destination)
+        AtomicJobMetadataPublisher.confirmDirectory(directory)
+    }
+    fun discard() { Files.deleteIfExists(temporary) }
+}
+
+/**
+ * Reserved run-level sidecar names: the final names under `reports/runs/<run>/` and their staging files. They are
+ * server-owned accelerators, never legacy report artifacts: listings and the path-based attachment route refuse them.
+ */
+internal object RunSidecars {
+    const val STRUCTURE_PROJECTION = "structure-projection-v1.bin"
+    val NAMES = setOf(STRUCTURE_PROJECTION)
+    const val STAGING_SUFFIX = ".staged"
+    fun stagingPrefix(name: String) = ".$name."
+
+    /** Whether [relativePath] (store-relative, e.g. `reports/runs/<run>/<name>`) names a reserved sidecar or its staging file. */
+    fun isReserved(relativePath: String): Boolean {
+        val segments = relativePath.split('/')
+        if (segments.size != 4 || segments[0] != "reports" || segments[1] != "runs" || segments[2].isEmpty()) return false
+        val name = segments[3]
+        return name in NAMES || NAMES.any { name.startsWith(stagingPrefix(it)) && name.endsWith(STAGING_SUFFIX) }
+    }
+}

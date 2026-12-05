@@ -467,11 +467,11 @@ private fun immutableSortedEntityIds(values: List<String>, path: String, checkpo
     return Collections.unmodifiableList(sorted)
 }
 
+/** [values] is already sorted; equal neighbors are the only possible duplicates, so no set is allocated. */
 private fun requireEntityIdsUnique(values: List<String>, path: String, checkpoint: (() -> Unit)?) {
-    val seen = HashSet<String>(values.size)
-    values.forEachIndexed { index, value ->
+    for (index in 1 until values.size) {
         if (index % 1024 == 0) checkpoint?.invoke()
-        require(seen.add(value)) { "source tree manifest entity IDs must be unique: $path" }
+        require(values[index - 1] != values[index]) { "source tree manifest entity IDs must be unique: $path" }
     }
 }
 

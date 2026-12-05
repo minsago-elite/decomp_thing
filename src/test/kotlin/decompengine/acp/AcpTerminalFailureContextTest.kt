@@ -13,6 +13,35 @@ import kotlin.test.assertTrue
 /** Authored Throwable/record data only: no broker, boundary, native query, process or host fixture. */
 class AcpTerminalFailureContextTest {
     @Test
+    fun `a named file that vanishes during authentication keeps the io cause label (#536)`() {
+        val parent = java.nio.file.Files.createDirectories(java.nio.file.Path.of("build/test-tmp/acp-named-auth").toAbsolutePath())
+        val root = java.nio.file.Files.createTempDirectory(parent, "case-").toAbsolutePath().normalize()
+        try {
+            LinuxFilesystemSyscalls.requireSupported(root)
+            for ((name, expected) in listOf("vanished" to "io", "replaced" to "named-file-replaced")) {
+                val file = root.resolve(name)
+                java.nio.file.Files.write(file, byteArrayOf(1, 2, 3))
+                // The real authentication used by the runtime snapshot path, with the name changed inside its window.
+                val failure = LinuxFilesystemSyscalls.openRoot(root).use { directory ->
+                    kotlin.test.assertFailsWith<LinuxRegularFileChangedException>(name) {
+                        LinuxFilesystemSyscalls.openRegularFileAtOrNull(directory.fd, name) {
+                            if (name == "vanished") java.nio.file.Files.delete(file)
+                            else {
+                                val replacement = root.resolve("$name.next")
+                                java.nio.file.Files.write(replacement, byteArrayOf(1, 2, 3))
+                                java.nio.file.Files.move(replacement, file, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                                    java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                            }
+                        }
+                    }
+                }
+                val context = assertNotNull(captureTerminalLaunchFailure(AcpTerminalFailureSite.SANDBOX_LAUNCH, failure)).text
+                assertEquals("site=SANDBOX_LAUNCH;chain=complete;causes=[$expected]", context, name)
+            }
+        } finally { root.toFile().deleteRecursively() }
+    }
+
+    @Test
     fun `retains only closed syscall categories without private messages paths or stack frames`() {
         val syscall = LinuxSyscallException("PRIVATE-operation /PRIVATE/path", 13)
         val failure = IOException("PRIVATE-message", syscall).apply {

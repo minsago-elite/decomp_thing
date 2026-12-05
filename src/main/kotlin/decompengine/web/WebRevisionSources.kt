@@ -16,6 +16,8 @@ import kotlinx.serialization.json.*
 /** A persisted candidate reference, never an attestation of execution or accepted publication. */
 internal data class WebRevisionSourceReference(
     val jobId: String, val runId: String, val revisionId: String, val sourceSha256: String, val attemptVersion: String,
+    /** The attempt's committed structure projection sidecar, if a trusted publisher recorded one. */
+    val structureProjection: decompengine.jobs.WorkflowStructureProjection? = null,
 )
 
 internal fun selectWebRevisionSource(
@@ -34,7 +36,7 @@ internal fun selectWebRevisionSource(
         (other.candidate?.let { it.revisionId == revisionId && it.sourceSha256 != candidate.sourceSha256 } == true) ||
             (other.acceptedRevision?.let { it.revisionId == revisionId && it.sourceSha256 != candidate.sourceSha256 } == true)
     }) revisionSourceChanged()
-    return WebRevisionSourceReference(jobId, runId, revisionId, candidate.sourceSha256, attempt.version)
+    return WebRevisionSourceReference(jobId, runId, revisionId, candidate.sourceSha256, attempt.version, attempt.structureProjection)
 }
 
 /**
@@ -77,12 +79,12 @@ internal class WebRevisionSourceSnapshot(
     init {
         require(manifestSha256.matches(SHA256) && descriptorSha256.matches(SHA256) && reference.sourceSha256.matches(SHA256))
         require(files.size in 1..WebSourceCatalogSnapshot.MAXIMUM_FILES && files.any { it.committedInput })
-        require(files.map { it.evidence.path }.distinct().size == files.size)
         this.files = Collections.unmodifiableList(files.sortedBy { it.evidence.path })
+        require((1 until this.files.size).all { this.files[it - 1].evidence.path != this.files[it].evidence.path })
         inputFiles = Collections.unmodifiableList(this.files.filter { it.committedInput })
         identityFiles = Collections.unmodifiableList(inputFiles + this.files.filterNot { it.committedInput })
         identityIndices = identityFiles.withIndex().associate { it.value.evidence.path to it.index }
-        metadataVersion = revisionSourceDigest("revision-source-metadata-v1\n$manifestSha256\n$descriptorSha256\n${reference.sourceSha256}\n")
+        metadataVersion = revisionSourceMetadataVersion(manifestSha256, descriptorSha256, reference.sourceSha256)
     }
 
     /** Unnegotiated v1 responses retain the original canonical-input inventory and non-null size type. */
@@ -92,6 +94,8 @@ internal class WebRevisionSourceSnapshot(
 
     fun identityIndex(file: WebRevisionSourceFile): Int = identityIndices.getValue(file.evidence.path)
     fun fileId(file: WebRevisionSourceFile): String = revisionSourceFileId(reference, identityIndex(file), file.evidence.path)
+    /** Every file's [fileId], keyed by path in identity order, with one digest prefix for the whole batch. */
+    fun fileIds(): Map<String, String> = revisionSourceFileIds(reference, identityFiles.map { it.evidence.path })
 
     private companion object { val SHA256 = Regex("[a-f0-9]{64}") }
 }
@@ -116,7 +120,6 @@ internal fun parseWebRevisionSourceInputs(
     require(records.size in 1..WebSourceCatalogSnapshot.MAXIMUM_FILES)
     val expected = manifest.files.filter { ProjectFileRole.BUILD_INPUT in it.roles }.associateBy { it.path }
     require(expected.isNotEmpty() && expected.values.any { ProjectFileRole.BUILD_DEFINITION in it.roles })
-    val paths = ArrayList<String>(records.size)
     val files = records.map { value ->
         val item = value as? JsonObject ?: error("Source input descriptor is invalid.")
         require(item.keys == REVISION_SOURCE_INPUT_KEYS)
@@ -128,18 +131,28 @@ internal fun parseWebRevisionSourceInputs(
         val size = item["bytes"] as? JsonPrimitive ?: error("Source input descriptor is invalid.")
         require(!size.isString && size.content.matches(REVISION_SOURCE_INPUT_SIZE))
         val bytes = requireNotNull(size.longOrNull)
-        paths += path
         WebRevisionSourceFile(evidence, bytes)
     }
-    require(paths == paths.sorted() && paths.distinct().size == paths.size)
-    if (paths.toSet() != expected.keys) revisionSourceChanged()
+    // Each row already matched a manifest input. Strict ordering and equal counts prove exact coverage.
+    require((1 until files.size).all { files[it - 1].evidence.path < files[it].evidence.path })
+    if (files.size != expected.size) revisionSourceChanged()
     // Identical to the existing build/repair source preimage, including UTF-16 path length and exact decimal sizes.
-    val canonical = files.joinToString("") { "${it.evidence.path.length}:${it.evidence.path}:${it.sizeBytes}:${it.evidence.sha256}\n" }
+    val canonical = buildString {
+        for (file in files) {
+            val path = file.evidence.path
+            append(path.length).append(':').append(path).append(':')
+            append(file.sizeBytes).append(':').append(file.evidence.sha256).append('\n')
+        }
+    }
     if (revisionSourceDigest(canonical) != reference.sourceSha256) revisionSourceChanged()
     // Remaining manifest entries are reachable for inspection; they never enter the source revision digest.
     val recorded = manifest.files.filter { ProjectFileRole.BUILD_INPUT !in it.roles }.map { WebRevisionSourceFile(it, null) }
     return WebRevisionSourceSnapshot(reference, manifestSha256, descriptorSha256, files + recorded)
 }
+
+/** The metadata version of one manifest/descriptor capture of a source revision. */
+internal fun revisionSourceMetadataVersion(manifestSha256: String, descriptorSha256: String, sourceSha256: String): String =
+    revisionSourceDigest("revision-source-metadata-v1\n$manifestSha256\n$descriptorSha256\n$sourceSha256\n")
 
 internal fun revisionSourceChanged(): Nothing = throw WebAccessDenied(409, "SOURCE_REVISION_CHANGED",
     "The selected revision could not be captured consistently. Refresh its source listing.")

@@ -47,7 +47,10 @@ internal fun listLegacyArtifactSummaries(context: WebReportContext, recordedRepa
             require(++entries <= 10_000) { "report listing exceeds its entry bound" }
             if (attributes.isRegularFile) {
                 val relative = root.relativize(file).toString().replace('\\', '/')
-                summaries += WebArtifactSummary("${context.artifactPrefix}/$relative", file.fileName.toString(), attributes.size())
+                // Reserved run sidecars (and their staging files) are server state, not reports.
+                if (!decompengine.jobs.RunSidecars.isReserved("${context.artifactPrefix}/$relative")) {
+                    summaries += WebArtifactSummary("${context.artifactPrefix}/$relative", file.fileName.toString(), attributes.size())
+                }
             }
             return FileVisitResult.CONTINUE
         }
