@@ -362,8 +362,12 @@ the predecessor, its version, the mode and the expected input, so a keyed replay
 returns the same new attempt with `Idempotency-Replayed: true` before any
 eligibility, capacity or capability check, and never schedules again. Without
 registered workflows or retained keyed receipts the route answers 503
-`CAPABILITY_UNAVAILABLE` without reading the body. Production evidence-only reconstruction supports project-evidence resume. Exploration, agent
-reconstruction and repair have no continuation and report `RESUME_UNSUPPORTED` for resume.
+`CAPABILITY_UNAVAILABLE` without reading the body. Production evidence-only
+reconstruction supports project-evidence resume. Exploration, agent reconstruction
+and repair have no continuation and report `RESUME_UNSUPPORTED` for resume.
+The agent reconstruction option declares the read-only `AgentSessionJournal`
+checkpoint policy (#2018); live agent-session resume is pending B2 in
+[#2020](https://github.com/minsago-elite/decomp_thing/issues/2020) (#68).
 
 `GET R/controls` returns `attemptControls`: the run version and state, the
 recorded input revision, `cancel`, `retry` and `resume` each with `available`
@@ -488,7 +492,34 @@ job, run, upload SHA-256, reconstruction profile SHA-256, and the exact length a
 of `analysis/reports/program_model.json` (at most 1 MiB). At dispatch, the successor captures
 the verified model and rebuilds in a private workspace without launching Ghidra. The successor’s
 reports become visible together after its writers stop. A successor records a checkpoint only after
-the verified model and its destination directories have been synchronized. An explicit retry starts a
+the verified model and its destination directories have been synchronized.
+
+Agent reconstruction registers no continuation, so `POST R/recover` and
+`GET R/controls` report its resume as `RESUME_UNSUPPORTED`. Its read-only checkpoint policy, `AgentSessionCheckpointPolicy`, reconciles each module
+journal under the predecessor's `.decomp-agent-sessions` through
+`AgentSessionJournal.inspect`. Inspection is bounded and read-only: it never locks,
+quarantines or records a decision. A quarantined or failed-load session maps to
+`SESSION_QUARANTINED`, unverified process cleanup to `CLEANUP_UNVERIFIED`, a
+workspace that differs from the durable hashes to `WORKSPACE_UNVERIFIED`, a tampered
+or misfiled journal to `CHECKPOINT_MISMATCH`, no completed conversation to
+`CHECKPOINT_MISSING`, and completed, cleanup-verified journals to a verified
+`agent-session` checkpoint. That checkpoint is an upper bound and is covered only by
+fixture journals. Inspection reads descriptor-relative: ancestors are opened without
+following links, entries are pinned and their type, permissions, link count and
+lock inode are checked before any readable open, and each name is revalidated after
+its read. A final bounded pass rechecks every journal's record, markers and directory
+membership before `Verified` is returned. Its threat model: inspection is an advisory,
+point-in-time, read-only check. The journal directory is private to its owner (same
+uid), and the owner's publication protocol is trusted. A hostile same-uid process that
+renames entries inside the owner's journal is out of scope, because it could already
+rewrite anything there; for example, renaming the lock inode over `session.json`
+between the alias check and the read could release the owner's lock, and the owner
+protocol never does that. A verified result authorizes nothing by itself: any future
+live resume ([#2020](https://github.com/minsago-elite/decomp_thing/issues/2020), B2)
+must revalidate the journal under the owner's own lock before acting on it. Agent execution also stays fenced by module-compilation
+containment. Live agent-session resume is pending B2 in
+[#2020](https://github.com/minsago-elite/decomp_thing/issues/2020). 
+An explicit retry starts a
 fresh linked attempt with the predecessor's own option and recorded (possibly
 lowered) limits; recovery never raises them. A new recovery command passes the same
 runtime-prerequisite admission as a fresh start, including the bounded sandbox check

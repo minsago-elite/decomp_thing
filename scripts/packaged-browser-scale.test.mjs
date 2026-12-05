@@ -4,7 +4,7 @@ import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import {
   D0_API_REQUEST_BUDGETS, D0_BUDGETS, D0_CONSTRAINED_BUDGETS, QUERY_BOUND, SCALE_PROFILES,
-  evaluateApiRequestBudgetGate, evaluateBudgetGate, evaluateBudgets, percentile,
+  capturedRefusalBytes, evaluateApiRequestBudgetGate, evaluateBudgetGate, evaluateBudgets, percentile, refusalWireHead,
   processTreeRssBytes, requestClass, requestHeadBytes, rssSampler, scaleProfile, seedScale, summarizeRequests,
 } from './packaged-browser-scale.mjs';
 
@@ -114,6 +114,21 @@ test('request records keep only privacy-safe classes and exact byte totals', () 
       loaderAbortsAfterConsumption: 1, latencyP95Ms: 12, latencyMaxMs: 12 },
   });
   assert.ok(!JSON.stringify(summary).includes('secret'));
+});
+
+test('aborted refusal transfer requires matching wire headers, captured length and request ID', () => {
+  const headers = 'HTTP/1.1 503 Service Unavailable\r\nContent-Length: 228\r\n\r\n';
+  const response = { requestId: 'a.2', bodyBytes: 228, wireHead: refusalWireHead(headers) };
+  const page = { requestId: 'a.2' };
+  assert.equal(capturedRefusalBytes(response, page), Buffer.byteLength(headers) + 228);
+  assert.equal(capturedRefusalBytes(response, { requestId: 'b.2' }), null);
+  assert.equal(capturedRefusalBytes({ ...response, bodyBytes: 227 }, page), null);
+  assert.equal(capturedRefusalBytes({ ...response, redirected: true }, page), null);
+  for (const head of [undefined, headers.replace('503', '200'), headers.slice(0, -2),
+    headers.replace('228', '228\r\nContent-Length: 228'), headers.replace('228', '228\r\nTransfer-Encoding: chunked'),
+    headers.replace('228', '228\r\nContent-Encoding: gzip')]) {
+    assert.equal(capturedRefusalBytes({ ...response, wireHead: refusalWireHead(head) }, page), null);
+  }
 });
 
 test('process-tree RSS sums descendants from a synthetic /proc and refuses no observation', async () => {

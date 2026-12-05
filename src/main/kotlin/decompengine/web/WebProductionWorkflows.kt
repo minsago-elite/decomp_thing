@@ -212,11 +212,14 @@ internal class ReconstructWorkflowAdapter(
     override val workflow = WorkflowKind.RECONSTRUCT
     private val evidenceStrategy = if (agent) null else selectWebReconstructionStrategy(
         mapOf(WEB_RECONSTRUCTION_MODE_KEY to WebReconstructionMode.EVIDENCE_ONLY.configurationValue))
-    override val checkpoints = evidenceStrategy?.let { WebEvidenceModelCheckpoint(it.profile.sha256) }
+    private val evidenceCheckpoint = evidenceStrategy?.let { WebEvidenceModelCheckpoint(it.profile.sha256) }
+    // Agent attempts reconcile their journals read-only (#2018); live agent resume is #2020.
+    override val checkpoints: DurableWebWorkflowCheckpointPolicy? =
+        if (agent) AgentSessionCheckpointPolicy() else evidenceCheckpoint
     override val continuation = evidenceStrategy?.let { strategy ->
         object : DurableWebWorkflowContinuation {
             override val publishesReportsDirectory = true
-            override fun capture(request: DurableWebWorkflowCheckpointRequest) = checkNotNull(checkpoints).capture(request)
+            override fun capture(request: DurableWebWorkflowCheckpointRequest) = checkNotNull(evidenceCheckpoint).capture(request)
 
             override fun continueFrom(context: DurableWebWorkflowContext, checkpoint: VerifiedWebCheckpoint,
                 fence: DurableWebWorkflowContinuationFence): DurableWebWorkflowOutcome = fence.launch({ Unit }) {
