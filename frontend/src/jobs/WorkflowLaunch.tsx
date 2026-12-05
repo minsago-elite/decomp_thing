@@ -170,10 +170,25 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   const [startedPath, setStartedPath] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
   const jobBusy = job.status === 'queued' || job.status === 'running';
+  const values = selected && limits ? limits : null;
+  const problems = selected && values ? Object.fromEntries(limitKeys.map(key =>
+    [key, limitProblem(key, values[key], selected.limits[key], values)])) as Record<LimitKey, string | null> : null;
+  const inputMissing = selected?.launch.input === 'recorded-required' && inputRevisionId === '';
+  const body: WorkflowStart | null = selected && values && problems && limitKeys.every(key => problems[key] === null) && !inputMissing ? {
+    workflow: selected.workflows[0]!, inputRevisionId: inputRevisionId === '' ? null : inputRevisionId,
+    harnessCapabilityId: selected.launch.harnessCapabilityId,
+    // The exact option the user chose; the server refuses rather than substitute another one.
+    launchSelection: { capabilityId: selected.id, mode: selected.launch.mode },
+    limits: selected.launch.limitsAdjustable ? { ...values } : { ...selected.limits },
+  } : null;
+  // The chosen settings alone: a newer job version observed while a command was outstanding is not a new intent.
+  const settings = body ? JSON.stringify([job.jobId, body]) : null;
+
   const preservingIntent = intent && !intent.refused && !startedPath;
-  // Keep the entire revision observation (including the accepted revision) tied to the preserved form.
+  // Pin the revision observation only for the form still representing that exact uncertain command.
+  // A different configuration needs the latest accepted revision, without discarding the uncertain retry identity.
   const revisionJob = useRef(job);
-  if (!preservingIntent) revisionJob.current = job;
+  if (!preservingIntent || intent.settings !== settings) revisionJob.current = job;
   const { revisions, failed: revisionsFailed, retry: retryRevisions } = useRevisions(basePath, revisionJob.current, selected?.launch.input === 'recorded-required'
     || selected?.launch.input === 'accepted-optional', onDeleted);
   useEffect(() => () => { active.current?.abort(); active.current = null; }, []);
@@ -226,19 +241,6 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
     if (pending) return;
     setSelectedId(option.id); setLimits({ ...option.limits }); setInputRevisionId(''); setNotice(null);
   }
-  const values = selected && limits ? limits : null;
-  const problems = selected && values ? Object.fromEntries(limitKeys.map(key =>
-    [key, limitProblem(key, values[key], selected.limits[key], values)])) as Record<LimitKey, string | null> : null;
-  const inputMissing = selected?.launch.input === 'recorded-required' && inputRevisionId === '';
-  const body: WorkflowStart | null = selected && values && problems && limitKeys.every(key => problems[key] === null) && !inputMissing ? {
-    workflow: selected.workflows[0]!, inputRevisionId: inputRevisionId === '' ? null : inputRevisionId,
-    harnessCapabilityId: selected.launch.harnessCapabilityId,
-    // The exact option the user chose; the server refuses rather than substitute another one.
-    launchSelection: { capabilityId: selected.id, mode: selected.launch.mode },
-    limits: selected.launch.limitsAdjustable ? { ...values } : { ...selected.limits },
-  } : null;
-  // The chosen settings alone: a newer job version observed while a command was outstanding is not a new intent.
-  const settings = body ? JSON.stringify([job.jobId, body]) : null;
 
   async function submit(event: Event) {
     event.preventDefault();

@@ -604,3 +604,34 @@ it('hands focus to the input heading when a capacity refusal releases pinned rev
     expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Input revision' }));
   } finally { restore(); }
 });
+
+it('loads the current accepted revision when switching workflows after an unconfirmed start', async () => {
+  const initial = { ...job, acceptedRevisionId: 'source_original' };
+  transport.post.mockRejectedValueOnce(new ApiClientError('network_error')).mockImplementationOnce(recorded());
+  transport.get.mockResolvedValueOnce({ data: { jobId: job.jobId, items: [
+    { ...run().data, runId: 'run_original', state: 'completed', resultRevisionId: 'source_original' },
+  ], page: { nextCursor: null, limit: 200, snapshotVersion: 'snapshot_2' } } });
+  const { observe, onStarted } = mount({ selected: initial, capabilities: supported('workflow-repair-agent') });
+  fireEvent.click(screen.getByLabelText('Exploration: local tools'));
+  fireEvent.click(start());
+  await screen.findByText(/did not confirm/);
+  observe({ ...initial, version: 'job_version_2', acceptedRevisionId: 'source_new' });
+  expect(transport.get).not.toHaveBeenCalled();
+  const repair = screen.getByLabelText('Repair: configured agent');
+  repair.focus();
+  fireEvent.click(repair);
+  const select = await screen.findByLabelText<HTMLSelectElement>('Input revision');
+  expect(Array.from(select.options).slice(1).map(option => [option.value, option.textContent])).toEqual([
+    ['source_new', 'Accepted revision source_new'],
+    ['source_original', 'Revision source_original from attempt run_original'],
+  ]);
+  expect(document.activeElement).toBe(repair);
+  expect(transport.get).toHaveBeenCalledOnce();
+  fireEvent.change(select, { target: { value: 'source_new' } });
+  fireEvent.click(start(/Start Repair/));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  const [first, second] = transport.post.mock.calls;
+  expect(second![3]).toMatchObject({ workflow: 'repair', inputRevisionId: 'source_new' });
+  expect(second![4].ifMatch).toBe('"job_version_2"');
+  expect(second![4].idempotencyKey).not.toBe(first![4].idempotencyKey);
+});
