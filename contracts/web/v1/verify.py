@@ -555,6 +555,72 @@ def check_structure(kind: str, data: dict) -> None:
             raise ValueError("text previews exist exactly for recorded fields")
 
 
+CORRELATION_KEYS = ("sessionIdSha256", "baselineRevisionIdSha256", "provisionalParentRevisionIdSha256")
+
+
+def check_observation_correlation(event: dict) -> None:
+    """One display row's task/session/revision correlation must be internally coherent."""
+    if event["type"] != "workflow.observation":
+        return
+    payload = event["payload"]
+    fields = payload["fields"]
+    finished = payload["observationKind"] == "agent_finished"
+    if "provisionalParentRevisionIdSha256" in fields and "baselineRevisionIdSha256" not in fields:
+        raise ValueError("a provisional parent revision requires its canonical baseline")
+    if "revisionCorrelationMismatch" in fields and not (finished and "baselineRevisionIdSha256" in fields):
+        raise ValueError("revision correlation is verified only by a completion row naming its revisions")
+    if "revisionCorrelationUnverified" in fields:
+        if not finished or fields["revisionCorrelationUnverified"] is not True or "revisionCorrelationMismatch" in fields \
+                or "baselineRevisionIdSha256" in fields:
+            raise ValueError("an unverified completion names no revisions and claims no verdict")
+    if "sessionCorrelationMismatch" in fields and not finished:
+        if fields["sessionCorrelationMismatch"] is not True or "sessionIdSha256" not in fields:
+            raise ValueError("a live row reports only a conflicting bound session")
+    if fields.get("sessionCorrelationMismatch") is False and "sessionIdSha256" not in fields:
+        raise ValueError("a matching session verdict requires the receipt session digest")
+    # A legacy session digest can stand alone. Comparisons and revision evidence identify a turn.
+    requires_turn = any(key in fields for key in (
+        "baselineRevisionIdSha256", "sessionCorrelationMismatch", "revisionCorrelationUnverified"))
+    if requires_turn and ("turnId" not in fields or "taskIdSha256" not in fields):
+        raise ValueError("comparisons and revision evidence require task and turn identity")
+
+
+def check_page_correlation(items: list) -> None:
+    """Rows of one turn agree with EVERY completion row of that turn unless it surfaces the mismatch.
+
+    Checking each completion, not only the last, keeps a later flagged duplicate from hiding an
+    earlier completion that cleared a reported conflict.
+    """
+    completions: dict = {}
+    for event in items:
+        payload = event["payload"]
+        if event["type"] == "workflow.observation" and payload["observationKind"] == "agent_finished":
+            fields = payload["fields"]
+            if "turnId" in fields and "taskIdSha256" in fields:
+                completions.setdefault((payload["writerId"], fields["turnId"]), []).append(fields)
+    for event in items:
+        payload = event["payload"]
+        if event["type"] != "workflow.observation" or payload["observationKind"] == "agent_finished":
+            continue
+        fields = payload["fields"]
+        if "turnId" not in fields or "taskIdSha256" not in fields:
+            continue
+        for completion in completions.get((payload["writerId"], fields["turnId"]), []):
+            if fields["taskIdSha256"] != completion["taskIdSha256"]:
+                raise ValueError("a turn's rows must name one task")
+            if "sessionIdSha256" in fields and fields["sessionIdSha256"] != completion.get("sessionIdSha256"):
+                if completion.get("sessionCorrelationMismatch") is not True:
+                    raise ValueError("a row's bound session disagrees with an unflagged completion row")
+            if fields.get("sessionCorrelationMismatch") is True and completion.get("sessionCorrelationMismatch") is not True:
+                raise ValueError("a completion row cannot clear a session conflict its turn reported")
+            if completion.get("revisionCorrelationUnverified") is True:
+                continue
+            revisions = [key for key in CORRELATION_KEYS[1:] if key in fields or key in completion]
+            if "baselineRevisionIdSha256" in fields and any(fields.get(key) != completion.get(key) for key in revisions):
+                if completion.get("revisionCorrelationMismatch") is not True:
+                    raise ValueError("a row's revisions disagree with an unflagged completion row")
+
+
 def check_semantics(document: dict) -> None:
     """Check relationships JSON Schema cannot express with portable draft-07."""
     kind = document["kind"]
@@ -584,6 +650,8 @@ def check_semantics(document: dict) -> None:
                 raise ValueError("normal operation discovery cannot borrow a failure binding")
             if any((item[key] is not None) != item["canInspect"] for key in ("candidateId", "sourceSha256", "corpusSha256")):
                 raise ValueError("validation owner commitments must follow inspection availability")
+    elif kind == "event":
+        check_observation_correlation(document)
     elif kind == "error":
         error = document["error"]
         recovery = error.get("recovery")
@@ -775,6 +843,8 @@ def check_semantics(document: dict) -> None:
                 raise ValueError("persisted poll page must be unique and ordered")
             seen.add(event["cursor"])
             previous = sequence
+            check_observation_correlation(event)
+        check_page_correlation(data["items"])
         if data["items"] and data["nextCursor"] != data["items"][-1]["cursor"]:
             raise ValueError("poll continuation must follow the last returned event")
     elif kind == "gitStatus":
@@ -820,6 +890,33 @@ def check_semantics(document: dict) -> None:
             raise ValueError("an attached HEAD must name a listed ref at the observed object")
         if len({ref["refId"] for ref in data["refs"]}) != len(data["refs"]):
             raise ValueError("Git refs must be unique")
+
+
+def check_partial_turn_identities(validate) -> None:
+    page = load_json(ROOT / "fixtures/events-observation-mixed-task-identity.json")
+    message, completion = page["data"]["items"][:2]
+    identities = [{}, {"turnId": "turn_fixture_1"}, {"taskIdSha256": "b" * 64},
+                  {"turnId": "turn_fixture_1", "taskIdSha256": "b" * 64}]
+    for left in identities:
+        for right in identities:
+            for conflict in (None, "sessionIdSha256", "taskIdSha256"):
+                message_fields = {"sessionIdSha256": "1" * 64, **left}
+                completion_fields = {"sessionIdSha256": "1" * 64, **right}
+                if conflict in completion_fields:
+                    completion_fields[conflict] = "2" * 64
+                rows = [{**row, "payload": {**row["payload"], "fields": fields}}
+                        for row, fields in ((message, message_fields), (completion, completion_fields))]
+                data = {**page["data"], "items": rows, "nextCursor": completion["cursor"]}
+                document = {**page, "data": data}
+                validate(document)
+                try:
+                    check_semantics(document)
+                except ValueError:
+                    accepted = False
+                else:
+                    accepted = True
+                if accepted != (conflict is None or len(left) < 2 or len(right) < 2):
+                    raise ValueError(f"unexpected turn comparison for {left.keys()}, {right.keys()}, {conflict}")
 
 
 def check_run_lifecycle_controls(validate) -> int:
@@ -1059,6 +1156,10 @@ def main() -> int:
         check_outcomes(manifest, validate)
     except (fastjsonschema.JsonSchemaException, KeyError, TypeError, ValueError) as error:
         failures.append(f"outcomes.json: {error}")
+    try:
+        check_partial_turn_identities(validate)
+    except (fastjsonschema.JsonSchemaException, KeyError, TypeError, ValueError) as error:
+        failures.append(f"partial turn identities: {error}")
     try:
         lifecycle_controls = check_run_lifecycle_controls(validate)
     except (fastjsonschema.JsonSchemaException, KeyError, TypeError, ValueError) as error:

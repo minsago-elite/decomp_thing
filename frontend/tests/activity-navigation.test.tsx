@@ -125,3 +125,17 @@ it('offers a server-cursor window only after explicit live pause without exposin
   expect(saved).toBe(`/nested/jobs/${jobId}/runs/${runId}/activity?after=${snapshot.data.oldestCursor ?? snapshot.data.throughCursor!}&through=cursor_2`);
   expect(saved).not.toContain('private-filter'); expect(search).toBe(''); expect(transport.get).toHaveBeenCalledTimes(2); expect(transport.stream).not.toHaveBeenCalled();
 });
+
+it('resolves row correlation through ActivityHistory against the saved window\'s completion row (#513)', async () => {
+  const correlated = fixture<{ data: { items: WebEvent[] } }>('events-observation-correlated-poll').data.items;
+  const items = correlated.map((item, index) => ({ ...item, cursor: `cursor_${index}`, sequence: String(index) }));
+  search = activityWindowSearch({ after: 'before', through: 'cursor_3', event: 'cursor_1' });
+  transport.get.mockResolvedValueOnce(snapshot).mockResolvedValueOnce({ data: { items, nextCursor: 'cursor_3', hasMore: true } });
+  render(view());
+  expect(await screen.findByText('Selected observation')).toBeTruthy();
+  const message = screen.getByText('Sequence 1').closest('li')!;
+  expect(message.querySelector('[data-correlation="session"]')?.getAttribute('data-state')).toBe('confirmed');
+  expect(message.querySelector('[data-correlation="session"]')?.textContent).toBe('Session: Matches the completion row.');
+  const finished = screen.getByText('Sequence 3').closest('li')!;
+  expect(finished.querySelector('[data-correlation="revision"]')?.textContent).toBe('Repair revisions: Recorded at completion.');
+});

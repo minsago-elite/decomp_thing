@@ -2913,6 +2913,8 @@ internal class AcpEventTranslator(
     fun recordSession(value: String) {
         if (value.isBlank()) throw AcpProtocolFailure("ACP agent returned an empty session id")
         sessionId.compareAndSet(null, value)
+        // Display observers learn the session before the prompt runs; the receipt stays authoritative.
+        request.sessionBinding.bind(AgentSessionReference(implementationId, value))
     }
 
     fun recordConversationRestored(restored: Boolean) { conversationRestored.set(restored) }

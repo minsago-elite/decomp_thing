@@ -4,6 +4,7 @@ import java.nio.file.Path
 import java.time.Duration
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 const val AGENT_EXECUTION_CONTRACT_VERSION: Int = 1
 
@@ -232,6 +233,8 @@ class AgentExecutionRequest(
     val sessionContinuation: AgentSessionContinuation? = null,
 ) {
     val schemaVersion: Int = AGENT_EXECUTION_CONTRACT_VERSION
+    /** Display-only notice of the provider session bound for this request; never request identity. */
+    val sessionBinding: AgentSessionBinding = AgentSessionBinding()
     val workspaceRoots: List<AgentWorkspaceRoot> = immutableList(workspaceRoots)
     val contextInputs: List<AgentContextInput> = immutableList(contextInputs)
 
@@ -269,6 +272,39 @@ data class AgentSessionReference(
     init {
         require(harnessId.isNotBlank()) { "session harness id must not be blank" }
         require(sessionId.isNotBlank()) { "session id must not be blank" }
+    }
+}
+
+/**
+ * Request-scoped observation that a harness bound its provider session before running the prompt.
+ * It lets display observers correlate live events with the session that the terminal receipt
+ * later records. It grants no authority: the receipt stays the session record of evidence.
+ *
+ * Binding runs no caller code: it publishes one immutable snapshot through a single atomic update,
+ * so nothing slow, throwing or interrupting can reach the protocol thread. The first session is
+ * never replaced, and the conflict flag only moves from false to true. Observers sample the
+ * snapshot when they need it.
+ */
+class AgentSessionBinding internal constructor() {
+    /** The first bound session and whether a different session was later bound. */
+    data class Snapshot(val session: AgentSessionReference, val conflict: Boolean)
+
+    private val state = AtomicReference<Snapshot?>(null)
+
+    val snapshot: Snapshot? get() = state.get()
+    val session: AgentSessionReference? get() = state.get()?.session
+    val conflict: Boolean get() = state.get()?.conflict == true
+
+    /** Record the provider session. Rebinding the same session is idempotent. */
+    fun bind(session: AgentSessionReference) {
+        state.updateAndGet { current ->
+            when {
+                current == null -> Snapshot(session, false)
+                current.conflict -> current
+                current.session.harnessId == session.harnessId && current.session.sessionId == session.sessionId -> current
+                else -> current.copy(conflict = true)
+            }
+        }
     }
 }
 

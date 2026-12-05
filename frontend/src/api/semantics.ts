@@ -230,6 +230,58 @@ function checkDirectory(directory: RevisionDirectory): void {
     && directory.parentDirectoryId === breadcrumbs.at(-2)?.directoryId);
 }
 
+type WebEventDocument = Extract<ContractDocument, { kind: 'event' }>;
+type ObservationFields = Extract<WebEventDocument, { type: 'workflow.observation' }>['payload']['fields'];
+
+/** One row's task/session/revision correlation is internally coherent (mirrors verify.py). */
+function checkObservationCorrelation(event: WebEventDocument): void {
+  if (event.type !== 'workflow.observation') return;
+  const fields = event.payload.fields;
+  const finished = event.payload.observationKind === 'agent_finished';
+  requireValue(fields.provisionalParentRevisionIdSha256 === undefined || fields.baselineRevisionIdSha256 !== undefined);
+  requireValue(fields.revisionCorrelationMismatch === undefined || (finished && fields.baselineRevisionIdSha256 !== undefined));
+  requireValue(fields.revisionCorrelationUnverified === undefined || (finished && fields.revisionCorrelationUnverified
+    && fields.revisionCorrelationMismatch === undefined && fields.baselineRevisionIdSha256 === undefined));
+  requireValue(fields.sessionCorrelationMismatch === undefined || finished
+    || (fields.sessionCorrelationMismatch && fields.sessionIdSha256 !== undefined));
+  requireValue(fields.sessionCorrelationMismatch !== false || fields.sessionIdSha256 !== undefined);
+  // A legacy session digest can stand alone. Comparing a session or reporting revision evidence identifies a turn.
+  const requiresTurn = fields.baselineRevisionIdSha256 !== undefined || fields.sessionCorrelationMismatch !== undefined
+    || fields.revisionCorrelationUnverified !== undefined;
+  requireValue(!requiresTurn || (fields.turnId !== undefined && fields.taskIdSha256 !== undefined));
+}
+
+/** A turn's rows agree with its completion row on the page unless that row surfaces the mismatch. */
+function checkPageCorrelation(items: readonly WebEventDocument[]): void {
+  // Every completion of a turn is checked, so a later flagged duplicate cannot hide one that cleared a conflict.
+  const completions = new Map<string, ObservationFields[]>();
+  for (const event of items) {
+    if (event.type === 'workflow.observation' && event.payload.observationKind === 'agent_finished'
+      && event.payload.fields.turnId && event.payload.fields.taskIdSha256) {
+      const key = `${event.payload.writerId}\n${event.payload.fields.turnId}`;
+      completions.set(key, [...completions.get(key) ?? [], event.payload.fields]);
+    }
+  }
+  for (const event of items) {
+    if (event.type !== 'workflow.observation' || event.payload.observationKind === 'agent_finished') continue;
+    const fields = event.payload.fields;
+    if (!fields.turnId || !fields.taskIdSha256) continue;
+    for (const completion of completions.get(`${event.payload.writerId}\n${fields.turnId}`) ?? []) {
+      requireValue(fields.taskIdSha256 === completion.taskIdSha256);
+      if (fields.sessionIdSha256 !== undefined && fields.sessionIdSha256 !== completion.sessionIdSha256) {
+        requireValue(completion.sessionCorrelationMismatch === true);
+      }
+      // A completion row cannot clear a session conflict that its turn already reported.
+      if (fields.sessionCorrelationMismatch === true) requireValue(completion.sessionCorrelationMismatch === true);
+      if (completion.revisionCorrelationUnverified === true) continue;
+      if (fields.baselineRevisionIdSha256 !== undefined && (fields.baselineRevisionIdSha256 !== completion.baselineRevisionIdSha256
+        || fields.provisionalParentRevisionIdSha256 !== completion.provisionalParentRevisionIdSha256)) {
+        requireValue(completion.revisionCorrelationMismatch === true);
+      }
+    }
+  }
+}
+
 export function checkSourceChunk(data: SourceChunk): void {
   const size = BigInt(data.sizeBytes), offset = BigInt(data.offsetBytes), length = BigInt(data.lengthBytes);
   const end = offset + length;
@@ -572,6 +624,7 @@ export function checkSemantics(document: ContractDocument, basePath = '/'): void
       if (document.type === 'retention.gap') checkHref(document.payload.snapshotHref, {
         kind: 'snapshot', jobId: document.jobId, runId: document.runId,
       });
+      checkObservationCorrelation(document);
       break;
     case 'snapshot':
       checkRun(document.data.run);
@@ -598,7 +651,9 @@ export function checkSemantics(document: ContractDocument, basePath = '/'): void
         const sequence = BigInt(event.sequence);
         requireValue(!seen.has(event.cursor) && sequence > previous);
         seen.add(event.cursor); previous = sequence;
+        checkObservationCorrelation(event);
       }
+      checkPageCorrelation(items);
       if (items.length) requireValue(nextCursor === items.at(-1)?.cursor);
       break;
     }

@@ -42,6 +42,18 @@ The checked producer schema is intentionally closed: accidental fields, internal
 values fail verification. Readers may ignore additive response object fields within v1 after
 validating all known fields, but must reject unknown request fields. New optional response fields
 are compatible; removal, type/meaning changes and new required fields require a new major namespace.
+Task, session and revision correlation (#513) is additive under these rules and needs no capability
+or version parameter. Every new correlation field is optional, so a reader built before it projects
+the field away in response mode and accepts the page; the only new cross-row rules (a row's session
+and revisions agree with its turn's unflagged completion row, a reported conflict is never cleared,
+and an unverified completion names no revisions) arrive in the same release as every field they
+read, so no reader can enforce one without knowing the others. In particular an unverified repair
+completion (`revisionCorrelationUnverified: true`, no revisions named) is accepted by the base
+decoder, which never applied a revision-agreement rule. `frontend/tests/legacy-decoder-compat.test.ts`
+materializes the pre-correlation decoder from Git unchanged (pinned to `e413f8b29ce8`, the last
+master commit before #513, so it keeps testing a legacy reader after merge) and decodes each
+correlation fixture as a polled page and as streamed events. CI fetches that exact commit
+anonymously and always runs the test; a local checkout without it skips with the fetch command.
 An unknown response kind, enum, event type or producer report version renders an explicit
 unsupported/unknown state; it never maps to success or accepted. Invalid JSON or known fields with
 wrong types produce a decoder error, retain the previous snapshot as stale and disable dependent
@@ -659,6 +671,15 @@ state transition together (or reconcile from a transactional outbox) before deli
 
 The representative `agent.message`, `run.state`, `evidence.available` and `retention.gap` schemas
 exercise the wrapper. Other event variants require exact payload schemas before #174 enables them.
+This server produces only `workflow.observation` and `retention.gap`; live agent activity, task,
+session and revision correlation travel in `workflow.observation`. The other three variants stay in
+the v1 union because removing a variant requires a new major namespace and the client still
+decodes them. Each carries optional, nullable `taskIdSha256` and `sessionIdSha256`;
+`agent.message` and `run.state` also carry `revisionIdSha256` (`evidence.available` keeps its
+`revisionId`). Null or absent means not yet known; a future producer fills what it knows.
+`retention.gap` is a non-advancing transport control frame, not a journal entry: its `cursor` and
+`sequence` are null by design, it has no SSE `id`, belongs to no task, session or revision and so
+carries none of their correlation. Its recovery cursors and snapshot URL identify what to re-read.
 Tool messages and model output are plain untrusted text, not executable markup or actions.
 `#69` owns acquisition and faithful mapping of ACP plans/messages/tools/progress;
 `#79` owns shared harness selection/evidence parity. D4 owns the durable web journal, cursors,
@@ -2180,6 +2201,45 @@ commitment the journal uses, and links only exact matches: a result revision to 
 browser and a workflow-run digest to the previous attempt. Every other reference states why
 it is not linked (not recorded, not compared yet, no published task or session evidence page,
 or no matching revision). A task digest can narrow the page filter instead.
+
+**Turn correlation (#513).** Every row of a task carries stable `taskIdSha256`, `turnId` and
+`requestSha256`, its journal `sequence`, `occurredAt` and signed `cursor`. As soon as a harness
+binds its provider session (ACP binds it before the prompt runs), every later row of that task
+carries `sessionIdSha256`; rows recorded before binding carry none and read **not yet known**.
+A repair task's rows also carry `baselineRevisionIdSha256` (the canonical baseline its request
+named) and, when it edits on top of an unaccepted candidate, `provisionalParentRevisionIdSha256`.
+The `agent_finished` completion row states the receipt's session and the completion-time revisions,
+and reports `sessionCorrelationMismatch` / `revisionCorrelationMismatch` after comparing them with
+the values its earlier rows carried. If the completion-time revisions could not be read, it reports
+`revisionCorrelationUnverified: true` and names no revisions; that is never agreement. Status rows
+about the same attempt after completion (validation onward) repeat the turn's `turnId`, receipt
+session and completion revisions. A matching session verdict requires a receipt session digest.
+A mismatch may record that the receipt omitted its session. Validators reject a page where the
+completion clears a session conflict reported earlier in the turn. When observations arrive in
+separate deliveries, Activity also compares the completion with the loaded rows for its writer,
+turn and task and displays any observed session or revision disagreement. If a second, different
+session is bound, later rows keep the first binding and set `sessionCorrelationMismatch: true`.
+Live and replayed rows are the same records, so a page replayed without its completion row keeps
+its correlation.
+
+Each task row shows a **Session** line and a **Repair revisions** line that lead with their status;
+digests stay in the Correlation details disclosure. A row is resolved against a completion row loaded
+in the same view with the same writer, `turnId` and `taskIdSha256` (a turn identifier alone never
+links two tasks). A historical row with a session digest and incomplete task or turn identity
+shows **Recorded** for that session. Polling, replay and live display exclude it from turn comparisons.
+A category filter hides rows but not their completions. States: **Matches the
+completion row**, **Recorded; not yet confirmed** (no completion row loaded), **Not recorded: not yet
+known when this row was recorded** (optionally noting that the completion row records it),
+**Recorded at completion**, and a mismatch that names its cause: a second session bound during the
+turn, a receipt session that differs from (or is absent beside) the earlier rows' session, a row that
+differs from the completion row, a turn flagged although this row agrees, conflicting revision
+references naming the canonical baseline and/or provisional parent, or more than one completion row
+that disagree. Mismatch lines carry `data-state="mismatch"` and a quiet inline marker, never an
+alert. The Repair revisions line covers only the baseline and provisional parent; a row's separate
+`revisionIdSha256` stays under Correlation details. Additive v1 variants show their lines only when
+they record something; an `evidence.available` revision is shown as a revision ID, not a digest.
+A mismatch marks the turn's correlation as unverified; it never changes run state or acceptance.
+The contract verifier rejects a page whose rows disagree with an unflagged completion row.
 
 Provider reasoning (`agent_thought_chunk`, role `thought`) is private. The journal records only
 its position, role, completion and `textOmitted: true`; it never buffers, stores, measures or

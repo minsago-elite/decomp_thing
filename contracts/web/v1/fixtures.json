@@ -1558,6 +1558,117 @@
     {
       "file": "fixtures/git-status.json",
       "valid": true
+    },
+    {
+      "file": "fixtures/events-observation-correlated-poll.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/events-observation-correlated-replay-without-completion.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/events-observation-mixed-task-identity.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/event-observation-session-only.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/invalid-event-session-mismatch-without-turn.json",
+      "valid": false
+    },
+    {
+      "file": "fixtures/invalid-event-revision-unverified-without-task.json",
+      "valid": false
+    },
+    {
+      "file": "fixtures/events-observation-session-mismatch.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/events-observation-revision-mismatch.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/invalid-events-observation-unflagged-session-mismatch.json",
+      "valid": false,
+      "reason": "A row's bound session cannot disagree with a completion row that does not surface the mismatch."
+    },
+    {
+      "file": "fixtures/invalid-events-observation-unflagged-revision-mismatch.json",
+      "valid": false,
+      "reason": "A row's revisions cannot disagree with a completion row that does not surface the mismatch."
+    },
+    {
+      "file": "fixtures/invalid-observation-orphan-provisional-parent.json",
+      "valid": false,
+      "reason": "A provisional parent revision requires its canonical baseline."
+    },
+    {
+      "file": "fixtures/invalid-observation-live-revision-verdict.json",
+      "valid": false,
+      "reason": "Only a completion row naming its revisions verifies revision correlation."
+    },
+    {
+      "file": "fixtures/invalid-observation-correlation-without-turn.json",
+      "valid": false,
+      "reason": "Session and revision correlation require task and turn identity."
+    },
+    {
+      "file": "fixtures/event-message-correlated.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/event-evidence-correlation-unknown.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/invalid-event-message-raw-session.json",
+      "valid": false,
+      "reason": "Event correlation carries session commitments, never raw session identifiers."
+    },
+    {
+      "file": "fixtures/events-observation-session-conflict.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/invalid-events-observation-cleared-session-conflict.json",
+      "valid": false,
+      "reason": "A completion row cannot clear a session conflict its turn reported."
+    },
+    {
+      "file": "fixtures/events-observation-revision-unverified.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/invalid-events-observation-unverified-verdict.json",
+      "valid": false,
+      "reason": "An unverified completion names no revisions and claims no verdict."
+    },
+    {
+      "file": "fixtures/events-observation-validation-status.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/invalid-events-observation-duplicate-completion-cleared-conflict.json",
+      "valid": false,
+      "reason": "A later flagged completion cannot hide an earlier completion that cleared the turn's reported session conflict."
+    },
+    {
+      "file": "fixtures/invalid-event-session-match-without-receipt-session.json",
+      "valid": false,
+      "reason": "A matching session verdict requires the receipt session digest."
+    },
+    {
+      "file": "fixtures/invalid-events-session-match-without-receipt-session.json",
+      "valid": false,
+      "reason": "A matching session verdict requires the receipt session digest."
+    },
+    {
+      "file": "fixtures/event-session-mismatch-without-receipt-session.json",
+      "valid": true
     }
   ]
 }

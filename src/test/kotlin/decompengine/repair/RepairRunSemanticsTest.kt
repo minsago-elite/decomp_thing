@@ -167,6 +167,87 @@ class RepairRunSemanticsTest {
     }
 
     @Test
+    fun `repair task rows carry the canonical baseline and provisional parent their request named`() {
+        val fixture = fixture("broken", "pass1", "pass3")
+        val result = fixture.loop.runRepair(fixture.root, fixture.original, inputs, maxIterations = 3)
+        assertEquals(RepairRunStatus.FULLY_ACCEPTED, result.runState.status)
+        val nodes = ModuleRevisionGraph.open(fixture.root, profile).use { it.snapshot.nodes }
+        val baseline = sha256(nodes[0].id.toByteArray())
+        val provisional = sha256(nodes[1].id.toByteArray())
+        val events = AgentProgressJournal.read(fixture.root.resolve("reports"))!!.getValue("events").jsonArray.map { it.jsonObject }
+        val turns = events.filter { "turnId" in it }.groupBy { it.getValue("turnId").jsonPrimitive.content }.values.toList()
+        assertEquals(2, turns.size)
+        for ((index, rows) in turns.withIndex()) {
+            val kinds = rows.map { it.getValue("kind").jsonPrimitive.content }
+            assertEquals("task_started", kinds.first())
+            val finished = rows.single { it.getValue("kind").jsonPrimitive.content == "agent_finished" }
+            // Status rows about the same attempt after its completion join the turn (validation onward).
+            val status = rows.drop(kinds.indexOf("agent_finished") + 1)
+            assertTrue(status.isNotEmpty() && status.all { it.getValue("kind").jsonPrimitive.content == "workflow_run_state" }, kinds.toString())
+            assertEquals("policy_checking", status.first().getValue("phase").jsonPrimitive.content)
+            for (row in rows) {
+                assertEquals(baseline, row.getValue("baselineRevisionIdSha256").jsonPrimitive.content, row.toString())
+                // The second attempt edits on top of the first attempt's provisional candidate.
+                assertEquals(if (index == 0) null else provisional, row["provisionalParentRevisionIdSha256"]?.jsonPrimitive?.content)
+            }
+            assertEquals("false", finished.getValue("revisionCorrelationMismatch").jsonPrimitive.content)
+        }
+    }
+
+    @Test
+    fun `repair completion reads only the two heads, and an unreadable read is unverified`() {
+        val fixture = fixture("broken", "pass1")
+        fixture.loop.runRepair(fixture.root, fixture.original, inputs, maxIterations = 1)
+        ModuleRevisionGraph.open(fixture.root, profile).use { graph ->
+            val snapshot = graph.snapshot
+            assertEquals(RevisionHeads(snapshot.headId, snapshot.provisionalHeadId), graph.headIdentities)
+        }
+        val reports = Files.createTempDirectory("repair-progress-heads-")
+        val request = AgentExecutionRequest("fixture", listOf(AgentWorkspaceRoot("project", fixture.root.toAbsolutePath().normalize())),
+            accessPolicy = AgentAccessPolicy(emptyList()))
+        val receipt = AgentExecutionReceipt(AgentExecutionRequestBinding.capture(request),
+            AgentExecutionOutcome.Returned(AgentExecutionResult(AgentStopReason.COMPLETED)))
+        var reads = 0
+        RepairProgressProjection(reports).use { projection ->
+            projection.task("attempt-1", request, "run-1", RevisionHeads("root", null)) {
+                reads++; throw IllegalStateException("graph closed")
+            }.complete(receipt)
+        }
+        assertEquals(1, reads)
+        val finished = AgentProgressJournal.read(reports)!!.getValue("events").jsonArray.map { it.jsonObject }
+            .single { it.getValue("kind").jsonPrimitive.content == "agent_finished" }
+        assertEquals("true", finished.getValue("revisionCorrelationUnverified").jsonPrimitive.content)
+        assertFalse("revisionCorrelationMismatch" in finished, finished.toString())
+        assertFalse("baselineRevisionIdSha256" in finished, finished.toString())
+        // An unavailable projection never reads the graph at completion.
+        AgentProgressJournal(reports, "repair").use {
+            RepairProgressProjection(reports, onUnavailable = {}).use { projection ->
+                projection.task("attempt-2", request, "run-1", RevisionHeads("root", null)) { reads++; RevisionHeads("root", null) }
+                    .complete(receipt)
+            }
+        }
+        assertEquals(1, reads)
+        // A writer that fails after the task began also performs no completion read.
+        val failing = Files.createTempDirectory("repair-progress-failed-")
+        val armed = java.util.concurrent.atomic.AtomicBoolean(false)
+        var warnings = 0
+        lateinit var owned: AgentProgressJournal
+        RepairProgressProjection(failing, onUnavailable = { warnings++ }, openJournal = {
+            AgentProgressJournal.withSnapshotWriteHook(it, "repair") { if (armed.get()) throw java.io.IOException("disk lost") }.also { journal -> owned = journal }
+        }).use { projection ->
+            val task = projection.task("attempt-3", request, "run-1", RevisionHeads("root", null)) { reads++; RevisionHeads("root", null) }
+            armed.set(true)
+            task.event(AgentMessageEvent(0, "message", AgentMessageRole.ASSISTANT, "text", true))
+            val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
+            while (owned.persistenceFailure == null && System.nanoTime() < deadline) Thread.sleep(5)
+            assertNotNull(owned.persistenceFailure)
+            task.complete(receipt)
+        }
+        assertEquals(1, reads)
+        assertEquals(1, warnings)
+    }
+
+    @Test
     fun `busy progress journal cannot change accepted source or cause a repair retry`() {
         val fixture = fixture("broken", "pass3")
         AgentProgressJournal(fixture.root.resolve("reports"), "repair").use {

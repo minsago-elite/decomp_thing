@@ -68,9 +68,11 @@ internal fun publicProgressRecord(record: JsonObject, allowMissingKind: Boolean 
     val metadata = setOf("runId", "workflow", "kind", "sequence", "time", "agentSequence")
     val privateLabels = setOf("taskId", "workflowRunId", "revisionId", "path", "text")
     val digests = setOf("taskIdSha256", "workflowRunIdSha256", "revisionIdSha256", "requestSha256", "sessionIdSha256",
-        "toolCallIdSha256", "permissionIdSha256", "messageIdSha256", "acceptedRevisionSha256", "contentSha256", "afterSha256")
+        "toolCallIdSha256", "permissionIdSha256", "messageIdSha256", "acceptedRevisionSha256", "contentSha256", "afterSha256",
+        "baselineRevisionIdSha256", "provisionalParentRevisionIdSha256")
     val counts = setOf("inputTokens", "outputTokens", "cachedInputTokens", "toolCalls", "contextUsedTokens", "contextWindowTokens", "chunkCharacters", "entryCount")
-    val booleans = setOf("completed", "validationPending", "sourceSequenceGap", "textOmitted", "messageTrackingExhausted", "entriesTruncated")
+    val booleans = setOf("completed", "validationPending", "sourceSequenceGap", "textOmitted", "messageTrackingExhausted", "entriesTruncated",
+        "sessionCorrelationMismatch", "revisionCorrelationMismatch", "revisionCorrelationUnverified")
     var omitted = 0
     fun omit() { omitted = Math.addExact(omitted, 1) }
     var withheldText = false
