@@ -11,7 +11,7 @@ import { seedScale, qualifyScale, dashboardFiltersWithSnapshot, evaluateBudgetGa
 import { seedStructure, qualifyStructure, structureFailureEvidence } from './packaged-browser-structure.mjs';
 import { qualifyStructureBudgets, qualifyStructureColdSample, qualifyStructureRecordDownloads, structureColdSampleFailure } from './packaged-browser-structure.mjs';
 import { structureServerTimingSummary, structureProfile, verifyStructureQualificationSource, verifyStructureSourceRevision, verifyStructureBrowser } from './packaged-browser-structure-cold.mjs';
-import { resolveBrowserTempParent, createBrowserTemp } from './packaged-browser-temp-parent.mjs';
+import { insideRoot, resolveBrowserTempParent, createBrowserTemp } from './packaged-browser-temp-parent.mjs';
 import { seedLive, qualifyLive } from './packaged-browser-live.mjs';
 import { qualifyLifecycle } from './packaged-browser-lifecycle.mjs';
 import { seedHistory, qualifyHistory } from './packaged-browser-history.mjs';
@@ -46,7 +46,7 @@ const { values } = parseArgs({ options: {
   help: { type: 'boolean', default: false },
 } });
 if (values.help) {
-  console.log('Usage: node scripts/check-packaged-web-browser.mjs --archive /absolute/distribution.zip --chrome /absolute/chrome --java-home /absolute/jdk [--mode public|session|upload|metadata|history|restart|logs|sources|scale|git-scale|structure|structure-cold|live|proxy|upgrade|legacy|audit] [--structure-profile loopback|constrained] [--profile loopback|constrained (scale) | reference|constrained (audit)] [--previous-archive /absolute/previous.zip] [--work-parent /absolute/scratch] [--browser-temp-parent /absolute/short-owned-directory] [--keep-workdir] [--python /absolute/python3] [--no-sandbox]');
+  console.log('Usage: node scripts/check-packaged-web-browser.mjs --archive /absolute/distribution.zip --chrome /absolute/chrome --java-home /absolute/jdk [--mode public|session|upload|metadata|history|restart|logs|sources|scale|git-scale|structure|structure-cold|live|proxy|upgrade|legacy|audit] [--structure-profile loopback|constrained] [--profile loopback|constrained (scale) | reference|constrained (audit)] [--previous-archive /absolute/previous.zip] [--work-parent /absolute/repository-scratch] [--browser-temp-parent /absolute/short-owned-directory] [--keep-workdir] [--python /absolute/python3] [--no-sandbox]');
   console.log('profile scale: loopback (default) enforces D0 loopback budgets; constrained enforces the constrained-profile budgets.');
   console.log('restart: seeded history on one JVM, graceful SIGTERM-only restart on the same installation/data/port, fresh bootstrap and serverInstanceId, then two tabs with a progress-pin stale If-Match 412. No live worker, no restart-while-running, one Chromium only.');
   console.log('public: packaged home/Runtime/recovery; session: public plus local session journey; upload: session plus inert upload and lost-response retry; history: session plus preseeded inert multi-page attempts; sources: session plus two preseeded retained candidates browsed, previewed, highlighted and compared by keyboard; scale: exactly D0 persisted jobs, full keyboard pagination, 20 fresh-process cold loads and enforced loopback or constrained-profile budgets; structure: session plus a 100,000-function recorded revision, or with --structure-profile the #536 budgeted journey; structure-cold: one fresh-JVM/browser first-inventory sample (default profile loopback); proxy: real Vite HMR and session journey against packaged JVM; upgrade: previous JVM to current JVM on one origin with an old tab.');
@@ -149,7 +149,9 @@ const archive = values.archive;
 const javaHome = values['java-home'];
 const chromeBinary = values.chrome;
 await fs.mkdir(join(repo, 'build'), { recursive: true });
-assert.ok((await fs.stat(values['work-parent'])).isDirectory(), '--work-parent must already exist');
+const workParent = await fs.realpath(values['work-parent']);
+assert.ok(insideRoot(await fs.realpath(repo), workParent) && (await fs.stat(workParent)).isDirectory(),
+  '--work-parent must resolve to an existing directory inside the repository');
 // Resolved through symbolic links and checked against the real repository root before anything is created (R6).
 const browserTempParent = await resolveBrowserTempParent(repo, values['browser-temp-parent']);
 if (values.mode === 'proxy') await fs.access(join(repo, 'frontend/node_modules/vite/bin/vite.js'));
@@ -529,7 +531,7 @@ async function capture(target, name, phase, expectedSize) {
 async function prepareArchive(archivePath) {
   assert.equal(work, undefined, 'Remove the previous owned extraction before preparing another archive');
   const archiveSha256 = await fileHash(archivePath);
-  work = await fs.mkdtemp(join(values['work-parent'], 'packaged-browser-work-'));
+  work = await fs.mkdtemp(join(workParent, 'packaged-browser-work-'));
   report.workDirectory = work;
   let setup;
   try {

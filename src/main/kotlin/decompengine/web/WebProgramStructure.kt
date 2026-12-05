@@ -61,15 +61,14 @@ internal class WebStructureTable(
     val stringCounts: IntArray,
     /** A stored default order, adopted only when it is exactly this table's address order. */
     private val presetAddressOrder: IntArray? = null,
-    /** The canonical reader builds this map while admitting distinct row IDs. */
-    admittedIdIndex: Map<String, Int>? = null,
     deferSortedIdIndex: Boolean = false,
+    /** The canonical reader checks duplicates as rows are admitted; reuse its completed map. */
+    admittedIdIndex: Map<String, Int>? = null,
 ) {
     val size: Int get() = ids.size
     private fun buildIdIndex(): Map<String, Int> = HashMap<String, Int>(ids.size * 2).also { map ->
         ids.forEachIndexed { i, id -> check(map.put(id, i) == null) { "Recorded entity ID is duplicated." } }
     }
-
     private val idIndex = when {
         admittedIdIndex != null -> lazyOf(admittedIdIndex)
         // Strict order of the decoded strings proves uniqueness even if the wire string table repeats a value.
@@ -624,7 +623,7 @@ internal object WebProgramStructureBuilder {
                             }
                         }
                     }
-                    val implementationFile = filesByPath[planned.sourcePath]?.takeIf { implementation?.matches(it.path) != false }
+                    val implementationFile = filesByPath[planned.sourcePath]?.takeIf { implementation?.matches(it.path) == true }
                     modules += WebStructureModule(planned.id, planned.sourcePath, planned.headerPath,
                         owned(WebStructureKind.FUNCTION, planned.functionIds),
                         owned(WebStructureKind.GLOBAL, planned.globalIds), owned(WebStructureKind.TYPE, planned.typeIds), planned.boundaryEvidence,
@@ -896,10 +895,10 @@ internal object WebProgramStructureBuilder {
                 if (schema >= 2 && assessmentState != ScalarState.VALUE) malformed()
                 if (kind != WebStructureKind.TYPE && addressState != ScalarState.VALUE) malformed()
                 if (addressState != ScalarState.VALUE && addressState != ScalarState.NULL) malformed()
+                if (labelState != ScalarState.VALUE) malformed()
                 if (index.putIfAbsent(id, ids.size) != null) malformed()
                 ids += id; names += name
                 addresses.add(parsedAddress); hasAddress.add(addressState == ScalarState.VALUE)
-                if (labelState != ScalarState.VALUE) malformed()
                 status += label ?: malformed()
                 calls += called; globals += referenced; strings.add(stringCount)
             }

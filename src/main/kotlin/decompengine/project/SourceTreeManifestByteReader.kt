@@ -15,6 +15,7 @@ import decompengine.oracle.core.StrictJsonLimits
  */
 internal object SourceTreeManifestByteReader {
     private fun jsonFactory(limits: StrictJsonLimits): JsonFactory = JsonFactory.builder()
+        .disable(JsonFactory.Feature.CHARSET_DETECTION)
         .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
         .streamReadConstraints(StreamReadConstraints.builder()
             .maxDocumentLength(limits.maximumInputBytes.toLong())

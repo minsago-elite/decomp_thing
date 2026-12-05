@@ -94,7 +94,7 @@ test('a parent swapped after validation has its created directory removed and re
 
 test('the driver validates the parent at startup and creates Chrome TMPDIR only through the helper', () => {
   const driver = readFileSync(join(repo, 'scripts/check-packaged-web-browser.mjs'), 'utf8');
-  assert.match(driver, /^import \{ resolveBrowserTempParent, createBrowserTemp \} from '\.\/packaged-browser-temp-parent\.mjs';$/m);
+  assert.match(driver, /^import \{ insideRoot, resolveBrowserTempParent, createBrowserTemp \} from '\.\/packaged-browser-temp-parent\.mjs';$/m);
   const validated = driver.indexOf("const browserTempParent = await resolveBrowserTempParent(repo, values['browser-temp-parent']);");
   const created = driver.indexOf('const ownedBrowserTemp = await createBrowserTemp(browserTempParent);');
   const browserLaunch = driver.indexOf('browser = startOwned(chromeBinary');
@@ -102,4 +102,15 @@ test('the driver validates the parent at startup and creates Chrome TMPDIR only 
   assert.ok(driver.indexOf('try {\n') > validated, 'the parent is refused before the owned run starts');
   assert.doesNotMatch(driver, /mkdtemp\(join\(values\['browser-temp-parent'\]/);
   assert.match(driver.slice(created, browserLaunch), /browserTmp = ownedBrowserTemp\.directory;\n {2}const browserTmpForProcess = ownedBrowserTemp\.forProcess;/);
+});
+
+test('the driver checks the resolved extraction parent before creating work directories', () => {
+  const driver = readFileSync(join(repo, 'scripts/check-packaged-web-browser.mjs'), 'utf8');
+  const resolved = driver.indexOf("const workParent = await fs.realpath(values['work-parent']);");
+  const validated = driver.indexOf('assert.ok(insideRoot(await fs.realpath(repo), workParent)');
+  const created = driver.indexOf("work = await fs.mkdtemp(join(workParent, 'packaged-browser-work-'));");
+  assert.ok(resolved > 0 && validated > resolved && created > validated);
+  assert.doesNotMatch(driver, /mkdtemp\(join\(values\['work-parent'\]/);
+  const ci = readFileSync(join(repo, '.github/workflows/ci.yml'), 'utf8');
+  assert.doesNotMatch(ci, /--work-parent "\$RUNNER_TEMP"/);
 });
