@@ -107,26 +107,35 @@ jobs:
           grep -F "$(sha256sum "$RUNNER_TEMP/gcc-cc1-engine/artifacts/gcc-cc1.stripped" | cut -d' ' -f1)" oracle/gcc/16.2.0/cc1-oracle-manifest.json >/dev/null
       - name: Stage the bundled Ghidra distribution
         run: ./gradlew --no-daemon installDist
-      - name: Run Ghidra auto-analysis with the selected analyzers (diagnostic-only)
+      - name: Run Ghidra auto-analysis through the bundled worker with the selected analyzers (diagnostic-only)
         env:
           DISABLE: ${{ matrix.variant.disable }}
+          VARIANT: ${{ matrix.variant.name }}
         run: |
-          ghidra="$(echo "$PWD"/build/install/llm_bin_patch/libexec/ghidra/ghidra_*_PUBLIC)"
-          project="$PWD/build/analysis-experiment/project"; mkdir -p "$project" build/analysis-experiment
+          # The application verifies its bundled Ghidra and launches the isolated direct-API worker. No Ghidra
+          # launcher script, external installation or GHIDRA_HOME participates.
+          mkdir -p build/analysis-experiment
           start=$(date +%s)
-          JAVA_TOOL_OPTIONS="-Dcpu.core.override=4" "$ghidra/support/analyzeHeadless" "$project" experiment \
-            -import "$RUNNER_TEMP/gcc-cc1-engine/artifacts/gcc-cc1.stripped" \
-            -scriptPath "$PWD/scripts/ghidra-analysis-experiment" \
-            -preScript DisableAnalyzers.java ${DISABLE:+"$DISABLE"} \
-            -postScript FunctionCensus.java "$PWD/build/analysis-experiment/function-census.json" ${DISABLE:+"$DISABLE"} \
+          build/install/llm_bin_patch/bin/llm_bin_patch ghidra-entry-census-diagnostic \
+            --input "$RUNNER_TEMP/gcc-cc1-engine/artifacts/gcc-cc1.stripped" \
+            --scripts "$PWD/scripts/ghidra-analysis-experiment" \
+            --project "$PWD/build/analysis-experiment/project" \
+            --output "$PWD/build/analysis-experiment/function-census.json" \
+            --timeout-minutes 170 --analysis-threads 4 ${DISABLE:+--disable "$DISABLE"} \
             2>&1 | tee build/analysis-experiment/headless.log
           test -s build/analysis-experiment/function-census.json
           end=$(date +%s)
           {
-            echo "### ${{ matrix.variant.name }}"
+            printf 'sourceRevision=%s\nvariant=%s\n' "$(git rev-parse HEAD)" "$VARIANT"
+            (cd "$RUNNER_TEMP/gcc-cc1-engine/artifacts" && sha256sum gcc-cc1.stripped)
+            (cd build/analysis-experiment && sha256sum function-census.json)
+          } > build/analysis-experiment/capture-identity.txt
+          {
+            echo "### $VARIANT"
             echo "wall seconds: $((end - start))"
             grep -E 'Total Time' build/analysis-experiment/headless.log || true
             grep -E 'ANALYZER-EXPERIMENT' build/analysis-experiment/headless.log || true
+            echo '```'; cat build/analysis-experiment/capture-identity.txt; echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: always()
@@ -135,6 +144,7 @@ jobs:
           path: |
             build/analysis-experiment/headless.log
             build/analysis-experiment/function-census.json
+            build/analysis-experiment/capture-identity.txt
 
   cc1-analysis-entry-comparison:
     # Compare actual retained populations. Raw ELF/DWARF facts do not replace the reviewed source-function oracle.
@@ -144,17 +154,55 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      - name: Install the pinned oracle-generation dependencies
-        run: python3 -m pip install -r requirements/oracle-generation.txt
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: cc1-analysis-*-${{ github.run_id }}
           path: build/analysis-censuses
+      - name: Compare every retained entry population (census-only)
+        # Standard library only: the required delta report needs neither the cc1 cache nor an ELF/DWARF scan.
+        env:
+          CAPTURE_RUN_ID: ${{ github.run_id }}
+        run: |
+          mkdir -p build/analysis-comparison/tmp
+          export TMPDIR="$PWD/build/analysis-comparison/tmp"
+          args=()
+          for variant in no-switch no-call-convention no-switch-no-call-convention lean; do
+            args+=(--variant "$variant=build/analysis-censuses/cc1-analysis-$variant-$CAPTURE_RUN_ID/function-census.json")
+          done
+          python3 -B scripts/compare-gcc-analysis-variants.py \
+            --baseline "build/analysis-censuses/cc1-analysis-baseline-$CAPTURE_RUN_ID/function-census.json" \
+            "${args[@]}" \
+            --output build/analysis-comparison/entry-comparison.json
+          # The exact bytes an independent replay must reproduce: five censuses, the manifest and this report.
+          {
+            for variant in baseline no-switch no-call-convention no-switch-no-call-convention lean; do
+              sha256sum "build/analysis-censuses/cc1-analysis-$variant-$CAPTURE_RUN_ID/function-census.json"
+            done
+            sha256sum oracle/gcc/16.2.0/cc1-oracle-manifest.json build/analysis-comparison/entry-comparison.json
+          } > build/analysis-comparison/replay-sha256.txt
+          {
+            echo '### census-only entry comparison'
+            echo "source revision: $(git rev-parse HEAD)"
+            echo '```'; cat build/analysis-comparison/replay-sha256.txt; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish the census-only comparison before any physical-reference work
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: cc1-analysis-entry-comparison-${{ github.run_id }}
+          path: |
+            build/analysis-comparison/entry-comparison.json
+            build/analysis-comparison/replay-sha256.txt
+      - name: Install the pinned oracle-generation dependencies
+        run: python3 -m pip install -r requirements/oracle-generation.txt
       - name: Restore the manifest-keyed cc1 artifact pair
         id: cc1-comparison-cache
         uses: actions/cache/restore@v6
@@ -163,12 +211,11 @@ jobs:
           key: gcc-cc1-artifacts-v2-${{ hashFiles('oracle/gcc/16.2.0/source-lock.json', 'oracle/gcc/16.2.0/build-record.json', 'oracle/gcc/16.2.0/toolchain-reproduction.json', 'oracle/gcc/16.2.0/build-toolchain.Dockerfile', 'oracle/gcc/16.2.0/cc1-build-record.json', 'oracle/gcc/16.2.0/cc1-oracle-manifest.json') }}-lookup
           restore-keys: |
             gcc-cc1-artifacts-v2-${{ hashFiles('oracle/gcc/16.2.0/source-lock.json', 'oracle/gcc/16.2.0/build-record.json', 'oracle/gcc/16.2.0/toolchain-reproduction.json', 'oracle/gcc/16.2.0/build-toolchain.Dockerfile', 'oracle/gcc/16.2.0/cc1-build-record.json', 'oracle/gcc/16.2.0/cc1-oracle-manifest.json') }}
-      - name: Authenticate the twins and compare every retained entry population
+      - name: Authenticate the twins and annotate physical-reference membership
         env:
           CAPTURE_RUN_ID: ${{ github.run_id }}
         run: |
           test -n "${{ steps.cc1-comparison-cache.outputs.cache-matched-key }}"
-          mkdir -p build/analysis-comparison/tmp
           export TMPDIR="$PWD/build/analysis-comparison/tmp"
           args=()
           for variant in no-switch no-call-convention no-switch-no-call-convention lean; do
@@ -179,12 +226,22 @@ jobs:
             "${args[@]}" \
             --rich-artifact "$RUNNER_TEMP/gcc-cc1-engine/artifacts/gcc-cc1.full" \
             --stripped-artifact "$RUNNER_TEMP/gcc-cc1-engine/artifacts/gcc-cc1.stripped" \
-            --output build/analysis-comparison/entry-comparison.json
+            --output build/analysis-comparison/entry-comparison-physical.json
+          {
+            (cd "$RUNNER_TEMP/gcc-cc1-engine/artifacts" && sha256sum gcc-cc1.full gcc-cc1.stripped)
+            sha256sum build/analysis-comparison/entry-comparison-physical.json
+          } > build/analysis-comparison/physical-replay-sha256.txt
+          {
+            echo '### physical-reference annotation'
+            echo '```'; cat build/analysis-comparison/physical-replay-sha256.txt; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: cc1-analysis-entry-comparison-${{ github.run_id }}
-          path: build/analysis-comparison/entry-comparison.json
+          name: cc1-analysis-physical-reference-${{ github.run_id }}
+          path: |
+            build/analysis-comparison/entry-comparison-physical.json
+            build/analysis-comparison/physical-replay-sha256.txt
 
   gcc-vfs-final-layer-probe:
     name: GCC VFS candidate final-layer diagnostic (#87)

@@ -269,5 +269,63 @@ class GhidraAnalysisExperimentTest(unittest.TestCase):
         self.assertEqual(2, self.invoke("census").returncode)
 
 
+class AnalysisWorkflowContractTest(unittest.TestCase):
+    """The hosted lane must stay on the bundled worker and publish census deltas first."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        text = (ROOT / ".github/workflows/gcc-oracle-model.yml").read_text()
+        capture_start = text.index("\n  cc1-analysis-throughput:\n")
+        comparison_start = text.index("\n  cc1-analysis-entry-comparison:\n")
+        comparison_end = text.index("\n  gcc-vfs-final-layer-probe:\n")
+        assert capture_start < comparison_start < comparison_end
+        cls.capture = text[capture_start:comparison_start]
+        cls.comparison = text[comparison_start:comparison_end]
+
+    def test_capture_uses_the_bundled_worker_and_no_ghidra_launcher(self) -> None:
+        commands = "\n".join(line for line in self.capture.splitlines() if not line.lstrip().startswith("#"))
+        for forbidden in ("analyzeHeadless", "AnalyzeHeadless", "GHIDRA_HOME", "GHIDRA_INSTALL_DIR", "/support/",
+                          "JAVA_TOOL_OPTIONS", "libexec/ghidra"):
+            self.assertNotIn(forbidden, commands)
+        self.assertIn("build/install/llm_bin_patch/bin/llm_bin_patch ghidra-entry-census-diagnostic", commands)
+        self.assertIn('--scripts "$PWD/scripts/ghidra-analysis-experiment"', commands)
+        self.assertIn("--timeout-minutes 170 --analysis-threads 4", commands)
+        self.assertIn("timeout-minutes: 180", commands)
+        self.assertIn("test -s build/analysis-experiment/function-census.json", commands)
+        for retained in ("headless.log", "function-census.json", "capture-identity.txt"):
+            self.assertIn("build/analysis-experiment/" + retained, commands)
+
+    def test_matrix_variants_match_the_replayed_disabled_sets(self) -> None:
+        import re
+        import sys
+        sys.path.insert(0, str(ROOT))
+        from oracle.gcc.compare_analysis_variants import VARIANTS
+        matrix = {name: tuple(sorted(filter(None, disabled.split(","))))
+                  for name, disabled in re.findall(r"- \{name: ([a-z-]+), disable: '([^']*)'\}", self.capture)}
+        self.assertEqual({name: tuple(sorted(value)) for name, value in VARIANTS.items()}, matrix)
+
+    def test_census_only_report_is_published_before_cache_dependent_annotation(self) -> None:
+        order = [self.comparison.index(marker) for marker in (
+            "name: Compare every retained entry population (census-only)",
+            "--output build/analysis-comparison/entry-comparison.json",
+            "> build/analysis-comparison/replay-sha256.txt",
+            "name: Publish the census-only comparison before any physical-reference work",
+            "pip install -r requirements/oracle-generation.txt",
+            "uses: actions/cache/restore@",
+            "name: Authenticate the twins and annotate physical-reference membership",
+            'test -n "${{ steps.cc1-comparison-cache.outputs.cache-matched-key }}"',
+            "--rich-artifact",
+            "--stripped-artifact",
+            "--output build/analysis-comparison/entry-comparison-physical.json",
+        )]
+        self.assertEqual(sorted(order), order)
+        census_only = "\n".join(line for line in self.comparison[order[0]:order[3]].splitlines()
+                                if not line.lstrip().startswith("#"))
+        for dependency in ("--rich-artifact", "--stripped-artifact", "cache", "pip install"):
+            self.assertNotIn(dependency, census_only)
+        self.assertEqual(1, self.comparison.count("--rich-artifact"))
+        self.assertEqual(2, self.comparison.count("scripts/compare-gcc-analysis-variants.py"))
+
+
 if __name__ == "__main__":
     unittest.main()

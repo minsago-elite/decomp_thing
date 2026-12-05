@@ -1,12 +1,30 @@
 # Diagnostic cc1 analyzer comparisons
 
-The manual `GCC oracle model` operation `cc1-analysis-throughput` measures the
-existing bundled Ghidra diagnostic analysis lane. It does not select a production
-analyzer profile, produce a decompiled program model, or satisfy the full-export
-30-minute/16-GiB qualification. Production remains the isolated bundled Java-API
-worker; this diagnostic lane does not introduce an external Ghidra prerequisite.
+The manual `GCC oracle model` operation `cc1-analysis-throughput` measures
+diagnostic analyzer variants. It does not select a production analyzer profile,
+produce a decompiled program model, or satisfy the full-export
+30-minute/16-GiB qualification.
 
-Each variant now retains `function-census.json` beside `headless.log`. The census
+Each variant runs through the same isolated bundled Java-API worker as production
+analysis. The installed application command `ghidra-entry-census-diagnostic`
+verifies the bundled Ghidra checksum inventory, then starts
+`BundledGhidraWorker` in its own JVM with the shared fixed worker command and the
+diagnostic operation `analyze-entry-census-v1`. That operation calls
+`HeadlessAnalyzer` directly with two fixed script names, `DisableAnalyzers.java`
+before analysis and `FunctionCensus.java` after it; it runs no exporter and does
+not use or set the export guard. Ghidra's `support/analyzeHeadless` launcher, an
+external installation and `GHIDRA_HOME` do not participate, and the launcher
+clears `GHIDRA_HOME`, `GHIDRA_INSTALL_DIR`, `CLASSPATH` and inherited JVM option
+variables from the worker's environment. The analysis thread count
+(`--analysis-threads 4`) and the worker's wall-clock bound
+(`--timeout-minutes 170`, inside the unchanged 180-minute job limit) are explicit
+arguments. The worker exits nonzero unless this run published a census, because
+Ghidra logs a failed script without throwing.
+
+Each variant now retains `function-census.json` beside `headless.log` (the
+worker's combined output) and `capture-identity.txt`, which records the source
+revision, the variant, and the SHA-256 of the analyzed stripped cc1 and of the
+census. The census
 contains every discovered function entry, sorted as unsigned 64-bit addresses,
 the input SHA-256, image base, language/compiler selection, and the exact disabled
 analyzers. Its entry digest is SHA-256 over canonical `0x...` addresses, each
@@ -20,9 +38,21 @@ timing-table label, not a selectable option. The `no-switch` variants select onl
 the real `Decompiler Switch Analysis` option. The post-analysis census independently
 checks each requested option; a script error cannot produce a successful census.
 
-The dependent hosted comparison job downloads all five same-run censuses,
-authenticates both cc1 ELF twins and their manifest dependencies, then reports the
-complete added/removed entry lists for every variant. It also examines all defined
+The dependent hosted comparison job downloads all five same-run censuses and works
+in two steps. The first needs only the censuses, the checked-in manifest and the
+Python standard library: it reports the complete added/removed entry lists for
+every variant as `entry-comparison.json` (`inputVerification:
+manifest-metadata-only`) and uploads it with `replay-sha256.txt` as artifact
+`cc1-analysis-entry-comparison-<run id>` before anything else runs. A missing cc1
+cache or a failed dependency installation therefore cannot leave five valid
+censuses without their delta report.
+
+The second step keeps its authentication and bounds unchanged. It requires the
+manifest-keyed cc1 cache, authenticates both cc1 ELF twins and their manifest
+dependencies, and writes the annotated `entry-comparison-physical.json` with
+`physical-replay-sha256.txt` (the twins' and that report's SHA-256) as artifact
+`cc1-analysis-physical-reference-<run id>`. A cache miss fails this step and the
+job, as before. It examines all defined
 ELF `STT_FUNC` symbols and emitted DWARF subprogram starts in the authenticated rich
 ELF, using the existing generic DWARF entry/range rules. The report preserves all
 raw physical starts, their symbol/DWARF origins, and scan/omission counts with
@@ -47,6 +77,37 @@ and `productionProfileSelected: false`. Compiler-generated physical starts remai
 included. A full reviewed cc1 oracle, production structural admission, decompilation
 quality, ownership, resource receipts and fresh/resumed equivalence remain required
 before choosing a throughput profile.
+
+## Replaying a hosted capture
+
+`replay-sha256.txt` lists, in `sha256sum` format and with repository-relative
+paths, the five census snapshots, the manifest and the census-only report of a
+run. The report is a deterministic function of those bytes, so an independent
+replay regenerates it and checks every digest. From a checkout of the captured
+source revision (recorded in each `capture-identity.txt`), with `RUN` set to the
+run id:
+
+```bash
+gh run download "$RUN" --dir build/analysis-censuses
+mkdir -p build/analysis-comparison/tmp
+args=()
+for variant in no-switch no-call-convention no-switch-no-call-convention lean; do
+  args+=(--variant "$variant=build/analysis-censuses/cc1-analysis-$variant-$RUN/function-census.json")
+done
+TMPDIR="$PWD/build/analysis-comparison/tmp" python3 -B scripts/compare-gcc-analysis-variants.py \
+  --baseline "build/analysis-censuses/cc1-analysis-baseline-$RUN/function-census.json" \
+  "${args[@]}" --output build/analysis-comparison/entry-comparison.json
+sha256sum --check --strict "build/analysis-censuses/cc1-analysis-entry-comparison-$RUN/replay-sha256.txt"
+cmp build/analysis-comparison/entry-comparison.json \
+  "build/analysis-censuses/cc1-analysis-entry-comparison-$RUN/entry-comparison.json"
+```
+
+`sha256sum --check` passes only when the downloaded censuses, the checked-out
+manifest and the locally regenerated report all match the hosted run; `cmp`
+confirms the regenerated report equals the uploaded one. This step needs no ELF
+artifacts and no third-party Python packages. To replay the physical annotation as
+well, add `--rich-artifact` and `--stripped-artifact` with the two cc1 twins named
+in `physical-replay-sha256.txt` and a different `--output`, as described below.
 
 ## Offline replay
 
@@ -83,6 +144,12 @@ their original digests remain unchanged when replayed with classification.
 Their diagnostic auto-analysis timings are not full-export resource receipts;
 reviewed accuracy and the original 1,800-second/16-GiB qualification remain
 unavailable from this evidence.
+
+That run predates the bundled-worker route: its censuses came from the lane's
+earlier `support/analyzeHeadless` invocation, with different JVM launch options.
+It shows why complete entry lists are needed and does not qualify the current
+capture path. A fresh five-variant hosted capture on the integrated head, with an
+independent replay as above, is still required.
 
 ## Historical evidence limitation
 

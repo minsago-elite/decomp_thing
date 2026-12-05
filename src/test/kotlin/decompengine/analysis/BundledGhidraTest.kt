@@ -309,6 +309,44 @@ class BundledGhidraTest {
     }
 
     @Test
+    fun `entry census command reuses the verified worker prefix with its fixed diagnostic operation`() = withFixture { root ->
+        val bundle = fixture(root.resolve("app bundle"))
+        val project = root.resolve("project")
+        val input = root.resolve("input with spaces")
+        val scripts = root.resolve("scripts")
+        val output = root.resolve("function-census.json")
+        fun invocation(disabled: List<String>, threads: Int = 4) =
+            GhidraEntryCensusInvocation(project, "experiment", input, scripts, output, disabled, threads)
+        val analysis = bundle.analysisCommand(GhidraInvocation(project, "experiment", input, scripts, emptyList()))
+        val worker = analysis.indexOf(BundledGhidra.WORKER_CLASS)
+        val baseline = bundle.entryCensusCommand(invocation(emptyList()))
+        // Identical JVM, options, classpath, worker class and release root as the production analysis
+        // command; the bounded analysis thread count is the single added option.
+        assertEquals("-Dcpu.core.override=4", baseline[1])
+        assertEquals(analysis.take(worker + 2), baseline.take(1) + baseline.subList(2, worker + 3))
+        val operands = listOf("analyze-entry-census-v1", project.toString(), "experiment", input.toString(),
+            scripts.toString(), output.toString())
+        assertEquals(operands, baseline.drop(worker + 3))
+        val variant = bundle.entryCensusCommand(invocation(listOf("Decompiler Switch Analysis", "Call Convention ID"), 2))
+        assertEquals("-Dcpu.core.override=2", variant[1])
+        assertEquals(operands + "Decompiler Switch Analysis,Call Convention ID", variant.drop(worker + 3))
+        for (threads in listOf(0, -1, 65)) assertFailsWith<IllegalArgumentException> { invocation(emptyList(), threads) }
+        for (command in listOf(baseline, variant)) {
+            assertFalse(command.any { it.contains("analyzeHeadless") || it.contains("AnalyzeHeadless") || it.contains("GHIDRA_HOME") })
+        }
+        for (disabled in listOf(listOf(""), listOf(" Stack"), listOf("Stack "), listOf("Stack", "Stack"), listOf("Stack,Other"),
+            listOf("Sta\nck"), listOf("x".repeat(257)), List(257) { "analyzer-$it" })) {
+            assertFailsWith<IllegalArgumentException> { invocation(disabled) }
+        }
+        assertFailsWith<IllegalArgumentException> {
+            GhidraEntryCensusInvocation(project, "not a project name", input, scripts, output, emptyList(), 4)
+        }
+        // A corrupted bundle is refused before any census command exists.
+        bundle.release.resolve("Ghidra/Features/Base/lib/Base.jar").writeText("modified")
+        assertFailsWith<IllegalArgumentException> { bundle.entryCensusCommand(invocation(emptyList())) }
+    }
+
+    @Test
     fun `missing corrupt extra and linked bundle files fail before worker launch`() = withFixture { root ->
         val bundle = fixture(root.resolve("bundle"))
         bundle.verify()

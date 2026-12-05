@@ -61,6 +61,7 @@ fun main(args: Array<String>) {
         "gcc-engine-runtime-diagnostic" -> runGccEngineCommand(args.drop(1), fullRecoveryExport = true, runtimeDiagnostics = true)
         "gcc-engine-native-calls" -> runGccEngineCommand(args.drop(1), fullRecoveryExport = false, nativeCallObservations = true)
         "llvm-native-runtime-measurement" -> runLlvmNativeRuntimeMeasurement(args.drop(1))
+        decompengine.analysis.GhidraEntryCensusDiagnostic.COMMAND -> runGhidraEntryCensusDiagnostic(args.drop(1))
         "web" -> runWeb(args.drop(1))
         null, "help", "--help", "-h" -> printHelp()
         else -> {
@@ -92,6 +93,24 @@ private fun runRecordedRepairHistory(args: List<String>) {
         decompengine.repair.readProjectRecordedRepairHistory(options.project), options.selection)
     presentation.lines.forEach(::println)
     if (presentation.exitCode != 0) kotlin.system.exitProcess(presentation.exitCode)
+}
+
+private fun runGhidraEntryCensusDiagnostic(args: List<String>) {
+    val diagnostic = decompengine.analysis.GhidraEntryCensusDiagnostic
+    val request = try {
+        diagnostic.parse(args)
+    } catch (failure: IllegalArgumentException) {
+        System.err.println(failure.message)
+        System.err.println(diagnostic.USAGE)
+        kotlin.system.exitProcess(2)
+    }
+    val exitCode = try {
+        diagnostic.run(request)
+    } catch (failure: Exception) {
+        System.err.println("bundled Ghidra entry census could not start: ${failure.message}")
+        1
+    }
+    if (exitCode != 0) kotlin.system.exitProcess(exitCode)
 }
 
 private fun runLlvmNativeRuntimeMeasurement(args: List<String>) {
@@ -1002,6 +1021,7 @@ private fun printHelp() {
           llm_bin_patch gcc-engine-full-export <cc1|driver> <stripped-binary> --profile <file> --ghidra-archive <file> --output <empty-private-directory> --scratch <provisioned-mount>
           llm_bin_patch gcc-engine-native-calls <cc1|driver> <stripped-binary> --profile <file> --ghidra-archive <file> --output <empty-private-directory> --scratch <provisioned-mount>
           llm_bin_patch llvm-native-runtime-measurement [--listener-continuity] <oci-layout> <fixed-client> <empty-config> <private-socket> <fresh-output>
+          llm_bin_patch ghidra-entry-census-diagnostic --input <elf> --scripts <directory> --project <directory> --output <fresh-census.json> --timeout-minutes <1..180> --analysis-threads <1..64> [--disable <analyzer>[,<analyzer>...]]
           llm_bin_patch web [--host 127.0.0.1] [--port 8000] [--listen-backlog 64] [--data-dir .decomp_engine/jobs] [--ui legacy|spa] [--base-path /] [--dev-frontend-origin http://127.0.0.1:5173] [--git-import-root <directory>]
 
         Agent harness selection for doctor, patch, reconstruction, and repair:
@@ -1021,6 +1041,7 @@ private fun printHelp() {
           Scratch defaults: 8 GiB available / 64 GiB maximum filesystem, 32768 available / 1000000 maximum inodes.
           Override with --scratch-min-bytes, --scratch-max-bytes, --scratch-min-inodes, --scratch-max-inodes.
           llvm-native-runtime-measurement retains raw read-only evidence with all authority flags false.
+          ghidra-entry-census-diagnostic retains a diagnostic function-entry census from the bundled worker; it selects no analyzer profile.
           --listener-continuity records listener credentials; daemon and HTTP responder identities remain unapproved.
           ACP remains read-only and never receives oracle write, validation, scoring, or certification authority.
         """.trimIndent(),

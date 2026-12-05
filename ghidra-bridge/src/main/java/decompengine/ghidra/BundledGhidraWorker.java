@@ -6,12 +6,16 @@ import ghidra.app.util.headless.HeadlessAnalyzer;
 import ghidra.framework.Application;
 import ghidra.framework.HeadlessGhidraApplicationConfiguration;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
 public final class BundledGhidraWorker {
+    private static final String ENTRY_CENSUS_OPERATION = "analyze-entry-census-v1";
+    private static final String ENTRY_CENSUS_SELECTION_SCRIPT = "DisableAnalyzers.java";
+    private static final String ENTRY_CENSUS_SCRIPT = "FunctionCensus.java";
     private static boolean exportsCompleted;
     private static JvmMxBeanDiagnostics diagnostics;
 
@@ -87,6 +91,10 @@ public final class BundledGhidraWorker {
             System.out.println("Bundled Ghidra direct API ready: " + Application.getApplicationVersion());
             return;
         }
+        if (arguments[1].equals(ENTRY_CENSUS_OPERATION)) {
+            runEntryCensus(arguments);
+            return;
+        }
         if (arguments.length < 8 || !(arguments[1].equals("analyze") || arguments[1].equals("analyze-diagnostics-v1"))) {
             throw new IllegalArgumentException("Expected analyze, project, name, input, scripts and post-script arguments");
         }
@@ -140,6 +148,47 @@ public final class BundledGhidraWorker {
         }
         if (analyzer.checkAnalysisTimedOut()) throw new IllegalStateException("Ghidra analysis timed out");
         if (!exportsCompleted) throw new IllegalStateException("Bundled Ghidra import or export failed; existing output is not a successful result");
+    }
+
+    /**
+     * Diagnostic-only analyzer-variant census. The two script names are fixed; no exporter runs,
+     * no program model is produced and the export guard's completion is neither used nor set.
+     * Ghidra logs script failures without throwing, so only a census published by this run
+     * (the path must be absent beforehand and the script never overwrites) is a success.
+     */
+    private static void runEntryCensus(String[] arguments) throws Exception {
+        if (arguments.length < 7 || arguments.length > 8) {
+            throw new IllegalArgumentException("Expected entry-census project, name, input, scripts, output and optional disabled analyzers");
+        }
+        Path project = Path.of(arguments[2]);
+        Path binary = Path.of(arguments[4]);
+        Path scripts = Path.of(arguments[5]);
+        Path output = Path.of(arguments[6]);
+        for (Path path : List.of(project, binary, scripts, output)) {
+            if (!path.isAbsolute() || !path.normalize().equals(path)) {
+                throw new IllegalArgumentException("Entry-census paths must be absolute and normalized");
+            }
+        }
+        if (Files.exists(output, LinkOption.NOFOLLOW_LINKS)) {
+            throw new IllegalArgumentException("Entry-census output already exists");
+        }
+        String[] selection = arguments.length == 8 ? new String[] {arguments[7]} : new String[0];
+        if (selection.length == 1 && selection[0].isBlank()) {
+            throw new IllegalArgumentException("Entry-census disabled analyzer selection is blank");
+        }
+        String[] census = new String[1 + selection.length];
+        census[0] = output.toString();
+        System.arraycopy(selection, 0, census, 1, selection.length);
+        Files.createDirectories(project);
+        HeadlessAnalyzer analyzer = HeadlessAnalyzer.getInstance();
+        analyzer.getOptions().setScriptDirectories(List.of(scripts.toString()));
+        analyzer.getOptions().setPreScriptsWithArgs(List.of(new Pair<>(ENTRY_CENSUS_SELECTION_SCRIPT, selection)));
+        analyzer.getOptions().setPostScriptsWithArgs(List.of(new Pair<>(ENTRY_CENSUS_SCRIPT, census)));
+        analyzer.processLocal(project.toString(), arguments[3], "/", List.of(binary.toFile()));
+        if (analyzer.checkAnalysisTimedOut()) throw new IllegalStateException("Ghidra analysis timed out");
+        if (!Files.isRegularFile(output, LinkOption.NOFOLLOW_LINKS) || Files.size(output) == 0) {
+            throw new IllegalStateException("Bundled Ghidra import, analyzer selection or entry census failed; no census was published");
+        }
     }
 
     private static void validateNativeCallInvocation(String[] arguments) {
