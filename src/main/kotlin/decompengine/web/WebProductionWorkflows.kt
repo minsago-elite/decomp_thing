@@ -10,6 +10,7 @@ import decompengine.jobs.BestEffortProgressJournal
 import decompengine.jobs.WorkflowAcceptanceReference
 import decompengine.jobs.WorkflowCandidate
 import decompengine.jobs.WorkflowExecutionLimits
+import decompengine.jobs.WorkflowRepairBinding
 import decompengine.jobs.WorkflowKind
 import decompengine.jobs.WorkflowTerminalReason
 import decompengine.oracle.core.OracleJson
@@ -17,6 +18,8 @@ import decompengine.oracle.core.StrictJsonLimits
 import decompengine.project.ArchivalReconstructionService
 import decompengine.project.GhidraHeadlessProgramModelAnalyzer
 import decompengine.repair.ModuleRevisionStatus
+import decompengine.repair.RepairPublicationCommitment
+import decompengine.repair.RepairPublicationOwner
 import decompengine.repair.RepairPublicationMode
 import decompengine.repair.RepairValidationAssurance
 import decompengine.repair.RepairHistoryReadStatus
@@ -36,6 +39,10 @@ import java.nio.file.SimpleFileVisitor
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
 
+internal data class WebRepairResult(val status: RepairRunStatus, val publication: RepairPublicationCommitment? = null) {
+    init { require(publication == null || status == RepairRunStatus.FULLY_ACCEPTED) }
+}
+
 /**
  * The existing CLI/legacy implementations behind each production adapter. Tests substitute inert
  * engines; production engines are the same exploration, archival reconstruction and secure repair
@@ -47,7 +54,8 @@ internal interface WebWorkflowEngines {
     /** [harness] is the admitted selection for an agent run, null for evidence-only reconstruction. */
     fun reconstruct(binary: Path, reportsDirectory: Path, mode: WebReconstructionMode, progress: AgentWorkflowProgress,
         harness: WebAdmittedHarness? = null)
-    fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: WebAdmittedHarness): RepairRunStatus
+    fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: WebAdmittedHarness,
+        owner: RepairPublicationOwner?): WebRepairResult
 
     companion object {
         fun production(environment: Map<String, String>, sensitiveValues: Collection<String>): WebWorkflowEngines = object : WebWorkflowEngines {
@@ -69,13 +77,17 @@ internal interface WebWorkflowEngines {
                     profile = strategy.profile, progress = progress).reconstruct(binary, reportsDirectory)
             }
 
-            override fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: WebAdmittedHarness): RepairRunStatus {
+            override fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: WebAdmittedHarness,
+                owner: RepairPublicationOwner?): WebRepairResult {
                 val configuration = RepairRuntimeConfiguration("generated-c-make-v1", reportsDirectory.resolve("repair_history.json"),
                     harnessOverride = harness.selector)
                 return SecureRepairRuntime.open(configuration).use { runtime ->
                     // The gate made the sole selection; refuse before any repair if it is not the admitted one.
                     harness.requireResolved(runtime.harnessProvenance)
-                    runtime.runRepair(project, binary, listOf(ProcessInput("default")), reportsDirectory, REPAIR_ITERATIONS).runState.status
+                    val inputs = listOf(ProcessInput("default"))
+                    val result = if (owner == null) runtime.runRepair(project, binary, inputs, reportsDirectory, REPAIR_ITERATIONS)
+                        else runtime.runOwnedRepair(project, binary, inputs, reportsDirectory, REPAIR_ITERATIONS, owner)
+                    WebRepairResult(result.runState.status, result.publication)
                 }
             }
         }
@@ -204,16 +216,19 @@ internal class ReconstructWorkflowAdapter(
     /** The agent option's single harness; null for evidence-only reconstruction. */
     private val harness: WebAgentHarness?,
     private val sensitiveValues: Collection<String>,
+    // Inert integration controls only. Production registration never opts into uncontained compilation.
+    private val allowTestOnlyExecution: Boolean = false,
 ) : DurableWebWorkflowAdapter {
     private val agent = mode == WebReconstructionMode.AGENT
     override val harnessCapabilityId: String = harness?.capabilityId ?: EVIDENCE_ONLY_CAPABILITY
     override val workflow = WorkflowKind.RECONSTRUCT
-    // No production checkpoint policy yet (no agent-session journal reconciliation), so POST R/recover
-    // reports resume as RESUME_UNSUPPORTED; an explicit retry always starts a fresh linked attempt.
-    override val checkpoints: DurableWebWorkflowCheckpointPolicy? = null
+    // Agent attempts reconcile their journals read-only (#2018). No continuation is registered, so POST R/recover
+    // still reports resume as RESUME_UNSUPPORTED (live resume is #2020); an explicit retry starts a fresh attempt.
+    override val checkpoints: DurableWebWorkflowCheckpointPolicy? = if (agent) AgentSessionCheckpointPolicy() else null
     override val limits = if (agent) WebWorkflowDefaults.RECONSTRUCT_AGENT else WebWorkflowDefaults.RECONSTRUCT_EVIDENCE
     override val limitsAdjustable = true
-    override val requirements = if (agent) setOf(WebWorkflowRequirement.GHIDRA, WebWorkflowRequirement.AGENT_HARNESS)
+    override val requirements = if (agent) setOf(WebWorkflowRequirement.GHIDRA, WebWorkflowRequirement.AGENT_HARNESS) +
+        if (!allowTestOnlyExecution) setOf(WebWorkflowRequirement.MODULE_COMPILATION_CONTAINMENT) else emptySet()
         else setOf(WebWorkflowRequirement.GHIDRA)
     override val input = DurableWebWorkflowInput.NONE
     override val launch = if (agent) DurableWebWorkflowLaunch(DurableWebWorkflowMode.AGENT, executesBinary = false,
@@ -224,6 +239,7 @@ internal class ReconstructWorkflowAdapter(
     init { require(agent == (harness != null)) { "only agent reconstruction names a harness" } }
 
     override fun execute(context: DurableWebWorkflowContext): DurableWebWorkflowOutcome {
+        if (agent && !allowTestOnlyExecution) return DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.REFUSED)
         val admitted = harness?.let { WebAdmittedHarness.of(it, context.attempt.configuration?.harness) }
         val meter = WorkflowExecutionMeter(context.reportsDirectory, toolCallsMetered = true)
         val (result, usage) = executor.run(context.attempt.limits, meter) {
@@ -298,14 +314,22 @@ internal class RepairWorkflowAdapter(
         val (result, usage) = executor.run(context.attempt.limits, meter) {
             // The attempt owns a private copy; the selected revision's retained evidence is never modified.
             copyWebSourceTree(input, project)
-            engines.repair(project, context.job.binaryPath, context.reportsDirectory, admitted)
+            val owner = context.attempt.repairPublicationNonce?.let {
+                RepairPublicationOwner(context.job.id, context.attempt.runId, it)
+            }
+            engines.repair(project, context.job.binaryPath, context.reportsDirectory, admitted, owner)
         }
-        val candidate = repairCandidate(project, context.attempt.startedAt?.toEpochMilli(), acceptTestOnlyPublication)
-        return when (val completed = unwrap(result)) {
+        val completed = unwrap(result)
+        val binding = (completed as? BoundedWorkflowResult.Returned)?.value?.publication?.let {
+            WorkflowRepairBinding.from(context.attempt, it)
+        }
+        val candidate = binding?.let { WorkflowCandidate(webSourceRevisionId(it.sourceSha256), it.sourceSha256) }
+            ?: repairCandidate(project, context.attempt.startedAt?.toEpochMilli(), acceptTestOnlyPublication)
+        return when (completed) {
             is BoundedWorkflowResult.Exhausted -> DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.LIMIT_EXHAUSTED, candidate, usage)
             is BoundedWorkflowResult.Threw -> DurableWebWorkflowOutcome.Failed(refusal(completed.failure), candidate, usage)
-            is BoundedWorkflowResult.Returned -> when (completed.value) {
-                RepairRunStatus.FULLY_ACCEPTED, RepairRunStatus.COMPILE_VALID -> DurableWebWorkflowOutcome.Completed(candidate, usage)
+            is BoundedWorkflowResult.Returned -> when (completed.value.status) {
+                RepairRunStatus.FULLY_ACCEPTED, RepairRunStatus.COMPILE_VALID -> DurableWebWorkflowOutcome.Completed(candidate, usage, binding = binding)
                 RepairRunStatus.NO_CHANGES -> DurableWebWorkflowOutcome.Completed(candidate, usage, WorkflowTerminalReason.NO_CHANGES)
                 RepairRunStatus.ITERATION_EXHAUSTED, RepairRunStatus.RESOURCE_EXHAUSTED ->
                     DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.LIMIT_EXHAUSTED, candidate, usage)
