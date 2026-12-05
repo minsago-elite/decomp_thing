@@ -236,13 +236,13 @@ attempt's own `resultRevisionId` and its recorded acceptance.
 - A different recorded acceptance is reported as superseded, but only for an earlier
   attempt with a result revision. `recordAcceptedRevision` binds only the latest
   completed candidate, updates the job record atomically and nothing clears it. So
-  recorded acceptance on the latest attempt, recorded acceptance without a result
-  revision, and recorded acceptance while the job names none are reported as
-  disagreements between the two records. Each asks the reader to refresh the attempt and
-  compare again.
+  the comparison reports a disagreement if the latest attempt recorded acceptance of a
+  different revision than the job names, if an attempt recorded acceptance without a
+  result revision, or if it recorded acceptance while the job names none. Each asks the
+  reader to refresh the attempt and compare again.
 - Only a final attempt record (completed, failed, cancelled or interrupted) can rule itself
-  out and report that another attempt recorded the job's acceptance. A record without a
-  final result names only the accepted revision.
+  out and report that another attempt recorded the job's acceptance. In that comparison,
+  a nonfinal attempt names the accepted revision and leaves the accepting attempt unresolved.
 
 Each comparison is bound to the attempt version shown when it was requested. Refreshing the
 attempt to another version discards the comparison, settled or in flight, and asks for a
