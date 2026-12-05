@@ -49,14 +49,15 @@ changes the single default-branch compiler publisher or the one-GiB limit.
 ## Archival image Gradle resolution
 
 The `archival-ghidra` job builds its image with BuildKit, whose `/root/.gradle`
-cache mount starts empty on a hosted runner, so the image's single `installDist`
-invocation resolves every plugin and dependency from its repository. The job does
-not restore the runner dependency cache into the image build. GitHub can serve a
-pull request a cache entry saved from that pull request's own merge ref, and the
-copied resolution metadata has no integrity check independent of the cache. A
-restored entry could therefore change which dependencies or plugins resolve. Reusing
-it safely would need repository-wide Gradle dependency verification metadata, which
-the build does not have.
+cache mount starts empty on a hosted runner. The image build no longer resolves
+every plugin and dependency from Maven Central on each run. It resolves from a
+verified Maven-layout repository that only default-branch pushes save to the
+Actions cache, and it validates that repository byte for byte against
+`gradle/verification-metadata.xml` before using it as its only repository. [Gradle
+dependency verification](gradle-dependency-verification.md) describes the
+repository, its provenance rules and the metadata update procedure. The runner
+dependency cache of the ordinary Gradle jobs is still not copied into the image
+build.
 
 `scripts/archival-gradle-install.sh` is the only place that sets the resolver retry
 properties for that invocation. On a transient repository failure, including HTTP
@@ -68,7 +69,8 @@ minutes) before the build fails. The earlier window was 30 seconds: 5 requests f
 a fixed 2000 ms. The 45-minute timeout bounds the whole invocation, and the image
 build capture keeps its 2700-second deadline inside the job's 60-minute timeout.
 `scripts/test-archival-gradle-resolution.py` checks the window, the jitter and the
-original resolver failure cases.
+original resolver failure cases. The window matters only when the image build has no
+verified repository.
 
 ## Evidence
 

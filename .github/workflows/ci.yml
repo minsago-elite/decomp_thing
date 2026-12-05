@@ -856,20 +856,109 @@ jobs:
             build/exporter-rendering-v16/native/equality-*/baseline-unoptimized/reports
             build/exporter-rendering-v16/native/equality-*/candidate-pure/reports
 
+  gradle-dependency-verification:
+    name: Gradle dependency verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      repository-artifact-id: ${{ steps.repository-artifact.outputs.artifact-id }}
+    env:
+      # An empty, repository-local Gradle home (#2044).
+      GRADLE_USER_HOME: ${{ github.workspace }}/build/gradle-verification-home
+      DECOMP_GRADLE_VERIFIED_REPOSITORY: ${{ github.workspace }}/build/gradle-verified-repository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the verification metadata tool
+        run: python3 -B scripts/test-gradle-verification-metadata.py
+      # Restore-only on every event. Only the default-branch push below saves.
+      # A restored entry is untrusted: validate-repository requires it to match
+      # the committed metadata byte for byte before anything uses it.
+      - name: Restore the verified Gradle repository
+        id: verified-repository
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ github.workspace }}/build/gradle-verified-repository
+          key: gradle-verified-repository-v1-${{ hashFiles('gradle/verification-metadata.xml', 'gradle/verification-signatures.tsv', 'gradle/wrapper/gradle-wrapper.properties', 'settings.gradle.kts', 'scripts/gradle-verification-metadata.py') }}
+      - name: Validate the restored verified repository
+        if: steps.verified-repository.outputs.cache-hit == 'true'
+        run: python3 -I -B scripts/gradle-verification-metadata.py validate-repository gradle/verification-metadata.xml gradle/verification-signatures.tsv "$DECOMP_GRADLE_VERIFIED_REPOSITORY"
+      - name: Resolve strictly from an empty Gradle home and fail on stale metadata
+        env:
+          REPOSITORY_RESTORED: ${{ steps.verified-repository.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          test ! -e "$GRADLE_USER_HOME"
+          gradle_args=(
+            -Dorg.gradle.internal.repository.max.tentatives=8
+            -Dorg.gradle.internal.repository.initial.backoff=4000
+            -Dorg.gradle.internal.http.connectionTimeout=30000
+            -Dorg.gradle.internal.http.socketTimeout=60000
+          )
+          if [[ $REPOSITORY_RESTORED == true ]]; then
+            # The validated repository is the only plugin and dependency source.
+            gradle_args+=(--offline --init-script scripts/gradle-verified-repository.init.gradle.kts)
+          fi
+          JAVA_HOME="$JAVA_HOME_21_X64" scripts/gradle-dependency-verification.sh check "${gradle_args[@]}"
+      - name: Build the verified repository from this resolution
+        if: steps.verified-repository.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          python3 -I -B scripts/gradle-verification-metadata.py build-repository gradle/verification-metadata.xml \
+            gradle/verification-signatures.tsv "$GRADLE_USER_HOME/caches/modules-2/files-2.1" \
+            "$DECOMP_GRADLE_VERIFIED_REPOSITORY"
+          python3 -I -B scripts/gradle-verification-metadata.py validate-repository gradle/verification-metadata.xml gradle/verification-signatures.tsv "$DECOMP_GRADLE_VERIFIED_REPOSITORY"
+      - name: Save the verified Gradle repository from the default branch
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.verified-repository.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ github.workspace }}/build/gradle-verified-repository
+          key: ${{ steps.verified-repository.outputs.cache-primary-key }}
+      # The archival image build in this run uses the same repository, after
+      # validating it again. The name is per attempt, so a full rerun doesn't
+      # collide with an earlier attempt's immutable artifact. The archival job
+      # downloads by ID, so rerunning only that job still finds this artifact,
+      # which is kept for Actions' 30-day rerun window.
+      - name: Upload the verified Gradle repository
+        id: repository-artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gradle-verified-repository-${{ github.run_attempt }}
+          retention-days: 30
+          if-no-files-found: error
+          path: build/gradle-verified-repository
+
   archival-ghidra:
-    needs: frontend
+    needs: [frontend, gradle-dependency-verification]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      DECOMP_ARCHIVAL_GRADLE_REPOSITORY: ${{ github.workspace }}/build/gradle-verified-repository
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
-      - uses: docker/setup-buildx-action@v4
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Verify bounded Gradle plugin resolution for archival builds
         timeout-minutes: 12
         run: JAVA_HOME="$JAVA_HOME_21_X64" python3 -B scripts/test-archival-gradle-resolution.py
+      - name: Download the verified Gradle repository
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.gradle-dependency-verification.outputs.repository-artifact-id }}
+          # Extract into path itself rather than a per-artifact subdirectory.
+          merge-multiple: true
+          path: build/gradle-verified-repository
+      - name: Validate the verified Gradle repository
+        run: python3 -I -B scripts/gradle-verification-metadata.py validate-repository gradle/verification-metadata.xml gradle/verification-signatures.tsv "$DECOMP_ARCHIVAL_GRADLE_REPOSITORY"
       - run: scripts/validate-archival-docker.sh
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: archival-build-diagnostics

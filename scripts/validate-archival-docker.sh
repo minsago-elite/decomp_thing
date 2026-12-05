@@ -109,11 +109,26 @@ chmod -R a+rwX "$validation_root"
 
 image=decomp-thing-archival-ci
 # archival-image-build: begin
+# CI passes a verified Gradle repository beneath build/ (#2044). The image build
+# validates it against the committed metadata before using it.
+image_build_context=()
+if [[ -n ${DECOMP_ARCHIVAL_GRADLE_REPOSITORY:-} ]]; then
+  case $DECOMP_ARCHIVAL_GRADLE_REPOSITORY in
+    */./* | */../* | */. | */.. | *//*)
+      echo "archival Gradle repository path must be normalized" >&2; exit 2 ;;
+    "$PWD"/build/*) ;;
+    *) echo "archival Gradle repository must be beneath $PWD/build" >&2; exit 2 ;;
+  esac
+  if [[ -L $DECOMP_ARCHIVAL_GRADLE_REPOSITORY || ! -f $DECOMP_ARCHIVAL_GRADLE_REPOSITORY/verified-repository.sha256 ]]; then
+    echo "archival Gradle repository has no verified-repository.sha256 manifest" >&2; exit 2
+  fi
+  image_build_context=(--build-context "archival-gradle-repository=$DECOMP_ARCHIVAL_GRADLE_REPOSITORY")
+fi
 image_build_started=1
 set +e
 timeout --signal=TERM --kill-after=5s 2740s python3 -I -B scripts/capture-archival-image-build.py \
   "$validation_root" "$validation_device" "$validation_inode" --deadline-seconds 2700 \
-  -- docker build --tag "$image" . \
+  -- docker build --tag "$image" "${image_build_context[@]}" . \
   | timeout --signal=TERM --kill-after=1s 2750s python3 -I -B scripts/capture-archival-image-build.py \
   --parse-receipt --deadline-seconds 2700
 image_build_status=("${PIPESTATUS[@]}")

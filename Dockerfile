@@ -35,6 +35,12 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     ' -- "angr==${ANGR_VERSION}"
 RUN python3 -c 'import angr, sys; assert angr.__version__ == sys.argv[1]; print("angr import:", angr.__version__)' "$ANGR_VERSION"
 
+# Empty unless the archival CI job passes its verified Gradle repository as this
+# named build context (#2044). The install script validates it against
+# gradle/verification-metadata.xml before using it as the only, offline
+# repository; see docs/gradle-dependency-verification.md.
+FROM scratch AS archival-gradle-repository
+
 FROM toolchain AS build
 
 WORKDIR /workspace
@@ -46,9 +52,10 @@ ENV PATH="/opt/frontend-node/bin:${PATH}"
 COPY . .
 # Gradle's native HTTP retry is intentionally limited to transient repository
 # failures; the script documents its jittered window and bounds the one complete
-# archival build invocation.
+# archival build invocation. Bind mounts are read-only unless marked rw.
 RUN --mount=type=cache,target=/root/.gradle \
-    sh scripts/archival-gradle-install.sh
+    --mount=type=bind,from=archival-gradle-repository,target=/opt/archival-gradle-repository \
+    ARCHIVAL_GRADLE_REPOSITORY=/opt/archival-gradle-repository sh scripts/archival-gradle-install.sh
 
 FROM toolchain AS runtime
 

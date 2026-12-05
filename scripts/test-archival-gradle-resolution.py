@@ -129,7 +129,9 @@ def install_constants():
 def archival_command():
     # The image build runs this script as its one installDist step; check that wiring first.
     dockerfile = re.sub(r"\s*\\\n\s*", " ", (ROOT / "Dockerfile").read_text())
-    run = "RUN --mount=type=cache,target=/root/.gradle sh scripts/archival-gradle-install.sh"
+    run = ("RUN --mount=type=cache,target=/root/.gradle"
+           " --mount=type=bind,from=archival-gradle-repository,target=/opt/archival-gradle-repository"
+           " ARCHIVAL_GRADLE_REPOSITORY=/opt/archival-gradle-repository sh scripts/archival-gradle-install.sh")
     if not re.search(re.escape(run) + r"\s*\n", dockerfile):
         raise ValueError("Dockerfile no longer runs the archival install script")
     return ["sh", str(INSTALL)]
