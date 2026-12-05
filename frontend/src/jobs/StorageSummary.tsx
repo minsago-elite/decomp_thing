@@ -12,7 +12,7 @@ import { metadataFailureKind } from '../shared/retainMetadata';
 
 registerContractExtension(lazyContractSchema);
 
-const storedDataCodes = new Set(['JOB_STORAGE_UNAVAILABLE', 'STORE_LIMIT', 'INVALID_STORAGE_ENTRY', 'RECOVERY_REQUIRED']);
+const storedDataCodes = new Set(['JOB_STORAGE_UNAVAILABLE', 'JOB_RECORD_UNAVAILABLE', 'STORE_LIMIT', 'INVALID_STORAGE_ENTRY', 'RECOVERY_REQUIRED']);
 
 const CATEGORIES = ['originalInputs', 'reports', 'sourceSnapshots', 'logs', 'archives', 'metadata', 'temporary', 'other'] as const;
 

@@ -99,6 +99,8 @@ it.each([
     'Storage totals: Stored data could not be verified.', true],
   ['recovery-required storage', new ApiClientError('http_error', { status: 503, requestId: '123e4567-e89b-42d3-a456-426614174000', serverCode: 'RECOVERY_REQUIRED' }),
     'Storage totals: Stored data could not be verified.', true],
+  ['unavailable job record', new ApiClientError('http_error', { status: 503, requestId: '123e4567-e89b-42d3-a456-426614174000', serverCode: 'JOB_RECORD_UNAVAILABLE' }),
+    'Storage totals: Stored data could not be verified.', true],
   ['malformed response', new ApiClientError('invalid_json'),
     'Storage totals: The storage response could not be verified. Nothing from it is shown; read storage again.', false],
   ['oversized response', new ApiClientError('response_too_large'),
