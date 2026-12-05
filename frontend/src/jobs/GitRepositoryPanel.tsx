@@ -48,10 +48,13 @@ export function GitRepositoryPanel({ job, capabilities, basePath, session, onDel
   const [status, setStatus] = useState('');
   const repositoriesPath = `/jobs/${job.jobId}/repositories`;
 
-  async function read(signal: AbortSignal): Promise<Observed> {
+  async function read(signal: AbortSignal, completed?: Operation): Promise<Observed> {
     const listing = (await client.get('gitRepositories', repositoriesPath, { signal })).data;
     if (listing.jobId !== job.jobId) throw new ApiClientError('invalid_response');
     const repository = listing.repositories[0];
+    if (completed && (!repository || repository.repositoryId !== completed.repositoryId || repository.operationId !== completed.operationId)) {
+      throw new ApiClientError('invalid_response');
+    }
     if (repository) {
       const workspace = (await client.get('gitWorkspace', `${repositoriesPath}/${repository.repositoryId}`, { signal })).data;
       if (workspace.repositoryId !== repository.repositoryId) throw new ApiClientError('invalid_response');
@@ -72,14 +75,17 @@ export function GitRepositoryPanel({ job, capabilities, basePath, session, onDel
     try {
       let outcome: Operation | null = null;
       if (initialize) {
-        const runId = job.latestRunId; const revisionId = observed?.revisionId;
+        const runId = job.latestRunId;
         const csrfToken = session.csrf();
-        if (!runId || !revisionId) throw new ApiClientError('invalid_request');
+        if (!runId || !observed?.revisionId) throw new ApiClientError('invalid_request');
         if (!csrfToken) { setStatus(copy.reconnectBeforeInitializing); return; }
+        const revisionId = observed.revisionId;
+        const previousOperationIds = new Set(observed.listing.operations.map(item => item.operationId));
         const operation = (await client.post('operation', repositoriesPath, 'gitRepositoryInitRequest',
           { action: 'git.init', runId, revisionId, initialBranch: null },
           { csrfToken, ifMatch: `"${job.version}"`, idempotencyKey: crypto.randomUUID(), signal: controller.signal })).data;
-        if (operation.jobId !== job.jobId || operation.action !== 'git.init' || !operation.repositoryId || !operation.operationId) {
+        if (operation.jobId !== job.jobId || operation.action !== 'git.init' || !operation.repositoryId || !operation.operationId
+          || previousOperationIds.has(operation.operationId)) {
           throw new ApiClientError('invalid_response');
         }
         const expected = { jobId: job.jobId, action: 'git.init' as const,
@@ -97,14 +103,14 @@ export function GitRepositoryPanel({ job, capabilities, basePath, session, onDel
         }
       }
       if (controller.signal.aborted) return;
-      const next = await read(controller.signal);
+      const next = await read(controller.signal, outcome?.state === 'completed' ? outcome : undefined);
       if (controller.signal.aborted) return;
       setObserved(next);
       const latest = next.listing.operations[0];
       // This click's outcome comes only from its identity-bound acknowledgement or poll, never the listing order.
       setStatus(outcome && !terminal.has(outcome.state) ? copy.stillRunning
         : outcome && outcome.state !== 'completed' ? textMessage(copy.lastOperation, { state: outcome.state, message: outcome.message ?? '' })
-        : outcome ? (next.workspace?.repositoryId === outcome.repositoryId ? copy.repositoryRead : copy.initializationUnconfirmed)
+        : outcome ? copy.repositoryRead
         : next.workspace ? copy.repositoryRead
         : latest && latest.state !== 'completed' ? textMessage(copy.lastOperation, { state: latest.state, message: latest.message ?? '' })
         : copy.noRepository);

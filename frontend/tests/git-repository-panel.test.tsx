@@ -144,6 +144,37 @@ it('rejects mismatched initialization acknowledgements through the real client w
   }
 });
 
+it('rejects an initialization acknowledgement for an operation already visible before the click', async () => {
+  const stale = { ...operation('failed').data, endedAt: '2026-10-25T00:00:02Z' };
+  for (const acknowledgement of [stale, operation('queued').data]) {
+    const fetcher = mockedFetch((url, init) => {
+      const method = init.method ?? 'GET';
+      if (method === 'GET' && url.endsWith(`/jobs/${jobId}/repositories`)) {
+        return apiResponse('gitRepositories', { jobId, repositories: [], operations: [stale] });
+      }
+      if (method === 'GET' && url.endsWith(`/jobs/${jobId}/runs/run_1`)) {
+        const data = fixture<{ data: Record<string, unknown> }>('run-completed-unaccepted').data;
+        return apiResponse('run', { ...data, jobId, runId: 'run_1', resultRevisionId: 'revision_1' });
+      }
+      if (method === 'POST' && url.endsWith(`/jobs/${jobId}/repositories`)) return apiResponse('operation', acknowledgement, 202);
+      if (method === 'GET' && url.endsWith('/repositories/repository_1/operations/operation_1')) return apiResponse('operation', stale);
+      throw new Error(`unexpected request ${method} ${url}`);
+    });
+    realApi(fetcher);
+    const view = mount();
+    fireEvent.click(await screen.findByRole('button', { name: 'Initialize repository from the latest candidate' }));
+    expect(await screen.findByText(/initialization could not be confirmed/)).toBeTruthy();
+    expect(screen.queryByText(/last repository operation is failed/)).toBeNull();
+    expect(fetcher.mock.calls.map(([url, init]) => [init?.method ?? 'GET', requestUrl(url)])).toEqual([
+      ['GET', `/nested/api/v1/jobs/${jobId}/repositories`],
+      ['GET', `/nested/api/v1/jobs/${jobId}/runs/run_1`],
+      ['POST', `/nested/api/v1/jobs/${jobId}/repositories`],
+    ]);
+    view.unmount();
+    vi.unstubAllGlobals();
+  }
+});
+
 it('keeps every initialization poll bound to the acknowledged identity through the real client', async () => {
   const mismatches = [
     { name: 'job', operation: { ...operation('running').data, jobId: 'f'.repeat(32) } },
@@ -395,16 +426,27 @@ for (const state of ['failed', 'cancelled', 'interrupted'] as const) {
   });
 }
 
-it('does not confirm a completed click when the listed repository is another one', async () => {
+it.each([
+  ['another repository', otherRepository, otherCompleted],
+  ['another creation operation', { ...listed.data.repositories[0], operationId: 'operation_2' },
+    { ...otherCompleted, repositoryId: 'repository_1' }],
+])('does not confirm a completed click or fetch a workspace for %s', async (_, repository, creation) => {
   const final = { ...operation('completed').data, endedAt: '2026-10-25T00:00:02Z' };
-  const fetcher = readbackFetcher(final, { repositories: [otherRepository], operations: [otherCompleted, final] });
+  const fetcher = readbackFetcher(final, { repositories: [repository], operations: [creation, final] });
   realApi(fetcher);
   const view = mount();
   fireEvent.click(await screen.findByRole('button', { name: 'Initialize repository from the latest candidate' }));
   expect(await screen.findByText(/initialization could not be confirmed/)).toBeTruthy();
   expect(screen.queryByText('Repository state was read from the server.')).toBeNull();
-  expect(screen.getByText('Branch other (no commits yet)')).toBeTruthy();
-  expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+  expect(screen.queryByText(/Branch (other|trunk)/)).toBeNull();
+  const prefix = `/nested/api/v1/jobs/${jobId}`;
+  expect(fetcher.mock.calls.map(([url, init]) => [init?.method ?? 'GET', requestUrl(url)])).toEqual([
+    ['GET', prefix + '/repositories'],
+    ['GET', prefix + '/runs/run_1'],
+    ['POST', prefix + '/repositories'],
+    ['GET', prefix + '/repositories/repository_1/operations/operation_1'],
+    ['GET', prefix + '/repositories'],
+  ]);
   view.unmount();
 });
 
