@@ -66,6 +66,21 @@ kotlin {
     jvmToolchain(21)
 }
 
+// ./gradlew sources gradle/repository-temp.sh to keep build-tool temporary files in the
+// repository (#2008). Regenerating the wrapper rewrites ./gradlew, so re-add that line here.
+tasks.named<Wrapper>("wrapper") {
+    doLast {
+        val script = scriptFile.toPath()
+        val hook = ". \"\$APP_HOME/gradle/repository-temp.sh\""
+        val lines = Files.readAllLines(script)
+        val anchor = lines.indices.filter { lines[it].startsWith("DEFAULT_JVM_OPTS=") }
+        check(anchor.size == 1) { "expected one DEFAULT_JVM_OPTS assignment in $script, found ${anchor.size}" }
+        if (lines.getOrNull(anchor.single() + 1) != hook) {
+            Files.write(script, lines.toMutableList().apply { add(anchor.single() + 1, hook) })
+        }
+    }
+}
+
 application {
     mainClass.set("decompengine.MainKt")
     applicationName = "llm_bin_patch"
@@ -1426,6 +1441,11 @@ val buildAcpGateHelper = tasks.register("buildAcpGateHelper") {
         require(Files.isRegularFile(compiler, LinkOption.NOFOLLOW_LINKS) && Files.isExecutable(compiler)) {
             "ACP gate-helper compiler is not an executable regular file: $compiler"
         }
+        // Resolve after clean, so compiler intermediates stay in the repository (#2008).
+        val compilerTemporaryDirectory = temporaryDir
+        check(compilerTemporaryDirectory.isDirectory || compilerTemporaryDirectory.mkdirs()) {
+            "ACP gate-helper compiler temporary directory unavailable"
+        }
         val engine = groovy.lang.GroovyShell().evaluate(acpPublicationSource.asFile) as groovy.lang.GroovyObject
         val config = mapOf(
             "output" to acpGateHelperBinary.get().asFile.toPath(),
@@ -1436,6 +1456,7 @@ val buildAcpGateHelper = tasks.register("buildAcpGateHelper") {
             "compile" to object : groovy.lang.Closure<Int>(this) {
                 @Suppress("unused")
                 fun doCall(arguments: List<String>): Int = acpCompilerExecution.operations.exec {
+                    environment("TMPDIR", compilerTemporaryDirectory.absolutePath)
                     commandLine(arguments)
                     isIgnoreExitValue = true
                 }.exitValue

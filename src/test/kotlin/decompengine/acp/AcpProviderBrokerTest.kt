@@ -96,8 +96,13 @@ class AcpProviderBrokerTest {
                 listOf("-cp", System.getProperty("java.class.path"), AcpProviderBrokerScenarios::class.java.name, scenario) +
                 stores.map(Path::toString),
         ).directory(File(System.getProperty("user.dir"))).redirectErrorStream(true).redirectOutput(log.toFile())
-            // No ambient operator variables reach the scenario; its own child shell needs only a fixed PATH.
-            .also { it.environment().clear(); it.environment()["PATH"] = "/usr/bin:/bin" }
+            // No ambient operator variables reach the scenario; its own child shell needs only a fixed PATH. TMPDIR
+            // keeps native temporary files, such as libffi's trampoline file, out of /tmp (#2008).
+            .also {
+                it.environment().clear()
+                it.environment()["PATH"] = "/usr/bin:/bin"
+                it.environment()["TMPDIR"] = temporary.toString()
+            }
             .start()
         try {
             if (!process.waitFor(120, TimeUnit.SECONDS)) {
