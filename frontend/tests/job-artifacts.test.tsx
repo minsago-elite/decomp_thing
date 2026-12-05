@@ -507,6 +507,39 @@ it.each([
   } finally { auth.dispose(); }
 });
 
+it.each([[404, 'NOT_FOUND'], [409, 'ARTIFACT_CHANGED']] as const)(
+  'keeps focus on an unrelated download when Back restores an unlisted artifact with delayed %s',
+  async (status, code) => {
+    const auth = await session();
+    replies.set(`${api}/${progress.artifactId}`, serveDownloadableProgress());
+    const unlisted = `exploration_${'0'.repeat(32)}_${'0'.repeat(64)}`;
+    history.replaceState(null, '', catalog({ artifact: unlisted }));
+    replies.set(`${api}/${unlisted}`, problem(status, code));
+    try {
+      render(<App basePath="/nested" session={auth} />);
+      await screen.findByRole('alert');
+      const inspect = await screen.findByRole('link', { name: 'Inspect agent-progress.json from attempt run_example_2' });
+      inspect.focus();
+      fireEvent.click(inspect);
+      const selection = screen.getByRole('region', { name: 'Selected artifact' });
+      await within(selection).findByRole('link', { name: 'Download agent-progress.json' });
+      const download = within(list()).getByRole('link', { name: 'Download agent-progress.json' });
+      let settle!: (response: Response) => void;
+      vi.mocked(fetch).mockImplementationOnce(() => new Promise<Response>(resolve => { settle = resolve; }));
+
+      await traverse('back', catalog({ artifact: unlisted }));
+      await waitFor(() => expect(settle).toBeTypeOf('function'));
+      download.focus();
+      settle(new Response(JSON.stringify(problem(status, code).body), { status,
+        headers: { 'Content-Type': 'application/json', 'X-Request-ID': `request_${code}` } }));
+      expect((await screen.findByRole('alert')).textContent).toContain(unlisted);
+      expect(within(list()).getByRole('link', { name: 'Download agent-progress.json' })).toBe(download);
+      expect(catalogReads()).toEqual([`${api}?limit=50`]);
+      expect(document.activeElement).toBe(download);
+    } finally { auth.dispose(); }
+  },
+);
+
 it('notes a saved artifact outside the current filter instead of hiding or substituting it', async () => {
   const auth = await session();
   history.replaceState(null, '', catalog({ run: runId, artifact: progress.artifactId }));

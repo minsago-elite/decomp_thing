@@ -77,7 +77,6 @@ function Catalog({ jobId, basePath, route, onDeleted }: {
   };
   const listHeading = useRef<HTMLHeadingElement>(null);
   const detailHeading = useRef<HTMLHeadingElement>(null);
-  const selectedRow = useRef<HTMLLIElement>(null);
   const listRows = useRef<HTMLUListElement>(null);
   const detailError = useRef<HTMLParagraphElement>(null);
   const inspectedByControl = useRef<string | null>(null);
@@ -187,7 +186,8 @@ function Catalog({ jobId, basePath, route, onDeleted }: {
     if (!artifact || !selected.failure) return;
     const from = document.activeElement;
     const withdrawingDownload = (selected.failure === 'missing' || selected.failure === 'changed')
-      && from instanceof HTMLAnchorElement && from.hasAttribute('download') && selectedRow.current?.contains(from);
+      && from instanceof HTMLAnchorElement && from.hasAttribute('download')
+      && listRows.current?.contains(from) && from.closest('li')?.getAttribute('data-artifact') === artifact;
     if (withdrawingDownload || (inspectedByControl.current === artifact && from === detailHeading.current)) {
       detailError.current?.focus();
     }
@@ -252,8 +252,7 @@ function Catalog({ jobId, basePath, route, onDeleted }: {
       {data.unavailableFiles > 0 && <p><strong>{message(artifactCopy.unavailable, { count: data.unavailableFiles })}</strong></p>}
       <p>{artifactCopy.acceptance}</p>
       <ul ref={listRows} class="job-list" aria-labelledby="artifact-list-title">
-        {data.items.map(item => item.binding.runId !== null && <li key={item.artifactId}
-          ref={item.artifactId === artifact ? selectedRow : null}>
+        {data.items.map(item => item.binding.runId !== null && <li key={item.artifactId} data-artifact={item.artifactId}>
           <ArtifactEntry item={item} withdrawn={withdrawn.get(item.artifactId)} />
           <AttemptFact basePath={basePath} jobId={jobId} runId={item.binding.runId} />
           <p class="job-actions">
