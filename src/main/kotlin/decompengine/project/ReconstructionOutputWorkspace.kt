@@ -321,6 +321,7 @@ internal class ReconstructionOutputWorkspace private constructor(
             var gateStamp = 0L
             var gateRetained = true
             var readHoldRegistered = false
+            var activation: AutoCloseable? = null
             try {
                 val inherited = synchronized(gate) {
                     gate.readHolds[ownerThread]?.also { it.leases++ }
@@ -341,17 +342,31 @@ internal class ReconstructionOutputWorkspace private constructor(
                 }
                 val active = canonicalRoot.resolve(ACTIVE)
                 val lock = canonicalRoot.resolve(LOCK_FILE)
-                val hasActive = Files.exists(active, NOFOLLOW_LINKS)
-                val hasLock = Files.exists(lock, NOFOLLOW_LINKS)
+                var hasActive = Files.exists(active, NOFOLLOW_LINKS)
+                var hasLock = Files.exists(lock, NOFOLLOW_LINKS)
+                if (!hasActive && !hasLock) {
+                    // The process gate orders this JVM only. A writer in another JVM takes the
+                    // exclusive side of this lease before it creates the publication lock, so
+                    // classify again under the shared side and keep it for the whole legacy read.
+                    activation = acquireLegacyActivationLease(canonicalRoot, exclusive = false, failFast = failFast)
+                    hasActive = Files.exists(active, NOFOLLOW_LINKS)
+                    hasLock = Files.exists(lock, NOFOLLOW_LINKS)
+                }
                 if (!hasActive && !hasLock) {
                     requireReadablePublicationState(canonicalRoot)
+                    val legacyLease = checkNotNull(activation)
+                    activation = null
                     gateStamp = 0L
                     gateRetained = false
                     readHoldRegistered = false
                     val closed = AtomicBoolean()
                     return AutoCloseable {
                         if (closed.compareAndSet(false, true)) {
-                            try { releaseReadHold(gate, ownerThread) } finally { releaseGate(gate) }
+                            // Release the cross-process lease first: a local writer admitted by the
+                            // gate must never find this reader's own lease still held.
+                            try { legacyLease.close() } finally {
+                                try { releaseReadHold(gate, ownerThread) } finally { releaseGate(gate) }
+                            }
                         }
                     }
                 }
@@ -367,9 +382,50 @@ internal class ReconstructionOutputWorkspace private constructor(
                 }
                 return null
             } finally {
-                if (readHoldRegistered) releaseReadHold(gate, ownerThread)
-                else if (gateStamp != 0L) gate.lock.unlockRead(gateStamp)
-                if (gateRetained) releaseGate(gate)
+                try { activation?.close() } finally {
+                    if (readHoldRegistered) releaseReadHold(gate, ownerThread)
+                    else if (gateStamp != 0L) gate.lock.unlockRead(gateStamp)
+                    if (gateRetained) releaseGate(gate)
+                }
+            }
+        }
+
+        /**
+         * Cross-process lease between legacy use of a markerless root and its first activation.
+         *
+         * A root without `.reconstruction.lock` has no file a reader could lock, and creating one
+         * from a reader would turn a clean legacy tree into a lock-only workspace. The lease is
+         * therefore an advisory `flock` on the root directory itself: it needs no write access to
+         * the root or to its parent and leaves no entry behind. Legacy readers and legacy
+         * mutations hold it shared for their whole action; the first writer holds it exclusively
+         * from before the publication lock is created until that lock is held, after which every
+         * process classifies the root as managed and uses the file-backed lease.
+         */
+        private fun acquireLegacyActivationLease(root: Path, exclusive: Boolean, failFast: Boolean): AutoCloseable {
+            val descriptor = LinuxFilesystemSyscalls.openRoot(root)
+            try {
+                while (true) {
+                    val acquired = if (exclusive) LinuxFilesystemSyscalls.tryExclusiveLock(descriptor)
+                        else LinuxFilesystemSyscalls.trySharedLock(descriptor)
+                    if (acquired) break
+                    if (exclusive) throw ReconstructionOutputBusyException()
+                    if (failFast) throw ReconstructionOutputReadUnavailableException(
+                        "published reconstruction workspace is currently being updated",
+                    )
+                    if (Thread.currentThread().isInterrupted) throw InterruptedException(
+                        "legacy reconstruction output lease acquisition was interrupted",
+                    )
+                    TimeUnit.MILLISECONDS.sleep(20)
+                }
+            } catch (failure: Throwable) {
+                try { descriptor.close() } catch (closing: Throwable) { if (failure !== closing) failure.addSuppressed(closing) }
+                throw failure
+            }
+            val closed = AtomicBoolean()
+            return AutoCloseable {
+                if (closed.compareAndSet(false, true)) {
+                    try { LinuxFilesystemSyscalls.unlock(descriptor) } finally { descriptor.close() }
+                }
             }
         }
 
@@ -1069,15 +1125,30 @@ internal class ReconstructionOutputWorkspace private constructor(
                 processGateStamp = acquireWriteLock(processGate)
                 gateOwned = true
                 rootDescriptor = LinuxFilesystemSyscalls.openRoot(canonicalRoot)
-                lockDescriptor = LinuxFilesystemSyscalls.openRegularFileAtOrNull(rootDescriptor.fd, LOCK_FILE)
-                    ?: LinuxFilesystemSyscalls.createRegularFile(rootDescriptor.fd, LOCK_FILE, OWNER_READ_WRITE).also {
-                        LinuxFilesystemSyscalls.synchronize(rootDescriptor)
+                val lock: FileLock
+                var firstActivation: AutoCloseable? = null
+                try {
+                    lockDescriptor = LinuxFilesystemSyscalls.openRegularFileAtOrNull(rootDescriptor.fd, LOCK_FILE)
+                    if (lockDescriptor == null) {
+                        // First activation of a markerless root. Legacy readers in other processes
+                        // hold the shared side for their complete read, so refuse (as for any
+                        // other cross-process owner) before the lock file can reclassify the root.
+                        firstActivation = acquireLegacyActivationLease(canonicalRoot, exclusive = true, failFast = true)
+                        lockDescriptor = LinuxFilesystemSyscalls.openRegularFileAtOrNull(rootDescriptor.fd, LOCK_FILE)
+                            ?: LinuxFilesystemSyscalls.createRegularFile(rootDescriptor.fd, LOCK_FILE, OWNER_READ_WRITE).also {
+                                LinuxFilesystemSyscalls.synchronize(rootDescriptor)
+                            }
                     }
-                require(lockDescriptor.identity.isRegularFile && !lockDescriptor.identity.isSymbolicLink && lockDescriptor.identity.linkCount == 1) {
-                    "reconstruction output lock must be an unlinked regular file"
+                    require(lockDescriptor.identity.isRegularFile && !lockDescriptor.identity.isSymbolicLink && lockDescriptor.identity.linkCount == 1) {
+                        "reconstruction output lock must be an unlinked regular file"
+                    }
+                    channel = FileChannel.open(LinuxFilesystemSyscalls.descriptorPath(lockDescriptor), READ, WRITE)
+                    lock = channel.tryLock() ?: throw ReconstructionOutputBusyException()
+                } finally {
+                    // The publication lock is now held (or activation failed): later readers
+                    // classify the root as managed and wait on that lock instead.
+                    firstActivation?.close()
                 }
-                channel = FileChannel.open(LinuxFilesystemSyscalls.descriptorPath(lockDescriptor), READ, WRITE)
-                val lock = channel.tryLock() ?: throw ReconstructionOutputBusyException()
                 normalizePublicationLock(rootDescriptor, lockDescriptor, channel)
                 inputParentDescriptor = LinuxFilesystemSyscalls.openRoot(canonicalInput.parent)
                 inputDescriptor = LinuxFilesystemSyscalls.openRegularFileAtOrNull(

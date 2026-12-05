@@ -1025,19 +1025,29 @@ internal object LinuxFilesystemSyscalls {
      * Callers own retry timing and deadlines. This primitive never waits in the kernel for another
      * lock holder, and retries only an interrupted syscall.
      */
-    fun tryExclusiveLock(descriptor: LinuxDescriptor): Boolean = descriptor.whileOpen { fd ->
+    fun tryExclusiveLock(descriptor: LinuxDescriptor): Boolean =
+        tryDescriptorLock(descriptor, LOCK_EX, "acquire nonblocking exclusive filesystem lock")
+
+    /**
+     * Attempts one nonblocking, open-file-description-scoped shared lock acquisition. Shared holders
+     * coexist with each other and exclude [tryExclusiveLock] holders on the same filesystem object.
+     */
+    fun trySharedLock(descriptor: LinuxDescriptor): Boolean =
+        tryDescriptorLock(descriptor, LOCK_SH, "acquire nonblocking shared filesystem lock")
+
+    private fun tryDescriptorLock(descriptor: LinuxDescriptor, mode: Int, operation: String): Boolean = descriptor.whileOpen { fd ->
         val before = identity(fd)
         requireLockableIdentity(descriptor.identity, before)
         var acquired: Boolean? = null
         while (acquired == null) {
-            if (libc.flock(fd, LOCK_EX or LOCK_NB) == 0) {
+            if (libc.flock(fd, mode or LOCK_NB) == 0) {
                 acquired = true
                 continue
             }
             when (val error = Native.getLastError()) {
                 EINTR -> continue
                 EWOULDBLOCK -> acquired = false
-                else -> throw LinuxSyscallException("acquire nonblocking exclusive filesystem lock", error)
+                else -> throw LinuxSyscallException(operation, error)
             }
         }
         try {
@@ -1058,7 +1068,7 @@ internal object LinuxFilesystemSyscalls {
         }
     }
 
-    /** Releases an exclusive lock held by this descriptor's open file description. */
+    /** Releases the shared or exclusive lock held by this descriptor's open file description. */
     fun unlock(descriptor: LinuxDescriptor) {
         descriptor.whileOpen { fd ->
             val before = identity(fd)
@@ -1923,6 +1933,7 @@ internal object LinuxFilesystemSyscalls {
     private const val EOPNOTSUPP = 95
     private const val EISDIR = 21
     private const val EWOULDBLOCK = 11
+    private const val LOCK_SH = 1
     private const val LOCK_EX = 2
     private const val LOCK_NB = 4
     private const val LOCK_UN = 8

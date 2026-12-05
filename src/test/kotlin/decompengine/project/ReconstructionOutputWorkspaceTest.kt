@@ -11,6 +11,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicReference
+import decompengine.testing.ChildJvm
+import decompengine.testing.ChildJvm.withRepositoryTemporary
 import decompengine.testing.recoveryMatrixTempDirectory as createTempDirectory
 import decompengine.testing.RecoveryMatrixEvidence
 import decompengine.jobs.WorkflowStartupRecoveryBudget
@@ -57,6 +59,48 @@ class ReconstructionOutputWorkspaceTest {
             executor.shutdownNow()
             assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS))
         }
+    }
+
+    @Test
+    fun `legacy read lease excludes first activation by another process`() {
+        val base = createTempDirectory("input-legacy-read-cross-process-")
+        val root = base.resolve("output").createDirectories()
+        // A legacy generation bound to a different input: activating the root for the child's
+        // input would archive these members into the input cache underneath the reader.
+        root.resolve("reconstruction.json").writeText("""{"inputSha256":"${"a".repeat(64)}"}""")
+        root.resolve("source-tree").createDirectories().resolve("code.c").writeText("legacy generation")
+        val input = base.resolve("input").apply { writeText("input") }
+        fun activateInChildJvm(label: String): Pair<Int, String> {
+            val log = base.resolve("$label.log")
+            val process = ProcessBuilder(*ChildJvm.command().toTypedArray(),
+                "-cp", System.getProperty("java.class.path"), LegacyActivationProbe::class.java.name,
+                root.toString(), input.toString())
+                .redirectErrorStream(true).redirectOutput(log.toFile()).apply { environment().clear() }
+                .withRepositoryTemporary().start()
+            try {
+                assertTrue(process.waitFor(60, TimeUnit.SECONDS), "child activation did not finish")
+                return process.exitValue() to log.readText()
+            } finally {
+                if (process.isAlive) { process.destroyForcibly(); process.waitFor(10, TimeUnit.SECONDS) }
+            }
+        }
+
+        ReconstructionOutputWorkspace.withReadLeaseIfManaged(root) {
+            val (exit, log) = activateInChildJvm("activation-during-read")
+            assertEquals(LegacyActivationProbe.BUSY, exit,
+                "a second process must not activate a markerless root under a legacy reader: $log")
+            assertFalse(root.resolve(".reconstruction.lock").exists(), "refused activation must not create the publication lock")
+            assertFalse(root.resolve(ReconstructionOutputWorkspace.ACTIVE).exists())
+            assertFalse(root.resolve(ReconstructionOutputWorkspace.CACHE).exists(), "legacy members must not be archived under the reader")
+            assertEquals("legacy generation", root.resolve("source-tree/code.c").readText())
+            assertTrue(root.resolve("reconstruction.json").exists())
+        }
+
+        val (exit, log) = activateInChildJvm("activation-after-read")
+        assertEquals(0, exit, "activation must succeed once the legacy reader released its lease: $log")
+        assertTrue(root.resolve(".reconstruction.lock").exists())
+        assertTrue(root.resolve(ReconstructionOutputWorkspace.ACTIVE).exists())
+        assertFalse(root.resolve("source-tree").exists(), "the other input's generation is archived on activation")
     }
 
     @Test
@@ -857,5 +901,20 @@ class ReconstructionOutputWorkspaceTest {
         put("schemaVersion", 1); put("from", from); put("to", to); put("phase", phase)
         put("archiveEntries", JsonArray(listOf(JsonPrimitive("source-tree.zip"))))
         put("restoreEntries", JsonArray(listOf(JsonPrimitive("source-tree.zip"))))
+    }
+}
+
+/** Child-JVM probe: one first activation attempt, reported through the exit status. */
+object LegacyActivationProbe {
+    const val BUSY = 3
+
+    @JvmStatic fun main(args: Array<String>) {
+        val status = try {
+            ReconstructionOutputWorkspace.open(Path.of(args[0]), Path.of(args[1])).use { }
+            0
+        } catch (_: ReconstructionOutputBusyException) {
+            BUSY
+        }
+        kotlin.system.exitProcess(status)
     }
 }
