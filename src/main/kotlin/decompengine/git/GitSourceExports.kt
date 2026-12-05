@@ -50,7 +50,8 @@ object GitSourceExports {
 
     fun build(runner: GitCommandRunner, gitDir: Path, format: GitObjectFormat, commit: String): GitSourceExport {
         val listing = runner.run(GitInvocation("ls-tree", listOf("-r", "-z", "-l", "--full-tree", format.requireObjectId(commit)), gitDir = gitDir,
-            truncateStdout = true, limits = GitExecutionLimits(Duration.ofMinutes(1), 32 * 1024 * 1024, 16 * 1024)))
+            truncateStdout = true, limits = GitExecutionLimits(Duration.ofMinutes(1), 32 * 1024 * 1024, 16 * 1024,
+                maxAddressSpaceBytes = GitExecutionLimits.MANAGED_READ_MEMORY_BYTES)))
         if (listing.stdoutTruncated) tooLarge()
         data class Entry(val path: ByteArray, val text: String, val objectId: String, val size: Long)
         val entries = mutableListOf<Entry>()
@@ -120,7 +121,8 @@ object GitSourceExports {
         // Content plus one header line (at most ~100 bytes) and newline per blob, well under 64 MiB.
         val bound = (contentBytes + objectIds.size * 200L + 4096).toInt()
         val result = runner.run(GitInvocation("cat-file", listOf("--batch"), gitDir = gitDir,
-            input = objectIds.joinToString("") { "$it\n" }.toByteArray(), limits = GitExecutionLimits(Duration.ofMinutes(2), bound, 16 * 1024)))
+            input = objectIds.joinToString("") { "$it\n" }.toByteArray(), limits = GitExecutionLimits(Duration.ofMinutes(2), bound, 16 * 1024,
+                maxAddressSpaceBytes = GitExecutionLimits.MANAGED_READ_MEMORY_BYTES)))
         val output = result.stdout
         var offset = 0
         while (offset < output.size) {

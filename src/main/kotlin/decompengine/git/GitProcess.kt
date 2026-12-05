@@ -163,6 +163,11 @@ data class GitExecutionLimits(
         require(maxStdoutBytes in 1..64 * 1024 * 1024 && maxStderrBytes in 1..1024 * 1024)
         require(maxAddressSpaceBytes == null || maxAddressSpaceBytes in 16L * 1024 * 1024..4L * 1024 * 1024 * 1024)
     }
+
+    companion object {
+        /** Hard and soft address-space limit for every managed read child. */
+        internal const val MANAGED_READ_MEMORY_BYTES = 512L * 1024 * 1024
+    }
 }
 
 class GitCommandException(val kind: Kind, message: String, val exitCode: Int? = null) : IOException(message) {
@@ -204,8 +209,14 @@ data class GitInvocation(
         require(workTree == null || (workTree.isAbsolute && gitDir != null)) { "Git work tree requires an absolute path and Git directory" }
         require(allowedExitCodes.isNotEmpty() && allowedExitCodes.all { it in 0..255 })
         require(input == null || input.size <= 4 * 1024 * 1024) { "Git input is unbounded" }
-        require(variables.keys.all { it in VARIABLES } && variables.values.all { it.length <= 512 && it.none(Char::isISOControl) }) {
-            "Git variables are not allowlisted"
+        require(variables.keys.all { it in VARIABLES } && variables.values.all { it.length <= 512 && it.none(Char::isISOControl) }) { "Git variables are not allowlisted" }
+        if (subcommand == "reflog") {
+            require(arguments == listOf("exists", "refs/stash")) { "Only stash reflog existence checks are allowlisted" }
+            require(allowedExitCodes == setOf(0, 1) && !truncateStdout) { "Stash reflog checks must use closed exits and complete output" }
+        }
+        if (subcommand == "worktree") {
+            require(arguments.firstOrNull() in setOf("add", "remove", "prune")) { "Only managed work-tree operations are allowlisted" }
+            require(gitDir != null && workTree == null && !truncateStdout) { "Work-tree operations require a common Git directory and complete output" }
         }
     }
 
@@ -213,9 +224,8 @@ data class GitInvocation(
         const val MAX_ARGUMENT_LENGTH = 4096
         val SUBCOMMANDS = setOf(
             "version", "init", "config", "check-ref-format", "rev-parse", "symbolic-ref", "for-each-ref",
-            "status", "read-tree", "fsck", "cat-file", "ls-files", "ls-tree", "check-ignore", "update-ref",
-            "log", "diff", "diff-tree", "add", "rm", "reset", "commit", "switch", "worktree", "rev-list", "write-tree", "commit-tree",
-            "hash-object", "update-index",
+            "status", "read-tree", "fsck", "cat-file", "ls-files", "ls-tree", "check-ignore", "update-ref", "reflog",
+            "log", "diff", "diff-tree", "rm", "reset", "write-tree", "commit-tree", "hash-object", "update-index", "switch", "worktree", "rev-list",
         )
         val VARIABLES = setOf("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE",
             "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE", "GIT_INDEX_FILE")
@@ -235,6 +245,9 @@ class GitCommandRunner internal constructor(
         // check-ignore takes plain path names and refuses pathspec magic, including `literal`.
         if (invocation.subcommand != "check-ignore") add("--literal-pathspecs")
         environment.configuration().forEach { (key, value) -> add("-c"); add("$key=$value") }
+        // The source-only policy must not inherit filesystem-dependent case behavior.
+        // Limit this override to check-ignore; ordinary repository operations retain their semantics.
+        if (invocation.subcommand == "check-ignore") { add("-c"); add("core.ignoreCase=true") }
         invocation.gitDir?.let { add("--git-dir=$it") }
         invocation.workTree?.let { add("--work-tree=$it") }
         add(invocation.subcommand)

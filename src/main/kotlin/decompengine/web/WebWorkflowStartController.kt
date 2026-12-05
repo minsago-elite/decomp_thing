@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpExchange
 import decompengine.jobs.NewWorkflowAttempt
 import decompengine.jobs.WorkflowExecutionLimits
 import decompengine.jobs.WorkflowKind
+import decompengine.jobs.WorkflowLaunchSelection
 import decompengine.oracle.core.OracleJson
 import decompengine.oracle.core.StrictJsonLimits
 import kotlinx.serialization.json.*
@@ -13,6 +14,8 @@ internal class WebWorkflowStartController(
     private val jobs: WebJobService,
     private val jobMutations: WebJobMutationBoundary,
     private val basePath: String,
+    // Fresh readiness for admission; read before the service monitor so a slow probe never holds it.
+    private val prerequisites: (NewWorkflowAttempt) -> WebWorkflowPrerequisites? = { WebWorkflowPrerequisites.UNCHECKED },
 ) {
     fun handle(exchange: HttpExchange, jobId: String) {
         val mutation = jobMutations.authorizeDurableStart(exchange)
@@ -38,7 +41,8 @@ internal class WebWorkflowStartController(
             throw WebAccessDenied(400, "UNSUPPORTED_HEADER", "Only If-Match is supported for workflow starts.")
         }
         val request = readStart(exchange)
-        val result = try { mutation.request(jobId, match.removeSurrounding("\""), request, key) }
+        val readiness = prerequisites(request)
+        val result = try { mutation.request(jobId, match.removeSurrounding("\""), request, key, readiness) }
         catch (failure: WebJobServiceException) {
             when (failure.code) {
                 "VERSION_CONFLICT" -> throw WebAccessDenied(412, failure.code, "The job version changed. Refresh before starting new work.")
@@ -46,9 +50,13 @@ internal class WebWorkflowStartController(
                 "ACTIVE_RUN" -> throw WebAccessDenied(409, failure.code, "This job already has an active workflow attempt.")
                 "WORKTREE_BUSY" -> throw WebAccessDenied(409, failure.code, "A Git checkout or work-tree removal owns this job. Wait for it to finish before starting a workflow.")
                 "CAPACITY_UNAVAILABLE", "UPLOAD_CAPACITY" -> throw WebAccessDenied(429, "QUOTA_EXCEEDED", "Workflow admission is at capacity. Inspect current work before a new request.")
-                "WORKFLOW_UNAVAILABLE", "WORKFLOW_LIMITS_UNAVAILABLE", "HARNESS_UNAVAILABLE" ->
+                "WORKFLOW_UNAVAILABLE", "WORKFLOW_LIMITS_UNAVAILABLE", "HARNESS_UNAVAILABLE", "LAUNCH_SELECTION_UNAVAILABLE" ->
                     throw WebAccessDenied(503, "CAPABILITY_UNAVAILABLE", "The requested workflow, harness or limits are unavailable.")
+                // Prerequisite messages are fixed server vocabulary, never probe or exception text.
+                "WORKFLOW_PREREQUISITE_UNAVAILABLE" -> throw WebAccessDenied(503, "CAPABILITY_UNAVAILABLE",
+                    "A runtime prerequisite for this workflow is unavailable. ${failure.message}")
                 "INPUT_REVISION_UNAVAILABLE" -> throw WebAccessDenied(422, failure.code, "The selected input revision is unavailable for this job.")
+                "INPUT_REVISION_REQUIRED" -> throw WebAccessDenied(422, failure.code, "This workflow starts from a revision recorded by this job. Select one before starting.")
                 "SCHEDULING_FAILED" -> throw WebAccessDenied(503, failure.code, "Scheduling did not finish. Inspect the retained run before retrying.")
                 else -> throw failure
             }
@@ -79,15 +87,24 @@ internal class WebWorkflowStartController(
         val value = try { OracleJson.parse(bytes, StrictJsonLimits(MAX_BODY, MAX_BODY, 4, 32, 128, 2048, 32)) }
         catch (_: Exception) { throw WebAccessDenied(400, "MALFORMED_JSON", "The workflow start must be bounded strict JSON.") }
         val body = value as? JsonObject ?: invalid()
-        if (body.keys != setOf("workflow", "inputRevisionId", "harnessCapabilityId", "limits")) invalid()
+        val required = setOf("workflow", "inputRevisionId", "harnessCapabilityId", "limits")
+        if (body.keys != required && body.keys != required + "launchSelection") invalid()
         val workflow = WorkflowKind.entries.singleOrNull { it.wireName == text(body["workflow"]) } ?: invalid()
         val limits = body["limits"] as? JsonObject ?: invalid()
         if (limits.keys != setOf("wallClockMs", "idleMs", "maxOutputBytes", "maxToolCalls")) invalid()
         return try {
             NewWorkflowAttempt(workflow, WorkflowExecutionLimits(number(limits["wallClockMs"]), number(limits["idleMs"]),
                 number(limits["maxOutputBytes"]), number(limits["maxToolCalls"])),
-                nullableId(body["inputRevisionId"]), nullableId(body["harnessCapabilityId"]))
+                nullableId(body["inputRevisionId"]), nullableId(body["harnessCapabilityId"]),
+                launchSelection = if ("launchSelection" in body) selection(body["launchSelection"]) else null)
         } catch (_: IllegalArgumentException) { invalid() }
+    }
+
+    private fun selection(value: JsonElement?): WorkflowLaunchSelection {
+        val fields = value as? JsonObject ?: invalid()
+        if (fields.keys != setOf("capabilityId", "mode")) invalid()
+        return try { WorkflowLaunchSelection(text(fields["capabilityId"]), text(fields["mode"])) }
+        catch (_: IllegalArgumentException) { invalid() }
     }
 
     private fun text(value: JsonElement?): String = (value as? JsonPrimitive)?.takeIf { it.isString }?.content ?: invalid()

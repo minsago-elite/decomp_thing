@@ -280,13 +280,14 @@ it.each(['unavailable', 'unsupported', 'unknown', 'missing', 'empty'] as const)(
     if (reported !== 'missing' && reported !== 'empty') capabilities.push({
       id: 'harness_acp', state: reported, reasonCode: 'SELECTED_HARNESS_NOT_READY',
       message: 'The selected harness cannot start these workflows.', workflows,
-      agentContractVersion: 1, limits: null,
+      agentContractVersion: 1, limits: null, launch: null,
     });
     if (reported !== 'empty') capabilities.push({
       id: 'harness_builtin', state: 'supported', reasonCode: null,
       message: 'The alternate harness fixture reports support.', workflows,
       agentContractVersion: null,
       limits: { wallClockMs: '60000', idleMs: '15000', maxOutputBytes: '1048576', maxToolCalls: '16' },
+      launch: null,
     });
     const gateway = {
       bootstrap: vi.fn().mockResolvedValue({ ...bootstrap, capabilities, basePath: '/nested/',
@@ -302,7 +303,7 @@ it.each(['unavailable', 'unsupported', 'unknown', 'missing', 'empty'] as const)(
       await session.initialize({ kind: 'absent' });
       render(<App basePath="/nested" session={session} />);
       expect(await screen.findByRole('heading', { name: selected.displayFilename })).toBeTruthy();
-      expect(screen.getByText('Starting exploration, reconstruction, builds, validation or repair is unavailable in this preview.')).toBeTruthy();
+      expect(screen.getByText(/reported no workflow option that can be started/)).toBeTruthy();
       expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual(['Display preferences', 'Sign out', 'Refresh job', 'Save organization', 'Review what would be deleted']);
       fireEvent.click(screen.getByRole('link', { name: 'View reported workflow availability' }));
       expect(await screen.findByRole('heading', { level: 1, name: 'Runtime status' })).toBeTruthy();
@@ -317,7 +318,7 @@ it.each(['unavailable', 'unsupported', 'unknown', 'missing', 'empty'] as const)(
           expect(selectedCapability?.textContent).toContain('The selected harness cannot start these workflows.');
         }
       }
-      expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual(['Display preferences', 'Sign out', 'Read storage and maintenance preview']);
+      expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual(['Display preferences', 'Sign out', 'Read storage and maintenance preview', 'Preview export']);
       expect(gateway.bootstrap).toHaveBeenCalledOnce();
       expect(gateway.exchange).not.toHaveBeenCalled();
       expect(gateway.logout).not.toHaveBeenCalled();

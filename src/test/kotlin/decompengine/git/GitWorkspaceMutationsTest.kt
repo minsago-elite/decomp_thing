@@ -689,6 +689,60 @@ class GitWorkspaceMutationsTest {
         }
     }
 
+    @Test fun `commit policy refuses excluded index additions and updates but permits removing them`(): Unit {
+        for (excludedName in listOf(".env", ".ENV", "Credentials.json")) Fixture().use { f ->
+            val service = f.open()
+            val repositoryId = service.initialized()
+            val gitDir = f.store.resolve("$jobId/git/repositories/$repositoryId/repository.git")
+            val workTree = gitDir.parent.resolve("worktree")
+            fun raw(vararg args: String) = f.repositories.git("--git-dir=$gitDir", "--work-tree=$workTree", *args, cwd = workTree)
+            val base = f.repositories.commitAll(gitDir, workTree, "source baseline")
+            Files.writeString(workTree.resolve("src/main.c"), "int reviewed;\n")
+            raw("add", "--", "src/main.c")
+            val prior = service.workspace(jobId, repositoryId)
+            // Synthetic, non-secret fixture staged by an external Git writer.
+            val excluded = workTree.resolve(excludedName)
+            Files.writeString(excluded, "FIXTURE=placeholder\n")
+            raw("add", "-f", "--", excludedName)
+            fun refuseCommit(key: String) {
+                val (view, guards) = service.guards(repositoryId)
+                val staged = view.ids { it.staged != GitIndexChange.NONE }
+                assertTrue(view.observation.status.entries.any { it.path.exact == excludedName && it.path.fileId(view.record.worktreeId) in staged })
+                val before = raw("ls-files", "--stage", "-z")
+                assertEquals("EXCLUDED_PATH", assertFailsWith<ManagedGitException> {
+                    service.requestWorkspace(jobId, repositoryId,
+                        GitCommitRequest(view.record.worktreeId, guards, staged, "Reviewed source"), key)
+                }.code)
+                assertEquals(before, raw("ls-files", "--stage", "-z"))
+                assertEquals(guards.expectedHeadObjectId, service.workspace(jobId, repositoryId).observation.head.objectId)
+            }
+            refuseCommit("excluded_added_0001")
+            // Captured-index validation is independent of the earlier admission observation.
+            val staging = Files.createDirectory(f.repositories.root.resolve("excluded-private-index"))
+            val message = Files.writeString(staging.resolve("message"), "Reviewed source")
+            assertEquals("EXCLUDED_PATH", assertFailsWith<GitOperationRefusal> {
+                GitWorkspaceMutations.withCommitLocks(gitDir, staging, "capture_excluded") {
+                    GitWorkspaceMutations.createCommit(f.repositories.runner, gitDir, workTree, message,
+                        GitRepositoryPolicy(), prior.observation)
+                }
+            }.code)
+            assertTrue(Files.isRegularFile(staging.resolve("reviewed-index")))
+            assertEquals(base, raw("rev-parse", "HEAD").trim())
+
+            // A previously tracked exclusion can be removed, but its contents cannot be updated.
+            raw("commit", "-q", "-m", "external fixture baseline")
+            Files.writeString(excluded, "FIXTURE=changed\n")
+            raw("add", "-f", "--", excludedName)
+            refuseCommit("excluded_updated_01")
+            raw("rm", "-f", "--", excludedName)
+            val (view, guards) = service.guards(repositoryId)
+            val removed = service.run(repositoryId, GitCommitRequest(view.record.worktreeId, guards,
+                view.ids { it.staged != GitIndexChange.NONE }, "Remove excluded fixture"), "excluded_deleted_01")
+            assertEquals(GitOperationState.COMPLETED, removed.state, removed.message)
+            assertTrue(!raw("ls-tree", "-r", "--name-only", "HEAD").lineSequence().contains(excludedName))
+        }
+    }
+
     @Test fun `captured commit indices refuse gitlinks even when the observation predates their staging`(): Unit = Fixture().use { f ->
         val service = f.open()
         val repositoryId = service.initialized()
@@ -745,16 +799,19 @@ class GitWorkspaceMutationsTest {
     }
 
     @Test fun `routine work-tree operations retire old terminal records instead of exhausting the quota`(): Unit = Fixture().use { f ->
-        val service = f.open()
+        var service = f.open()
         val repositoryId = service.initialized()
         val operations = f.store.resolve(jobId).resolve("git").resolve("operations")
         val first = mutableListOf<String>()
+        val issued = linkedMapOf<String, Pair<GitStageRequest, String>>()
         repeat(ManagedGitRepositories.MAX_OPERATIONS / 2 + 2) { cycle ->
             for (stage in listOf(true, false)) {
                 val (view, guards) = service.guards(repositoryId)
-                val record = service.run(repositoryId, GitStageRequest(view.record.worktreeId, guards, view.ids { it.path.exact == "src/main.c" }, stage),
-                    "cycle_${if (stage) "s" else "u"}_${"%04d".format(cycle)}_000000")
+                val intent = GitStageRequest(view.record.worktreeId, guards, view.ids { it.path.exact == "src/main.c" }, stage)
+                val key = "cycle_${if (stage) "s" else "u"}_${"%04d".format(cycle)}_000000"
+                val record = service.run(repositoryId, intent, key)
                 assertEquals(GitOperationState.COMPLETED, record.state, record.message)
+                issued[record.operationId] = intent to key
                 if (cycle == 0) first += record.operationId
             }
         }
@@ -763,8 +820,89 @@ class GitWorkspaceMutationsTest {
         assertTrue(first.none { "$it.json" in retained }, "the oldest work-tree records are retired first")
         val (view, guards) = service.guards(repositoryId)
         assertTrue("${view.record.operationId}.json" in retained, "initialization records are never retired")
-        // The newest key still replays its original record.
+        assertEquals(ManagedGitRepositories.MAX_OPERATIONS, retained.size)
         val request = GitStageRequest(view.record.worktreeId, guards, view.ids { it.path.exact == "src/main.c" }, true)
+        fun recordBytes() = Files.list(operations).use { files ->
+            files.toList().associate { it.fileName.toString() to Files.readString(it) }
+        }
+        val before = recordBytes()
+        assertEquals("WORKTREE_CHANGED", assertFailsWith<ManagedGitException> {
+            service.requestWorkspace(jobId, repositoryId, request.copy(guards = guards.copy(worktreeVersion = "stale")),
+                "quota_stale_guard_01")
+        }.code)
+        assertEquals(before, recordBytes(), "refused guards must not retire replayable records")
+
+        // Occupy the actual bounded worker and every queue slot using other jobs. The target
+        // job is idle and at its record limit; queue refusal must leave all of its records.
+        val started = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        f.hook = { point -> if (point == GitOperationCrashPoint.AFTER_RUNNING) {
+            started.countDown()
+            release.await(60, java.util.concurrent.TimeUnit.SECONDS)
+        } }
+        try {
+            repeat(ManagedGitRepositories.MAX_QUEUED + 1) { index ->
+                val otherJob = "%032x".format(index + 1)
+                Files.createDirectories(f.store.resolve(otherJob))
+                service.request(otherJob, GitRepositoryRequest.Init("run_1", "revision_1", null), "quota_queue_fixture_${index}")
+                if (index == 0) assertTrue(started.await(60, java.util.concurrent.TimeUnit.SECONDS))
+            }
+            assertEquals("QUOTA_EXCEEDED", assertFailsWith<ManagedGitException> {
+                service.requestWorkspace(jobId, repositoryId, request, "quota_queue_full_01")
+            }.code)
+            assertEquals(before, recordBytes(), "full queue must not retire replayable records")
+        } finally {
+            f.hook = {}
+            release.countDown()
+        }
+        assertTrue(service.awaitIdle(60_000))
+        // Repeated process-death snapshots before journal rename must never accumulate
+        // UUID staging files or change any previously acknowledged operation record.
+        val journal = operations.resolve(".admission-journal.json")
+        val journalStaging = ".admission-staging.tmp"
+        repeat(3) {
+            f.hook = { if (it == GitOperationCrashPoint.BEFORE_WORKSPACE_ADMISSION_JOURNAL_RENAME) throw SimulatedGitCrash() }
+            assertFailsWith<SimulatedGitCrash> {
+                service.requestWorkspace(jobId, repositoryId, request, "quota_crash_before_rename_01")
+            }
+            assertTrue(Files.notExists(journal))
+            val intermediate = recordBytes()
+            assertEquals(setOf(journalStaging), intermediate.keys - before.keys)
+            assertEquals(before, intermediate - journalStaging)
+            assertTrue(Files.isRegularFile(operations.resolve(journalStaging)))
+            service.close()
+            f.hook = {}
+            service = f.open()
+            service.recover(listOf(jobId))
+            assertEquals(before, recordBytes(), "restart removes the one unpublished staging name")
+        }
+        // Crash at both sides of replacement publication. Until acknowledgement, recovery
+        // restores the exact old bounded record set and preserves the retired replay key.
+        for (point in listOf(GitOperationCrashPoint.AFTER_WORKSPACE_RETIREMENT, GitOperationCrashPoint.AFTER_WORKSPACE_ADMISSION_REPLACEMENT)) {
+            f.hook = { if (it == point) throw SimulatedGitCrash() }
+            assertFailsWith<SimulatedGitCrash> {
+                service.requestWorkspace(jobId, repositoryId, request, "quota_crash_recovery_01")
+            }
+            assertTrue(Files.isRegularFile(journal))
+            val intermediate = recordBytes()
+            val missing = before.keys - intermediate.keys
+            assertEquals(1, missing.size, "the oldest replayable record has been retired")
+            val newRecords = intermediate.keys.filter { it.endsWith(".json") && !it.startsWith(".") && it !in before }
+            assertEquals(if (point == GitOperationCrashPoint.AFTER_WORKSPACE_RETIREMENT) 0 else 1, newRecords.size)
+            assertTrue(intermediate.keys.count { it.startsWith("operation_") } <= ManagedGitRepositories.MAX_OPERATIONS)
+            service.close()
+            f.hook = {}
+            service = f.open()
+            service.recover(listOf(jobId))
+            assertTrue(Files.notExists(journal))
+            assertEquals(before, recordBytes(), "restart restores the exact retired record and no replacement")
+            val retiredId = missing.single().removeSuffix(".json")
+            val (oldRequest, oldKey) = issued.getValue(retiredId)
+            val replay = service.requestWorkspace(jobId, repositoryId, oldRequest, oldKey)
+            assertTrue(replay.replayed)
+            assertEquals(retiredId, replay.operation.operationId)
+        }
+        // The newest key still replays its original record.
         val latest = service.run(repositoryId, request, "cycle_latest_key_0000")
         assertEquals(GitOperationState.COMPLETED, latest.state, latest.message)
         assertTrue(service.requestWorkspace(jobId, repositoryId, request, "cycle_latest_key_0000").replayed)
@@ -1158,6 +1296,50 @@ class GitWorkspaceMutationsTest {
                 assertNotNull(retried.resultObjectId)
             }
         }
+    }
+
+    @Test fun `restart defers workspace recovery until registered configuration passes audit`(): Unit = Fixture().use { f ->
+        val service = f.open()
+        val repositoryId = service.initialized()
+        val gitDir = f.store.resolve("$jobId/git/repositories/$repositoryId/repository.git")
+        val (view, guards) = service.guards(repositoryId)
+        service.run(repositoryId, GitStageRequest(view.record.worktreeId, guards, view.ids { it.untracked }, true), "stage_audit_restart_01")
+        val (staged, stagedGuards) = service.guards(repositoryId)
+        val request = GitCommitRequest(staged.record.worktreeId, stagedGuards,
+            staged.ids { it.staged != GitIndexChange.NONE }, "Reviewed source")
+        f.hook = { if (it == GitOperationCrashPoint.AFTER_STAGING) throw SimulatedGitCrash() }
+        val admission = service.requestWorkspace(jobId, repositoryId, request, "crash_audit_restart_01")
+        assertTrue(service.awaitIdle(60_000)); service.close(); f.hook = {}
+        val operationId = admission.operation.operationId
+        val staging = Files.createDirectories(f.store.resolve("$jobId/git/staging/$operationId"))
+        val marker = "decomp-operation:$operationId\n"
+        for (name in listOf("index.lock", "HEAD.lock")) {
+            val witness = Files.writeString(staging.resolve(name), marker)
+            Files.createLink(gitDir.resolve(name), witness)
+        }
+        val evidence = Files.writeString(staging.resolve("retained-evidence"), "fixture evidence")
+        val record = f.store.resolve("$jobId/git/operations/$operationId.json")
+        val retained = Files.readString(record)
+        val config = gitDir.resolve("config")
+        val approved = Files.readString(config)
+        // An inert, unreviewed setting suffices to fail the closed configuration audit.
+        Files.writeString(config, approved + "\n[core]\n\tfixtureUnknown = true\n")
+        val restarted = f.open()
+        restarted.recover(listOf(jobId))
+        assertEquals("STORAGE_UNAVAILABLE", assertFailsWith<ManagedGitException> {
+            restarted.operation(jobId, repositoryId, operationId)
+        }.code)
+        assertEquals(retained, Files.readString(record))
+        assertEquals("fixture evidence", Files.readString(evidence))
+        for (name in listOf("index.lock", "HEAD.lock")) {
+            assertTrue(Files.isSameFile(gitDir.resolve(name), staging.resolve(name)))
+            assertEquals(marker, Files.readString(gitDir.resolve(name)))
+        }
+        Files.writeString(config, approved)
+        restarted.recover(listOf(jobId))
+        assertEquals(GitOperationState.INTERRUPTED, restarted.operation(jobId, repositoryId, operationId).state)
+        assertTrue(Files.notExists(staging))
+        for (name in listOf("index.lock", "HEAD.lock")) assertTrue(Files.notExists(gitDir.resolve(name)))
     }
 
     @Test fun `restart preserves external replacement commit locks even with identical markers`(): Unit {

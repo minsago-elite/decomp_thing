@@ -40,16 +40,26 @@ internal object GitStorage {
     fun replaceAtomically(destination: Path, bytes: ByteArray) {
         val temporary = destination.resolveSibling(".${destination.fileName}.${java.util.UUID.randomUUID()}.tmp")
         try {
-            FileChannel.open(temporary, CREATE_NEW, WRITE, NOFOLLOW_LINKS).use { channel ->
-                val buffer = ByteBuffer.wrap(bytes)
-                while (buffer.hasRemaining()) channel.write(buffer)
-                channel.force(true)
-            }
-            Files.move(temporary, destination, ATOMIC_MOVE, REPLACE_EXISTING)
-            forceDirectory(destination.parent)
+            replaceAtomicallyFromStaging(destination, temporary, bytes)
         } finally {
             Files.deleteIfExists(temporary)
         }
+    }
+
+    /**
+     * Publish through a caller-owned staging name. The caller must serialize writers and
+     * reclaim unpublished staging on recovery; an interrupted write never creates another name.
+     */
+    fun replaceAtomicallyFromStaging(destination: Path, staging: Path, bytes: ByteArray, beforeRename: () -> Unit = {}) {
+        require(staging.parent == destination.parent && staging != destination)
+        FileChannel.open(staging, CREATE_NEW, WRITE, NOFOLLOW_LINKS).use { channel ->
+            val buffer = ByteBuffer.wrap(bytes)
+            while (buffer.hasRemaining()) channel.write(buffer)
+            channel.force(true)
+        }
+        beforeRename()
+        Files.move(staging, destination, ATOMIC_MOVE, REPLACE_EXISTING)
+        forceDirectory(destination.parent)
     }
 
     fun forceDirectory(directory: Path) { FileChannel.open(directory, READ).use { it.force(true) } }

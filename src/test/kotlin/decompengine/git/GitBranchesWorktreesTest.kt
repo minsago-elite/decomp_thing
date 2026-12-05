@@ -369,6 +369,30 @@ class GitBranchesWorktreesTest {
         }
     }
 
+    @Test fun `linked work trees preserve source-only commit policy and job retention`(): Unit = Fixture().use { f ->
+        val base = f.prepare()
+        f.raw("update-ref", "refs/remotes/origin/trunk", base)
+        val primary = service.workspace(jobId, repositoryId).worktreeId
+        val linked = run(GitRefRequest(GitOperationAction.WORKTREE_ADD, primary, guards().second, objectId = base)).worktreeId
+        val path = f.gitDir().parent.resolve("worktrees/$linked")
+        val admin = f.gitDir().resolve("worktrees/$linked")
+        assertTrue(service.retentionHolds(jobId).isEmpty())
+        Files.writeString(path.resolve("src/main.c"), "int linked_edit;\n")
+        assertEquals(listOf(GitRetentionReason.UNCOMMITTED_CHANGES), service.retentionHolds(jobId))
+        Files.writeString(path.resolve("INPUT.ELF"), "synthetic excluded fixture\n")
+        f.raw("add", "-f", "--", "src/main.c", "INPUT.ELF", worktree = path, gitDir = admin)
+        val (review, reviewedGuards) = guards(linked)
+        val staged = review.observation.status.entries.filter { it.staged != GitIndexChange.NONE }.map { it.path.fileId(linked) }
+        refused("EXCLUDED_PATH", GitCommitRequest(linked, reviewedGuards, staged, "Excluded fixture"))
+        assertEquals(base, service.workspace(jobId, repositoryId, linked).observation.head.objectId)
+        f.raw("rm", "-f", "--", "INPUT.ELF", worktree = path, gitDir = admin)
+        val (cleanSelection, commitGuards) = guards(linked)
+        val committed = run(GitCommitRequest(linked, commitGuards, cleanSelection.observation.status.entries
+            .filter { it.staged != GitIndexChange.NONE }.map { it.path.fileId(linked) }, "Linked source"))
+        assertEquals(GitOperationState.COMPLETED, committed.state, committed.message)
+        assertEquals(listOf(GitRetentionReason.UNPUSHED_COMMITS), service.retentionHolds(jobId))
+    }
+
     @Test fun `linked commit restart preserves an unproven common branch lock`(): Unit = Fixture().use { f ->
         val base = f.prepare()
         val primary = service.workspace(jobId, repositoryId).worktreeId
