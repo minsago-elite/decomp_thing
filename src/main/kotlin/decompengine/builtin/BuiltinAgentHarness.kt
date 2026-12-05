@@ -585,10 +585,7 @@ class BuiltinAgentHarness(
         }
 
         fun restoreCheckpoint(payload: JsonObject, committedRecords: List<JsonObject>) {
-            check(payload.keys == setOf("resumeState", "stateSha256"))
-            val value = payload.getValue("resumeState").jsonObject
-            // A redacted checkpoint is evidence only. Never feed replacement text back as original context/source.
-            check(payload["stateSha256"] == JsonPrimitive(checkpointStateHash(value, journalConfiguration!!.maximumRecordBytes)))
+            val value = verifyResumeCheckpointPayload(payload, journalConfiguration!!.maximumRecordBytes)
             val required = setOf("version", "state", "provider", "model", "stageSha256", "acceptedRevisionSha256", "loopLimitsSha256", "context", "contextSha256", "sourceSha256", "toolAuthoritySha256", "usage",
                 "eventSequence", "remainingWallClockNanos", "deadlineEpochMillis", "elapsedWallClockNanos", "usedCallIds", "repeated", "records", "contextEntries")
             check(value.keys == required || value.keys == required + "toolAudit")

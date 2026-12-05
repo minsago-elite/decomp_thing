@@ -253,14 +253,15 @@ internal fun verifyBuiltinInvocationArchive(bytes: ByteArray, identity: BuiltinI
     else check(usage.keys.intersect(BUILTIN_USAGE_SUBTOTAL_KEYS).isEmpty())
     if (outcome.startsWith("failed-")) check(resultDigest == agentFileChangeSetSha256(emptyList()))
     val candidateComplete = inspection.complete && !inspection.indeterminate && cleanup && expectedStop == AgentStopReason.COMPLETED
-    verifyBuiltinArchiveActions(inspection.records, receipt, candidateComplete, reconciled)
+    verifyBuiltinArchiveActions(inspection.records, receipt, candidateComplete, reconciled, limits.maximumRecordBytes)
     VerifiedBuiltinInvocationArchive(identity.binding.requestSha256, identity.promptSha256, resultDigest, outcome,
         candidateComplete,
         inspection.indeterminate, changes, commitment)
 }
 
 /** Rebuild action correlation and successful-invocation accounting without trusting receipt claims. */
-private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: JsonObject, candidateComplete: Boolean, reconciled: Boolean) {
+private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: JsonObject, candidateComplete: Boolean,
+    reconciled: Boolean, maximumRecordBytes: Int) {
     var definitions = emptyMap<String, JsonObject>()
     var definitionVersions = emptyMap<String, JsonElement?>()
     var resultSchemas = emptyMap<String, JsonObject>()
@@ -375,10 +376,11 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
                 // A transition is legal only at the start of a genuinely resumed segment,
                 // linked to the immediately preceding resumable checkpoint.
                 val previous = checkNotNull(records.getOrNull(index - 1))
-                check(previous["kind"] == JsonPrimitive("CHECKPOINT") &&
-                    previous.getValue("payload").jsonObject["resumeState"] is JsonObject &&
-                    previous.getValue("payload").jsonObject["resumable"] != JsonPrimitive(false))
+                check(previous["kind"] == JsonPrimitive("CHECKPOINT"))
                 check(value["checkpointHeadSha256"] == previous["sha256"] && value["checkpointRecords"] == JsonPrimitive(index))
+                // The journal link alone cannot establish a resumable state. Use the exact same
+                // envelope and state-digest gate as live restoration before authorizing migration.
+                verifyResumeCheckpointPayload(previous.getValue("payload").jsonObject, maximumRecordBytes)
                 check(!mayUpgradeAtResume)
                 mayUpgradeAtResume = segmentVersioned == false
             }

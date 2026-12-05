@@ -136,3 +136,12 @@ internal fun checkpointStateHash(value: JsonObject, maximumBytes: Int): String =
     }
     it.writeProviderValue(sorted(value))
 })
+
+/** A resumable checkpoint must commit the original, unredacted state, not just the journal head. */
+internal fun verifyResumeCheckpointPayload(payload: JsonObject, maximumRecordBytes: Int): JsonObject {
+    check(payload.keys == setOf("resumeState", "stateSha256"))
+    val state = payload.getValue("resumeState").jsonObject
+    // Redacted or otherwise altered state is evidence only, never a basis for continuation.
+    check(payload["stateSha256"] == JsonPrimitive(checkpointStateHash(state, maximumRecordBytes)))
+    return state
+}
