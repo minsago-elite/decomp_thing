@@ -2782,7 +2782,7 @@ On an undeclared client, restoring a saved comparison requires its original base
 comparison index. A partial baseline or a later comparison window whose selected page
 is partial triggers the saved-selection-unavailable message. The client keeps the URL
 and does not substitute another observation. Opening the affected owner directly
-still shows the partial report and its privacy limitation.
+still shows the partial report and its redaction limitation.
 
 The decision is made when a representation is served, from the retained receipt, so reading the same observation
 again, restoring it from a saved location and the legacy job page all reach it. The retained receipt itself is
