@@ -1,22 +1,30 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { getEventListeners, setMaxListeners } from 'node:events';
 import vm from 'node:vm';
 import { installListenerRetentionProbe, listenerRetentionProbeSource, sampleRetention } from './listener-retention.mjs';
 
-function createProbe(maximumTrackedTargets = 50_000) {
+function createProbe(maximumTrackedTargets = 50_000, observedSignal) {
   const weakRefs = [];
   class RecordedWeakRef {
     constructor(value) { this.value = value; weakRefs.push(this); }
     deref() { return this.value; }
   }
   class IsolatedEventTarget extends EventTarget {}
+  const signalObservers = new Set();
+  if (observedSignal) {
+    IsolatedEventTarget.prototype.addEventListener = function(type, listener, options) {
+      if (this === observedSignal && type === 'abort') signalObservers.add(listener);
+      return EventTarget.prototype.addEventListener.call(this, type, listener, options);
+    };
+  }
   const nativeAdd = IsolatedEventTarget.prototype.addEventListener;
   const nativeRemove = IsolatedEventTarget.prototype.removeEventListener;
   const context = vm.createContext({ EventTarget: IsolatedEventTarget, WeakRef: RecordedWeakRef });
   const source = maximumTrackedTargets === 50_000 ? listenerRetentionProbeSource
     : `(${installListenerRetentionProbe.toString()})(${maximumTrackedTargets});`;
   vm.runInContext(source, context);
-  return { probe: context.__workbenchListenerRetention, weakRefs, IsolatedEventTarget, nativeAdd, nativeRemove };
+  return { probe: context.__workbenchListenerRetention, weakRefs, IsolatedEventTarget, nativeAdd, nativeRemove, signalObservers };
 }
 
 test('listener retention probe counts duplicate registrations once and tracks explicit removals', () => {
@@ -86,6 +94,33 @@ test('aborting a signal after its collected target was pruned does not count tha
   assert.equal(afterAbort.collectedListeners, 1);
   assert.equal(afterAbort.registrations - afterAbort.explicitRemovals - afterAbort.automaticRemovals - afterAbort.collectedListeners,
     afterAbort.activeListeners);
+});
+
+test('repeated target collection detaches probe abort callbacks from a long-lived signal', () => {
+  const controller = new AbortController();
+  // Simulated target collection leaves Node's own native signal bindings alive.
+  // Distinguish the probe callbacks from those native bindings and assert that
+  // the actual signal no longer contains any of the probe's registrations.
+  setMaxListeners(0, controller.signal);
+  const { probe, weakRefs, IsolatedEventTarget, signalObservers } = createProbe(50_000, controller.signal);
+  for (let batch = 0; batch < 10; batch++) {
+    const targets = Array.from({ length: 10 }, () => new IsolatedEventTarget());
+    for (const target of targets) target.addEventListener('click', () => {}, { signal: controller.signal });
+    assert.equal(probe.snapshot().activeListeners, 10);
+    assert.equal(getEventListeners(controller.signal, 'abort').filter(callback => signalObservers.has(callback)).length, 10);
+    for (const ref of weakRefs) if (targets.includes(ref.value)) ref.value = undefined;
+    const pruned = probe.snapshot();
+    assert.equal(pruned.gcPrunedTargets, 10);
+    assert.equal(pruned.gcPrunedListeners, 10);
+    assert.equal(pruned.activeListeners, 0);
+    assert.equal(getEventListeners(controller.signal, 'abort').filter(callback => signalObservers.has(callback)).length, 0);
+  }
+  assert.equal(signalObservers.size, 100);
+  controller.abort();
+  const final = probe.snapshot();
+  assert.equal(final.registrations, 100);
+  assert.equal(final.collectedListeners, 100);
+  assert.equal(final.automaticRemovals, 0);
 });
 
 test('listener retention observer reports capacity overflow without breaking page registration', () => {

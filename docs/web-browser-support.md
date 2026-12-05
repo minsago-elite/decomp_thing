@@ -99,13 +99,16 @@ retained JavaScript heap or detached buffers. The authenticated 20-minute packag
 records 24 post-unsubscribe samples from its production bundle: the main-world `EventTarget`
 registration probe reports active listener counts after forced garbage collection, and CDP
 `Runtime.getHeapUsage` reports JavaScript backing storage. Each sample is taken on the same
-dashboard route only after the Activity stream request has closed. Every fifth ten-second slot
+dashboard route only after every outstanding Activity stream request has reached a terminal
+loading event, including requests still waiting for response headers. Every fifth ten-second slot
 adds one in-app dashboard navigation and waits up to the existing 35-second drain allowance for
-that request to close. The report records the added navigation and drain duration, so this
+those requests to terminate. The report records confirmed navigations separately from completed
+samples, and records the drain duration, so this
 instrumented workload is distinct from earlier soak measurements. Request closure is not direct
-proof that the framework unsubscribed. Its evaluator requires no active
-listener growth after the five-slot warm-up, at most 16 MiB peak backing-storage growth, and at
-most 1 MiB residual growth at the final sample. The 16 MiB ceiling reuses the retained-browser
+proof that the framework unsubscribed. Its evaluator requires a positive warm-up listener baseline,
+registration and cleanup activity in every five-slot interval, no active listener growth after
+the warm-up, the existing 192 MiB post-GC heap ceiling at every dashboard measurement, at most
+16 MiB peak backing-storage growth, and at most 1 MiB residual growth at the final sample. The 16 MiB ceiling reuses the retained-browser
 budget; the 1 MiB stable-range limit is a new #624 qualification bound.
 
 These observations cover `addEventListener`/`removeEventListener` registrations in the page's

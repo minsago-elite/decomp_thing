@@ -26,7 +26,7 @@ export function installListenerRetentionProbe(maximumTrackedTargets = 50_000) {
         trackingOverflow = true;
         return null;
       }
-      token = { target: new WeakRef(target), count: 0, byType: new Map() };
+      token = { target: new WeakRef(target), count: 0, byType: new Map(), abortObservers: new Set() };
       recordsByTarget.set(target, { token, byType: new Map() });
     }
     if (!liveTargets.has(token) && liveTargets.size >= maximumTrackedTargets) {
@@ -56,10 +56,47 @@ export function installListenerRetentionProbe(maximumTrackedTargets = 50_000) {
     else record.token.byType.delete(safeType);
     if (reason === 'explicit') explicitRemovals++;
     else automaticRemovals++;
-    if (record.signal && record.abortHandler) nativeRemove.call(record.signal, 'abort', record.abortHandler);
+    if (record.abortObserver) detachAbortObserver(record.token, record.abortObserver);
     if (reason !== 'explicit') nativeRemove.call(target, record.type, record.wrapper, record.capture);
     if (record.token.count === 0) liveTargets.delete(record.token);
     return true;
+  }
+
+  function detachAbortObserver(token, observer) {
+    token.abortObservers.delete(observer);
+    const signal = observer.signal.deref();
+    if (signal) nativeRemove.call(signal, 'abort', observer.handler);
+  }
+
+  function makeAbortObserver(token, type, capture, weakListener, weakSignal) {
+    const observer = { signal: weakSignal, handler: null };
+    observer.handler = () => {
+      // Pruning or explicit cleanup may already have detached this observer.
+      if (!token.abortObservers.has(observer)) return;
+      const target = token.target.deref();
+      const currentListener = weakListener.deref();
+      if (target && currentListener) {
+        const current = listenerRecord(target, type, currentListener, capture);
+        if (current?.abortObserver === observer) removeRecord(target, current, 'automatic');
+      } else if (!token.collected && token.count > 0) {
+        token.count--;
+        const safeType = reportType(type);
+        const count = (token.byType.get(safeType) ?? 1) - 1;
+        if (count > 0) token.byType.set(safeType, count);
+        else token.byType.delete(safeType);
+        automaticRemovals++;
+        if (token.count === 0) liveTargets.delete(token);
+      }
+      if (token.abortObservers.has(observer)) detachAbortObserver(token, observer);
+    };
+    return observer;
+  }
+
+  function observeAbort(token, type, capture, weakListener, signal) {
+    const observer = makeAbortObserver(token, type, capture, weakListener, new WeakRef(signal));
+    nativeAdd.call(signal, 'abort', observer.handler, { once: true });
+    token.abortObservers.add(observer);
+    return observer;
   }
 
   EventTarget.prototype.addEventListener = new Proxy(nativeAdd, { apply(_native, target, args) {
@@ -85,37 +122,20 @@ export function installListenerRetentionProbe(maximumTrackedTargets = 50_000) {
 
     const token = tokenFor(target);
     if (!token) return nativeAdd.call(target, type, listener, nativeOptions);
-    const record = { type, listener, capture, once, signal, abortHandler: null, wrapper: null, token };
+    const record = { type, listener, capture, once, abortObserver: null, wrapper: null, token };
     record.wrapper = function(...args) {
       if (record.once) removeRecord(this, record, 'automatic');
       if (typeof listener === 'function') return listener.apply(this, args);
       const handleEvent = listener.handleEvent;
       if (typeof handleEvent === 'function') return handleEvent.apply(listener, args);
     };
-    if (signal && typeof signal.addEventListener === 'function') {
-      const weakTarget = new WeakRef(target);
-      const weakListener = new WeakRef(listener);
-      record.abortHandler = () => {
-        const target = weakTarget.deref();
-        const currentListener = weakListener.deref();
-        if (target && currentListener) {
-          const current = listenerRecord(target, type, currentListener, capture);
-          if (current) removeRecord(target, current, 'automatic');
-        } else if (!token.collected && token.count > 0) {
-          token.count--;
-          const safeType = reportType(type);
-          token.byType.set(safeType, (token.byType.get(safeType) ?? 1) - 1);
-          if (token.byType.get(safeType) <= 0) token.byType.delete(safeType);
-          automaticRemovals++;
-          if (token.count === 0) liveTargets.delete(token);
-        }
-      };
-      nativeAdd.call(signal, 'abort', record.abortHandler, { once: true });
-    }
     try {
+      if (signal && typeof signal.addEventListener === 'function') {
+        record.abortObserver = observeAbort(token, type, capture, new WeakRef(listener), signal);
+      }
       nativeAdd.call(target, type, record.wrapper, nativeOptions);
     } catch (error) {
-      if (record.abortHandler) nativeRemove.call(signal, 'abort', record.abortHandler);
+      if (record.abortObserver) detachAbortObserver(token, record.abortObserver);
       if (token.count === 0) liveTargets.delete(token);
       throw error;
     }
@@ -160,6 +180,7 @@ export function installListenerRetentionProbe(maximumTrackedTargets = 50_000) {
           gcPrunedListeners += token.count;
           collectedTargets++;
           collectedListeners += token.count;
+          for (const observer of token.abortObservers) detachAbortObserver(token, observer);
           token.count = 0;
           token.byType.clear();
           token.collected = true;

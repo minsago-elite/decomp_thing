@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { evaluate } from './evaluate.mjs';
+import { evaluate, LIMITS } from './evaluate.mjs';
 
 function listenerRetention() { return { version: 1, sampleEverySlots: 5, complete: true, samples: Array.from({ length: 24 }, (_, index) => ({
-  index: (index + 1) * 5, settledRoute: '/nested/', openStreamCount: 0,
+  index: (index + 1) * 5, settledRoute: '/nested/', openStreamCount: 0, pendingStreamCount: 0,
   activeListeners: 12, activeListenerTargets: 6, activeListenersByType: { click: 5, keydown: 2, input: 5 },
   trackingOverflow: false, dashboardNavigationMs: 10, dashboardListing: { requestCount: 1, completedCount: 1, responseStatuses: [200], durationMs: 20 }, streamDrainMs: 0,
   registrations: 100 + index * 100, explicitRemovals: 88 + index * 100, automaticRemovals: 0,
@@ -58,6 +58,7 @@ test('requires complete quiescent listener and backing-storage samples', () => {
     r => { r.retention.samples.pop(); },
     r => { r.retention.samples[2].index++; },
     r => { r.retention.samples[2].openStreamCount = 1; },
+    r => { r.retention.samples[2].pendingStreamCount = 1; },
     r => { r.retention.samples[2].activeListeners++; },
     r => { r.retention.samples[2].activeListenersByType.click++; },
     r => { r.retention.samples[2].activeListenersByType.secret_event = 1; },
@@ -138,4 +139,45 @@ test('reconciles every checkpoint and boundary descriptor count, rejecting a hid
     mutate(report);
     assert.throws(() => evaluate(report), /descriptor/);
   }
+});
+
+test('rejects an all-zero listener probe despite otherwise complete samples', () => {
+  const report = good();
+  for (const sample of report.retention.samples) Object.assign(sample, {
+    activeListeners: 0, activeListenerTargets: 0, activeListenersByType: {}, registrations: 0, explicitRemovals: 0,
+  });
+  assert.throws(() => evaluate(report), /listener-retention baseline/);
+});
+
+test('requires registration and cleanup separately in every retention interval', () => {
+  const frozen = good();
+  const first = frozen.retention.samples[0];
+  for (const sample of frozen.retention.samples.slice(1)) {
+    sample.registrations = first.registrations;
+    sample.explicitRemovals = first.explicitRemovals;
+  }
+  assert.throws(() => evaluate(frozen), /interval lacks registration or cleanup/);
+
+  const noCleanup = good();
+  for (const sample of noCleanup.retention.samples) {
+    sample.explicitRemovals = 0;
+    sample.registrations = sample.activeListeners;
+  }
+  assert.throws(() => evaluate(noCleanup), /interval lacks registration or cleanup/);
+  const noRegistration = good();
+  const [baseline, next] = noRegistration.retention.samples;
+  next.registrations = baseline.registrations;
+  next.explicitRemovals = baseline.explicitRemovals + 1;
+  next.activeListeners--;
+  next.activeListenersByType.click--;
+  assert.throws(() => evaluate(noRegistration), /interval lacks registration or cleanup/);
+});
+
+test('applies existing 192 MiB post-GC heap ceiling to every dashboard sample', () => {
+  const report = good();
+  const limit = LIMITS.finalHeapMiB * 1024 * 1024;
+  for (const sample of report.retention.samples) sample.rendererHeapBytesAfterGc = limit;
+  assert.equal(evaluate(report).passed, true);
+  report.retention.samples[12].rendererHeapBytesAfterGc++;
+  assert.throws(() => evaluate(report), /dashboard post-GC browser heap budget exceeded/);
 });

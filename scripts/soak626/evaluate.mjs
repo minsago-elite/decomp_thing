@@ -45,7 +45,7 @@ export function evaluate(report, baseline = {}) {
   const firstRetention = retention.samples[0];
   let previousRetention = null;
   for (const [index, sample] of retention.samples.entries()) {
-    if (sample.index !== (index + 1) * 5 || sample.settledRoute !== '/nested/' || sample.openStreamCount !== 0 ||
+    if (sample.index !== (index + 1) * 5 || sample.settledRoute !== '/nested/' || sample.openStreamCount !== 0 || sample.pendingStreamCount !== 0 ||
         ![sample.activeListeners, sample.activeListenerTargets, sample.registrations, sample.explicitRemovals,
           sample.automaticRemovals, sample.collectedTargets, sample.collectedListeners, sample.gcPrunedTargets,
           sample.gcPrunedListeners, sample.rendererHeapBytesAfterGc, sample.rendererBackingStorageBytesAfterGc,
@@ -65,6 +65,12 @@ export function evaluate(report, baseline = {}) {
         Array.isArray(sample.activeListenersByType)) {
       fail('malformed or non-quiescent listener-retention sample');
     }
+    if (sample.rendererHeapBytesAfterGc > LIMITS.finalHeapMiB * 1024 * 1024) {
+      fail('dashboard post-GC browser heap budget exceeded');
+    }
+    if (!previousRetention && (sample.activeListeners < 1 || sample.activeListenerTargets < 1)) {
+      fail('listener-retention baseline must be positive');
+    }
     const typeEntries = Object.entries(sample.activeListenersByType);
     if (typeEntries.some(([type, count]) => !RETENTION_EVENT_TYPES.has(type) || !Number.isSafeInteger(count) || count <= 0)) {
       fail('listener-retention event-type counts are malformed or unbounded');
@@ -77,6 +83,11 @@ export function evaluate(report, baseline = {}) {
     if (previousRetention && ['registrations', 'explicitRemovals', 'automaticRemovals', 'collectedTargets', 'collectedListeners']
       .some(field => sample[field] < previousRetention[field])) {
       fail('listener-retention cumulative counts decreased');
+    }
+    if (sample.registrations <= (previousRetention?.registrations ?? 0) ||
+        !['explicitRemovals', 'automaticRemovals', 'collectedListeners']
+          .some(field => sample[field] > (previousRetention?.[field] ?? 0))) {
+      fail('listener-retention interval lacks registration or cleanup evidence');
     }
     const previousCollectedTargets = previousRetention?.collectedTargets ?? 0;
     const previousCollectedListeners = previousRetention?.collectedListeners ?? 0;

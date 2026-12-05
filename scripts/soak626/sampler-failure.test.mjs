@@ -42,7 +42,7 @@ for (const failurePoint of ['process', 'CDP']) {
       // the workload is in a cancellable readiness wait.
       delay: (ms, signal) => signal ? waitTimer(ms, undefined, { signal }) : readinessStarted,
       evaluate: async (_tab, expression) => {
-        if (expression === 'window.__workbenchListenerRetention?.snapshot()?.version ?? null') return 1;
+        if (expression === 'window.__workbenchListenerRetention?.version ?? null') return 1;
         evaluations++;
         return '/nested/';
       },
