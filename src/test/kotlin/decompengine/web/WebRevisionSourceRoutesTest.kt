@@ -112,6 +112,180 @@ class WebRevisionSourceRoutesTest {
     private fun flat(fixture: Fixture, attempt: Attempt): List<JsonObject> =
         data(get(fixture, "${fixture.revision(attempt)}/sources?limit=200", includeManifest = true), "revisionSources").getValue("items").jsonArray.map { it.jsonObject }
 
+    @Test fun `search distinguishes disappearance after admission from missing selection and storage failure`() {
+        val parent = Files.createDirectories(Path.of("build/test-tmp/web-revision-routes").toAbsolutePath())
+        val root = createTempDirectory(parent, "search-admission-")
+        try {
+            val store = JobStore(root)
+            val input = elfFixture()
+            val job = store.createFromUpload("search.elf", input)
+            val state = root.resolve(job.id).resolve("workflow-state.json")
+            lateinit var running: ByteArray
+            val attempt = generate(root, job.id, input, "revision_selected", listOf(
+                RecoveredFunction("fn_1000", "core", 0x1000uL, "int core(void)"))) {
+                running = Files.readAllBytes(state)
+            }
+            var beforeOpen: (Path) -> Unit = {}
+            WebJobService(store, JobAnalyzer { _, _ -> error("unexpected analysis") },
+                JobReconstructor { _, _ -> error("unexpected reconstruction") },
+                attemptStoreFactory = { storage ->
+                    WorkflowAttemptStore.open(storage, java.time.Clock.systemUTC(), WorkflowStoreFaultInjector {},
+                        beforeRecordOpen = { path -> beforeOpen(path) })
+                }).use { service ->
+                service.initializeExistingStorage()
+                val completed = Files.readAllBytes(state)
+                fun search(scan: (WebRevisionSourceSnapshot, (WebRevisionSourceFile) -> ByteArray?) -> JsonObject) =
+                    service.searchRevisionSources(job.id, attempt.runId, attempt.revisionId, scan)
+                for (perFile in listOf(true, false)) {
+                    try {
+                        val refusal = assertFailsWith<WebAccessDenied> {
+                            search { snapshot, read ->
+                                // Restore an owned snapshot from before candidate publication.
+                                Files.write(state, running)
+                                if (perFile) {
+                                    read(snapshot.files.first { it.committedInput })
+                                    fail("per-file authorization returned a body after revision removal")
+                                }
+                                JsonObject(emptyMap())
+                            }
+                        }
+                        assertEquals(409, refusal.status)
+                        assertEquals("SOURCE_REVISION_CHANGED", refusal.code)
+                        assertEquals(404, assertFailsWith<WebAccessDenied> { search { _, _ -> error("unexpected scan") } }.status)
+                    } finally { Files.write(state, completed) }
+                }
+                val legacy = state.resolveSibling("job.json")
+                for (record in listOf(legacy, state)) {
+                    // Count actual record opens in a completed scan to target the final selection lookup.
+                    var remainingOpens = 0
+                    search { _, _ ->
+                        beforeOpen = { if (it == record) remainingOpens++ }
+                        JsonObject(emptyMap())
+                    }
+                    assertTrue(remainingOpens > 0)
+                    val saved = Files.readAllBytes(record)
+                    for (phase in listOf("initial", "per-file", "final")) {
+                        for (remove in listOf(true, false)) {
+                            var count = if (phase == "final") remainingOpens else 1
+                            var triggered = false
+                            val fault: (Path) -> Unit = { path ->
+                                if (path == record && --count == 0) {
+                                    triggered = true
+                                    if (remove) Files.delete(path) else throw java.io.IOException("fixture storage failure")
+                                }
+                            }
+                            try {
+                                beforeOpen = if (phase == "initial") fault else { _ -> }
+                                val failure = assertFails {
+                                    search { snapshot, read ->
+                                        beforeOpen = fault
+                                        if (phase == "per-file") read(snapshot.files.first { it.committedInput })
+                                        JsonObject(emptyMap())
+                                    }
+                                }
+                                assertTrue(triggered, "$phase lookup did not open ${record.fileName}")
+                                if (phase == "initial") {
+                                    if (remove && record == state) {
+                                        assertEquals(404, assertIs<WebAccessDenied>(failure).status)
+                                    } else {
+                                        assertEquals(if (remove) "JOB_NOT_FOUND" else "INVALID_STORAGE_ENTRY",
+                                            assertIs<WebJobServiceException>(failure).code)
+                                    }
+                                } else {
+                                    val refusal = assertIs<WebAccessDenied>(failure)
+                                    assertEquals(if (remove) 409 else 503, refusal.status)
+                                    assertEquals(if (remove) "SOURCE_REVISION_CHANGED" else "SOURCE_SEARCH_UNAVAILABLE", refusal.code)
+                                }
+                            } finally {
+                                beforeOpen = {}
+                                if (triggered && remove) Files.write(record, saved)
+                            }
+                        }
+                    }
+                }
+            }
+        } finally { root.toFile().deleteRecursively() }
+    }
+
+    @Test fun `source search recapture preserves actual required file permission failures`() {
+        val parent = Files.createDirectories(Path.of("build/test-tmp/web-revision-routes").toAbsolutePath())
+        val root = createTempDirectory(parent, "search-recapture-")
+        try {
+            val store = JobStore(root)
+            val input = elfFixture()
+            val job = store.createFromUpload("search.elf", input)
+            val attempt = generate(root, job.id, input, "revision_selected", listOf(
+                RecoveredFunction("fn_1000", "core", 0x1000uL, "int core(void)")))
+            WebJobService(store, JobAnalyzer { _, _ -> error("unexpected analysis") },
+                JobReconstructor { _, _ -> error("unexpected reconstruction") }).use { service ->
+                service.initializeExistingStorage()
+                fun search(change: () -> Unit) = service.searchRevisionSources(job.id, attempt.runId, attempt.revisionId) { _, _ ->
+                    change()
+                    JsonObject(emptyMap())
+                }
+                for (path in listOf(job.binaryPath, attempt.tree.resolve("source_tree_manifest.json"),
+                    attempt.tree.resolve("reports/build_contract.json"))) {
+                    val permissions = Files.getPosixFilePermissions(path)
+                    try {
+                        val refused = runCatching { search { Files.setPosixFilePermissions(path, emptySet()) } }
+                        if (Files.isReadable(path)) {
+                            org.junit.jupiter.api.Assumptions.assumeTrue(false, "process can read mode-000 fixture files")
+                        }
+                        // Exercise the same pinned readable-open syscall independently of HTTP mapping.
+                        requireNotNull(decompengine.acp.LinuxFilesystemSyscalls.openAbsolutePathOrNull(path)).use { descriptor ->
+                            val native = assertFailsWith<decompengine.acp.LinuxSyscallException> {
+                                decompengine.acp.LinuxFilesystemSyscalls.openReadableFrom(descriptor).close()
+                            }
+                            assertEquals(decompengine.acp.LinuxFilesystemSyscalls.EACCES, native.errno)
+                        }
+                        assertFailsWith<ArtifactAccessUnavailableException> {
+                            if (path == job.binaryPath) store.readInput(job.id)
+                            else store.readArtifact(job.id, root.resolve(job.id).relativize(path).toString(), 1024 * 1024)
+                        }
+                        val denial = assertIs<WebAccessDenied>(refused.exceptionOrNull())
+                        assertEquals(503, denial.status, path.fileName.toString())
+                        assertEquals("SOURCE_SEARCH_UNAVAILABLE", denial.code)
+                    } finally { Files.setPosixFilePermissions(path, permissions) }
+                    val retained = path.resolveSibling("saved-${path.fileName}")
+                    try {
+                        val missing = assertFailsWith<WebAccessDenied> { search { Files.move(path, retained) } }
+                        assertEquals(409, missing.status)
+                        assertEquals("SOURCE_REVISION_CHANGED", missing.code)
+                        val initial = assertFailsWith<WebAccessDenied> { search { fail("missing evidence entered scan") } }
+                        assertEquals(404, initial.status)
+                    } finally { if (Files.exists(retained)) Files.move(retained, path) }
+                }
+                search {}
+            }
+        } finally { root.toFile().deleteRecursively() }
+    }
+
+    @Test fun `initial search distinguishes missing and unreadable workflow records over HTTP`() = withFixture { fixture ->
+        val url = "${fixture.revision(fixture.first)}/source-search?q=core"
+        val directory = fixture.root.resolve(fixture.jobId)
+        val saved = Files.move(directory, fixture.root.resolve("saved-fixture-job"))
+        try {
+            assertEquals(404, get(fixture, url).statusCode())
+            // The name exists but has an invalid storage type. Its contents prove no absence.
+            Files.writeString(directory, "ordinary fixture")
+            assertEquals(503, get(fixture, url).statusCode())
+        } finally {
+            Files.deleteIfExists(directory)
+            Files.move(saved, directory)
+        }
+        val record = directory.resolve("job.json")
+        val savedRecord = Files.move(record, directory.resolve("saved-job.json"))
+        try {
+            assertEquals(404, get(fixture, url).statusCode())
+            Files.createDirectory(record)
+            assertEquals(503, get(fixture, url).statusCode())
+        } finally {
+            Files.deleteIfExists(record)
+            Files.move(savedRecord, record)
+        }
+        assertEquals(200, get(fixture, url).statusCode())
+    }
+
     @Test fun `diffs of two retained candidates match their manifests and expose bounded hunks and an exact patch`() = withFixture { fixture ->
         val base = manifest(fixture.first); val head = manifest(fixture.second)
         val query = "baseRunId=${fixture.first.runId}&baseRevisionId=${fixture.first.revisionId}"

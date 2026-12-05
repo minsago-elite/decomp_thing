@@ -582,6 +582,9 @@ internal class WebApiController(
                 access.sendDenied(exchange, WebAccessDenied(status, if (status == 404) "NOT_FOUND" else publicWebDiagnosticCode(failure.code),
                     publicWebDiagnosticMessage(failure.code)))
             }
+        } catch (_: decompengine.jobs.ArtifactRevalidationUnavailableException) {
+            if (exchange.responseCode != -1) exchange.close()
+            else access.sendDenied(exchange, WebAccessDenied(503, "ARTIFACT_UNAVAILABLE", "The artifact could not be read consistently."))
         } catch (_: decompengine.jobs.ArtifactChangedException) {
             access.sendDenied(exchange, WebAccessDenied(409, "ARTIFACT_CHANGED", publicWebDiagnosticMessage("ARTIFACT_CHANGED")))
         } catch (_: JobStoreException) {

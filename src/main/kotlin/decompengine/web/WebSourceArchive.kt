@@ -56,8 +56,8 @@ internal class WebSourceArchives(
     private fun observe(jobId: String, runId: String, sessionId: String, cancellationCheck: () -> Unit): Pair<String, Long>? =
         artifactReads.admit(sessionId) {
             cancellationCheck()
-            if (!store.present(jobId, runId, ARCHIVE)) return@admit null
-            val digest = store.stream(jobId, runId, ARCHIVE,
+            val metadata = store.metadata(jobId, runId, ARCHIVE, cancellationCheck) ?: return@admit null
+            val digest = store.streamAdmitted(jobId, runId, ARCHIVE, metadata,
                 { if (it > MAXIMUM_ARCHIVE_BYTES) throw WebArtifactTooLarge() }, { _, _ -> }, cancellationCheck)
             cancellationCheck()
             digest.sha256 to digest.size

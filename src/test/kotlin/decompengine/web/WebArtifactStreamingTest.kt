@@ -80,6 +80,58 @@ class WebArtifactStreamingTest {
         links.toList().count { link -> try { Files.readSymbolicLink(link).toString() == target.toAbsolutePath().toString() } catch (_: Exception) { false } }
     }
 
+    @Test fun `catalog detail preserves storage denial between metadata admission and streaming`() {
+        val parent = Files.createDirectories(Path.of("build/test-tmp/web-artifacts").toAbsolutePath())
+        val root = createTempDirectory(parent, "denied-")
+        try {
+            val store = JobStore(root)
+            val job = store.createFromUpload("inert.elf", elfFixture())
+            val run = WorkflowAttemptStore.open(root).use { owner ->
+                val version = (owner.inspect(job.id) as WorkflowJobInspection.Available).snapshot.version
+                owner.create(job.id, version, NewWorkflowAttempt(WorkflowKind.RECONSTRUCT,
+                    WorkflowExecutionLimits(60000u, 15000u, 1048576u, 16u))).attempt.runId
+            }
+            val file = Files.createDirectories(root.resolve(job.id).resolve("reports/runs/$run")).resolve("source-tree.zip")
+            val bytes = "owned archive".toByteArray()
+            Files.write(file, bytes)
+            val permissions = Files.getPosixFilePermissions(file)
+            try {
+                Files.setPosixFilePermissions(file, emptySet())
+                org.junit.jupiter.api.Assumptions.assumeFalse(Files.isReadable(file), "process can read mode-000 files")
+            } finally {
+                Files.setPosixFilePermissions(file, permissions)
+            }
+            WebJobService(store, JobAnalyzer { _, _ -> error("unexpected analysis") },
+                JobReconstructor { _, _ -> error("unexpected reconstruction") }).use { service ->
+                service.initializeExistingStorage()
+                val adapter = WebJobArtifactStore(service)
+                val catalog = WebArtifactCatalog(object : WebArtifactStore by adapter {
+                    override fun metadata(jobId: String, runId: String, path: String, cancellationCheck: () -> Unit) =
+                        adapter.metadata(jobId, runId, path, cancellationCheck).also {
+                            assertNotNull(it)
+                            Files.setPosixFilePermissions(file, emptySet())
+                        }
+                })
+                val id = webArtifactId(job.id, run, WebArtifactFamily.ARCHIVE, sha256(bytes))
+                val reads = WebArtifactDownloads()
+                try {
+                    val failure = assertFailsWith<WebAccessDenied> {
+                        reads.admit("owner") { catalog.detail(job.id, id, "/") }
+                    }
+                    assertEquals(503, failure.status)
+                    assertEquals("ARTIFACT_UNAVAILABLE", failure.code)
+                    assertFalse(failure.message.orEmpty().contains(root.toString()))
+                    assertEquals(0, reads.activeCount())
+                    assertEquals(0, openDescriptorsTo(file))
+                } finally {
+                    Files.setPosixFilePermissions(file, permissions)
+                }
+                val recovered = WebArtifactCatalog(adapter).detail(job.id, id, "/")
+                assertEquals(id, recovered.getValue("artifactId").jsonPrimitive.content)
+            }
+        } finally { root.toFile().deleteRecursively() }
+    }
+
     @Test fun `catalog detail and digest bound downloads stream exact bytes with HTTP range and precondition semantics`() = withFixture { fixture ->
         val archive = ByteArray(24 * 1024 * 1024 + 17) { (it * 31 + it / 4096).toByte() }
         Files.write(fixture.reports.resolve("source-tree.zip"), archive)
@@ -186,7 +238,7 @@ class WebArtifactStreamingTest {
             val initial = ByteArray(256 * 1024) { it.toByte() }
             Files.write(file, initial)
             var declared = -1L; var consumed = 0L; var grown = false
-            val failure = assertFailsWith<IllegalArgumentException> {
+            val failure = assertFailsWith<ArtifactChangedException> {
                 store.streamArtifact(job.id, "reports/runs/run_1/source-tree.zip", { declared = it }, { _, count ->
                     consumed += count
                     if (!grown) { grown = true; Files.write(file, ByteArray(4 * 1024 * 1024), java.nio.file.StandardOpenOption.APPEND) }
@@ -217,9 +269,19 @@ class WebArtifactStreamingTest {
         assertEquals(archive.size.toString(), response.headers().firstValue("Content-Length").orElseThrow())
         val received = response.body().readNBytes(1024 * 1024)
         assertContentEquals(archive.copyOf(received.size), received)
-        RandomAccessFile(file.toFile(), "rw").use { it.seek(archive.size - 10L); it.write(byteArrayOf(1, 2, 3)) }
-        val rest = try { response.body().readAllBytes() } catch (_: java.io.IOException) { ByteArray(0) }
-        assertTrue(received.size + rest.size < archive.size, "a changed artifact completed its declared length")
+        RandomAccessFile(file.toFile(), "rw").use { it.seek(archive.size / 2L); it.write("owned updated bytes".toByteArray()) }
+        var offset = received.size
+        val buffer = ByteArray(64 * 1024)
+        response.body().use { input ->
+            while (true) {
+                val count = try { input.read(buffer) } catch (_: java.io.IOException) { break }
+                if (count < 0) break
+                assertTrue(java.util.Arrays.equals(archive, offset, offset + count, buffer, 0, count),
+                    "response contains bytes from a later publication at offset $offset")
+                offset += count
+            }
+        }
+        assertTrue(offset < archive.size, "a changed artifact completed its declared length")
         waitFor { fixture.server.activeArtifactDownloads() == 0 }
         waitFor { openDescriptorsTo(file) == 0 }
     }

@@ -3,6 +3,8 @@ package decompengine.web
 import decompengine.acp.LinuxFileIdentity
 import decompengine.acp.LinuxFileKey
 import decompengine.jobs.*
+import decompengine.repair.StableFileMetadata
+import java.nio.file.attribute.FileTime
 import decompengine.repair.StableFileDigest
 import kotlinx.serialization.json.*
 import java.time.Instant
@@ -26,6 +28,7 @@ class WebArtifactCatalogTest {
         revision?.let { WorkflowCandidate(it, "d".repeat(64)) }, null)
 
     private class Store(var attempts: List<WorkflowAttempt>, val files: MutableMap<Pair<String, String>, ByteArray>) : WebArtifactStore {
+        private val identity = LinuxFileIdentity(LinuxFileKey(1, 1), 0x8180, 1000, 1000, 1, 1, true, false, false)
         var hashedBytes = 0L
         val failing = mutableSetOf<Pair<String, String>>()
         val lateFailing = mutableSetOf<Pair<String, String>>()
@@ -34,8 +37,9 @@ class WebArtifactCatalogTest {
         var inventoryBytes = 0L
         var beforeStream: () -> Unit = {}
         override fun attempts(jobId: String) = attempts
-        override fun present(jobId: String, runId: String, path: String) = (runId to path) in files
-        override fun stream(jobId: String, runId: String, path: String, declaredSize: (Long) -> Unit,
+        override fun metadata(jobId: String, runId: String, path: String, cancellationCheck: () -> Unit) =
+            files[runId to path]?.let { StableFileMetadata(it.size.toLong(), identity, FileTime.fromMillis(0), emptyList(), FileTime.fromMillis(0)) }
+        override fun stream(jobId: String, runId: String, path: String, expected: StableFileMetadata, declaredSize: (Long) -> Unit,
             consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit): StableFileDigest {
             beforeStream()
             val bytes = files[runId to path] ?: throw JobStoreException("artifact is unavailable")
@@ -45,7 +49,7 @@ class WebArtifactCatalogTest {
             // Final revalidation failure after the whole body was hashed.
             if ((runId to path) in lateFailing) throw IllegalArgumentException("stable hash file changed during reading")
             return StableFileDigest(WebExplorationArtifact.sha256(bytes), bytes.size.toLong(),
-                LinuxFileIdentity(LinuxFileKey(1, 1), 0x8180, 1000, 1000, 1, 1, true, false, false), isValidUtf8(bytes))
+                identity, isValidUtf8(bytes))
         }
         override fun revisionCommitments(jobId: String, runId: String, revisionId: String, budget: WebArtifactReadBudget): Pair<String, String>? {
             inventoryReads++
@@ -84,6 +88,57 @@ class WebArtifactCatalogTest {
         assertFalse(page.toString().contains("source-tree/") || page.toString().contains("escape"))
         // The exploration family keeps the identity used by the existing report descriptor.
         assertEquals(WebExplorationArtifact.descriptor(jobId, "run_a", "{\"x\":1}".toByteArray(), "/nested/").getValue("artifactId"), listed.first().getValue("artifactId"))
+    }
+
+    @Test fun `deletion after catalog admission conflicts and releases the reader`() {
+        val key = "run_a" to "exploration.json"
+        val store = Store(listOf(attempt("run_a", 1)), mutableMapOf(key to "owned first".toByteArray()))
+        val catalog = WebArtifactCatalog(store)
+        val reads = WebArtifactDownloads(1, 1)
+        store.beforeStream = { store.files.remove(key) }
+        val failure = assertFailsWith<WebAccessDenied> {
+            reads.admit("session") { catalog.page("session", jobId, null, "/") }
+        }
+        assertEquals(409, failure.status)
+        assertEquals("ARTIFACT_CHANGED", failure.code)
+        assertEquals(0, reads.activeCount())
+        store.beforeStream = {}
+        assertTrue(items(reads.admit("session") { catalog.page("session", jobId, null, "/") }).isEmpty())
+    }
+
+    @Test fun `revision publication during a catalog page conflicts even when artifact bytes remain unchanged`() {
+        val store = Store(listOf(attempt("run_a", 1, "old")), mutableMapOf(("run_a" to "source-tree.zip") to "owned".toByteArray()))
+        val catalog = WebArtifactCatalog(store)
+        store.beforeStream = { store.attempts = listOf(attempt("run_a", 1, "new")) }
+        val conflict = assertFailsWith<WebAccessDenied> { catalog.page("owner", jobId, "runId=run_a&revisionId=old", "/") }
+        assertEquals(409, conflict.status)
+        assertEquals("ARTIFACT_CHANGED", conflict.code)
+        assertEquals(1, items(catalog.page("owner", jobId, "runId=run_a&revisionId=new", "/")).size)
+    }
+
+    @Test fun `late missing job and run lookups conflict on page and detail`() {
+        for (detail in listOf(false, true)) for (metadataLookup in listOf(false, true)) {
+            val base = Store(listOf(attempt("run_a", 1)), mutableMapOf(("run_a" to "exploration.json") to byteArrayOf(1)))
+            var hashed = false
+            val store = object : WebArtifactStore by base {
+                override fun attempts(jobId: String): List<WorkflowAttempt> {
+                    if (hashed && !metadataLookup) throw WebAccessDenied(410, "RESOURCE_GONE", "Deleted.")
+                    return base.attempts(jobId)
+                }
+                override fun metadata(jobId: String, runId: String, path: String, cancellationCheck: () -> Unit): StableFileMetadata? {
+                    if (hashed && metadataLookup) throw WebJobServiceException("RUN_NOT_FOUND", "Deleted.")
+                    return base.metadata(jobId, runId, path, cancellationCheck)
+                }
+            }
+            val catalog = WebArtifactCatalog(store)
+            val id = field(items(catalog.page("s", jobId, "limit=1", "/")).single(), "artifactId")
+            base.beforeStream = { hashed = true }
+            val changed = assertFailsWith<WebAccessDenied> {
+                if (detail) catalog.detail(jobId, id, "/") else catalog.page("s", jobId, "limit=1", "/")
+            }
+            assertEquals(409, changed.status)
+            assertEquals("ARTIFACT_CHANGED", changed.code)
+        }
     }
 
     @Test fun `run and revision filters are validated together and restrict the families`() {

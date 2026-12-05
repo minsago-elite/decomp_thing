@@ -77,6 +77,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -2887,8 +2888,8 @@ class ModuleRevisionGraphTest {
         val original = target.readBytes()
         val different = original.copyOf().also { bytes -> bytes[0] = (bytes[0].toInt() xor 1).toByte() }
         substitute.writeBytes(different)
-        var swapped = false
-        var restored = false
+        lateinit var readCtime: FileTime
+        lateinit var restoredCtime: FileTime
 
         ModuleRevisionGraph.openForTesting(
             project,
@@ -2898,20 +2899,37 @@ class ModuleRevisionGraphTest {
                     is ModuleRevisionFaultPoint.BeforeDescriptorBoundRead -> {
                         Files.move(target, held)
                         Files.move(substitute, target)
-                        swapped = true
+                        readCtime = Files.getAttribute(held, "unix:ctime") as FileTime
                     }
                     is ModuleRevisionFaultPoint.AfterDescriptorBoundRead -> {
                         Files.move(target, substitute)
                         Files.move(held, target)
-                        restored = true
+                        restoredCtime = Files.getAttribute(target, "unix:ctime") as FileTime
                     }
                     else -> Unit
                 }
             },
         ).use { graph ->
-            val attempt = graph.beginAttempt(listOf("src/modules/alpha.c"))
-            assertTrue(swapped && restored)
-            graph.reject(attempt, RepairEvidence("test", "descriptor identity remained pinned"))
+            val graphPath = project.resolve("reports/repair-revisions/graph.json")
+            val initialGraph = graphPath.readBytes()
+            val attempt = try {
+                graph.beginAttempt(listOf("src/modules/alpha.c"))
+            } catch (changed: StableFileChangedException) {
+                assertEquals("stable file-read descriptor changed while it was read: src/modules/alpha.c", changed.message)
+                assertNotEquals(readCtime, restoredCtime)
+                assertNull(graph.snapshot.pendingAttemptId)
+                assertContentEquals(initialGraph, graphPath.readBytes())
+                null
+            }
+            if (attempt != null) {
+                assertEquals(readCtime, restoredCtime)
+                val pending = Json.parseToJsonElement(graphPath.readText()).jsonObject.getValue("pending").jsonObject
+                val preimage = pending.getValue("preimages").jsonArray.single().jsonObject
+                val digest = preimage.getValue("beforeBlobSha256").jsonPrimitive.content
+                assertEquals(sha256(original), digest)
+                assertContentEquals(original, project.resolve("reports/repair-revisions/blobs/$digest").readBytes())
+                graph.reject(attempt, RepairEvidence("test", "descriptor identity remained pinned"))
+            }
         }
 
         assertContentEquals(original, target.readBytes())

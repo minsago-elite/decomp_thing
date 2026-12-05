@@ -1,7 +1,10 @@
 package decompengine.web
 
 import com.sun.net.httpserver.HttpExchange
+import decompengine.jobs.ArtifactAccessUnavailableException
 import decompengine.jobs.WorkflowJobInspection
+import java.security.MessageDigest
+import decompengine.repair.StableFileMetadata
 import java.util.UUID
 import java.util.concurrent.CancellationException
 
@@ -9,16 +12,21 @@ import java.util.concurrent.CancellationException
 internal class WebJobArtifactStore(private val jobs: WebJobService) : WebArtifactStore {
     override fun attempts(jobId: String) = when (val inspection = jobs.inspectDurableJob(jobId)) {
         is WorkflowJobInspection.Available -> inspection.snapshot.attempts
-        is WorkflowJobInspection.Unavailable -> throw WebAccessDenied(404, "NOT_FOUND", "The requested job is unavailable.")
+        is WorkflowJobInspection.Unavailable -> throw WebJobServiceException(inspection.diagnostic.code, inspection.diagnostic.message)
     }
-    override fun present(jobId: String, runId: String, path: String) = jobs.runArtifactPresent(jobId, runId, path)
-    override fun stream(jobId: String, runId: String, path: String, declaredSize: (Long) -> Unit,
+    override fun metadata(jobId: String, runId: String, path: String, cancellationCheck: () -> Unit) = try {
+        jobs.runArtifactMetadata(jobId, runId, path, cancellationCheck)
+    } catch (_: ArtifactAccessUnavailableException) {
+        throw WebAccessDenied(503, "ARTIFACT_UNAVAILABLE", "The artifact metadata could not be read.")
+    }
+    override fun stream(jobId: String, runId: String, path: String, expected: StableFileMetadata, declaredSize: (Long) -> Unit,
         consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit) =
-        jobs.streamRunArtifact(jobId, runId, path, declaredSize, consume, cancellationCheck)
+        jobs.streamRunArtifact(jobId, runId, path, expected, declaredSize, consume, cancellationCheck)
     override fun revisionCommitments(jobId: String, runId: String, revisionId: String, budget: WebArtifactReadBudget): Pair<String, String>? = try {
         jobs.readArtifactRevisionSources(jobId, runId, revisionId, budget).let { it.manifestSha256 to it.descriptorSha256 }
     } catch (failure: Exception) {
         if (failure is InterruptedException || failure is CancellationException) throw failure
+        if (failure is decompengine.jobs.ArtifactChangedException || (failure is WebAccessDenied && failure.status == 409)) webArtifactChanged()
         null // Unavailable or inconsistent metadata is reported as not verified, never as verified.
     }
 }
@@ -95,17 +103,24 @@ internal class WebArtifactContent(private val store: WebArtifactStore,
             if (values.size != 1 || values.single().length > 1024) throw WebAccessDenied(400, "INVALID_HEADER", "A conditional or range header is repeated or too long.")
         }
         val selection = resolveWebArtifact(store, jobId, artifactId)
-        if (!store.present(jobId, selection.attempt.runId, selection.family.path)) webArtifactUnavailable()
         val cancellation = webExchangeCancellation(exchange)
         val deadline = WebRequestDeadline.of(exchange)
         val family = selection.family
+        val metadata = store.metadata(jobId, selection.attempt.runId, family.path, cancellation) ?: webArtifactUnavailable()
         val progress = family == WebArtifactFamily.PROGRESS
         var size = -1L
         // Report families are buffered within their projection limit, against this request's read budget, so the
         // projection is computed from exactly the bytes whose digest pass 1 reproduces.
         var stored: java.io.ByteArrayOutputStream? = null
+        // Keep one SHA-256 per 64 KiB for verbatim GETs. A later pass may forward only bytes from these blocks.
+        val verifiedBlocks = ArrayList<ByteArray>()
+        val sha = MessageDigest.getInstance("SHA-256")
+        val recording = if (!family.redactedContent && exchange.requestMethod == "GET") WebArtifactBlocks { block, length ->
+            sha.update(block, 0, length)
+            verifiedBlocks.add(sha.digest())
+        } else null
         val observed = try {
-            store.stream(jobId, selection.attempt.runId, family.path, {
+            store.streamAdmitted(jobId, selection.attempt.runId, family.path, metadata, {
                 if (it > maximumBytes) throw WebArtifactTooLarge()
                 if (family.redactedContent) {
                     if (it > WebReportProjection.limit(progress)) throw WebArtifactProjectionTooLarge()
@@ -115,6 +130,7 @@ internal class WebArtifactContent(private val store: WebArtifactStore,
                 size = it
             }, { bytes, count ->
                 deadline?.renew()
+                recording?.accept(bytes, count)
                 stored?.let { buffer -> check(buffer.size() + count <= size) { "artifact grew" }; buffer.write(bytes, 0, count) }
             }, cancellation)
         } catch (failure: Exception) {
@@ -125,6 +141,7 @@ internal class WebArtifactContent(private val store: WebArtifactStore,
         }
         // The stored commitment is confirmed before any projection, header or body byte.
         if (observed.sha256 != selection.sha256 || observed.size != size) webArtifactChanged()
+        recording?.finish()
         val projected = stored?.let { buffer ->
             val bytes = buffer.toByteArray()
             if (bytes.size.toLong() != size) webArtifactChanged()
@@ -173,23 +190,58 @@ internal class WebArtifactContent(private val store: WebArtifactStore,
             if (projected != null) {
                 exchange.responseBody.write(projected, slice.start.toInt(), slice.length.toInt())
                 exchange.responseBody.flush()
-            } else stream(exchange, selection, size, slice, cancellation)
+            } else stream(exchange, selection, metadata, slice, verifiedBlocks, cancellation)
         } finally { exchange.close() }
     }
 
-    private fun stream(exchange: HttpExchange, selection: WebArtifactSelection, size: Long, range: WebByteRange, cancellation: () -> Unit) {
+    private fun stream(exchange: HttpExchange, selection: WebArtifactSelection, metadata: StableFileMetadata,
+        range: WebByteRange, verifiedBlocks: List<ByteArray>, cancellation: () -> Unit) {
         val output = exchange.responseBody
         val deadline = WebRequestDeadline.of(exchange)
         val forwarder = WebRangeForwarder(range, { output.write(it) }, { deadline?.renew() })
-        val digest = store.stream(selection.jobId, selection.attempt.runId, selection.family.path, {
-            if (it != size) webArtifactChanged()
-        }, forwarder::accept, cancellation)
+        var index = 0
+        val sha = MessageDigest.getInstance("SHA-256")
+        val checking = WebArtifactBlocks { block, length ->
+            sha.update(block, 0, length)
+            if (index >= verifiedBlocks.size || !MessageDigest.isEqual(verifiedBlocks[index++], sha.digest())) webArtifactChanged()
+            forwarder.accept(block, length)
+        }
+        val digest = try {
+            store.streamAdmitted(selection.jobId, selection.attempt.runId, selection.family.path, metadata, {}, checking::accept, cancellation)
+        } catch (failure: WebAccessDenied) {
+            // Headers have already been committed. Closing short signals a failed transfer.
+            if (failure.status == 409) return
+            throw failure
+        }
         // The final bytes are released only after the complete pass reproduced the listed digest and identity.
-        if (digest.sha256 != selection.sha256 || digest.size != size) throw IllegalStateException("artifact changed while streaming")
+        if (digest.sha256 != selection.sha256 || digest.size != metadata.size) throw IllegalStateException("artifact changed while streaming")
+        checking.finish()
         check(forwarder.finish() == range.length)
         output.flush()
     }
 
+}
+
+/** Normalize input chunks into fixed blocks so that separate descriptor reads may split them differently. */
+private class WebArtifactBlocks(private val consume: (ByteArray, Int) -> Unit) {
+    private val block = ByteArray(64 * 1024)
+    private var used = 0
+
+    fun accept(bytes: ByteArray, count: Int) {
+        var offset = 0
+        while (offset < count) {
+            val length = minOf(count - offset, block.size - used)
+            bytes.copyInto(block, used, offset, offset + length)
+            offset += length
+            used += length
+            if (used == block.size) finish()
+        }
+    }
+
+    fun finish() {
+        if (used > 0) consume(block, used)
+        used = 0
+    }
 }
 
 /** Stops hashing or streaming once the handler is interrupted or this exchange's own deadline closed it. */
