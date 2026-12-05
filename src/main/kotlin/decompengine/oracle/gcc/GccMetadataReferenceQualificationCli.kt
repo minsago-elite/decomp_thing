@@ -67,7 +67,7 @@ object GccMetadataReferenceQualificationCli {
             "qualification report overlaps an input or retained operation"
         }
         requirePrivateQualificationDirectory(reportPath.parent, session.uid)
-        require(!Files.exists(reportPath, NOFOLLOW_LINKS)) { "qualification report already exists" }
+        val declarationPath = requireFreshQualificationOutputs(reportPath)
         GccMetadataReferenceInstalledController.open().use { controller ->
             StableControlFile.open(deploymentPath, 256 * 1024L, "qualification deployment").use { deploymentGuard ->
                 deploymentGuard.requireSingleLink("qualification deployment")
@@ -79,7 +79,6 @@ object GccMetadataReferenceQualificationCli {
                 GccMetadataReferenceProfile.open(profileRoot).use { profile ->
                     FrozenGccMetadataReference.open(profileRoot).use { frozen ->
                         ReferenceNativeRuntime.admit(ociLayout, runtimeRoot, profile).use { runtime ->
-                            val declarationPath = reportPath.resolveSibling(GccOrchestrationReferenceDeclaration.FILE_NAME)
                             val declaration = GccOrchestrationReferenceDeclaration.declare(profile, runtime)
                             LinuxFilesystemSyscalls.openRoot(reportPath.parent).use { destination ->
                                 DescriptorBoundAtomicStateFile.publishManifestNoReplace(destination, declarationPath.fileName.toString(),
@@ -355,6 +354,19 @@ internal fun qualificationPath(value: String): Path {
     require(value.isNotEmpty() && value.length <= 4096 && value.none { it.code < 32 || it.code == 127 })
     return Path.of(value).also { require(it.isAbsolute && it.normalize() == it && it.toString() == value && it != Path.of("/")) }
 }
+internal fun requireFreshQualificationOutputs(reportPath: Path): Path {
+    val reportName = reportPath.fileName.toString()
+    val suffix = GccOrchestrationReferenceDeclaration.FILE_NAME
+    val labelledName = "$reportName.$suffix"
+    // Immutable state filenames are bounded to 128 characters; retain support for long report names.
+    val declarationName = if (labelledName.length <= 128) labelledName
+        else "orchestration-declaration-${OracleArtifacts.sha256(reportName.toByteArray(Charsets.UTF_8))}.json"
+    val declarationPath = reportPath.resolveSibling(declarationName)
+    require(Files.notExists(reportPath, NOFOLLOW_LINKS)) { "qualification report is not known to be absent" }
+    require(Files.notExists(declarationPath, NOFOLLOW_LINKS)) { "qualification declaration is not known to be absent" }
+    return declarationPath
+}
+
 internal fun requirePrivateQualificationDirectory(path: Path, controllerUid: Int) {
     require(controllerUid > 0) { "qualification requires an ordinary controller UID" }
     require(path.toRealPath() == path && Files.isDirectory(path, NOFOLLOW_LINKS))

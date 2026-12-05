@@ -83,18 +83,16 @@ if [[ "$mode" == collect ]]; then
     if require_private_directory "$private"; then
       collect_item 'private journals and controller records' sudo -n tar --one-file-system --numeric-owner --acls --xattrs \
         -czf "$evidence/private-records.tar.gz" -C "$private" .
-      if sudo -n test -f "$private/report/qualification.json"; then
-        collect_item 'qualification report' sudo -n install -o "$(id -u)" -g "$(id -g)" -m 0644 \
-          "$private/report/qualification.json" "$evidence/qualification.json"
-      fi
-      if sudo -n test -f "$private/report/orchestration-declaration.json"; then
-        collect_item 'orchestration declaration' sudo -n install -o "$(id -u)" -g "$(id -g)" -m 0644 \
-          "$private/report/orchestration-declaration.json" "$evidence/orchestration-declaration.json"
-      fi
+      collect_item 'qualification report and orchestration declaration' python3 \
+        "$project_root/scripts/collect-gcc-metadata-qualification.py" "$private/report" "$evidence" \
+        "${DECOMP_GCC_METADATA_CAPTURE_OUTCOME:-}"
     else
       collection_errors=$((collection_errors + 1))
       printf '%s\n' 'private record root failed its owner/path checks' >> "$evidence/collection-errors.log"
     fi
+  elif [[ "${DECOMP_GCC_METADATA_CAPTURE_OUTCOME:-}" == success ]]; then
+    collection_errors=$((collection_errors + 1))
+    printf '%s\n' 'completed capture has no private record root' >> "$evidence/collection-errors.log"
   fi
   for selected in first replay; do
     selected_mount="$first"

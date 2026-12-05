@@ -183,6 +183,25 @@ class GccMetadataReferenceQualificationTest {
         val alias = root.resolveSibling("${root.fileName}-alias")
         try {
             requirePrivateQualificationDirectory(root, uid)
+            val report = root.resolve("qualification.json")
+            val declaration = requireFreshQualificationOutputs(report)
+            assertEquals(root.resolve("qualification.json.orchestration-declaration.json"), declaration)
+            Files.write(declaration, byteArrayOf(1))
+            assertFails { requireFreshQualificationOutputs(report) }
+            val otherReport = root.resolve("other.json")
+            assertEquals(root.resolve("other.json.orchestration-declaration.json"), requireFreshQualificationOutputs(otherReport))
+            val formerlyReservedReport = root.resolve("orchestration-declaration.json")
+            assertEquals(root.resolve("orchestration-declaration.json.orchestration-declaration.json"),
+                requireFreshQualificationOutputs(formerlyReservedReport))
+            val longReport = root.resolve("a".repeat(123) + ".json")
+            val longDeclaration = requireFreshQualificationOutputs(longReport)
+            assertTrue(longDeclaration.fileName.toString().length <= 128)
+            assertTrue(longDeclaration != requireFreshQualificationOutputs(root.resolve("b".repeat(123) + ".json")))
+            Files.createSymbolicLink(otherReport, root.resolve("missing.json"))
+            assertFails { requireFreshQualificationOutputs(otherReport) }
+            Files.delete(otherReport)
+            Files.createSymbolicLink(requireFreshQualificationOutputs(otherReport), root.resolve("missing.json"))
+            assertFails { requireFreshQualificationOutputs(otherReport) }
             assertFails { requirePrivateQualificationDirectory(root, 0) }
             assertFails { requirePrivateQualificationDirectory(root, if (uid == 1001) 1002 else 1001) }
             Files.setPosixFilePermissions(root, PosixFilePermissions.fromString("rwx---r-x"))

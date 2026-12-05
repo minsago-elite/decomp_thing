@@ -96,6 +96,8 @@ jobs:
             --ro-bind /lib64 /lib64 /usr/bin/true
       - name: Check the bounded scratch selections
         run: bash scripts/test-oracle-ext4-scratch-profile.sh
+      - name: Check qualification evidence collection
+        run: python3 -B scripts/test-gcc-metadata-qualification-collection.py
       - name: Provision the existing trusted application JVM and native libraries
         run: bash scripts/ci-prepare-oracle-runtime.sh
       - name: Build once and install the application through the existing provisioner
@@ -119,6 +121,8 @@ jobs:
       - name: Retain journals, scratch records and available failure evidence
         id: collect
         if: always()
+        env:
+          DECOMP_GCC_METADATA_CAPTURE_OUTCOME: ${{ steps.capture.outcome }}
         run: bash scripts/ci-qualify-gcc-metadata-reference.sh collect
       - name: Upload qualification evidence
         id: upload
