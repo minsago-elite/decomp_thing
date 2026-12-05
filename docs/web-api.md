@@ -228,13 +228,24 @@ refused before route selection; private routes require a session and mutations t
 JSON or multipart media type and CSRF token. A `405` lists every live method of the resource in
 `Allow`, HEAD matches its GET status without a body, and wrong `Accept`, unknown queries and
 out-of-range page limits are typed refusals. Every JSON body, including each error, validates
-against `contract.schema.json`, and the route's success kind must be one the row names. Contract
-request fixtures and malformed bodies are refused without changing stored bytes. A documented row
-without a live matrix entry is reserved and must stay an authenticated `404 NOT_FOUND`; enabling it
-requires adding its live methods and fixture outcome to the matrix. `verify.py` checks that every
-success document named here is a schema kind or one of the reserved collection documents. Each
-documented error status is produced by the matrix or owned by a named suite; `501` and `504` are
-reserved and not emitted by the current producer, whose request deadline closes the exchange.
+against `contract.schema.json`, and the route's success kind must be one the row names. The matrix
+sends all 28 current live request fixtures (11 kinds: session start, workflow start, cancel and
+recovery, progress pin, agent preflight, job organization and deletion, archive verification, and
+Git repository init and attach) as their data objects through the real listener. The commit and push
+request kinds remain reserved; new request kinds must be explicitly classified in the matrix.
+Schema-valid fixtures reach their typed semantic outcomes (including accepted inert preflight),
+while invalid fixtures, malformed JSON, invalid UTF-8 and wrong-shaped bodies receive typed
+refusals. Each represented request-body endpoint is tested at its declared body limit and one byte over
+(session, cancel, recovery, progress pin, preflight and archive verification: 1024 bytes; Git repository
+creation: 2048 bytes; workflow start and job lifecycle: 4096 bytes). Archive verification also
+refuses unknown fields and noncanonical digests with its valid idempotency header. Every contract
+input probe preserves stored bytes except for append-only audit history. A documented row without
+a live matrix entry is reserved and must stay an authenticated `404 NOT_FOUND`; enabling it requires
+adding its live methods and fixture outcome to the matrix. `verify.py` checks that every success
+document named here is a schema kind or one of the reserved collection documents. Each documented
+error status is produced by the matrix (including `503 SOURCE_CATALOG_UNAVAILABLE`) or owned by a
+named suite (`429`: `WebAdmissionBoundsTest`; `500`: `WebNegotiationMatrixTest`); `501` and `504`
+are reserved and not emitted by the current producer, whose request deadline closes the exchange.
 
 An exploration report whose file is missing, linked, nonregular, multiply named or over its byte
 bound is an `unknown` report without an artifact descriptor, and its download is `404`. Browser
