@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
-import { SOURCE_TREE_BUDGETS, SOURCE_TREE_MODULES, layoutChainPages, percentile, seedSourceTree, sourceTreeBudgetFailures, sourceTreePaths } from './packaged-browser-source-tree.mjs';
+import { SOURCE_TREE_BUDGETS, SOURCE_TREE_MODULES, layoutChainPages, percentile, seedSourceTree, sourceTreeActionSample, sourceTreeBudgetFailures, sourceTreePaths } from './packaged-browser-source-tree.mjs';
 
 // Pure controls for the packaged source-tree D0 measurement (#188). No browser, JVM or network is started.
 const action = (overrides = {}) => ({ label: 'expand', feedbackMs: 16, dataMs: 120, longestTaskMs: 0, directoryReads: 1, limit: '50', ...overrides });
@@ -75,6 +75,21 @@ test('budget verdicts name each exceeded D0 budget and accept a passing run', ()
   const unbounded = passing(); unbounded.actions[5] = action({ limit: '200' });
   assert.match(sourceTreeBudgetFailures(unbounded).join('\n'), /page limit 200/);
   assert.match(sourceTreeBudgetFailures({ ...passing(), actions: [action()] }).join('\n'), /at least 20 measured actions/);
+});
+
+test('fractional action timings reach the p95 verdict without rounding below a budget', () => {
+  const report = passing();
+  for (let index = 0; index < 3; index++) {
+    report.actions[index] = sourceTreeActionSample('expand', { feedbackMs: 100, dataMs: 500, longestTaskMs: 50, longTasks: 1 }, [{ limit: '50' }], 457);
+  }
+  assert.deepEqual(sourceTreeBudgetFailures(report), [], 'exactly at the limits passes');
+  for (let index = 0; index < 3; index++) {
+    report.actions[index] = sourceTreeActionSample('expand', { feedbackMs: 100.4, dataMs: 500.4, longestTaskMs: 50.4, longTasks: 1 }, [{ limit: '50' }], 457);
+  }
+  const failures = sourceTreeBudgetFailures(report).join('\n');
+  assert.match(failures, /feedback p95 100\.4 ms exceeds 100 ms/);
+  assert.match(failures, /data p95 500\.4 ms exceeds 500 ms/);
+  assert.match(failures, /append task p95 50\.4 ms exceeds 50 ms/);
 });
 
 test('the layout chain is a consistent revision-bound directory chain', () => {

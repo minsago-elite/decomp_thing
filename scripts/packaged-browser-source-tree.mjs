@@ -94,6 +94,13 @@ export function percentile(values, fraction) {
   return sorted[Math.min(sorted.length - 1, Math.ceil(fraction * sorted.length) - 1)];
 }
 
+/** Retain fractional timings in each action sample so the budget verdict uses the measured values. */
+export function sourceTreeActionSample(label, result, added, mounted) {
+  return { label, feedbackMs: result.feedbackMs, dataMs: result.dataMs, longestTaskMs: result.longestTaskMs,
+    longTasks: result.longTasks, directoryReads: added.length, limit: added[0]?.limit ?? null, cursor: added[0]?.cursor ?? null,
+    requestId: added[0]?.requestId ?? null, mountedRows: mounted };
+}
+
 /** Budget verdicts over the recorded samples; returns failure strings rather than throwing so evidence is kept. */
 export function sourceTreeBudgetFailures({ actions, maximumMountedRows, peakHeapBytes, peakRowsHeapBytes, retainedGrowthBytes }, budgets = SOURCE_TREE_BUDGETS) {
   const failures = [];
@@ -226,9 +233,7 @@ export async function qualifySourceTree({ fixture, makeTarget, cdp, evaluate, re
     const mounted = await evaluate(tab, rows);
     maximumMountedRows = Math.max(maximumMountedRows, mounted);
     assert.ok(mounted <= SOURCE_TREE_BUDGETS.mountedRows, `${label}: ${mounted} mounted rows exceed the D0 budget`);
-    actions.push({ label, feedbackMs: Math.round(result.feedbackMs), dataMs: Math.round(result.dataMs), longestTaskMs: Math.round(result.longestTaskMs),
-      longTasks: result.longTasks, directoryReads: added.length, limit: added[0]?.limit ?? null, cursor: added[0]?.cursor ?? null,
-      requestId: added[0]?.requestId ?? null, mountedRows: mounted });
+    actions.push(sourceTreeActionSample(label, result, added, mounted));
   };
   const expand = (name, expectedRows) => measure(`expand ${name}`, `() => ${toggleSelector(name)}`,
     `() => ${toggleSelector(name)}?.getAttribute('aria-expanded') === 'true'`,
@@ -269,8 +274,8 @@ export async function qualifySourceTree({ fixture, makeTarget, cdp, evaluate, re
   for (const action of actions) {
     action.responseBytes = lengths.get(action.requestId) ?? null;
     const server = serverTimes.get(action.requestId);
-    action.serverMs = server === undefined ? null : Math.round(server);
-    action.pageMs = server === undefined ? null : Math.max(0, action.dataMs - Math.round(server));
+    action.serverMs = server === undefined ? null : server;
+    action.pageMs = server === undefined ? null : Math.max(0, action.dataMs - server);
     delete action.requestId;
   }
   const unaccounted = actions.filter((action) => !(action.responseBytes > 0)).map((action) => action.label);
