@@ -76,10 +76,11 @@ it.each([
   expect(row?.querySelector(`[data-correlation="${dimension}"]`)?.getAttribute('data-cause')).toBe(cause);
 });
 
-it('explains missing completion revisions as a mismatch after polling earlier revision references', async () => {
+it.each(['baseline and parent', 'baseline only'] as const)('both rows report missing completion revisions after polling %s', async (requested) => {
   const conflict = fixture<typeof page>('events-observation-revision-mismatch');
   const completion = conflict.data.items.pop()!;
   const earlier = conflict.data.items.at(-1)!;
+  if (requested === 'baseline only') delete earlier.payload.fields.provisionalParentRevisionIdSha256;
   conflict.data.nextCursor = earlier.cursor!;
   omitCompletionRevisions(completion);
   completion.sequence = String(BigInt(earlier.sequence) + 1n);
@@ -91,7 +92,7 @@ it('explains missing completion revisions as a mismatch after polling earlier re
   expect(revision(earlier.sequence)).toBe('Repair revisions: Recorded; not yet confirmed because the completion row for this turn is not loaded.');
   await act(() => live.send(completion));
   await advance(0);
-  expect(revision(earlier.sequence)).toBe('Repair revisions: Mismatch: this turn recorded conflicting revision references. The completion row records a different canonical baseline and provisional parent.');
+  expect(revision(earlier.sequence)).toBe('Repair revisions: Mismatch: this turn recorded conflicting revision references. The completion row records no revisions.');
   expect(revision(completion.sequence)).toBe('Repair revisions: Mismatch: the completion row records no revisions, although this turn\'s earlier rows named them.');
 });
 

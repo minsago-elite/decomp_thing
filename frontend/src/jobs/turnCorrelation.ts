@@ -48,7 +48,7 @@ export type RevisionCorrelation =
    * single row differs on both, so no one request is said to differ on both.
    */
   | { state: 'completion-differs'; part: RevisionPart | 'split' | 'missing' | null; rowsAgree: boolean }
-  | { state: 'row-differs'; part: RevisionPart }
+  | { state: 'row-differs'; part: RevisionPart; completionRecorded: boolean }
   | { state: 'turn-flagged'; recorded: boolean }
   | { state: 'duplicate-completion' }
   /** The completion could not read its revisions, so agreement is not established either way. */
@@ -210,7 +210,7 @@ function rowRevision(own: Revisions | undefined, turn: Turn | undefined, separat
   if (!completion) return own ? { state: 'awaiting-completion' } : { state: 'not-recorded', separateRevision: separate };
   if (completion.revisionUnverified) return own ? { state: 'completion-unverified' } : { state: 'not-recorded', separateRevision: separate };
   const part = own ? differingPart(own, completion.revisions) : null;
-  if (own && part) return { state: 'row-differs', part };
+  if (own && part) return { state: 'row-differs', part, completionRecorded: completion.revisions !== undefined };
   if (completion.revisionFlagged) return { state: 'turn-flagged', recorded: own !== undefined };
   if (!own) return completion.revisions ? { state: 'known-at-completion' } : { state: 'not-recorded', separateRevision: separate };
   return { state: 'confirmed' };

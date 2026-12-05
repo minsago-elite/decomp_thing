@@ -59,6 +59,7 @@ export const activityCorrelationCopy = {
       completionDiffersAgreeing: 'Mismatch: this turn is flagged as mismatched, although its loaded rows name the same revisions as the completion row.',
       notRecordedPlain: 'Not recorded.',
       rowDiffers: 'Mismatch: this turn recorded conflicting revision references. The completion row records a different {part}.',
+      completionMissing: 'Mismatch: this turn recorded conflicting revision references. The completion row records no revisions.',
       turnFlagged: 'Match the completion row, but this turn is flagged as mismatched.',
       turnFlaggedUnrecorded: 'Not recorded on this row; this turn is flagged as mismatched.',
       duplicateCompletion: 'Mismatch: this turn has more than one completion row, and they disagree about its revision correlation.',
