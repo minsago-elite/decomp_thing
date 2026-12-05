@@ -48,7 +48,7 @@ export const archiveCopy = {
     ARCHIVE_UNAVAILABLE: 'The archive could not be read within its limits.',
     SERVER_STOPPING: 'The server stopped before verification finished.',
   },
-  boundary: 'Verification checks that the ZIP extracts safely, that its payload equals this revision’s source tree with no repository metadata, and that the recorded build contract matches the retained executable. It does not compile or run anything and does not establish behavioral fidelity. Sources shows the latest verification the server retains for the current archive SHA-256 and revision metadata.',
+  boundary: 'Verification checks that the ZIP extracts safely, that its payload equals this revision’s source tree with no repository metadata, and that the recorded build contract matches the retained executable. It does not compile or run anything and does not establish behavioral fidelity. Sources shows the latest verification the server retains for the current archive SHA-256 and revision metadata. Verification records are kept in memory. After a server restart, verify the archive again to see a result.',
   verify: 'Verify archive integrity',
   submitting: 'Verification operation: requesting…',
   pollingStopped: 'Automatic verification updates stopped after {count} checks. Refresh source archive status to see the latest result.',
