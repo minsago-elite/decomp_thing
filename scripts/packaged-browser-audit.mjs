@@ -1128,7 +1128,7 @@ export async function qualifyAudit({ origin, repo, manifest, evidenceDirectory, 
       const pathname = url.pathname.slice('/nested/api/v1'.length);
       const headers = Object.fromEntries(Object.entries(event.request.headers).map(([name, value]) => [name.toLowerCase(), value]));
       const query = url.search.slice(1);
-      const response = fixtures.respond(event.request.method, pathname, headers.accept ?? '', pathname === '/jobs' ? query : null);
+      const response = fixtures.respond(event.request.method, pathname, headers.accept ?? '', query);
       if (response.status === 404) unmapped.push(`${event.request.method} ${pathname}`);
       const evidence = { method: event.request.method, path: pathname, status: response.status };
       if (pathname === '/jobs') Object.assign(evidence, { query,

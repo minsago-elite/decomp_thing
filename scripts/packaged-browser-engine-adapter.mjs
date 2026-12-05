@@ -66,7 +66,7 @@ export async function serveEngineAuditFixtures(packagedOrigin, fixtures, fulfill
     const pathname = url.pathname;
     if (pathname === '/nested/api/v1' || pathname.startsWith('/nested/api/v1/')) {
       const path = pathname.slice('/nested/api/v1'.length);
-      const response = fixtures.respond(incoming.method, path, incoming.headers.accept ?? '');
+      const response = fixtures.respond(incoming.method, path, incoming.headers.accept ?? '', url.search.slice(1));
       if (response.status === 404) unmapped.push(`${incoming.method} ${path}`);
       fulfilled.push({ method: incoming.method, path, status: response.status,
         ...(incoming.method === 'POST' ? { idempotencyKey: incoming.headers['idempotency-key'] ?? null,
