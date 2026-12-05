@@ -51,7 +51,7 @@
         "configurationSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         "deprecated": false
       },
-      "profileId": null
+      "profileId": "generated-c-make-v1"
     }
   }
 }

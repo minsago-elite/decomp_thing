@@ -6,7 +6,7 @@ type Reason = NonNullable<Run['terminalReason']>;
 export const stopOutcomeCopy = {
   COMPLETED: { label: 'Completed', detail: 'The workflow reported completion. Completion alone does not establish acceptance.' },
   NO_CHANGES: { label: 'Completed without changes', detail: 'The workflow finished and reported no changes.' },
-  REFUSED: { label: 'Refused', detail: 'The agent or the scheduler refused the work; no workflow outcome was produced.' },
+  REFUSED: { label: 'Refused', detail: 'The agent, the scheduler or the server refused the work; no workflow outcome was produced.' },
   CANCELLED: { label: 'Cancelled by request', detail: 'A recorded cancellation request stopped this attempt.' },
   LIMIT_EXHAUSTED: { label: 'Budget exhausted', detail: 'A configured budget such as tool calls, output bytes or tokens was used up.' },
   TIMED_OUT: { label: 'Timed out', detail: 'The wall-clock or idle deadline was reached.' },

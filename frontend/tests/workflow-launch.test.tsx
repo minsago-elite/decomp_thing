@@ -61,8 +61,8 @@ it('describes every server option and allows an explicit choice only among suppo
   const agent = screen.getByLabelText('Reconstruction: configured agent');
   const facts = document.getElementById(agent.getAttribute('aria-describedby')!)!;
   expect(facts.textContent).toContain('HARNESS_NOT_CONFIGURED');
-  expect(facts.textContent).toContain('Contacts the configured agent (agent contract 1)');
-  expect(facts.textContent).toContain('a configured agent harness');
+  expect(facts.textContent).toContain('Contacts an agent (acp harness, agent contract 1)');
+  expect(facts.textContent).toContain('Requires: bundled Ghidra, its agent harness, the C build toolchain');
   // The unavailable harness names its actionable requirement and where an operator acts on it.
   expect(facts.textContent).toContain('Requirement: an operator must configure an agent harness for this server');
   expect(within(facts).getByRole('link', { name: 'Open the runtime status page' }).getAttribute('href')).toBe('/nested/runtime');
@@ -351,6 +351,12 @@ it('shows each reported harness with its identity and status and never substitut
   expect(current.textContent).toContain('nothing else is used in its place');
   const legacy = facts('Reconstruction: legacy compatibility agent');
   expect(legacy.textContent).toContain('Status: deprecated.');
+  // Each option names its own harness; none claims the "configured agent" label that belongs to the acp option.
+  expect(legacy.textContent).toContain('Contacts an agent (legacy-openai harness, agent contract 1)');
+  expect(legacy.textContent).toContain('Prefer the acp harness when it is available.');
+  for (const label of ['Reconstruction: legacy compatibility agent', 'Repair: built-in agent']) {
+    expect(facts(label).textContent).not.toMatch(/configured agent harness|Contacts the configured agent|Prefer the configured agent/);
+  }
   expect(legacy.textContent).toContain('implementation legacy-openai-compatible');
   // The built-in harness is visible, unsupported and points at the work that must land first.
   const builtin = screen.getByLabelText<HTMLInputElement>('Repair: built-in agent');
@@ -358,6 +364,8 @@ it('shows each reported harness with its identity and status and never substitut
   const builtinFacts = facts('Repair: built-in agent');
   expect(builtinFacts.textContent).toContain('BUILTIN_HARNESS_NOT_INTEGRATED');
   expect(builtinFacts.textContent).toContain('This server runs no workflow with this harness.');
+  expect(builtinFacts.textContent).toContain('Contacts an agent (builtin harness, agent contract 1)');
+  expect(builtinFacts.textContent).not.toContain('Status: current.');
   expect(within(builtinFacts).getByRole('link', { name: 'Built-in harness prerequisites' }).getAttribute('href')).toMatch(/\/issues\/79$/);
   expect(within(builtinFacts).getByRole('link', { name: 'Built-in Repair work' }).getAttribute('href')).toMatch(/\/issues\/77$/);
   expect(screen.getAllByRole('radio').every(option => !(option as HTMLInputElement).checked)).toBe(true);

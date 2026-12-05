@@ -148,7 +148,8 @@ function HarnessFactList({ harness }: { harness: HarnessFacts }) {
     {harness.protocolVersion !== null && <p>{textMessage(copy.harnessProtocol, { version: harness.protocolVersion })}</p>}
     <p>{harness.operations.length === 0 ? copy.harnessNoOperations
       : textMessage(copy.harnessOperations, { operations: harness.operations.map(workflow => workflowLabels[workflow]).join(', ') })}</p>
-    <p>{harness.deprecated ? copy.harnessDeprecated : copy.harnessCurrent}</p>
+    {/* A harness that runs no workflow here has no status to report beyond its unsupported state. */}
+    {harness.deprecated ? <p>{copy.harnessDeprecated}</p> : harness.operations.length > 0 && <p>{copy.harnessCurrent}</p>}
     <p>{copy.harnessNeverSubstituted}</p>
   </>;
 }
@@ -175,9 +176,10 @@ function OptionFacts({ option }: { option: LaunchOption }) {
   const { launch } = option;
   return <>
     <p>{launch.executesBinary ? copy.executesBinary : copy.doesNotExecuteBinary}</p>
-    <p>{launch.contactsAgent
-      ? textMessage(copy.contactsAgent, { version: option.agentContractVersion ?? '?' })
-      : copy.doesNotContactAgent}</p>
+    {/* Keyed on this option's own harness: the "configured agent" label belongs to the acp option only. */}
+    <p>{!launch.contactsAgent ? copy.doesNotContactAgent
+      : launch.harness ? message(copy.contactsAgent, { harness: <code>{launch.harness.kind}</code>, version: option.agentContractVersion ?? '?' })
+        : textMessage(copy.contactsAgentHarnessNotReported, { version: option.agentContractVersion ?? '?' })}</p>
     {launch.requiredTools.length > 0 && <p>{textMessage(copy.requiredTools, { tools: launch.requiredTools.map(tool => toolLabels[tool]).join(', ') })}</p>}
     {launch.harness ? <HarnessFactList harness={launch.harness} />
       : launch.contactsAgent && <p>{copy.harnessFactsNotReported}</p>}
