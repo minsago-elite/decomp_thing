@@ -13,6 +13,10 @@ import decompengine.oracle.fulltree.StableControlFile
 import decompengine.oracle.fulltree.FullTreeDiskScratchEvidence
 import decompengine.oracle.fulltree.KotlinContainedCommandRequest
 import decompengine.oracle.fulltree.KotlinSystemdCgroupCommandResources
+import decompengine.oracle.structural.CanonicalProgramModelStreaming
+import decompengine.oracle.structural.StructuralBoundaryReplayWorkerV1
+import decompengine.oracle.structural.StructuralProductionReplayContract
+import decompengine.oracle.structural.StructuralSelectedFunctionAssessmentV1
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
@@ -23,6 +27,7 @@ import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
+import java.util.Locale
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -1103,10 +1108,10 @@ class GccProductionFullExportQualificationTest {
 
             val resultBytes = readStable(output.resolve("result.json"), MAXIMUM_RESULT_BYTES)
             val result = OracleJson.parseCanonical(resultBytes).jsonObject
-            assertEquals(if (engine == "driver") RESULT_KEYS + setOf("boundaryScore", "functionAccuracy") else RESULT_KEYS, result.keys)
-            assertEquals(if (engine == "driver") "gcc-bundled-cli-full-export-result-v3" else "gcc-bundled-cli-full-export-result-v2",
+            assertEquals(if (engine == "driver") RESULT_KEYS + setOf("boundaryScore", "functionAccuracy", "selectedFunctionAssessment") else RESULT_KEYS, result.keys)
+            assertEquals(if (engine == "driver") "gcc-bundled-cli-full-export-result-v4" else "gcc-bundled-cli-full-export-result-v2",
                 result.requiredText("provider"))
-            assertEquals(if (engine == "driver") 3L else 2L, result.getValue("schemaVersion").jsonPrimitive.long)
+            assertEquals(if (engine == "driver") 4L else 2L, result.getValue("schemaVersion").jsonPrimitive.long)
             assertFalse(result.getValue("complete").jsonPrimitive.boolean)
             assertFalse(result.getValue("scored").jsonPrimitive.boolean)
             assertFalse(result.getValue("releaseEligible").jsonPrimitive.boolean)
@@ -1317,11 +1322,79 @@ class GccProductionFullExportQualificationTest {
                     OracleJson.parse(observationBytes, TREE_MANIFEST_LIMITS).jsonObject)
                 assertEquals(independentlyDerived, measurements)
                 publish(captured.resolve(GccDriverProductionFunctionAccuracyV1.SCORE_NAME), accuracyBytes)
+                val selectedPointer = result.getValue("selectedFunctionAssessment").jsonObject
+                assertEquals(setOf("path", "sha256", "bytes", "scope"), selectedPointer.keys)
+                assertEquals(StructuralSelectedFunctionAssessmentV1.SCOPE, selectedPointer.requiredText("scope"))
+                val selectedPath = Path.of(selectedPointer.requiredText("path"))
+                assertEquals(output.resolve(GccBundledFullExportCliResultV2.SELECTED_FUNCTION_ASSESSMENT_NAME), selectedPath)
+                val selectedBytes = readStable(selectedPath, StructuralSelectedFunctionAssessmentV1.MAXIMUM_BYTES)
+                assertEquals(selectedPointer.requiredText("sha256"), OracleArtifacts.sha256(selectedBytes))
+                assertEquals(selectedPointer.getValue("bytes").jsonPrimitive.long, selectedBytes.size.toLong())
+                // Recreate the passive overlay from the actual retained model and admitted report.
+                // This checks byte identity without manufacturing a production capability in a fixture.
+                assertContentEquals(StructuralSelectedFunctionAssessmentV1.derive(capturedModel, scoreBytes), selectedBytes)
+                val selected = OracleJson.parseCanonical(selectedBytes,
+                    StructuralProductionReplayContract.FUNCTION_ACCURACY_LIMITS).jsonObject
+                assertEquals(setOf("provider", "schemaVersion", "scope", "authority", "recoveryAssessmentState",
+                    "complete", "releaseEligible", "calibration", "unavailableDomains", "bindings", "entities",
+                    "oracleOnlyFunctions", "excludedOracleFunctions", "sourceObservation", "measurements", "ratios", "population"),
+                    selected.keys)
+                assertEquals("structural-selected-function-assessment-v1", selected.requiredText("provider"))
+                assertEquals(1L, selected.getValue("schemaVersion").jsonPrimitive.long)
+                assertEquals(StructuralSelectedFunctionAssessmentV1.SCOPE, selected.requiredText("scope"))
+                assertEquals("passive-derived-overlay", selected.requiredText("authority"))
+                assertEquals("unassessed", selected.requiredText("recoveryAssessmentState"))
+                assertFalse(selected.getValue("complete").jsonPrimitive.boolean)
+                assertFalse(selected.getValue("releaseEligible").jsonPrimitive.boolean)
+                assertEquals(JsonObject(mapOf("state" to JsonPrimitive("uncalibrated"), "probability" to JsonNull)),
+                    selected.getValue("calibration"))
+                assertEquals(listOf("interfaces", "calls", "globals", "types", "calibration"),
+                    selected.getValue("unavailableDomains").jsonArray.map { it.jsonPrimitive.content })
+                assertEquals(score.getValue("boundaryObservation"), selected.getValue("sourceObservation"))
+                assertEquals(measurements, selected.getValue("measurements"))
+                val selectedBindings = selected.getValue("bindings").jsonObject
+                val sharedBindingFields = setOf("profileId", "inputSha256", "programModelSha256", "programModelBytes",
+                    "fullExportBindingSha256", "functionOracleSha256", "boundaryObservationSha256", "replayRequestSha256",
+                    "replayAttachmentSha256", "replayExecutionSha256", "replayCaptureSha256", "replayMetadataSha256")
+                assertEquals(sharedBindingFields + setOf("modelSchemaVersion", "selectedBoundaryScoreSha256"), selectedBindings.keys)
+                for (field in sharedBindingFields) assertEquals(score.getValue(field), selectedBindings.getValue(field), field)
+                assertEquals(OracleArtifacts.sha256(scoreBytes), selectedBindings.requiredText("selectedBoundaryScoreSha256"))
+                val model = CanonicalProgramModelStreaming.readCanonical(capturedModel,
+                    StructuralBoundaryReplayWorkerV1.MODEL_LIMITS).model
+                assertEquals(model.schemaVersion.toLong(), selectedBindings.getValue("modelSchemaVersion").jsonPrimitive.long)
+                val expectedEntities = buildMap {
+                    model.functions.forEach { put("function" to it.id, it.status.name.lowercase(Locale.ROOT)) }
+                    model.globals.forEach { put("global" to it.id, it.status.name.lowercase(Locale.ROOT)) }
+                    model.types.forEach { put("type" to it.id, it.status.name.lowercase(Locale.ROOT)) }
+                }
+                val selectedEntities = selected.getValue("entities").jsonArray.map { it.jsonObject }
+                assertEquals(expectedEntities.size, selectedEntities.size)
+                assertEquals(expectedEntities, selectedEntities.associate {
+                    (it.requiredText("kind") to it.requiredText("id")) to it.requiredText("extractionStatus")
+                })
+                for (entity in selectedEntities) {
+                    assertEquals(setOf("kind", "id", "extractionStatus", "recoveryAssessment", "functionStart", "survivingSymbolRows"), entity.keys)
+                    assertEquals("unassessed", entity.requiredText("recoveryAssessment"))
+                    if (entity.requiredText("kind") == "function") {
+                        assertEquals(setOf("outcome", "sourcePartition", "sourceIndex"), entity.getValue("functionStart").jsonObject.keys)
+                    } else {
+                        assertEquals(JsonNull, entity.getValue("functionStart"))
+                        assertTrue(entity.getValue("survivingSymbolRows").jsonArray.isEmpty())
+                    }
+                }
+                assertEquals(JsonObject(mapOf(
+                    "unit" to JsonPrimitive("model-entities"), "modelEntityCount" to JsonPrimitive(expectedEntities.size),
+                    "functionCount" to JsonPrimitive(model.functions.size), "globalCount" to JsonPrimitive(model.globals.size),
+                    "typeCount" to JsonPrimitive(model.types.size), "unassessedEntityCount" to JsonPrimitive(expectedEntities.size),
+                    "functionsWithScopedFindings" to JsonPrimitive(model.functions.size),
+                )), selected.getValue("population"))
+                publish(captured.resolve(GccBundledFullExportCliResultV2.SELECTED_FUNCTION_ASSESSMENT_NAME), selectedBytes)
                 mapOf(
                     "boundaryObservationSha256" to JsonPrimitive(OracleArtifacts.sha256(observationBytes)),
                     "boundaryBindingSha256" to JsonPrimitive(OracleArtifacts.sha256(boundaryBytes)),
                     "productionBoundaryScoreSha256" to JsonPrimitive(OracleArtifacts.sha256(scoreBytes)),
                     "productionFunctionAccuracySha256" to JsonPrimitive(OracleArtifacts.sha256(accuracyBytes)),
+                    "selectedFunctionAssessmentSha256" to JsonPrimitive(OracleArtifacts.sha256(selectedBytes)),
                 )
             } else emptyMap()
             val throughputFields = if (engine == "cc1") {
@@ -1371,7 +1444,7 @@ class GccProductionFullExportQualificationTest {
                 "benchmarkAccepted" to JsonPrimitive(false),
                 "releaseEligible" to JsonPrimitive(false),
                 "limitation" to JsonPrimitive(if (engine == "driver")
-                    "live contained driver export with admitted selected function-boundary and surviving-symbol scores; full structural scoring and release eligibility remain open"
+                    "live contained driver export with admitted selected function findings and a complete unassessed model census; interfaces, calls, globals, types, calibration, full recovery, and release eligibility remain unavailable"
                     else "live contained export only; independent identity replay and production scoring remain open"),
             ) + boundaryFields + throughputFields)
             publish(evidenceRoot.resolve("qualification.json"), OracleJson.canonicalBytes(summary))
@@ -1382,7 +1455,8 @@ class GccProductionFullExportQualificationTest {
     }
 
     private fun qualifyNativeStructuralReplay(result: JsonObject, output: Path, captured: Path,
-        profile: GccDriverStructuralInputsV1, intent: JsonObject, nativeBindings: NativeCallBindingsV1) {
+        profile: GccDriverStructuralInputsV1, intent: JsonObject, nativeBindings: NativeCallBindingsV1,
+        nativeManifestBytes: ByteArray, nativeBindingBytes: ByteArray) {
         fun retain(name: String, maximum: Int = MAXIMUM_RECEIPT_BYTES): ByteArray =
             readStable(output.resolve(name), maximum).also { publish(captured.resolve(name), it) }
         assertEquals("unavailable-pending-scoped-production-contract-admission", result.requiredText("callAuthority"))
@@ -1416,38 +1490,30 @@ class GccProductionFullExportQualificationTest {
         assertEquals(binding.requiredText("nativeClaimFreezeSha256"), OracleArtifacts.sha256(freezeBytes))
         assertEquals(binding.requiredText("nativeClaimsSha256"), OracleArtifacts.sha256(claimsBytes))
         assertEquals(binding.requiredText("nativePopulationSha256"), OracleArtifacts.sha256(populationBytes))
-        val freeze = OracleJson.parseCanonical(freezeBytes).jsonObject
-        assertEquals("after-native-absence-before-boundary-oracle", freeze.requiredText("phase"))
-        assertEquals(binding.requiredText("nativeClaimsSha256"), freeze.requiredText("claimsSha256"))
+        val retainedObservations = readStable(captured.resolve("native-calls.json"), 64 * 1024 * 1024)
+        val retainedModel = readStable(captured.resolve("program_model.json"), Math.toIntExact(MAXIMUM_MODEL_BYTES))
         val frozen = decompengine.oracle.structural.NativeRecoveredCallPopulationV1.freeze(
-            readStable(Path.of(result.requiredText("nativeManifest")), MAXIMUM_RECEIPT_BYTES),
-            readStable(captured.resolve("native-calls.json"), 64 * 1024 * 1024),
-            readStable(captured.resolve("program_model.json"), Math.toIntExact(MAXIMUM_MODEL_BYTES)), nativeBindings)
+            nativeManifestBytes, retainedObservations, retainedModel, nativeBindings)
         assertContentEquals(frozen.canonicalEvidenceBytes, claimsBytes)
-        assertEquals(frozen.rawRecordCount, freeze.getValue("rawRecordCount").jsonPrimitive.long)
-        assertEquals(frozen.rawSiteCount.toLong(), freeze.getValue("rawSiteCount").jsonPrimitive.long)
+        verifyRetainedNativeClaimFreezeReceipt(freezeBytes, nativeBindingBytes, nativeManifestBytes,
+            retainedObservations, retainedModel, frozen)
         val projection = decompengine.oracle.structural.StructuralSelectedBoundaryProjectionV1.fromReport(scoreBytes)
         assertContentEquals(frozen.project(projection), populationBytes)
         val population = OracleJson.parseCanonical(populationBytes, TREE_MANIFEST_LIMITS).jsonObject
         for (field in listOf("productionVerified", "scored", "complete", "releaseEligible", "negativeCoverageAvailable")) {
             assertFalse(population.getValue(field).jsonPrimitive.boolean)
         }
-        for (prefix in listOf("structural-replay", "independent-machine-call")) {
-            val start = OracleJson.parseCanonical(readStable(output.resolve("$prefix-start-authorized.json"), MAXIMUM_RECEIPT_BYTES)).jsonObject
-            assertEquals(OracleArtifacts.sha256(freezeBytes), start.requiredText("nativeClaimFreezeSha256"))
-        }
+        val starts = retainQualifiedNativeReplayStarts(freezeBytes) { name -> retain(name) }
         val observation = retain(GccDriverStructuralBoundaryEvidenceV1.OBSERVATION_NAME, 64 * 1024 * 1024)
         val boundary = retain(GccDriverStructuralBoundaryEvidenceV1.BINDING_NAME)
         assertEquals(binding.requiredText("boundaryObservationSha256"), OracleArtifacts.sha256(observation))
-        GccDriverStructuralBoundaryEvidenceV1.verifyRetained(profile, modelBinding,
-            readStable(captured.resolve("program_model.json"), Math.toIntExact(MAXIMUM_MODEL_BYTES)), observation, boundary)
+        GccDriverStructuralBoundaryEvidenceV1.verifyRetained(profile, modelBinding, retainedModel, observation, boundary)
         val boundaryFiles = mapOf("structural-replay-request.json" to "replayRequestSha256",
             "structural-replay-attachment.json" to "replayAttachmentSha256",
             "structural-replay-execution.json" to "replayExecutionSha256",
             "structural-replay-output.json" to "replayMetadataSha256",
             "structural-replay-capture.json" to "replayCaptureSha256")
         for ((file, digest) in boundaryFiles) assertEquals(score.requiredText(digest), OracleArtifacts.sha256(retain(file)))
-        retain("structural-replay-start-authorized.json")
         val producerFiles = mapOf("independent-machine-call-request.json" to "producerRequestSha256",
             "independent-machine-call-attachment.json" to "producerAttachmentSha256",
             "independent-machine-call-execution.json" to "producerExecutionSha256",
@@ -1455,7 +1521,8 @@ class GccProductionFullExportQualificationTest {
         val producer = producerFiles.mapValues { (file, digest) -> retain(file).also {
             assertEquals(binding.requiredText(digest), OracleArtifacts.sha256(it))
         } }
-        val start = OracleJson.parseCanonical(retain("independent-machine-call-start-authorized.json")).jsonObject
+        val start = starts.getValue("independent-machine-call")
+        assertEquals(binding.requiredText("nativeClaimsSha256"), start.requiredText("nativeClaimsSha256"))
         assertEquals(binding.requiredText("nativeBindingSha256"), start.requiredText("nativeBindingSha256"))
         assertEquals(binding.requiredText("selectedBoundaryScoreSha256"), start.requiredText("selectedBoundaryScoreSha256"))
         val request = decompengine.oracle.machinecalls.IndependentMachineCallRequestV2.parse(
@@ -1848,11 +1915,12 @@ class GccProductionFullExportQualificationTest {
             assertTrue(populationBytes.contentEquals(OracleJson.canonicalBytes(replayPopulation())),
                 "independent complete native stream replays differ")
             publish(captured.resolve("native-population-replay.json"), populationBytes)
-            if (engine == "driver") qualifyNativeStructuralReplay(result, output, captured, selectedProfile, retainedIntent, checkNotNull(selectedNativeBindings))
-            val diagnosticStdout = captureCommandStdout(executionBytes, scratch, captured)
-            publish(captured.resolve("result.json"), resultBytes)
             publish(captured.resolve("native-call-observation-binding.json"), bindingBytes)
             publish(captured.resolve("native-calls-manifest.json"), nativeManifestBytes)
+            if (engine == "driver") qualifyNativeStructuralReplay(result, output, captured, selectedProfile,
+                retainedIntent, checkNotNull(selectedNativeBindings), nativeManifestBytes, bindingBytes)
+            val diagnosticStdout = captureCommandStdout(executionBytes, scratch, captured)
+            publish(captured.resolve("result.json"), resultBytes)
             publish(captured.resolve(GccBundledFullExportCliResultV2.TREE_MANIFEST_NAME), manifestBytes)
             publish(captured.resolve("intent.json"), intentBytes)
             publish(captured.resolve("execution.json"), executionBytes)
@@ -2242,5 +2310,48 @@ class GccProductionFullExportQualificationTest {
             maximumStringBytes = 4 * 1024 * 1024,
             maximumTotalStringBytes = 32 * 1024 * 1024,
         )
+    }
+}
+
+/** Independent qualifier reconstruction: none of the expected commitments are sourced from a freeze receipt. */
+internal fun verifyRetainedNativeClaimFreezeReceipt(
+    receipt: ByteArray,
+    nativeBindingBytes: ByteArray,
+    nativeManifestBytes: ByteArray,
+    observations: ByteArray,
+    model: ByteArray,
+    frozen: decompengine.oracle.structural.FrozenNativeRecoveredCallPopulationV1,
+) {
+    val expected = OracleJson.canonicalBytes(JsonObject(mapOf(
+        "provider" to JsonPrimitive("gcc-native-recovered-claim-freeze-v1"),
+        "schemaVersion" to JsonPrimitive(1),
+        "phase" to JsonPrimitive("after-native-absence-before-boundary-oracle"),
+        "nativeBindingSha256" to JsonPrimitive(OracleArtifacts.sha256(nativeBindingBytes)),
+        "inputSha256" to JsonPrimitive(frozen.inputSha256),
+        "programModelSha256" to JsonPrimitive(OracleArtifacts.sha256(model)),
+        "programModelBytes" to JsonPrimitive(model.size.toLong()),
+        "nativeObservationsSha256" to JsonPrimitive(OracleArtifacts.sha256(observations)),
+        "nativeObservationsBytes" to JsonPrimitive(observations.size.toLong()),
+        "nativeManifestSha256" to JsonPrimitive(OracleArtifacts.sha256(nativeManifestBytes)),
+        "rawRecordCount" to JsonPrimitive(frozen.rawRecordCount),
+        "rawSiteCount" to JsonPrimitive(frozen.rawSiteCount),
+        "claimsSha256" to JsonPrimitive(OracleArtifacts.sha256(frozen.canonicalEvidenceBytes)),
+        "callAuthority" to JsonPrimitive("unavailable-pending-population-and-external-composition"),
+        "negativeCompleteness" to JsonPrimitive(false),
+        "scored" to JsonPrimitive(false),
+        "complete" to JsonPrimitive(false),
+        "releaseEligible" to JsonPrimitive(false),
+    )))
+    assertContentEquals(expected, receipt,
+        "native claim freeze receipt must equal the independently reconstructed retained-artifact commitments")
+}
+
+/** The supplied reader archives each exact byte stream once, before any assertion. */
+internal fun retainQualifiedNativeReplayStarts(
+    freezeBytes: ByteArray,
+    retain: (String) -> ByteArray,
+): Map<String, JsonObject> = listOf("structural-replay", "independent-machine-call").associateWith { prefix ->
+    OracleJson.parseCanonical(retain("$prefix-start-authorized.json")).jsonObject.also { start ->
+        assertEquals(JsonPrimitive(OracleArtifacts.sha256(freezeBytes)), start["nativeClaimFreezeSha256"])
     }
 }

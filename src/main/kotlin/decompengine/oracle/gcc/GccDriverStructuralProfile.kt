@@ -106,9 +106,10 @@ internal class GccDriverStructuralInputsV1 private constructor(
         bindCapturedModel(operation.snapshot, operation.intentBytes, receiptLineage.canonicalBytes)
     }
 
-    /** The native operation owns this same full model; no separate export can supply its mapping. */
-    internal fun bindNativeModel(operation: GccBundledNativeCallOperation): GccDriverStructuralFullExportBindingV2 =
+    /** Native structural authentication requires an owned freeze of this exact paired model. */
+    internal fun bindNativeModel(frozen: GccBundledNativeClaimFreezeOperation): GccDriverStructuralFullExportBindingV2 =
         translateProfileFailure {
+            val operation = frozen.native
             require(engineId == "driver" && operation.snapshot.target.engineId == engineId) {
                 "selected native structural replay requires the pinned driver operation"
             }

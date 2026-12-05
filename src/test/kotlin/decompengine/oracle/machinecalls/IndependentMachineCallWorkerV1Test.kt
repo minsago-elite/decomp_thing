@@ -5,6 +5,9 @@ import decompengine.oracle.core.OracleArtifacts
 import decompengine.oracle.core.OracleJson
 import decompengine.oracle.gcc.GccKotlinBootClasspathReference
 import decompengine.oracle.fulltree.FullTreeFunctionObservationRuntimeArtifactRole
+import decompengine.oracle.gcc.gccIndependentMachineCallJvmArguments
+import decompengine.oracle.fulltree.OracleNativeLibraries
+import decompengine.testing.ChildJvm
 import java.io.File
 import java.util.concurrent.TimeUnit
 import java.net.URLClassLoader
@@ -103,16 +106,28 @@ class IndependentMachineCallWorkerV1Test {
     @Test fun `request and input commitment mutations fail before runtime loading or output`() = fixture { root ->
         val rich = Files.write(root.resolve("rich.elf"), byteArrayOf(1, 2, 3))
         val oracle = Files.write(root.resolve("oracle.json"), byteArrayOf(123, 125))
-        val base = request(root).copy(
+        val base = liveRequest(root).copy(
             richFile = MachineCallFileV1(rich, 3, OracleArtifacts.sha256(Files.readAllBytes(rich))),
             canonicalOracle = MachineCallFileV1(oracle, 2, OracleArtifacts.sha256(Files.readAllBytes(oracle))),
         )
         val requestPath = Files.write(root.resolve("request.json"), base.canonicalBytes)
-        assertFailsWith<IllegalArgumentException> { IndependentMachineCallWorkerV1.run(requestPath, "0".repeat(64)) }
+        val requestSha = OracleArtifacts.sha256(base.canonicalBytes)
+        assertContentEquals(base.canonicalBytes, IndependentMachineCallRequestV2.parse(base.canonicalBytes).canonicalBytes)
+        assertEquals("machine-call request SHA-256 differs", assertFailsWith<IllegalArgumentException> {
+            IndependentMachineCallWorkerV1.run(requestPath, "0".repeat(64))
+        }.message)
         Files.write(rich, byteArrayOf(1, 2, 4))
-        assertFailsWith<IllegalArgumentException> {
-            IndependentMachineCallWorkerV1.run(requestPath, OracleArtifacts.sha256(base.canonicalBytes))
-        }
+        assertEquals("machine-call rich ELF bytes or SHA-256 differ", assertFailsWith<IllegalArgumentException> {
+            IndependentMachineCallWorkerV1.run(requestPath, requestSha)
+        }.message)
+        assertFalse(Files.exists(base.outputPath))
+
+        // Restore the rich input so the oracle substitution must pass the first input check.
+        Files.write(rich, byteArrayOf(1, 2, 3))
+        Files.write(oracle, byteArrayOf(123, 93))
+        assertEquals("machine-call canonical oracle bytes or SHA-256 differ", assertFailsWith<IllegalArgumentException> {
+            IndependentMachineCallWorkerV1.run(requestPath, requestSha)
+        }.message)
         assertFalse(Files.exists(base.outputPath))
     }
 
@@ -202,6 +217,53 @@ class IndependentMachineCallWorkerV1Test {
         }
     }
 
+    @Test fun `contained worker authenticates requests in a fresh JVM without native extraction`() = fixture { root ->
+        val native = Path.of(checkNotNull(System.getProperty("decompengine.oracle.nativeLibraryDirectory")))
+        val bootRoot = Path.of(checkNotNull(System.getProperty("decompengine.oracle.gcc.bootKeeperClasspathRoot")))
+        val classpath = GccKotlinBootClasspathReference.open().use { reference ->
+            reference.entries.joinToString(File.pathSeparator) { bootRoot.resolve(it.logicalName).toString() }
+        }
+        Files.createDirectory(root.resolve("state"))
+        // A regular file is a deterministic extraction trap, even on an executable test filesystem.
+        // Production scratch stays noexec; this regression must not depend on host mount privileges.
+        val temporary = Files.write(root.resolve("tmp"), byteArrayOf(42))
+        val requestPath = Files.write(root.resolve("request.json"), request(root).canonicalBytes)
+        val arguments = gccIndependentMachineCallJvmArguments(root, native)
+        assertTrue("-Djna.nounpack=true" in arguments)
+        assertTrue("-Djna.nosys=true" in arguments)
+        assertTrue("-Djna.boot.library.path=$native" in arguments)
+        assertTrue("-Dorg.sqlite.lib.path=$native" in arguments)
+        assertFailsWith<IllegalArgumentException> { gccIndependentMachineCallJvmArguments(root, root.resolve("native")) }
+        fun launch(name: String, jvmArguments: List<String>): Pair<Int, String> {
+            val log = root.resolve("$name.log")
+            val process = ProcessBuilder(ChildJvm.command("-Xmx256m", *jvmArguments.toTypedArray(), "-cp", classpath,
+                IndependentMachineCallWorkerV1::class.java.name, requestPath.toString(), "0".repeat(64)))
+                .directory(root.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).apply {
+                    environment().clear()
+                    environment()["HOME"] = root.resolve("state").toString()
+                    environment()["TMPDIR"] = temporary.toString()
+                    environment()["LANG"] = "C.UTF-8"
+                }.start()
+            try {
+                process.outputStream.close()
+                assertTrue(process.waitFor(30, TimeUnit.SECONDS), "worker bootstrap timed out")
+                return process.exitValue() to Files.readString(log).takeLast(12000)
+            } finally {
+                if (process.isAlive) { process.destroyForcibly(); assertTrue(process.waitFor(5, TimeUnit.SECONDS)) }
+                process.inputStream.close(); process.errorStream.close()
+            }
+        }
+        val unpinned = launch("unpinned", arguments.filterNot { it in OracleNativeLibraries.jvmArguments(native) } +
+            "-Djna.nosys=true")
+        assertTrue(unpinned.first != 0 && unpinned.second.contains("UnsatisfiedLinkError"), unpinned.second)
+        val pinned = launch("pinned", arguments)
+        assertTrue(pinned.first != 0 && pinned.second.contains("machine-call request SHA-256 differs"), pinned.second)
+        assertFalse(pinned.second.contains("UnsatisfiedLinkError"), pinned.second)
+        assertContentEquals(byteArrayOf(42), Files.readAllBytes(temporary))
+        assertFalse(Files.exists(root.resolve("output.json")))
+        assertTrue(Files.list(root.resolve("state")).use { !it.findAny().isPresent })
+    }
+
     @Test fun `pinned bundled runtime initializes and decodes bytes in a fresh worker JVM`() = fixture { root ->
         val bundle = Path.of(requireNotNull(System.getProperty("decompengine.ghidra.bundle"))).toAbsolutePath().normalize()
         val archive = Path.of(requireNotNull(System.getProperty("decompengine.ghidra.provenanceArchive"))).toAbsolutePath().normalize()
@@ -210,7 +272,7 @@ class IndependentMachineCallWorkerV1Test {
         val classpath = GccKotlinBootClasspathReference.open().use { reference ->
             reference.entries.joinToString(File.pathSeparator) { bootRoot.resolve(it.logicalName).toString() }
         }
-        val home = Files.createDirectory(root.resolve("home"))
+        val home = Files.createDirectory(root.resolve("state"))
         val temporary = Files.createDirectory(root.resolve("tmp"))
         val log = Files.createTempDirectory(root.parent, "runtime-evidence-").resolve("worker.log")
         withMachineCallWorkerFixtureV1 { rich, oracle, inputSha, oracleSha, manifestSha ->
@@ -221,10 +283,11 @@ class IndependentMachineCallWorkerV1Test {
                 reports.resolve("independent-machine-call-observations.json"))
             val requestPath = Files.write(root.resolve("request.json"), request.canonicalBytes)
             val requestSha = OracleArtifacts.sha256(request.canonicalBytes)
-            val process = ProcessBuilder(Path.of(System.getProperty("java.home"), "bin/java").toString(), "-Xmx512m",
-                "-XX:-UsePerfData", "-XX:+DisableAttachMechanism", "-Duser.home=$home", "-Djava.io.tmpdir=$temporary",
-                "-Djna.tmpdir=$temporary", "-cp", classpath, IndependentMachineCallWorkerV1::class.java.name,
-                requestPath.toString(), requestSha).directory(root.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).apply {
+            val process = ProcessBuilder(ChildJvm.command("-Xmx512m",
+                *gccIndependentMachineCallJvmArguments(root,
+                    Path.of(checkNotNull(System.getProperty("decompengine.oracle.nativeLibraryDirectory")))).toTypedArray(),
+                "-cp", classpath, IndependentMachineCallWorkerV1::class.java.name,
+                requestPath.toString(), requestSha)).directory(root.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).apply {
                     environment().clear()
                     environment()["HOME"] = home.toString()
                     environment()["TMPDIR"] = temporary.toString()
@@ -308,6 +371,102 @@ class IndependentMachineCallWorkerV1Test {
         assertFailsWith<IllegalArgumentException> { publishMachineCallResultV1(dangling, byteArrayOf(1)) }
         assertFalse(Files.exists(root.resolve("missing")))
         Files.list(root).use { paths -> assertFalse(paths.anyMatch { it.fileName.toString().endsWith(".pending") }) }
+    }
+
+    @Test fun `publication stays anchored when parent or ancestor is substituted before link`() = fixture { root ->
+        for (replaceAncestor in listOf(false, true)) for (symlink in listOf(false, true)) {
+            val case = Files.createDirectory(root.resolve("case-$replaceAncestor-$symlink"))
+            val ancestor = Files.createDirectory(case.resolve("ancestor"))
+            val parent = Files.createDirectory(ancestor.resolve("parent"))
+            val output = parent.resolve("output.json")
+            val replaced = if (replaceAncestor) ancestor else parent
+            val moved = case.resolve("retained")
+            val replacement = Files.createDirectory(case.resolve("replacement"))
+            val replacementParent = if (replaceAncestor) Files.createDirectory(replacement.resolve("parent")) else replacement
+            val decoy = Files.writeString(replacementParent.resolve("output.json"), "untrusted replacement")
+            var linked = false
+            publishMachineCallResultV1(output, "validated report".toByteArray()) { phase ->
+                if (phase == "before publication link") {
+                    linked = true
+                    Files.move(replaced, moved)
+                    if (symlink) Files.createSymbolicLink(replaced, replacement) else Files.move(replacement, replaced)
+                }
+            }
+            assertTrue(linked)
+            val retainedParent = if (replaceAncestor) moved.resolve("parent") else moved
+            assertEquals("validated report", Files.readString(retainedParent.resolve("output.json")))
+            assertEquals("untrusted replacement", Files.readString(output))
+            if (symlink) assertEquals("untrusted replacement", Files.readString(decoy))
+            Files.list(retainedParent).use { paths -> assertEquals(listOf("output.json"), paths.map { it.fileName.toString() }.toList()) }
+        }
+    }
+
+    @Test fun `failed publication closes unnamed staging without touching substituted cleanup paths`() = fixture { root ->
+        val ancestor = Files.createDirectory(root.resolve("ancestor"))
+        val parent = Files.createDirectory(ancestor.resolve("parent"))
+        val output = parent.resolve("output.json")
+        val moved = root.resolve("retained")
+        val replacement = Files.createDirectories(root.resolve("replacement/parent"))
+        val sentinel = Files.writeString(replacement.resolve(".machine-call-decoy.pending"), "keep me")
+        Files.writeString(replacement.resolve("output.json"), "replacement report")
+        val injected = IllegalStateException("injected before link")
+        var cleaned = false
+        val failure = assertFailsWith<IllegalStateException> {
+            publishMachineCallResultV1(output, "validated report".toByteArray()) { phase ->
+                when (phase) {
+                    "before publication link" -> throw injected
+                    "before staging close" -> {
+                        cleaned = true
+                        Files.move(ancestor, moved)
+                        Files.createSymbolicLink(ancestor, replacement.parent)
+                    }
+                }
+            }
+        }
+        assertTrue(failure === injected)
+        assertTrue(cleaned)
+        assertEquals("keep me", Files.readString(sentinel))
+        assertEquals("replacement report", Files.readString(output))
+        Files.list(moved.resolve("parent")).use { paths -> assertEquals(0L, paths.count()) }
+    }
+
+    @Test fun `late output collision cannot replace bytes and leaves no staging entry`() = fixture { root ->
+        val output = root.resolve("output.json")
+        var cleaned = false
+        assertFails {
+            publishMachineCallResultV1(output, "validated report".toByteArray()) { phase ->
+                if (phase == "before publication link") Files.writeString(output, "concurrent winner")
+                if (phase == "before staging close") cleaned = true
+            }
+        }
+        assertTrue(cleaned)
+        assertEquals("concurrent winner", Files.readString(output))
+        Files.list(root).use { paths -> assertEquals(listOf(output), paths.toList()) }
+    }
+
+    @Test fun `publication rejects group or world writable output parents`() = fixture { root ->
+        val permissions = Files.getPosixFilePermissions(root)
+        try {
+            for (untrusted in listOf(java.nio.file.attribute.PosixFilePermission.GROUP_WRITE,
+                java.nio.file.attribute.PosixFilePermission.OTHERS_WRITE)) {
+                Files.setPosixFilePermissions(root, permissions + untrusted)
+                assertFailsWith<IllegalArgumentException> {
+                    publishMachineCallResultV1(root.resolve("output.json"), byteArrayOf(1))
+                }
+                Files.list(root).use { paths -> assertEquals(0L, paths.count()) }
+            }
+        } finally {
+            Files.setPosixFilePermissions(root, permissions)
+        }
+    }
+
+    @Test fun `publication rejects symlinked directory chains without creating output`() = fixture { root ->
+        val real = Files.createDirectories(root.resolve("real/parent"))
+        val linked = Files.createSymbolicLink(root.resolve("linked"), real.parent)
+        assertFails { publishMachineCallResultV1(linked.resolve("parent/output.json"), byteArrayOf(1)) }
+        val leafLink = Files.createSymbolicLink(root.resolve("leaf-link"), real)
+        assertFails { publishMachineCallResultV1(leafLink.resolve("output.json"), byteArrayOf(1)) }
+        Files.list(real).use { paths -> assertEquals(0L, paths.count()) }
     }
 
     private fun request(root: Path) = IndependentMachineCallRequestV1(

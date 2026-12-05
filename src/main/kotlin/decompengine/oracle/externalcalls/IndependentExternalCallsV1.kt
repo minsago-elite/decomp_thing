@@ -6,9 +6,9 @@ import decompengine.oracle.core.StrictJsonLimits
 import decompengine.oracle.fulltree.FullTreeElfSymbolSectionKind
 import decompengine.oracle.fulltree.StableControlFile
 import decompengine.oracle.machinecalls.IndependentMachineCallReportV1
+import decompengine.oracle.machinecalls.IndependentMachineCallRequestIdentity
 import decompengine.oracle.machinecalls.IndependentMachineCallRequestV1
 import decompengine.oracle.machinecalls.IndependentMachineCallRequestV2
-import decompengine.oracle.machinecalls.IndependentMachineCallRequestIdentity
 import decompengine.oracle.machinecalls.MachineInstructionDecoderV1
 import decompengine.oracle.machinecalls.MachineInstructionV1
 import decompengine.oracle.machinecalls.MachineInstructionRefusalV1
@@ -65,9 +65,9 @@ internal object IndependentExternalCallsV1 {
             val requestDocument = OracleJson.parseCanonical(requestBytes, StrictJsonLimits(maximumInputBytes = 65536,
                 maximumCanonicalBytes = 65536, maximumDepth = 8, maximumNodes = 128, maximumStringBytes = 4096,
                 maximumTotalStringBytes = 16384)) as? JsonObject ?: error("source machine-call request must be an object")
-            val request: IndependentMachineCallRequestIdentity = when ((requestDocument["schemaVersion"] as? JsonPrimitive)?.longOrNull) {
-                1L -> IndependentMachineCallRequestV1.parse(requestBytes)
-                2L -> IndependentMachineCallRequestV2.parse(requestBytes)
+            val request: IndependentMachineCallRequestIdentity = when (requestDocument["schemaVersion"]) {
+                JsonPrimitive(1) -> IndependentMachineCallRequestV1.parse(requestBytes)
+                JsonPrimitive(2) -> IndependentMachineCallRequestV2.parse(requestBytes)
                 else -> error("unsupported source machine-call request schema")
             }
             StableControlFile.openWithCheckpoint(sourceReport, HARD_BYTES.toLong(), "source machine-call report", budget::check).use { reportFile ->
