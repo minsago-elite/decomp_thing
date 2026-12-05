@@ -267,13 +267,13 @@ jobs:
           node scripts/check-packaged-web-browser.mjs \
             --archive "$WEB_TEST_ARCHIVE" \
             --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
-            --python "$(command -v python3)" --work-parent "$RUNNER_TEMP" --mode session --no-sandbox
+            --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode session --no-sandbox
       - name: Exercise exact packaged upload readiness and lost-response retry
         run: |
           node scripts/check-packaged-web-browser.mjs \
             --archive "$WEB_TEST_ARCHIVE" \
             --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
-            --python "$(command -v python3)" --work-parent "$RUNNER_TEMP" --mode upload --no-sandbox
+            --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode upload --no-sandbox
       - name: Exercise exact packaged binary metadata and malformed-response recovery
         run: |
           node scripts/check-packaged-web-browser.mjs \
@@ -347,7 +347,7 @@ jobs:
           node scripts/check-packaged-web-browser.mjs \
             --archive "$WEB_TEST_ARCHIVE" \
             --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
-            --python "$(command -v python3)" --work-parent "$RUNNER_TEMP" --mode proxy --no-sandbox
+            --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode proxy --no-sandbox
           git diff --exit-code -- frontend/ contracts/web/v1/
       - name: Retain sanitized packaged web evidence
         uses: actions/upload-artifact@v7
