@@ -58,11 +58,9 @@ internal class WebStructureTable(
     val calls: Array<Array<String>>,
     val referencedGlobals: Array<Array<String>>,
     val stringCounts: IntArray,
+    val index: Map<String, Int>,
 ) {
     val size: Int get() = ids.size
-    val index: Map<String, Int> = HashMap<String, Int>(ids.size * 2).also { map ->
-        ids.forEachIndexed { i, id -> check(map.put(id, i) == null) { "Recorded entity ID is duplicated." } }
-    }
     // Unsigned 64-bit order; entities without a recorded address (types only) follow all addresses.
     private fun compareAddress(a: Int, b: Int): Int {
         val recorded = hasAddress[b].compareTo(hasAddress[a])
@@ -411,7 +409,7 @@ internal object WebProgramStructureBuilder {
                             }
                         }
                     }
-                    val implementationFile = filesByPath[planned.sourcePath]?.takeIf { implementation?.matches(it.path) != false }
+                    val implementationFile = filesByPath[planned.sourcePath]?.takeIf { implementation?.matches(it.path) == true }
                     modules += WebStructureModule(planned.id, planned.sourcePath, planned.headerPath,
                         owned(WebStructureKind.FUNCTION, planned.functionIds),
                         owned(WebStructureKind.GLOBAL, planned.globalIds), owned(WebStructureKind.TYPE, planned.typeIds), planned.boundaryEvidence,
@@ -622,6 +620,7 @@ internal object WebProgramStructureBuilder {
             val addresses = LongColumn(); val hasAddress = BooleanColumn(); val status = ArrayList<WebExtractionStatus>()
             val calls = ArrayList<Array<String>>(); val globals = ArrayList<Array<String>>(); val strings = IntColumn()
             val expectedFields = fields(kind)
+            val index = HashMap<String, Int>()
             while (true) {
                 val token = parser.nextToken()
                 if (token == JsonToken.END_ARRAY) break
@@ -673,9 +672,10 @@ internal object WebProgramStructureBuilder {
                 if (schema >= 2 && assessmentState != ScalarState.VALUE) malformed()
                 if (kind != WebStructureKind.TYPE && addressState != ScalarState.VALUE) malformed()
                 if (addressState != ScalarState.VALUE && addressState != ScalarState.NULL) malformed()
+                if (labelState != ScalarState.VALUE) malformed()
+                if (index.put(id, ids.size) != null) malformed()
                 ids += id; names += name
                 addresses.add(parsedAddress); hasAddress.add(addressState == ScalarState.VALUE)
-                if (labelState != ScalarState.VALUE) malformed()
                 status += label ?: malformed()
                 calls += called; globals += referenced; strings.add(stringCount)
             }
@@ -683,7 +683,7 @@ internal object WebProgramStructureBuilder {
             return WebStructureTable(kind, ids.toTypedArray(), names.toTypedArray(), addresses.toArray(),
                 hasAddress.toArray(), status.toTypedArray(), offsets.toArray(), IntArray(size) { OWNER_UNOWNED },
                 BooleanArray(size) { ids[it] in implementationUnresolved }, BooleanArray(size) { ids[it] in recoveryUnresolved },
-                calls.toTypedArray(), globals.toTypedArray(), strings.toArray())
+                calls.toTypedArray(), globals.toTypedArray(), strings.toArray(), index)
         }
 
         private class LongColumn(initialCapacity: Int = 16) {

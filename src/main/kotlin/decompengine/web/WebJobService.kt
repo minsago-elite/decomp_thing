@@ -1309,6 +1309,10 @@ class WebJobService(
         val timing = if (structureTiming) { phase: String, elapsedNanos: Long ->
             System.err.println("web-structure-timing phase=$phase elapsedNanos=$elapsedNanos")
         } else null
+        // Per-file stages repeat once per manifest file; one stderr line per segment (16,680 for the
+        // 100,000-function fixture) cost more than the work it timed. Report each stage's total once.
+        val manifestStageNanos = LongArray(SourceTreeManifestStage.entries.size)
+        val manifestStageSegments = IntArray(SourceTreeManifestStage.entries.size)
         val manifestProbe = if (structureTiming) object : SourceTreeManifestProbe {
             private var active: SourceTreeManifestStage? = null
             private var startedNanos = 0L
@@ -1321,9 +1325,9 @@ class WebJobService(
 
             override fun end() {
                 val stage = active ?: return
-                val elapsedNanos = System.nanoTime() - startedNanos
+                manifestStageNanos[stage.ordinal] += System.nanoTime() - startedNanos
+                manifestStageSegments[stage.ordinal]++
                 active = null
-                System.err.println("web-structure-manifest-timing stage=${stage.marker} elapsedNanos=$elapsedNanos")
             }
         } else null
         val result = try {
@@ -1333,6 +1337,12 @@ class WebJobService(
             catch (failure: Exception) {
                 if (failure is java.util.concurrent.CancellationException || failure is InterruptedException || Thread.currentThread().isInterrupted) throw failure
                 throw WebAccessDenied(503, "PROGRAM_STRUCTURE_UNAVAILABLE", "The revision structure records are unavailable or exceed their limits.")
+            } finally {
+                if (manifestProbe != null) for (stage in SourceTreeManifestStage.entries) {
+                    if (manifestStageSegments[stage.ordinal] == 0) continue
+                    System.err.println("web-structure-manifest-timing stage=${stage.marker} " +
+                        "elapsedNanos=${manifestStageNanos[stage.ordinal]} segments=${manifestStageSegments[stage.ordinal]}")
+                }
             }
         if (revisionSourceReference(jobId, runId, revisionId) != reference) revisionSourceChanged()
         return result
