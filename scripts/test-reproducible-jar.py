@@ -5,6 +5,8 @@ import json
 import pathlib
 import unittest
 
+CASE_TABLE = pathlib.Path(__file__).resolve().parent.parent / "src/test/resources/build-record-path-text-cases.json"
+
 spec = importlib.util.spec_from_file_location("reproducible_jar", pathlib.Path(__file__).with_name("check-reproducible-jar.py"))
 reproducible_jar = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(reproducible_jar)
@@ -20,6 +22,58 @@ def records(compiler="${BUILD_ROOT}/compiler"):
         },
     }
     return {name: json.dumps(document).encode() for name in reproducible_jar.BUILD_RECORDS}
+
+
+class SharedPathTextCaseTableTest(unittest.TestCase):
+    """The table BuildRecordPathTextTest.kt reads; the scan must classify every case the same way."""
+
+    def setUp(self):
+        self.table = json.loads(CASE_TABLE.read_text(encoding="ascii"))
+        self.cases = self.table["cases"]
+
+    def test_table_names_the_scan_constants_and_every_group(self):
+        self.assertEqual(reproducible_jar.MAXIMUM_DECODE_ROUNDS, self.table["maximumDecodeRounds"])
+        self.assertGreaterEqual(len(self.cases), 60)
+        self.assertLessEqual({"posix", "windows", "drive", "label-without-space", "percent-encoded",
+                              "percent-encoded-twice", "percent-encoded-to-the-cap", "still-encoded-after-the-cap",
+                              "whitespace-splits-runs", "plain"}, {case["group"] for case in self.cases})
+
+    def test_every_case_is_classified_as_the_kotlin_rule_neutralizes_it(self):
+        for case in self.cases:
+            with self.subTest(text=case["text"]):
+                self.assertEqual(case["text"] != case["neutralized"], reproducible_jar.carries_path_text(case["text"]))
+                self.assertFalse(reproducible_jar.carries_path_text(case["neutralized"]))
+
+    def test_every_case_is_scanned_the_same_way_as_a_value_and_as_a_member_name(self):
+        for case in self.cases:
+            carries = case["text"] != case["neutralized"]
+            for name in reproducible_jar.BUILD_RECORDS:
+                with self.subTest(text=case["text"], name=name, place="version"):
+                    archive = records()
+                    document = json.loads(archive[name])
+                    document["compiler"]["version"] = case["text"]
+                    archive[name] = json.dumps(document).encode()
+                    self.assertEqual([f"build-host path text in {name}: compiler.version"] if carries else [],
+                                     reproducible_jar.build_record_path_failures(archive))
+                with self.subTest(text=case["text"], name=name, place="member name"):
+                    archive = records()
+                    document = json.loads(archive[name])
+                    document["compiler"][case["text"]] = True
+                    archive[name] = json.dumps(document).encode()
+                    self.assertEqual([f"build-host path text in {name}: member name 3 of compiler"] if carries else [],
+                                     reproducible_jar.build_record_path_failures(archive))
+
+    def test_text_still_encoded_after_the_cap_fails_closed(self):
+        encoded = "/home"
+        for _ in range(reproducible_jar.MAXIMUM_DECODE_ROUNDS):
+            encoded = encoded.replace("%", "%25").replace("/", "%2F")
+        self.assertTrue(reproducible_jar.carries_path_text(encoded))
+        self.assertTrue(reproducible_jar.carries_path_text(encoded.replace("%", "%25")))
+        harmless = "100%"
+        for _ in range(reproducible_jar.MAXIMUM_DECODE_ROUNDS):
+            harmless = harmless.replace("%", "%25")
+        self.assertFalse(reproducible_jar.carries_path_text(harmless))
+        self.assertTrue(reproducible_jar.carries_path_text(harmless.replace("%", "%25")))
 
 
 class BuildRecordPathsTest(unittest.TestCase):
@@ -116,7 +170,8 @@ class BuildRecordPathsTest(unittest.TestCase):
     def test_member_names_are_scanned_like_values(self):
         for name in reproducible_jar.BUILD_RECORDS:
             for key in ("/home/builder/sdk", "sdk/bin", "C:\\Users\\builder\\sdk", "\\\\buildhost\\share", "D:sdk",
-                        "${BUILD_ROOT}/compiler"):
+                        "${BUILD_ROOT}/compiler", "%2fhome%2Fsdk", "%252fhome%252Fsdk",
+                        "%255C%255cserver%255Cshare", "%252525252Fhome"):
                 with self.subTest(name=name, key=key, place="document"):
                     archive = records()
                     archive[name] = json.dumps({key: True}).encode()

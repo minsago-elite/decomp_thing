@@ -1,0 +1,333 @@
+{
+  "schemaVersion": 1,
+  "description": "Shared case table for the build-record path-text rule. BuildRecordPathText.kt must neutralize `text` to exactly `neutralized`; scripts/check-reproducible-jar.py must classify `text` as path-bearing exactly when the two differ.",
+  "redactedPath": "${REDACTED_PATH}",
+  "maximumDecodeRounds": 4,
+  "cases": [
+    {
+      "group": "posix",
+      "text": "cc 1.0 /home/builder/sdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "posix",
+      "text": "cc 1.0 '/home/builder/sdk' end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "posix",
+      "text": "cc 1.0 (\"/home/builder/sdk\") end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "posix",
+      "text": "cc 1.0 -I/home/builder/sdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "posix",
+      "text": "cc 1.0 --sysroot=/opt/sdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "posix",
+      "text": "cc 1.0 ~/sdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "posix",
+      "text": "cc 1.0 sdk/bin end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "posix",
+      "text": "cc 1.0 file:///home/builder/sdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "posix",
+      "text": "cc 1.0 https://example.invalid/toolchain.git end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "posix",
+      "text": "cc 1.0 / end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "posix",
+      "text": "cc 1.0 FLAG=-I/opt/sdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "posix",
+      "text": "cc 1.0 -iquote/opt/sdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "posix",
+      "text": "cc 1.0 -B/opt/sdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "windows",
+      "text": "cc 1.0 C:\\Users\\builder\\sdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "windows",
+      "text": "cc 1.0 'C:\\Users\\builder\\sdk' end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "windows",
+      "text": "cc 1.0 C:/Users/builder end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "windows",
+      "text": "cc 1.0 -IC:\\sdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "windows",
+      "text": "cc 1.0 \\\\buildhost\\share\\sdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "windows",
+      "text": "cc 1.0 sdk\\bin end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "windows",
+      "text": "cc 1.0 \\ end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "drive",
+      "text": "cc 1.0 D:sdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "drive",
+      "text": "cc 1.0 (D:sdk) end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "drive",
+      "text": "cc 1.0 --sysroot=D:sdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "drive",
+      "text": "cc 1.0 -ID:sdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "drive",
+      "text": "cc 1.0 -LD:sdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "drive",
+      "text": "cc 1.0 -isystemD:sdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "drive",
+      "text": "cc 1.0 '-ID:sdk' end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "drive",
+      "text": "cc 1.0 --sysroot:D:sdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "drive",
+      "text": "cc 1.0 'C:' end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "label-without-space",
+      "text": "cc 1.0 v:1.0 end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "label-without-space",
+      "text": "cc 1.0 v:%201.0 end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "percent-encoded",
+      "text": "cc 1.0 %2Fhome%2Fbuilder%2Fsdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "percent-encoded",
+      "text": "cc 1.0 %2fhome%2fbuilder end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "percent-encoded",
+      "text": "cc 1.0 %5CUsers%5cbuilder end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "percent-encoded",
+      "text": "cc 1.0 C%3A%5CUsers end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "percent-encoded",
+      "text": "cc 1.0 D%3Asdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "percent-encoded",
+      "text": "cc 1.0 v%3A1.0 end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "percent-encoded",
+      "text": "cc 1.0 %5C%5cserver%5Cshare end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "percent-encoded-twice",
+      "text": "cc 1.0 %252fhome%252Fsdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "percent-encoded-twice",
+      "text": "cc 1.0 %255C%255cserver%255Cshare end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "percent-encoded-twice",
+      "text": "cc 1.0 D%253Asdk end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "percent-encoded-to-the-cap",
+      "text": "cc 1.0 %25252Fhome end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "percent-encoded-to-the-cap",
+      "text": "cc 1.0 %2525252Fhome end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "still-encoded-after-the-cap",
+      "text": "cc 1.0 %252525252Fhome end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "still-encoded-after-the-cap",
+      "text": "cc 1.0 %2525252525 end",
+      "neutralized": "cc 1.0 ${REDACTED_PATH} end"
+    },
+    {
+      "group": "whitespace-splits-runs",
+      "text": "/home/my user/sdk",
+      "neutralized": "${REDACTED_PATH} ${REDACTED_PATH}"
+    },
+    {
+      "group": "whitespace-splits-runs",
+      "text": "cc\u00a0/home/builder\u00a0end",
+      "neutralized": "cc\u00a0${REDACTED_PATH}\u00a0end"
+    },
+    {
+      "group": "whitespace-splits-runs",
+      "text": "cc\u3000C:\\sdk\u3000end",
+      "neutralized": "cc\u3000${REDACTED_PATH}\u3000end"
+    },
+    {
+      "group": "plain",
+      "text": "cc (Distribution 14.2.0-1) 14.2.0",
+      "neutralized": "cc (Distribution 14.2.0-1) 14.2.0"
+    },
+    {
+      "group": "plain",
+      "text": "x86_64-pc-linux-gnu-gcc (Distribution 16.2.1_p20260926 p1) 16.2.1 20260926",
+      "neutralized": "x86_64-pc-linux-gnu-gcc (Distribution 16.2.1_p20260926 p1) 16.2.1 20260926"
+    },
+    {
+      "group": "plain",
+      "text": "cc: (Distribution 4:14.2.0-1) 14.2.0",
+      "neutralized": "cc: (Distribution 4:14.2.0-1) 14.2.0"
+    },
+    {
+      "group": "plain",
+      "text": "cc 1.0 target:x86_64 epoch 1:2",
+      "neutralized": "cc 1.0 target:x86_64 epoch 1:2"
+    },
+    {
+      "group": "plain",
+      "text": "cc v: 1.0",
+      "neutralized": "cc v: 1.0"
+    },
+    {
+      "group": "plain",
+      "text": "cc 1.0 v:",
+      "neutralized": "cc 1.0 v:"
+    },
+    {
+      "group": "plain",
+      "text": "cc C: 1.0",
+      "neutralized": "cc C: 1.0"
+    },
+    {
+      "group": "plain",
+      "text": "cc -v: 1.0",
+      "neutralized": "cc -v: 1.0"
+    },
+    {
+      "group": "plain",
+      "text": "x86_64-pc-linux-gnu-gcc:release (Distribution 100% 2F) 16.2.1",
+      "neutralized": "x86_64-pc-linux-gnu-gcc:release (Distribution 100% 2F) 16.2.1"
+    },
+    {
+      "group": "plain",
+      "text": "cc v:\u00a01.0",
+      "neutralized": "cc v:\u00a01.0"
+    },
+    {
+      "group": "plain",
+      "text": "cc v:\u30001.0",
+      "neutralized": "cc v:\u30001.0"
+    },
+    {
+      "group": "plain",
+      "text": "cc v:\u20071.0",
+      "neutralized": "cc v:\u20071.0"
+    },
+    {
+      "group": "plain",
+      "text": "cc 100% pure",
+      "neutralized": "cc 100% pure"
+    },
+    {
+      "group": "plain",
+      "text": "cc 100%25 pure",
+      "neutralized": "cc 100%25 pure"
+    },
+    {
+      "group": "plain",
+      "text": "cc %zz %2 %",
+      "neutralized": "cc %zz %2 %"
+    },
+    {
+      "group": "plain",
+      "text": "cc 100%25252525 pure",
+      "neutralized": "cc 100%25252525 pure"
+    },
+    {
+      "group": "plain",
+      "text": "cc 1.0 ${REDACTED_PATH}",
+      "neutralized": "cc 1.0 ${REDACTED_PATH}"
+    }
+  ]
+}

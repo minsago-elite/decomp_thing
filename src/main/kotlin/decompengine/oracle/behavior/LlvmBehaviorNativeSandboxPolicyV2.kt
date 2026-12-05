@@ -1,5 +1,6 @@
 package decompengine.oracle.behavior
 
+import decompengine.oracle.core.BuildRecordPathText
 import decompengine.oracle.core.OracleArtifacts
 import decompengine.oracle.core.OracleJson
 import decompengine.oracle.core.StrictJsonLimits
@@ -328,7 +329,7 @@ private fun verifyBuildRecord(record: JsonObject, facts: RawPolicyFacts) {
     ) {
         policyFail("native sandbox helper compiler version is invalid")
     }
-    if (nativeHelperVersionCarriesPathText(version)) {
+    if (BuildRecordPathText.carriesPathText(version)) {
         policyFail("native sandbox helper compiler version must not carry path text")
     }
     rejectForbiddenRuntimeText(version, "native sandbox helper compiler version")

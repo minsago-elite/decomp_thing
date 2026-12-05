@@ -1,5 +1,6 @@
 package decompengine.analysis
 
+import decompengine.oracle.core.BuildRecordPathText
 import decompengine.oracle.core.OracleJson
 import java.nio.file.Files
 import java.nio.file.Path
@@ -86,7 +87,8 @@ class AnalysisIoHelperBuildV1Test {
         // A toolchain may print its installation, SDK or include roots in `--version`; none of that
         // is under the checkout, so only the producer can keep it out of the shipped record.
         val banner = "cc 1.0 ('/home/builder/sdk') -I/home/builder/include \"/opt/sdk\" C:\\Users\\builder\\sdk " +
-            "\\\\buildhost\\share\\sdk D:sdk %2Fhome%2Fbuilder%2Fsdk -ID:sdk v: 1.0\nInstalledDir: /home/builder/sdk/bin\n"
+            "\\\\buildhost\\share\\sdk D:sdk %2Fhome%2Fbuilder%2Fsdk -ID:sdk " +
+            "%252fhome%252Fsdk %255C%255cserver%255Cshare v: 1.0 v:\u00A01.0\nInstalledDir: /home/builder/sdk/bin\n"
         val compilerExecutable = root.resolve("cc")
         Files.writeString(compilerExecutable, "#!/bin/sh\nif [ \"\$1\" = --version ]; then cat <<'BANNER'\n${banner}BANNER\nexit 0; fi\n" +
             "exec '${analysisTestCompiler().toString().replace("'", "'\\''")}' \"\$@\"\n")
@@ -95,8 +97,8 @@ class AnalysisIoHelperBuildV1Test {
         val recordBytes = Files.readAllBytes(tuple.resolveSibling("build-v1.json"))
         val record = OracleJson.parseCanonical(recordBytes) as JsonObject
         val compiler = record.getValue("compiler") as JsonObject
-        val token = ANALYSIS_IO_RECORDED_REDACTED_PATH
-        assertEquals(JsonPrimitive("cc 1.0 $token $token $token $token $token $token $token $token v: 1.0"), compiler["version"])
+        val token = BuildRecordPathText.REDACTED_PATH
+        assertEquals(JsonPrimitive("cc 1.0 $token $token $token $token $token $token $token $token $token $token v: 1.0 v:\u00A01.0"), compiler["version"])
         val result = compiler.getValue("result") as JsonObject
         assertEquals(JsonPrimitive(banner.encodeToByteArray().size), result["stdoutBytes"])
         assertEquals(JsonPrimitive(analysisBuildSha256(banner.encodeToByteArray())), result["stdoutSha256"])
@@ -104,7 +106,7 @@ class AnalysisIoHelperBuildV1Test {
             val text = Files.readString(tuple.resolveSibling(name))
             assertTrue("builder" !in text && "/opt" !in text && root.toString() !in text, text)
             assertTrue('\\' !in text && "buildhost" !in text && "Users" !in text && "D:sdk" !in text, text)
-            assertTrue("%2F" !in text && "-ID:" !in text, text)
+            assertTrue("%2" !in text && "-ID:" !in text && "server" !in text, text)
         }
         // The installed verifier accepts the neutralized record and refuses the raw banner even
         // when the tuple's record size and digest are rebound to the rewritten bytes.
@@ -112,36 +114,22 @@ class AnalysisIoHelperBuildV1Test {
         AnalysisNativeIoHelper.verifyBuildRecord(recordBytes, properties)
         for (version in listOf(banner.lineSequence().first(), "cc 1.0 -I/home/builder/include", "cc 1.0 sdk/bin",
             "cc SDK C:\\Users\\builder\\sdk", "cc \\\\buildhost\\share\\sdk", "cc sdk\\bin", "cc D:sdk", "cc ('C:sdk')",
-            "cc %2Fhome%2Fbuilder%2Fsdk", "cc %2fhome%2fbuilder", "cc %5CUsers%5cbuilder", "cc -ID:sdk", "cc -isystemD:sdk", "cc v:1.0")) {
+            "cc %2Fhome%2Fbuilder%2Fsdk", "cc %2fhome%2fbuilder", "cc %5CUsers%5cbuilder", "cc -ID:sdk", "cc -isystemD:sdk", "cc v:1.0",
+            "cc %252fhome%252Fsdk", "cc %255C%255cserver%255Cshare", "cc %252525252Fhome")) {
             val rewritten = OracleJson.canonicalBytes(JsonObject(record + ("compiler" to JsonObject(compiler + ("version" to JsonPrimitive(version))))))
             val rebound = properties + mapOf("buildRecordBytes" to rewritten.size.toString(), "buildRecordSha256" to analysisBuildSha256(rewritten))
             assertFailsWith<IllegalArgumentException>(version) { AnalysisNativeIoHelper.verifyBuildRecord(rewritten, rebound) }
         }
         // A label whose colon ends its token is not a drive designator and stays acceptable.
-        for (version in listOf("cc v: 1.0", "cc 1.0 v:")) {
+        for (version in listOf("cc v: 1.0", "cc 1.0 v:", "cc v:\u00A01.0")) {
             AnalysisNativeIoHelper.verifyBuildRecord(OracleJson.canonicalBytes(JsonObject(record +
                 ("compiler" to JsonObject(compiler + ("version" to JsonPrimitive(version)))))), properties)
         }
     }
 
-    @Test fun `recorded compiler version drops every slash bearing run and stays bounded`() {
-        val token = ANALYSIS_IO_RECORDED_REDACTED_PATH
-        assertEquals("cc (Distribution 14.2.0-1) 14.2.0", analysisRecordedCompilerVersion("cc (Distribution 14.2.0-1) 14.2.0"))
-        for (run in listOf("/home/builder/sdk", "'/home/builder/sdk'", "(\"/home/builder/sdk\")", "-I/home/builder/sdk", "--sysroot=/opt/sdk",
-            "~/sdk", "sdk/bin", "file:///home/builder/sdk", "https://example.invalid/toolchain.git", "/",
-            "C:\\Users\\builder\\sdk", "'C:\\Users\\builder\\sdk'", "-IC:\\sdk", "\\\\buildhost\\share\\sdk", "sdk\\bin", "\\", "D:sdk",
-            "(D:sdk)", "--sysroot=D:sdk", "%2Fhome%2Fbuilder%2Fsdk", "%2fhome%2fbuilder", "%5CUsers%5cbuilder", "C%3A%5CUsers",
-            "-ID:sdk", "-LD:sdk", "-isystemD:sdk", "'-ID:sdk'", "--sysroot:D:sdk", "'C:'", "v:1.0")) {
-            assertEquals("cc 1.0 $token end", analysisRecordedCompilerVersion("cc 1.0 $run end"), run)
-        }
-        assertEquals("$token $token", analysisRecordedCompilerVersion("/home/my user/sdk"))
-        // A colon after a longer word or a number, or one that ends its token, is ordinary banner
-        // text. Only `v:1.0` above is over-neutralized: it cannot be told from a drive-relative path.
-        for (plain in listOf("cc: (Distribution 4:14.2.0-1) 14.2.0", "cc 1.0 target:x86_64 epoch 1:2", "cc v: 1.0", "cc 1.0 v:",
-            "cc C: 1.0", "x86_64-pc-linux-gnu-gcc:release (Distribution 100% 2F) 16.2.1", "cc -v: 1.0")) {
-            assertTrue(!analysisVersionCarriesPathText(plain), plain)
-            assertEquals(plain, analysisRecordedCompilerVersion(plain))
-        }
+    @Test fun `recorded compiler version uses the shared rule and stays bounded`() {
+        // The spellings themselves are covered once, by the shared case table in BuildRecordPathTextTest.
+        assertEquals("cc 1.0 ${BuildRecordPathText.REDACTED_PATH}", analysisRecordedCompilerVersion("cc 1.0 /home/builder/sdk"))
         assertFailsWith<IllegalArgumentException> { analysisRecordedCompilerVersion("/ ".repeat(2048)) }
     }
 

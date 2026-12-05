@@ -3,6 +3,7 @@ package decompengine.oracle.behavior
 import decompengine.acp.LinuxBoundedSessionCommand
 import decompengine.acp.LinuxBoundedSessionProcess
 import decompengine.acp.LinuxBoundedSessionResult
+import decompengine.oracle.core.BuildRecordPathText
 import decompengine.oracle.core.OracleArtifacts
 import decompengine.oracle.core.OracleJson
 import decompengine.oracle.core.StrictJsonLimits
@@ -153,28 +154,13 @@ internal const val NATIVE_HELPER_RECORDED_COMPILER = "$NATIVE_HELPER_RECORDED_BU
 
 /**
  * A compiler banner is free text and may name its installation, SDK or source checkout. Both
- * shipped records keep the banner's first line but replace every whitespace-delimited run
- * containing `/`, `\`, a percent-encoded separator (`%2F`, `%5C`) or a drive designator such as
- * `C:` with this fixed token, so no host path (POSIX, drive-letter or UNC; bare, quoted, embedded
- * as `-I/...` or inside a URL) can ship. The raw `--version` output stays committed by its size
- * and SHA-256.
+ * shipped records keep the banner's first line with every path-bearing run neutralized by the
+ * shared [BuildRecordPathText] rule. The raw `--version` output stays committed by its size and
+ * SHA-256.
  */
-internal const val NATIVE_HELPER_RECORDED_REDACTED_PATH = "\${REDACTED_PATH}"
-// A drive designator is one ASCII letter and a colon directly followed by more of the same token
-// (`C:\x`, `C:/x`, `D:sdk`). The letter must start a word, or be attached to an option such as
-// `-I`, `-L` or `-isystem` (`-ID:sdk`). A colon followed by whitespace or the end of the text is
-// an ordinary label (`v: 1.0`, `v:`) and is kept. A label written without a space (`v:1.0`) is
-// indistinguishable from a drive-relative path and is deliberately neutralized as well.
-private const val NATIVE_HELPER_PATH_TEXT_PATTERN = """[/\\]|%2[fF]|%5[cC]|(?<![A-Za-z0-9])(?:-{1,2}[A-Za-z]*)?[A-Za-z]:(?=\S)"""
-private val nativeHelperPathText = Regex(NATIVE_HELPER_PATH_TEXT_PATTERN)
-private val nativeHelperPathTextRun = Regex("""\S*(?:$NATIVE_HELPER_PATH_TEXT_PATTERN)\S*""")
-
-/** Shared by the producer and its verifiers: a recorded version may carry none of these. */
-internal fun nativeHelperVersionCarriesPathText(version: String): Boolean = nativeHelperPathText.containsMatchIn(version)
-
 internal fun nativeHelperRecordedCompilerVersion(firstLine: String): String =
-    nativeHelperPathTextRun.replace(firstLine, Regex.escapeReplacement(NATIVE_HELPER_RECORDED_REDACTED_PATH)).also {
-        require(!nativeHelperVersionCarriesPathText(it) && it.encodeToByteArray().size <= 4096) { "compiler version is invalid" }
+    BuildRecordPathText.neutralize(firstLine).also {
+        require(it.encodeToByteArray().size <= 4096) { "compiler version is invalid" }
     }
 
 internal fun nativeHelperRecordedArguments(): List<String> =

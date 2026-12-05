@@ -6,13 +6,13 @@ reproducible from source when two Gradle invocations produce the same bytes (#17
 invocation reruns the generated-resource producers (the native helpers are never up to date),
 resource processing and the JAR task itself. Every entry is also scanned for the repository's
 absolute path and for the producers' private build-directory names. Shipped helper JSON records
-are additionally closed over path text: a string that contains "/" anywhere must be either an
-exact fixed platform recipe constant in its own field or a whole `${BUILD_ROOT}/<name>` logical
-location, and no string may contain a backslash, a percent-encoded separator or a drive
-designator such as `C:`. Member names are held to the same rule as values, and a repeated
-member name is refused. That refuses compiler locations outside the checkout
-(for example a user-local toolchain) and POSIX, drive-letter or UNC paths that are quoted or
-embedded in other text such as a compiler banner.
+are additionally closed over path text by the same rule the producers and verifiers use
+(`BuildRecordPathText` in Kotlin): a string that carries path text must be either an exact fixed
+platform recipe constant in its own field or a whole `${BUILD_ROOT}/<name>` logical location.
+Member names are held to the same rule as values, and a repeated member name is refused. That
+refuses compiler locations outside the checkout (for example a user-local toolchain) and POSIX,
+drive-letter or UNC paths that are quoted, percent-encoded or embedded in other text such as a
+compiler banner.
 """
 
 import argparse
@@ -38,16 +38,36 @@ PLATFORM_PATHS = {
 }
 # The only slash-bearing spelling a producer writes besides the constants above. Each component
 # is a plain name, so `..`, a second root, or surrounding text cannot ride along with the token.
-# Spellings without a forward slash: any backslash, a percent-encoded separator, or a drive
-# designator. A drive designator is one ASCII letter and a colon directly followed by more of the
-# same token (`C:\\x`, `D:sdk`). The letter must start a word or be attached to an option such as
-# `-I` or `-isystem` (`-ID:sdk`), so `/usr/bin:/bin` and `4:14.2` do not count. A colon followed by
-# whitespace or the end of the text is an ordinary label (`v: 1.0`); a label written without a
-# space (`v:1.0`) cannot be told from a drive-relative path and is refused, as the producers
-# neutralize it. This must stay the same rule as the producers' and verifiers' Kotlin pattern.
-FOREIGN_PATH_TEXT = re.compile(
-    r"\\|%2[fF]|%5[cC]|(?<![A-Za-z0-9])(?:-{1,2}[A-Za-z]*)?[A-Za-z]:(?=\S)", re.ASCII)
 BUILD_ROOT_LOCATION = re.compile(r"\$\{BUILD_ROOT\}(?:/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)+")
+
+# The path-text rule below must stay identical to BuildRecordPathText.kt; both are tested against
+# src/test/resources/build-record-path-text-cases.json. Text carries a path when, as written or
+# after percent-decoding, it contains `/` or `\`, or a drive designator: one ASCII letter and a
+# colon directly followed by more of the same token (`C:\x`, `D:sdk`), where the letter starts a
+# word or is attached to an option such as `-I` or `-isystem` (`-ID:sdk`). A colon followed by
+# whitespace or the end of the text is an ordinary label (`v: 1.0`); a label written without a
+# space (`v:1.0`) cannot be told from a drive-relative path and counts as one.
+# Unicode White_Space is spelled out so this scan and the JVM use the identical class.
+SPACE = r"\t\n\x0B\f\r \x85\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000"
+PATH_TEXT = re.compile(r"[/\\]|(?<![A-Za-z0-9])(?:-{1,2}[A-Za-z]*)?[A-Za-z]:(?=[^" + SPACE + "])")
+PERCENT_ENCODED = re.compile(r"%([0-9A-Fa-f]{2})")
+MAXIMUM_DECODE_ROUNDS = 4
+
+
+def carries_path_text(text: str) -> bool:
+    """Decode repeatedly up to the cap; text that would still decode after it fails closed."""
+    def decode_once(value: str) -> str:
+        return PERCENT_ENCODED.sub(lambda match: chr(int(match.group(1), 16)), value)
+
+    current = text
+    for _ in range(MAXIMUM_DECODE_ROUNDS):
+        if PATH_TEXT.search(current):
+            return True
+        decoded = decode_once(current)
+        if decoded == current:
+            return False
+        current = decoded
+    return bool(PATH_TEXT.search(current)) or decode_once(current) != current
 
 
 class DuplicateMemberName(ValueError):
@@ -67,7 +87,7 @@ def build_record_path_failures(archive: dict[str, bytes]) -> list[str]:
     def visit(value, path: tuple[str, ...]) -> None:
         if isinstance(value, dict):
             for index, (key, child) in enumerate(value.items()):
-                if "/" in key or FOREIGN_PATH_TEXT.search(key):
+                if carries_path_text(key):
                     # The name is itself the leak, so report its position rather than repeat it.
                     failures.append("build-host path text in " + name + ": member name " + str(index) +
                                     " of " + (".".join(path) or "the document"))
@@ -76,7 +96,7 @@ def build_record_path_failures(archive: dict[str, bytes]) -> list[str]:
         elif isinstance(value, list):
             for index, child in enumerate(value):
                 visit(child, (*path, str(index)))
-        elif isinstance(value, str) and ("/" in value or FOREIGN_PATH_TEXT.search(value)):
+        elif isinstance(value, str) and carries_path_text(value):
             if PLATFORM_PATHS.get(path) != value and not BUILD_ROOT_LOCATION.fullmatch(value):
                 failures.append("build-host path text in " + name + ": " + ".".join(path))
 

@@ -1,5 +1,6 @@
 package decompengine.oracle.behavior
 
+import decompengine.oracle.core.BuildRecordPathText
 import decompengine.oracle.core.OracleArtifacts
 import decompengine.oracle.core.OracleJson
 import decompengine.oracle.core.OracleSchemas
@@ -65,14 +66,15 @@ class LlvmBehaviorNativeSandboxPolicyV2Test {
     fun `compiler version must not carry path text even with rebound digests`() = withFixture { fixture ->
         for (version in listOf("cc 1.0 ('/home/developer/sdk')", "cc 1.0 -I/home/developer/include", "cc 1.0 sdk/bin",
             "cc SDK C:\\Users\\developer\\sdk", "cc \\\\buildhost\\share\\sdk", "cc sdk\\bin", "cc D:sdk",
-            "cc %2Fhome%2Fdeveloper%2Fsdk", "cc %5cUsers%5cdeveloper", "cc -ID:sdk", "cc -isystemD:sdk", "cc v:1.0")) {
+            "cc %2Fhome%2Fdeveloper%2Fsdk", "cc %5cUsers%5cdeveloper", "cc -ID:sdk", "cc -isystemD:sdk", "cc v:1.0",
+            "cc %252fhome%252Fsdk", "cc %255C%255cserver%255Cshare", "cc %252525252Fhome")) {
             fixture.writeBuildRecord(compilerVersion = version)
             fixture.writePolicy(fixture.validPolicy())
             val failure = assertFailsWith<LlvmBehaviorNativeSandboxPolicyV2Exception> { fixture.verify() }
             assertTrue(failure.message.orEmpty().contains("must not carry path text"), failure.message)
         }
         // The neutralized token and a label whose colon ends its token are not path text.
-        for (version in listOf("cc 1.0 $NATIVE_HELPER_RECORDED_REDACTED_PATH", "cc v: 1.0", "cc 1.0 v:")) {
+        for (version in listOf("cc 1.0 ${BuildRecordPathText.REDACTED_PATH}", "cc v: 1.0", "cc 1.0 v:", "cc v:\u00A01.0")) {
             fixture.writeBuildRecord(compilerVersion = version)
             fixture.writePolicy(fixture.validPolicy())
             fixture.verify()

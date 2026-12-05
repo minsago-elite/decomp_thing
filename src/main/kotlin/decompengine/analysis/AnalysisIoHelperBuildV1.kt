@@ -3,6 +3,7 @@ package decompengine.analysis
 import decompengine.acp.LinuxBoundedSessionCommand
 import decompengine.acp.LinuxBoundedSessionProcess
 import decompengine.acp.LinuxBoundedSessionResult
+import decompengine.oracle.core.BuildRecordPathText
 import decompengine.oracle.core.OracleJson
 import decompengine.oracle.core.StrictJsonLimits
 import decompengine.oracle.fulltree.StableControlFile
@@ -161,28 +162,13 @@ internal const val ANALYSIS_IO_RECORDED_COMPILER = "$ANALYSIS_IO_RECORDED_BUILD_
 
 /**
  * A compiler banner is free text and may name its installation, SDK or source checkout. The
- * shipped record keeps the banner's first line but replaces every whitespace-delimited run
- * containing `/`, `\`, a percent-encoded separator (`%2F`, `%5C`) or a drive designator such as
- * `C:` with this fixed token, so no host path (POSIX, drive-letter or UNC; bare, quoted, embedded
- * as `-I/...` or inside a URL) can ship. The raw `--version` output stays committed by its size
- * and SHA-256.
+ * shipped record keeps the banner's first line with every path-bearing run neutralized by the
+ * shared [BuildRecordPathText] rule. The raw `--version` output stays committed by its size and
+ * SHA-256.
  */
-internal const val ANALYSIS_IO_RECORDED_REDACTED_PATH = "\${REDACTED_PATH}"
-// A drive designator is one ASCII letter and a colon directly followed by more of the same token
-// (`C:\x`, `C:/x`, `D:sdk`). The letter must start a word, or be attached to an option such as
-// `-I`, `-L` or `-isystem` (`-ID:sdk`). A colon followed by whitespace or the end of the text is
-// an ordinary label (`v: 1.0`, `v:`) and is kept. A label written without a space (`v:1.0`) is
-// indistinguishable from a drive-relative path and is deliberately neutralized as well.
-private const val ANALYSIS_IO_PATH_TEXT_PATTERN = """[/\\]|%2[fF]|%5[cC]|(?<![A-Za-z0-9])(?:-{1,2}[A-Za-z]*)?[A-Za-z]:(?=\S)"""
-private val analysisPathText = Regex(ANALYSIS_IO_PATH_TEXT_PATTERN)
-private val analysisPathTextRun = Regex("""\S*(?:$ANALYSIS_IO_PATH_TEXT_PATTERN)\S*""")
-
-/** Shared by the producer and its verifiers: a recorded version may carry none of these. */
-internal fun analysisVersionCarriesPathText(version: String): Boolean = analysisPathText.containsMatchIn(version)
-
 internal fun analysisRecordedCompilerVersion(firstLine: String): String =
-    analysisPathTextRun.replace(firstLine, Regex.escapeReplacement(ANALYSIS_IO_RECORDED_REDACTED_PATH)).also {
-        require(!analysisVersionCarriesPathText(it) && it.encodeToByteArray().size <= 4096) { "compiler version is not bounded text" }
+    BuildRecordPathText.neutralize(firstLine).also {
+        require(it.encodeToByteArray().size <= 4096) { "compiler version is not bounded text" }
     }
 
 internal fun analysisRecordedArguments(): List<String> =
