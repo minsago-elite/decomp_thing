@@ -81,20 +81,14 @@ internal class BuiltinCapturedContextTools(
     paths: Collection<String>,
     private val maximumResultBytes: Int,
     private val maximumAuditRecords: Int,
+    private val redactor: BuiltinRedactor = BuiltinRedactor(emptyList()),
 ) {
     private val paths = paths.sorted()
     private val evidence = request.contextInputs.associateBy { it.id }
+    /** Whole-body digests come from context assembly when available, else are computed once per input. */
+    private val bodyHashes = mutableMapOf<String, String>()
     private val records = mutableListOf<BuiltinContextToolAudit>()
-    val definitions = listOf(
-        ModelToolDefinition("list_directory", "List readable captured directory entries; empty path means the virtual root", schema(mapOf(
-            "path" to buildJsonObject { put("type", "string") },
-            "offset" to offsetSchema(),
-        ))),
-        ModelToolDefinition("list_evidence", "List immutable request evidence IDs and hashes, with bounded pagination", schema(mapOf("offset" to offsetSchema()))),
-        ModelToolDefinition("read_evidence", "Read immutable evidence text; use nextOffset for the next Unicode-safe page", schema(mapOf(
-            "id" to buildJsonObject { put("type", "string") }, "offset" to offsetSchema(),
-        ))),
-    )
+    val definitions = DEFINITIONS
 
     fun execute(call: ModelToolCall, control: BuiltinExecutionControl): BuiltinToolResult {
         control.checkpoint()
@@ -201,7 +195,7 @@ internal class BuiltinCapturedContextTools(
             return BuiltinToolResult("invalid evidence text offset", failed = true)
         if (item.content.isEmpty()) {
             return try {
-                BuiltinToolResult(evidencePage(item, 0, 0).decodeToString())
+                BuiltinToolResult(checkNotNull(evidencePage(item, 0, 0)).decodeToString())
             } catch (failure: ModelProviderException) {
                 if (failure.kind != ModelFailureKind.RESOURCE_EXHAUSTED) throw failure
                 BuiltinToolResult("evidence page exceeds the configured result limit", failed = true)
@@ -214,7 +208,8 @@ internal class BuiltinCapturedContextTools(
         while (end > offset) {
             if (end < item.content.length && item.content[end - 1].isHighSurrogate()) end--
             try {
-                encoded = evidencePage(item, offset, end)
+                encoded = evidencePage(item, offset, end, control)
+                    ?: return BuiltinToolResult("evidence page cannot be masked safely", failed = true)
                 break
             } catch (failure: ModelProviderException) {
                 if (failure.kind != ModelFailureKind.RESOURCE_EXHAUSTED) throw failure
@@ -225,8 +220,15 @@ internal class BuiltinCapturedContextTools(
         return BuiltinToolResult(encoded.decodeToString())
     }
 
-    private fun evidencePage(item: AgentContextInput, offset: Int, end: Int) = boundedProviderJson(maximumResultBytes) { out ->
-        writeEvidencePage(out, item, hash(item.content), offset, item.content.substring(offset, end), end.takeIf { it < item.content.length })
+    private fun evidencePage(item: AgentContextInput, offset: Int, end: Int, control: BuiltinExecutionControl? = null): ByteArray? {
+        // Secrets are matched against the original body around this page only (bounded by the longest
+        // spelling), so a page boundary cannot split a match. Masking is one character per original
+        // UTF-16 unit, so offsets and page bounds are unchanged.
+        val text = redactor.maskSlice(item.content, offset, end) { control?.checkpoint() } ?: return null
+        return boundedProviderJson(maximumResultBytes) { out ->
+            writeEvidencePage(out, item, bodyHashes.getOrPut(item.id) { control?.evidenceDigests?.get(item.id) ?: hash(item.content) }, offset, text,
+                end.takeIf { it < item.content.length })
+        }
     }
 
     private fun previousCodePointBoundary(value: String, end: Int, minimum: Int): Int {
@@ -236,12 +238,26 @@ internal class BuiltinCapturedContextTools(
     }
     private fun json(write: (com.fasterxml.jackson.core.JsonGenerator) -> Unit) =
         BuiltinToolResult(boundedProviderJson(maximumResultBytes, write).decodeToString())
-    private fun schema(properties: Map<String, JsonObject>) = buildJsonObject {
-        put("type", "object"); put("additionalProperties", false)
-        putJsonObject("properties") { properties.forEach { (name, value) -> put(name, value) } }
-        putJsonArray("required") { properties.keys.forEach { add(it) } }
-    }
-    private fun offsetSchema() = buildJsonObject { put("type", "integer"); put("minimum", 0); put("maximum", Int.MAX_VALUE) }
     private fun hash(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
-    private companion object { const val PAGE_ENTRIES = 64; const val PAGE_CHARACTERS = 4096 }
+    internal companion object {
+        private const val PAGE_ENTRIES = 64
+        private const val PAGE_CHARACTERS = 4096
+        private fun schema(properties: Map<String, JsonObject>) = buildJsonObject {
+            put("type", "object"); put("additionalProperties", false)
+            putJsonObject("properties") { properties.forEach { (name, value) -> put(name, value) } }
+            putJsonArray("required") { properties.keys.forEach { add(it) } }
+        }
+        private fun offsetSchema() = buildJsonObject { put("type", "integer"); put("minimum", 0); put("maximum", Int.MAX_VALUE) }
+        /** Stateless definitions; also the source of the transcript schema's tool vocabulary. */
+        val DEFINITIONS = listOf(
+            ModelToolDefinition("list_directory", "List readable captured directory entries; empty path means the virtual root", schema(mapOf(
+                "path" to buildJsonObject { put("type", "string") },
+                "offset" to offsetSchema(),
+            ))),
+            ModelToolDefinition("list_evidence", "List immutable request evidence IDs and hashes, with bounded pagination", schema(mapOf("offset" to offsetSchema()))),
+            ModelToolDefinition("read_evidence", "Read immutable evidence text; use nextOffset for the next Unicode-safe page", schema(mapOf(
+                "id" to buildJsonObject { put("type", "string") }, "offset" to offsetSchema(),
+            ))),
+        )
+    }
 }
