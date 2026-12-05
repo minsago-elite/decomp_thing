@@ -470,9 +470,10 @@ class RecordedRepairValidationDiagnosticTest {
         val run = snapshot.runs.single()
         val page = RepairRecordedHistoryPage.select(snapshot, RepairRecordedHistorySelection(), 20)
         val capture = WebValidationHistoryCapture(RepairHistoryReadResult.recorded(snapshot), page)
-        for ((started, expected) in listOf(null to "unknown", run.startedEpochMillis to "this-attempt",
-                (run.startedEpochMillis + 1) to "inherited")) {
-            val rows = webValidationHistory(apiJob, apiRun, capture.copy(attemptStartedMillis = started))
+        for ((value, expected) in listOf(capture to "unknown", capture.copy(ownGraphRunId = run.identity.value) to "this-attempt",
+                capture.copy(inputSnapshot = snapshot) to "inherited",
+                capture.copy(ownGraphRunId = run.identity.value, inputSnapshot = snapshot) to "unknown")) {
+            val rows = webValidationHistory(apiJob, apiRun, value)
                 .getValue("items") as JsonArray
             assertEquals(2, rows.size)
             for (entry in rows) {

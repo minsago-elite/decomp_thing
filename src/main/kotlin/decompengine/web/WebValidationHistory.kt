@@ -1,12 +1,22 @@
 package decompengine.web
 
+import decompengine.jobs.WorkflowJobInspection
+import decompengine.jobs.WorkflowJobSnapshot
+import decompengine.jobs.WorkflowKind
+import decompengine.jobs.WorkflowRepairBinding
+import decompengine.jobs.WorkflowRunState
 import decompengine.project.sha256
 import decompengine.repair.*
 import kotlinx.serialization.json.*
 
 /** Metadata discovery never reads a receipt, invocation, output or source body. */
 internal data class WebValidationHistoryCapture(val recorded: RepairHistoryReadResult, val page: RepairRecordedHistoryPage?,
-    val attemptStartedMillis: Long? = null)
+    val ownGraphRunId: String? = null, val inputSnapshot: RepairHistorySnapshot? = null)
+
+internal data class WebValidationOriginInputs(
+    val repairBinding: WorkflowRepairBinding? = null,
+    val inputHistory: (() -> RepairHistoryReadResult)? = null,
+)
 
 internal fun parseWebValidationHistoryQuery(raw: String?): RepairRecordedHistorySelection = try {
     if (raw == null) RepairRecordedHistorySelection() else {
@@ -19,25 +29,54 @@ internal fun parseWebValidationHistoryQuery(raw: String?): RepairRecordedHistory
     throw WebAccessDenied(400, "VALIDATION_FAILED", "Select a canonical recorded history page and snapshot.")
 }
 
+/** Recover the same admission choice from the ordered prefix, never a later accepted revision.
+ * Acceptance can only be recorded for the latest completed attempt, so prior acceptance facts
+ * cannot have been added after the selected attempt was created. */
+internal fun validationInputRunId(snapshot: WorkflowJobSnapshot, runId: String): String? {
+    val selected = snapshot.attempts.singleOrNull { it.runId == runId } ?: return null
+    if (selected.workflow != WorkflowKind.REPAIR) return null
+    val revision = selected.inputRevisionId ?: return null
+    val prior = snapshot.attempts.takeWhile { it.runId != runId }
+    return prior.mapNotNull { it.acceptedRevision }.lastOrNull()?.takeIf { it.revisionId == revision }?.runId
+        ?: prior.lastOrNull { it.state == WorkflowRunState.COMPLETED && it.candidate?.revisionId == revision }?.runId
+}
+
 internal fun WebJobService.readValidationHistory(jobId: String, runId: String,
-    selection: RepairRecordedHistorySelection): WebValidationHistoryCapture = captureValidationHistory(selection,
-    version = { getAttempt(jobId, runId).version }, history = { readRecordedRepairHistory(jobId, runId) },
-    attemptStartedMillis = { getAttempt(jobId, runId).startedAt?.toEpochMilli() })
+    selection: RepairRecordedHistorySelection): WebValidationHistoryCapture {
+    fun snapshot(): WorkflowJobSnapshot = when (val inspected = inspectDurableJob(jobId)) {
+        is WorkflowJobInspection.Available -> inspected.snapshot
+        is WorkflowJobInspection.Unavailable -> throw WebJobServiceException(inspected.diagnostic.code, inspected.diagnostic.message)
+    }
+    return captureValidationHistory(selection, version = { snapshot().version },
+        history = { readRecordedRepairHistory(jobId, runId) }, originInputs = {
+            val job = snapshot()
+            val attempt = job.attempts.singleOrNull { it.runId == runId }
+                ?: throw WebJobServiceException("RUN_NOT_FOUND", "The requested attempt does not belong to this job.")
+            val inputRun = validationInputRunId(job, runId)
+            WebValidationOriginInputs(attempt.repairBinding,
+                inputRun?.let { source -> { readRecordedRepairHistory(jobId, source) } })
+        })
+}
 
 internal fun captureValidationHistory(selection: RepairRecordedHistorySelection, version: () -> String,
-    history: () -> RepairHistoryReadResult, attemptStartedMillis: () -> Long? = { null }): WebValidationHistoryCapture {
+    history: () -> RepairHistoryReadResult, originInputs: () -> WebValidationOriginInputs = { WebValidationOriginInputs() }): WebValidationHistoryCapture {
     val before = version()
-    val started = attemptStartedMillis() // The durable version bracket covers the start as well as the graph.
+    val origins = originInputs()
     val recorded = history()
     val page = try { recordedRepairHistoryPage(recorded, selection, 20) }
     catch (failure: RepairRecordedSelectionFailure) {
         throw WebAccessDenied(if (failure.problem == RepairRecordedSelectionProblem.OUT_OF_RANGE) 400 else 409,
             "REPORT_CHANGED", "Recorded history is unavailable or changed. Read its latest metadata.")
     }
-    val after = history()
-    if (version() != before || after.status != recorded.status || after.snapshot?.graphSha256 != recorded.snapshot?.graphSha256)
+    val input = if (page != null) origins.inputHistory?.invoke() else null
+    fun unchanged(first: RepairHistoryReadResult?, second: RepairHistoryReadResult?) =
+        first?.status == second?.status && first?.snapshot?.graphSha256 == second?.snapshot?.graphSha256
+    val inputUnchanged = input == null || unchanged(input, origins.inputHistory?.invoke())
+    val selectedUnchanged = unchanged(recorded, history()) // Bracket the input reads within the selected graph capture.
+    if (version() != before || !selectedUnchanged || !inputUnchanged)
         throw WebAccessDenied(409, "REPORT_CHANGED", "Recorded history or the selected attempt changed during this read.")
-    return WebValidationHistoryCapture(recorded, page, started)
+    val ownRunId = origins.repairBinding?.takeIf { it.graphSha256 == recorded.snapshot?.graphSha256 }?.graphRunId
+    return WebValidationHistoryCapture(recorded, page, ownRunId, input?.snapshot)
 }
 
 internal fun webValidationHistory(jobId: String, runId: String, value: WebValidationHistoryCapture): JsonObject {
@@ -46,14 +85,38 @@ internal fun webValidationHistory(jobId: String, runId: String, value: WebValida
     require(value.recorded.status != RepairHistoryReadStatus.RECORDED || snapshot != null)
     require((page == null) == (value.recorded.status != RepairHistoryReadStatus.RECORDED || snapshot == null))
     if (page != null) require(page.snapshot === snapshot)
-    // A graph run predating the selected durable attempt was carried forward with its input.
-    fun origin(run: RepairRecordedRun?): String {
-        val started = value.attemptStartedMillis ?: return "unknown"
-        return when {
-            run == null -> "unknown"
-            run.startedEpochMillis >= started -> "this-attempt"
-            else -> "inherited"
+    // Artifact reference tokens are salted by the captured graph corpus, which can change when
+    // the input is copied. Compare recorded invocation/proof and payload commitments, not tokens.
+    fun sameObservation(current: RepairRecordedValidationObservation?, prior: RepairRecordedValidationObservation?): Boolean {
+        if (current == null || prior == null) return current == null && prior == null
+        return current.invocationSha256 == prior.invocationSha256 && current.candidate == prior.candidate &&
+            current.proof == prior.proof && current.outcome == prior.outcome &&
+            current.primary.sha256 == prior.primary.sha256 && current.primary.bytes == prior.primary.bytes &&
+            current.diff?.sha256 == prior.diff?.sha256 && current.diff?.bytes == prior.diff?.bytes
+    }
+    fun sameFailure(current: RepairRecordedValidationDiagnostic?, prior: RepairRecordedValidationDiagnostic?): Boolean =
+        current != null && prior != null && current.copy(receipt = prior.receipt, diagnostic = prior.diagnostic,
+            context = prior.context) == prior
+
+    fun origin(kind: String, identity: RepairRecordedIdentity, binding: RepairRecordedValidationObservation?,
+        failure: RepairRecordedValidationDiagnostic?, run: RepairRecordedRun?): String {
+        if (run == null || run.identity.rawIdentityWithheld || identity.rawIdentityWithheld) return "unknown"
+        val input = value.inputSnapshot
+        val priorRun = input?.runs?.singleOrNull { it.identity == run.identity }
+        if (priorRun != null) {
+            // A reused ID alone is not proof that a particular validator result was copied.
+            if (priorRun.baseline != run.baseline || run.identity.value == value.ownGraphRunId) return "unknown"
+            val inherited = when (kind) {
+                "attempt" -> (input.attempts.asSequence() + listOfNotNull(input.pending).asSequence())
+                    .singleOrNull { it.identity == identity && it.run == priorRun.identity }
+                    ?.let { sameObservation(binding, it.validationObservation) } == true
+                "run-baseline" -> sameObservation(binding, priorRun.baselineValidationObservation)
+                "run-failure" -> sameFailure(failure, priorRun.validationDiagnostic)
+                else -> false
+            }
+            return if (inherited) "inherited" else "unknown"
         }
+        return if (run.identity.value == value.ownGraphRunId) "this-attempt" else "unknown"
     }
     fun owner(kind: String, identity: RepairRecordedIdentity, binding: RepairRecordedValidationObservation?,
         failure: RepairRecordedValidationDiagnostic? = null, run: RepairRecordedRun? = null): JsonObject = buildJsonObject {
@@ -69,7 +132,7 @@ internal fun webValidationHistory(jobId: String, runId: String, value: WebValida
         put("corpusSha256", (binding?.proof?.regressionCorpusSha256 ?: failure?.regressionCorpusSha256)?.takeUnless { withheld }?.let(::JsonPrimitive) ?: JsonNull)
         put("normalOutcome", binding?.outcome?.name?.lowercase()?.replace('_', '-')?.let(::JsonPrimitive) ?: JsonNull)
         put("failureKind", failure?.failureKind?.name?.lowercase()?.replace('_', '-')?.let(::JsonPrimitive) ?: JsonNull)
-        put("origin", origin(run))
+        put("origin", origin(kind, identity, binding, failure, run))
     }
     val items = buildList {
         // Attempt and run windows are independent: resolve the owning run over the full captured graph.
@@ -96,6 +159,6 @@ internal fun webValidationHistory(jobId: String, runId: String, value: WebValida
         put("items", JsonArray(items))
         put("limitations", JsonArray(listOf(
             JsonPrimitive("Recorded operation metadata only. Inspecting a selected receipt checks available case evidence; it does not run validation or accept a repair."),
-            JsonPrimitive("Origin compares recorded graph-run and attempt start times; it is not independent proof of execution."))))
+            JsonPrimitive("Origin uses durable repair binding and retained input graph commitments; unestablished ownership is unknown."))))
     }
 }

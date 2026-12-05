@@ -2,7 +2,7 @@ package decompengine.web
 
 import decompengine.acp.acpSandboxCanonicalStringDigest
 import decompengine.binary.ElfMetadata
-import decompengine.jobs.Job
+import decompengine.jobs.*
 import decompengine.oracle.core.OracleJson
 import decompengine.project.GeneratedCValidationBudgetPolicy
 import decompengine.project.sha256
@@ -11,6 +11,7 @@ import decompengine.project.requireRecordedRepairValidationOutputQuota
 import decompengine.repair.*
 import decompengine.validation.ProcessInput
 import java.nio.file.Path
+import java.time.Instant
 import java.util.Base64
 import kotlinx.serialization.json.*
 import kotlin.test.*
@@ -973,42 +974,81 @@ class RecordedRepairValidationCasesTest {
             for (key in listOf("candidateId", "sourceSha256", "corpusSha256")) assertEquals(JsonNull, row.getValue(key))
         }
     }
-    @Test fun `validation discovery distinguishes inherited and own graph runs across operation windows`() {
+    @Test fun `validation discovery distinguishes inherited and own graph runs despite clock rollback across windows`() {
         val f = fixture(); val base = apiSnapshot(f)
+        // The input run started later than the selected attempt's start (10) after a clock rollback.
         val runs = (1..21).map { index -> base.runs.single().copy(
-            identity = RepairRecordedIdentity("run_$index", false), startedEpochMillis = when (index) { 1 -> 9; 21 -> 11; else -> 10 }) }
-        fun attempt(index: Int, run: RepairRecordedIdentity?) = RepairRecordedAttempt(
-            kind = RepairRecordedAttemptKind.FINALIZED, identity = RepairRecordedIdentity("revision_$index", false),
-            parent = null, ordinal = index, status = null, sourceRevisionSha256 = f.binding.proof.sourceRevisionSha256,
-            run = run, publicationMode = null, rollback = null, invocation = null, retainedCases = emptyList(),
-            iterationIndex = null, failureKind = RepairRecordedFailureKind.OTHER, before = null, after = null,
-            corpusSha256 = f.binding.proof.regressionCorpusSha256, validationObservation = f.binding)
+            identity = RepairRecordedIdentity("run_" + index.toString().padStart(8, '0'), false),
+            startedEpochMillis = when (index) { 1 -> 12; 21 -> 11; else -> 10 }) }
+        fun attempt(index: Int, run: RepairRecordedIdentity?, observation: RepairRecordedValidationObservation = f.binding) =
+            RepairRecordedAttempt(kind = RepairRecordedAttemptKind.FINALIZED, identity = RepairRecordedIdentity("revision_$index", false),
+                parent = null, ordinal = index, status = null, sourceRevisionSha256 = f.binding.proof.sourceRevisionSha256,
+                run = run, publicationMode = null, rollback = null, invocation = null, retainedCases = emptyList(),
+                iterationIndex = null, failureKind = RepairRecordedFailureKind.OTHER, before = null, after = null,
+                corpusSha256 = f.binding.proof.regressionCorpusSha256, validationObservation = observation)
         val snapshot = RepairHistorySnapshot(graph, 4, base.graphWire, base.corpusSha256, base.publishedHead,
             null, null, runs, listOf(attempt(1, runs.first().identity), attempt(2, runs.last().identity),
-                attempt(3, null), attempt(4, RepairRecordedIdentity("run_missing", false))), null, emptyList())
+                attempt(3, null), attempt(4, RepairRecordedIdentity("run_missing", false)),
+                attempt(5, runs.first().identity)), null, emptyList())
+        val changedReceipt = f.binding.copy(primary = f.binding.primary.copy(sha256 = "f".repeat(64)))
+        // A different artifact reference token (salted by the graph corpus) does not change the receipt commitment.
+        val inputObservation = f.binding.copy(primary = f.binding.primary.copy(artifact = RepairRecordedArtifactReference("old_token")))
+        val input = RepairHistorySnapshot("9".repeat(64), 4, base.graphWire, "d".repeat(64), base.publishedHead,
+            null, null, listOf(runs.first().copy(baselineValidationObservation = inputObservation)),
+            listOf(attempt(1, runs.first().identity, inputObservation), attempt(5, runs.first().identity, changedReceipt)), null, emptyList())
+        fun binding(boundRun: String = runs.last().identity.value, digest: String = graph) = WorkflowRepairBinding.decode(buildJsonObject {
+            put("schemaVersion", 1); put("jobId", apiJob); put("runId", apiRun); put("nonce", "nonce_1")
+            put("graphRunId", boundRun); put("graphSha256", digest); put("graphNodeId", "root_" + "1".repeat(24))
+            put("invocationId", "validation_" + "1".repeat(32))
+            for (key in listOf("sourceSha256", "receiptSha256", "profileSha256", "indexSha256", "corpusSha256"))
+                put(key, "b".repeat(64))
+        })
+        val selectedStart = Instant.ofEpochMilli(10)
+        val selectedAttempt = WorkflowAttempt(apiRun, apiJob, WorkflowKind.REPAIR, WorkflowRunState.COMPLETED, "v1",
+            selectedStart, selectedStart, Instant.ofEpochMilli(13), null, "source_" + "b".repeat(64), null,
+            WorkflowExecutionLimits(1000u, 1000u, 1024u, 0u), WorkflowTerminalReason.COMPLETED, null,
+            WorkflowCandidate("source_" + "b".repeat(64), "b".repeat(64)), null,
+            repairPublicationNonce = "nonce_1", repairBinding = binding())
+        assertTrue(runs.first().startedEpochMillis > requireNotNull(selectedAttempt.startedAt).toEpochMilli())
         val reads = mutableListOf<String>()
         val capture = captureValidationHistory(RepairRecordedHistorySelection(),
             { reads += "version"; "v1" }, { reads += "history"; RepairHistoryReadResult.recorded(snapshot) },
-            { reads += "start"; 10L })
-        assertEquals(listOf("version", "start", "history", "history", "version"), reads)
+            { reads += "origins"; WebValidationOriginInputs(selectedAttempt.repairBinding) {
+                reads += "input"; RepairHistoryReadResult.recorded(input) } })
+        assertEquals(listOf("version", "origins", "history", "input", "input", "history", "version"), reads)
         var version = "v1"
         assertEquals(409, assertFailsWith<WebAccessDenied> {
             captureValidationHistory(RepairRecordedHistorySelection(), { version },
-                { RepairHistoryReadResult.recorded(snapshot) }, { version = "v2"; 10L })
+                { RepairHistoryReadResult.recorded(snapshot) }, { version = "v2"; WebValidationOriginInputs() })
+        }.status)
+        var inputReads = 0
+        assertEquals(409, assertFailsWith<WebAccessDenied> {
+            captureValidationHistory(RepairRecordedHistorySelection(), { "v1" }, { RepairHistoryReadResult.recorded(snapshot) },
+                { WebValidationOriginInputs(binding()) {
+                    if (inputReads++ == 0) RepairHistoryReadResult.recorded(input) else RepairHistoryReadResult.unavailable()
+                } })
         }.status)
         val rows = webValidationHistory(apiJob, apiRun, capture).getValue("items").jsonArray.map { it.jsonObject }
         fun origins(kind: String) = rows.filter { it.getValue("ownerKind").jsonPrimitive.content == kind }
             .associate { it.getValue("ownerId").jsonPrimitive.content to it.getValue("origin").jsonPrimitive.content }
         assertEquals(mapOf("revision_1" to "inherited", "revision_2" to "this-attempt",
-            "revision_3" to "unknown", "revision_4" to "unknown"), origins("attempt"))
-        assertFalse("run_1" in origins("run-baseline")) // The enclosing old run is on page two.
-        assertEquals("this-attempt", origins("run-baseline")["run_20"]) // Equal start is part of this attempt.
-        assertEquals("this-attempt", origins("run-baseline")["run_21"])
-        val last = webValidationHistory(apiJob, apiRun, discoveryCapture(snapshot,
-            RepairRecordedHistorySelection(pageNumber = 2, expectedGraphSha256 = graph)).copy(attemptStartedMillis = 10))
+            "revision_3" to "unknown", "revision_4" to "unknown", "revision_5" to "unknown"), origins("attempt"))
+        assertFalse(runs.first().identity.value in origins("run-baseline")) // Input run is on page two.
+        assertEquals("unknown", origins("run-baseline")[runs[19].identity.value])
+        assertEquals("this-attempt", origins("run-baseline")[runs.last().identity.value])
+        val last = webValidationHistory(apiJob, apiRun, capture.copy(page = RepairRecordedHistoryPage.select(snapshot,
+            RepairRecordedHistorySelection(pageNumber = 2, expectedGraphSha256 = graph), 20)))
         val old = last.getValue("items").jsonArray.single().jsonObject
-        assertEquals("run_1", old.getValue("ownerId").jsonPrimitive.content)
+        assertEquals(runs.first().identity.value, old.getValue("ownerId").jsonPrimitive.content)
         assertEquals("inherited", old.getValue("origin").jsonPrimitive.content)
+        // A stale graph commitment or a conflicting input run ID cannot establish current ownership.
+        fun captureWith(bound: WorkflowRepairBinding) = captureValidationHistory(RepairRecordedHistorySelection(),
+            { "v1" }, { RepairHistoryReadResult.recorded(snapshot) },
+            { WebValidationOriginInputs(bound) { RepairHistoryReadResult.recorded(input) } })
+        assertNull(captureWith(binding(digest = "8".repeat(64))).ownGraphRunId)
+        val conflict = webValidationHistory(apiJob, apiRun, captureWith(binding(runs.first().identity.value)))
+            .getValue("items").jsonArray.first().jsonObject
+        assertEquals("unknown", conflict.getValue("origin").jsonPrimitive.content)
         // Classification must not alter receipt identity or its commitments.
         for (row in rows) {
             assertEquals(f.binding.candidate.value, row.getValue("candidateId").jsonPrimitive.content)
@@ -1016,10 +1056,31 @@ class RecordedRepairValidationCasesTest {
             assertEquals(f.binding.proof.regressionCorpusSha256, row.getValue("corpusSha256").jsonPrimitive.content)
         }
     }
-    @Test fun `validation discovery without attempt start has unknown origin`() {
+    @Test fun `validation discovery without durable binding or input graph has unknown origin`() {
         val result = webValidationHistory(apiJob, apiRun, discoveryCapture(discoverySnapshot(fixture(), count = 1)))
         for (row in result.getValue("items").jsonArray)
             assertEquals("unknown", row.jsonObject["origin"]?.jsonPrimitive?.content)
+    }
+    @Test fun `validation discovery uses historical admission input rather than later revision reuse`() {
+        val revision = "source_" + "b".repeat(64)
+        fun completed(id: String): WorkflowAttempt {
+            val at = Instant.ofEpochMilli(20)
+            return WorkflowAttempt(id, apiJob, WorkflowKind.RECONSTRUCT, WorkflowRunState.COMPLETED, "v_$id",
+                at, at, at, null, null, null, WorkflowExecutionLimits(1000u, 1000u, 1024u, 0u),
+                WorkflowTerminalReason.COMPLETED, null, WorkflowCandidate(revision, "b".repeat(64)), null)
+        }
+        fun accepted(attempt: WorkflowAttempt) = attempt.copy(acceptedRevision = WorkflowAcceptanceReference(apiJob, attempt.runId,
+            revision, "b".repeat(64), "node_1", "repair-graph", graph))
+        val first = accepted(completed("run_first"))
+        val second = completed("run_second")
+        val selected = completed(apiRun).copy(workflow = WorkflowKind.REPAIR, inputRevisionId = revision,
+            createdAt = Instant.ofEpochMilli(10), startedAt = Instant.ofEpochMilli(10))
+        val later = accepted(completed("run_later"))
+        fun snapshot(prior: List<WorkflowAttempt>) = WorkflowJobSnapshot(apiJob, "job_v1",
+            LegacyWorkflowObservation(graph, "uploaded", false), prior + selected + later, later.acceptedRevision)
+        assertEquals(first.runId, validationInputRunId(snapshot(listOf(first, second)), apiRun))
+        assertEquals(second.runId, validationInputRunId(snapshot(listOf(first.copy(acceptedRevision = null), second)), apiRun))
+        assertNull(validationInputRunId(snapshot(emptyList()), apiRun))
     }
     @Test fun `validation discovery retains selected historical corpus separately from current corpus`() {
         val f = fixture(); val result = webValidationHistory(apiJob, apiRun, discoveryCapture(discoverySnapshot(f, count = 1, pending = false)))
