@@ -430,6 +430,29 @@ it('keeps the same live node in each placement across every transition, with tex
   expect(await axeViolations(document.body)).toEqual([]);
 });
 
+it('keeps both live paragraphs mounted when session transitions happen before the first paint', async () => {
+  // Hold the live-region readiness frame so a connection and instance change must use
+  // the visible fallback paragraph without repurposing the original live node.
+  vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1));
+  vi.stubGlobal('cancelAnimationFrame', vi.fn());
+  const { session, gateway, data, region } = shell();
+  const header = region('header');
+  const page = region('page');
+  expect(header).not.toBeNull();
+  expect(page).not.toBeNull();
+  await act(async () => { await session.initialize({ kind: 'absent' }); });
+  gateway.bootstrap.mockResolvedValueOnce({ ...data, serverInstanceId: `${data.serverInstanceId ?? 'instance'}-changed` });
+  await act(async () => { await session.refresh(); });
+  expect(screen.getByText(/^Application instance changed\./)).toBeTruthy();
+  expect(region('header')).toBe(header);
+  expect(header?.textContent).toBe('');
+  await act(async () => { await session.logout(); });
+  expect(screen.getByText(/^You signed out of this browser/)).toBeTruthy();
+  expect(region('header')).toBe(header);
+  expect(region('page')).toBe(page);
+  expect(page?.textContent).toBe('');
+});
+
 it('moves focus from an activated Sign out button to the page notice', async () => {
   const { session, gateway } = shell();
   await act(async () => { await session.initialize({ kind: 'absent' }); });
