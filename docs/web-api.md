@@ -509,10 +509,13 @@ Reconciliation never executes a binary, model or adapter body.
 
 ### Admission and overload
 
-The following request-admission bounds are reported by `GET /api/v1/capacity` (`WebAdmissionLimits`).
-They do **not** cap all accepted TCP connections: the JDK can accept silent sockets before submitting an executor
-task, so neither the executor watchdog nor the listen backlog bounds those sockets. No accepted-connection count
-cap is configured here; that part of #589 remains open, and capacity occupancy is not a socket count.
+The installed launcher and Gradle `run` configure the JDK 21 HTTP provider to retain at most **128 TCP
+connections per listener**, including silent, queued, active and keep-alive connections. At that limit the
+provider closes additional connections before HTTP routing. It also applies transport timeouts of 600 seconds
+for the request and 3,600 seconds for the response, checked on the JDK timer tick. Direct JVM embeddings
+should pass `-Djdk.httpserver.maxConnections=128 -Dsun.net.httpserver.maxReqTime=600
+-Dsun.net.httpserver.maxRspTime=3600` at JVM startup. The JDK caches these settings on provider initialization.
+The capacity endpoint reports the application bounds below and samples executor occupancy.
 
 | Bound | Default | Enforcement |
 | --- | --- | --- |
@@ -520,7 +523,7 @@ cap is configured here; that part of #589 remains open, and capacity occupancy i
 | Overload responders | 2, no queue | Fixed `429 SERVER_BUSY` without routing, session or storage access |
 | Listen backlog | 64 | Kernel accept queue |
 | Header deadline | 10 s | From worker start through header parsing and header-limit/overload refusal cleanup; interruption aborts blocked socket-channel I/O even when response close is draining an unfinished body. Applies on the responder tier too; not to silent sockets before executor dispatch |
-| Request deadline | 30 s (120 s for multipart uploads) | Schedules `exchange.close()`; does not interrupt the worker or guarantee recovery from blocked refusal cleanup (see below) |
+| Request deadline | 30 s (120 s for multipart uploads) | Interrupts the owning worker to abort blocked socket I/O, including response cleanup |
 | Header count / bytes | 100 / 32 KiB | `431 HEADERS_TOO_LARGE`, `Connection: close` |
 | JSON response / request bodies | 1 MiB response; per-route request ceilings (1–4 KiB mutations) | Checked before serialization or parsing |
 | Upload body | 32 MiB | `413 UPLOAD_TOO_LARGE` |
@@ -531,17 +534,11 @@ A request that finds every worker and queue slot taken is answered immediately w
 `Connection: close`), in the same error envelope as every other denial. The 30-second guidance matches the configured
 request deadline; it is retry guidance, not a guarantee that a worker or capacity will be available then. If the responder
 pool is also busy, the connection is closed without a response; clients should treat a reset connection like `SERVER_BUSY`.
-Response bodies are produced in memory before writing, so a slow reader holds no storage descriptor while its response
-is written.
-
-**Remaining request-deadline gap (#589):** requests that pass header admission disable the interrupting header watchdog
-and rely on `exchange.close()` at the request deadline. An ordinary authorization or other routing refusal can block while
-closing its response, because the JDK drains an incomplete fixed-length or chunked request body. If that drain is already
-blocked, the later exchange close need not abort it; the worker and socket descriptor can remain occupied beyond the
-request budget. This includes unauthenticated refusals with otherwise admissible headers. The interrupting cleanup bound
-for early `431` header-limit and `429 SERVER_BUSY` refusals does not cover these ordinary refusals. Effective ordinary-refusal
-cancellation and real-listener qualification with peers held open remain required under #589; do not infer unconditional
-worker, staging or descriptor recovery from the configured request deadline or its closure counter.
+An expired request closes its exchange as the handler unwinds. The deadline scheduler only signals the owner,
+so cleanup on one request leaves other timers free to run. If the deadline expires during the durable audit
+append, the server delivers the interrupt after the write, fsync and channel close. The append continues
+to occupy its request worker until it finishes. An artifact download can renew on progress within
+its one-hour absolute lifetime. Event streams transfer ownership to the separately bounded stream executor.
 
 `GET`/`HEAD /api/v1/capacity` (session, no query) returns `capacity`: the limits above, sampled worker/queue/responder/
 stream occupancy, aggregate outcome counts for the listener lifetime (successful, client and server errors, closed

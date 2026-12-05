@@ -10,8 +10,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Request-admission defaults for one listener. These finite executor and request budgets
- * do not cap accepted TCP connections before executor dispatch. Capacity reports the configured values.
+ * Application-level request budgets for one listener. The launcher configures the JDK transport
+ * connection cap separately, before the provider initializes.
  */
 data class WebAdmissionLimits(
     val workerThreads: Int = 16,

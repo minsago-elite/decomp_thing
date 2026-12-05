@@ -1,9 +1,20 @@
 package decompengine.web
 
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+
+// Each admitted owner can have at most one outstanding interrupt. Platform threads isolate
+// blocking JDK channel interruption from both the timer and the virtual-thread scheduler.
+internal fun deadlineDeliveries(capacity: Int, name: String) = ThreadPoolExecutor(
+    capacity, capacity, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue(capacity),
+    Thread.ofPlatform().daemon().name(name, 0).factory(),
+)
 
 /** Owns bounded stream work independently of HTTP and workflow executors.
  * The router must authenticate before admission. Rejection leaves connection ownership with it.
@@ -14,6 +25,7 @@ internal class WebStreamResources(
     private val maximumPerSession: Int = 2,
     private val lifetimeMs: Long = 30_000,
     private val shutdownTimeoutMs: Long = 1000,
+    private val interruptWorker: (Thread) -> Unit = Thread::interrupt,
     /** Runs without the stream gate once a stopped resource releases its last reservation late. */
     private val onDrained: () -> Unit = {},
 ) : AutoCloseable {
@@ -28,6 +40,7 @@ internal class WebStreamResources(
     // separate executor so an uncooperative writer cannot prevent its socket being closed.
     private val workers = Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("decomp-web-stream-", 0).factory())
     private val cleanup = Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("decomp-web-stream-close-", 0).factory())
+    private val interrupts = deadlineDeliveries(maximumConnections, "decomp-web-stream-interrupt-")
     private val deadlines = ScheduledThreadPoolExecutor(1) { task ->
         Thread(task, "decomp-web-stream-deadline").apply { isDaemon = true }
     }.apply { removeOnCancelPolicy = true }
@@ -74,6 +87,7 @@ internal class WebStreamResources(
         internal var worker: Thread? = null
         internal var deadline: ScheduledFuture<*>? = null
         internal var cancelled = false
+        internal var interrupting = false
         internal var workDone = false
         private var cleanupStarted = false
         internal var cleanupDone = false
@@ -81,11 +95,20 @@ internal class WebStreamResources(
 
         override fun close() {
             synchronized(gate) {
-                if (this !in leases) return
+                if (this !in leases || cancelled) return
                 cancelled = true
-                worker?.interrupt()
+                worker?.let { owner ->
+                    // A stream has its own single-use worker. Retain the lease through delivery.
+                    interrupting = true
+                    interrupts.execute {
+                        try { interruptWorker(owner) } finally {
+                            synchronized(gate) { interrupting = false }
+                            release(this)
+                        }
+                    }
+                }
+                requestCleanup()
             }
-            requestCleanup()
         }
 
         internal fun requestCleanup() = synchronized(gate) {
@@ -108,7 +131,7 @@ internal class WebStreamResources(
 
     private fun release(lease: Lease) {
         val drained = synchronized(gate) {
-            lease.workDone && lease.cleanupDone && leases.remove(lease) && stopped && leases.isEmpty()
+            lease.workDone && lease.cleanupDone && !lease.interrupting && leases.remove(lease) && stopped && leases.isEmpty()
         }
         // An owner whose bounded shutdown gave up must still learn when the last stream finally ends.
         if (drained) try { onDrained() } catch (_: Exception) { /* The owner reports its own cleanup failure. */ }
@@ -119,6 +142,7 @@ internal class WebStreamResources(
         val active = synchronized(gate) { stopped = true; leases.toList() }
         active.forEach { it.close() }
         deadlines.shutdownNow()
+        interrupts.shutdown()
         workers.shutdown()
         cleanup.shutdown()
         val until = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(shutdownTimeoutMs)
@@ -130,7 +154,7 @@ internal class WebStreamResources(
         val workersStopped = await(workers)
         val cleanupStopped = await(cleanup)
         val deadlinesStopped = await(deadlines)
-        return workersStopped && cleanupStopped && deadlinesStopped && snapshot().active == 0
+        return await(interrupts) && workersStopped && cleanupStopped && deadlinesStopped && snapshot().active == 0
     }
 
     override fun close() { shutdown() }
@@ -142,6 +166,7 @@ internal class WebStreamResources(
  */
 internal class WebRequestDeadline(
     private val scheduler: java.util.concurrent.ScheduledExecutorService,
+    private val deliveries: Executor,
     private val target: AutoCloseable,
     initialMs: Long,
     private val idleMs: Long = DOWNLOAD_IDLE_MS,
@@ -152,11 +177,63 @@ internal class WebRequestDeadline(
     private var lastRenewal = started
     @Volatile var expired = false
         private set
+    private var auditAppend = false
+    private var pendingInterrupt = false
+    private var delivery: CompletableFuture<Void>? = null
+    private var generation = 0L
     private var future: ScheduledFuture<*>? = schedule(initialMs)
 
-    private fun schedule(delayMs: Long): ScheduledFuture<*>? = try {
-        scheduler.schedule({ expired = true; try { target.close() } catch (_: Exception) {} }, delayMs, TimeUnit.MILLISECONDS)
-    } catch (_: java.util.concurrent.RejectedExecutionException) { expired = true; null }
+    // A cancelled future may already be running and waiting for the monitor. Only the
+    // current generation may interrupt the owner. The callback must never perform blocking I/O.
+    private fun schedule(delayMs: Long): ScheduledFuture<*>? {
+        val ticket = ++generation
+        return try {
+            scheduler.schedule({
+                synchronized(this) {
+                    if (ticket == generation) {
+                        expired = true
+                        pendingInterrupt = true
+                        if (!auditAppend) {
+                            delivery = CompletableFuture.runAsync({
+                                val claimed = synchronized(this) { claimInterrupt() }
+                                if (claimed) deliverExpiry()
+                            }, deliveries)
+                        }
+                    }
+                }
+            }, delayMs, TimeUnit.MILLISECONDS)
+        } catch (_: java.util.concurrent.RejectedExecutionException) { expired = true; null }
+    }
+
+    // Called under the state monitor. Only the claimant may touch the target, outside the monitor.
+    private fun claimInterrupt(): Boolean {
+        if (!pendingInterrupt || auditAppend) return false
+        pendingInterrupt = false
+        return true
+    }
+
+    private fun deliverExpiry() {
+        try { target.close() } catch (_: Exception) {}
+    }
+
+    // On return, any already-started delivery has finished. WebAuditLog can drain its flag
+    // before opening a channel. Expiry still advances on time while the transaction owns it.
+    fun beginAuditAppend() {
+        val dispatched = synchronized(this) {
+            auditAppend = true
+            delivery
+        }
+        dispatched?.join()
+    }
+
+    fun endAuditAppend() {
+        val deferred = synchronized(this) {
+            auditAppend = false
+            claimInterrupt()
+        }
+        // Runs on the request owner after the durable channel has closed.
+        if (deferred) deliverExpiry()
+    }
 
     /** Called after successful progress; renewals are coalesced to at most one per second. */
     fun renew() = synchronized(this) {
@@ -168,7 +245,28 @@ internal class WebRequestDeadline(
         future = schedule(minOf(idleMs, remaining))
     }
 
-    fun cancel() = synchronized(this) { future?.cancel(false); Unit }
+    private fun retire() {
+        generation++
+        pendingInterrupt = false
+        future?.cancel(false)
+        future = null
+    }
+
+    // Atomic handoff from header parsing. An expired watchdog still owns refusal cleanup.
+    @Synchronized fun cancelIfLive(): Boolean {
+        if (expired || future == null) return false
+        retire()
+        return true
+    }
+
+    fun cancel() {
+        val dispatched = synchronized(this) {
+            retire()
+            delivery
+        }
+        // Join even a queued delivery before returning this worker to its admission pool.
+        dispatched?.join()
+    }
 
     companion object {
         // Identity-keyed per request: HttpExchange attributes are shared by every exchange of one HttpContext.
