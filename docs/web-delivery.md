@@ -105,6 +105,52 @@ round-trip latency. Record 20 cold loads and 50 interactions per workload; repor
 median/p95 and failures. Empty browser cache/storage and a fresh process define
 cold load; warm data is measured separately. Do not hide failing runs as outliers.
 
+The packaged D0 dashboard gate currently enforces four measures: ready-dashboard
+p95, first data-page response p95, peak browser heap, and incremental server RSS
+above a warmed idle baseline. It runs twenty cold loads against distinct server
+processes, using the checked-in 10,000-job fixture and the selected loopback or
+constrained profile. The constrained profile applies four-times CPU throttling,
+100 ms network latency, 10 Mbit/s download and 2 Mbit/s upload. Both profiles
+retain the complete report on success or failure. The 50-page keyboard traversal
+reports its own p95; this network-dependent measure does not stand in for local
+interaction-feedback latency. Request-head bytes are
+reconstructed from CDP's method, URL and header metadata, not captured from the
+wire; response bytes use CDP transfer accounting. For the recorded D0 job API
+requests, the driver also enforces an 8 KiB request-head ceiling, a 1 MiB
+response-transfer ceiling and a 6 s end-to-end request ceiling; the cancellation
+control reads the paused response body to measure its complete size. Other
+request timings, startup latency and forced-scan latency are diagnostics. The
+broader local interaction-feedback p95 and non-job API limits still require
+their own measured gate before they can be reported as qualified.
+
+Each D0 fresh-process sample also retains the service's one-line startup-seed
+observation. Its version 1 JSON contains only `seedStatus`, retained `seedRows`,
+retained `seedBytes`, and `initializationMs`; it excludes job identities, labels,
+paths, digests, exception text, and credentials. `seedStatus` is `seeded`,
+`disabled`, `ineligible`, or `no-data`. The row and byte counts describe only a
+retained dashboard image; `seedBytes` includes its retained storage-stamp charge
+and is not disk usage or JVM heap. `initializationMs` measures successful
+`WebJobService` initialization through recovery and retention-worker startup,
+captured before diagnostic output; it excludes later listener, bootstrap, and
+session readiness. A `seeded` observation proves image creation at startup, not
+that the first request later adopts it: request-time validation may discard a
+stale image. The packaged scale gate requires all 20 ordinary cold samples and
+the separate memory-baseline process to report the complete fixture image, and
+requires all three induced-deadline controls to report seeding disabled.
+Dashboard search fields accept at most 256 characters. A direct URL with an
+overlong or otherwise invalid saved filter is rejected before the jobs API read
+and shows the bounded “The saved filters are invalid. Reset filters to load
+jobs.” recovery message; the packaged scale control verifies both the response
+and the absence of a job-list request.
+Forced-scan controls verify that an over-deadline library returns no partial rows,
+shows a bounded listing-limit error, and recommends narrowing filters.
+The packaged forced-scan browser control induces this existing refusal path with
+a diagnostic-only 1 ms collection deadline in a fresh, unseeded JVM; the override
+is rejected unless startup seeding is disabled and can never exceed the production
+5 s default. All three samples must capture the same request's 503/LISTING_LIMIT
+response body and rendered refusal UI. This proves the error contract, not natural
+exhaustion of the production deadline.
+
 | Metric | Initial acceptance budget and measurement | Fixture / owner |
 | --- | --- | --- |
 | Entry payload | ≤150 KiB gzip-9 combined HTML + initial JS/CSS; ≤500 KiB gzip-9 all UI resources excluding private maps; sum exact shipped bytes and identify lazy chunks | Asset manifest; #151 #157 #219 |
@@ -134,7 +180,12 @@ is not evidence/activity readiness: those routes intentionally require explicit 
 each layout/contrast/focus pass, the audit activates the activity/exploration/history/receipt
 controls and requires populated content and successful reads. The source-search form and
 populated results each have independent route coverage, and visible input values and placeholders
-are included in contrast measurements. The audit also submits the job-library filename filter 50
+are included in contrast measurements. Each explicit action's page, action, context, elapsed time
+and ordered fixture reads are validated against the trusted fixture contract. The finite,
+nonnegative raw interaction samples are tied to those records and their samples/median/p95 summary
+is recomputed into `report.json`; they have no interaction budget, so that summary is not a qualified
+interaction p95 threshold. The navigation gate asserts p95 ≤1.5 s cold, ≤100 ms feedback and ≤500 ms
+first route data. The audit also submits the job-library filename filter 50
 times, alternating between `audit-filter-match` and clearing that filter. Each timed action starts
 with focus on the submit button, so a previous sample's focus cannot satisfy the next one. It
 measures local feedback when the applied query and visible status survive a later animation-frame
@@ -161,8 +212,8 @@ contract's job, run, revision, file, source digest and metadata version. Each ph
 raw p95 at exactly ≤100 ms feedback and ≤500 ms first data (metadata or chunk). The report keeps the
 raw samples and recomputed summaries, and compaction retains every request in the filter and
 source-open windows so an unexpected request is still rejected. Fixture API responses are
-loopback contract fixtures, so these timings exclude server latency and storage. They do not
-measure the constrained 4× CPU / 10 Mbit profile, cross-engine source-open timing (Playwright
+loopback contract fixtures, so these timings exclude server latency and storage. Under the opt-in constrained profile they are recorded
+without budgets; they do not measure cross-engine source-open timing (Playwright
 engines opt out of this Chromium DevTools measurement) or compositor presentation and pixel
 scanout. A phase is "ready" when Chromium's DOM state is unchanged across two consecutive
 `requestAnimationFrame` observations (10 s hard deadline); that is DOM readiness, not a
@@ -172,10 +223,23 @@ median/p95 values.
 
 The API reads in this mode are contract fixtures fulfilled in DevTools; the document, CSP,
 chunks and worker are real packaged responses. That isolates browser-side navigation and
+rendering work. The default `--profile reference` preserves browser defaults and applies the
+documented navigation budgets. An opt-in `--profile constrained` applies the constrained measurement profile above (4× CPU,
+10 Mbit/s download, 2 Mbit/s upload, 100 ms latency) to each audit page target. It records and validates the same timing
+evidence (navigation, filter and source-open) but does not apply the reference timing thresholds; it creates no new interaction budget
+or CI gate. The profile does not create a fresh browser process per cold load, measure server
+latency or establish a cross-engine result. A local reference-profile run on a development host
+measured cold p95 0.25–0.94 s, feedback p95 39–64 ms and first data p95 61–86 ms; CI retains its
+own numbers.
+
+
+The API reads in this mode are contract fixtures fulfilled in DevTools; the document, CSP,
+chunks and worker are real packaged responses. That isolates browser-side navigation and
 rendering work. The filter workload renders one fixture row, so it does not measure scanning a
-large server-side job library. It is not the constrained 4× CPU / 10 Mbit profile, a fresh browser
+large server-side job library. It is not a fresh browser
 process per cold load, a server-latency measurement or a cross-engine filter result. Tabs and
-dialogs remain outside this timing qualification; the constrained profile also remains unmeasured. CI
+dialogs remain outside this timing qualification; constrained-profile filter and source-open samples are recorded
+but not gated. CI
 retains its own raw and summary timing evidence.
 
 Heavy browser work is bounded rather than deferred: source previews read at most one
