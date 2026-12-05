@@ -85,6 +85,7 @@ internal class WebStreamResources(
 
     internal inner class Lease internal constructor(internal val owner: String, private val connection: AutoCloseable) : AutoCloseable {
         internal var worker: Thread? = null
+        private var cleaner: Thread? = null
         internal var deadline: ScheduledFuture<*>? = null
         internal var cancelled = false
         internal var interrupting = false
@@ -97,11 +98,12 @@ internal class WebStreamResources(
             synchronized(gate) {
                 if (this !in leases || cancelled) return
                 cancelled = true
-                worker?.let { owner ->
-                    // A stream has its own single-use worker. Retain the lease through delivery.
+                // Work and cleanup each have a single-use thread. Retain the lease through delivery.
+                val owners = listOfNotNull(worker, cleaner)
+                if (owners.isNotEmpty()) {
                     interrupting = true
                     interrupts.execute {
-                        try { interruptWorker(owner) } finally {
+                        try { owners.forEach(interruptWorker) } finally {
                             synchronized(gate) { interrupting = false }
                             release(this)
                         }
@@ -114,18 +116,24 @@ internal class WebStreamResources(
         internal fun requestCleanup() = synchronized(gate) {
             if (cleanupStarted) return@synchronized
             cleanupStarted = true
-            deadline?.cancel(false)
             try {
                 cleanup.execute {
                     var succeeded = false
+                    // Closing can block draining unread request input. The lifetime stays armed until it
+                    // returns, and a lease that has already ended closes under a pending interrupt.
+                    if (synchronized(gate) { cleaner = Thread.currentThread(); cancelled }) Thread.currentThread().interrupt()
                     try { connection.close(); succeeded = true }
                     catch (_: Exception) { /* Retain the reservation if closure could not be established. */ }
                     finally {
-                        synchronized(gate) { cleanupDone = succeeded; cleanupFailed = !succeeded }
+                        synchronized(gate) {
+                            cleaner = null
+                            deadline?.cancel(false)
+                            cleanupDone = succeeded; cleanupFailed = !succeeded
+                        }
                         release(this)
                     }
                 }
-            } catch (_: Exception) { cleanupFailed = true }
+            } catch (_: Exception) { cleanupFailed = true; deadline?.cancel(false) }
         }
     }
 

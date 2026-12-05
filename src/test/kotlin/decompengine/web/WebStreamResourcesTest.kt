@@ -230,6 +230,24 @@ class WebStreamResourcesTest {
         } finally { assertTrue(resources.shutdown()) }
     }
 
+    @Test fun `deadline interrupts a cleanup that blocks after its work has finished`() {
+        val resources = WebStreamResources(maximumConnections = 1, lifetimeMs = 1000)
+        val closing = CountDownLatch(1); val interrupted = CountDownLatch(1)
+        try {
+            // Stands in for a response close that drains request input its peer never sends.
+            resources.submit(session("a"), AutoCloseable {
+                closing.countDown()
+                try { CountDownLatch(1).await() } catch (_: InterruptedException) { interrupted.countDown() }
+            }) {}
+            await(closing)
+            deny("STREAM_LIMIT") { resources.submit(session("b"), AutoCloseable {}) {} }
+            await(interrupted); released(resources)
+            assertEquals(0, resources.snapshot().cleanupFailures)
+            resources.submit(session("b"), AutoCloseable {}) {}
+            released(resources)
+        } finally { assertTrue(resources.shutdown()) }
+    }
+
     @Test fun `blocked stream interrupt retains its lease through cleanup and bounded shutdown`() {
         val delivering = CountDownLatch(1)
         val releaseDelivery = CountDownLatch(1)
