@@ -202,12 +202,15 @@ catalog read for artifacts bound to the job and attempt. When a result revision
 is available, the reader can filter the catalog to that revision. The Evidence
 view also links the exploration and validation reports.
 
-Each history row also links its attempt's artifacts: the Evidence view opens with
-`?artifacts=run` and reads the catalog bound to that `runId`. After link navigation, the catalog
-scrolls its heading into view and focuses it if focus is available or still belongs to
-the route heading, the catalog heading, or the control that requested the read. After you activate Compare, its button regains focus when the
-comparison finishes unless you move focus elsewhere in the meantime. Back, Forward and reload preserve the browser’s scroll position. A page whose binding names
-another attempt is withheld. The row shows the attempt's recorded acceptance as readable
+Each history row also links its attempt's artifacts. The Evidence view opens with
+`?artifacts=run` and reads the catalog bound to that `runId`. When a read started by
+the link succeeds, it focuses the catalog heading and scrolls it into view if focus
+is free or still belongs to the route heading, the catalog heading, or the control
+that started the read. On Back, Forward, and reload, any focus the catalog moves
+leaves scroll restoration to the browser. If the browser blurs a focused Compare
+button when it becomes disabled, focus returns to the button when it is enabled
+again, provided focus is still available. A page whose binding names another
+attempt is withheld. The row shows the attempt's recorded acceptance as readable
 copy beside its recorded value (#502).
 
 Every attempt view has a **This attempt and the job** section. It states that the page's
