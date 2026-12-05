@@ -450,8 +450,8 @@ internal object WebProgramStructureBuilder {
         WebStructureParse(null, WebStructureOutcome("invalid", "MODEL_MALFORMED"))
     }
 
-    fun parsePlan(bytes: ByteArray): WebStructureParse<ModulePlan> = try {
-        val plan = ModulePlanJson.readCanonical(bytes, MAXIMUM_PLAN_BYTES) { parseCheckpoint() }
+    fun parsePlan(bytes: ByteArray, timing: ((String, Long) -> Unit)? = null): WebStructureParse<ModulePlan> = try {
+        val plan = ModulePlanJson.readCanonical(bytes, MAXIMUM_PLAN_BYTES, { parseCheckpoint() }, timing)
         validatePlan(plan, emptyList(), RetainedBudget(0, "PLAN_RETAINED_BYTES_EXCEEDED"))
         WebStructureParse(plan, WebStructureOutcome.AVAILABLE)
     } catch (failure: WebStructureFailure) { WebStructureParse(null, WebStructureOutcome(failure.state, failure.reason)) }
@@ -474,20 +474,27 @@ internal object WebProgramStructureBuilder {
         timing: ((String, Long) -> Unit)?,
         retention: ((WebStructureRetention) -> Unit)?,
     ): WebProgramStructureIndex {
-        fun <R> committed(declaration: String, maximum: Int, phase: String,
+        fun <T> measured(phase: String, action: () -> T): T {
+            if (timing == null) return action()
+            val started = System.nanoTime()
+            return try { action() } finally { timing(phase, System.nanoTime() - started) }
+        }
+        fun <R> committed(declaration: String, maximum: Int, readPhase: String, parsePhase: String,
             parse: (ByteArray) -> WebStructureParse<R>): () -> WebStructureEvidence<R> = {
             val file = checkNotNull(evidenceFile(profile, manifest, declaration))
-            val bytes = readEvidence(file, maximum)
+            val bytes = measured(readPhase) { readEvidence(file, maximum) }
             if (bytes == null) WebStructureEvidence(null, null, null)
             else {
-                val started = System.nanoTime()
-                val parsed = try { parse(bytes) } finally { timing?.invoke(phase, System.nanoTime() - started) }
+                val parsed = measured(parsePhase) { parse(bytes) }
                 // readEvidence has already matched the stable read's digest to this manifest entry.
                 WebStructureEvidence(file.sha256, bytes.size.toLong(), file.sha256, parsed)
             }
         }
-        return build(snapshot, profile, manifest, committed("program-model-evidence", MAXIMUM_MODEL_BYTES, "parse-model", ::parseModel),
-            committed("module-plan-evidence", MAXIMUM_PLAN_BYTES, "parse-canonical-plan", ::parsePlan), timing, retention)
+        return build(snapshot, profile, manifest,
+            committed("program-model-evidence", MAXIMUM_MODEL_BYTES, "read-model-evidence", "parse-model", ::parseModel),
+            committed("module-plan-evidence", MAXIMUM_PLAN_BYTES, "read-plan-evidence", "parse-canonical-plan") {
+                parsePlan(it, timing)
+            }, timing, retention)
     }
 
     /**
@@ -533,7 +540,7 @@ internal object WebProgramStructureBuilder {
         val modelFile = evidenceFile(profile, manifest, "program-model-evidence")
             ?: return result(WebStructureOutcome("not-recorded",
                 if (declaredPath(profile, "program-model-evidence") == null) "PROFILE_DECLARES_NO_MODEL" else "MODEL_NOT_RECORDED"))
-        val modelRead = measured("read-model-evidence") { readModel().committed(modelFile) }
+        val modelRead = readModel().committed(modelFile)
             ?: return result(WebStructureOutcome("limit-exceeded", "MODEL_BYTES_EXCEEDED"))
         val model = WebStructureRecord(modelFile.path, modelFile.sha256, modelRead.sizeBytes)
         val parsed = modelRead.parse.value ?: return result(modelRead.parse.outcome, model)
@@ -572,7 +579,7 @@ internal object WebProgramStructureBuilder {
         var plan: ModulePlan? = null
         var resolutions: List<List<IntArray>> = emptyList()
         if (planFile != null) {
-            val read = measured("read-plan-evidence") { readPlan().committed(planFile) }
+            val read = readPlan().committed(planFile)
             if (read == null) planOutcome = WebStructureOutcome("limit-exceeded", "PLAN_BYTES_EXCEEDED")
             else {
                 planRecord = WebStructureRecord(planFile.path, planFile.sha256, read.sizeBytes)

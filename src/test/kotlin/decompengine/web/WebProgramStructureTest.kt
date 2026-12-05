@@ -1501,6 +1501,34 @@ class WebProgramStructureTest {
         val descriptorPath = "reports/runs/$runId/source-tree/reports/build_contract.json"
     }
 
+    @Test fun `canonical plan read reports each parser subphase once`() {
+        val capture = StreamingCapture()
+        val index = capture.read()
+        assertEquals("available", index.planOutcome.state)
+        val parserPhases = listOf("scan-nesting", "parse-plan-json", "render-canonical-plan")
+        assertEquals(parserPhases, capture.phases.filter { it in parserPhases })
+        assertEquals(1, capture.phases.count { it == "parse-canonical-plan" })
+    }
+
+    @Test fun `canonical evidence reads finish before model and plan parsing begins`() {
+        val revision = standard()
+        data class Interval(val phase: String, val nanos: Long, val reportedAt: Long)
+        val intervals = mutableListOf<Interval>()
+        val index = revision.evidence.readStructureMeasured(revision.reference, revision.cache, { phase, nanos ->
+            intervals += Interval(phase, nanos, System.nanoTime())
+        }) { index, _ -> index }
+        assertTrue(index.available)
+        assertEquals("available", index.planOutcome.state)
+        for ((readPhase, parsePhase) in listOf("read-model-evidence" to "parse-model", "read-plan-evidence" to "parse-canonical-plan")) {
+            val read = intervals.single { it.phase == readPhase }
+            val parse = intervals.single { it.phase == parsePhase }
+            assertTrue(intervals.indexOf(read) < intervals.indexOf(parse), "$readPhase must report before $parsePhase")
+            // The reported parse duration must fit entirely after the read callback,
+            // which runs synchronously before the parser starts.
+            assertTrue(parse.nanos <= parse.reportedAt - read.reportedAt, "$readPhase overlaps $parsePhase")
+        }
+    }
+
     @Test fun `streaming warm hit compares twice without full metadata reads or parsing`() {
         val capture = StreamingCapture()
         val first = capture.read()
