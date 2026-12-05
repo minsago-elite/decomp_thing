@@ -973,6 +973,54 @@ class RecordedRepairValidationCasesTest {
             for (key in listOf("candidateId", "sourceSha256", "corpusSha256")) assertEquals(JsonNull, row.getValue(key))
         }
     }
+    @Test fun `validation discovery distinguishes inherited and own graph runs across operation windows`() {
+        val f = fixture(); val base = apiSnapshot(f)
+        val runs = (1..21).map { index -> base.runs.single().copy(
+            identity = RepairRecordedIdentity("run_$index", false), startedEpochMillis = when (index) { 1 -> 9; 21 -> 11; else -> 10 }) }
+        fun attempt(index: Int, run: RepairRecordedIdentity?) = RepairRecordedAttempt(
+            kind = RepairRecordedAttemptKind.FINALIZED, identity = RepairRecordedIdentity("revision_$index", false),
+            parent = null, ordinal = index, status = null, sourceRevisionSha256 = f.binding.proof.sourceRevisionSha256,
+            run = run, publicationMode = null, rollback = null, invocation = null, retainedCases = emptyList(),
+            iterationIndex = null, failureKind = RepairRecordedFailureKind.OTHER, before = null, after = null,
+            corpusSha256 = f.binding.proof.regressionCorpusSha256, validationObservation = f.binding)
+        val snapshot = RepairHistorySnapshot(graph, 4, base.graphWire, base.corpusSha256, base.publishedHead,
+            null, null, runs, listOf(attempt(1, runs.first().identity), attempt(2, runs.last().identity),
+                attempt(3, null), attempt(4, RepairRecordedIdentity("run_missing", false))), null, emptyList())
+        val reads = mutableListOf<String>()
+        val capture = captureValidationHistory(RepairRecordedHistorySelection(),
+            { reads += "version"; "v1" }, { reads += "history"; RepairHistoryReadResult.recorded(snapshot) },
+            { reads += "start"; 10L })
+        assertEquals(listOf("version", "start", "history", "history", "version"), reads)
+        var version = "v1"
+        assertEquals(409, assertFailsWith<WebAccessDenied> {
+            captureValidationHistory(RepairRecordedHistorySelection(), { version },
+                { RepairHistoryReadResult.recorded(snapshot) }, { version = "v2"; 10L })
+        }.status)
+        val rows = webValidationHistory(apiJob, apiRun, capture).getValue("items").jsonArray.map { it.jsonObject }
+        fun origins(kind: String) = rows.filter { it.getValue("ownerKind").jsonPrimitive.content == kind }
+            .associate { it.getValue("ownerId").jsonPrimitive.content to it.getValue("origin").jsonPrimitive.content }
+        assertEquals(mapOf("revision_1" to "inherited", "revision_2" to "this-attempt",
+            "revision_3" to "unknown", "revision_4" to "unknown"), origins("attempt"))
+        assertFalse("run_1" in origins("run-baseline")) // The enclosing old run is on page two.
+        assertEquals("this-attempt", origins("run-baseline")["run_20"]) // Equal start is part of this attempt.
+        assertEquals("this-attempt", origins("run-baseline")["run_21"])
+        val last = webValidationHistory(apiJob, apiRun, discoveryCapture(snapshot,
+            RepairRecordedHistorySelection(pageNumber = 2, expectedGraphSha256 = graph)).copy(attemptStartedMillis = 10))
+        val old = last.getValue("items").jsonArray.single().jsonObject
+        assertEquals("run_1", old.getValue("ownerId").jsonPrimitive.content)
+        assertEquals("inherited", old.getValue("origin").jsonPrimitive.content)
+        // Classification must not alter receipt identity or its commitments.
+        for (row in rows) {
+            assertEquals(f.binding.candidate.value, row.getValue("candidateId").jsonPrimitive.content)
+            assertEquals(f.binding.proof.sourceRevisionSha256, row.getValue("sourceSha256").jsonPrimitive.content)
+            assertEquals(f.binding.proof.regressionCorpusSha256, row.getValue("corpusSha256").jsonPrimitive.content)
+        }
+    }
+    @Test fun `validation discovery without attempt start has unknown origin`() {
+        val result = webValidationHistory(apiJob, apiRun, discoveryCapture(discoverySnapshot(fixture(), count = 1)))
+        for (row in result.getValue("items").jsonArray)
+            assertEquals("unknown", row.jsonObject["origin"]?.jsonPrimitive?.content)
+    }
     @Test fun `validation discovery retains selected historical corpus separately from current corpus`() {
         val f = fixture(); val result = webValidationHistory(apiJob, apiRun, discoveryCapture(discoverySnapshot(f, count = 1, pending = false)))
         assertEquals("d".repeat(64), result.getValue("corpusSha256").jsonPrimitive.content)

@@ -70,6 +70,7 @@ it('keeps the restored validation report and resolved source link while the arti
   try {
     render(<App basePath="/nested" session={auth} />);
     await screen.findByRole('heading', { level: 1, name: 'Attempt evidence' });
+    expect(await screen.findByText('Inherited with the input revision')).toBeTruthy();
     fireEvent.click(await screen.findByRole('button', { name: 'Find matching source snapshot' }));
     const sourceLink = await screen.findByRole('link', { name: 'Open source with this validated digest' });
     const validationReads = reads('validationHistory', 'report', 'revisionDirectory');

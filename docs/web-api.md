@@ -2634,6 +2634,20 @@ checks around the capture. It does not read a selected receipt or source body.
 disclosed owner and candidate identities; withheld references cannot select evidence.
 Each inspectable owner carries the source and corpus commitments of its own recorded
 operation. An older receipt corpus can differ from the history's current corpus.
+Each owner also carries `origin`, relative to the selected durable attempt's recorded
+start: `this-attempt` when its owning graph run started at or after that start,
+`inherited` when it started earlier, or `unknown` when the attempt start or owning
+graph run is unavailable. This is recorded timing metadata, not independent
+execution or acceptance evidence. An older API response without this optional
+field is displayed as unknown. The owner kind/id and selected receipt commitments
+remain the selectors regardless of origin.
+
+Standalone build and validate workflows are currently unsupported
+(`WORKFLOW_NOT_IMPLEMENTED` in bootstrap capabilities); this history links the
+compilation and behavior observations produced inside reconstruction/repair, not
+standalone build or validate attempts. If a standalone workflow is registered in
+future, its recorded validator owners must participate in this same linkage.
+
 Absent and unavailable history remain distinct states with null graph, population
 and navigation fields. Discovery and receipt projection share one admission slot.
 

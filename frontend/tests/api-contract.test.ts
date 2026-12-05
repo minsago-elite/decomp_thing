@@ -222,6 +222,19 @@ describe('generated v1 contract pipeline', () => {
       candidateId: null, sourceSha256: null, corpusSha256: null }] } };
     expect(decodeResponse(JSON.stringify(withheld), 'validationHistory').data.items[0]?.canInspect).toBe(false);
   });
+  it('decodes validation origin enums and accepts legacy owners without an origin', () => {
+    const document = decodeResponse(fixture('validation-history'), 'validationHistory');
+    const owner = document.data.items[0]!;
+    expect(owner.origin).toBe('inherited');
+    const readOrigin = (row: unknown) => decodeResponse(JSON.stringify({ ...document, data: {
+      ...document.data, items: [row],
+    } }), 'validationHistory').data.items[0]?.origin;
+    expect(readOrigin({ ...owner, origin: 'this-attempt' })).toBe('this-attempt');
+    expect(readOrigin({ ...owner, origin: 'unknown' })).toBe('unknown');
+    const legacy = { ...owner }; delete legacy.origin;
+    expect(readOrigin(legacy)).toBeUndefined();
+    expect(() => readOrigin({ ...owner, origin: 'unrelated' })).toThrow(ApiClientError);
+  });
   it('rejects contradictory validation discovery authority inspection identities and page navigation', () => {
     const document = decodeResponse(fixture('validation-history'), 'validationHistory'), value = document.data, item = value.items[0]!;
     const invalid = [{ ...value, authority: 'canonical-validation' }, { ...value, state: 'not-recorded' },
