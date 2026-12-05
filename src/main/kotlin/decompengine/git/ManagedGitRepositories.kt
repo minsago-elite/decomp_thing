@@ -749,7 +749,7 @@ class ManagedGitRepositories(
                 throw ManagedGitException("WORKTREE_BUSY", "Another repository operation is still running for this job.")
             }
             val retirements = retirementCandidates(operations)
-            if (operations.size - retirements.size >= MAX_OPERATIONS || executor.queue.remainingCapacity() == 0) {
+            if (operations.size > MAX_OPERATIONS || operations.size - retirements.size >= MAX_OPERATIONS || executor.queue.remainingCapacity() == 0) {
                 throw ManagedGitException("QUOTA_EXCEEDED", "Repository operation capacity is exhausted. Review existing operations first.")
             }
             refusing { validate(runner, located, request) }
@@ -1245,10 +1245,10 @@ class ManagedGitRepositories(
             val missing = retired.count { (record, _) -> Files.notExists(file(record), NOFOLLOW_LINKS) }
             val count = Files.newDirectoryStream(operations).use { files ->
                 files.filter { OPERATION_ID.matches(it.fileName.toString().removeSuffix(".json")) && it.fileName.toString().endsWith(".json") }
-                    .take(MAX_OPERATIONS + 2).count()
+                    .take(MAX_OPERATIONS + 1).count()
             }
-            // Recovery never introduces more than the existing bounded scan can account for.
-            require(count <= MAX_OPERATIONS + 1 && count - (if (replacementPresent) 1 else 0) + missing <= MAX_OPERATIONS + 1)
+            // Even rollback remains within the same strict admitted operation-record quota.
+            require(count <= MAX_OPERATIONS && count - (if (replacementPresent) 1 else 0) + missing <= MAX_OPERATIONS)
             Files.deleteIfExists(file(replacement))
             GitStorage.forceDirectory(operations)
             for ((record, bytes) in retired) {
@@ -1395,8 +1395,8 @@ class ManagedGitRepositories(
         const val MAX_QUEUED = 8
         const val MAX_RECORD_BYTES = 16 * 1024
         private const val ADMISSION_JOURNAL = ".admission-journal.json"
-        // The bounded scan sees at most MAX_OPERATIONS + 1 records, so at most two retire.
-        private const val MAX_ADMISSION_RETIREMENTS = 2
+        // A valid admission owns at most MAX_OPERATIONS records; at most one retires.
+        private const val MAX_ADMISSION_RETIREMENTS = 1
         private const val MAX_ADMISSION_JOURNAL_BYTES = (MAX_ADMISSION_RETIREMENTS + 1) * (MAX_RECORD_BYTES * 2 + 256)
         private val OPERATION_ID = Regex("operation_[0-9a-f]{32}")
         /** Local branch/tag tips inspected for unpushed work; excess tips retain conservatively. */
