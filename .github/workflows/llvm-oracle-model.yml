@@ -199,8 +199,11 @@ jobs:
             --args="--inventory $RUNNER_TEMP/full-tree-inventory.json --source-inventory $RUNNER_TEMP/full-tree-source-inventory.json --output $RUNNER_TEMP/full-tree-planning-inventory.json"
           cmp "$RUNNER_TEMP/full-tree-planning-inventory.json" \
             oracle/llvm/22.1.6/full-tree-planning-inventory.json
-      - name: Reject full-tree baseline regression and disappearance (committed fixtures)
-        run: bash scripts/check-full-tree-baseline-regression.sh
+      - name: Reject full-tree baseline regression and disappearance (regenerated fixtures)
+        run: |
+          current_root="$(mktemp -d "$GITHUB_WORKSPACE/build/baseline-regression-current.XXXXXX")"
+          ./gradlew --no-daemon generateFullTreeBaselineRegressionFixtures --args="$current_root/reports"
+          bash scripts/check-full-tree-baseline-regression.sh "$current_root/reports"
       - name: Regenerate deterministic Clang function oracle in Kotlin
         run: |
           install -d -m 0700 "$RUNNER_TEMP/llvm-function-oracle"

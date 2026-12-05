@@ -1,0 +1,65 @@
+{
+  "aggregate": {
+    "denominator": 9,
+    "exact": 7,
+    "excluded": 2,
+    "fabricated": 0,
+    "missing": 0,
+    "partial": 2
+  },
+  "configurationSha256": "708bc81e3dad00944dbda89cda2e0282e2145b2d850155b2d8655fbede64399d",
+  "mismatches": [
+    {
+      "id": "partial-call-39975b0d68a71fdd3a7f38a1ed8c0cb8",
+      "kind": "partial",
+      "reasonCode": null,
+      "shardId": "clang-lib-beta",
+      "truthId": "call-edge-546945d245572a50c88d160ee595c23d"
+    },
+    {
+      "id": "partial-call-97495315f4dceab9884cbcfe6465e934",
+      "kind": "partial",
+      "reasonCode": "thunk-semantic-target-unresolved",
+      "shardId": "clang-lib-alpha",
+      "truthId": "call-edge-f8e3348dc846e53cc0398c45c10572a2"
+    }
+  ],
+  "reportSha256": "d09b6649c649007de08b4dfd012cf821f2a469595b9f670daa1d7b4c88dd4452",
+  "schemaVersion": 1,
+  "shards": [
+    {
+      "id": "clang-lib-alpha",
+      "metric": {
+        "denominator": 4,
+        "exact": 3,
+        "excluded": 0,
+        "fabricated": 0,
+        "missing": 0,
+        "partial": 1
+      }
+    },
+    {
+      "id": "clang-lib-beta",
+      "metric": {
+        "denominator": 3,
+        "exact": 2,
+        "excluded": 1,
+        "fabricated": 0,
+        "missing": 0,
+        "partial": 1
+      }
+    },
+    {
+      "id": "llvm-lib-gamma",
+      "metric": {
+        "denominator": 2,
+        "exact": 2,
+        "excluded": 1,
+        "fabricated": 0,
+        "missing": 0,
+        "partial": 0
+      }
+    }
+  ],
+  "truthIndexSha256": "0ebd82d973a89f13ffa552b2ad201d8bbbe8be2f60282a7bb8091eeaa74c6e11"
+}

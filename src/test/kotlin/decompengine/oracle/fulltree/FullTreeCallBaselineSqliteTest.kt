@@ -19,6 +19,12 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 class FullTreeCallBaselineSqliteTest {
+    internal fun generateRegressionFixture(root: Path): Path {
+        val fixture = createFullTreeCallTruthTestFixture(root.resolve("inputs"))
+        val truth = compose(fixture, root.resolve("truth"))
+        return generate(fixture, truth.root, root.resolve("baseline")).root.resolve("report.json")
+    }
+
     @Test
     fun `raw baseline reports observability without double credit and validates deterministically`(): Unit =
         inControlTemporaryDirectory { root ->
