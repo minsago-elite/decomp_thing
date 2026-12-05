@@ -9993,6 +9993,7 @@ internal fun readBudgetedStableRegularFile(
     chargeBytes: (Int) -> Unit,
 ): StableRegularFile = readStableRegularFileInternal(
     root, relative, maximumBytes, null, null, cancellationCheck, false,
+    allowFinalDirectoryLinkCountChange = false,
 ) { descriptorPath, size ->
     admitSize(size.toLong())
     cancellationCheck()

@@ -23,8 +23,6 @@ import decompengine.repair.RepairIndexLayout
 import decompengine.repair.RepairModuleEvidence
 import decompengine.repair.RepairPublicationMode
 import decompengine.repair.RepairRunStatus
-import decompengine.repair.RepairRunOutcome
-import decompengine.repair.RepairRunState
 import decompengine.repair.RepairValidationAssurance
 import decompengine.repair.RepairValidationProof
 import decompengine.repair.RevisionRepairMetadata
@@ -1665,14 +1663,12 @@ class WebProductionWorkflowsTest {
         }
         var repairRecoveryComplete = true
         var repairStatus = RepairRunStatus.FULLY_ACCEPTED
-        override fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: String, owner: RepairPublicationOwner?): RepairRunOutcome {
+        override fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: String, owner: RepairPublicationOwner?): WebRepairResult {
             calls.incrementAndGet(); check(harness == "acp")
             val publication = ownedRepair?.invoke(project, requireNotNull(owner))
             if (publication == null) repairBody(project)
             lastPublication = publication
-            val state = RepairRunState("run_20261107", repairStatus, "revision_baseline", "revision_accepted", null,
-                "0".repeat(64), 1, 1, 1, 2)
-            return RepairRunOutcome(emptyList(), null, state, publication, repairRecoveryComplete)
+            return WebRepairResult(repairStatus, publication, repairRecoveryComplete)
         }
     }
 

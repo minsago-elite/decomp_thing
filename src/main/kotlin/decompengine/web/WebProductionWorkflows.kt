@@ -29,7 +29,6 @@ import decompengine.repair.RepairValidationAssurance
 import decompengine.repair.RepairHistoryReadStatus
 import decompengine.repair.RepairHistorySnapshot
 import decompengine.repair.RepairRunStatus
-import decompengine.repair.RepairRunOutcome
 import decompengine.repair.RepairRuntimeConfiguration
 import decompengine.repair.SecureRepairRuntime
 import decompengine.repair.readProjectRecordedRepairHistory
@@ -45,6 +44,15 @@ import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.FileTime
 
 private const val MAXIMUM_WEB_SOURCE_COPY_DEPTH = 256
+
+internal data class WebRepairResult(
+    val status: RepairRunStatus,
+    val publication: RepairPublicationCommitment? = null,
+    /** True only if recovery is complete, the graph is terminal and no rollback remains unresolved. */
+    val recoveryComplete: Boolean = false,
+) {
+    init { require(publication == null || status == RepairRunStatus.FULLY_ACCEPTED) }
+}
 
 /**
  * The existing CLI/legacy implementations behind each production adapter. Tests substitute inert
@@ -63,7 +71,7 @@ internal interface WebWorkflowEngines {
         publicationAdmission: () -> Unit,
         onCommittedPublication: () -> Unit,
     )
-    fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: String, owner: RepairPublicationOwner?): RepairRunOutcome
+    fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: String, owner: RepairPublicationOwner?): WebRepairResult
 
     companion object {
         fun production(environment: Map<String, String>, sensitiveValues: Collection<String>): WebWorkflowEngines = object : WebWorkflowEngines {
@@ -93,14 +101,16 @@ internal interface WebWorkflowEngines {
             }
 
             override fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: String,
-                owner: RepairPublicationOwner?): RepairRunOutcome {
+                owner: RepairPublicationOwner?): WebRepairResult {
                 val configuration = RepairRuntimeConfiguration("generated-c-make-v1", reportsDirectory.resolve("repair_history.json"),
                     harnessOverride = harness)
                 return SecureRepairRuntime.open(configuration).use { runtime ->
                     val inputs = listOf(ProcessInput("default"))
                     val result = if (owner == null) runtime.runRepair(project, binary, inputs, reportsDirectory, REPAIR_ITERATIONS)
                         else runtime.runOwnedRepair(project, binary, inputs, reportsDirectory, REPAIR_ITERATIONS, owner)
-                    result
+                    WebRepairResult(result.runState.status, result.publication,
+                        result.recoveryComplete && result.runState.terminal &&
+                            result.runState.rollbackFailureAttemptId == null && result.runState.rollbackResolution == null)
                 }
             }
         }
@@ -316,7 +326,7 @@ internal class RepairWorkflowAdapter(
         var preparedBinding: WorkflowRepairBinding? = null
         val (result, usage) = executor.run(context.attempt.limits, meter) {
             ReconstructionOutputWorkspace.open(context.reportsDirectory, context.job.binaryPath).use { workspace ->
-                var repairOutcome: RepairRunOutcome? = null
+                var repairOutcome: WebRepairResult? = null
                 val publication = workspace.publish(setOf("source-tree"), { stage ->
                     val project = stage.resolve("source-tree")
                     // The attempt owns a private staged copy; selected revision evidence is never modified.
@@ -326,8 +336,7 @@ internal class RepairWorkflowAdapter(
                     val owner = context.attempt.repairPublicationNonce?.let { RepairPublicationOwner(context.job.id, context.attempt.runId, it) }
                     val outcome = engines.repair(project, context.job.binaryPath, context.reportsDirectory, harness, owner)
                     repairOutcome = outcome
-                    check(outcome.recoveryComplete && outcome.runState.terminal &&
-                        outcome.runState.rollbackFailureAttemptId == null && outcome.runState.rollbackResolution == null) {
+                    check(outcome.recoveryComplete && outcome.status != RepairRunStatus.RUNNING) {
                         "repair recovery is incomplete or has unresolved rollback state"
                     }
                 }, {
@@ -342,7 +351,7 @@ internal class RepairWorkflowAdapter(
                         context.attempt.startedAt?.toEpochMilli(), allowTestOnly = acceptTestOnlyPublication)) {
                         "committed repair has no verifiable candidate identity"
                     }
-                    val (state, reason) = repairWorkflowTerminal(outcome.runState.status)
+                    val (state, reason) = repairWorkflowTerminal(outcome.status)
                     val expectedCandidate = checkNotNull(preparedCandidate)
                     val expectedState = checkNotNull(preparedState)
                     val expectedUsage = checkNotNull(preparedUsage)
@@ -358,7 +367,7 @@ internal class RepairWorkflowAdapter(
                         context.attempt.startedAt?.toEpochMilli(), allowTestOnly = acceptTestOnlyPublication)) {
                         "staged repair has no verifiable candidate identity"
                     }
-                    val terminal = repairWorkflowTerminal(outcome.runState.status)
+                    val terminal = repairWorkflowTerminal(outcome.status)
                     val usage = meter.usageSoFar()
                     val binding = outcome.publication?.let { WorkflowRepairBinding.from(context.attempt, it) }
                     if (binding != null) {
@@ -385,13 +394,12 @@ internal class RepairWorkflowAdapter(
             throw completedResult.failure
         }
         val completedOutcome = (completedResult as? BoundedWorkflowResult.Returned)?.value
-        val publishable = completedOutcome?.let { it.recoveryComplete && it.runState.terminal &&
-            it.runState.rollbackFailureAttemptId == null && it.runState.rollbackResolution == null } == true
+        val publishable = completedOutcome?.let { it.recoveryComplete && it.status != RepairRunStatus.RUNNING } == true
         val candidate = if (publishable) publishedCandidate else null
         return when (completedResult) {
             is BoundedWorkflowResult.Exhausted -> DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.LIMIT_EXHAUSTED, null, usage)
             is BoundedWorkflowResult.Threw -> DurableWebWorkflowOutcome.Failed(candidate = null, usage = usage)
-            is BoundedWorkflowResult.Returned -> when (completedResult.value.runState.status) {
+            is BoundedWorkflowResult.Returned -> when (completedResult.value.status) {
                 RepairRunStatus.FULLY_ACCEPTED, RepairRunStatus.COMPILE_VALID ->
                     if (publishable) DurableWebWorkflowOutcome.Completed(candidate, usage, binding = preparedBinding)
                     else DurableWebWorkflowOutcome.Failed(candidate = null, usage = usage)

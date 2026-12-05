@@ -1,6 +1,5 @@
 package decompengine.web
 
-import decompengine.acp.LinuxFilesystemSyscalls
 import decompengine.jobs.Job
 import decompengine.jobs.JobStore
 import decompengine.jobs.NewWorkflowAttempt
@@ -764,7 +763,7 @@ class WebJobService(
                                     reports.resolve("source-tree"), publicationAttempt.startedAt?.toEpochMilli(),
                                 ) ?: throw WorkflowStoreException("COMMITTED_REPAIR_CANDIDATE_UNAVAILABLE",
                                     "The committed repair has no verifiable terminal outcome and candidate.")
-                                val binding = publicationAttempt.repairPublicationReceipt?.binding
+                                val binding = publicationAttempt.repairBinding ?: publicationAttempt.repairPublicationReceipt?.binding
                                 if (binding != null && !matchesCommittedRepairBinding(reports.resolve("source-tree"), binding)) {
                                     throw WorkflowStoreException("COMMITTED_REPAIR_CANDIDATE_UNAVAILABLE", "The recovered repair graph differs from its prepared dispatch binding.")
                                 }
