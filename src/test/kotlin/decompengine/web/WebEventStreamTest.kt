@@ -260,14 +260,25 @@ class WebEventStreamTest {
         assertEquals(2, f.resources.snapshot().active)
         assertEquals(429, f.open().also { it.body().close() }.statusCode(), "the per-session cap is reached")
         // The peer goes away without a logout; heartbeat writes observe the reset and end each stream.
+        val started = System.nanoTime()
         sockets.forEach(Socket::close)
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        val deadline = started + TimeUnit.SECONDS.toNanos(5)
         while (f.resources.snapshot().active != 0 && System.nanoTime() < deadline) Thread.sleep(10)
         assertEquals(Pair(0, 0), f.resources.snapshot().let { it.active to it.cleanupFailures },
-            "disconnected streams must release their slots within the 10s bound, not the 30s lease")
+            "disconnected streams must release their slots within the 5s bound, not the 30s lease")
+        assertTrue(System.nanoTime() - started < TimeUnit.SECONDS.toNanos(5))
         val reconnected = listOf(f.open(), f.open())
-        try { assertEquals(listOf(200, 200), reconnected.map { it.statusCode() }) }
-        finally { reconnected.forEach { it.body().close() } }
+        try {
+            assertEquals(listOf(200, 200), reconnected.map { it.statusCode() })
+            assertEquals(2, f.resources.snapshot().active)
+            assertTrue(f.resources.shutdown(), "Shutdown must release both replacement streams")
+            assertEquals(0, f.resources.snapshot().active)
+            reconnected.forEach { assertTrue(eof(it.body().bufferedReader())) }
+            val refused = f.open()
+            assertEquals(503, refused.statusCode())
+            val body = refused.body().use { Json.parseToJsonElement(it.readBytes().decodeToString()).jsonObject }
+            assertEquals("STREAMS_DRAINING", body.getValue("error").jsonObject.getValue("code").jsonPrimitive.content)
+        } finally { reconnected.forEach { it.body().close() } }
     }
 
     companion object {

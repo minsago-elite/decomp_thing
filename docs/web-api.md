@@ -1364,6 +1364,35 @@ makes queue/history omissions and retained-record counts explicit. Missing
 journals fail with `PROGRESS_UNAVAILABLE`; replay gaps require a fresh snapshot
 via `EVENT_GAP` with typed recovery metadata. See [the implemented boundary and qualification limits](web-progress-adapter.md).
 
+The journal writer republishes by atomic rename, and a descriptor-pinned read that overlaps
+a rename can see its path binding change. Snapshot, polling and SSE reads allow up to three
+attempts when storage reports that the artifact changed during the read. Missing journals,
+rejected paths and budget refusals end the server-side read on the first failure. Interruption
+ends retry eligibility.
+Activity treats `503 PROGRESS_UNAVAILABLE` as transient: it
+reconciles a fresh snapshot and reconnects within its existing four-retry, ±20% jittered
+budget, keeps SSE rather than falling back to polling, and shows the unavailable alert only
+when that budget is exhausted. Deterministic stable-reader and mocked-transport tests reproduce
+this failure mechanism: an overlapping rename can produce a pre-header 503, which Activity
+previously treated as final. This is a possible cause of the intermittent packaged appended-SSE
+timeout (#514), not a confirmed diagnosis of the historical failure: the retained failed report
+records a timeout without the response needed to establish that cause. Packaged verification
+runs `--mode history` for the Sequence 205 append without polling, explicit history recovery,
+and final shutdown/cleanup. The separate `--mode restart` journey restarts the JVM on the same
+installation, data store and origin, reauthenticates, and exercises tab suspension, stale progress
+pin writes and cross-attempt cancellation refusal over terminal fixtures. Exact-head packaged
+qualification remains required for these journeys.
+
+A failed heartbeat or event write ends the stream worker's observation of a dropped SSE peer.
+The 30-second lease starts stream cancellation and connection cleanup. Capacity is released
+after the stream worker exits and the connection closes successfully, so a blocked worker or
+unsuccessful close can keep the reservation charged past the lease. During server shutdown, a
+new connection can be closed at the outer HTTP admission gate before it reaches the stream
+admission check that returns `503 STREAMS_DRAINING`. Stream shutdown leaves the observed
+workflow's lifecycle unchanged. Background tabs suspend Activity reads and streams, first-page
+dashboard refreshes and upload-progress sampling until visible again. An upload in a hidden
+tab keeps transferring.
+
 ### Current scheduler snapshot
 
 Authenticated bootstrap responses now include optional `runtime.scheduler` for
