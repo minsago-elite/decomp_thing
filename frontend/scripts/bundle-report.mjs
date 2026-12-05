@@ -170,6 +170,20 @@ function inertUrl(literal) {
 const prerequisiteNavigationUrls = new Set([76, 77, 79].map(number =>
   `https://github.com/minsago-elite/decomp_thing/issues/${number}`));
 
+/** Compare the raw import spelling against the committed asset, never normalize an imported URL.
+ * Only a canonical descendant of the importing asset's directory is eligible. */
+function isCanonicalRendererImport(specifier, importingAsset, rendererAsset) {
+  if (!ts.isStringLiteral(specifier)) return false;
+  assetPath(importingAsset);
+  assetPath(rendererAsset);
+  const directory = posix.dirname(importingAsset);
+  const prefix = directory === '.' ? '' : directory + '/';
+  if (!rendererAsset.startsWith(prefix)) return false;
+  const expected = './' + rendererAsset.slice(prefix.length);
+  const raw = specifier.getText();
+  return specifier.text === expected && (raw === '"' + expected + '"' || raw === "'" + expected + "'");
+}
+
 /** Positions of literal hrefs in emitted Preact anchor calls; no regex context or URL dataflow exemptions. */
 function prerequisiteNavigation(source, name, renderer) {
   if (!renderer || !name.endsWith('.js')) return new Set();
@@ -187,9 +201,7 @@ function prerequisiteNavigation(source, name, renderer) {
     if (declarations?.length !== 1 || !ts.isImportSpecifier(declarations[0])) return false;
     const specifier = declarations[0];
     const declaration = specifier.parent.parent.parent;
-    return ts.isImportDeclaration(declaration) && ts.isStringLiteral(declaration.moduleSpecifier)
-      && declaration.moduleSpecifier.text.startsWith('./')
-      && posix.join(posix.dirname(name), declaration.moduleSpecifier.text) === renderer.chunk
+    return ts.isImportDeclaration(declaration) && isCanonicalRendererImport(declaration.moduleSpecifier, name, renderer.chunk)
       && renderer.exports.includes((specifier.propertyName ?? specifier.name).text);
   }
   function visit(node) {
@@ -262,9 +274,7 @@ export async function buildBundleReport(output = new URL('../../build/frontend/'
     const file = ts.createSourceFile('jsx-facade.js', facadeSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
     assert.ok(!file.parseDiagnostics.length && file.statements.length === 2, 'Invalid JSX facade');
     const [imported, exported] = file.statements;
-    assert.ok(ts.isImportDeclaration(imported) && ts.isStringLiteral(imported.moduleSpecifier) &&
-      imported.moduleSpecifier.text.startsWith('./') &&
-      posix.join(posix.dirname(facade.chunk), imported.moduleSpecifier.text) === chunk &&
+    assert.ok(ts.isImportDeclaration(imported) && isCanonicalRendererImport(imported.moduleSpecifier, facade.chunk, chunk) &&
       imported.importClause && !imported.importClause.name &&
       imported.importClause.namedBindings && ts.isNamedImports(imported.importClause.namedBindings), 'Invalid JSX facade import');
     assert.ok(ts.isExportDeclaration(exported) && !exported.moduleSpecifier &&

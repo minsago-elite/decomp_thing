@@ -321,8 +321,12 @@ test('actual producer binds anchor exceptions to the verified renderer bytes and
   manifest.facade = { file: facade, name: 'jsx-renderer', isEntry: true, imports: ['renderer'] };
   manifest['index.html'].imports.push('renderer');
   writeFileSync(manifestPath, JSON.stringify(manifest));
-  writeFileSync(join(root, 'bundle-composition.json'), JSON.stringify([{ chunk, owner: 'preact',
-    jsxRenderer: { sha256: hash(rendererBytes), facade: { chunk: facade, sha256: hash(facadeBytes) } } }]));
+  const commitFacade = bytes => {
+    writeFileSync(join(dist, facade), bytes);
+    writeFileSync(join(root, 'bundle-composition.json'), JSON.stringify([{ chunk, owner: 'preact',
+      jsxRenderer: { sha256: hash(rendererBytes), facade: { chunk: facade, sha256: hash(bytes) } } }]));
+  };
+  commitFacade(facadeBytes);
   const url = 'https://github.com/minsago-elite/decomp_thing/issues/79';
   const target = join(dist, 'assets/index-abc12345.js');
   const args = `("a", {href: "${url}", rel: "noreferrer", children: label})`;
@@ -333,6 +337,16 @@ test('actual producer binds anchor exceptions to the verified renderer bytes and
     `import {r as h} from "./lazy-def67890.js"; h${args};`]) {
     writeFileSync(target, source);
     await assert.rejects(buildBundleReport(pathToFileURL(root + '/')), /loads a remote resource/);
+  }
+  // A committed facade and an application import must both use the exact raw canonical specifier.
+  for (const noncanonical of ['./renderer.js?variant=1', './renderer.js#variant', '././renderer.js',
+    './other/../renderer.js', './%72enderer.js', './renderer.js?x=/../renderer.js', './renderer.js#x=/../renderer.js']) {
+    writeFileSync(target, `import {r as h} from "${noncanonical}"; h${args};`);
+    await assert.rejects(buildBundleReport(pathToFileURL(root + '/')), /loads a remote resource/, noncanonical);
+    writeFileSync(target, prefix + `h${args};`);
+    commitFacade(facadeBytes.replace('./renderer.js', noncanonical));
+    await assert.rejects(buildBundleReport(pathToFileURL(root + '/')), /Invalid JSX facade import/, noncanonical);
+    commitFacade(facadeBytes);
   }
   writeFileSync(target, prefix + `h${args};`);
   writeFileSync(join(dist, chunk), rendererBytes + ';');
