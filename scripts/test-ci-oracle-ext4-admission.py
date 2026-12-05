@@ -182,6 +182,36 @@ class OwnershipRefusalTests(unittest.TestCase):
         self.assertEqual(alien.read_bytes(), b"keep")
         self.assertEqual(canary.read_text(), fixture.CANARY_CONTENT)
 
+    def assert_tmpfs_residue_blocks_unmount(self, mode):
+        scratch = self.root / "scratch"
+        scratch.mkdir()
+        target = scratch
+        if mode == "nested":
+            target = scratch / "nested"
+            target.mkdir()
+        residue = target / "residue"
+        residue.write_bytes(b"keep")
+        current = {"mode": mode, "fixtureDirectory": None}
+        if mode == "nested":
+            current["fixtureDirectory"] = {"name": "nested", "identity": fixture.identity(target, directory=True)}
+        before = copy.deepcopy(current)
+        for action in (fixture.restore, fixture.cleanup):
+            with self.subTest(action=action.__name__), patch.dict(fixture.PATHS, scratch=scratch), \
+                 patch.object(fixture, "run", side_effect=AssertionError("unmount attempted before residue check")) as command, \
+                 patch.object(fixture, "snapshot") as snapshot:
+                with self.assertRaisesRegex(fixture.FixtureError, "tmpfs root has residue"):
+                    action(current)
+                command.assert_not_called()
+                snapshot.assert_not_called()
+                self.assertEqual(current, before)
+                self.assertEqual(residue.read_bytes(), b"keep")
+
+    def test_tmpfs_residue_blocks_restore_and_cleanup_unmount(self):
+        self.assert_tmpfs_residue_blocks_unmount("tmpfs")
+
+    def test_nested_tmpfs_residue_blocks_restore_and_cleanup_unmount(self):
+        self.assert_tmpfs_residue_blocks_unmount("nested")
+
     def test_backing_inode_substitution_refuses_before_any_utility(self):
         record = {"file": {"device": 1, "inode": 2}, "loop": {"path": "/dev/loop1", "backingDevice": 1, "backingInode": 2}}
         with patch.object(fixture, "identity", return_value=record["file"]), \

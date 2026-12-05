@@ -461,14 +461,18 @@ def restore(state):
         run("mount", ["-o", "remount," + BASE_OPTIONS, PATHS["scratch"]])
     elif mode == "wrong-owner":
         os.chown(PATHS["scratch"], state["owner"]["uid"], state["owner"]["gid"])
-    elif mode == "tmpfs":
-        run("umount", ["--", PATHS["scratch"]])
-    elif mode == "nested":
-        nested = PATHS["scratch"] / "nested"
-        run("umount", ["--", nested])
-        if identity(nested, directory=True) != state["fixtureDirectory"]["identity"]:
-            fail("underlying nested-mount directory changed; preserving residue")
-        nested.rmdir()
+    elif mode in {"tmpfs", "nested"}:
+        target = PATHS["scratch"] if mode == "tmpfs" else PATHS["scratch"] / "nested"
+        # The caller has authenticated the mount inventory. Inspect the live
+        # volatile root before unmount, which would irreversibly discard residue.
+        with os.scandir(target) as entries:
+            if next(entries, None) is not None:
+                fail("fixture tmpfs root has residue; refusing unmount")
+        run("umount", ["--", target])
+        if mode == "nested":
+            if identity(target, directory=True) != state["fixtureDirectory"]["identity"]:
+                fail("underlying nested-mount directory changed; preserving residue")
+            target.rmdir()
     elif mode == "bind-subtree":
         run("umount", ["--", PATHS["subtree"]])
         subtree = PATHS["scratch"] / "subtree"
