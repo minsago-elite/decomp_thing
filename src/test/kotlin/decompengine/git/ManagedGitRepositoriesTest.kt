@@ -640,6 +640,7 @@ class ManagedGitRepositoriesTest {
                 g.git("tag", "fixture-v1", cwd = source)
                 val expectedObjectId = g.git("rev-parse", "HEAD", cwd = source).trim()
                 val sourceBefore = f.tree(source)
+                val snapshotBefore = f.tree(f.snapshot)
                 val expectedPublishedTree = listOf(".gitattributes", "src/üñícode/naïve file.c").associateWith { path ->
                     g.git("cat-file", "blob", "HEAD:$path", cwd = source).toByteArray().toList()
                 }
@@ -663,7 +664,12 @@ class ManagedGitRepositoriesTest {
                 val first = f.open()
                 val admission = first.request(jobId, GitRepositoryRequest.Attach("attach-source"), "attach_crash_key_01")
                 assertTrue(first.awaitIdle(60_000))
-                if (point != GitOperationCrashPoint.AFTER_PUBLISH) {
+                if (point == GitOperationCrashPoint.AFTER_PUBLISH) {
+                    assertEquals(GitOperationState.RUNNING,
+                        first.operation(jobId, admission.operation.repositoryId, admission.operation.operationId).state, point.name)
+                    assertEquals(listOf(admission.operation.repositoryId),
+                        first.listing(jobId).repositories.map { it.repositoryId }, point.name)
+                } else {
                     assertTrue(first.listing(jobId).repositories.isEmpty(), point.name)
                 }
                 first.close()
@@ -677,6 +683,7 @@ class ManagedGitRepositoriesTest {
                     source.relativize(path).toString() to Files.getPosixFilePermissions(path).toString()
                 } }, point.name)
                 assertEquals(acceptedBefore, f.tree(acceptedRoot), point.name)
+                assertEquals(snapshotBefore, f.tree(f.snapshot), point.name)
                 assertFalse(f.store.resolve(jobId).resolve("git/staging/${admission.operation.operationId}").exists(), point.name)
 
                 if (point == GitOperationCrashPoint.AFTER_PUBLISH) {
@@ -706,6 +713,7 @@ class ManagedGitRepositoriesTest {
                     restarted.listing(jobId).repositories.size, point.name)
                 assertEquals(sourceBefore, f.tree(source), point.name)
                 assertEquals(acceptedBefore, f.tree(acceptedRoot), point.name)
+                assertEquals(snapshotBefore, f.tree(f.snapshot), point.name)
             }
         }
         assertTrue(byteIdentityProblems.isEmpty(), byteIdentityProblems.joinToString("\n"))
