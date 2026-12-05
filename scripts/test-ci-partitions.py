@@ -371,9 +371,12 @@ class OperatorWorkflowRoutingTest(unittest.TestCase):
     def test_operator_regression_command_is_owned_by_core_main(self):
         workflow = (REPOSITORY / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         commands = [shlex.split(line) for line in workflow.splitlines()
-                    if line.lstrip().startswith("./gradlew ") and "decompengine.chatgpt.operator.*" in line]
+                    if "./gradlew " in line and "decompengine.chatgpt.operator.*" in line]
         self.assertEqual(1, len(commands))
-        args = commands[0]
+        self.assertEqual(["python3", "-B", "scripts/check-system-temp-isolation.py",
+                          "--label", "kotlin-chatgpt-operator", "--", "./gradlew"],
+                         commands[0][:7])
+        args = commands[0][6:]
         self.assertIn("test", args)
         self.assertEqual("decompengine.chatgpt.operator.*", args[args.index("--tests") + 1])
         self.assertEqual(["-PciTestShard=core-main"], [arg for arg in args if arg.startswith("-PciTestShard=")])
