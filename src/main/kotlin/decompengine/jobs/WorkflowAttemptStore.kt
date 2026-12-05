@@ -50,10 +50,38 @@ enum class WorkflowRunState(val wireName: String) {
  */
 enum class WorkflowTerminalReason { COMPLETED, NO_CHANGES, REFUSED, CANCELLED, LIMIT_EXHAUSTED, TIMED_OUT, FAILED, INFRASTRUCTURE_FAILED, PROCESS_INTERRUPTED }
 
+/** Exact public launch option selected at admission; null on older attempts means unrecorded. */
+data class WorkflowLaunchSelection(val capabilityId: String, val mode: String) {
+    init {
+        require(capabilityId.matches(Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,127}"))) { "invalid workflow capability identity" }
+        require(mode in MODES) { "invalid workflow launch mode" }
+    }
+
+    internal fun encode() = buildJsonObject {
+        put("capabilityId", capabilityId); put("mode", mode)
+    }
+
+    companion object {
+        private val MODES = setOf("tools", "agent", "evidence-only")
+        internal fun decode(value: JsonObject): WorkflowLaunchSelection {
+            value.keysExactly("capabilityId", "mode")
+            return WorkflowLaunchSelection(value.string("capabilityId"), value.string("mode"))
+        }
+    }
+}
+
 data class WorkflowExecutionLimits(val wallClockMs: ULong, val idleMs: ULong, val maxOutputBytes: ULong, val maxToolCalls: ULong) {
     init { require(wallClockMs > 0uL && idleMs > 0uL && idleMs <= wallClockMs && maxOutputBytes > 0uL) { "invalid workflow execution limits" } }
 }
-data class WorkflowUsage(val inputTokens: ULong? = null, val outputTokens: ULong? = null, val cachedInputTokens: ULong? = null, val toolCalls: ULong? = null, val wallClockMs: ULong? = null)
+data class WorkflowUsage(
+    val inputTokens: ULong? = null, val outputTokens: ULong? = null, val cachedInputTokens: ULong? = null,
+    val toolCalls: ULong? = null, val wallClockMs: ULong? = null,
+    // Known subtotals; other invocations may contribute tokens of unknown provenance.
+    val reportedInputTokens: ULong? = null,
+    val reportedOutputTokens: ULong? = null,
+    val estimatedInputTokens: ULong? = null,
+    val estimatedOutputTokens: ULong? = null,
+)
 data class WorkflowCandidate(val revisionId: String, val sourceSha256: String) {
     init { requireId(revisionId); requireSha(sourceSha256) }
 }
@@ -69,11 +97,68 @@ data class WorkflowAcceptanceReference(
 data class NewWorkflowAttempt(
     val workflow: WorkflowKind, val limits: WorkflowExecutionLimits,
     val inputRevisionId: String? = null, val harnessCapabilityId: String? = null, val previousRunId: String? = null,
-    val recovery: WorkflowAttemptRecovery? = null,
+    val recovery: WorkflowAttemptRecovery? = null, val launchSelection: WorkflowLaunchSelection? = null,
 ) {
     init {
         listOfNotNull(inputRevisionId, harnessCapabilityId, previousRunId).forEach(::requireId)
         require(recovery == null || previousRunId != null) { "a recovery attempt requires its predecessor" }
+    }
+}
+
+/** Owner state for a graph result returned directly by the executing repair workflow. */
+@ConsistentCopyVisibility
+data class WorkflowRepairBinding private constructor(
+    val jobId: String, val runId: String, val nonce: String, val graphRunId: String,
+    val graphSha256: String, val graphNodeId: String, val sourceSha256: String,
+    val invocationId: String, val receiptSha256: String, val profileSha256: String,
+    val indexSha256: String, val corpusSha256: String,
+) {
+    init {
+        requireJobId(jobId)
+        listOf(runId, nonce).forEach(::requireId)
+        require(graphRunId.matches(Regex("run_[0-9]{8}")))
+        require(graphNodeId.matches(Regex("(?:root_[0-9a-f]{24}|revision_[0-9]{8}_[0-9a-f]{16})")))
+        require(invocationId.matches(Regex("validation_[0-9a-f]{32}")))
+        listOf(graphSha256, sourceSha256, receiptSha256, profileSha256, indexSha256, corpusSha256).forEach(::requireSha)
+    }
+
+    internal fun encode() = buildJsonObject {
+        put("schemaVersion", 1)
+        put("jobId", jobId)
+        put("runId", runId)
+        put("nonce", nonce)
+        put("graphRunId", graphRunId)
+        put("graphSha256", graphSha256)
+        put("graphNodeId", graphNodeId)
+        put("sourceSha256", sourceSha256)
+        put("invocationId", invocationId)
+        put("receiptSha256", receiptSha256)
+        put("profileSha256", profileSha256)
+        put("indexSha256", indexSha256)
+        put("corpusSha256", corpusSha256)
+    }
+
+    companion object {
+        internal fun from(attempt: WorkflowAttempt, publication: decompengine.repair.RepairPublicationCommitment): WorkflowRepairBinding? {
+            val nonce = attempt.repairPublicationNonce ?: return null
+            require(attempt.workflow == WorkflowKind.REPAIR && attempt.state == WorkflowRunState.RUNNING)
+            require(publication.owner == decompengine.repair.RepairPublicationOwner(attempt.jobId, attempt.runId, nonce)) {
+                "repair graph result belongs to a different dispatch"
+            }
+            val invocation = publication.invocation
+            return WorkflowRepairBinding(attempt.jobId, attempt.runId, nonce, invocation.runId, publication.graphSha256,
+                invocation.candidateRevisionId, invocation.sourceRevisionSha256, invocation.id, publication.receiptSha256,
+                invocation.profileSha256, invocation.indexSha256, invocation.regressionCorpusSha256)
+        }
+
+        internal fun decode(a: JsonObject): WorkflowRepairBinding {
+            a.keysExactly("schemaVersion", "jobId", "runId", "nonce", "graphRunId", "graphSha256", "graphNodeId",
+                "sourceSha256", "invocationId", "receiptSha256", "profileSha256", "indexSha256", "corpusSha256")
+            require(a.number("schemaVersion").content == "1")
+            return WorkflowRepairBinding(a.string("jobId"), a.string("runId"), a.string("nonce"), a.string("graphRunId"),
+                a.string("graphSha256"), a.string("graphNodeId"), a.string("sourceSha256"), a.string("invocationId"),
+                a.string("receiptSha256"), a.string("profileSha256"), a.string("indexSha256"), a.string("corpusSha256"))
+        }
     }
 }
 
@@ -86,6 +171,9 @@ data class WorkflowAttempt(
     val progressRetentionPinned: Boolean = false,
     internal val startReceipt: WorkflowStartReceipt? = null,
     val recovery: WorkflowAttemptRecovery? = null,
+    internal val repairPublicationNonce: String? = null,
+    internal val repairBinding: WorkflowRepairBinding? = null,
+    val launchSelection: WorkflowLaunchSelection? = null,
 ) {
     val publicationPending: Boolean get() = state == WorkflowRunState.COMPLETED && candidate != null && acceptedRevision == null
 }
@@ -122,7 +210,7 @@ val WorkflowAttempt.recoveryDisposition: WorkflowRecoveryDisposition get() = whe
 sealed interface WorkflowTransition {
     data object Start : WorkflowTransition
     data object RequestCancellation : WorkflowTransition
-    data class Finish(val state: WorkflowRunState, val reason: WorkflowTerminalReason, val candidate: WorkflowCandidate? = null, val usage: WorkflowUsage? = null) : WorkflowTransition
+    data class Finish(val state: WorkflowRunState, val reason: WorkflowTerminalReason, val candidate: WorkflowCandidate? = null, val usage: WorkflowUsage? = null, val repairBinding: WorkflowRepairBinding? = null) : WorkflowTransition
 }
 
 data class LegacyWorkflowObservation(val originalJobSha256: String, val status: String, val recoveredInterrupted: Boolean)
@@ -178,12 +266,15 @@ class WorkflowAttemptStore private constructor(
      * callbacks must only capture bounded metadata/presentation, never mutate or publish it.
      */
     internal fun <T> inspectForListing(jobId: String, read: (String, Int) -> ByteArray,
-        present: (WorkflowJobInspection.Available) -> T): T {
+        onEpochRefusal: () -> Unit = {}, present: (WorkflowJobInspection.Available) -> T): T {
         val epoch = listingEpoch(jobId)
         val directory = root.resolve(jobId)
         if (!Files.isDirectory(directory, NOFOLLOW_LINKS)) fail("JOB_NOT_FOUND", "The job storage directory is missing or invalid.")
         val result = present(inspectRecord(jobId, directory) { path, maximum -> read("$jobId/${path.fileName}", maximum) })
-        if (epoch !== listingEpoch(jobId)) fail("JOB_RECORD_UNAVAILABLE", "The job changed during listing capture; refresh its state.")
+        if (epoch !== listingEpoch(jobId)) {
+            try { onEpochRefusal() } catch (_: Exception) { }
+            fail("JOB_RECORD_UNAVAILABLE", "The job changed during listing capture; refresh its state.")
+        }
         return result
     }
 
@@ -193,6 +284,12 @@ class WorkflowAttemptStore private constructor(
         requireJobId(jobId)
         val stripe = (jobId.hashCode() and Int.MAX_VALUE) % stripes.size
         stripes[stripe].withLock { ensureOpen(); listingEpochs[stripe] }
+    }
+
+    /** Caller holds the matching stripe through withJob. */
+    private fun invalidateListingEpoch(jobId: String) {
+        val stripe = (jobId.hashCode() and Int.MAX_VALUE) % stripes.size
+        listingEpochs[stripe] = Any()
     }
 
     /** Read-side transaction: callers may read bounded local evidence, never wait on network delivery.
@@ -210,15 +307,19 @@ class WorkflowAttemptStore private constructor(
      */
     internal fun expireProgressJournal(jobId: String, runId: String, protectedFromRetention: Boolean,
         retention: java.time.Duration = AgentProgressJournalRetention.DEFAULT_TERMINAL_RETENTION,
-        fault: (ProgressRetentionFaultPoint) -> Unit = {}): ProgressRetentionResult = withJob(jobId) { directory ->
-        val attempt = available(jobId, directory).snapshot.attempts.singleOrNull { it.runId == runId }
-            ?: fail("RUN_NOT_FOUND", "The requested attempt does not belong to this job.")
-        if (protectedFromRetention || attempt.progressRetentionPinned) ProgressRetentionResult.RETAINED else try {
-            AgentProgressJournalMaintenance.expire(root, attempt, clock.instant(), retention, fault)
-        } catch (failure: Exception) {
-            throw WorkflowStoreException("PROGRESS_RETENTION_FAILED",
-                "Progress retention did not finish. Preserve the journal and pending retention file, then retry maintenance with storage ownership.",
-                outcomeUnknown = true, cause = failure)
+        fault: (ProgressRetentionFaultPoint) -> Unit = {}): ProgressRetentionResult {
+        var filesystemPhase = false
+        return withJob(jobId, invalidateOnSuccess = { filesystemPhase }) { directory ->
+            val attempt = available(jobId, directory).snapshot.attempts.singleOrNull { it.runId == runId }
+                ?: fail("RUN_NOT_FOUND", "The requested attempt does not belong to this job.")
+            if (protectedFromRetention || attempt.progressRetentionPinned) ProgressRetentionResult.RETAINED else try {
+                AgentProgressJournalMaintenance.expire(root, attempt, clock.instant(), retention, fault,
+                    beforeFilesystem = { filesystemPhase = true })
+            } catch (failure: Exception) {
+                throw WorkflowStoreException("PROGRESS_RETENTION_FAILED",
+                    "Progress retention did not finish. Preserve the journal and pending retention file, then retry maintenance with storage ownership.",
+                    outcomeUnknown = true, cause = failure)
+            }
         }
     }
 
@@ -307,9 +408,10 @@ class WorkflowAttemptStore private constructor(
     internal fun replayRecovery(jobId: String, previousRunId: String, expectedRunVersion: String, mode: WorkflowRecoveryMode,
         inputRevisionId: String?, requestKey: String): WorkflowStartResult? = withJob(jobId, readOnly = true) { directory ->
         val key = workflowStartKeyDigest(jobId, requestKey)
-        val intent = workflowRecoveryIntentSha256(expectedRunVersion, previousRunId, mode, inputRevisionId)
         val current = available(jobId, directory).snapshot
         requireRecovered(current, directory)
+        // A retained key owns replay precedence, even if its predecessor or registration has since changed.
+        val intent = workflowRecoveryIntentSha256(expectedRunVersion, previousRunId, mode, inputRevisionId)
         replayStartLocked(current, key, intent)
     }
 
@@ -322,7 +424,7 @@ class WorkflowAttemptStore private constructor(
         requireRecovered(current, directory)
         replayStartLocked(current, key, intent) ?: run {
             val created = createLocked(directory, current, expectedJobVersion, request,
-                { runId -> WorkflowStartReceipt(runId, key, expectedRequestVersion, intent) })
+                { runId -> WorkflowStartReceipt(runId, key, expectedRequestVersion, intent, request.launchSelection) })
             WorkflowStartResult(created.snapshot, created.attempt, replayed = false)
         }
     }
@@ -353,7 +455,9 @@ class WorkflowAttemptStore private constructor(
         }
         val initial = WorkflowAttempt(newId("run"), current.jobId, request.workflow, WorkflowRunState.QUEUED, newId("version"),
             clock.instant(), null, null, request.previousRunId, request.inputRevisionId, request.harnessCapabilityId,
-            request.limits, null, null, null, null, recovery = request.recovery)
+            request.limits, null, null, null, null, recovery = request.recovery,
+            repairPublicationNonce = if (request.workflow == WorkflowKind.REPAIR) newId("publication") else null,
+            launchSelection = request.launchSelection)
         val attempt = if (receipt == null) initial else initial.copy(startReceipt = receipt(initial.runId))
         val updated = current.copy(version = newId("version"), attempts = immutable(current.attempts + attempt))
         persist(directory, updated)
@@ -382,7 +486,8 @@ class WorkflowAttemptStore private constructor(
                     fail("INVALID_TRANSITION", "An unstarted attempt cannot report completed execution.")
                 }
                 if (old.startedAt == null && transition.candidate != null) fail("INVALID_TRANSITION", "An unstarted attempt cannot publish candidate output.")
-                old.copy(state = transition.state, endedAt = now, terminalReason = transition.reason, candidate = transition.candidate, usage = transition.usage)
+                old.copy(state = transition.state, endedAt = now, terminalReason = transition.reason, candidate = transition.candidate, usage = transition.usage,
+                    repairBinding = transition.repairBinding)
             }
         }.copy(version = newId("version"))
         val updated = replace(current, updatedAttempt)
@@ -431,6 +536,7 @@ class WorkflowAttemptStore private constructor(
         cancellation: () -> Boolean = { false },
         budget: WorkflowStartupRecoveryBudget = WorkflowStartupRecoveryBudget(limits, cancellation),
         beforeChanges: (() -> Unit) -> Unit = {},
+        observe: ((String, WorkflowJobInspection.Available, ByteArray, Boolean) -> Unit)? = null,
     ) = lifetime.write {
         ensureOpen()
         try {
@@ -439,6 +545,7 @@ class WorkflowAttemptStore private constructor(
                     prepare = { jobId ->
                         val directory = root.resolve(jobId)
                         if (!Files.isDirectory(directory, NOFOLLOW_LINKS)) fail("INVALID_STORAGE_ENTRY", "A startup job directory is invalid.")
+                        var legacyBytes: ByteArray? = null
                         val inspected = inspectRecord(jobId, directory) { path, maximum ->
                             budget.checkpoint()
                             val perFile = if (path.fileName.toString() == "job.json") minOf(maximum, 256 * 1024) else maximum
@@ -451,6 +558,7 @@ class WorkflowAttemptStore private constructor(
                                 throw workflowStartupReadFailure(failure)
                             }
                             budget.chargeRead(bytes.size.toLong())
+                            if (path.fileName.toString() == "job.json") legacyBytes = bytes
                             bytes
                         }
                         val pending = directory.resolve(PENDING_FILE)
@@ -460,6 +568,8 @@ class WorkflowAttemptStore private constructor(
                         }
                         budget.checkpoint()
                         val replacement = recoveredWorkflowSnapshot(inspected.snapshot, clock::instant, newId)?.let(::encodeSnapshot)
+                        try { observe?.invoke(jobId, inspected, checkNotNull(legacyBytes), replacement != null || hasPending) }
+                        catch (_: Exception) { /* Optional read-only cache observation never changes recovery. */ }
                         if (replacement == null && !hasPending) null else WorkflowStartupRecoveryMutation(
                             replacement?.size?.toLong() ?: 0L,
                         ) {
@@ -667,7 +777,7 @@ class WorkflowAttemptStore private constructor(
         throw WorkflowStoreException("CORRUPT_WORKFLOW_STATE", "The workflow state is invalid; preserve workflow-state.json and restore a verified backup before retrying.", cause = failure)
     }
 
-    private fun <T> withJob(jobId: String, readOnly: Boolean = false, operation: (Path) -> T): T = lifetime.read {
+    private fun <T> withJob(jobId: String, readOnly: Boolean = false, invalidateOnSuccess: () -> Boolean = { true }, operation: (Path) -> T): T = lifetime.read {
         ensureOpen()
         requireJobId(jobId)
         val stripe = (jobId.hashCode() and Int.MAX_VALUE) % stripes.size
@@ -675,10 +785,15 @@ class WorkflowAttemptStore private constructor(
             ensureOpen()
             val directory = root.resolve(jobId)
             if (!Files.isDirectory(directory, NOFOLLOW_LINKS)) fail("JOB_NOT_FOUND", "The job storage directory is missing or invalid.")
-            try { operation(directory) } finally {
+            var invalidate = true
+            try {
+                val result = operation(directory)
+                invalidate = invalidateOnSuccess()
+                result
+            } finally {
                 // Invalidate even a failed/uncertain command, and conservatively include colliding
                 // jobs. Read-only status/replay calls do not invalidate concurrent listing rows.
-                if (!readOnly) listingEpochs[stripe] = Any()
+                if (!readOnly && invalidate) invalidateListingEpoch(jobId)
             }
         }
     }
@@ -690,6 +805,8 @@ class WorkflowAttemptStore private constructor(
     companion object {
         private const val STATE_FILE = "workflow-state.json"
         private const val PENDING_FILE = "workflow-state.pending.json"
+        internal const val LISTING_STATE_FILE = STATE_FILE
+        internal const val LISTING_PENDING_FILE = PENDING_FILE
         private const val STATE_BYTES = 8 * 1024 * 1024
         private const val LEGACY_BYTES = 1024 * 1024
         private const val MAX_ATTEMPTS = 1024
@@ -760,6 +877,15 @@ class WorkflowAttemptStore private constructor(
             require(snapshot.attempts.none { !it.state.terminal } || !snapshot.attempts.last().state.terminal)
             val previous = mutableSetOf<String>()
             snapshot.attempts.forEach { attempt ->
+                attempt.repairPublicationNonce?.let {
+                    requireId(it)
+                    require(attempt.workflow == WorkflowKind.REPAIR)
+                }
+                attempt.repairBinding?.let {
+                    require(attempt.state == WorkflowRunState.COMPLETED && attempt.terminalReason == WorkflowTerminalReason.COMPLETED)
+                    require(it.jobId == attempt.jobId && it.runId == attempt.runId && it.nonce == attempt.repairPublicationNonce)
+                    require(attempt.candidate == WorkflowCandidate("source_${it.sourceSha256}", it.sourceSha256))
+                }
                 attempt.startReceipt?.validate(attempt)
                 require(attempt.recovery == null || (attempt.previousRunId != null && attempt.startReceipt != null)) {
                     "a recovery attempt requires its predecessor and keyed receipt"
@@ -800,30 +926,45 @@ class WorkflowAttemptStore private constructor(
             put("previousRunId", a.previousRunId); put("inputRevisionId", a.inputRevisionId); put("harnessCapabilityId", a.harnessCapabilityId)
             put("limits", buildJsonObject { put("wallClockMs", a.limits.wallClockMs.toString()); put("idleMs", a.limits.idleMs.toString()); put("maxOutputBytes", a.limits.maxOutputBytes.toString()); put("maxToolCalls", a.limits.maxToolCalls.toString()) })
             put("terminalReason", a.terminalReason?.name)
-            put("usage", a.usage?.let { u -> buildJsonObject { put("inputTokens", u.inputTokens?.toString()); put("outputTokens", u.outputTokens?.toString()); put("cachedInputTokens", u.cachedInputTokens?.toString()); put("toolCalls", u.toolCalls?.toString()); put("wallClockMs", u.wallClockMs?.toString()) } } ?: JsonNull)
+            put("usage", a.usage?.let { u -> buildJsonObject {
+                put("inputTokens", u.inputTokens?.toString()); put("outputTokens", u.outputTokens?.toString())
+                put("cachedInputTokens", u.cachedInputTokens?.toString()); put("toolCalls", u.toolCalls?.toString())
+                put("wallClockMs", u.wallClockMs?.toString())
+                u.reportedInputTokens?.let { put("reportedInputTokens", it.toString()) }
+                u.reportedOutputTokens?.let { put("reportedOutputTokens", it.toString()) }
+                u.estimatedInputTokens?.let { put("estimatedInputTokens", it.toString()) }
+                u.estimatedOutputTokens?.let { put("estimatedOutputTokens", it.toString()) }
+            } } ?: JsonNull)
             put("candidate", a.candidate?.let { c -> buildJsonObject { put("revisionId", c.revisionId); put("sourceSha256", c.sourceSha256) } } ?: JsonNull)
             put("acceptedRevision", a.acceptedRevision?.let(::encodeAcceptance) ?: JsonNull)
             if (a.progressRetentionPinned) put("progressRetentionPinned", true)
             a.startReceipt?.let { put("startReceipt", it.encode()) }
             a.recovery?.let { put("recovery", it.encode()) }
+            a.repairPublicationNonce?.let { put("repairPublicationNonce", it) }
+            a.repairBinding?.let { put("repairBinding", it.encode()) }
+            a.launchSelection?.let { put("launchSelection", it.encode()) }
         }
         private fun encodeAcceptance(a: WorkflowAcceptanceReference): JsonObject = buildJsonObject {
             put("jobId", a.jobId); put("runId", a.runId); put("revisionId", a.revisionId); put("sourceSha256", a.sourceSha256)
             put("graphNodeId", a.graphNodeId); put("artifactId", a.artifactId); put("artifactSha256", a.artifactSha256)
         }
         private fun parseAttempt(value: JsonElement): WorkflowAttempt {
-            val a = value.asObject().also { JsonObject(it - "progressRetentionPinned" - "startReceipt" - "recovery").keysExactly("runId", "jobId", "workflow", "state", "version", "createdAt", "startedAt", "endedAt", "previousRunId", "inputRevisionId", "harnessCapabilityId", "limits", "terminalReason", "usage", "candidate", "acceptedRevision") }
+            val a = value.asObject().also { JsonObject(it - "progressRetentionPinned" - "startReceipt" - "recovery" - "repairPublicationNonce" - "repairBinding" - "launchSelection").keysExactly("runId", "jobId", "workflow", "state", "version", "createdAt", "startedAt", "endedAt", "previousRunId", "inputRevisionId", "harnessCapabilityId", "limits", "terminalReason", "usage", "candidate", "acceptedRevision") }
             val limits = a.getValue("limits").asObject().also { it.keysExactly("wallClockMs", "idleMs", "maxOutputBytes", "maxToolCalls") }
-            val usage = a.optional("usage")?.asObject()?.also { it.keysExactly("inputTokens", "outputTokens", "cachedInputTokens", "toolCalls", "wallClockMs") }
+            val usage = a.optional("usage")?.asObject()?.also { JsonObject(it - setOf("reportedInputTokens", "reportedOutputTokens", "estimatedInputTokens", "estimatedOutputTokens")).keysExactly("inputTokens", "outputTokens", "cachedInputTokens", "toolCalls", "wallClockMs") }
             val candidate = a.optional("candidate")?.asObject()?.also { it.keysExactly("revisionId", "sourceSha256") }
             return WorkflowAttempt(a.string("runId"), a.string("jobId"), WorkflowKind.entries.single { it.wireName == a.string("workflow") }, WorkflowRunState.entries.single { it.wireName == a.string("state") }, a.string("version"),
                 Instant.parse(a.string("createdAt")), a.optionalString("startedAt")?.let(Instant::parse), a.optionalString("endedAt")?.let(Instant::parse), a.optionalString("previousRunId"), a.optionalString("inputRevisionId"), a.optionalString("harnessCapabilityId"),
                 WorkflowExecutionLimits(limits.uint("wallClockMs"), limits.uint("idleMs"), limits.uint("maxOutputBytes"), limits.uint("maxToolCalls")), a.optionalString("terminalReason")?.let(WorkflowTerminalReason::valueOf),
-                usage?.let { WorkflowUsage(it.optionalUInt("inputTokens"), it.optionalUInt("outputTokens"), it.optionalUInt("cachedInputTokens"), it.optionalUInt("toolCalls"), it.optionalUInt("wallClockMs")) },
+                usage?.let { WorkflowUsage(it.optionalUInt("inputTokens"), it.optionalUInt("outputTokens"), it.optionalUInt("cachedInputTokens"), it.optionalUInt("toolCalls"), it.optionalUInt("wallClockMs"),
+                    it.optionalUsageSubtotal("reportedInputTokens"), it.optionalUsageSubtotal("reportedOutputTokens"), it.optionalUsageSubtotal("estimatedInputTokens"), it.optionalUsageSubtotal("estimatedOutputTokens")) },
                 candidate?.let { WorkflowCandidate(it.string("revisionId"), it.string("sourceSha256")) }, a.optional("acceptedRevision")?.let(::parseAcceptance),
                 if ("progressRetentionPinned" in a) a.boolean("progressRetentionPinned") else false,
                 if ("startReceipt" in a) WorkflowStartReceipt.decode(a.getValue("startReceipt").asObject()) else null,
-                if ("recovery" in a) WorkflowAttemptRecovery.decode(a.getValue("recovery").asObject()) else null)
+                if ("recovery" in a) WorkflowAttemptRecovery.decode(a.getValue("recovery").asObject()) else null,
+                if ("repairPublicationNonce" in a) a.string("repairPublicationNonce") else null,
+                if ("repairBinding" in a) WorkflowRepairBinding.decode(a.getValue("repairBinding").asObject()) else null,
+                if ("launchSelection" in a) WorkflowLaunchSelection.decode(a.getValue("launchSelection").asObject()) else null)
         }
         private fun parseAcceptance(value: JsonElement): WorkflowAcceptanceReference {
             val a = value.asObject().also { it.keysExactly("jobId", "runId", "revisionId", "sourceSha256", "graphNodeId", "artifactId", "artifactSha256") }
@@ -992,4 +1133,6 @@ private fun JsonObject.optional(key: String): JsonElement? = getValue(key).takeU
 private fun JsonObject.optionalString(key: String): String? = optional(key)?.stringValue()
 private fun JsonObject.uint(key: String): ULong = string(key).let { value -> require(value.matches(Regex("0|[1-9][0-9]{0,19}"))); value.toULong() }
 private fun JsonObject.optionalUInt(key: String): ULong? = if (optional(key) == null) null else uint(key)
+// Additive provenance fields are absent in historical attempt records. Keep required nullable fields strict.
+private fun JsonObject.optionalUsageSubtotal(key: String): ULong? = if (key in this) optionalUInt(key) else null
 private fun JsonObject.keysExactly(vararg names: String) { require(keys == names.toSet()) { "missing or unknown persisted fields" } }

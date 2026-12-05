@@ -258,19 +258,23 @@ class AgentProgressJournal private constructor(
                         is AgentExecutionOutcome.Returned -> {
                             put("stopReason", outcome.result.stopReason.name.lowercase())
                             outcome.result.session?.let { put("sessionIdSha256", digest(it.sessionId)) }
-                            outcome.result.usage?.let { usage ->
-                                usage.inputTokens?.let { put("inputTokens", it) }
-                                usage.outputTokens?.let { put("outputTokens", it) }
-                                usage.cachedInputTokens?.let { put("cachedInputTokens", it) }
-                                usage.toolCalls?.let { put("toolCalls", it) }
-                                usage.wallClock?.let { put("wallClock", it.toString()) }
-                            }
                         }
                         is AgentExecutionOutcome.Failed -> {
                             put("failureKind", outcome.failure.kind.name.lowercase())
                             outcome.failure.session?.let { put("sessionIdSha256", digest(it.sessionId)) }
                             // Arbitrary exception text can contain credentials; retain classification.
                         }
+                    }
+                    receipt.usage?.let { usage ->
+                        usage.inputTokens?.let { put("inputTokens", it) }
+                        usage.outputTokens?.let { put("outputTokens", it) }
+                        usage.reportedInputTokens?.let { put("reportedInputTokens", it) }
+                        usage.reportedOutputTokens?.let { put("reportedOutputTokens", it) }
+                        usage.estimatedInputTokens?.let { put("estimatedInputTokens", it) }
+                        usage.estimatedOutputTokens?.let { put("estimatedOutputTokens", it) }
+                        usage.cachedInputTokens?.let { put("cachedInputTokens", it) }
+                        usage.toolCalls?.let { put("toolCalls", it) }
+                        usage.wallClock?.let { put("wallClock", it.toString()) }
                     }
                 }
             }
@@ -859,7 +863,12 @@ internal class ProgressRedactor(values: Collection<String>, additionalValues: Co
     }
 
     private companion object {
+        private const val CREDENTIAL_KEYS = "api[_-]?key|access[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|" +
+            "auth[_-]?token|client[_-]?secret|password|passwd|passphrase|secret|token|authorization"
         val FORMATS = listOf(
+            // Mark full quoted spans alongside literals before rendering either replacement. This also
+            // protects ACP inventory previews, which reach the web layer after this redactor has run.
+            Regex("""(?i)\b((?:$CREDENTIAL_KEYS)["']?\s*[:=]\s*)(?:"(?:[^"\\\r\n]|\\[^\r\n]?)*+(?:"|(?=[\r\n]|$))|'(?:[^'\\\r\n]|\\[^\r\n]?)*+(?:'|(?=[\r\n]|$)))""") to true,
             Regex("(?i)(\\b(?:proxy-)?authorization\\s*[:=]\\s*)basic\\s+[^\\s,;]+") to true,
             Regex("(?i)(bearer\\s+)[^\\s,;]+") to true,
             Regex("(?i)((?:api[_-]?key|access[_-]?token|password|secret|authorization)\\s*[:=]\\s*)[^\\s,;]+") to true,

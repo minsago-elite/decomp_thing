@@ -55,6 +55,54 @@ class BuiltinAgentHarnessTest {
             evidence(receipt).records.map { it.state })
     }
 
+    @Test fun `reported and estimated model turns preserve separate receipt subtotals`() {
+        val receipt = harness(script(response(calls = listOf(call()), usage = ModelUsage(20, 10, false)),
+            response("done", usage = ModelUsage(35, 7, true))), Session()).executeReceipt(request()) {}
+        val usage = evidence(receipt).reconciledUsage
+        assertEquals(ModelUsage(55, 17, true, 35, 7), usage)
+        assertEquals(20L, usage.reportedInputTokens)
+        assertEquals(10L, usage.reportedOutputTokens)
+        assertEquals(55L, receipt.requireResult().usage!!.inputTokens)
+        assertEquals(17L, receipt.requireResult().usage!!.outputTokens)
+        assertEquals(20L, receipt.requireResult().usage!!.reportedInputTokens)
+        assertEquals(10L, receipt.requireResult().usage!!.reportedOutputTokens)
+        assertEquals(35L, receipt.requireResult().usage!!.estimatedInputTokens)
+        assertEquals(7L, receipt.requireResult().usage!!.estimatedOutputTokens)
+    }
+
+    @Test fun `failed streamed model turn adds only its estimate to earlier reported usage`() {
+        var calls = 0
+        val tools = Session()
+        val receipt = harness(ModelProvider { _, emit ->
+            if (calls++ == 0) response(calls = listOf(call()))
+            else {
+                emit(ModelEvent.TextDelta("partial"))
+                throw ModelProviderException(ModelFailureKind.TRANSPORT, usage = ModelUsage(75, 7, true))
+            }
+        }, tools).executeReceipt(request()) {}
+        assertEquals(BuiltinStop.PROVIDER_FAILED, evidence(receipt).stop)
+        assertEquals(ModelUsage(95, 17, true, 75, 7), evidence(receipt).reconciledUsage)
+        assertEquals(95L, receipt.usage!!.inputTokens)
+        assertEquals(20L, receipt.usage!!.reportedInputTokens)
+        assertEquals(75L, receipt.usage!!.estimatedInputTokens)
+        assertEquals(7L, receipt.usage!!.estimatedOutputTokens)
+        assertEquals(1, tools.executions)
+        assertTrue(tools.closed)
+        assertIs<AgentExecutionOutcome.Failed>(receipt.outcome)
+    }
+
+    @Test fun `successful retry aggregate is charged once despite the streamed accounting event`() {
+        val usage = ModelUsage(220, 8, true, 200, 0)
+        val receipt = harness(ModelProvider { _, emit ->
+            emit(ModelEvent.Retrying(1, ModelFailureKind.RATE_LIMIT, Duration.ofMillis(1)))
+            emit(ModelEvent.Usage(usage))
+            ModelResponse("", emptyList(), ModelFinishReason.STOP, usage, 2)
+        }, Session()).executeReceipt(request()) {}
+        assertEquals(2, evidence(receipt).modelCalls)
+        assertEquals(usage, evidence(receipt).reconciledUsage)
+        assertEquals(BuiltinStop.NO_CHANGE, evidence(receipt).stop)
+    }
+
     @Test fun `model prose never edits files or asserts independent acceptance`() {
         val tools = Session(validation = BuiltinCompletion.REQUIRED)
         val receipt = harness(script(response("overwrite source.c and mark accepted")), tools).executeReceipt(request()) {}
@@ -89,6 +137,32 @@ class BuiltinAgentHarnessTest {
             assertIs<AgentExecutionOutcome.Failed>(receipt.outcome)
             assertEquals(0, tools.executions)
             assertTrue(tools.closed)
+        }
+    }
+
+    @Test fun `dispatcher rejects mismatched result versions or shapes before another provider call`() {
+        val schema = buildJsonObject {
+            put("type", "object"); put("additionalProperties", false)
+            putJsonObject("properties") { putJsonObject("value") { put("type", "integer") } }
+            putJsonArray("required") { add("value") }
+        }
+        val definition = ModelToolDefinition("edit", "Fixture result contract", Session().definitions.single().parameters,
+            schemaVersion = 2, resultSchema = schema)
+        for (result in listOf(BuiltinToolResult("""{"value":1}""", schemaVersion = 1),
+            BuiltinToolResult("""{"value":"wrong"}""", schemaVersion = 2))) {
+            val base = Session()
+            var providerCalls = 0
+            val session = object : BuiltinToolSession by base {
+                override val definitions = listOf(definition)
+                override fun execute(call: ModelToolCall, control: BuiltinExecutionControl) = result
+            }
+            val receipt = BuiltinAgentHarness(ModelProvider { _, _ ->
+                providerCalls++
+                response(calls = listOf(call()))
+            }, { _, _ -> session }).executeReceipt(request()) {}
+            assertEquals(1, providerCalls)
+            assertTrue(base.closed)
+            assertEquals(BuiltinStop.TOOL_FAILED, evidence(receipt).stop)
         }
     }
 
@@ -207,6 +281,9 @@ class BuiltinAgentHarnessTest {
             .executeReceipt(request()) {}
         assertEquals(BuiltinStop.PROVIDER_FAILED, evidence(failedProvider).stop)
         assertEquals(AgentFailureKind.AUTHENTICATION, assertIs<AgentExecutionOutcome.Failed>(failedProvider.outcome).failure.kind)
+        assertNull(failedProvider.usage!!.inputTokens)
+        assertNull(failedProvider.usage!!.reportedInputTokens)
+        assertNull(failedProvider.usage!!.estimatedInputTokens)
         val failedCleanup = harness(script(response()), Session(failClose = true)).executeReceipt(request()) {}
         assertEquals(BuiltinStop.TOOL_FAILED, evidence(failedCleanup).stop)
         assertFalse(evidence(failedCleanup).cleanupComplete)

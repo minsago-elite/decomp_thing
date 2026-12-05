@@ -749,7 +749,8 @@ class AgentProgressJournalTest {
                 AgentExecutionRequestBinding.capture(request), AgentExecutionOutcome.Returned(
                     AgentExecutionResult(AgentStopReason.NO_CHANGES, usage = AgentUsage(
                         inputTokens = 12, outputTokens = 3, cachedInputTokens = 0, toolCalls = 2,
-                        wallClock = java.time.Duration.ofSeconds(4, 123456789))))))
+                        wallClock = java.time.Duration.ofSeconds(4, 123456789),
+                        reportedInputTokens = 7, estimatedInputTokens = 5, reportedOutputTokens = 3, estimatedOutputTokens = 0)))))
             journal.beginTask("without-usage", request).complete(AgentExecutionReceipt(
                 AgentExecutionRequestBinding.capture(request), AgentExecutionOutcome.Returned(
                     AgentExecutionResult(AgentStopReason.NO_CHANGES))))
@@ -759,6 +760,9 @@ class AgentProgressJournalTest {
         }
         assertEquals(12L, finished[0].getValue("inputTokens").jsonPrimitive.long)
         assertEquals(3L, finished[0].getValue("outputTokens").jsonPrimitive.long)
+        assertEquals(7L, finished[0].getValue("reportedInputTokens").jsonPrimitive.long)
+        assertEquals(5L, finished[0].getValue("estimatedInputTokens").jsonPrimitive.long)
+        assertEquals(0L, finished[0].getValue("estimatedOutputTokens").jsonPrimitive.long)
         assertEquals(0L, finished[0].getValue("cachedInputTokens").jsonPrimitive.long)
         assertEquals(2, finished[0].getValue("toolCalls").jsonPrimitive.int)
         assertEquals("PT4.123456789S", finished[0].getValue("wallClock").jsonPrimitive.content)

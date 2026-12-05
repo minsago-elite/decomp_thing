@@ -28,8 +28,8 @@ remain #82 work; paid requests and successful responses cannot authorize candida
 ## Terminal evidence and acceptance
 
 Every invocation returns a request-bound `AgentExecutionReceipt`. `BuiltinLoopEvidence` records
-the exact built-in terminal status, immutable state/hash records, model/tool counters, token usage,
-whether any usage was estimated, and cleanup completion. It retains no provider/tool payloads.
+the exact built-in terminal status, immutable state/hash records, model/tool counters, total token
+usage with distinct provider-reported and estimated input/output subtotals, and cleanup completion. It retains no provider/tool payloads.
 
 | Built-in status | Shared contract outcome |
 | --- | --- |

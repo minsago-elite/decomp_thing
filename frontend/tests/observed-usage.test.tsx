@@ -18,6 +18,13 @@ it('preserves exact large reported counters with units, source and unknown measu
   expect(screen.getByText(/not cumulative attempt totals/)).toBeTruthy();
   expect(screen.getByText('2026-09-05 00:00:00 UTC')).toHaveProperty('dateTime', '2026-09-05T00:00:00Z');
 });
+it('shows known reported and estimated subtotals without changing combined usage', () => {
+  show({ inputTokens: '55', outputTokens: '17', reportedInputTokens: '20', reportedOutputTokens: '10', estimatedInputTokens: '35', estimatedOutputTokens: '7' });
+  expect(screen.getByText('Known provider-reported input tokens')).toBeTruthy();
+  expect(screen.getByText('Known estimated input tokens')).toBeTruthy();
+  expect(screen.getByText('55')).toBeTruthy();
+  expect(screen.getByText('35')).toBeTruthy();
+});
 it('keeps absent usage unknown and does not expose an unsupported monetary estimate', () => {
   show({ reportedCostAmount: '123.45', reportedCostCurrency: 'USD' });
   expect(screen.getAllByText('Not reported')).toHaveLength(7);

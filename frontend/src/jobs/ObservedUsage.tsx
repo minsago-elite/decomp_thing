@@ -32,6 +32,10 @@ export function ObservedUsage({ observation, occurredAt, sequence }: { observati
         <dt>{copy.failureClassification}</dt><dd>{fields.failureKind ?? copy.notReported}</dd>
         <dt>{copy.inputTokens}</dt><dd>{fields.inputTokens ?? copy.notReported}</dd>
         <dt>{copy.outputTokens}</dt><dd>{fields.outputTokens ?? copy.notReported}</dd>
+        {fields.reportedInputTokens != null && <><dt>{copy.reportedInputTokens}</dt><dd>{fields.reportedInputTokens}</dd></>}
+        {fields.reportedOutputTokens != null && <><dt>{copy.reportedOutputTokens}</dt><dd>{fields.reportedOutputTokens}</dd></>}
+        {fields.estimatedInputTokens != null && <><dt>{copy.estimatedInputTokens}</dt><dd>{fields.estimatedInputTokens}</dd></>}
+        {fields.estimatedOutputTokens != null && <><dt>{copy.estimatedOutputTokens}</dt><dd>{fields.estimatedOutputTokens}</dd></>}
         <dt>{copy.cachedInputTokens}</dt><dd>{fields.cachedInputTokens ?? copy.notReported}</dd>
         <dt>{copy.toolCallsCount}</dt><dd>{fields.toolCalls ?? copy.notReported}</dd>
         <dt>{copy.wallClockDurationSeconds}</dt><dd>{fields.wallClock === undefined ? copy.notReported : duration ?? copy.unavailableUnsupportedDurationFormat}</dd>

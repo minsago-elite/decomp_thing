@@ -4,6 +4,7 @@ import decompengine.agent.*
 import decompengine.acp.AcpFilesystemAuditRecord
 import decompengine.acp.AcpFilesystemAuditOutcome
 import decompengine.acp.AcpFilesystemAuditReason
+import decompengine.builtin.provider.ModelUsage
 import decompengine.builtin.provider.boundedProviderJson
 import decompengine.builtin.provider.parseProviderObject
 import decompengine.builtin.provider.writeProviderValue
@@ -73,17 +74,27 @@ internal class BuiltinInvocationArchiveLimits(
     }
 }
 
+private const val BUILTIN_ARCHIVE_WRITER_VERSION = 2
+
 /** A portable immutable invocation artifact. Workflow acceptance is deliberately a different artifact. */
 internal class BuiltinInvocationArchiveDocument private constructor(raw: ByteArray, val verified: VerifiedBuiltinInvocationArchive) {
     private val raw = raw.copyOf()
     val bytes get() = raw.copyOf()
     val sha256 = checkpointHash(raw)
-    val schemaVersion = 1
+    val schemaVersion = BUILTIN_ARCHIVE_WRITER_VERSION
 
     companion object {
+        /** [secrets] is the active redaction policy; export never relies on the rules a prefix was written under. */
         fun capture(identity: BuiltinInvocationArchiveIdentity, request: AgentExecutionRequest, receipt: AgentExecutionReceipt,
-            configuration: BuiltinJournalConfiguration, limits: BuiltinInvocationArchiveLimits = BuiltinInvocationArchiveLimits()): BuiltinInvocationArchiveDocument = guarded {
+            configuration: BuiltinJournalConfiguration, secrets: Collection<String>,
+            limits: BuiltinInvocationArchiveLimits = BuiltinInvocationArchiveLimits()): BuiltinInvocationArchiveDocument {
+            // Sanitized configuration refusal stays distinct from journal/archive verification failure.
+            val redactor = BuiltinRedactor(secrets)
+            return guarded {
             check(identity.binding == receipt.requestBinding && identity.binding == AgentExecutionRequestBinding.capture(request))
+            // Archive-only identifiers (workflow, task, prompt) never pass through START; apply its fail-closed check here.
+            val archiveIdentity = identity.json()
+            check(redactor.compliant(archiveIdentity))
             check(BuiltinJournal.identity(configuration.identity, identity.binding) == BuiltinJournal.identity(identity.journal, identity.binding))
             val provider = receipt.providerEvidence
             val loop = when (provider) {
@@ -95,6 +106,8 @@ internal class BuiltinInvocationArchiveDocument private constructor(raw: ByteArr
             val journal = BuiltinJournal.inspect(configuration, identity.binding, evidence.commitment)
             check(journal.complete == evidence.complete && journal.indeterminate == evidence.indeterminate)
             check(journal.complete) // Suspended checkpoints remain private recovery evidence, not terminal invocation artifacts.
+            check(BuiltinJournal.compliantRecords(journal.records, redactor))
+            check(BuiltinJournal.compliantCommittedBytes(configuration, journal, evidence.commitment, redactor))
             val returned = (receipt.outcome as? AgentExecutionOutcome.Returned)?.result
             val candidates = when (provider) {
                 is BuiltinCapturedExecutionEvidence -> provider.candidateChanges
@@ -107,13 +120,13 @@ internal class BuiltinInvocationArchiveDocument private constructor(raw: ByteArr
                 is AgentExecutionOutcome.Failed -> "failed-${value.failure.kind.name}"
             }
             val json = buildJsonObject {
-                put("schemaVersion", 1); put("kind", "builtin-invocation-archive")
-                put("identity", identity.json()); put("releaseQualified", false)
+                put("schemaVersion", BUILTIN_ARCHIVE_WRITER_VERSION); put("kind", "builtin-invocation-archive")
+                put("identity", archiveIdentity); put("releaseQualified", false)
                 putJsonObject("receipt") {
                     put("outcome", outcome); put("stop", loop.stop.name); put("cleanupComplete", loop.cleanupComplete)
                     put("failureKind", (receipt.outcome as? AgentExecutionOutcome.Failed)?.failure?.kind?.name)
                     put("modelCalls", loop.modelCalls); put("toolCalls", loop.toolCalls)
-                    put("inputTokens", loop.inputTokens); put("outputTokens", loop.outputTokens); put("estimated", loop.estimatedUsage)
+                    putModelUsage(loop.reconciledUsage)
                     put("candidateChanges", builtinChangeJson(candidates))
                     put("toolAudit", (provider as? BuiltinCapturedExecutionEvidence)?.let {
                         builtinCapturedAuditJson(it.filesystemAudit, it.restorationAudit, it.contextAudit)
@@ -126,8 +139,13 @@ internal class BuiltinInvocationArchiveDocument private constructor(raw: ByteArr
                 }
                 put("records", JsonArray(journal.records))
             }
+            // Archive envelope and receipt fields are schema-owned too: never rewritten, refused if they match.
+            check(redactor.compliant(json))
             val bytes = boundedProviderJson(limits.maximumBytes) { it.writeProviderValue(json) }
+            // The tree check cannot see serialization escapes or record separators; scan the exact bytes.
+            check(BuiltinJournal.compliantBytes(bytes, redactor))
             BuiltinInvocationArchiveDocument(bytes, verifyBuiltinInvocationArchive(bytes, identity, evidence.commitment, limits))
+            }
         }
     }
 }
@@ -153,7 +171,8 @@ internal fun verifyBuiltinInvocationArchive(bytes: ByteArray, identity: BuiltinI
     check(bytes.size <= limits.maximumBytes)
     val root = parseProviderObject(bytes.decodeToString(throwOnInvalidSequence = true), limits.maximumBytes)
     check(root.keys == setOf("schemaVersion", "kind", "identity", "releaseQualified", "receipt", "commitment", "records"))
-    check(root["schemaVersion"] == JsonPrimitive(1) && root["kind"] == JsonPrimitive("builtin-invocation-archive"))
+    val reconciled = root["schemaVersion"] == JsonPrimitive(BUILTIN_ARCHIVE_WRITER_VERSION)
+    check((reconciled || root["schemaVersion"] == JsonPrimitive(1)) && root["kind"] == JsonPrimitive("builtin-invocation-archive"))
     check(root["identity"] == identity.json() && root["releaseQualified"] == JsonPrimitive(false))
     val committed = root.getValue("commitment").jsonObject
     check(committed.keys == setOf("records", "bytes", "headSha256"))
@@ -170,7 +189,8 @@ internal fun verifyBuiltinInvocationArchive(bytes: ByteArray, identity: BuiltinI
     }
     val receipt = root.getValue("receipt").jsonObject
     check(receipt.keys == setOf("outcome", "stop", "cleanupComplete", "modelCalls", "toolCalls", "inputTokens", "outputTokens",
-        "estimated", "candidateChanges", "toolAudit", "resultChangesSha256", "journalComplete", "indeterminate", "failureKind"))
+        "estimated", "candidateChanges", "toolAudit", "resultChangesSha256", "journalComplete", "indeterminate", "failureKind") +
+        if (reconciled) BUILTIN_USAGE_SUBTOTAL_KEYS else emptySet())
     val stop = BuiltinStop.valueOf(receipt.getValue("stop").jsonPrimitive.content)
     val outcome = receipt.getValue("outcome").jsonPrimitive.content
     val failureKind = receipt.getValue("failureKind").jsonPrimitive.contentOrNull
@@ -229,17 +249,42 @@ internal fun verifyBuiltinInvocationArchive(bytes: ByteArray, identity: BuiltinI
         check(receipt.getValue(key).jsonPrimitive.long >= 0 && receipt[key] == usage[key])
     }
     check(receipt.getValue("estimated").jsonPrimitive.boolean == usage.getValue("estimated").jsonPrimitive.boolean)
+    if (reconciled) check(readModelUsage(receipt) == readModelUsage(usage))
+    else check(usage.keys.intersect(BUILTIN_USAGE_SUBTOTAL_KEYS).isEmpty())
     if (outcome.startsWith("failed-")) check(resultDigest == agentFileChangeSetSha256(emptyList()))
     val candidateComplete = inspection.complete && !inspection.indeterminate && cleanup && expectedStop == AgentStopReason.COMPLETED
-    verifyBuiltinArchiveActions(inspection.records, receipt, candidateComplete)
+    verifyBuiltinArchiveActions(inspection.records, receipt, candidateComplete, reconciled, limits.maximumRecordBytes)
     VerifiedBuiltinInvocationArchive(identity.binding.requestSha256, identity.promptSha256, resultDigest, outcome,
         candidateComplete,
         inspection.indeterminate, changes, commitment)
 }
 
 /** Rebuild action correlation and successful-invocation accounting without trusting receipt claims. */
-private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: JsonObject, candidateComplete: Boolean) {
+private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: JsonObject, candidateComplete: Boolean,
+    reconciled: Boolean, maximumRecordBytes: Int) {
     var definitions = emptyMap<String, JsonObject>()
+    var definitionVersions = emptyMap<String, JsonElement?>()
+    var resultSchemas = emptyMap<String, JsonObject>()
+    // Checkpoints establish the format for their segment, even before its first model request.
+    // Older non-resumable checkpoints omit a version; their nonempty tool inventory establishes it.
+    var segmentVersioned: Boolean? = null
+    var mayUpgradeAtResume = false
+    fun observeToolFormat(context: JsonObject, checkpointVersion: Boolean? = null): List<JsonObject> {
+        val tools = context.getValue("tools").jsonArray.map { it.jsonObject }
+        check(tools.all { ("schemaVersion" in it) == ("resultSchema" in it) })
+        val versioned = tools.any { "schemaVersion" in it }
+        check(tools.all { ("schemaVersion" in it) == versioned })
+        if (checkpointVersion != null && tools.isNotEmpty()) check(versioned == checkpointVersion)
+        // An empty inventory is format-neutral unless a checkpoint explicitly specifies its version.
+        val observed = checkpointVersion ?: versioned.takeIf { tools.isNotEmpty() }
+        if (observed != null) {
+            check(segmentVersioned == null || segmentVersioned == observed ||
+                (segmentVersioned == false && observed && mayUpgradeAtResume))
+            segmentVersioned = observed
+        }
+        mayUpgradeAtResume = false
+        return tools
+    }
     var proposals = emptyList<JsonObject>()
     var policy: JsonObject? = null
     var activeTool: JsonObject? = null
@@ -249,20 +294,51 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
     var attempts = 0
     var inputTokens = 0L
     var outputTokens = 0L
+    var reconciledUsage = ModelUsage.ZERO
+    var failureRecorded = false
     var finish: String? = null
     var validation: String? = null
-    records.forEach { record ->
+    // A migrated schema-3 prefix remains byte-for-byte committed; later records must carry partitions.
+    val legacyThrough = records.indexOfLast { record ->
+        record["kind"] == JsonPrimitive("CHECKPOINT") &&
+            record["payload"]?.jsonObject?.get("resumeState")?.jsonObject?.get("version") == JsonPrimitive(3)
+    }
+    if (reconciled && legacyThrough >= 0) {
+        check(records.getOrNull(legacyThrough + 1)?.get("kind") == JsonPrimitive("RESUME"))
+        val aggregate = records[legacyThrough].getValue("payload").jsonObject.getValue("resumeState").jsonObject.getValue("usage").jsonObject
+        rebuildLegacyCheckpointUsage(records.subList(0, legacyThrough + 1), aggregate)
+    }
+    records.forEachIndexed { index, record ->
         val value = record.getValue("payload").jsonObject
         when (BuiltinJournalKind.valueOf(record.getValue("kind").jsonPrimitive.content)) {
             BuiltinJournalKind.MODEL_REQUEST -> {
+                check(!failureRecorded)
                 modelCalls++; attempts = 1
-                val tools = value.getValue("context").jsonObject.getValue("tools").jsonArray.map { it.jsonObject }
+                val tools = observeToolFormat(value.getValue("context").jsonObject)
                 check(tools.map { it.getValue("name").jsonPrimitive.content }.distinct().size == tools.size)
                 definitions = tools.associate { it.getValue("name").jsonPrimitive.content to it.getValue("parameters").jsonObject }
+                definitionVersions = tools.associate { it.getValue("name").jsonPrimitive.content to it["schemaVersion"] }
+                resultSchemas = tools.mapNotNull { tool ->
+                    val version = tool["schemaVersion"]
+                    check((version == null) == (tool["resultSchema"] == null))
+                    val name = tool.getValue("name").jsonPrimitive.content
+                    if (version == null) null else {
+                        val number = version.jsonPrimitive.int
+                        check(number > 0 && version == JsonPrimitive(number))
+                        val schema = tool.getValue("resultSchema").jsonObject
+                        check(schema["type"] in setOf(JsonPrimitive("string"), JsonPrimitive("object")))
+                        validateArchivedResultSchema(schema)
+                        BuiltinToolSchemas.registeredResult(name)?.let {
+                            check(number == 1 && schema == it)
+                        }
+                        name to schema
+                    }
+                }.toMap()
                 proposals = emptyList(); policy = null
             }
-            BuiltinJournalKind.MODEL_RETRY -> { modelCalls++; attempts++ }
+            BuiltinJournalKind.MODEL_RETRY -> { check(!failureRecorded); modelCalls++; attempts++ }
             BuiltinJournalKind.MODEL_RESPONSE -> {
+                check(!failureRecorded)
                 if (candidateComplete) check(value.getValue("attempts") == JsonPrimitive(attempts))
                 proposals = value.getValue("calls").jsonArray.map { it.jsonObject }
                 val usage = value.getValue("usage").jsonObject
@@ -270,7 +346,43 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
                 val output = usage.getValue("outputTokens").jsonPrimitive.long
                 check(input >= 0 && output >= 0)
                 inputTokens = Math.addExact(inputTokens, input); outputTokens = Math.addExact(outputTokens, output)
+                if (reconciled) reconciledUsage += if (index <= legacyThrough) readLegacyResponseUsage(usage) else readModelUsage(usage)
+                else check(usage.keys.intersect(BUILTIN_USAGE_SUBTOTAL_KEYS).isEmpty())
                 finish = value.getValue("finishReason").jsonPrimitive.content
+            }
+            BuiltinJournalKind.MODEL_FAILURE -> {
+                check(reconciled && !failureRecorded)
+                failureRecorded = true
+                reconciledUsage += readModelUsage(value.getValue("usage").jsonObject)
+            }
+            BuiltinJournalKind.CHECKPOINT -> {
+                val resumeState = value["resumeState"]?.jsonObject
+                val checkpoint = resumeState ?: value
+                val format = resumeState?.let {
+                    when (it.getValue("version")) {
+                        JsonPrimitive(1), JsonPrimitive(2), JsonPrimitive(3), JsonPrimitive(4) -> false
+                        JsonPrimitive(BUILTIN_CHECKPOINT_STATE_VERSION) -> true
+                        else -> error("Unsupported archived checkpoint version")
+                    }
+                }
+                observeToolFormat(checkpoint.getValue("context").jsonObject, format)
+                if (reconciled) {
+                    val usage = checkpoint.getValue("usage").jsonObject
+                    if (index <= legacyThrough) checkLegacyAggregate(usage, reconciledUsage)
+                    else check(readModelUsage(usage) == reconciledUsage)
+                }
+            }
+            BuiltinJournalKind.RESUME -> {
+                // A transition is legal only at the start of a genuinely resumed segment,
+                // linked to the immediately preceding resumable checkpoint.
+                val previous = checkNotNull(records.getOrNull(index - 1))
+                check(previous["kind"] == JsonPrimitive("CHECKPOINT"))
+                check(value["checkpointHeadSha256"] == previous["sha256"] && value["checkpointRecords"] == JsonPrimitive(index))
+                // The journal link alone cannot establish a resumable state. Use the exact same
+                // envelope and state-digest gate as live restoration before authorizing migration.
+                verifyResumeCheckpointPayload(previous.getValue("payload").jsonObject, maximumRecordBytes)
+                check(!mayUpgradeAtResume)
+                mayUpgradeAtResume = segmentVersioned == false
             }
             BuiltinJournalKind.POLICY -> { policy = value; policyCalls++ }
             BuiltinJournalKind.TOOL_REQUEST -> {
@@ -284,7 +396,26 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
                 activeTool = value; policy = null
             }
             BuiltinJournalKind.TOOL_RESULT -> {
-                check(value["callId"] == checkNotNull(activeTool)["id"])
+                val call = checkNotNull(activeTool)
+                check(value["callId"] == call["id"])
+                val version = definitionVersions.getValue(call.getValue("name").jsonPrimitive.content)
+                check(value["schemaVersion"] == version)
+                val body = value.getValue("content").jsonPrimitive
+                check(body.isString)
+                check(value["failed"] in setOf(JsonPrimitive(false), JsonPrimitive(true)))
+                if (version != null) {
+                    check(value["name"] == call["name"])
+                    if (value["failed"] == JsonPrimitive(false)) {
+                        val schema = resultSchemas.getValue(call.getValue("name").jsonPrimitive.content)
+                        val decoded = if (schema["type"] == JsonPrimitive("string")) body
+                            else parseProviderObject(body.content, body.content.toByteArray().size.coerceAtLeast(1))
+                        validateArchivedResultBody(schema, decoded)
+                    }
+                } else {
+                    // Legacy records committed only a bounded opaque string, not a result contract.
+                    // Never infer a version or execute an archive-supplied schema.
+                    check(value["name"] == null)
+                }
                 if (candidateComplete) check(value["failed"] == JsonPrimitive(false))
                 activeTool = null
             }
@@ -292,11 +423,68 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
             else -> Unit
         }
     }
+    if (reconciled) check(readModelUsage(receipt) == reconciledUsage)
     if (candidateComplete) {
         check(receipt["modelCalls"] == JsonPrimitive(modelCalls) && receipt["toolCalls"] == JsonPrimitive(policyCalls))
         check(receipt["inputTokens"] == JsonPrimitive(inputTokens) && receipt["outputTokens"] == JsonPrimitive(outputTokens))
         check(finish == "STOP" && activeTool == null)
         check(validation == if (receipt["stop"] == JsonPrimitive(BuiltinStop.VALIDATION_REQUIRED.name)) "REQUIRED" else "VALIDATED")
+    }
+}
+
+/**
+ * Strict finite result-schema vocabulary. Walk even unused nested fields before accepting a
+ * definition; archived schemas are data, never handed to a general schema evaluator.
+ */
+private fun validateArchivedResultSchema(schema: JsonObject, depth: Int = 0) {
+    check(depth <= 16)
+    when (val type = schema.getValue("type")) {
+        JsonPrimitive("object") -> {
+            check(schema.keys == setOf("type", "properties", "required", "additionalProperties"))
+            check(schema["additionalProperties"] == JsonPrimitive(false))
+            val properties = schema.getValue("properties").jsonObject
+            val required = schema.getValue("required").jsonArray
+            check(properties.size <= 1024 && required.all { it is JsonPrimitive && it.isString })
+            val names = required.map { it.jsonPrimitive.content }
+            check(names.size == names.distinct().size && names.toSet() == properties.keys)
+            properties.values.forEach { validateArchivedResultSchema(it.jsonObject, depth + 1) }
+        }
+        JsonPrimitive("array") -> {
+            check(schema.keys == setOf("type", "items"))
+            validateArchivedResultSchema(schema.getValue("items").jsonObject, depth + 1)
+        }
+        JsonPrimitive("string"), JsonPrimitive("integer"), JsonPrimitive("boolean") ->
+            check(schema.keys == setOf("type"))
+        else -> {
+            check(schema.keys == setOf("type"))
+            check(type == JsonArray(listOf(JsonPrimitive("string"), JsonPrimitive("null"))) ||
+                type == JsonArray(listOf(JsonPrimitive("integer"), JsonPrimitive("null"))))
+        }
+    }
+}
+
+private fun validateArchivedResultBody(schema: JsonObject, value: JsonElement, depth: Int = 0) {
+    check(depth <= 16)
+    when (val type = schema.getValue("type")) {
+        JsonPrimitive("object") -> {
+            val properties = schema.getValue("properties").jsonObject
+            val fields = value.jsonObject
+            check(fields.keys == properties.keys)
+            fields.forEach { (key, child) -> validateArchivedResultBody(properties.getValue(key).jsonObject, child, depth + 1) }
+        }
+        JsonPrimitive("array") -> value.jsonArray.forEach {
+            validateArchivedResultBody(schema.getValue("items").jsonObject, it, depth + 1)
+        }
+        JsonPrimitive("string") -> check(value is JsonPrimitive && value.isString)
+        JsonPrimitive("integer") -> {
+            // Declared secret redaction may replace a scalar integer with exactly this marker.
+            // It never excuses a missing field, malformed JSON, or invalid object/array shape.
+            if (value != JsonPrimitive(BUILTIN_REDACTION_MARKER))
+                check(value is JsonPrimitive && !value.isString && value.longOrNull != null)
+        }
+        JsonPrimitive("boolean") -> check(value == JsonPrimitive(true) || value == JsonPrimitive(false))
+        else -> if (value != JsonNull)
+            validateArchivedResultBody(JsonObject(mapOf("type" to type.jsonArray.first())), value, depth + 1)
     }
 }
 
@@ -322,16 +510,21 @@ private fun validateBuiltinArchivedArguments(schema: JsonObject, value: JsonElem
             val length = text.content.codePointCount(0, text.content.length)
             val minimum = schema["minLength"]?.jsonPrimitive?.int ?: 0
             val maximum = schema["maxLength"]?.jsonPrimitive?.int ?: Int.MAX_VALUE
-            check(minimum >= 0 && maximum >= minimum && length in minimum..maximum)
+            check(minimum >= 0 && maximum >= minimum)
+            // Redaction changes length, so a redacted argument keeps only its type and enum obligations.
+            check(length in minimum..maximum || BUILTIN_REDACTION_MARKER in text.content)
             schema["enum"]?.jsonArray?.let { allowed -> check(allowed.size in 1..1024 && text in allowed) }
         }
         "integer" -> {
             check(schema.keys.all { it in setOf("type", "minimum", "maximum") })
-            check(!value.jsonPrimitive.isString)
-            val number = value.jsonPrimitive.long
             val minimum = schema["minimum"]?.jsonPrimitive?.long ?: Long.MIN_VALUE
             val maximum = schema["maximum"]?.jsonPrimitive?.long ?: Long.MAX_VALUE
-            check(minimum <= maximum && number in minimum..maximum)
+            check(minimum <= maximum)
+            // A provider integer containing a declared secret is persisted as exactly the marker string.
+            if (value != JsonPrimitive(BUILTIN_REDACTION_MARKER)) {
+                check(!value.jsonPrimitive.isString)
+                check(value.jsonPrimitive.long in minimum..maximum)
+            }
         }
         else -> error("Unsupported archived tool schema")
     }

@@ -1,7 +1,6 @@
 package decompengine.web
 
 import decompengine.agent.AgentExecutionEvent
-import decompengine.agent.AgentExecutionOutcome
 import decompengine.agent.AgentExecutionReceipt
 import decompengine.agent.AgentExecutionRequest
 import decompengine.agent.AgentTaskProgress
@@ -37,6 +36,10 @@ internal class WorkflowExecutionMeter(
     private val inputTokens = AtomicLong(-1)
     private val outputTokens = AtomicLong(-1)
     private val cachedInputTokens = AtomicLong(-1)
+    private val reportedInputTokens = AtomicLong(-1)
+    private val reportedOutputTokens = AtomicLong(-1)
+    private val estimatedInputTokens = AtomicLong(-1)
+    private val estimatedOutputTokens = AtomicLong(-1)
     private val lastActivity = AtomicLong(nanoTime())
 
     fun activity() { lastActivity.set(nanoTime()) }
@@ -62,13 +65,17 @@ internal class WorkflowExecutionMeter(
 
         fun receipt(receipt: AgentExecutionReceipt) {
             activity()
-            val usage = (receipt.outcome as? AgentExecutionOutcome.Returned)?.result?.usage ?: return
+            val usage = receipt.usage ?: return
             synchronized(this) { usage.toolCalls?.toLong()?.let { reported -> if (reported > counted) count(reported - counted) } }
             fun add(target: AtomicLong, value: Long?) {
                 if (value == null) return
                 target.updateAndGet { current -> val base = maxOf(current, 0); if (Long.MAX_VALUE - base < value) Long.MAX_VALUE else base + value }
             }
             add(inputTokens, usage.inputTokens); add(outputTokens, usage.outputTokens); add(cachedInputTokens, usage.cachedInputTokens)
+            add(reportedInputTokens, usage.reportedInputTokens)
+            add(reportedOutputTokens, usage.reportedOutputTokens)
+            add(estimatedInputTokens, usage.estimatedInputTokens)
+            add(estimatedOutputTokens, usage.estimatedOutputTokens)
         }
 
         private fun count(calls: Long) {
@@ -118,6 +125,10 @@ internal class WorkflowExecutionMeter(
         cachedInputTokens = cachedInputTokens.get().takeIf { it >= 0 }?.toULong(),
         toolCalls = if (toolCallsMetered) toolCalls.get().toULong() else null,
         wallClockMs = wallClockMillis.coerceAtLeast(0).toULong(),
+        reportedInputTokens = reportedInputTokens.get().takeIf { it >= 0 }?.toULong(),
+        reportedOutputTokens = reportedOutputTokens.get().takeIf { it >= 0 }?.toULong(),
+        estimatedInputTokens = estimatedInputTokens.get().takeIf { it >= 0 }?.toULong(),
+        estimatedOutputTokens = estimatedOutputTokens.get().takeIf { it >= 0 }?.toULong(),
     )
 
     private class WalkLimit : RuntimeException(null, null, false, false)
