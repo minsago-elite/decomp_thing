@@ -173,8 +173,14 @@ identities including the service, retention target, fixture, and gate.
 Unprivileged helper tests, compilation, and synthesized report mutation tests
 supply no mounted-kernel qualification evidence.
 
-The final fixture action refuses an alien mount replacement, then fences and
-unmounts only the authenticated public scratch. Its result is
+The temporary replacement fixture removes only its authenticated canary,
+then remounts the exact private tmpfs read-only, checks its directory descriptor
+and mount inventory, and refuses unmount if any unknown entry remains. The final
+fixture action refuses an alien mount replacement, then fences the authenticated
+public scratch and applies the same read-only, descriptor-bound empty-directory
+check and last-boundary inventory recheck before normal unmount. Neither check
+walks a retired generation during the separately authorized reset transaction.
+Its result is
 `RESERVED_UNMOUNTED`: the original image and bound loop, any explicitly reserved
 qualification companion, and service/target installation remain owned until VM
 disposal. Zero displayed availability is not capacity credit. This transaction

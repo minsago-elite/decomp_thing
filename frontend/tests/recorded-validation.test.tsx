@@ -45,6 +45,24 @@ async function inspect() {
   await screen.findByRole('table', { name: 'Recorded validation cases' });
 }
 
+function expectBoundedTable(name: string) {
+  const region = screen.getByRole('region', { name });
+  expect(region.classList.contains('retained-case-table')).toBe(true);
+  expect(region.tabIndex).toBe(0);
+  expect(region.contains(screen.getByRole('table', { name }))).toBe(true);
+}
+
+it('bounds validation history and case previews in named keyboard-scrollable table regions', async () => {
+  const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(response(historyFixture()))
+    .mockResolvedValueOnce(response(reportFixture()));
+  vi.stubGlobal('fetch', fetcher); mount(); await discover();
+  expectBoundedTable('Recorded validation operations');
+  expect(screen.getByRole('region', { name: 'Recorded validation evidence' }).classList.contains('retained-cases')).toBe(true);
+  await inspect();
+  expectBoundedTable('Recorded validation cases');
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
 type SavedValidation = Pick<Report, 'reportId' | 'binding' | 'summary' | 'validationCases' | 'validationFailure'> & {
   format: string; exportSchemaVersion: number; scope: string; limitations: string[];
 };
@@ -160,6 +178,7 @@ it('pins and compares observations without extra reads and inspects an exact lat
   pinComparison(); expect(fetcher).toHaveBeenCalledTimes(2);
   await inspectComparison('after');
   const table = await screen.findByRole('table', { name: 'Complete-corpus mismatch changes' });
+  expectBoundedTable('Complete-corpus mismatch changes');
   const rows = Array.from(table.querySelectorAll('tbody tr')).map(row => Array.from(row.querySelectorAll('th,td')).slice(0, 2).map(cell => cell.textContent));
   expect(rows).toEqual([['New mismatches', '61'], ['Persistent mismatches', '22'], ['Resolved mismatches', '1']]);
   expect(fetcher).toHaveBeenCalledTimes(3);
@@ -246,6 +265,35 @@ it('exports the checked selected case page with exact identities comparisons and
   expect(download.bytes).toBeLessThanOrEqual(MAX_VALIDATION_EXPORT_BYTES);
   expect(validationPageDownload(report, selected)?.href).toBe(download.href);
   expect(saved.limitations.join(' ')).toContain('not a complete receipt');
+});
+
+it('exports exact stream byte totals above JavaScript safe integers with their retained provenance', () => {
+  for (const exact of ['9007199254740993', '9223372036854775807']) {
+    const report = reportFixture().data;
+    const cases = report.validationCases!;
+    const row = cases.items[0]!;
+    const hexLine = Array(16).fill('78').join(' ');
+    for (const side of ['originalStdout', 'rebuiltStdout', 'originalStderr', 'rebuiltStderr'] as const) {
+      row[`${side}Bytes`] = exact;
+      const preview = row[`${side}Preview`]!;
+      preview.totalBytes = exact;
+      preview.truncated = true;
+      preview.prefixBytes = 128;
+      preview.hex = Array(8).fill(hexLine).join('\n');
+      preview.text = 'x'.repeat(128);
+      preview.textBytes = 128;
+    }
+    const download = validationPageDownload(report, exportSelection());
+    if (!download) throw new Error('Exact byte totals were not exported');
+    const saved = savedValidation(download.href);
+    expect(saved.validationCases).toEqual(cases);
+    expect(saved.binding).toEqual(report.binding);
+    expect(saved.reportId).toBe(report.reportId);
+    for (const side of ['originalStdout', 'rebuiltStdout', 'originalStderr', 'rebuiltStderr'] as const) {
+      expect(saved.validationCases!.items[0]![`${side}Bytes`]).toBe(exact);
+      expect(saved.validationCases!.items[0]![`${side}Preview`]!.totalBytes).toBe(exact);
+    }
+  }
 });
 
 it('exports failed-operation producer reports losslessly without inventing case outcomes', () => {

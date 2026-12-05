@@ -237,6 +237,113 @@ class FileMutationTests(unittest.TestCase):
         self.assertEqual(['mount', 'mount'], [role for role, _ in calls])
         self.assertEqual(mut.CANARY, (scratch / 'fixture-canary').read_bytes())
 
+    def test_replacement_cleanup_removes_only_its_verified_canary_before_empty_check(self):
+        for unknown in (False, True):
+            with self.subTest(unknown=unknown):
+                scratch = self.root / 'scratch'
+                scratch.mkdir()
+                self.subject.scratch = scratch
+                self.subject.record = {'underlying': {'id': 'underlying'}}
+                original = {'path': str(scratch), 'id': 42}
+                replacement = {'path': str(scratch), 'id': 43}
+                calls = []
+                self.subject._original_mount = lambda path: original
+                self.subject._mkdir = lambda path: {'id': 'empty'}
+                self.subject._expect = lambda *args: None
+                self.subject._row = lambda path, expected=None: replacement
+                self.subject._rmdir = lambda *args: None
+                self.subject._teardown_inventory = lambda *args: None
+                self.subject._check_teardown_descriptor = lambda *args: None
+                self.subject._run = lambda role, *args, **kwargs: calls.append(role)
+
+                def empty(path, row, root, mounts):
+                    self.assertEqual(scratch, path)
+                    self.assertEqual(replacement, row)
+                    self.assertEqual([], list(scratch.iterdir()))
+                    calls.append('empty-check')
+                self.subject._unmount_empty = empty
+                context = self.subject.mount_replacement()
+                facts = context.__enter__()
+                if unknown:
+                    residue = scratch / 'unknown'
+                    residue.write_bytes(b'preserve')
+                    with self.assertRaisesRegex(mut.MutationError, 'unknown replacement filesystem contents'):
+                        context.__exit__(None, None, None)
+                    self.assertEqual(['mount', 'mount'], calls)
+                    self.assertEqual(mut.CANARY, (scratch / 'fixture-canary').read_bytes())
+                    self.assertEqual(b'preserve', residue.read_bytes())
+                    residue.unlink()
+                    (scratch / 'fixture-canary').unlink()
+                else:
+                    context.__exit__(None, None, None)
+                    self.assertEqual(['mount', 'mount', 'empty-check', 'mount'], calls)
+                    self.assertTrue(facts['cleanup'])
+                    self.assertEqual(mut.CANARY_SHA, facts['canaryAfterSha256'])
+                scratch.rmdir()
+
+    def test_empty_mount_teardown_freezes_and_authenticates_before_unmount(self):
+        for fault in (None, 'residue', 'remount-failed', 'inventory-after',
+                      'descriptor', 'writable-descriptor', 'inventory-before'):
+            with self.subTest(fault=fault):
+                scratch = self.root / 'teardown'
+                scratch.mkdir()
+                residue = scratch / 'unknown'
+                root = self.subject._id(scratch)
+                row = {'path': str(scratch), 'id': root['mountId'],
+                       'device': f"{os.major(root['device'])}:{os.minor(root['device'])}",
+                       'root': '/', 'type': 'tmpfs', 'optional': [],
+                       'options': ['nodev', 'noexec', 'nosuid', 'rw'], 'superOptions': ['rw']}
+                parent = {'path': str(self.root), 'id': 999, 'device': '9:99'}
+                frozen = dict(row, options=['nodev', 'noexec', 'nosuid', 'ro'], superOptions=['ro'])
+                self.subject.state = {}
+                calls = []
+                observed = 0
+
+                def inventory(*args):
+                    nonlocal observed
+                    observed += 1
+                    if observed == 1:
+                        return [parent, row]
+                    if (fault == 'inventory-after' and observed == 2 or
+                            fault == 'inventory-before' and observed == 3):
+                        return [parent, dict(frozen, id=900)]
+                    return [parent, frozen]
+
+                def command(role, *args, pass_fds=()):
+                    calls.append(role)
+                    self.assertEqual((99,), pass_fds)
+                    if role == 'mount':
+                        self.assertIn('remount,nodev,noexec,nosuid,ro', args)
+                        if fault == 'remount-failed':
+                            raise mut.MutationError('remount failed')
+                        if fault == 'residue':
+                            residue.write_bytes(b'preserve')
+                    else:
+                        self.assertEqual(3, observed)
+
+                self.subject._run = command
+                self.fake.current_inventory = inventory
+                descriptor_identity = self.fake.fd_identity
+                self.fake.fd_identity = lambda fd: dict(descriptor_identity(fd),
+                    mountId=900 if fault == 'descriptor' else root['mountId'])
+                try:
+                    with patch.object(mut, 'ROOT', self.root), patch.object(mut.os, 'fstatvfs',
+                            return_value=types.SimpleNamespace(f_flag=0 if fault == 'writable-descriptor' else os.ST_RDONLY)):
+                        if fault is None:
+                            self.subject._unmount_empty(scratch, row, root, {str(scratch): row['id']}, pass_fds=(99,))
+                            self.assertEqual(['mount', 'umount'], calls)
+                        else:
+                            with self.assertRaises(mut.MutationError):
+                                self.subject._unmount_empty(scratch, row, root, {str(scratch): row['id']}, pass_fds=(99,))
+                            self.assertEqual(['mount'], calls)
+                            if fault == 'residue':
+                                self.assertEqual(b'preserve', residue.read_bytes())
+                finally:
+                    self.fake.fd_identity = descriptor_identity
+                    if residue.exists():
+                        residue.unlink()
+                    scratch.rmdir()
+
     def test_companion_is_retained_bound_without_detach_or_unlink(self):
         self.subject.state.update(loop={'path': '/dev/loop12', 'rdev': os.makedev(7, 12)}, owner={})
         self.fake.loop_identity = lambda *args: self.subject.state['loop']
@@ -365,7 +472,7 @@ class PhysicalContractTests(unittest.TestCase):
         subject.gate = Path('/fixed/gate')
         subject.scratch = subject.gate / 'scratch'
         subject.state = {'loop': {'path': '/dev/loop12'}, 'owner': {}, 'image': {'id': 'image'}}
-        subject.record = {'gate': {'mode': 0o711}, 'underlying': {'id': 'underlying'}}
+        subject.record = {'gate': {'mode': 0o711}, 'root': {'id': 'root'}, 'underlying': {'id': 'underlying'}}
         events = []
         row = {'id': 42, 'device': '7:12'}
         subject.core = types.SimpleNamespace(
@@ -376,12 +483,16 @@ class PhysicalContractTests(unittest.TestCase):
         subject._expect = lambda *args: None
         subject._original_mount = lambda path: row
         subject._row = lambda *args: row
-        def command(role, *args, pass_fds=()):
+        def unmount_empty(path, mount, root, mounts, *, pass_fds=()):
             self.assertEqual(['fence', 'fsync', 'close-gate'], events)
+            self.assertEqual(subject.scratch, path)
+            self.assertEqual(row, mount)
+            self.assertEqual(subject.record['root'], root)
+            self.assertEqual({str(subject.scratch): row['id']}, mounts)
             self.assertEqual((99,), pass_fds)
             self.assertNotIn(77, pass_fds)
             events.append('umount')
-        subject._run = command
+        subject._unmount_empty = unmount_empty
         with patch.object(mut.os, 'open', return_value=77), \
                 patch.object(mut.os, 'fchmod', side_effect=lambda *args: events.append('fence')), \
                 patch.object(mut.os, 'fsync', side_effect=lambda *args: events.append('fsync')), \

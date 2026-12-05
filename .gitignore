@@ -1,4 +1,5 @@
 .gradle/
+.ci-observations/
 .kotlin/
 .env
 .pytest_cache/

@@ -2,6 +2,7 @@ package decompengine.web
 
 import decompengine.binary.ElfMetadata
 import decompengine.jobs.Job
+import decompengine.jobs.JobOrganization
 import decompengine.jobs.WorkflowStoreDiagnostic
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -115,10 +116,32 @@ private data class WebPublicJobProjection(
 /** Legacy names/types are compatibility only; the selected source fields are shared with v1. */
 internal fun legacyJobPresentation(job: Job): JsonObject = WebPublicJobProjection.from(job).legacy()
 
-internal fun webJob(job: Job): JsonObject = WebPublicJobProjection.from(job).versioned()
+internal fun webJob(job: Job): JsonObject = withOrganization(WebPublicJobProjection.from(job).versioned(), JobOrganization.DEFAULT, null)
+
+/**
+ * Display organization is part of the public resource and its version, but only once it differs
+ * from the default: records that were never organized keep the exact version they had before
+ * labels/archiving existed. Neither field reaches job.json, workflow state or any evidence hash.
+ */
+private fun withOrganization(versioned: JsonObject, organization: JobOrganization, storageVersion: String?): JsonObject {
+    val fields = versioned.toMutableMap()
+    val baseVersion = storageVersion ?: (fields.getValue("version") as JsonPrimitive).content
+    fields["label"] = organization.label?.let(::JsonPrimitive) ?: JsonNull
+    fields["archived"] = JsonPrimitive(organization.archived)
+    fields["version"] = JsonPrimitive(if (organization.isDefault) baseVersion else "version_" +
+        MessageDigest.getInstance("SHA-256").digest("decomp-job-version-v1\u0000$baseVersion\u0000${organization.digest()}".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }.take(32))
+    return JsonObject(fields)
+}
 
 internal fun webJob(presentation: WebJobPresentation): JsonObject {
-    val base = webJob(presentation.job)
+    val unorganized = webJobWithoutOrganization(presentation)
+    val storageVersion = (unorganized.getValue("version") as JsonPrimitive).content
+    return withOrganization(unorganized, presentation.organization, storageVersion)
+}
+
+private fun webJobWithoutOrganization(presentation: WebJobPresentation): JsonObject {
+    val base = WebPublicJobProjection.from(presentation.job).versioned()
     val snapshot = presentation.snapshot ?: return base
     val fields = base.toMutableMap()
     fields.remove("version")
@@ -175,7 +198,7 @@ internal fun publicWebDiagnosticCode(code: String): String = when (code) {
     "JOB_RECORD_UNAVAILABLE", "STORE_LIMIT", "STORE_DURABILITY_UNAVAILABLE", "LISTING_UNAVAILABLE", "PERSISTENCE_FAILED",
     "SERVICE_NOT_INITIALIZED", "SERVICE_STOPPED", "PROGRESS_UNAVAILABLE",
     "PROGRESS_RETENTION_FAILED", "VERSION_CONFLICT", "IDEMPOTENCY_CONFLICT",
-    "PIN_RECEIPT_CAPACITY", "UPLOAD_CAPACITY", "UPLOAD_STORAGE",
+    "PIN_RECEIPT_CAPACITY", "UPLOAD_CAPACITY", "UPLOAD_STORAGE", "JOB_LIBRARY_FULL",
     "STORAGE_ACCOUNTING_UNAVAILABLE", "INPUT_REVISION_UNAVAILABLE", "SHUTDOWN_INCOMPLETE",
     "REPORT_CHANGED", "ARTIFACT_CHANGED", "JOB_STORAGE_UNAVAILABLE" -> code
     else -> "JOB_STORAGE_UNAVAILABLE"
@@ -206,6 +229,7 @@ internal fun publicWebDiagnosticMessage(code: String): String = when (publicWebD
     "IDEMPOTENCY_CONFLICT" -> "The request key was already used for different input."
     "PIN_RECEIPT_CAPACITY" -> "Pin request history is at capacity. Reconcile the current policy before retrying."
     "UPLOAD_CAPACITY" -> "Upload capacity is temporarily unavailable. Retry shortly."
+    "JOB_LIBRARY_FULL" -> JOB_LIBRARY_FULL_MESSAGE
     "UPLOAD_STORAGE", "STORAGE_ACCOUNTING_UNAVAILABLE" ->
         "Upload storage cannot be measured or reserved safely. Inspect storage before retrying."
     "INPUT_REVISION_UNAVAILABLE" -> "The selected input revision is unavailable for this job."

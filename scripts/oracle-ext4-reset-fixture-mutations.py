@@ -156,6 +156,46 @@ class Mutations:
         require(same_object(self._id(path), self.record['root']), 'original filesystem root differs')
         return row
 
+    def _teardown_inventory(self, mounts, row):
+        rows = self.core.current_inventory(self.state, mounts)
+        require([item for item in rows if item['device'] == row['device']] == [row],
+                'teardown mount has an alias or changed identity')
+        return sorted((item for item in rows if item['path'] == str(ROOT) or
+                       item['path'].startswith(str(ROOT) + '/')), key=lambda item: item['id'])
+
+    def _check_teardown_descriptor(self, descriptor, row, root):
+        actual = self.core.fd_identity(descriptor)
+        require(actual == root and actual['mountId'] == row['id'] and
+                f"{os.major(actual['device'])}:{os.minor(actual['device'])}" == row['device'],
+                'teardown directory descriptor identity changed')
+
+    def _unmount_empty(self, path, row, root, mounts, *, pass_fds=()):
+        require(row['root'] == '/' and row['type'] in ('tmpfs', 'ext4') and
+                not row['optional'], 'teardown requires an exact private filesystem root')
+        inventory = self._teardown_inventory(mounts, row)
+        frozen = dict(row)
+        for key in ('options', 'superOptions'):
+            require('rw' in row[key] and 'ro' not in row[key], 'teardown mount not writable as recorded')
+            frozen[key] = sorted('ro' if flag == 'rw' else flag for flag in row[key])
+        expected = [frozen if item['id'] == row['id'] else item for item in inventory]
+        # A successful superblock remount closes the writer window before the
+        # descriptor scan, including writes through previously opened files.
+        self._run('mount', '--no-canonicalize', '-o',
+                  'remount,' + ','.join(frozen['options']), path, pass_fds=pass_fds)
+        require(self._teardown_inventory(mounts, frozen) == expected,
+                'teardown inventory changed after read-only remount')
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            self._check_teardown_descriptor(descriptor, frozen, root)
+            require(os.fstatvfs(descriptor).f_flag & os.ST_RDONLY, 'teardown descriptor is not read-only')
+            with os.scandir(descriptor) as entries:
+                require(next(entries, None) is None, 'teardown mount has residue; refusing unmount')
+        finally:
+            os.close(descriptor)
+        require(self._teardown_inventory(mounts, frozen) == expected,
+                'teardown inventory changed before unmount')
+        self._run('umount', '--no-canonicalize', path, pass_fds=pass_fds)
+
     def _mkdir(self, path):
         self._absent(path)
         os.mkdir(path, 0o000)
@@ -442,14 +482,26 @@ class Mutations:
             self._guard()
             self._row(self.scratch, replacement); self._expect(self.scratch, root)
             self._row(saved, moved); self._original_mount(saved)
+            mounts = {str(self.scratch): replacement['id'], str(saved): moved['id']}
+            self._teardown_inventory(mounts, replacement)
             directory = os.open(self.scratch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            fd = os.open('fixture-canary', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
             try:
-                require(sorted(os.listdir(directory)) == ['fixture-canary'], 'unknown replacement filesystem contents')
-                facts['canaryAfterSha256'] = self._check_canary(directory, fd, identity)
+                self._check_teardown_descriptor(directory, replacement, root)
+                with os.scandir(directory) as entries:
+                    first = next(entries, None)
+                    require(first is not None and first.name == 'fixture-canary' and next(entries, None) is None,
+                            'unknown replacement filesystem contents')
+                fd = os.open('fixture-canary', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+                try:
+                    facts['canaryAfterSha256'] = self._check_canary(directory, fd, identity)
+                    # Remove only the verified fixture-owned file. Unknown
+                    # residue appearing later is preserved by the frozen scan.
+                    os.unlink('fixture-canary', dir_fd=directory)
+                finally:
+                    os.close(fd)
             finally:
-                os.close(fd); os.close(directory)
-            self._run('umount', '--no-canonicalize', self.scratch)
+                os.close(directory)
+            self._unmount_empty(self.scratch, replacement, root, mounts)
             self._expect(self.scratch, self.record['underlying'])
             self._row(saved, moved)
             self._run('mount', '--move', saved, self.scratch)
@@ -614,7 +666,8 @@ class Mutations:
         finally:
             os.close(descriptor)
         self._row(self.scratch, row)
-        self._run('umount', '--no-canonicalize', self.scratch, pass_fds=(lock_fd,))
+        self._unmount_empty(self.scratch, row, self.record['root'],
+                            {str(self.scratch): row['id']}, pass_fds=(lock_fd,))
         self._expect(self.scratch, self.record['underlying'])
         require(not any(r['device'] == row['device'] for r in self.core.mount_table()), 'visible original filesystem remains mounted')
         self._expect(PRIVATE / 'image', self.state['image'])

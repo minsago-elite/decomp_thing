@@ -14,18 +14,38 @@ import decompengine.jobs.WorkflowRunState
 import decompengine.jobs.WorkflowStoreException
 import decompengine.jobs.WorkflowTerminalReason
 import decompengine.jobs.WorkflowTransition
+import decompengine.jobs.recoveryDisposition
+import decompengine.acp.LinuxFilesystemSyscalls
+import decompengine.acp.LinuxPathEntryMetadata
+import decompengine.oracle.core.OracleJson
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
+import java.nio.file.NoSuchFileException
+import java.nio.file.attribute.FileTime
+import java.security.MessageDigest
+import java.util.HexFormat
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.serialization.json.jsonPrimitive
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.BlockingQueue
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
 import kotlin.concurrent.withLock
+import kotlin.concurrent.write
 
 /** Legacy adapters retain their legacy provenance; they are not durable workflow registrations. */
 enum class WebWorkflow { EXPLORE, RECONSTRUCT }
@@ -52,12 +72,37 @@ internal fun <T> withWebUploadPublicationOutcome(
     throw WebJobServiceException("RECOVERY_REQUIRED", "Upload publication is uncertain. Inspect storage before retrying.", failure)
 }
 
-/** Terminal publication and shutdown signalling share this fence, independently of cleanup locks. */
-internal class WebCompletionPublicationFence(private val publishShutdown: () -> Unit) {
+/**
+ * Terminal publication, shutdown signalling and continuation launch permits share this fence, independently
+ * of cleanup locks. A permit is granted only before the shutdown signal, under the same lock that publishes
+ * it, so shutdown either refuses a launch or finds its permit and interrupts the holder. At most
+ * [maximumLaunches] permits are outstanding at once.
+ */
+internal class WebCompletionPublicationFence(private val maximumLaunches: Int = 1, private val publishShutdown: () -> Unit) {
+    init { require(maximumLaunches in 1..64) }
     private val mutex = ReentrantLock(true)
-    fun signalShutdown() = mutex.withLock { publishShutdown() }
+    private var shutdownSignalled = false
+    private val launches = LinkedHashSet<WebLaunchPermit<*>>()
+    fun signalShutdown() = mutex.withLock {
+        shutdownSignalled = true
+        try { publishShutdown() } finally { launches.forEach { it.holder.interrupt() } }
+    }
     fun <T> publishCompletion(publish: () -> T): T = mutex.withLock { publish() }
+
+    /**
+     * Grants the calling thread a permit, or returns null after the shutdown signal or at capacity. [prepare]
+     * runs under the fence and must be inert and bounded; it must not wait for, or call back into, the service.
+     */
+    fun <W> grantLaunch(prepare: () -> W): WebLaunchPermit<W>? = mutex.withLock {
+        if (shutdownSignalled || launches.size >= maximumLaunches) null
+        else WebLaunchPermit(Thread.currentThread(), prepare()).also { launches += it }
+    }
+
+    /** The holder releases its permit after the launched work returns; shutdown no longer interrupts it. */
+    fun releaseLaunch(permit: WebLaunchPermit<*>) = mutex.withLock { launches.remove(permit); Unit }
 }
+
+internal class WebLaunchPermit<W>(val holder: Thread, val prepared: W)
 
 internal fun selectWebLegacyCompletion(status: String, message: String, stopped: Boolean): Pair<String, String> =
     if (status == "complete" && stopped) "failed" to "Server stopped before the operation reported completion"
@@ -76,7 +121,24 @@ internal fun webStartupFailure(failure: Throwable): Throwable {
     else failure
 }
 
+/** toTypedArray delegates to Collection.toArray(T[]): ArrayBlockingQueue copies under its queue lock.
+ * Unlike toList, it never samples size and then separately calls iterator.next for a singleton.
+ */
+internal fun snapshotWebWorkflowQueue(queue: BlockingQueue<Runnable>): Array<Runnable> = queue.toTypedArray()
+
 internal data class WebDashboardRows(val jobs: List<Job>, val unavailable: List<WebJobDiagnostic>)
+
+/** Reuse the authenticated legacy-record bytes between workflow inspection and row projection. */
+internal fun memoizeJobJsonListingRead(jobId: String, source: (String, Int) -> ByteArray): (String, Int) -> ByteArray {
+    val path = "$jobId/job.json"
+    var cached: ByteArray? = null
+    return { relative, maximum ->
+        val prior = cached
+        if (relative != path || prior == null || prior.size > maximum) {
+            source(relative, maximum).also { if (relative == path) cached = it }
+        } else prior
+    }
+}
 
 internal data class WebDashboardReadLimits(
     val maximumEntries: Int = 4096,
@@ -149,6 +211,10 @@ internal data class WebJobLibraryEntryLimits(val maximumEntries: Int = 10_512, v
         require(maximumEntries in 1..10_512 && maximumJobs in 1..10_000 && maximumJobs <= maximumEntries)
     }
 }
+
+/** Upload refusal at library capacity; deleting jobs is the only recovery, so it is not retryable as-is. */
+internal const val JOB_LIBRARY_FULL_MESSAGE =
+    "The job library is at its 10,000-job capacity. Delete jobs you no longer need, then upload again."
 
 /** The API retains its ten-thousand-job profile while counting every root entry before metadata reads. */
 internal fun collectWebJobLibraryIds(
@@ -246,21 +312,38 @@ class WebJobService(
     maximumRetainedStorageBytes: Long = WebUploadStorage.DEFAULT_MAXIMUM_BYTES,
     private val failureDiagnostic: (Exception) -> String = { "Workflow failed; inspect its available diagnostics before retrying" },
     progressRetentionIntervalMs: Long? = null,
-    sourceProfiles: List<decompengine.project.ReconstructionProfile> = defaultWebSourceProfiles(),
+    private val sourceProfiles: List<decompengine.project.ReconstructionProfile> = defaultWebSourceProfiles(),
+    retentionHolds: List<JobRetentionHold> = emptyList(),
+    private val listingRefusalDiagnosticOutput: (String) -> Unit = {},
 ) : AutoCloseable {
     private data class Registration(val adapter: DurableWebWorkflowAdapter, val limits: decompengine.jobs.WorkflowExecutionLimits,
-        val harnessCapabilityId: String?)
-    private val registrations = durableAdapters.associate { it.workflow to Registration(it, it.limits, it.harnessCapabilityId) }.also {
+        val harnessCapabilityId: String?) {
+        /** Exact defaults, or (when adjustable) any valid lowering of each declared ceiling. */
+        fun admits(requested: decompengine.jobs.WorkflowExecutionLimits): Boolean = requested == limits || (adapter.limitsAdjustable &&
+            requested.wallClockMs <= limits.wallClockMs && requested.idleMs <= limits.idleMs &&
+            requested.maxOutputBytes <= limits.maxOutputBytes && requested.maxToolCalls <= limits.maxToolCalls)
+    }
+    // One registration per workflow and harness option: an agent and an evidence-only reconstruction are distinct choices.
+    private val registrations = durableAdapters.associate { (it.workflow to it.harnessCapabilityId) to Registration(it, it.limits, it.harnessCapabilityId) }.also {
         require(it.size == durableAdapters.size) { "duplicate durable workflow registration" }
         require(shutdownTimeoutMs in 0..5000) { "invalid workflow shutdown deadline" }
         require(it.values.all { row -> row.harnessCapabilityId == null || row.harnessCapabilityId.matches(Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")) }) {
             "invalid registered harness capability identity"
         }
     }
+    private val registeredAdapters = durableAdapters.toList()
+
+    /** Immutable registration facts for capability reports; never execution authority. */
+    internal fun durableRegistrations(): List<DurableWebWorkflowAdapter> = registeredAdapters
+
+    /** An unnamed harness selects the workflow's only registration, preserving single-option callers. */
+    private fun registrationFor(workflow: WorkflowKind, harness: String?): Registration? =
+        registrations[workflow to harness] ?: if (harness == null) registrations.values.singleOrNull { it.adapter.workflow == workflow } else null
     private val maximumInFlight = run {
         require(workers in 1..2 && queueCapacity in 1..32) { "invalid workflow worker or queue bound" }
         workers + queueCapacity
     }
+    private val recoveryInspections = java.util.concurrent.Semaphore(maximumInFlight)
     private val ownedExecutor = if (executor == null) {
         require(workers in 1..2 && queueCapacity in 1..32)
         ThreadPoolExecutor(workers, workers, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue(queueCapacity), { task ->
@@ -270,19 +353,57 @@ class WebJobService(
     private val configuredQueueCapacity = queueCapacity
     private val workflowExecutor = executor ?: ownedExecutor!!
     private val active = mutableMapOf<String, OwnedTask>()
+    // Identity token, not a counter: detects even a legacy start/finish wholly inside a row read.
+    // Conservatively invalidate in-flight rows on any legacy admission; retain no per-job history.
+    private var legacyListingEpoch = Any()
     private val uploads = mutableMapOf<Thread, CountDownLatch>()
-    private val uploadStorage = WebUploadStorage(store.storageRoot, maximumRetainedStorageBytes)
+    private val dashboardGeneration = AtomicLong()
+    private var startupCollectionSeed: WebJobCollectionSeed? = null
+    /** Sidecars whose per-file metadata must be checked; absent sidecars rely on job-directory ctime/mtime. */
+    @Volatile private var dashboardOrganizationIds: Set<String>? = null
+    /** Excludes other writers inside the store root (the listener's audit log) during upload accounting. */
+    @Volatile internal var storageWriterExclusion: (() -> Long) -> Long = { measure -> measure() }
+    @Volatile private var uploadStorage = newUploadStorage(maximumRetainedStorageBytes)
+
+    private fun newUploadStorage(maximumBytes: Long) = WebUploadStorage(store.storageRoot, maximumBytes, measure = {
+        storageWriterExclusion { decompengine.jobs.RetainedStorageUsage.measure(store.storageRoot, maximumBytes).logicalBytes }
+    })
     private val sourceCatalogEvidence = WebSourceCatalogEvidence(sourceProfiles, ::readSourceCatalogInput, ::readArtifact)
+    private val programStructureCache = WebProgramStructureCache()
+
+    /** Installs a deterministic retained-byte ceiling before tests admit any upload. */
+    @Synchronized internal fun configureUploadStorageLimitForTests(maximumBytes: Long) {
+        check(!closed && !stopping && uploads.isEmpty()) { "Upload storage limit can only change while upload admission is idle." }
+        uploadStorage = newUploadStorage(maximumBytes)
+    }
+    internal var uploadStorageMeasureObserver: () -> Unit
+        get() = uploadStorage.beforeMeasureObserver
+        set(value) { uploadStorage.beforeMeasureObserver = value }
 
     /** Internal seam for deterministic publication-failure fixtures; production code never reassigns this. */
     internal var uploadPublisher = decompengine.jobs.StagedJobUpload(store.storageRoot)
-    private val publicationFailures = mutableMapOf<String, WebJobDiagnostic>()
+    private val publicationFailures = ConcurrentHashMap<String, WebJobDiagnostic>()
+    /** Internal seams for disk-full/read-only and interrupted-cleanup fixtures. */
+    internal var organizationWriter: decompengine.jobs.JobOrganizationWriter = decompengine.jobs.AtomicJobOrganizationWriter
+    internal var deletionFaults: decompengine.jobs.JobDeletionFaults = decompengine.jobs.JobDeletionFaults {}
+    private var deletions: decompengine.jobs.JobDeletionStore? = null
+    private val deletionWorkers = mutableMapOf<Thread, CountDownLatch>()
+    /** One purger per operation: request and maintenance passes must never traverse the same tree. */
+    private val purgingOperations = mutableSetOf<String>()
+    private var lastResumedDeletion: String? = null
+    private val downloadLeases = mutableMapOf<String, Int>()
+    private val holds = java.util.concurrent.CopyOnWriteArrayList(retentionHolds)
+    // Queue observers never take the service monitor. This fence only publishes/releases storage;
+    // it is never held while acquiring that monitor or invoking an adapter.
+    private val attemptReadLifetime = ReentrantReadWriteLock()
     private var attempts: WorkflowAttemptStore? = null
     private var startupRecoveryLimits = decompengine.jobs.WorkflowStartupRecoveryLimits()
     @Volatile private var initialized = false
     @Volatile private var stopping = false
     @Volatile private var closed = false
-    private val completionPublication = WebCompletionPublicationFence { stopping = true }
+    /** Deterministic freshness boundary for startup-seed qualification. */
+    internal var dashboardFreshnessClock: () -> Long = System::currentTimeMillis
+    private val completionPublication = WebCompletionPublicationFence(maximumInFlight) { stopping = true }
     private val retentionJobs = java.util.ArrayDeque<String>()
     private val retentionRuns = java.util.ArrayDeque<Pair<String, String>>()
     private var retentionCycleActive = false
@@ -298,9 +419,10 @@ class WebJobService(
 
     /** At most 32 discovery/attempt units per tick. Release the service monitor between each unit. */
     private fun runProgressRetentionBatch() {
+        resumeOnePendingDeletion()
         repeat(32) {
             val continueBatch = synchronized(this) {
-                if (!initialized || closed || stopping || attempts == null || publicationFailures.isNotEmpty() || uploads.isNotEmpty())
+                if (!initialized || closed || stopping || attempts == null || publicationFailures.isNotEmpty() || uploads.isNotEmpty() || deletionWorkers.isNotEmpty())
                     return@synchronized false
                 try {
                     if (retentionRuns.isNotEmpty()) {
@@ -354,13 +476,51 @@ class WebJobService(
             pool.queue.size, configuredQueueCapacity)
     }
 
+    /**
+     * Sampled position of one queued attempt. The executor queue is FIFO, but queued work can be
+     * cancelled or stopped, two workers start tasks independently and the attempt record and queue are
+     * read separately, so the result is approximate. Only a count of other queued tasks is exposed.
+     * Like [schedulerSnapshot], this does not acquire the service monitor.
+     */
+    fun queuePosition(jobId: String, runId: String): WebQueuePosition {
+        val attempt = queuePositionAttempt(jobId, runId)
+        val sampledAt = java.time.Instant.now()
+        if (attempt.state != WorkflowRunState.QUEUED) return WebQueuePosition.NotQueued(sampledAt, attempt.state)
+        val pool = ownedExecutor ?: return WebQueuePosition.Unavailable(sampledAt, "EXTERNAL_EXECUTOR")
+        val queued = snapshotWebWorkflowQueue(pool.queue)
+        val index = queued.indexOfFirst { it is DurableTask && it.jobId == jobId && it.attempt.runId == runId }
+        if (index < 0) return WebQueuePosition.Unavailable(sampledAt, "NOT_IN_LOCAL_QUEUE")
+        val limit = pool.maximumPoolSize
+        return WebQueuePosition.Queued(sampledAt, index + 1, queued.size.coerceIn(index + 1, 32),
+            pool.activeCount.coerceIn(0, limit), limit)
+    }
+
+    private fun queuePositionAttempt(jobId: String, runId: String): WorkflowAttempt = attemptReadLifetime.read {
+        requireInitializedRead()
+        fun checkPublication() {
+            publicationFailures[jobId]?.let { throw WebJobServiceException(it.code, it.message) }
+        }
+        checkPublication()
+        val owner = attempts ?: throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
+        val inspected = inspectStoredJob(owner, jobId)
+        // Shutdown or uncertain publication may have begun during the bounded storage read.
+        requireInitializedRead()
+        checkPublication()
+        val available = when (inspected) {
+            is WorkflowJobInspection.Available -> inspected
+            is WorkflowJobInspection.Unavailable -> throw WebJobServiceException(inspected.diagnostic.code, inspected.diagnostic.message)
+        }
+        available.snapshot.attempts.singleOrNull { it.runId == runId }
+            ?: throw WebJobServiceException("RUN_NOT_FOUND", "The requested attempt does not belong to this job.")
+    }
+
     /** Serialize with terminal publication before acquiring the service, executor or listener cleanup locks. */
     internal fun signalShutdown() = completionPublication.signalShutdown()
 
     @Synchronized fun beginShutdown() { completionPublication.signalShutdown(); retentionWorker?.stop() }
 
     /** True when the service is closed and no workflows or uploads remain; ownership-handoff evidence. */
-    internal fun isIdle(): Boolean = synchronized(this) { closed && active.isEmpty() && uploads.isEmpty() && retentionWorker?.isIdle != false }
+    internal fun isIdle(): Boolean = synchronized(this) { closed && active.isEmpty() && uploads.isEmpty() && deletionWorkers.isEmpty() && retentionWorker?.isIdle != false }
 
     /** Invoked whenever quiescence is (re)established after close; used to release outer ownership. */
     internal var onQuiescent: (() -> Unit)? = null
@@ -376,25 +536,114 @@ class WebJobService(
     internal fun initializeExistingStorage(limits: decompengine.jobs.WorkflowStartupRecoveryLimits, cancellation: () -> Boolean) {
         check(!closed && active.isEmpty()) { "Storage initialization requires an idle service" }
         if (initialized) return
+        val initializationStarted = System.nanoTime()
+        val dashboardSeedDisabled = java.lang.Boolean.getBoolean("decomp.web.dashboardSeedDisabled")
+        val storageRootPresent = Files.exists(store.storageRoot, NOFOLLOW_LINKS)
         startupRecoveryLimits = limits
         fun checkCancellation() {
             if (stopping || Thread.currentThread().isInterrupted || cancellation()) throw decompengine.jobs.WorkflowStoreException(
                 "RECOVERY_CANCELLED", "Startup recovery was cancelled; preserve any already reconciled storage.", attempts != null)
         }
         checkCancellation()
-        if (Files.exists(store.storageRoot, NOFOLLOW_LINKS)) acquireAndRecover(cancellation)
+        if (storageRootPresent) {
+            acquireAndRecover(cancellation, dashboardSeedDisabled)
+            // Interrupted purges resume before any request is admitted; a rename that never
+            // happened is recorded as failed and its job is retained unchanged.
+            deletions?.let { journal ->
+                for (pending in journal.pending()) {
+                    checkCancellation()
+                    val running = journal.reconcileBeforePurge(pending)
+                    if (running.state == decompengine.jobs.JobDeletionState.RUNNING) {
+                        journal.record(running, journal.purge(running, { !stopping && !cancellation() }))
+                    }
+                }
+            }
+        }
         checkCancellation()
         initialized = true
         if (!stopping) retentionWorker?.start()
+        emitStartupCollectionObservation(dashboardSeedDisabled, storageRootPresent,
+            TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - initializationStarted))
     }
 
-    private fun acquireAndRecover(cancellation: () -> Boolean = { false }): WorkflowAttemptStore {
+    /** Emits only bounded startup-seed facts; it never inspects or consumes the retained seed. */
+    private fun emitStartupCollectionObservation(dashboardSeedDisabled: Boolean, storageRootPresent: Boolean, initializationMs: Long) {
+        val retainedSeed = startupCollectionSeed
+        val status = when {
+            !storageRootPresent -> "no-data"
+            dashboardSeedDisabled -> "disabled"
+            retainedSeed != null -> "seeded"
+            else -> "ineligible"
+        }
+        val observation = JsonObject(mapOf(
+            "schemaVersion" to JsonPrimitive(1),
+            "seedStatus" to JsonPrimitive(status),
+            "seedRows" to JsonPrimitive(if (status == "seeded") retainedSeed!!.rows.size else 0),
+            "seedBytes" to JsonPrimitive(if (status == "seeded") retainedSeed!!.bytes else 0L),
+            "initializationMs" to JsonPrimitive(initializationMs.coerceAtLeast(0L)),
+        ))
+        System.err.println("Web job-library startup observation: $observation")
+    }
+
+    private fun acquireAndRecover(cancellation: () -> Boolean = { false },
+        dashboardSeedDisabled: Boolean = java.lang.Boolean.getBoolean("decomp.web.dashboardSeedDisabled")): WorkflowAttemptStore {
         attempts?.let { return it }
         if (stopping || Thread.currentThread().isInterrupted || cancellation()) throw decompengine.jobs.WorkflowStoreException(
             "RECOVERY_CANCELLED", "Startup recovery was cancelled before acquiring storage.")
         val acquired = attemptStoreFactory(store.storageRoot)
+        val budget = decompengine.jobs.WorkflowStartupRecoveryBudget(startupRecoveryLimits) { stopping || cancellation() }
+        // Cache seeding is optional work. Give it an independent byte allowance so parsing rich
+        // organization sidecars cannot consume or latch the budget required for recovery.
+        val seedBudget = decompengine.jobs.WorkflowStartupRecoveryBudget(startupRecoveryLimits) { stopping || cancellation() }
+        var recoveryCompleted = false
+        val freshSince = dashboardFreshnessClock()
+        fun seedCheckpoint() { seedBudget.checkpoint() }
+        val seedBefore = if (dashboardSeedDisabled) null else try {
+            dashboardStorageStamp(freshSince, ::seedCheckpoint).takeIf { it.cacheable }
+        } catch (_: Exception) { null }
+        val seedRows = ArrayList<WebJobCollectionRow>()
+        var seedBytes = 0L
+        var seedEligible = seedBefore != null
         try {
-            acquired.recoverForStartup(limits = startupRecoveryLimits, cancellation = { stopping || cancellation() }) { check ->
+            val admittedIds = acquired.recoverForStartup(limits = startupRecoveryLimits, budget = budget,
+                observe = { jobId, inspected, jobJson, mutationPlanned ->
+                    if (seedEligible) {
+                        if (mutationPlanned) { seedEligible = false; seedRows.clear() }
+                        else try {
+                            val raw = store.decodeJobRecord(jobId, OracleJson.parse(jobJson).jsonObject)
+                            val latest = inspected.snapshot.latestRun
+                            val legacyInterrupted = latest == null && inspected.snapshot.legacy.recoveredInterrupted &&
+                                raw.status in setOf("queued", "analyzing")
+                            val projected = when {
+                                latest != null -> raw.copy(status = legacyStatus(latest.state),
+                                    updatedAt = (latest.endedAt ?: latest.startedAt ?: latest.createdAt).toString(),
+                                    statusMessage = "Workflow ${latest.workflow.wireName}: ${latest.state.wireName}. Completion does not establish acceptance.")
+                                legacyInterrupted -> raw.copy(status = "failed",
+                                    statusMessage = "Historical legacy work was interrupted; its workflow identity is unknown.")
+                                else -> raw
+                            }
+                            val organization = decompengine.jobs.JobOrganizationStore(store.storageRoot, organizationWriter)
+                                .read(jobId) { relative, maximum ->
+                                    seedCheckpoint()
+                                    val bytes = decompengine.repair.readStableRegularFile(store.storageRoot, relative,
+                                        seedBudget.readAllowance(maximum), cancellationCheck = ::seedCheckpoint).bytes
+                                    seedBudget.chargeRead(bytes.size.toLong())
+                                    bytes
+                                }
+                            val reports = latest?.let { context(jobId, it.runId) }
+                                ?: WebReportContext(store.storageRoot.resolve(jobId).resolve("reports"))
+                            val item = webJob(WebJobPresentation(projected, inspected.snapshot, reports,
+                                inspected.diagnostics.map { publicWorkflowDiagnostic(it.code) }, legacyInterrupted, organization))
+                            val bytes = item.toString().toByteArray(StandardCharsets.UTF_8).size
+                            if (bytes > 4096 || seedBytes + bytes + seedBefore!!.retainedBytes > 16L * 1024 * 1024) {
+                                seedEligible = false; seedRows.clear()
+                            } else {
+                                seedRows += WebJobCollectionRow(item, java.time.Instant.parse(item.getValue("createdAt").jsonPrimitive.content), jobId, bytes)
+                                seedBytes += bytes
+                            }
+                        } catch (_: Exception) { seedEligible = false; seedRows.clear() }
+                    }
+                }, beforeChanges = { check ->
                 check()
                 try {
                     store.prepareStorageDirectories()
@@ -404,12 +653,39 @@ class WebJobService(
                 }
                 check()
                 decompengine.jobs.UploadStagingRecovery.recover(store.storageRoot, check)
+            })
+            recoveryCompleted = true
+            if (seedEligible && seedBefore != null) try {
+                val after = dashboardStorageStamp(freshSince, ::seedCheckpoint)
+                val idsDigest = MessageDigest.getInstance("SHA-256").also { hash -> seedRows.map { it.jobId }.sorted().forEach { hash.update(it.toByteArray(StandardCharsets.UTF_8)); hash.update(0.toByte()) } }
+                    .digest().let { HexFormat.of().formatHex(it) }
+                if (after.cacheable && after == seedBefore && after.jobIdsDigest == idsDigest && seedBytes + after.retainedBytes <= 16L * 1024 * 1024) {
+                    startupCollectionSeed = WebJobCollectionSeed(dashboardGeneration.get(), after,
+                        seedRows.sortedWith(compareBy<WebJobCollectionRow> { it.createdAt }.thenBy { it.jobId }), seedBytes + after.retainedBytes)
+                }
+            } catch (_: Exception) { /* Startup seed is an optional optimization. */ }
+            deletions = decompengine.jobs.JobDeletionStore(store.storageRoot, faults = { point -> deletionFaults.hit(point) }).also { journal ->
+                try { journal.load() } catch (failure: WorkflowStoreException) {
+                    throw WebJobServiceException(failure.code, "The job deletion journal is invalid. Preserve it before reopening storage.", failure)
+                }
             }
-            attempts = acquired
+            attemptReadLifetime.write { attempts = acquired }
+            if (registrations.values.any { it.adapter.publication != null }) reconcileStartupPublications(acquired, admittedIds, budget)
+            budget.checkpoint()
             return acquired
         } catch (failure: Throwable) {
+            attemptReadLifetime.write { attempts = null }
             try { acquired.close() } catch (cleanup: Throwable) { failure.addSuppressed(cleanup) }
-            throw webStartupFailure(failure)
+            // A store failure already marked outcome-unknown carries the same uncertainty; keep its code.
+            val reported = if (recoveryCompleted && !(failure is WorkflowStoreException && failure.outcomeUnknown)) {
+                val code = when (failure) {
+                    is WebJobServiceException -> failure.code
+                    is WorkflowStoreException -> failure.code
+                    else -> "JOB_STORAGE_UNAVAILABLE"
+                }
+                WebJobServiceException(code, publicWebDiagnosticMessage(code), failure, recoveryMayHaveChanged = true)
+            } else failure
+            throw webStartupFailure(reported)
         }
     }
 
@@ -445,6 +721,228 @@ class WebJobService(
     }
 
     /** Bounded display-only inspection; never acquires ownership, replays work or removes files. */
+    /** A cached row image is reusable only while owned writes are quiescent and certain. */
+    @Synchronized
+    internal fun dashboardCollectionVersion(): Long? {
+        if (!initialized || closed || stopping || uploads.isNotEmpty() || active.isNotEmpty() ||
+            deletionWorkers.isNotEmpty() || purgingOperations.isNotEmpty() || publicationFailures.isNotEmpty() ||
+            dashboardOrganizationIds == null) return null
+        return dashboardGeneration.get()
+    }
+
+    /** Consume the recovery-seeded image once; request-time storage stamping remains mandatory. */
+    @Synchronized
+    internal fun takeDashboardCollectionSeed(): WebJobCollectionSeed? {
+        val seed = startupCollectionSeed
+        startupCollectionSeed = null
+        if (java.lang.Boolean.getBoolean("decomp.web.dashboardSeedDisabled")) return null
+        if (seed == null || dashboardCollectionVersion() != seed.version) return null
+        return seed
+    }
+
+    /** Test hook run after job enumeration and stamping, before the final root metadata check. */
+    @Volatile internal var dashboardStampBeforeRootRecheck: (() -> Unit)? = null
+
+    /** Test hook: maps the real before/after root-metadata equality to the value the stamp uses. */
+    @Volatile internal var dashboardRootStampsEqual: ((Boolean) -> Boolean)? = null
+
+    /**
+     * Revalidate the persisted inputs used by the dashboard image, including writes performed
+     * through another JobStore instance or by a cooperating external process. This is metadata
+     * only: no job JSON or organization JSON is opened or parsed on a cache hit. A recent ctime/mtime disables reuse
+     * briefly to avoid caching across filesystems with coarse timestamp resolution.
+     *
+     * The storage root contributes only its identity and its job-id entry names. Service-owned
+     * siblings such as the lazily created `.web-audit` directory or `.web-owner.lock` change the
+     * root's timestamps and link count without changing any job, so they must not invalidate the
+     * image. The root's full metadata is still compared before and after stamping, so a root
+     * change during stamping marks the stamp uncacheable. Job additions and removals still change
+     * the hashed job-id names, and replacements or edits still change the per-job directory and
+     * file stamps.
+     */
+    internal fun dashboardStorageStamp(freshSinceMillis: Long, checkpoint: () -> Unit): WebJobCollectionStamp {
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update("web-job-library-stamp-v4".toByteArray(StandardCharsets.US_ASCII))
+        var cacheable = true
+        var inventoryComplete = true
+        val knownOrganizations = dashboardOrganizationIds
+        val observedOrganizations = linkedSetOf<String>()
+        var probe = try { LinuxFilesystemSyscalls.pathMetadataProbe() } catch (_: Exception) { null }
+        data class EntryStamp(
+            val device: Long, val inode: Long, val mode: Int, val links: Int, val size: Long,
+            val modifiedSeconds: Long, val modifiedNanoseconds: Int,
+            val changedSeconds: Long, val changedNanoseconds: Int, val complete: Boolean,
+        )
+        val record = ByteBuffer.allocate(64).order(ByteOrder.BIG_ENDIAN)
+        fun addRecord(tag: Int, state: Int, entry: EntryStamp? = null) {
+            record.clear()
+            record.putInt(tag)
+            record.put(state.toByte())
+            record.put((if (entry?.complete == true) 1 else 0).toByte())
+            record.putLong(entry?.device ?: 0L)
+            record.putLong(entry?.inode ?: 0L)
+            record.putInt(entry?.mode ?: 0)
+            record.putInt(entry?.links ?: 0)
+            record.putLong(entry?.size ?: 0L)
+            record.putLong(entry?.modifiedSeconds ?: 0L)
+            record.putInt(entry?.modifiedNanoseconds ?: 0)
+            record.putLong(entry?.changedSeconds ?: 0L)
+            record.putInt(entry?.changedNanoseconds ?: 0)
+            digest.update(record.array(), 0, record.position())
+        }
+        fun addName(tag: Int, name: String) {
+            val encoded = name.toByteArray(StandardCharsets.UTF_8)
+            record.clear()
+            record.putInt(tag)
+            record.putInt(encoded.size)
+            digest.update(record.array(), 0, record.position())
+            digest.update(encoded)
+        }
+        fun atOrAfter(seconds: Long, nanoseconds: Int, epochMillis: Long): Boolean {
+            val thresholdSeconds = Math.floorDiv(epochMillis, 1_000L)
+            val thresholdNanoseconds = Math.floorMod(epochMillis, 1_000L) * 1_000_000
+            return seconds > thresholdSeconds || seconds == thresholdSeconds && nanoseconds >= thresholdNanoseconds
+        }
+        fun stampFile(path: Path, tag: Int, expectedKind: Int, missingAllowed: Boolean, identityOnly: Boolean = false): EntryStamp? {
+            checkpoint()
+            var entry: LinuxPathEntryMetadata? = null
+            if (probe != null) try {
+                entry = probe!!.stat(path)
+            } catch (_: UnsupportedOperationException) {
+                probe?.close()
+                probe = null
+            } catch (_: Exception) {
+                addRecord(tag, 3)
+                cacheable = false
+                inventoryComplete = false
+                return null
+            }
+            var stamp: EntryStamp?
+            if (probe == null) {
+                val attributes = try {
+                    Files.readAttributes(path, "unix:dev,ino,mode,nlink,size,lastModifiedTime,ctime", NOFOLLOW_LINKS)
+                } catch (_: NoSuchFileException) {
+                    addRecord(tag, 1)
+                    if (!missingAllowed) cacheable = false
+                    null
+                } catch (_: Exception) {
+                    addRecord(tag, 3)
+                    cacheable = false
+                    inventoryComplete = false
+                    return null
+                }
+                if (attributes == null) return null
+                val modified = (attributes["lastModifiedTime"] as? FileTime)?.toInstant()
+                val changed = (attributes["ctime"] as? FileTime)?.toInstant()
+                val device = attributes["dev"] as? Number
+                val inode = attributes["ino"] as? Number
+                val mode = attributes["mode"] as? Number
+                val links = attributes["nlink"] as? Number
+                val size = attributes["size"] as? Number
+                stamp = EntryStamp(device?.toLong() ?: 0L, inode?.toLong() ?: 0L,
+                    mode?.toInt() ?: 0, links?.toInt() ?: 0, size?.toLong() ?: 0L,
+                    modified?.epochSecond ?: 0L, modified?.nano ?: 0,
+                    changed?.epochSecond ?: 0L, changed?.nano ?: 0,
+                    device != null && inode != null && mode != null && links != null && size != null && modified != null && changed != null)
+            } else {
+                if (entry == null) {
+                    addRecord(tag, 1)
+                    if (!missingAllowed) cacheable = false
+                    return null
+                }
+                stamp = EntryStamp(entry.device, entry.inode, entry.mode, entry.linkCount, entry.size,
+                    entry.modifiedSeconds, entry.modifiedNanoseconds, entry.changedSeconds, entry.changedNanoseconds, entry.complete)
+            }
+            val observed = checkNotNull(stamp)
+            val current = if (identityOnly) EntryStamp(observed.device, observed.inode, observed.mode, 0, 0L, 0L, 0, 0L, 0, observed.complete)
+                else observed
+            addRecord(tag, 2, current)
+            if (!current.complete || current.mode and 0xf000 != expectedKind) cacheable = false
+            if (!identityOnly && (atOrAfter(current.modifiedSeconds, current.modifiedNanoseconds, freshSinceMillis - 2_000L) ||
+                atOrAfter(current.changedSeconds, current.changedNanoseconds, freshSinceMillis - 2_000L))) cacheable = false
+            // Callers compare full metadata; identity-only entries limit only what enters the digest.
+            return observed
+        }
+
+        try {
+        val root = store.storageRoot
+        val rootBefore = stampFile(root, 1, 0x4000, missingAllowed = true, identityOnly = true)
+        if (rootBefore == null) {
+            if (inventoryComplete) dashboardOrganizationIds = emptySet()
+            val emptyIds = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest())
+            return WebJobCollectionStamp(HexFormat.of().formatHex(digest.digest()), emptyIds, cacheable)
+        }
+        // Bounded by the root-entry limit; only published job-id names (never `.upload-*`
+        // staging or service-owned siblings) are returned.
+        fun publishedJobIds(): List<String> {
+            val allNames = try {
+                Files.newDirectoryStream(root).use { entries ->
+                    val names = ArrayList<String>()
+                    for (entry in entries) {
+                        checkpoint()
+                        if (names.size >= WebJobLibraryEntryLimits().maximumEntries) {
+                            cacheable = false
+                            break
+                        }
+                        names += entry.fileName.toString()
+                    }
+                    names.sorted()
+                }
+            } catch (_: Exception) {
+                cacheable = false
+                inventoryComplete = false
+                emptyList()
+            }
+            return try { collectWebJobLibraryIds(allNames.asSequence(), checkpoint) }
+            catch (_: Exception) { cacheable = false; inventoryComplete = false; emptyList() }
+        }
+        val ids = publishedJobIds()
+        for (id in ids) addName(2, id)
+        val jobIdsDigest = MessageDigest.getInstance("SHA-256").also { hash ->
+            ids.forEach { id -> hash.update(id.toByteArray(StandardCharsets.UTF_8)); hash.update(0.toByte()) }
+        }.digest().let { HexFormat.of().formatHex(it) }
+        for (id in ids) {
+            val directory = root.resolve(id)
+            val directoryState = stampFile(directory, 3, 0x4000, missingAllowed = false)
+            if (directoryState == null) {
+                cacheable = false
+                inventoryComplete = false
+                continue
+            }
+            stampFile(directory.resolve("job.json"), 4, 0x8000, missingAllowed = false)
+            stampFile(directory.resolve(decompengine.jobs.WorkflowAttemptStore.LISTING_STATE_FILE), 5, 0x8000, missingAllowed = true)
+            stampFile(directory.resolve(decompengine.jobs.WorkflowAttemptStore.LISTING_PENDING_FILE), 6, 0x8000, missingAllowed = true)
+            if (knownOrganizations == null || id in knownOrganizations) {
+                if (stampFile(directory.resolve(decompengine.jobs.JobOrganization.FILE_NAME), 7, 0x8000, missingAllowed = true) != null) {
+                    observedOrganizations += id
+                }
+            } else {
+                // Creating or removing a sidecar changes the already-stamped containing directory.
+                addRecord(7, 1)
+            }
+        }
+        dashboardStampBeforeRootRecheck?.invoke()
+        // Any root change while stamping (a job published after enumeration, or a service-owned
+        // sibling appearing) makes this stamp unusable; the caller rescans instead of reusing it.
+        val rootAfter = stampFile(root, 8, 0x4000, missingAllowed = false, identityOnly = true)
+        val rootUnchanged = rootAfter != null && rootBefore == rootAfter
+        if (!(dashboardRootStampsEqual?.invoke(rootUnchanged) ?: rootUnchanged)) { cacheable = false; inventoryComplete = false }
+        // Root metadata cannot detect every publication: renaming a staging directory that is
+        // already inside the root can leave its link count and size unchanged, and its times may
+        // fall in the same filesystem tick. Accept the stamp only if the published job-id
+        // inventory is unchanged since enumeration (O(entry budget), names only).
+        if (cacheable && publishedJobIds() != ids) { cacheable = false; inventoryComplete = false }
+        if (knownOrganizations == null && inventoryComplete) dashboardOrganizationIds = observedOrganizations.toSet()
+        return WebJobCollectionStamp(HexFormat.of().formatHex(digest.digest()), jobIdsDigest, cacheable)
+        } finally { probe?.close() }
+    }
+
+    private fun invalidateDashboardCollection() {
+        dashboardGeneration.incrementAndGet()
+    }
+
+    /** Bounded display-only inspection; never acquires ownership, replays work or removes files. */
+
     @Synchronized
     fun recoveryInventory(): decompengine.jobs.JobRecoveryInventory {
         requireInitializedRead()
@@ -458,24 +956,63 @@ class WebJobService(
     @Synchronized
     fun inspect(jobId: String): WebJobInspection = inspectJob(jobId)
 
-    private fun inspectJob(jobId: String, read: ((String, Int) -> ByteArray)? = null): WebJobInspection {
+    private fun inspectJob(jobId: String): WebJobInspection {
         requireInitializedRead()
-        publicationFailures[jobId]?.let { return WebJobInspection.Unavailable(it) }
-        if (!jobId.matches(Regex("[0-9a-f]{32}")) || attempts == null) return WebJobInspection.Unavailable(
+        return inspectRecord(jobId, publicationFailures[jobId], attempts, { active[jobId] is LegacyTask }, null)
+    }
+
+    /**
+     * One listing row (#162). Metadata I/O holds neither the service monitor nor a store stripe.
+     * The store validates its command epoch after the complete row capture; service ownership
+     * and legacy admission are separately rechecked before publication.
+     */
+    private fun inspectListedJob(jobId: String, read: (String, Int) -> ByteArray,
+        organizationObserved: ((String, Boolean) -> Unit)? = null): WebJobInspection {
+        val (state, epoch) = synchronized(this) {
+            requireInitializedRead()
+            Triple(publicationFailures[jobId], attempts, active[jobId]) to legacyListingEpoch
+        }
+        val (failure, owner, task) = state
+        val inspection = inspectRecord(jobId, failure, owner, { task is LegacyTask }, read, organizationObserved)
+        return synchronized(this) {
+            requireInitializedRead() // A row read across shutdown is never published.
+            publicationFailures[jobId]?.let { return@synchronized WebJobInspection.Unavailable(it) }
+            if (failure != null || owner !== attempts || task !== active[jobId] || epoch !== legacyListingEpoch) {
+                // Do not retry physical reads outside the original listing budget. In particular,
+                // never combine newly queued legacy metadata with a pre-admission task observation.
+                recordWebListingRefusal(WebListingRefusalBoundary.SERVICE_EPOCH, listingRefusalDiagnosticOutput)
+                WebJobInspection.Unavailable(publicWebDiagnostic(jobId, "JOB_RECORD_UNAVAILABLE"))
+            } else inspection
+        }
+    }
+
+    private fun inspectRecord(jobId: String, failure: WebJobDiagnostic?, owner: WorkflowAttemptStore?,
+        legacyActive: () -> Boolean, read: ((String, Int) -> ByteArray)?,
+        organizationObserved: ((String, Boolean) -> Unit)? = null): WebJobInspection {
+        failure?.let { return WebJobInspection.Unavailable(it) }
+        if (!jobId.matches(Regex("[0-9a-f]{32}")) || owner == null) return WebJobInspection.Unavailable(
             WebJobDiagnostic(jobId, "JOB_NOT_FOUND", "The requested job is unavailable."))
-        return try {
-            val inspected = if (read == null) attempts?.inspect(jobId) else attempts?.inspectForListing(jobId, read)
+        var boundary = WebListingRefusalBoundary.WORKFLOW_CAPTURE
+        fun present(inspected: WorkflowJobInspection): WebJobInspection {
             if (inspected is WorkflowJobInspection.Unavailable) return WebJobInspection.Unavailable(
                 publicWebDiagnostic(jobId, inspected.diagnostic.code))
             val snapshot = (inspected as? WorkflowJobInspection.Available)?.snapshot
+            boundary = WebListingRefusalBoundary.LEGACY_METADATA
             val raw = if (read == null) store.get(jobId) else store.getForListing(jobId, read)
+            boundary = WebListingRefusalBoundary.ELF_CATEGORIES
             requirePublicElfCategories(raw.metadata)
+            boundary = WebListingRefusalBoundary.ORGANIZATION
+            val organizations = decompengine.jobs.JobOrganizationStore(store.storageRoot, organizationWriter)
+            val organizationRead = if (read == null) organizations.readObserved(jobId) else organizations.readObserved(jobId, read)
+            organizationObserved?.invoke(jobId, organizationRead.present)
+            val organization = organizationRead.organization
             if (snapshot != null && snapshot.attempts.isNotEmpty()) {
+                boundary = WebListingRefusalBoundary.WORKFLOW_VERSION
                 require(snapshot.version.matches(Regex("version_[a-f0-9]{32}"))) { "Invalid stored workflow version" }
             }
             val latest = snapshot?.latestRun
             val legacyInterrupted = latest == null && snapshot?.legacy?.recoveredInterrupted == true &&
-                raw.status in setOf("queued", "analyzing") && active[jobId] !is LegacyTask
+                raw.status in setOf("queued", "analyzing") && !legacyActive()
             val job = when {
                 latest != null -> raw.copy(status = legacyStatus(latest.state),
                     updatedAt = (latest.endedAt ?: latest.startedAt ?: latest.createdAt).toString(),
@@ -484,14 +1021,21 @@ class WebJobService(
                     raw.copy(status = "failed", statusMessage = "Historical legacy work was interrupted; its workflow identity is unknown.")
                 else -> raw
             }
+            boundary = WebListingRefusalBoundary.REPORT_CONTEXT
             val reports = latest?.let { context(jobId, it.runId) }
                 ?: WebReportContext(store.storageRoot.resolve(jobId).resolve("reports"))
-            WebJobInspection.Available(WebJobPresentation(job, snapshot, reports,
+            return WebJobInspection.Available(WebJobPresentation(job, snapshot, reports,
                 (inspected as? WorkflowJobInspection.Available)?.diagnostics.orEmpty()
-                    .map { publicWorkflowDiagnostic(it.code) }, legacyInterrupted))
+                    .map { publicWorkflowDiagnostic(it.code) }, legacyInterrupted, organization))
+        }
+        return try {
+            if (read == null) present(owner.inspect(jobId)) else owner.inspectForListing(jobId, read,
+                onEpochRefusal = { boundary = WebListingRefusalBoundary.WORKFLOW_EPOCH }, present = ::present)
         } catch (failure: WorkflowStoreException) {
+            recordWebListingRefusal(boundary, listingRefusalDiagnosticOutput)
             WebJobInspection.Unavailable(publicWebDiagnostic(jobId, failure.code))
         } catch (_: Exception) {
+            recordWebListingRefusal(boundary, listingRefusalDiagnosticOutput)
             WebJobInspection.Unavailable(publicWebDiagnostic(jobId, "JOB_RECORD_UNAVAILABLE"))
         }
     }
@@ -500,14 +1044,22 @@ class WebJobService(
         { relative, maximum ->
             val perFile = if (relative.endsWith("/job.json")) minOf(maximum, 256 * 1024) else maximum
             readWebJobCollectionMetadata(budget, perFile, progress) { allowance, check ->
+                listingReadObserver(relative)
                 decompengine.repair.readStableRegularFile(store.storageRoot, relative, allowance, cancellationCheck = check).bytes
             }
         }
 
-    /** Complete bounded HTML collection. Reads never acquire ownership or retain workflow histories. */
-    @Synchronized
+    /** Test seam: runs inside each physical listing read, where no service monitor may be held. */
+    @Volatile internal var listingReadObserver: (String) -> Unit = {}
+    /** Test seam: runs under the service monitor after the continuation's last ownership check, before its permit. */
+    @Volatile internal var continuationLaunchObserver: () -> Unit = {}
+
+    /**
+     * Complete bounded HTML collection. Reads never acquire ownership or retain workflow histories.
+     * Enumeration and each record take only short service-monitor sections (#162).
+     */
     internal fun dashboardRows(): WebDashboardRows {
-        requireInitializedRead()
+        synchronized(this) { requireInitializedRead() }
         val budget = WebDashboardReadBudget(cancellation = { stopping })
         val read = listingReader(budget)
         try {
@@ -518,7 +1070,7 @@ class WebJobService(
             }
             check(Files.isDirectory(store.storageRoot, NOFOLLOW_LINKS)) { "Dashboard storage root is unavailable" }
             val rows = Files.newDirectoryStream(store.storageRoot).use { entries ->
-                collectWebDashboardRows(entries.asSequence().map { it.fileName.toString() }, budget) { id -> inspectJob(id, read) }
+                collectWebDashboardRows(entries.asSequence().map { it.fileName.toString() }, budget) { id -> inspectListedJob(id, read) }
             }
             budget.checkpoint()
             return rows
@@ -537,7 +1089,7 @@ class WebJobService(
         )
     }
 
-    /** Short per-record locks allow status reads between bounded snapshot collection steps. */
+    /** Status reads interleave with collection; record metadata reads hold no service monitor. */
     internal fun collectionRecords(): Sequence<kotlinx.serialization.json.JsonObject> = collectionRecordsWithProgress {}
 
     internal fun collectionRecordsWithProgress(progress: () -> Unit): Sequence<kotlinx.serialization.json.JsonObject> {
@@ -561,21 +1113,27 @@ class WebJobService(
             catch (failure: Exception) { progress(); budget.incomplete(failure) }
         }
         return sequence {
+            val organizationIds = linkedSetOf<String>()
             for (id in ids) {
                 checkpoint()
-                val record = synchronized(this@WebJobService) {
-                    requireInitializedRead()
-                    val inspection = inspectJob(id, read)
-                    checkpoint()
-                    when (inspection) {
-                        is WebJobInspection.Available -> webJob(inspection.presentation)
-                        is WebJobInspection.Unavailable -> throw WebJobServiceException(inspection.diagnostic.code, inspection.diagnostic.message)
+                val inspection = inspectListedJob(id, read) { observedJob, present ->
+                    if (present) organizationIds += observedJob
+                }
+                checkpoint()
+                val record = when (inspection) {
+                    is WebJobInspection.Available -> webJob(inspection.presentation)
+                    is WebJobInspection.Unavailable -> {
+                        // A guarded deletion may have detached this job after IDs were captured.
+                        // Skip only when its journal confirms the deletion; otherwise preserve the failure.
+                        if (inspection.diagnostic.code == "JOB_NOT_FOUND" && deletedJob(id) != null) null
+                        else throw WebJobServiceException(inspection.diagnostic.code, inspection.diagnostic.message)
                     }
                 }
                 checkpoint()
-                yield(record)
+                if (record != null) yield(record)
             }
             checkpoint()
+            dashboardOrganizationIds = organizationIds.toSet()
         }
     }
 
@@ -662,7 +1220,7 @@ class WebJobService(
     }
 
     @Synchronized
-    private fun revisionSourceReference(jobId: String, runId: String, revisionId: String): WebRevisionSourceReference =
+    internal fun revisionSourceReference(jobId: String, runId: String, revisionId: String): WebRevisionSourceReference =
         when (val inspected = inspectDurableJob(jobId)) {
             is WorkflowJobInspection.Available -> selectWebRevisionSource(inspected.snapshot, jobId, runId, revisionId)
             is WorkflowJobInspection.Unavailable -> throw WebJobServiceException(inspected.diagnostic.code, inspected.diagnostic.message)
@@ -678,6 +1236,45 @@ class WebJobService(
             }
         if (revisionSourceReference(jobId, runId, revisionId) != reference) revisionSourceChanged()
         return snapshot
+    }
+
+    /** Optional artifact inventory evidence shares the request budget, deadline and pinned read boundary.
+     * Only short lifecycle/ownership checks take this monitor; input and metadata IO never do.
+     */
+    internal fun readArtifactRevisionSources(jobId: String, runId: String, revisionId: String,
+        budget: WebArtifactReadBudget): WebRevisionSourceSnapshot {
+        val reference = revisionSourceReference(jobId, runId, revisionId)
+        fun authorize(selectedJobId: String) {
+            check(selectedJobId == jobId)
+            budget.cancellationCheck()
+            synchronized(this) { requireInitializedRead(); getAttempt(jobId, runId) }
+        }
+        fun read(selectedJobId: String, path: String, maximum: Long): decompengine.repair.StableRegularFile {
+            authorize(selectedJobId)
+            return store.readArtifactInventoryFile(jobId, path, maximum, budget::reserve, budget.cancellationCheck)
+        }
+        val evidence = WebSourceCatalogEvidence(sourceProfiles, { selectedJobId ->
+            authorize(selectedJobId)
+            store.readArtifactInventoryInput(selectedJobId, budget::reserve, budget.cancellationCheck)
+        }, ::read)
+        val snapshot = evidence.readRevision(reference)
+        budget.cancellationCheck()
+        if (revisionSourceReference(jobId, runId, revisionId) != reference) revisionSourceChanged()
+        return snapshot
+    }
+
+    /** Recorded model/plan projection of the actual persisted candidate, rechecked after projection. */
+    internal fun <T> readProgramStructure(jobId: String, runId: String, revisionId: String,
+        project: (WebProgramStructureIndex, () -> ByteArray) -> T): T {
+        val reference = revisionSourceReference(jobId, runId, revisionId)
+        val result = try { sourceCatalogEvidence.readStructure(reference, programStructureCache, project) }
+            catch (changed: WebAccessDenied) { throw changed }
+            catch (failure: Exception) {
+                if (failure is java.util.concurrent.CancellationException || failure is InterruptedException) throw failure
+                throw WebAccessDenied(503, "PROGRAM_STRUCTURE_UNAVAILABLE", "The revision structure records are unavailable or exceed their limits.")
+            }
+        if (revisionSourceReference(jobId, runId, revisionId) != reference) revisionSourceChanged()
+        return result
     }
 
     /** Generation declarations use the same current-candidate and bounded metadata capture boundary. */
@@ -709,11 +1306,48 @@ class WebJobService(
         return content
     }
 
+    /** Bounded literal search over the persisted candidate's canonical inputs; no index or body is retained. */
+    internal fun searchRevisionSources(jobId: String, runId: String, revisionId: String,
+        scan: (WebRevisionSourceSnapshot, (WebRevisionSourceFile) -> ByteArray?) -> kotlinx.serialization.json.JsonObject,
+    ): kotlinx.serialization.json.JsonObject {
+        val reference = revisionSourceReference(jobId, runId, revisionId)
+        val result = try { sourceCatalogEvidence.search(reference, ::readSourceInput, scan) }
+            catch (changed: WebAccessDenied) { throw changed }
+            catch (failure: Exception) {
+                if (failure is java.util.concurrent.CancellationException || failure is InterruptedException) throw failure
+                throw WebAccessDenied(503, "SOURCE_SEARCH_UNAVAILABLE", "The revision sources could not be searched within their limits.")
+            }
+        if (revisionSourceReference(jobId, runId, revisionId) != reference) revisionSourceChanged()
+        return result
+    }
+
     @Synchronized
     private fun readSourceInput(jobId: String, runId: String, path: String, maximumBytes: Long): decompengine.repair.StableRegularFile {
         requireInitializedRead()
         getAttempt(jobId, runId)
         return store.readSourceInput(jobId, runId, path, maximumBytes)
+    }
+
+    /**
+     * The recorded source snapshot of one ended attempt's persisted candidate, for managed
+     * repository initialization. The directory is only ever read by the Git service.
+     */
+    @Synchronized
+    internal fun gitSourceSnapshot(jobId: String, runId: String, revisionId: String): decompengine.git.GitSourceSnapshot {
+        fun unavailable(): Nothing = throw decompengine.git.ManagedGitException("SOURCE_REVISION_UNAVAILABLE",
+            "The selected attempt has no recorded source snapshot for that revision.")
+        requireInitializedRead()
+        val attempt = try { getAttempt(jobId, runId) } catch (_: WebJobServiceException) { unavailable() }
+        val candidate = attempt.candidate?.takeIf { it.revisionId == revisionId && attempt.endedAt != null } ?: unavailable()
+        val directory = try { store.runReportsDirectory(jobId, runId).resolve("source-tree") } catch (_: Exception) { unavailable() }
+        if (!java.nio.file.Files.isDirectory(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS)) unavailable()
+        // Canonical build-input commitments, cross-checked with the manifest and build contract digest.
+        val sources = try { readRevisionSources(jobId, runId, revisionId) } catch (_: Exception) { unavailable() }
+        if (sources.reference.sourceSha256 != candidate.sourceSha256) unavailable()
+        // Manifest-only entries (reports, notes) are not build inputs and carry no committed size.
+        val commitments = sources.files.filter { it.committedInput }
+            .associate { it.evidence.path to decompengine.git.GitSourceCommitment(it.evidence.sha256, checkNotNull(it.sizeBytes)) }
+        return decompengine.git.GitSourceSnapshot(directory, runId, revisionId, candidate.sourceSha256, commitments)
     }
 
     /** Shared fixed-path journal read for both HTTP adapters; absence is not empty history. */
@@ -781,10 +1415,10 @@ class WebJobService(
     private fun <T> coordinatePinPublication(jobId: String, runId: String, command: (WorkflowAttemptStore) -> T,
         currentAttempt: (T) -> WorkflowAttempt): T {
         val owner = writableStore()
-        getAttempt(jobId, runId)
-        val task = (active[jobId] as? DurableTask)?.takeIf { it.attempt.runId == runId }
+        val previous = getAttempt(jobId, runId)
+        val task = active[jobId] as? DurableTask
         return try {
-            command(owner).also { result -> task?.attempt = currentAttempt(result) }
+            command(owner).also { result -> task?.pinPublished(previous, currentAttempt(result)) }
         } catch (failure: Throwable) {
             if (failure is WorkflowStoreException && !failure.outcomeUnknown) {
                 throw WebJobServiceException(failure.code, "The progress retention pin request was not applied. Refresh the attempt before retrying.", failure)
@@ -799,32 +1433,93 @@ class WebJobService(
         }
     }
 
+    /**
+     * Authorize one fixed attempt artifact under the service monitor, then hash or stream it through pinned
+     * descriptors without holding the monitor, so workflow publication and retention are never blocked by a reader.
+     */
+    internal fun streamRunArtifact(jobId: String, runId: String, artifactPath: String, declaredSize: (Long) -> Unit,
+        consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit): decompengine.repair.StableFileDigest {
+        val relative = "reports/runs/$runId/$artifactPath"
+        canonicalReportSegments(relative)
+        synchronized(this) { requireInitializedRead(); getAttempt(jobId, runId) }
+        return store.streamArtifact(jobId, relative, declaredSize, consume, cancellationCheck)
+    }
+
+    /** Presence only: a regular file at the fixed attempt path. It is never opened or trusted for content. */
     @Synchronized
-    fun resolveArtifact(jobId: String, relativePath: String): Path {
+    internal fun runArtifactPresent(jobId: String, runId: String, artifactPath: String): Boolean {
         requireInitializedRead()
-        val segments = canonicalReportSegments(relativePath)
-        if (segments[1] == "runs") {
-            getAttempt(jobId, segments[2])
-            return store.resolveRunArtifact(jobId, segments[2], segments.drop(3).joinToString("/"))
+        getAttempt(jobId, runId)
+        return try {
+            val path = store.resolveRunArtifact(jobId, runId, artifactPath)
+            // A second name (hard link to bytes owned elsewhere) is never a cataloged artifact; streaming refuses it too.
+            (java.nio.file.Files.getAttribute(path, "unix:nlink", java.nio.file.LinkOption.NOFOLLOW_LINKS) as? Number)?.toLong() == 1L
+        } catch (_: decompengine.jobs.JobStoreException) { false } catch (_: java.io.IOException) { false }
+        catch (_: UnsupportedOperationException) { false } catch (_: IllegalArgumentException) { false }
+    }
+
+    /** Host root used only to redact display text; it never enters a DTO. */
+    internal val redactionStorageRoot: Path get() = store.storageRoot
+
+    /** The attempt and its recorded build log, or null with an oversized flag; absence is not an error. */
+    internal fun readRunBuildLog(jobId: String, runId: String, maximumBytes: Long): Triple<WorkflowAttempt, decompengine.repair.StableRegularFile?, Boolean> {
+        val attempt = getAttempt(jobId, runId)
+        return try {
+            Triple(attempt, readArtifact(jobId, "reports/runs/$runId/source-tree/reports/build.log", maximumBytes, distinguishInitialAbsence = true), false)
+        } catch (_: decompengine.repair.RepairBudgetExceededException) {
+            Triple(attempt, null, true)
+        } catch (_: decompengine.repair.StableRegularFileAbsentException) {
+            Triple(attempt, null, false)
+        } catch (failure: Exception) {
+            if (failure is InterruptedException || failure is WebJobServiceException) throw failure
+            throw WebJobServiceException("JOB_STORAGE_UNAVAILABLE",
+                "The recorded build log could not be read safely. Refresh before retrying.", failure)
         }
-        presentation(jobId) // Validate the record before resolving an explicitly legacy artifact.
-        return store.resolveArtifact(jobId, relativePath)
     }
 
     /** Validate the report namespace and attempt ownership before a bounded retained-descriptor read. */
     @Synchronized
-    internal fun readArtifact(jobId: String, relativePath: String, maximumBytes: Long): decompengine.repair.StableRegularFile {
+    internal fun readArtifact(jobId: String, relativePath: String, maximumBytes: Long,
+        distinguishInitialAbsence: Boolean = false): decompengine.repair.StableRegularFile {
         requireInitializedRead()
         val segments = canonicalReportSegments(relativePath)
         if (segments[1] == "runs") getAttempt(jobId, segments[2]) else presentation(jobId)
-        return store.readArtifact(jobId, relativePath, maximumBytes)
+        return store.readArtifact(jobId, relativePath, maximumBytes, distinguishInitialAbsence)
     }
 
     @Synchronized
     fun upload(filename: String, content: ByteArray): Job {
         writableStore()
         if (uploads.isNotEmpty()) throw WebJobServiceException("UPLOAD_CAPACITY", "Upload storage is reserved by another transfer.")
-        return publishUpload { store.createFromUpload(filename, content) }
+        requireJobAdmissionCapacity(reservedUploads = 0)
+        return publishUpload { store.createFromUpload(filename, content) }.also { invalidateDashboardCollection() }
+    }
+
+    /**
+     * Listing and startup recovery refuse a library beyond [WebJobLibraryEntryLimits]; never admit
+     * the upload that would cross it. Other registered uploads may each publish one more job and
+     * one more root entry, so they are counted as already admitted. Caller holds the monitor.
+     */
+    private fun requireJobAdmissionCapacity(reservedUploads: Int) {
+        val limits = WebJobLibraryEntryLimits()
+        val jobName = Regex("[0-9a-f]{32}")
+        var entries = 0
+        var jobs = 0
+        try {
+            Files.newDirectoryStream(store.storageRoot).use { stream ->
+                for (entry in stream) {
+                    entries++
+                    if (jobName.matches(entry.fileName.toString())) jobs++
+                    if (entries >= limits.maximumEntries) break
+                }
+            }
+        } catch (_: NoSuchFileException) {
+        } catch (failure: Exception) {
+            throw WebJobServiceException("JOB_STORAGE_UNAVAILABLE", "The job library could not be counted before upload. Inspect storage before retrying.", failure)
+        }
+        if (jobs + reservedUploads >= limits.maximumJobs || entries + reservedUploads >= limits.maximumEntries) {
+            throw WebJobServiceException("JOB_LIBRARY_FULL", JOB_LIBRARY_FULL_MESSAGE)
+        }
     }
 
     private fun <T> publishUpload(publish: () -> T): T = withWebUploadPublicationOutcome(
@@ -843,6 +1538,17 @@ class WebJobService(
             writableStore()
             if (uploads.size >= 2 || worker in uploads) throw WebJobServiceException("UPLOAD_CAPACITY", "Two uploads are already in progress. Retry later.")
             if (active.isNotEmpty()) throw WebJobServiceException("UPLOAD_CAPACITY", "Wait for active workflows before uploading.")
+            if (deletionWorkers.isNotEmpty()) throw WebJobServiceException("UPLOAD_CAPACITY", "Wait for job deletion cleanup before uploading.")
+            // A keyed retry derives its original job identity; never recreate a job behind a retained tombstone.
+            // Deletion is refused while this upload is registered, so the check holds through publication.
+            if (idempotencyKey != null && deletedJob(decompengine.jobs.StagedJobUpload.keyedJobId(idempotencyKey)) != null) {
+                throw WebJobServiceException("UPLOAD_KEY_RETIRED", "The job created with this upload key was deleted. Upload again with a new key.")
+            }
+            // A keyed retry of an already-published job replays its receipt and adds no job.
+            val replayJobId = idempotencyKey?.let(decompengine.jobs.StagedJobUpload::keyedJobId)
+            if (replayJobId == null || !Files.exists(store.storageRoot.resolve(replayJobId), NOFOLLOW_LINKS)) {
+                requireJobAdmissionCapacity(reservedUploads = uploads.size)
+            }
             CountDownLatch(1).also { uploads[worker] = it }
         }
         var reservation: AutoCloseable? = null
@@ -873,6 +1579,8 @@ class WebJobService(
         if (record.snapshot.attempts.isNotEmpty()) return WebWorkflowAdmission.Unavailable
         store.get(jobId)
         val task = LegacyTask(jobId, workflow)
+        legacyListingEpoch = Any()
+        invalidateDashboardCollection()
         active[jobId] = task
         try {
             store.updateStatus(jobId, "queued", "Waiting for a legacy workflow worker; attempt provenance is unavailable")
@@ -893,28 +1601,28 @@ class WebJobService(
         if (uploads.isNotEmpty()) return DurableWebWorkflowAdmission.Unavailable("UPLOAD_CAPACITY")
         if (closed || stopping) return DurableWebWorkflowAdmission.Unavailable("SERVICE_STOPPED")
         if (publicationFailures.isNotEmpty()) return DurableWebWorkflowAdmission.Unavailable("RECOVERY_REQUIRED")
-        val registration = registrations[request.workflow] ?: return DurableWebWorkflowAdmission.Unsupported(request.workflow)
+        val registration = registrationFor(request.workflow, request.harnessCapabilityId)
+            ?: return DurableWebWorkflowAdmission.Unsupported(request.workflow)
         val owner = writableStore()
         val view = inspectStoredJob(owner, jobId) as? WorkflowJobInspection.Available
             ?: throw WebJobServiceException("JOB_RECORD_UNAVAILABLE", "The job record is unavailable; inspect its storage diagnostic.")
         val publicVersion = webJob(presentation(jobId)).getValue("version").jsonPrimitive.content
         if (publicVersion != expectedJobVersion) throw WorkflowStoreException("VERSION_CONFLICT", "The workflow version changed; refresh before starting another attempt.")
         if (active.containsKey(jobId) || view.snapshot.attempts.any { !it.state.terminal }) return DurableWebWorkflowAdmission.AlreadyRunning
-        if (request.inputRevisionId != null && request.inputRevisionId != view.snapshot.acceptedRevision?.revisionId) {
-            throw WebJobServiceException("INPUT_REVISION_UNAVAILABLE", "The requested input revision has no trusted publication reference for this job.")
-        }
+        val inputSourceTree = selectInput(jobId, view.snapshot, registration.adapter.input, request.inputRevisionId)
         val job = store.get(jobId)
         val queued = owner.create(jobId, view.snapshot.version,
             NewWorkflowAttempt(request.workflow, registration.limits, request.inputRevisionId,
                 harnessCapabilityId = registration.harnessCapabilityId, previousRunId = request.previousRunId))
-        val task = DurableTask(job, queued.attempt, registration.adapter)
+        val task = DurableTask(job, queued.attempt, registration.adapter, inputSourceTree = inputSourceTree)
+        invalidateDashboardCollection()
         active[jobId] = task
         try { workflowExecutor.execute(task) }
         catch (_: RejectedExecutionException) {
             task.finish(WorkflowTransition.Finish(WorkflowRunState.FAILED, WorkflowTerminalReason.REFUSED))
             return DurableWebWorkflowAdmission.Unavailable("CAPACITY_UNAVAILABLE")
         } catch (failure: Throwable) {
-            try { task.finish(WorkflowTransition.Finish(WorkflowRunState.FAILED, WorkflowTerminalReason.FAILED)) }
+            try { task.finish(WorkflowTransition.Finish(WorkflowRunState.FAILED, WorkflowTerminalReason.INFRASTRUCTURE_FAILED)) }
             catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
             throw failure
         }
@@ -943,7 +1651,7 @@ class WebJobService(
      */
     @Synchronized
     internal fun requestDurableStart(jobId: String, expectedJobVersion: String, request: NewWorkflowAttempt,
-        requestKey: String): DurableWebWorkflowStartResult {
+        requestKey: String, prerequisites: WebWorkflowPrerequisites? = WebWorkflowPrerequisites.UNCHECKED): DurableWebWorkflowStartResult {
         requireInitializedRead()
         requirePublicationAvailable()
         if (!jobId.matches(Regex("[0-9a-f]{32}"))) throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
@@ -959,12 +1667,20 @@ class WebJobService(
         if (replay != null) return DurableWebWorkflowStartResult(replay.attempt, replayed = true)
         if (stopping) throw WebJobServiceException("SERVICE_STOPPED", "The job service is stopping.")
         if (uploads.isNotEmpty()) throw WebJobServiceException("UPLOAD_CAPACITY", "Upload capacity is currently in use.")
-        val registration = registrations[request.workflow]
-            ?: throw WebJobServiceException("WORKFLOW_UNAVAILABLE", "The requested workflow is unavailable.")
-        if (request.limits != registration.limits) throw WebJobServiceException("WORKFLOW_LIMITS_UNAVAILABLE", "The requested workflow limits are unavailable.")
-        if (request.harnessCapabilityId != registration.harnessCapabilityId) {
-            throw WebJobServiceException("HARNESS_UNAVAILABLE", "The requested harness capability is unavailable.")
+        if (registrations.keys.none { it.first == request.workflow })
+            throw WebJobServiceException("WORKFLOW_UNAVAILABLE", "The requested workflow is unavailable.")
+        // The harness is an explicit choice: an unnamed or unknown option never falls back to another one.
+        val registration = registrations[request.workflow to request.harnessCapabilityId]
+            ?: throw WebJobServiceException("HARNESS_UNAVAILABLE", "The requested harness capability is unavailable.")
+        request.launchSelection?.let { selected ->
+            val launch = registration.adapter.launch
+            if (launch == null || selected.capabilityId != webWorkflowCapabilityId(registration.adapter) ||
+                selected.mode != launch.mode.wireName) {
+                throw WebJobServiceException("LAUNCH_SELECTION_UNAVAILABLE", "The selected workflow capability is unavailable.")
+            }
         }
+        if (!registration.admits(request.limits)) throw WebJobServiceException("WORKFLOW_LIMITS_UNAVAILABLE", "The requested workflow limits are unavailable.")
+        requirePrerequisites(registration.adapter, prerequisites)
         if (owner == null) throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
         val view = inspectStoredJob(owner, jobId) as? WorkflowJobInspection.Available
             ?: throw WebJobServiceException("JOB_RECORD_UNAVAILABLE", "The job record is unavailable; inspect its storage diagnostic.")
@@ -975,15 +1691,13 @@ class WebJobService(
         }
         // Admission uses owned task accounting, never sampled executor telemetry.
         if (active.size >= maximumInFlight) throw WebJobServiceException("CAPACITY_UNAVAILABLE", "Workflow capacity is currently full.")
-        if (request.inputRevisionId != null && request.inputRevisionId != view.snapshot.acceptedRevision?.revisionId) {
-            throw WebJobServiceException("INPUT_REVISION_UNAVAILABLE", "The selected input revision is unavailable for this job.")
-        }
+        val inputSourceTree = selectInput(jobId, view.snapshot, registration.adapter.input, request.inputRevisionId)
         val job = store.get(jobId)
         val admitted = publishStart(jobId) {
             owner.createIdempotent(jobId, view.snapshot.version, request, requestKey, expectedJobVersion)
         }
         if (admitted.replayed) return DurableWebWorkflowStartResult(admitted.attempt, replayed = true)
-        return dispatchAdmitted(DurableTask(job, admitted.attempt, registration.adapter))
+        return dispatchAdmitted(DurableTask(job, admitted.attempt, registration.adapter, inputSourceTree = inputSourceTree))
     }
 
     /** Once admitted durably, a scheduler refusal retains that run rather than inviting re-execution. */
@@ -993,7 +1707,7 @@ class WebJobService(
         catch (_: RejectedExecutionException) {
             task.finish(WorkflowTransition.Finish(WorkflowRunState.FAILED, WorkflowTerminalReason.REFUSED))
         } catch (failure: Throwable) {
-            try { task.finish(WorkflowTransition.Finish(WorkflowRunState.FAILED, WorkflowTerminalReason.FAILED)) }
+            try { task.finish(WorkflowTransition.Finish(WorkflowRunState.FAILED, WorkflowTerminalReason.INFRASTRUCTURE_FAILED)) }
             catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
             if (failure !is Exception) throw failure
             if (publicationFailures.isNotEmpty()) throw WebJobServiceException("RECOVERY_REQUIRED",
@@ -1003,9 +1717,126 @@ class WebJobService(
         return DurableWebWorkflowStartResult(task.attempt, replayed = false)
     }
 
+    /**
+     * Trusted read-only attestation, then one recorded acceptance. Verification reads retained evidence
+     * outside the monitor; recording rechecks the persisted candidate and versions under the completion
+     * fence. A shutdown, a superseding attempt or an existing acceptance leaves the attempt unchanged.
+     */
+    private fun publishAcceptance(job: Job, adapter: DurableWebWorkflowAdapter, runId: String, reportsDirectory: Path): WorkflowAttempt? {
+        val publication = adapter.publication ?: return null
+        val completed = synchronized(this) {
+            if (closed || stopping) return null
+            (attempts?.inspect(job.id) as? WorkflowJobInspection.Available)?.snapshot?.attempts?.singleOrNull { it.runId == runId }
+        } ?: return null
+        if (!completed.publicationPending) return null
+        val reference = try { publication.verify(DurableWebWorkflowPublicationContext(job, completed, reportsDirectory)) }
+            catch (failure: Exception) {
+                if (failure is InterruptedException) Thread.currentThread().interrupt()
+                null
+            } ?: return null
+        return synchronized(this) { recordAcceptance(job.id, completed, reference) }
+    }
+
+    /** Called under the service monitor. recordAcceptedRevision refuses a second acceptance for the attempt. */
+    private fun recordAcceptance(jobId: String, verified: WorkflowAttempt, reference: decompengine.jobs.WorkflowAcceptanceReference,
+        startup: decompengine.jobs.WorkflowStartupRecoveryBudget? = null,
+    ): WorkflowAttempt? = completionPublication.publishCompletion {
+            val owner = attempts
+            if (closed || stopping || owner == null || publicationFailures.isNotEmpty()) return@publishCompletion null
+            val view = (if (startup == null) owner.inspect(jobId) else owner.inspectForListing(
+                jobId,
+                { relative, maximum -> startup.read(store.storageRoot, relative, maximum) },
+            ) { it }) as? WorkflowJobInspection.Available ?: return@publishCompletion null
+            val current = view.snapshot.attempts.singleOrNull { it.runId == verified.runId } ?: return@publishCompletion null
+            if (!current.publicationPending || current.candidate != verified.candidate || view.snapshot.latestRun?.runId != current.runId)
+                return@publishCompletion null
+            try {
+                owner.recordAcceptedRevision(jobId, current.runId, view.snapshot.version, current.version, reference, startup).attempt
+            } catch (failure: WorkflowStoreException) {
+                if (failure.outcomeUnknown) publicationFailures[jobId] = WebJobDiagnostic(jobId, "RECOVERY_REQUIRED",
+                    "Acceptance publication is uncertain. Reopen storage to reconcile before admitting more work.")
+                null
+            }
+        }
+
+    /**
+     * Startup reconciliation after durable recovery. Interrupted queued and active attempts stay
+     * interrupted; a completed candidate whose trusted attestation verifies is published once; an
+     * existing acceptance is never repeated. Nothing here executes a binary, model or adapter body.
+     */
+    private fun reconcileStartupPublications(owner: WorkflowAttemptStore, admittedIds: List<String>,
+        budget: decompengine.jobs.WorkflowStartupRecoveryBudget,
+    ) {
+        val counts = IntArray(decompengine.jobs.WorkflowRecoveryDisposition.entries.size)
+        var published = 0
+        // Reuse the complete admitted inventory, not a second unaccounted root enumeration.
+        for (jobId in admittedIds) {
+            budget.checkpoint()
+            var jobBytes: ByteArray? = null
+            val snapshot = (owner.inspectForListing(
+                jobId,
+                { relative, maximum -> budget.read(store.storageRoot, relative, maximum).also {
+                    if (relative.endsWith("/job.json")) jobBytes = it
+                } },
+            ) { it } as? WorkflowJobInspection.Available)?.snapshot ?: continue
+            snapshot.attempts.forEach { counts[it.recoveryDisposition.ordinal]++ }
+            val latest = snapshot.latestRun?.takeIf { it.publicationPending } ?: continue
+            val registration = registrations[latest.workflow to latest.harnessCapabilityId] ?: continue
+            val publication = registration.adapter.publication ?: continue
+            val reference = try {
+                val job = store.decodeJobRecord(jobId, decompengine.oracle.core.OracleJson.parse(checkNotNull(jobBytes)) as kotlinx.serialization.json.JsonObject)
+                publication.verify(DurableWebWorkflowPublicationContext(job, latest, store.runReportsDirectory(jobId, latest.runId),
+                    budget::checkpoint, budget::reserveEvidence))
+            } catch (_: Exception) { null }
+            budget.checkpoint() // A diagnostic reader/adapter cannot swallow cancellation or exhaustion.
+            if (reference == null) continue
+            val recorded = recordAcceptance(jobId, latest, reference, budget)
+            budget.checkpoint()
+            if (recorded != null) {
+                published++
+                counts[decompengine.jobs.WorkflowRecoveryDisposition.COMPLETED_UNPUBLISHED.ordinal]--
+                counts[decompengine.jobs.WorkflowRecoveryDisposition.ACCEPTED.ordinal]++
+            }
+        }
+        startupReconciliation = WebStartupReconciliation(
+            decompengine.jobs.WorkflowRecoveryDisposition.entries.associateWith { counts[it.ordinal] }, published)
+    }
+
+    @Volatile private var startupReconciliation: WebStartupReconciliation? = null
+
+    /** Last startup reconciliation, or null when no registered workflow publishes acceptance. */
+    internal fun startupReconciliation(): WebStartupReconciliation? = startupReconciliation
+
+    /** Applies the adapter's input policy under the service monitor; the returned source tree never leaves the service. */
+    private fun selectInput(jobId: String, snapshot: decompengine.jobs.WorkflowJobSnapshot, policy: DurableWebWorkflowInput,
+        inputRevisionId: String?): Path? {
+        fun unavailable(message: String = "The selected input revision is unavailable for this job."): Nothing =
+            throw WebJobServiceException("INPUT_REVISION_UNAVAILABLE", message)
+        return when (policy) {
+            DurableWebWorkflowInput.NONE -> {
+                if (inputRevisionId != null) unavailable("This workflow starts from the uploaded binary and does not accept an input revision.")
+                null
+            }
+            DurableWebWorkflowInput.ACCEPTED_OPTIONAL -> {
+                if (inputRevisionId != null && inputRevisionId != snapshot.acceptedRevision?.revisionId) unavailable()
+                null
+            }
+            DurableWebWorkflowInput.RECORDED_REQUIRED -> {
+                if (inputRevisionId == null) throw WebJobServiceException("INPUT_REVISION_REQUIRED",
+                    "This workflow starts from a revision recorded by this job. Select one before starting.")
+                // The accepted revision first; otherwise the newest completed attempt that recorded this candidate.
+                val sourceRun = snapshot.acceptedRevision?.takeIf { it.revisionId == inputRevisionId }?.runId
+                    ?: snapshot.attempts.lastOrNull { it.state == WorkflowRunState.COMPLETED && it.candidate?.revisionId == inputRevisionId }?.runId
+                    ?: unavailable()
+                val tree = try { store.runReportsDirectory(jobId, sourceRun).resolve("source-tree") } catch (_: Exception) { unavailable() }
+                if (!Files.isDirectory(tree, NOFOLLOW_LINKS)) unavailable("The selected revision's retained source is unavailable.")
+                tree
+            }
+        }
+    }
+
     /** Read-only eligibility for one attempt. It reserves nothing; every command re-checks under the same lock. */
-    @Synchronized
-    internal fun attemptControls(jobId: String, runId: String): WebAttemptControls {
+    internal fun attemptControls(jobId: String, runId: String): WebAttemptControls = withRecoveryInspection { observed ->
         val attempt = getAttempt(jobId, runId)
         val view = inspectStoredJob(checkNotNull(attempts), jobId) as? WorkflowJobInspection.Available
             ?: throw WebJobServiceException("JOB_RECORD_UNAVAILABLE", "The job record is unavailable; inspect its storage diagnostic.")
@@ -1019,17 +1850,54 @@ class WebJobService(
             else -> null
         }
         fun recovery(mode: WorkflowRecoveryMode): RecoveryDecision = blocked?.let { RecoveryDecision.Refused(it) }
-            ?: recoveryDecision(jobId, view, attempt, mode)
+            ?: recoveryDecision(jobId, view, attempt, mode, observed)
         val retry = recovery(WorkflowRecoveryMode.RETRY)
         val resume = recovery(WorkflowRecoveryMode.RESUME)
-        return WebAttemptControls(attempt, cancel, (retry as? RecoveryDecision.Refused)?.code,
+        if (resume is PendingInspection) return@withRecoveryInspection resume
+        RecoveryStep.Done(WebAttemptControls(attempt, cancel, (retry as? RecoveryDecision.Refused)?.code,
             (resume as? RecoveryDecision.Refused)?.code, (resume as? RecoveryDecision.Admissible)?.recovery?.restores,
-            view.snapshot.attempts.lastOrNull { it.previousRunId == runId }?.runId)
+            view.snapshot.attempts.lastOrNull { it.previousRunId == runId }?.runId))
     }
 
     private sealed interface RecoveryDecision {
-        data class Admissible(val registration: Registration, val recovery: WorkflowAttemptRecovery, val predecessorReports: Path?) : RecoveryDecision
+        data class Admissible(val registration: Registration, val recovery: WorkflowAttemptRecovery,
+            val inputSourceTree: Path? = null) : RecoveryDecision
         data class Refused(val code: String) : RecoveryDecision
+    }
+
+    private sealed interface RecoveryStep<out T> {
+        data class Done<T>(val value: T) : RecoveryStep<T>
+    }
+
+    private data class PendingInspection(
+        val owner: WorkflowAttemptStore, val jobVersion: String, val registration: Registration,
+        val policy: DurableWebWorkflowCheckpointPolicy, val request: DurableWebWorkflowCheckpointRequest,
+    ) : RecoveryDecision, RecoveryStep<Nothing>
+
+    private data class ObservedInspection(val pending: PendingInspection, val checkpoint: DurableWebWorkflowCheckpoint?,
+        val refused: String? = null)
+
+    /** Both passes run the same locked decision. Replay, version, ownership and capacity are checked again after I/O. */
+    private fun <T> withRecoveryInspection(operation: (ObservedInspection?) -> RecoveryStep<T>): T {
+        val pending = when (val first = synchronized(this) { operation(null) }) {
+            is RecoveryStep.Done -> return first.value
+            is PendingInspection -> first
+        }
+        val observed = if (!recoveryInspections.tryAcquire()) ObservedInspection(pending, null, "CAPACITY_UNAVAILABLE")
+        else try {
+            ObservedInspection(pending, pending.policy.inspect(pending.request))
+        } catch (failure: InterruptedException) {
+            Thread.currentThread().interrupt()
+            ObservedInspection(pending, null, "CHECKPOINT_UNVERIFIED")
+        } catch (_: Exception) {
+            ObservedInspection(pending, null, "CHECKPOINT_UNVERIFIED")
+        } finally {
+            recoveryInspections.release()
+        }
+        return when (val second = synchronized(this) { operation(observed) }) {
+            is RecoveryStep.Done -> second.value
+            is PendingInspection -> error("recovery inspection must finish after revalidation")
+        }
     }
 
     /**
@@ -1038,7 +1906,7 @@ class WebJobService(
      * the exact recorded harness identity; it never infers continuation from a fresh session or caller input.
      */
     private fun recoveryDecision(jobId: String, view: WorkflowJobInspection.Available, predecessor: WorkflowAttempt,
-        mode: WorkflowRecoveryMode): RecoveryDecision {
+        mode: WorkflowRecoveryMode, observed: ObservedInspection?): RecoveryDecision {
         val snapshot = view.snapshot
         fun refuse(code: String) = RecoveryDecision.Refused(code)
         if (closed || stopping) return refuse("SERVICE_STOPPED")
@@ -1047,23 +1915,49 @@ class WebJobService(
         if (predecessor.state == WorkflowRunState.COMPLETED) return refuse("ATTEMPT_COMPLETED")
         if (snapshot.latestRun?.runId != predecessor.runId) return refuse("ATTEMPT_SUPERSEDED")
         if (active.containsKey(jobId)) return refuse("ACTIVE_RUN")
-        val registration = registrations[predecessor.workflow] ?: return refuse("WORKFLOW_UNAVAILABLE")
+        // The predecessor's own option when it is still registered. Otherwise an explicit retry is a fresh
+        // attempt under the workflow's sole current option, except that a different agent is never
+        // substituted for one the user chose; resume can never continue under another harness.
+        val sole = registrationFor(predecessor.workflow, null)
+        val registration = if (predecessor.launchSelection != null) {
+            registrations[predecessor.workflow to predecessor.harnessCapabilityId]
+                ?.takeIf { registered -> registered.adapter.launch?.let { launch ->
+                    webWorkflowCapabilityId(registered.adapter) == predecessor.launchSelection.capabilityId &&
+                        launch.mode.wireName == predecessor.launchSelection.mode
+                } == true }
+                ?: return refuse("HARNESS_CHANGED")
+        } else registrations[predecessor.workflow to predecessor.harnessCapabilityId]
+            ?: sole?.takeIf { mode == WorkflowRecoveryMode.RESUME || it.adapter.launch?.contactsAgent != true }
+            ?: return refuse(if (mode == WorkflowRecoveryMode.RESUME && registrations.keys.any { it.first == predecessor.workflow })
+                "HARNESS_CHANGED" else "WORKFLOW_UNAVAILABLE")
         // Never silently substitute another workspace: the recorded input must still be trusted evidence.
-        if (predecessor.inputRevisionId != null && predecessor.inputRevisionId != snapshot.acceptedRevision?.revisionId) {
-            return refuse("INPUT_UNVERIFIED")
+        // An option that starts from a recorded revision re-resolves that revision's retained source here.
+        val inputSourceTree = if (registration.adapter.input == DurableWebWorkflowInput.RECORDED_REQUIRED) {
+            try { selectInput(jobId, snapshot, registration.adapter.input, predecessor.inputRevisionId) }
+            catch (_: WebJobServiceException) { return refuse("INPUT_UNVERIFIED") }
+        } else {
+            if (predecessor.inputRevisionId != null && predecessor.inputRevisionId != snapshot.acceptedRevision?.revisionId) {
+                return refuse("INPUT_UNVERIFIED")
+            }
+            null
         }
         val decision = if (mode == WorkflowRecoveryMode.RETRY) {
-            RecoveryDecision.Admissible(registration, WorkflowAttemptRecovery(WorkflowRecoveryMode.RETRY), null)
+            RecoveryDecision.Admissible(registration, WorkflowAttemptRecovery(WorkflowRecoveryMode.RETRY), inputSourceTree)
         } else {
+            if (registration.adapter.continuation == null) return refuse("RESUME_UNSUPPORTED")
             val policy = registration.adapter.checkpoints ?: return refuse("RESUME_UNSUPPORTED")
             if (predecessor.harnessCapabilityId != registration.harnessCapabilityId) return refuse("HARNESS_CHANGED")
             val directory = try { store.runReportsDirectory(jobId, predecessor.runId) } catch (_: Exception) { return refuse("CHECKPOINT_MISSING") }
-            val checkpoint = try { policy.inspect(DurableWebWorkflowCheckpointRequest(store.get(jobId), predecessor, directory)) }
-                catch (_: Exception) { return refuse("CHECKPOINT_UNVERIFIED") }
+            val pending = PendingInspection(checkNotNull(attempts), snapshot.version, registration, policy,
+                DurableWebWorkflowCheckpointRequest(store.get(jobId), predecessor, directory))
+            if (observed == null) return pending
+            if (observed.pending != pending) return refuse("CHECKPOINT_UNVERIFIED")
+            val checkpoint = observed.checkpoint ?: return refuse(observed.refused ?: "CHECKPOINT_UNVERIFIED")
             when (checkpoint) {
                 is DurableWebWorkflowCheckpoint.Refused -> return refuse(checkpoint.reason.code)
                 is DurableWebWorkflowCheckpoint.Verified -> RecoveryDecision.Admissible(registration,
-                    WorkflowAttemptRecovery(WorkflowRecoveryMode.RESUME, checkpoint.restores, checkpoint.checkpointSha256), directory)
+                    WorkflowAttemptRecovery(WorkflowRecoveryMode.RESUME, checkpoint.restores, checkpoint.checkpointSha256),
+                    inputSourceTree)
             }
         }
         if (uploads.isNotEmpty()) return refuse("UPLOAD_CAPACITY")
@@ -1076,9 +1970,9 @@ class WebJobService(
      * capacity check and is read-only. A new command binds the predecessor's exact version and recorded input;
      * retry always publishes a new linked attempt, and resume records the verified checkpoint it continues.
      */
-    @Synchronized
     internal fun requestDurableRecovery(jobId: String, runId: String, expectedRunVersion: String, mode: WorkflowRecoveryMode,
-        expectedInputRevisionId: String?, requestKey: String): DurableWebWorkflowStartResult {
+        expectedInputRevisionId: String?, requestKey: String,
+        prerequisites: WebWorkflowPrerequisites? = WebWorkflowPrerequisites.UNCHECKED): DurableWebWorkflowStartResult = withRecoveryInspection { observed ->
         requireInitializedRead()
         requirePublicationAvailable()
         val id = Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -1092,7 +1986,7 @@ class WebJobService(
         catch (failure: WorkflowStoreException) {
             throw WebJobServiceException(failure.code, "The recorded recovery is unavailable. Refresh its state before retrying.", failure)
         }
-        if (replay != null) return DurableWebWorkflowStartResult(replay.attempt, replayed = true)
+        if (replay != null) return@withRecoveryInspection RecoveryStep.Done(DurableWebWorkflowStartResult(replay.attempt, replayed = true))
         if (stopping) throw WebJobServiceException("SERVICE_STOPPED", "The job service is stopping.")
         val view = inspectStoredJob(owner, jobId) as? WorkflowJobInspection.Available
             ?: throw WebJobServiceException("JOB_RECORD_UNAVAILABLE", "The job record is unavailable; inspect its storage diagnostic.")
@@ -1102,18 +1996,35 @@ class WebJobService(
         if (predecessor.inputRevisionId != expectedInputRevisionId) {
             throw WebJobServiceException("INPUT_REVISION_CONFLICT", "The attempt's recorded input differs from the expected input revision.")
         }
-        val decision = when (val selected = recoveryDecision(jobId, view, predecessor, mode)) {
+        val decision = when (val selected = recoveryDecision(jobId, view, predecessor, mode, observed)) {
+            is PendingInspection -> return@withRecoveryInspection selected
             is RecoveryDecision.Refused -> throw WebJobServiceException(selected.code, "This attempt cannot be recovered in the requested mode.")
             is RecoveryDecision.Admissible -> selected
         }
-        val request = NewWorkflowAttempt(predecessor.workflow, decision.registration.limits, predecessor.inputRevisionId,
-            decision.registration.harnessCapabilityId, predecessor.runId, decision.recovery)
+        // A new execution needs the same runtime prerequisites as a fresh start; replay above stays read-only.
+        requirePrerequisites(decision.registration.adapter, prerequisites)
+        // The successor keeps the predecessor's recorded (possibly lowered) limits; recovery never raises them.
+        if (!decision.registration.admits(predecessor.limits)) {
+            throw WebJobServiceException("WORKFLOW_LIMITS_UNAVAILABLE", "The attempt's recorded limits are no longer server-approved.")
+        }
+        val request = NewWorkflowAttempt(predecessor.workflow, predecessor.limits, predecessor.inputRevisionId,
+            decision.registration.harnessCapabilityId, predecessor.runId, decision.recovery, predecessor.launchSelection)
         val job = store.get(jobId)
         val admitted = publishStart(jobId) {
             owner.createIdempotent(jobId, view.snapshot.version, request, requestKey, expectedRunVersion)
         }
-        if (admitted.replayed) return DurableWebWorkflowStartResult(admitted.attempt, replayed = true)
-        return dispatchAdmitted(DurableTask(job, admitted.attempt, decision.registration.adapter, decision.predecessorReports))
+        if (admitted.replayed) return@withRecoveryInspection RecoveryStep.Done(DurableWebWorkflowStartResult(admitted.attempt, replayed = true))
+        RecoveryStep.Done(dispatchAdmitted(DurableTask(job, admitted.attempt, decision.registration.adapter,
+            decision.inputSourceTree, predecessor)))
+    }
+
+    /** Shared by starts and recovery commands: a declared prerequisite must hold in the supplied snapshot. */
+    private fun requirePrerequisites(adapter: DurableWebWorkflowAdapter, prerequisites: WebWorkflowPrerequisites?) {
+        val requirements = adapter.requirements
+        val unmet = if (requirements.isEmpty()) null
+            else prerequisites?.unmet(requirements) ?: if (prerequisites == null)
+                WebPrerequisite(false, "PREREQUISITES_UNKNOWN", "Runtime prerequisites could not be determined. Refresh runtime readiness before retrying.") else null
+        if (unmet != null) throw WebJobServiceException("WORKFLOW_PREREQUISITE_UNAVAILABLE", unmet.message)
     }
 
     private fun <T> publishStart(jobId: String, command: () -> T): T = try { command() }
@@ -1161,6 +2072,7 @@ class WebJobService(
         val result = recordCancellation(jobId, task) {
             checkNotNull(attempts).requestCancellation(jobId, runId, expectedRunVersion, actor, requestKey)
         }
+        invalidateDashboardCollection()
         if (task != null) {
             task.attempt = result.attempt
             if (!task.attempt.state.terminal) signalCancellation(task)
@@ -1190,6 +2102,258 @@ class WebJobService(
         } else task.worker?.interrupt()
     }
 
+    /**
+     * Admit Git work for [jobId] under the same lock deletion admits under (#509). A job whose
+     * deletion was admitted refuses new Git work, and an admitted Git operation is always visible
+     * to the next deletion's retention check, so the two never both proceed. The lock order is
+     * always this service first, then the Git service.
+     */
+    internal fun <T> withGitAdmission(jobId: String, admit: () -> T): T = synchronized(this) {
+        requireInitializedRead()
+        if (closed || stopping) throw WebJobServiceException("SERVICE_STOPPED", "The job service is stopping.")
+        val journal = deletions
+        if (journal != null && (journal.deleted(jobId) != null || journal.pending().any { it.jobId == jobId })) {
+            throw WebJobServiceException("JOB_DELETED", "The job was deleted.")
+        }
+        admit()
+    }
+
+    /** Subsystems such as the managed Git repositories (and fixtures) register read-only holds here; see #509. */
+    fun registerRetentionHold(hold: JobRetentionHold): AutoCloseable {
+        holds += hold
+        return AutoCloseable { holds.remove(hold) }
+    }
+
+    /** Download delivery keeps a lease so deletion cannot remove bytes a response is still sending. */
+    internal fun downloadLease(jobId: String): AutoCloseable = synchronized(this) {
+        requireInitializedRead()
+        downloadLeases[jobId] = (downloadLeases[jobId] ?: 0) + 1
+        var released = false
+        AutoCloseable {
+            synchronized(this) {
+                if (!released) {
+                    released = true
+                    val remaining = (downloadLeases[jobId] ?: 1) - 1
+                    if (remaining <= 0) downloadLeases.remove(jobId) else downloadLeases[jobId] = remaining
+                }
+            }
+        }
+    }
+
+    /** A retained deletion tombstone, so readers can report "deleted" rather than "never existed". */
+    @Synchronized
+    internal fun deletedJob(jobId: String): decompengine.jobs.JobDeletionOperation? =
+        if (!jobId.matches(Regex("[0-9a-f]{32}"))) null else deletions?.deleted(jobId)
+
+    @Synchronized
+    internal fun jobDeletionOperation(jobId: String, operationId: String): decompengine.jobs.JobDeletionOperation {
+        requireInitializedRead()
+        return deletions?.get(operationId)?.takeIf { it.jobId == jobId }
+            ?: throw WebJobServiceException("JOB_NOT_FOUND", "The requested operation is unavailable.")
+    }
+
+    /** Explicit, fixed policy. Under it nothing deletes a job automatically; every path re-checks this list. */
+    private fun protectionsLocked(jobId: String, snapshot: decompengine.jobs.WorkflowJobSnapshot?): List<WebRetentionProtection> {
+        val result = ArrayList<WebRetentionProtection>()
+        val attempts = snapshot?.attempts.orEmpty()
+        if (attempts.any { !it.state.terminal }) result += WebRetentionProtection.ACTIVE_ATTEMPT
+        if (active.containsKey(jobId)) result += WebRetentionProtection.OWNED_WORKER
+        if (attempts.any { it.publicationPending }) result += WebRetentionProtection.PUBLICATION_PENDING
+        if (attempts.any { it.progressRetentionPinned }) result += WebRetentionProtection.PINNED_EVIDENCE
+        if ((downloadLeases[jobId] ?: 0) > 0) result += WebRetentionProtection.DOWNLOAD_IN_PROGRESS
+        if (uploads.isNotEmpty()) result += WebRetentionProtection.STORAGE_BUSY
+        if (publicationFailures.isNotEmpty()) result += WebRetentionProtection.RECOVERY_REQUIRED
+        for (hold in holds) {
+            val reasons = try { hold.holds(jobId) } catch (_: Exception) { null }
+            if (reasons == null) result += WebRetentionProtection.HOLD_UNAVAILABLE
+            else reasons.take(8).forEach { result += WebRetentionProtection.hold(it) }
+        }
+        return result.distinct().take(32)
+    }
+
+    /** Read-only per-job dry run: the same protection list and storage categories deletion would use. */
+    internal fun jobDeletionPreview(jobId: String): WebJobDeletionPreview {
+        val (presentation, protections, version) = synchronized(this) {
+            requireInitializedRead()
+            deletedJob(jobId)?.let { throw WebJobServiceException("JOB_DELETED", "The job was deleted.") }
+            val selected = presentation(jobId)
+            Triple(selected, protectionsLocked(jobId, selected.snapshot), webJob(selected).getValue("version").jsonPrimitive.content)
+        }
+        val scan = decompengine.jobs.JobStorageAccounting.scan(store.storageRoot, onlyJob = jobId)
+        return WebJobDeletionPreview(presentation, version, scan.jobs[jobId] ?: decompengine.jobs.StorageBreakdown.EMPTY,
+            scan.complete, protections)
+    }
+
+    /** Authorized capability boundary; actor identity comes only from the session. Key lookup precedes
+     * every precondition, so an exact replay returns the original operation even after the job is gone.
+     */
+    @Synchronized
+    internal fun requestJobDeletion(jobId: String, expectedVersion: String, sessionId: String, requestKey: String): WebJobDeletionAdmission {
+        requireInitializedRead()
+        if (!jobId.matches(Regex("[0-9a-f]{32}"))) throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
+        require(requestKey.matches(Regex("[A-Za-z0-9_-]{16,128}")) && expectedVersion.matches(Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")))
+        val actor = lifecycleDigest("decomp-job-delete-actor-v1:$sessionId")
+        val keyDigest = lifecycleDigest("decomp-job-delete-request-v1\u0000$jobId\u0000$actor\u0000$requestKey")
+        val requestDigest = lifecycleDigest("decomp-job-delete-intent-v1\u0000$jobId\u0000$expectedVersion")
+        if (closed || stopping) throw WebJobServiceException("SERVICE_STOPPED", "The job service is stopping.")
+        val journal = deletions ?: run { writableStore(); deletions } ?: throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
+        try { journal.replay(keyDigest, requestDigest)?.let { return WebJobDeletionAdmission(it, replayed = true) } }
+        catch (_: decompengine.jobs.JobDeletionKeyConflictException) {
+            throw WebJobServiceException("IDEMPOTENCY_CONFLICT", "The request key was used for a different deletion.")
+        }
+        journal.deleted(jobId)?.let { throw WebJobServiceException("JOB_DELETED", "The job was already deleted.") }
+        val selected = presentation(jobId)
+        if (webJob(selected).getValue("version").jsonPrimitive.content != expectedVersion) {
+            throw WebJobServiceException("VERSION_CONFLICT", "The job changed. Review it again before deleting.")
+        }
+        val protections = protectionsLocked(jobId, selected.snapshot)
+        if (protections.isNotEmpty()) throw WebJobRetentionConflict(protections)
+        val admitted = try { journal.admit(jobId, actor, keyDigest, requestDigest) }
+            catch (_: decompengine.jobs.JobDeletionCapacityException) {
+                throw WebJobServiceException("DELETION_CAPACITY", "Deletion history is at capacity. Retry after older records age out.")
+            } catch (failure: decompengine.jobs.JobStorageWriteException) {
+                throw WebJobServiceException("STORAGE_UNAVAILABLE", "The deletion could not be recorded: storage is full, read-only or unavailable. The job is unchanged.", failure)
+            }
+        val running = try { journal.detach(admitted) } catch (failure: decompengine.jobs.JobStorageWriteException) {
+            throw WebJobServiceException("STORAGE_UNAVAILABLE", "The job could not be removed: storage is full, read-only or unavailable. The job is unchanged.", failure)
+        }
+        return WebJobDeletionAdmission(running, replayed = false)
+    }
+
+    /** Purge outside the monitor with registered ownership; an incomplete pass stays resumable. */
+    internal fun continueJobDeletion(operation: decompengine.jobs.JobDeletionOperation,
+        maximumNanos: Long = 5_000_000_000L): decompengine.jobs.JobDeletionOperation {
+        val worker = Thread.currentThread()
+        val journal: decompengine.jobs.JobDeletionStore
+        val finished = synchronized(this) {
+            journal = deletions ?: return operation
+            val current = journal.get(operation.operationId) ?: return operation
+            // Concurrent purges touch disjoint detached directories; uploads measure the whole root.
+            if (current.state != decompengine.jobs.JobDeletionState.RUNNING || closed || stopping ||
+                worker in deletionWorkers || uploads.isNotEmpty() || current.operationId in purgingOperations) return current
+            purgingOperations += current.operationId
+            CountDownLatch(1).also { deletionWorkers[worker] = it }
+        }
+        try {
+            val result = journal.purge(operation, { !closed && !stopping }, maximumNanos)
+            return synchronized(this) { journal.record(operation, result) }
+        } finally {
+            synchronized(this) {
+                purgingOperations -= operation.operationId
+                deletionWorkers.remove(worker); finished.countDown(); releaseIfQuiescent()
+            }
+        }
+    }
+
+    private fun resumeOnePendingDeletion() {
+        val pending = synchronized(this) {
+            if (!initialized || closed || stopping || uploads.isNotEmpty()) return
+            val journal = deletions ?: return
+            val next = nextPendingDeletion(journal.pending().map { it.operationId }.filter { it !in purgingOperations }, lastResumedDeletion)
+                ?: return
+            lastResumedDeletion = next
+            journal.get(next)?.let(journal::reconcileBeforePurge)
+        } ?: return
+        if (pending.state == decompengine.jobs.JobDeletionState.RUNNING) continueJobDeletion(pending, 1_000_000_000L)
+    }
+
+    /** Allowlisted display metadata. It changes only organization.json and the public version. */
+    @Synchronized
+    internal fun requestJobOrganization(jobId: String, expectedVersion: String, change: decompengine.jobs.JobOrganizationChange,
+        sessionId: String, requestKey: String): Pair<WebJobPresentation, Boolean> {
+        requireInitializedRead()
+        if (!jobId.matches(Regex("[0-9a-f]{32}"))) throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
+        if (closed || stopping) throw WebJobServiceException("SERVICE_STOPPED", "The job service is stopping.")
+        writableStore()
+        deletedJob(jobId)?.let { throw WebJobServiceException("JOB_DELETED", "The job was deleted.") }
+        val actor = lifecycleDigest("decomp-job-organization-actor-v1:$sessionId")
+        val keyDigest = lifecycleDigest("decomp-job-organization-request-v1\u0000$jobId\u0000$actor\u0000$requestKey")
+        val requestDigest = lifecycleDigest("decomp-job-organization-intent-v1\u0000$expectedVersion\u0000${change.canonical()}")
+        val organizations = decompengine.jobs.JobOrganizationStore(store.storageRoot, organizationWriter)
+        try {
+            organizations.replay(jobId, keyDigest, requestDigest)?.let { return presentation(jobId) to true }
+            val current = presentation(jobId)
+            if (webJob(current).getValue("version").jsonPrimitive.content != expectedVersion) {
+                throw WebJobServiceException("VERSION_CONFLICT", "The job changed. Refresh it before editing.")
+            }
+            organizations.apply(jobId, change, keyDigest, requestDigest, java.time.Instant.now())
+        } catch (_: decompengine.jobs.JobOrganizationKeyConflictException) {
+            throw WebJobServiceException("IDEMPOTENCY_CONFLICT", "The request key was used for a different change.")
+        } catch (_: decompengine.jobs.JobOrganizationReceiptCapacityException) {
+            throw WebJobServiceException("ORGANIZATION_RECEIPT_CAPACITY", "Edit history is at capacity. Retry later.")
+        } catch (failure: decompengine.jobs.JobStorageWriteException) {
+            throw WebJobServiceException(if (failure.applied) "STORAGE_UNCONFIRMED" else "STORAGE_UNAVAILABLE",
+                if (failure.applied) "The change was written but could not be confirmed durable. Refresh the job."
+                else "The change was not saved: storage is full, read-only or unavailable. The previous metadata is preserved.", failure)
+        } catch (failure: WorkflowStoreException) {
+            throw WebJobServiceException(failure.code, publicWebDiagnosticMessage(failure.code), failure)
+        }
+        return presentation(jobId) to false
+    }
+
+    /** Read-only, tolerant library accounting. Runs without the monitor; never blocks status reads. */
+    internal fun storageSummary(): WebStorageSummary {
+        val pending = synchronized(this) {
+            requireInitializedRead()
+            deletions?.pending().orEmpty().size
+        }
+        return WebStorageSummary(decompengine.jobs.JobStorageAccounting.scan(store.storageRoot), pending, java.time.Instant.now())
+    }
+
+    /** Dry run of the maintenance that really runs. Short per-job monitor holds; no write, no workflow. */
+    internal fun maintenancePreview(nanoTime: () -> Long = System::nanoTime): WebMaintenancePreview {
+        val started = nanoTime()
+        val now = java.time.Instant.now()
+        val ids = synchronized(this) { requireInitializedRead(); if (attempts == null) emptyList() else store.jobIds() }
+        val actions = ArrayList<WebMaintenanceAction>()
+        val protectedJobs = ArrayList<Pair<String, List<WebRetentionProtection>>>()
+        var complete = true
+        var readBytes = 0L
+        val scan = decompengine.jobs.JobStorageAccounting.scan(store.storageRoot)
+        if (!scan.complete) complete = false
+        synchronized(this) {
+            deletions?.pending().orEmpty().forEach { operation ->
+                actions += WebMaintenanceAction("deletion-resume", operation.jobId, null,
+                    scan.pendingDeletions[operation.operationId]?.bytes ?: 0, if (retentionWorker != null) "periodic" else "startup")
+            }
+        }
+        // Budgets are checked before every bounded unit; each journal read holds the monitor alone,
+        // and parsing happens after it is released, so status reads and shutdown interleave.
+        fun exhausted() = nanoTime() - started > 5_000_000_000L || readBytes > 64L * 1024 * 1024 || Thread.currentThread().isInterrupted
+        val threshold = now.minus(decompengine.jobs.AgentProgressJournalRetention.DEFAULT_TERMINAL_RETENTION)
+        jobs@ for (id in ids) {
+            if (exhausted()) { complete = false; break }
+            val candidates = synchronized(this) {
+                requireInitializedRead()
+                val owner = attempts ?: return@synchronized emptyList()
+                val inspection = try { inspectStoredJob(owner, id) } catch (_: Exception) { null }
+                val snapshot = (inspection as? WorkflowJobInspection.Available)?.snapshot
+                if (snapshot == null) { complete = false; return@synchronized emptyList() }
+                val protections = protectionsLocked(id, snapshot)
+                if (protections.isNotEmpty()) protectedJobs += id to protections
+                if (active.containsKey(id)) emptyList() else snapshot.attempts.filter { attempt ->
+                    attempt.state.terminal && !attempt.publicationPending && !attempt.progressRetentionPinned &&
+                        attempt.endedAt?.let { !it.isAfter(threshold) } == true
+                }
+            }
+            for (attempt in candidates) {
+                if (exhausted()) { complete = false; break@jobs }
+                val path = "reports/runs/${attempt.runId}/${decompengine.jobs.AgentProgressJournal.FILE_NAME}"
+                val bytes = synchronized(this) {
+                    requireInitializedRead()
+                    try { store.readArtifact(id, path, decompengine.jobs.AgentProgressJournal.MAXIMUM_READ_BYTES.toLong()).bytes }
+                    catch (_: Exception) { null }
+                } ?: continue
+                readBytes += bytes.size
+                val replacement = try { decompengine.jobs.AgentProgressJournalRetention.expiredSnapshot(attempt, bytes, now) }
+                    catch (_: Exception) { complete = false; null } ?: continue
+                actions += WebMaintenanceAction("progress-journal-expiry", id, attempt.runId,
+                    maxOf(0L, bytes.size.toLong() - replacement.size), if (retentionWorker != null) "periodic" else "not-scheduled")
+            }
+        }
+        return WebMaintenancePreview(now, complete, retentionWorker != null, actions, protectedJobs)
+    }
+
     override fun close() {
         var problem: Throwable? = null
         val running = synchronized(this) {
@@ -1203,7 +2367,7 @@ class WebJobService(
                     if (problem == null) problem = failure else problem.addSuppressed(failure)
                 }
             }
-            val runningUploads = uploads.toList()
+            val runningUploads = uploads.toList() + deletionWorkers.toList()
             runningUploads.forEach { (worker, _) -> worker.interrupt() }
             active.values.toList().also { tasks -> if (ownedExecutor == null) tasks.forEach { it.worker?.interrupt() }; releaseIfQuiescent() } to runningUploads
         }
@@ -1219,7 +2383,7 @@ class WebJobService(
         retentionWorker?.awaitStopped(deadline - System.nanoTime())
         synchronized(this) {
             releaseIfQuiescent()
-            if (active.isNotEmpty() || uploads.isNotEmpty() || retentionWorker?.isIdle == false) {
+            if (active.isNotEmpty() || uploads.isNotEmpty() || deletionWorkers.isNotEmpty() || retentionWorker?.isIdle == false) {
                 val failure = WebJobServiceException("SHUTDOWN_INCOMPLETE", "Owned work has not stopped; storage ownership is retained until it exits.")
                 if (problem == null) problem = failure else problem.addSuppressed(failure)
             }
@@ -1228,9 +2392,9 @@ class WebJobService(
     }
 
     private fun releaseIfQuiescent() {
-        if (closed && active.isEmpty() && uploads.isEmpty() && retentionWorker?.isIdle != false) {
+        if (closed && active.isEmpty() && uploads.isEmpty() && deletionWorkers.isEmpty() && retentionWorker?.isIdle != false) {
             val restoreInterrupt = Thread.interrupted()
-            try { attempts?.close(); attempts = null }
+            try { attemptReadLifetime.write { attempts?.close(); attempts = null } }
             finally { if (restoreInterrupt) Thread.currentThread().interrupt() }
             try { onQuiescent?.invoke() } catch (_: Exception) { }
         }
@@ -1244,6 +2408,7 @@ class WebJobService(
         abstract fun stopPending()
         fun release() {
             active.remove(jobId, this)
+            invalidateDashboardCollection()
             finished.countDown()
             releaseIfQuiescent()
         }
@@ -1287,7 +2452,16 @@ class WebJobService(
     }
 
     private inner class DurableTask(val job: Job, var attempt: WorkflowAttempt, val adapter: DurableWebWorkflowAdapter,
-        val predecessorReports: Path? = null) : OwnedTask(job.id) {
+        val inputSourceTree: Path? = null, private var admittedPredecessor: WorkflowAttempt? = null) : OwnedTask(job.id) {
+        // Invoked under the service monitor only after pin publication succeeded.
+        fun pinPublished(previous: WorkflowAttempt, current: WorkflowAttempt) {
+            if (current.runId == attempt.runId) attempt = current
+            if (admittedPredecessor == previous && current == previous.copy(version = current.version,
+                    progressRetentionPinned = current.progressRetentionPinned)) {
+                admittedPredecessor = current
+            }
+        }
+        private val admitted = attempt
         private var publicationFailure: WebJobServiceException? = null
         var cancellationRequested = false
         fun failPublication(failure: WebJobServiceException) {
@@ -1302,25 +2476,97 @@ class WebJobService(
                     started = true
                     worker = Thread.currentThread()
                     attempt = checkNotNull(attempts).transition(jobId, attempt.runId, attempt.version, WorkflowTransition.Start).attempt
-                    DurableWebWorkflowContext(job, attempt, store.runReportsDirectory(jobId, attempt.runId, create = true), predecessorReports)
+                    DurableWebWorkflowContext(job, attempt, store.runReportsDirectory(jobId, attempt.runId, create = true),
+                        inputSourceTree = inputSourceTree)
                 }
-                val outcome = adapter.execute(context)
+                val outcome = when {
+                    !matchesAdmission(context.attempt) -> DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.REFUSED)
+                    admitted.recovery?.mode == WorkflowRecoveryMode.RESUME -> resume(context)
+                    else -> adapter.execute(context)
+                }
                 synchronized(this@WebJobService) {
                     if (closed || stopping || (Thread.currentThread().isInterrupted && !cancellationRequested)) finish(interrupted())
                     else finish(when (outcome) {
-                        is DurableWebWorkflowOutcome.Completed -> WorkflowTransition.Finish(WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED, outcome.candidate, outcome.usage)
+                        is DurableWebWorkflowOutcome.Completed -> WorkflowTransition.Finish(WorkflowRunState.COMPLETED, outcome.reason, outcome.candidate, outcome.usage, outcome.binding)
                         is DurableWebWorkflowOutcome.Failed -> WorkflowTransition.Finish(WorkflowRunState.FAILED, outcome.reason, outcome.candidate, outcome.usage)
                     })
+                }
+                // Still owned: no new attempt can supersede this one while its acceptance is verified.
+                publishAcceptance(job, adapter, attempt.runId, context.reportsDirectory)?.let { accepted ->
+                    synchronized(this@WebJobService) { attempt = accepted }
                 }
             } catch (failure: Exception) {
                 synchronized(this@WebJobService) {
                     publicationFailure?.let { throw it }
                     try { finish(if (closed || stopping || Thread.currentThread().isInterrupted || failure is InterruptedException) interrupted()
-                        else WorkflowTransition.Finish(WorkflowRunState.FAILED, WorkflowTerminalReason.FAILED)) }
+                        // An adapter that throws never reported a workflow outcome: record an infrastructure failure.
+                        else WorkflowTransition.Finish(WorkflowRunState.FAILED, WorkflowTerminalReason.INFRASTRUCTURE_FAILED)) }
                     catch (cleanup: Exception) { if (cleanup !== failure) failure.addSuppressed(cleanup); throw failure }
                 }
             } finally { synchronized(this@WebJobService) { release() } }
         }
+        // Pinning and starting advance lifecycle fields while the admitted execution inputs stay fixed.
+        private fun matchesAdmission(current: WorkflowAttempt): Boolean = current == admitted.copy(
+            state = current.state, startedAt = current.startedAt, version = current.version,
+            progressRetentionPinned = current.progressRetentionPinned,
+        )
+
+        private fun resume(context: DurableWebWorkflowContext): DurableWebWorkflowOutcome {
+            val refused = DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.REFUSED)
+            val continuation = adapter.continuation ?: return refused
+            val predecessor = synchronized(this@WebJobService) { admittedPredecessor } ?: return refused
+            val recovery = admitted.recovery ?: return refused
+            fun stillOwned(): Boolean = synchronized(this@WebJobService) {
+                publicationFailure?.let { throw it }
+                if (terminal || active[jobId] !== this || closed || stopping || cancellationRequested) {
+                    throw InterruptedException("Continuation ownership changed")
+                }
+                val snapshot = (checkNotNull(attempts).inspect(jobId) as? WorkflowJobInspection.Available)?.snapshot
+                snapshot?.latestRun == attempt && matchesAdmission(attempt) && attempt.previousRunId == predecessor.runId &&
+                    snapshot.attempts.singleOrNull { it.runId == predecessor.runId } == admittedPredecessor
+            }
+
+            if (!stillOwned()) return refused
+            val capture = try {
+                val directory = store.runReportsDirectory(jobId, predecessor.runId)
+                continuation.capture(DurableWebWorkflowCheckpointRequest(job, predecessor, directory))
+            } catch (cancelled: InterruptedException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            if (!stillOwned() || capture == null || capture.sha256 != recovery.checkpointSha256 || capture.restores != recovery.restores) {
+                return refused
+            }
+            // Cancellation or shutdown may land between that check and the adapter's first side effect. The fence
+            // repeats the check under the service monitor (which orders cancellation) and grants a launch permit
+            // under the completion fence (which orders the shutdown signal). Neither lock is held while [run]
+            // starts or waits, so cancellation and shutdown can interrupt the permit holder.
+            var launchRefused = false
+            var launched = false
+            val fence = object : DurableWebWorkflowContinuationFence {
+                override fun <W, T> launch(prepare: () -> W, run: (W) -> T): T {
+                    val permit = synchronized(this@WebJobService) {
+                        try {
+                            if (launched || !stillOwned()) throw ContinuationLaunchRefused()
+                            launched = true
+                            continuationLaunchObserver()
+                            // The held monitor guards every other ownership fact. Only the shutdown signal can
+                            // change without it, and the permit is refused once that signal is published.
+                            completionPublication.grantLaunch(prepare) ?: throw ContinuationLaunchRefused()
+                        } catch (failure: Throwable) {
+                            launchRefused = true
+                            throw failure
+                        }
+                    }
+                    return try { run(permit.prepared) } finally { completionPublication.releaseLaunch(permit) }
+                }
+            }
+            val outcome = try { continuation.continueFrom(context, capture, fence) }
+            catch (failure: ContinuationLaunchRefused) { return refused }
+            return if (launchRefused) refused else outcome
+        }
+
         override fun stopPending() = finish(interrupted())
         fun finish(transition: WorkflowTransition.Finish) = completionPublication.publishCompletion<Unit> {
             publicationFailure?.let { throw it }
@@ -1349,6 +2595,8 @@ class WebJobService(
             WorkflowTransition.Finish(WorkflowRunState.CANCELLED, WorkflowTerminalReason.CANCELLED)
         else WorkflowTransition.Finish(WorkflowRunState.INTERRUPTED, WorkflowTerminalReason.PROCESS_INTERRUPTED)
     }
+
+    private class ContinuationLaunchRefused : IllegalStateException("The admitted continuation changed before launch")
 
     private fun legacyStatus(state: WorkflowRunState): String = when (state) {
         WorkflowRunState.QUEUED -> "queued"
