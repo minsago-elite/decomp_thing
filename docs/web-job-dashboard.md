@@ -148,7 +148,7 @@ Reproduce with the pinned tools and a current `distZip`:
 node scripts/check-packaged-web-browser.mjs --mode scale \
   --archive /absolute/llm_bin_patch-0.1.0.zip \
   --chrome /absolute/pinned/chrome --java-home /absolute/jdk \
-  --work-parent /absolute/scratch
+  --work-parent "$PWD/build"
 ```
 
 The first development run reached page one but timed out on page two because

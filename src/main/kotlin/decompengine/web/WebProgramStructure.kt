@@ -61,16 +61,18 @@ internal class WebStructureTable(
     /** A stored default order, adopted only when it is exactly this table's address order. */
     private val presetAddressOrder: IntArray? = null,
     deferSortedIdIndex: Boolean = false,
+    /** The canonical reader checks duplicates as rows are admitted; reuse its completed map. */
+    admittedIdIndex: Map<String, Int>? = null,
 ) {
     val size: Int get() = ids.size
     private fun buildIdIndex(): Map<String, Int> = HashMap<String, Int>(ids.size * 2).also { map ->
         ids.forEachIndexed { i, id -> check(map.put(id, i) == null) { "Recorded entity ID is duplicated." } }
     }
     // Strict order of the decoded strings proves uniqueness even if the wire string table repeats a value.
-    private val idIndex = if (deferSortedIdIndex && (1 until size).all { ids[it - 1] < ids[it] }) {
-        lazy(::buildIdIndex)
-    } else {
-        lazyOf(buildIdIndex())
+    private val idIndex = when {
+        admittedIdIndex != null -> lazyOf(admittedIdIndex)
+        deferSortedIdIndex && (1 until size).all { ids[it - 1] < ids[it] } -> lazy(::buildIdIndex)
+        else -> lazyOf(buildIdIndex())
     }
     val index: Map<String, Int> by idIndex
     internal val idIndexInitialized: Boolean get() = idIndex.isInitialized()
@@ -432,7 +434,7 @@ internal object WebProgramStructureBuilder {
                             }
                         }
                     }
-                    val implementationFile = filesByPath[planned.sourcePath]?.takeIf { implementation?.matches(it.path) != false }
+                    val implementationFile = filesByPath[planned.sourcePath]?.takeIf { implementation?.matches(it.path) == true }
                     modules += WebStructureModule(planned.id, planned.sourcePath, planned.headerPath,
                         owned(WebStructureKind.FUNCTION, planned.functionIds),
                         owned(WebStructureKind.GLOBAL, planned.globalIds), owned(WebStructureKind.TYPE, planned.typeIds), planned.boundaryEvidence,
@@ -643,6 +645,7 @@ internal object WebProgramStructureBuilder {
             val addresses = LongColumn(); val hasAddress = BooleanColumn(); val status = ArrayList<WebExtractionStatus>()
             val calls = ArrayList<Array<String>>(); val globals = ArrayList<Array<String>>(); val strings = IntColumn()
             val expectedFields = fields(kind)
+            val index = HashMap<String, Int>()
             while (true) {
                 val token = parser.nextToken()
                 if (token == JsonToken.END_ARRAY) break
@@ -694,9 +697,10 @@ internal object WebProgramStructureBuilder {
                 if (schema >= 2 && assessmentState != ScalarState.VALUE) malformed()
                 if (kind != WebStructureKind.TYPE && addressState != ScalarState.VALUE) malformed()
                 if (addressState != ScalarState.VALUE && addressState != ScalarState.NULL) malformed()
+                if (labelState != ScalarState.VALUE) malformed()
+                if (index.put(id, ids.size) != null) malformed()
                 ids += id; names += name
                 addresses.add(parsedAddress); hasAddress.add(addressState == ScalarState.VALUE)
-                if (labelState != ScalarState.VALUE) malformed()
                 status += label ?: malformed()
                 calls += called; globals += referenced; strings.add(stringCount)
             }
@@ -704,7 +708,7 @@ internal object WebProgramStructureBuilder {
             return WebStructureTable(kind, ids.toTypedArray(), names.toTypedArray(), addresses.toArray(),
                 hasAddress.toArray(), status.toTypedArray(), offsets.toArray(), IntArray(size) { OWNER_UNOWNED },
                 BooleanArray(size) { ids[it] in implementationUnresolved }, BooleanArray(size) { ids[it] in recoveryUnresolved },
-                calls.toTypedArray(), globals.toTypedArray(), strings.toArray())
+                calls.toTypedArray(), globals.toTypedArray(), strings.toArray(), admittedIdIndex = index)
         }
 
         private class LongColumn(initialCapacity: Int = 16) {

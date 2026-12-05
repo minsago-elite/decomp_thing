@@ -138,20 +138,20 @@ is test-only and adds nothing to the application distribution.
 /absolute/node-v24.20.0-linux-x64/bin/node scripts/check-packaged-web-browser.mjs \
   --archive /absolute/repository/build/distributions/llm_bin_patch-0.1.0.zip \
   --chrome /absolute/chrome --java-home /absolute/jdk --mode session \
-  --work-parent /absolute/scratch
+  --work-parent /absolute/repository/build
 
 # After npm --prefix frontend ci --ignore-scripts, run the same installed JVM
 # behind the actual Vite development adapter and check browser session + HMR.
 /absolute/node-v24.20.0-linux-x64/bin/node scripts/check-packaged-web-browser.mjs \
   --archive /absolute/repository/build/distributions/llm_bin_patch-0.1.0.zip \
   --chrome /absolute/chrome --java-home /absolute/jdk --mode proxy \
-  --work-parent /absolute/scratch
+  --work-parent /absolute/repository/build
 
 # Use two separately qualified ZIPs; the driver does not generate either build.
 /absolute/node-v24.20.0-linux-x64/bin/node scripts/check-packaged-web-browser.mjs \
   --mode upgrade --previous-archive /absolute/previous/distribution.zip \
   --archive /absolute/current/distribution.zip --chrome /absolute/chrome \
-  --java-home /absolute/jdk --work-parent /absolute/scratch
+  --java-home /absolute/jdk --work-parent /absolute/repository/build
 
 python3 scripts/test-packaged-browser-install.py
 /absolute/node-v24.20.0-linux-x64/bin/node scripts/test-packaged-browser-upgrade.mjs
@@ -209,9 +209,10 @@ limits socket paths to 107 bytes. Run the driver from a checkout whose absolute 
 has at most about 46 characters; a deeper checkout fails at browser start with
 `Socket path too long`. The archive and tools may live elsewhere.
 The separate unique installation directory uses `--work-parent` (default
-`build/`). Before extraction the [stdlib helper](../scripts/packaged-browser-install.py)
+`build/`), which must resolve to an existing directory inside the repository.
+Before extraction the [stdlib helper](../scripts/packaged-browser-install.py)
 requires the ZIP's expanded bytes plus 64 MiB and its distinct paths/implicit
-directories plus 1,024 free inodes. Choose a filesystem with that capacity and run
+directories plus 1,024 free inodes. Choose a checkout on a filesystem with that capacity and run
 modes sequentially when only one large Ghidra extraction fits. It streams hashes
 and retains archive execute bits on every regular file, including nested native
 tools, while removing installation write bits; it does not guess from filenames.
