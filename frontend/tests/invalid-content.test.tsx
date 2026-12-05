@@ -7,6 +7,7 @@ import type { AttemptControls as Controls, Bootstrap, ResponseOf, Run as RunData
 import type { ApiErrorCode } from '../src/api/errors';
 import { decodeContract } from '../src/api/decode';
 import { MAX_JSON_BYTES } from '../src/api/json';
+import { createSseDecoder, MAX_SSE_FRAME_BYTES } from '../src/api/sse';
 import { App } from '../src/app/App';
 import { sourceFilePath } from '../src/app/paths';
 import { Activity } from '../src/jobs/Activity';
@@ -118,6 +119,14 @@ const hostPath = '/home/operator/.local/share/decomp/private/credentials.json';
 const planted = `${canary} ${hostPath} <img src=x onerror="throw 1">`;
 const privateHeaders = { 'X-Debug-Token': canary, 'X-Debug-Path': hostPath };
 const referenceId = '0b6f3c1e-2d4a-4b8c-9e1f-3a5b7c9d1e2f';
+function malformedAdditiveField(document: object) {
+  const bytes = new TextEncoder().encode(JSON.stringify({ ...document, privateField: planted + 'x' }));
+  // Corrupt the final character of the quoted additive field, leaving valid JSON under replacement decoding.
+  bytes[bytes.length - 3] = 0xff;
+  const options = { basePath: '/nested' };
+  expect(decodeContract(new TextDecoder().decode(bytes), options)).toEqual(decodeContract(JSON.stringify(document), options));
+  return bytes;
+}
 function json(body: unknown, requestId: string, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', 'X-Request-ID': requestId, ...privateHeaders } });
 }
@@ -175,11 +184,7 @@ function chunkResponse(fault?: ContentFault): Response {
   const requestId = chunkEnvelope.requestId;
   const headers = { 'Content-Type': 'application/json', 'X-Request-ID': requestId, ...privateHeaders };
   if (fault === 'oversized') return new Response(planted, { headers: { ...headers, 'Content-Length': String(MAX_JSON_BYTES + 1) } });
-  if (fault === 'invalid-utf8') {
-    const marker = new TextEncoder().encode(planted);
-    const bytes = new Uint8Array(marker.length + 2); bytes.set([0xc3, 0x28]); bytes.set(marker, 2);
-    return new Response(bytes, { headers });
-  }
+  if (fault === 'invalid-utf8') return new Response(malformedAdditiveField({ ...chunkEnvelope, data: sourceChunk }), { headers });
   if (fault === 'error-envelope') return errorEnvelope(canary, 500);
   return json(fault === 'unsupported-schema' ? { ...chunkEnvelope, apiVersion: 2, data: { ...sourceChunk, privateField: planted } }
     // Declared byte counts that disagree with the delivered text are refused before any row is built.
@@ -263,6 +268,15 @@ function eventFrame(data: Uint8Array | string, cursor = 'cursor_private_1') {
   return frame;
 }
 const next = { ...streamFirst, sequence: String(BigInt(streamFirst.sequence) + 1n), cursor: 'cursor_private_1' };
+function paddedFrame(size: number) {
+  const data = JSON.stringify(next);
+  expect(decodeContract(data, { maxBytes: 65_536, basePath: '/nested' })).toEqual(next);
+  const frame = eventFrame(data);
+  // Count comment bytes against the frame budget without enlarging the event JSON.
+  const comment = new TextEncoder().encode(':' + ' '.repeat(size - frame.byteLength - 2) + '\n');
+  const padded = new Uint8Array(size); padded.set(comment); padded.set(frame, comment.byteLength);
+  return padded;
+}
 async function followRaw(frame: Uint8Array) {
   transport.get.mockResolvedValueOnce({ data: streamSnapshot }).mockResolvedValueOnce({ data: { ...streamPage, items: [streamFirst] } });
   const live = rawStream(frame);
@@ -277,8 +291,21 @@ async function followRaw(frame: Uint8Array) {
 }
 
 it('projects an undeclared private payload field out of a streamed observation before it is displayed', async () => {
-  const { leaks } = await followRaw(eventFrame(JSON.stringify({ ...next,
-    payload: { ...next.payload, fields: { ...next.payload.fields, privatePrompt: planted } } })));
+  const frame = eventFrame(JSON.stringify({ ...next,
+    payload: { ...next.payload, fields: { ...next.payload.fields, privatePrompt: planted } } }));
+  const events = [...createSseDecoder('/nested').push(frame)];
+  expect(events).toHaveLength(1);
+  expect(events[0]).not.toHaveProperty('payload.fields.privatePrompt');
+  const { leaks } = await followRaw(frame);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(screen.getByRole('list', { name: 'Activity observations' }).querySelectorAll('li')).toHaveLength(2);
+  expect(screen.getByText(`Sequence ${next.sequence}`)).toBeTruthy();
+  leaks.expectNone();
+  expect(leaks.writes).not.toHaveBeenCalled();
+});
+
+it('delivers a valid observation with comment padding just below the frame limit', async () => {
+  const { leaks } = await followRaw(paddedFrame(MAX_SSE_FRAME_BYTES - 1));
   expect(screen.queryByRole('alert')).toBeNull();
   expect(screen.getByRole('list', { name: 'Activity observations' }).querySelectorAll('li')).toHaveLength(2);
   expect(screen.getByText(`Sequence ${next.sequence}`)).toBeTruthy();
@@ -287,9 +314,9 @@ it('projects an undeclared private payload field out of a streamed observation b
 });
 
 it.each([
-  ['invalid UTF8', () => { const marker = new TextEncoder().encode(planted); const bytes = new Uint8Array(marker.length + 2); bytes.set([0xc3, 0x28]); bytes.set(marker, 2); return eventFrame(bytes); }],
+  ['invalid UTF8', () => eventFrame(malformedAdditiveField(next))],
   ['an unsupported schema', () => eventFrame(JSON.stringify({ ...next, apiVersion: 2, privateField: planted }))],
-  ['an oversized frame', () => eventFrame(JSON.stringify({ ...next, payload: { ...next.payload, fields: { ...next.payload.fields, turnId: planted.repeat(2048) } } }))],
+  ['an oversized frame', () => paddedFrame(MAX_SSE_FRAME_BYTES + 1)],
 ] as const)('stops following activity with a bounded state after %s without displaying or retaining the frame', async (_name, frame) => {
   const { fetcher, leaks, live } = await followRaw(frame());
   const alert = screen.getByRole('alert'); bounded(alert);
