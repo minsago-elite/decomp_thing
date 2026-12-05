@@ -3,11 +3,13 @@ package decompengine.web
 import decompengine.acp.LinuxFileIdentity
 import decompengine.acp.LinuxFileKey
 import decompengine.project.*
+import decompengine.oracle.core.StrictJsonException
 import decompengine.repair.RepairBudgetExceededException
 import decompengine.repair.StableRegularFile
 import decompengine.repair.StableComparison
 import io.github.optimumcode.json.schema.JsonSchema
 import io.github.optimumcode.json.schema.ValidationError
+import java.nio.charset.Charset
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
@@ -38,6 +40,7 @@ class WebProgramStructureTest {
         val modelInput: String = inputSha,
         /** Non-module files whose manifest records carry acceptedImplementation=true, which the manifest permits. */
         val acceptedOtherPaths: Set<String> = emptySet(),
+        val admittedProfile: ReconstructionProfile = profile,
     ) {
         val sources = (listOf("Makefile", "include/decomp_types.h") + modules.flatMap { listOf("src/modules/$it.c", "include/modules/$it.h") })
             .associateWith { "// $it\n".toByteArray() }
@@ -49,9 +52,9 @@ class WebProgramStructureTest {
         val sourceSha = revisionSourceDigest(sources.toSortedMap().entries.joinToString("") { (path, bytes) ->
             "${path.length}:$path:${bytes.size}:${sha(bytes)}\n" })
         val reference = WebRevisionSourceReference(jobId, runId, revisionId, sourceSha, "version_1")
-        val manifest = SourceTreeManifest(profileId = profile.id, profileSha256 = profile.sha256, inputSha256 = inputSha,
+        val manifest = SourceTreeManifest(profileId = admittedProfile.id, profileSha256 = admittedProfile.sha256, inputSha256 = inputSha,
             files = records.map { (path, bytes) ->
-                val declaration = profile.layout.declarationForPath(path)
+                val declaration = admittedProfile.layout.declarationForPath(path)
                 val module = path.removePrefix("src/modules/").removeSuffix(".c")
                 GeneratedFileEvidence(path, sha(bytes), "fixture",
                     acceptedImplementation = if (ProjectFileRole.MODULE_IMPLEMENTATION in declaration.roles) module in acceptedModules
@@ -69,7 +72,7 @@ class WebProgramStructureTest {
             "reports/runs/$runId/source-tree/reports/build_contract.json" to descriptor,
         )).mapValues { captured(it.value) }.toMutableMap()
         val reads = mutableListOf<String>()
-        val evidence = WebSourceCatalogEvidence(listOf(profile), { captured(inputBytes).copy(identity = INPUT_IDENTITY) }) { _, path, maximum ->
+        val evidence = WebSourceCatalogEvidence(listOf(admittedProfile), { captured(inputBytes).copy(identity = INPUT_IDENTITY) }) { _, path, maximum ->
             reads += path
             val file = files[path] ?: error("Unexpected read $path")
             if (file.bytes.size > maximum) throw RepairBudgetExceededException("fixture exceeds $maximum")
@@ -136,7 +139,8 @@ class WebProgramStructureTest {
     ) = WebStructureTable(kind, ids, names.toTypedArray(), addresses, hasAddress,
         Array(names.size) { WebExtractionStatus.RECOVERED }, LongArray(names.size), IntArray(names.size),
         BooleanArray(names.size), BooleanArray(names.size), Array(names.size) { emptyArray<String>() },
-        Array(names.size) { emptyArray<String>() }, IntArray(names.size))
+        Array(names.size) { emptyArray<String>() }, IntArray(names.size),
+        admittedIdIndex = ids.withIndex().associate { (row, id) -> id to row })
 
     private fun collisionIndex(functionNames: List<String?>, globalNames: List<String?>, typeNames: List<String?>) =
         WebProgramStructureIndex(WebRevisionSourceReference(jobId, runId, revisionId, inputSha, "version_1"),
@@ -525,6 +529,41 @@ class WebProgramStructureTest {
         assertContract("moduleDetail", detail); assertEquals(JsonNull, detail["module"])
         val absent = Revision(model(functions), null, listOf("core")).pages.functions("owner", jobId, runId, revisionId, null)
         assertEquals("not-recorded", absent.getValue("plan").jsonObject.text("state"))
+    }
+
+    @Test fun `module acceptance requires a profile module implementation declaration`() {
+        val custom = ReconstructionProfile(profile.schemaVersion, "no-module-implementation",
+            ProjectLayoutProfile(profile.layout.schemaVersion,
+                profile.layout.declarations.filterNot { it.id == "module-implementation" }),
+            profile.budgets, profile.adapterConfiguration)
+        val plan = plan(PlannedModule("core", "Makefile", "include/decomp_types.h",
+            listOf(functions.first().id), emptyList(), emptyList(), emptyList()))
+        val revision = Revision(model(functions), plan, emptyList(), acceptedOtherPaths = setOf("Makefile"),
+            admittedProfile = custom)
+        val modules = revision.pages.modules("owner", jobId, runId, revisionId, null)
+        assertContract("moduleInventory", modules)
+        assertEquals("available", modules.getValue("plan").jsonObject.text("state"))
+        assertEquals("not-classified", modules.items().single().text("implementationDeclaration"))
+        assertEquals(0, modules.getValue("summary").jsonObject.getValue("modulesDeclaredAccepted").jsonPrimitive.int)
+    }
+
+    @Test fun `structure and source catalog both refuse BOM-less UTF-16 and UTF-32 manifests`() {
+        val revision = standard()
+        val path = "reports/runs/$runId/source-tree/source_tree_manifest.json"
+        val manifest = revision.manifest.decodeToString()
+        assertTrue(manifest.all { it.code < 128 })
+        assertEquals("available", revision.pages.functions("owner", jobId, runId, revisionId, null).text("state"))
+        revision.evidence.read(jobId, runId)
+
+        for (encoding in listOf("UTF-16BE", "UTF-16LE", "UTF-32BE", "UTF-32LE")) {
+            revision.files[path] = captured(manifest.toByteArray(Charset.forName(encoding)))
+            assertFailsWith<StrictJsonException>(encoding) { revision.evidence.read(jobId, runId) }
+            assertFailsWith<StrictJsonException>(encoding) {
+                revision.evidence.readStructure(revision.reference, WebProgramStructureCache()) { _, _ ->
+                    fail("Structure projected a non-UTF-8 manifest")
+                }
+            }
+        }
     }
 
     @Test fun `a planned source path naming another declared file never classifies the module as accepted`() {
@@ -956,6 +995,17 @@ class WebProgramStructureTest {
         assertContentEquals(arrayOf("a", "b"), second.table(WebStructureKind.FUNCTION).calls[0])
         assertContentEquals(arrayOf("g", "h"), second.table(WebStructureKind.FUNCTION).referencedGlobals[0])
         assertContentEquals(arrayOf("g"), first.table(WebStructureKind.GLOBAL).ids)
+    }
+
+    @Test fun `duplicate entity ID wins over a later row exceeding an identifier budget`() {
+        val root = Json.parseToJsonElement(model(functions.take(1), globals, types).decodeToString()).jsonObject
+        for (family in listOf("functions", "globals", "types")) {
+            val entity = root.getValue(family).jsonArray.single().jsonObject
+            val oversized = JsonObject(entity + ("id" to JsonPrimitive("x".repeat(4097))))
+            fun withRows(vararg rows: JsonObject) = JsonObject(root + (family to JsonArray(rows.toList()))).toString()
+            assertRawModelOutcome(withRows(entity, oversized), "limit-exceeded", "MODEL_IDENTIFIER_EXCEEDED")
+            assertRawModelOutcome(withRows(entity, entity, oversized))
+        }
     }
 
     @Test fun `fixed entity duplicate names and escaped aliases fail before consuming their values`() {
