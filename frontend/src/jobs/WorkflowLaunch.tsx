@@ -4,13 +4,15 @@ import { ApiClientError, withApiFailureReference } from '../api/client';
 import type { Capability, ExecutionLimits, Job, Run, Workflow, WorkflowLaunch as Launch, WorkflowStart } from '../api/generated';
 import { runPath } from '../app/paths';
 import { launchCopy as copy } from '../copy/launch';
-import { jobCopy } from '../copy/job';
+import { jobCopy, startEligibilityCopy } from '../copy/job';
 import { usePrivateTransport } from '../session/PrivateTransport';
 import type { BrowserSession, RuntimeSnapshot } from '../session/session';
-import { restoreSettledFocus, useDepartingFocus } from '../shared/departingFocus';
+import { holdFocusThroughTransition, restoreSettledFocus, useDepartingFocus } from '../shared/departingFocus';
 import { isDeletedJob } from '../shared/retainMetadata';
 import { message, textMessage } from '../shared/messages';
 import { launchStartable } from './capabilityFacts';
+import { StartCheck, startDecision } from './startControls';
+import type { StartControlsView } from './startControls';
 
 type LaunchOption = Capability & { launch: Launch; limits: ExecutionLimits };
 type LimitKey = keyof ExecutionLimits;
@@ -27,6 +29,8 @@ const toolLabels = {
 } satisfies Record<Launch['requiredTools'][number], string>;
 const limitKeys: LimitKey[] = ['wallClockMs', 'idleMs', 'maxOutputBytes', 'maxToolCalls'];
 const decimal = /^(?:0|[1-9][0-9]{0,19})$/;
+/** Select value of the "choose again" placeholder; `#` is outside the revision identity alphabet. */
+const CHOOSE_AGAIN = '#choose-again';
 
 /** Only server-described options with exactly one workflow and explicit default limits can be offered. */
 export function launchOptions(runtime: RuntimeSnapshot): LaunchOption[] {
@@ -146,8 +150,13 @@ function OptionFacts({ option }: { option: LaunchOption }) {
  * report; the server revalidates all of them. One intent keeps one idempotency key, so a resend
  * after a lost answer replays rather than starting twice.
  */
-export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onStarted, onDeleted }: {
+export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onStarted, onDeleted, startControls }: {
   job: Job; runtime: RuntimeSnapshot; basePath: string; session: Pick<BrowserSession, 'csrf'>;
+  /**
+   * The server's start checks for this job version (#503). A new start needs a current, settled read that admits
+   * the option; only revisions it admits are listed. Without one, options are described but none can start.
+   */
+  startControls?: StartControlsView;
   onRefresh: () => void; onStarted: (path: string) => void;
   /** A confirmed RESOURCE_GONE tombstone ends the job view (#512); any other failure stays with this form. */
   onDeleted?: (failure: unknown) => void;
@@ -155,16 +164,51 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   const { client } = usePrivateTransport(basePath);
   const options = useMemo(() => launchOptions(runtime), [runtime]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const selected = options.find(option => option.id === selectedId && launchStartable(option)) ?? null;
+  const decide = (option: LaunchOption) => startDecision(option, startControls);
+  // A choice stays mounted whatever the checks say, so a refusal can move focus before its controls go; only a settled
+  // admitting read can start it, and a settled refusal ends it below.
+  const selected = options.find(option => option.id === selectedId) ?? null;
+  // Only a settled read for this job version admits a start; refreshing facts still explain, but do not admit.
+  const checked = startControls?.state === 'ready' && !startControls.refreshing;
   const [limits, setLimits] = useState<Record<LimitKey, string> | null>(null);
   const [inputRevisionId, setInputRevisionId] = useState<string>('');
+  /** A settled read withdrew the chosen input: only a new choice by the user clears this, so it is never restored. */
+  const [chooseAgain, setChooseAgain] = useState(false);
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState<{ text: string; refresh: boolean; alert: boolean } | null>(null);
   /** The command as first sent: an unchanged resend repeats its key, body and `If-Match` even after a newer observation. */
   const [intent, setIntent] = useState<{ settings: string; key: string; body: WorkflowStart; version: string } | null>(null);
   const [startedPath, setStartedPath] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
-  const jobBusy = job.status === 'queued' || job.status === 'running';
+  // A settled read that refuses the chosen option ends that choice, so a later read can never re-select it silently.
+  // The refusal is recorded at once; it ends the choice when no request is outstanding, even if a later read admits it.
+  const refusedChoice = checked && selectedId !== null && options.some(option => option.id === selectedId && decide(option).kind !== 'ready');
+  const [refusedId, setRefusedId] = useState<string | null>(null);
+  useLayoutEffect(() => { if (refusedChoice) setRefusedId(selectedId); }, [refusedChoice, selectedId]);
+  useLayoutEffect(() => {
+    if (refusedId === null || pending) return;
+    setRefusedId(null);
+    if (refusedId !== selectedId) return;
+    // The cleared settings unmount the control that may hold focus; a settlement the request already recorded wins.
+    holdFocusThroughTransition(document.activeElement);
+    if (!settledFrom.current) settle('heading');
+    setSelectedId(null); setLimits(null); setInputRevisionId(''); setChooseAgain(false);
+  }, [refusedId, pending, selectedId]);
+  // The server's ACTIVE_RUN guard when its checks were read; the job's reported status only describes it otherwise.
+  const checks = startControls?.state === 'ready' && startControls.controls.options.length > 0 ? startControls.controls : null;
+  const jobBusy = checks ? checks.options.some(option => option.reasons.includes('ACTIVE_RUN'))
+    : job.status === 'queued' || job.status === 'running';
+  const selectedDecision = selected ? decide(selected) : null;
+  // A settled read decides the inputs; while the same version is read again, the previous ones stay listed.
+  const settledInputs = selectedDecision?.kind === 'ready';
+  const currentListing = selectedDecision?.kind === 'ready' ? selectedDecision.option
+    : selectedDecision?.kind === 'rereading' && selectedDecision.previous.kind === 'ready' ? selectedDecision.previous.option : null;
+  // A refused choice keeps its last listing mounted until the refusal clears it, so focus can leave the selector first.
+  const lastListing = useRef<typeof currentListing>(null);
+  if (currentListing) lastListing.current = currentListing;
+  const refusalComing = refusedChoice || (refusedId !== null && refusedId === selectedId);
+  const listingOption = currentListing ?? (refusalComing ? lastListing.current : null);
+  const admittedInputs = listingOption?.inputRevisionIds ?? [];
   const { revisions, failed: revisionsFailed, retry: retryRevisions } = useRevisions(basePath, job, selected?.launch.input === 'recorded-required'
     || selected?.launch.input === 'accepted-optional', onDeleted);
   useEffect(() => () => { active.current?.abort(); active.current = null; }, []);
@@ -182,9 +226,21 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
     const from = departingFocus();
     settledFrom.current = from && section.current?.contains(from) ? { from, fallback } : null;
   };
+  // A failed or stale reread removes the previous revision list, but does not end the choice.
+  // Capture focus before committing that removal; the settings' input heading survives it.
+  const focused = section.current?.ownerDocument.activeElement;
+  if (selected && listingOption === null && (startControls?.state === 'failed' || startControls?.state === 'stale')
+    && focused?.id === 'launch-input' && section.current?.contains(focused) && !settledFrom.current) {
+    settledFrom.current = { from: focused, fallback: 'input' };
+  }
   useLayoutEffect(() => {
-    const settled = settledFrom.current; settledFrom.current = null;
+    const settled = settledFrom.current;
     if (!settled) return;
+    // A refusal is about to clear the settings: restoring focus into them now would only lose it when they go.
+    if (selectedId !== null && (refusedChoice || refusedId === selectedId)) return;
+    settledFrom.current = null;
+    // The control stayed mounted and focused: nothing to recover, and the settlement must not pull focus back later.
+    if (document.activeElement === settled.from && settled.from.isConnected && !settled.from.matches(':disabled')) return;
     const fallback = { heading: heading.current, input: inputHeading.current, notice: noticeLine.current }[settled.fallback];
     restoreSettledFocus(settled.from, fallback);
     if (!document.activeElement || document.activeElement === document.body) fallback?.focus();
@@ -197,18 +253,33 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
     formVersion.current = job.version;
     if (active.current) return;
     settle('heading');
-    setSelectedId(null); setLimits(null); setInputRevisionId(''); setNotice(null); setIntent(null); setStartedPath(null);
+    setSelectedId(null); setLimits(null); setInputRevisionId(''); setChooseAgain(false); setNotice(null); setIntent(null); setStartedPath(null);
   }, [job.version]);
 
   function choose(option: LaunchOption) {
     if (pending) return;
-    setSelectedId(option.id); setLimits({ ...option.limits }); setInputRevisionId(''); setNotice(null);
+    setSelectedId(option.id); setLimits({ ...option.limits }); setInputRevisionId(''); setChooseAgain(false); setNotice(null);
   }
   const values = selected && limits ? limits : null;
   const problems = selected && values ? Object.fromEntries(limitKeys.map(key =>
     [key, limitProblem(key, values[key], selected.limits[key], values)])) as Record<LimitKey, string | null> : null;
+  // Revisions this form can offer now: recorded by this job, of the option's kind, and admitted by a settled read.
+  // Without one nothing is listed or judged, so an unread state never reads as "no revision" or "withdrawn".
+  const listed = selected && revisions && listingOption ? revisions.filter(revision =>
+    (selected.launch.input === 'recorded-required' || revision.id === job.acceptedRevisionId) && admittedInputs.includes(revision.id)) : null;
+  // A settled withdrawal is recorded at once, even while a start is outstanding (that command keeps its own body), and
+  // from the settled option's admitted inputs alone, so a history still loading after a version change cannot hide it.
+  const withdrawnNow = settledInputs && inputRevisionId !== '' && !admittedInputs.includes(inputRevisionId);
+  useLayoutEffect(() => {
+    if (!withdrawnNow) return;
+    setInputRevisionId(''); setChooseAgain(true);
+  }, [withdrawnNow]);
+  // The uploaded binary needs no revision list: a settled admitting read is enough, even if history failed to load.
+  const inputValid = !chooseAgain && settledInputs
+    && (inputRevisionId === '' || (listed?.some(revision => revision.id === inputRevisionId) ?? false));
   const inputMissing = selected?.launch.input === 'recorded-required' && inputRevisionId === '';
-  const body: WorkflowStart | null = selected && values && problems && limitKeys.every(key => problems[key] === null) && !inputMissing ? {
+  const body: WorkflowStart | null = selected && selectedDecision?.kind === 'ready' && values && problems && limitKeys.every(key => problems[key] === null)
+    && (selected.launch.input === 'none' || (!inputMissing && inputValid)) ? {
     workflow: selected.workflows[0]!, inputRevisionId: inputRevisionId === '' ? null : inputRevisionId,
     harnessCapabilityId: selected.launch.harnessCapabilityId,
     // The exact option the user chose; the server refuses rather than substitute another one.
@@ -220,7 +291,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
 
   async function submit(event: Event) {
     event.preventDefault();
-    if (!body || !settings || pending || active.current || jobBusy) return;
+    if (!body || !settings || pending || active.current || jobBusy || !checked) return;
     const csrfToken = session.csrf();
     if (!csrfToken) { setNotice({ text: copy.sessionLost, refresh: false, alert: true }); return; }
     const command = intent?.settings === settings ? intent
@@ -266,16 +337,21 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
         <legend>{copy.workflowOption}</legend>
         {options.map(option => {
           const id = `launch-${option.id}`;
-          const ready = launchStartable(option);
+          const reported = launchStartable(option);
+          const decision = decide(option);
+          const ready = decision.kind === 'ready';
           return <div class="launch-option" key={option.id}>
             <input type="radio" name="workflow-option" id={id} value={option.id} disabled={!ready}
               checked={selected?.id === option.id} aria-describedby={`${id}-facts`} onChange={() => { choose(option); }} />
             <label for={id}>{textMessage(copy.optionLabel, { workflow: workflowLabels[option.workflows[0]!], mode: modeLabels[option.launch.mode] })}</label>
             <div id={`${id}-facts`} class="launch-facts">
               <p>{message(copy.optionState, { state: <code>{option.state}</code> })}</p>
-              {ready && option.state !== 'supported' && <p>{copy.checkedAtStart}</p>}
-              {!ready && <p>{option.message ? textMessage(copy.optionUnavailable, { reason: option.message }) : copy.optionUnavailableWithoutReason}
-                {option.reasonCode && <> <code>{option.reasonCode}</code></>}</p>}
+              {/* With server facts, they explain the option once; the session report explains it only without them. */}
+              {decision.kind === 'unchecked' ? <>
+                {reported && option.state !== 'supported' && <p>{copy.checkedAtStart}</p>}
+                {!reported && <p>{option.message ? textMessage(copy.optionUnavailable, { reason: option.message }) : copy.optionUnavailableWithoutReason}
+                  {option.reasonCode && <> <code>{option.reasonCode}</code></>}</p>}
+              </> : <StartCheck decision={decision} brief={jobBusy ? ['ACTIVE_RUN'] : []} />}
               <OptionFacts option={option} />
             </div>
           </div>;
@@ -292,16 +368,20 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
             {/* Retrying removes this button; focus lands on the section heading rather than the document. */}
             <button type="button" onClick={() => { settle('input'); retryRevisions(); }}>{copy.retryRevisions}</button>
           </>}
-          {revisions !== null && selected.launch.input === 'recorded-required' && revisions.length === 0 && <p>{copy.noRecordedRevisions}</p>}
-          {revisions !== null && (revisions.length > 0 || selected.launch.input === 'accepted-optional') && <>
+          {revisions !== null && listed === null && <p>{startEligibilityCopy.inputAwaitingChecks}</p>}
+          {listed !== null && selected.launch.input === 'recorded-required' && listed.length === 0 && <p>{copy.noRecordedRevisions}</p>}
+          {listed !== null && (listed.length > 0 || selected.launch.input === 'accepted-optional') && <>
             <label for="launch-input">{copy.inputRevision}</label>
-            <select id="launch-input" value={inputRevisionId} required={selected.launch.input === 'recorded-required'}
-              aria-describedby={selected.launch.input === 'recorded-required' ? 'launch-input-help' : undefined}
-              onChange={event => { setInputRevisionId(event.currentTarget.value); }}>
+            <select id="launch-input" value={chooseAgain ? CHOOSE_AGAIN : inputRevisionId} required={selected.launch.input === 'recorded-required'}
+              aria-describedby={[selected.launch.input === 'recorded-required' ? 'launch-input-help' : '', chooseAgain ? 'launch-input-withdrawn' : '']
+                .filter(Boolean).join(' ') || undefined}
+              aria-invalid={chooseAgain ? 'true' : undefined}
+              onChange={event => { setInputRevisionId(event.currentTarget.value); setChooseAgain(false); }}>
+              {chooseAgain && <option value={CHOOSE_AGAIN} disabled>{copy.chooseAgain}</option>}
               {selected.launch.input === 'recorded-required' ? <option value="">{copy.chooseRevision}</option> : <option value="">{copy.inputUploaded}</option>}
-              {revisions.filter(revision => selected.launch.input === 'recorded-required' || revision.id === job.acceptedRevisionId)
-                .map(revision => <option key={revision.id} value={revision.id}>{revision.label}</option>)}
+              {listed.map(revision => <option key={revision.id} value={revision.id}>{revision.label}</option>)}
             </select>
+            {chooseAgain && <p id="launch-input-withdrawn" class="field-error">{listed.length > 0 ? copy.revisionWithdrawn : copy.revisionWithdrawnNone}</p>}
           </>}
         </>}
         <h4>{copy.limits}</h4>
@@ -330,7 +410,8 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
             output: body.limits.maxOutputBytes, tools: body.limits.maxToolCalls })}</dd>
         </dl>
       </section>}
-      <button type="submit" disabled={!body || pending || jobBusy}>
+      {!checked && <p>{startEligibilityCopy.formUnchecked}</p>}
+      <button type="submit" disabled={!body || pending || jobBusy || !checked}>
         {textMessage(copy.start, { workflow: selected ? workflowLabels[selected.workflows[0]!] : copy.workflowOption })}</button>
     </form>
     <div>

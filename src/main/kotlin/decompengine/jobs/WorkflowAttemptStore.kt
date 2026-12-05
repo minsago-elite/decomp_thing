@@ -241,7 +241,10 @@ class WorkflowAttemptStore private constructor(
     private val root: Path, private val ownerChannel: FileChannel, private val ownerLock: FileLock,
     private val clock: Clock, private val faultInjector: WorkflowStoreFaultInjector, private val ownerToken: Any,
     private val newId: (String) -> String,
+    /** Retained attempts per job; production keeps the persisted ceiling. A lower value exists only for bounded tests. */
+    private val attemptLimit: Int = MAX_ATTEMPTS,
 ) : AutoCloseable {
+    init { require(attemptLimit in 1..MAX_ATTEMPTS) }
     private val lifetime = ReentrantReadWriteLock(true)
     private val stripes = Array(64) { ReentrantLock() }
     // Guarded by the matching stripe (or the exclusive lifetime lock during startup).
@@ -386,6 +389,15 @@ class WorkflowAttemptStore private constructor(
         createLocked(directory, current, expectedJobVersion, request)
     }
 
+    /**
+     * Read-only job-local admission facts, judged by the same predicates [createIdempotent] applies: whether
+     * startup recovery must run first and whether the retained attempt limit is reached.
+     */
+    internal fun admissionFacts(jobId: String): WorkflowAdmissionFacts = withJob(jobId, readOnly = true) { directory ->
+        val current = available(jobId, directory).snapshot
+        WorkflowAdmissionFacts(recoveryRequired(current, directory), attemptLimitReached(current))
+    }
+
     /** Read-only replay lookup for a future authenticated service admission, before queue/CAS checks. */
     internal fun replayStart(jobId: String, request: NewWorkflowAttempt, requestKey: String,
         expectedRequestVersion: String): WorkflowStartResult? = withJob(jobId, readOnly = true) { directory ->
@@ -434,7 +446,7 @@ class WorkflowAttemptStore private constructor(
         checkVersion(current.version, expectedJobVersion)
         requireRecovered(current, directory)
         if (current.attempts.any { !it.state.terminal }) fail("ACTIVE_RUN", "This job already has an active workflow attempt.")
-        if (current.attempts.size >= MAX_ATTEMPTS) fail("STORE_LIMIT", "This job reached its retained workflow attempt limit.")
+        if (attemptLimitReached(current)) fail("STORE_LIMIT", "This job reached its retained workflow attempt limit.")
         request.previousRunId?.let { previous ->
             if (current.attempts.none { it.runId == previous && it.state.terminal }) fail("INVALID_PREVIOUS_RUN", "The previous attempt must be a terminal attempt of this job.")
         }
@@ -661,10 +673,14 @@ class WorkflowAttemptStore private constructor(
         is WorkflowJobInspection.Unavailable -> fail(value.diagnostic.code, value.diagnostic.message)
     }
 
+    private fun recoveryRequired(snapshot: WorkflowJobSnapshot, directory: Path): Boolean =
+        (snapshot.legacy.status in setOf("queued", "analyzing") && !snapshot.legacy.recoveredInterrupted) ||
+            Files.exists(directory.resolve(PENDING_FILE), NOFOLLOW_LINKS)
+
+    private fun attemptLimitReached(snapshot: WorkflowJobSnapshot): Boolean = snapshot.attempts.size >= attemptLimit
+
     private fun requireRecovered(snapshot: WorkflowJobSnapshot, directory: Path) {
-        if ((snapshot.legacy.status in setOf("queued", "analyzing") && !snapshot.legacy.recoveredInterrupted) || Files.exists(directory.resolve(PENDING_FILE), NOFOLLOW_LINKS)) {
-            fail("RECOVERY_REQUIRED", "Startup recovery is required before admitting workflow changes.")
-        }
+        if (recoveryRequired(snapshot, directory)) fail("RECOVERY_REQUIRED", "Startup recovery is required before admitting workflow changes.")
     }
 
     private fun persist(directory: Path, snapshot: WorkflowJobSnapshot) = persistPrepared(directory, encodeSnapshot(snapshot))
@@ -811,6 +827,7 @@ class WorkflowAttemptStore private constructor(
         internal fun open(
             root: Path, clock: Clock, faultInjector: WorkflowStoreFaultInjector,
             newId: (String) -> String = ::newId,
+            attemptLimit: Int = MAX_ATTEMPTS,
         ): WorkflowAttemptStore {
             val normalized = root.toAbsolutePath().normalize()
             Files.createDirectories(normalized)
@@ -823,7 +840,7 @@ class WorkflowAttemptStore private constructor(
                 channel = FileChannel.open(canonical.resolve(".workflow-owner.lock"), CREATE, WRITE, NOFOLLOW_LINKS)
                 val lock = try { channel.tryLock() } catch (_: OverlappingFileLockException) { null }
                 if (lock == null) fail("OWNERSHIP_CONFLICT", "Another server owns this job storage; stop it before opening workflow storage.")
-                return WorkflowAttemptStore(canonical, channel, lock, clock, faultInjector, token, newId)
+                return WorkflowAttemptStore(canonical, channel, lock, clock, faultInjector, token, newId, attemptLimit)
             } catch (failure: Throwable) {
                 try { channel?.close() } finally { JVM_OWNERS.remove(canonical, token) }
                 throw failure
@@ -1117,3 +1134,6 @@ private fun JsonObject.optionalString(key: String): String? = optional(key)?.str
 private fun JsonObject.uint(key: String): ULong = string(key).let { value -> require(value.matches(Regex("0|[1-9][0-9]{0,19}"))); value.toULong() }
 private fun JsonObject.optionalUInt(key: String): ULong? = if (optional(key) == null) null else uint(key)
 private fun JsonObject.keysExactly(vararg names: String) { require(keys == names.toSet()) { "missing or unknown persisted fields" } }
+
+/** Job-local start guards a read can report before a command meets them; never a reservation. */
+internal data class WorkflowAdmissionFacts(val recoveryRequired: Boolean, val attemptLimitReached: Boolean)

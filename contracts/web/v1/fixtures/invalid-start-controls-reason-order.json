@@ -1,0 +1,25 @@
+{
+  "apiVersion": 1,
+  "kind": "workflowStartControls",
+  "requestId": "request_start_controls_6",
+  "data": {
+    "jobId": "1234567890abcdef1234567890abcdef",
+    "jobVersion": "job_version_1",
+    "readinessObserved": true,
+    "options": [
+      {
+        "capabilityId": "workflow-reconstruct-agent",
+        "workflow": "reconstruct",
+        "harnessCapabilityId": "agent-acp",
+        "available": false,
+        "reasons": [
+          "ACTIVE_RUN",
+          "UPLOAD_CAPACITY"
+        ],
+        "prerequisite": null,
+        "checkedAtStart": false,
+        "inputRevisionIds": []
+      }
+    ]
+  }
+}

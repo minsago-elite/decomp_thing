@@ -38,12 +38,17 @@ internal data class WebWorkflowPrerequisites(
     /** The secure repair runtime's contained candidate validator; part of no harness readiness. */
     val repairValidator: WebPrerequisite = WebPrerequisite.AVAILABLE,
 ) {
-    /** Static qualification gates precede runtime checks: probing cannot establish process ownership. */
+    /**
+     * Static build qualification gates precede runtime checks: probing or configuration cannot establish process
+     * ownership, contained compilation or a qualified repair validator, so they are named first. Admission, the
+     * capability report and the start-controls read all judge prerequisites through this one ordering.
+     */
     fun unmet(requirements: Set<WebWorkflowRequirement>): WebPrerequisite? = listOf(
         WebWorkflowRequirement.EXPLORATION_HELPER_OWNERSHIP to EXPLORATION_HELPERS_UNQUALIFIED,
-        WebWorkflowRequirement.AGENT_HARNESS to agent, WebWorkflowRequirement.SANDBOX to sandbox,
-        WebWorkflowRequirement.GHIDRA to ghidra, WebWorkflowRequirement.REPAIR_VALIDATOR to repairValidator,
         WebWorkflowRequirement.MODULE_COMPILATION_CONTAINMENT to MODULE_COMPILATION_UNQUALIFIED,
+        WebWorkflowRequirement.REPAIR_VALIDATOR to repairValidator,
+        WebWorkflowRequirement.AGENT_HARNESS to agent, WebWorkflowRequirement.SANDBOX to sandbox,
+        WebWorkflowRequirement.GHIDRA to ghidra,
     ).firstOrNull { (requirement, fact) -> requirement in requirements && !fact.available }?.second
 
     companion object {
@@ -57,6 +62,23 @@ internal data class WebWorkflowPrerequisites(
         val UNCHECKED = WebWorkflowPrerequisites(WebPrerequisite.AVAILABLE, WebPrerequisite.AVAILABLE, WebPrerequisite.AVAILABLE)
     }
 }
+
+/** The repair validator is a static build qualification, not a runtime observation. */
+internal fun repairValidatorPrerequisite(qualified: Boolean): WebPrerequisite = if (qualified) WebPrerequisite.AVAILABLE
+    else WebPrerequisite(false, "REPAIR_VALIDATOR_UNQUALIFIED",
+        "The contained repair validator is not yet qualified for production use, so repair cannot run on this server.")
+
+/**
+ * The build qualification gates alone, with every runtime prerequisite treated as present. Without a current readiness
+ * observation, only these gates can be judged; the start refreshes readiness and judges the runtime ones itself.
+ */
+internal fun webBuildGatePrerequisites(
+    repairValidatorQualified: () -> Boolean = decompengine.project.LinuxGeneratedCRepairValidationBoundary::productionQualified,
+): WebWorkflowPrerequisites = WebWorkflowPrerequisites(WebPrerequisite.AVAILABLE, WebPrerequisite.AVAILABLE, WebPrerequisite.AVAILABLE,
+    repairValidatorPrerequisite(repairValidatorQualified()))
+
+/** Requirements only a readiness observation can establish. */
+internal val WEB_RUNTIME_REQUIREMENTS = setOf(WebWorkflowRequirement.AGENT_HARNESS, WebWorkflowRequirement.SANDBOX, WebWorkflowRequirement.GHIDRA)
 
 /** Public harness availability; [state] uses the contract's capability state vocabulary. */
 internal data class WebHarnessReadiness(
@@ -150,6 +172,18 @@ internal class WebHarnessReadinessProjector(
         cached = result
         cachedAt = now
         return withObservation(result, nanoTime())
+    }
+
+    /**
+     * The cached passive observation while it is within the same TTL as [current], folded with a current operator
+     * inspection, without refreshing it. Reads that must never start a probe use this; null means nothing has been
+     * observed, or the observation expired, so prerequisites are unknown rather than reported from stale facts.
+     */
+    @Synchronized
+    fun cachedObservation(): WebHarnessReadiness? {
+        val now = nanoTime()
+        val observation = cached ?: return null
+        return if (now - cachedAt < ttlNanos) withObservation(observation, now) else null
     }
 
     /** Only an explicit operator inspection may run the existing execution-capable helper check. */
@@ -277,9 +311,7 @@ internal class WebHarnessReadinessProjector(
             val helpersPresent = Files.isExecutable(bubblewrap) && Files.isExecutable(timeoutHelper)
             val ghidra = if (ghidraPresent()) WebPrerequisite.AVAILABLE
                 else WebPrerequisite(false, "GHIDRA_MISSING", "The bundled Ghidra distribution is not present; reinstall the complete application.")
-            val repairValidator = if (repairValidatorQualified()) WebPrerequisite.AVAILABLE
-                else WebPrerequisite(false, "REPAIR_VALIDATOR_UNQUALIFIED",
-                    "The contained repair validator is not yet qualified for production use, so repair cannot run on this server.")
+            val repairValidator = repairValidatorPrerequisite(repairValidatorQualified())
             fun facts(agent: WebPrerequisite, helperStatus: Boolean?): WebWorkflowPrerequisites = WebWorkflowPrerequisites(agent, when {
                 !helpersPresent || helperStatus == false -> WebPrerequisite(false, "SANDBOX_HELPER_MISSING",
                     "The sandbox helpers required to run analyzed binaries are not available.")

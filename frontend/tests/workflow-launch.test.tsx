@@ -4,7 +4,9 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type * as ClientModule from '../src/api/client';
 import { ApiClientError } from '../src/api/client';
-import type { Bootstrap, Capability, Job, Run, WorkflowStart } from '../src/api/generated';
+import type { Bootstrap, Capability, Job, Run, WorkflowStart, WorkflowStartReason } from '../src/api/generated';
+import { launchStartable } from '../src/jobs/capabilityFacts';
+import type { StartControlsView } from '../src/jobs/startControls';
 import { WorkflowLaunch } from '../src/jobs/WorkflowLaunch';
 import type { RuntimeSnapshot } from '../src/session/session';
 
@@ -37,10 +39,30 @@ function recorded(overrides: Partial<Run> = {}) {
   return (...[, , , body]: Parameters<Post>) => Promise.resolve(run({ workflow: body.workflow, inputRevisionId: body.inputRevisionId,
     harnessCapabilityId: body.harnessCapabilityId, launchSelection: body.launchSelection ?? null, limits: body.limits, ...overrides }));
 }
+/** Every revision these cases record; the server admits them as inputs for a recorded-input option. */
+const RECORDED = ['source_accepted', 'source_candidate', 'source_oldest', 'source_partial', 'source_older', 'source_done'];
+/**
+ * Server start checks agreeing with the given session report (#503): a ready option is admitted, any other is refused
+ * by its reported prerequisite, and a queued or running job is busy. Focused #503 cases live in job-start-controls.
+ */
+function checksFor(capabilities: Capability[], selected: Job): StartControlsView {
+  const busy = selected.status === 'queued' || selected.status === 'running';
+  const options = capabilities.filter(capability => capability.launch && capability.workflows.length === 1).map(capability => {
+    const launch = capability.launch!;
+    const prerequisite = launchStartable(capability) ? null
+      : { reasonCode: capability.reasonCode ?? 'NOT_READY', unknown: capability.state === 'unknown', message: capability.message || 'Not ready.' };
+    const reasons: WorkflowStartReason[] = [...(prerequisite ? ['WORKFLOW_PREREQUISITE_UNAVAILABLE' as const] : []), ...(busy ? ['ACTIVE_RUN' as const] : [])];
+    const inputs = launch.input === 'recorded-required' ? RECORDED : launch.input === 'accepted-optional' && selected.acceptedRevisionId ? [selected.acceptedRevisionId] : [];
+    return { capabilityId: capability.id, workflow: capability.workflows[0]!, harnessCapabilityId: launch.harnessCapabilityId,
+      available: reasons.length === 0, reasons, prerequisite, checkedAtStart: prerequisite === null && capability.state !== 'supported', inputRevisionIds: inputs };
+  });
+  return { state: 'ready', controls: { jobId: selected.jobId, jobVersion: selected.version, readinessObserved: true, options }, refreshing: false, retry: vi.fn() };
+}
 function mount(options: { capabilities?: Capability[]; selected?: Job; onDeleted?: (failure: unknown) => void } = {}) {
   const onStarted = vi.fn<(path: string) => void>(); const onRefresh = vi.fn();
   const element = (selected: Job) => <WorkflowLaunch key={selected.jobId} job={selected} runtime={runtime(options.capabilities)} basePath="/nested/"
-    session={session} onRefresh={onRefresh} onStarted={onStarted} {...(options.onDeleted ? { onDeleted: options.onDeleted } : {})} />;
+    session={session} onRefresh={onRefresh} onStarted={onStarted} {...(options.onDeleted ? { onDeleted: options.onDeleted } : {})}
+    startControls={checksFor(options.capabilities ?? launchBootstrap.capabilities, selected)} />;
   const view = render(element(options.selected ?? job));
   return { view, onStarted, onRefresh, observe: (next: Job) => { view.rerender(element(next)); } };
 }
@@ -59,7 +81,7 @@ it('describes every server option and allows an explicit choice only among suppo
   expect(start()).toHaveProperty('disabled', true);
   const agent = screen.getByLabelText('Reconstruction: configured agent');
   const facts = document.getElementById(agent.getAttribute('aria-describedby')!)!;
-  expect(facts.textContent).toContain('HARNESS_NOT_CONFIGURED');
+  expect(facts.textContent).toContain('MODULE_COMPILATION_UNQUALIFIED');
   expect(facts.textContent).toContain('Contacts the configured agent (agent contract 1)');
   expect(facts.textContent).toContain('a configured agent harness');
   const explore = document.getElementById(screen.getByLabelText('Exploration: local tools').getAttribute('aria-describedby')!)!;
@@ -228,7 +250,7 @@ it('blocks a busy job and explains that only one attempt may be active', () => {
   mount({ selected: { ...job, status: 'running', latestRunId: 'run_active' } });
   fireEvent.click(screen.getByLabelText('Exploration: local tools'));
   expect(screen.getByRole('note').textContent).toContain('already has an active attempt');
-  expect(screen.getByRole('link', { name: 'Open the active attempt' }).getAttribute('href')).toBe('/nested/jobs/' + job.jobId + '/runs/run_active');
+  expect(screen.getByRole('link', { name: "Open this job's latest attempt" }).getAttribute('href')).toBe('/nested/jobs/' + job.jobId + '/runs/run_active');
   expect(start()).toHaveProperty('disabled', true);
 });
 
