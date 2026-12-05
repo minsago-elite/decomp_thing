@@ -76,6 +76,15 @@ class FullTreeCallBaselineSqliteTest {
             assertEquals(PosixFilePermissions.fromString("r-x------"), Files.getPosixFilePermissions(serial.root))
             assertEquals(PosixFilePermissions.fromString("r--------"), Files.getPosixFilePermissions(serial.root.resolve("report.json")))
             assertContentEquals(bytes, Files.readAllBytes(repeated.root.resolve("report.json")))
+            FullTreeCallBaselineSqlite.requireNoRegression(
+                current = repeated.root.resolve("report.json"),
+                currentArtifactSha256 = repeated.artifactSha256,
+                currentTruthIndexArtifactSha256 = repeated.truthIndexArtifactSha256,
+                accepted = serial.root.resolve("report.json"),
+                acceptedArtifactSha256 = serial.artifactSha256,
+                acceptedTruthIndexArtifactSha256 = serial.truthIndexArtifactSha256,
+                scratchParent = fixture.functions.scratch,
+            )
             assertClean(fixture)
         }
 

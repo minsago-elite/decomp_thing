@@ -380,6 +380,12 @@ tasks.register<JavaExec>("generatedCRepairQualification") {
 }
 
 registerOracleJavaExecTask(
+    taskName = "verifyFullTreeBaselineRegression",
+    taskDescription = "Rejects unexplained full-tree function, data and call baseline regression",
+    entryPoint = "decompengine.oracle.fulltree.FullTreeBaselineRegressionCli",
+)
+
+registerOracleJavaExecTask(
     taskName = "verifyFullTreeScope",
     taskDescription = "Verifies the authenticated LLVM full-tree scope with Kotlin/JVM authority",
     entryPoint = "decompengine.oracle.fulltree.FullTreeScopeVerifierCli",

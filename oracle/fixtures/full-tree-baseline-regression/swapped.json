@@ -1,0 +1,40 @@
+{
+  "call": {
+    "accepted": {
+      "artifactSha256": "c03ee2bf7a5d43a7df983767d400cdf9c783be578b25a6a12d1a3a415fb0c7c4",
+      "path": "call-accepted.json",
+      "truthIndexSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "allowances": {},
+    "current": {
+      "artifactSha256": "b8898002b0f820cf90d317211a3ce22335514895779ccb6d6808352782a4120b",
+      "path": "call-swapped.json",
+      "truthIndexSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  },
+  "data": {
+    "accepted": {
+      "artifactSha256": "3ea992adf57a53677b76661ce5e0f8a81c70b1cdfb744a6276ae37f4543c9bfb",
+      "path": "../../../src/test/resources/oracle/full-tree-data-baseline-v1-frozen.json"
+    },
+    "allowances": {},
+    "current": {
+      "artifactSha256": "3ea992adf57a53677b76661ce5e0f8a81c70b1cdfb744a6276ae37f4543c9bfb",
+      "path": "../../../src/test/resources/oracle/full-tree-data-baseline-v1-frozen.json"
+    }
+  },
+  "function": {
+    "accepted": {
+      "artifactSha256": "3771bc71bda4e054d766c0ee6ecdc3599b85fa22326e8ee537da20079e807c06",
+      "path": "function-accepted.json",
+      "truthIndexSha256": "184b25045d17802b46ce3c91daf834a13023aaf7931127dbe946ba388ece9316"
+    },
+    "allowances": {},
+    "current": {
+      "artifactSha256": "3771bc71bda4e054d766c0ee6ecdc3599b85fa22326e8ee537da20079e807c06",
+      "path": "function-accepted.json",
+      "truthIndexSha256": "184b25045d17802b46ce3c91daf834a13023aaf7931127dbe946ba388ece9316"
+    }
+  },
+  "schemaVersion": 1
+}

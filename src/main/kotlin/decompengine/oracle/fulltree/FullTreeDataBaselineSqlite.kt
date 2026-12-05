@@ -207,6 +207,7 @@ object FullTreeDataBaselineSqlite {
         acceptedArtifactSha256: String,
         scratchRoot: Path,
         limits: FullTreeDataBaselineLimits = FullTreeDataBaselineLimits(),
+        allowances: Map<String, BaselineMismatchAllowance> = emptyMap(),
     ) {
         requireDigest(currentArtifactSha256, "current data baseline")
         requireDigest(acceptedArtifactSha256, "accepted data baseline")
@@ -219,8 +220,8 @@ object FullTreeDataBaselineSqlite {
                 try {
                     createComparisonSchema(connection)
                     val insert = connection.prepareStatement(
-                        "INSERT INTO current_metrics(shard_id, dimension, denominator, exact, fabricated) " +
-                            "VALUES (?, ?, ?, ?, ?)",
+                        "INSERT INTO current_metrics(shard_id, dimension, denominator, exact, fabricated, excluded) " +
+                            "VALUES (?, ?, ?, ?, ?, ?)",
                     )
                     insert.use { currentInsert ->
                         val validation = StreamValidation(connection, "current")
@@ -239,13 +240,14 @@ object FullTreeDataBaselineSqlite {
                                     currentInsert.setLong(3, metric.requiredLong("denominator"))
                                     currentInsert.setLong(4, metric.requiredLong("exact"))
                                     currentInsert.setLong(5, metric.requiredLong("fabricated"))
+                                    currentInsert.setLong(6, metric.requiredLong("excluded"))
                                     insertExactlyOnce(currentInsert, "current baseline shard metric")
                                 }
                             }
                         }
                     }
                     val lookup = connection.prepareStatement(
-                        "SELECT denominator, exact, fabricated FROM current_metrics " +
+                        "SELECT denominator, exact, fabricated, excluded FROM current_metrics " +
                             "WHERE shard_id = ? AND dimension = ?",
                     )
                     val mark = connection.prepareStatement(
@@ -274,6 +276,7 @@ object FullTreeDataBaselineSqlite {
                                         val denominator = rows.getLong(1)
                                         val exact = rows.getLong(2)
                                         val fabricated = rows.getLong(3)
+                                        val excluded = rows.getLong(4)
                                         if (rows.next()) {
                                             throw FullTreeDataBaselineException(
                                                 "data baseline metric identity is duplicated",
@@ -283,6 +286,9 @@ object FullTreeDataBaselineSqlite {
                                             throw FullTreeDataBaselineException(
                                                 "$dimension denominator drifted for ${shard.requiredString("id")}",
                                             )
+                                        }
+                                        if (excluded != prior.requiredLong("excluded")) {
+                                            throw FullTreeDataBaselineException("$dimension excluded population drifted for ${shard.requiredString("id")}")
                                         }
                                         if (exact < prior.requiredLong("exact") ||
                                             fabricated > prior.requiredLong("fabricated")
@@ -308,6 +314,21 @@ object FullTreeDataBaselineSqlite {
                         statement.executeQuery("SELECT COUNT(*) FROM current_metrics WHERE seen = 0").use { rows ->
                             if (!rows.next() || rows.getLong(1) != 0L || rows.next()) {
                                 throw FullTreeDataBaselineException("data baseline shard population drifted")
+                            }
+                        }
+                    }
+                    connection.createStatement().use { statement ->
+                        statement.executeQuery(
+                            "SELECT c.id, a.id FROM current_validation_mismatches c " +
+                                "LEFT JOIN accepted_validation_mismatches a ON a.id=c.id " +
+                                "WHERE a.id IS NULL OR a.shard_id<>c.shard_id OR a.dimension<>c.dimension OR a.kind<>c.kind",
+                        ).use { rows ->
+                            while (rows.next()) {
+                                budget.checkpoint("while comparing data baseline mismatch identities")
+                                val id = rows.getString(1)
+                                if (rows.getString(2) != null || allowances[id]?.mismatchId != id) {
+                                    throw FullTreeDataBaselineException("data baseline introduced or changed mismatch identity $id")
+                                }
                             }
                         }
                     }
@@ -1196,6 +1217,7 @@ object FullTreeDataBaselineSqlite {
                     "denominator INTEGER NOT NULL CHECK(denominator >= 0), " +
                     "exact INTEGER NOT NULL CHECK(exact >= 0), " +
                     "fabricated INTEGER NOT NULL CHECK(fabricated >= 0), " +
+                    "excluded INTEGER NOT NULL CHECK(excluded >= 0), " +
                     "seen INTEGER NOT NULL DEFAULT 0 CHECK(seen IN (0,1)), " +
                     "PRIMARY KEY(shard_id, dimension)) WITHOUT ROWID",
             )
