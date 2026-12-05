@@ -1264,7 +1264,7 @@ internal class GccBundledPreparedOperation internal constructor(
                 }
                 requireCapturedOutputs()
                 val profile = GccDriverStructuralInputsV1.load(cli.options.profile.parent, "driver")
-                val authenticated = GccDriverStructuralAuthenticatedFullExportV1.captureNative(profile, operation)
+                val authenticated = GccDriverStructuralAuthenticatedFullExportV1.captureNative(profile, frozenClaims)
                 val hostBoundary = GccDriverStructuralBoundaryEvidenceV1.capture(profile, authenticated)
                 boundaryEvidence = hostBoundary
                 requireCapturedOutputs()

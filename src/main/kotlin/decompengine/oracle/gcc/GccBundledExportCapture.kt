@@ -406,12 +406,16 @@ internal class GccBoundExportFiles private constructor(
                     require(channel.read(ByteBuffer.allocate(1)) == -1) { "GCC export file grew: $name" }
                 }
             }
-            val retained = BoundExportFile(directory, name, selected.identity, metadata)
+            val retained = BoundExportFile(directory, name, GccBoundExportFilePin(selected.identity, metadata))
             retained.verify()
             checkpoint()
             files += retained
         }
     }
+
+    /** Transfer detached pins from the very descriptors used to read the retained bytes. */
+    fun retainedPins(directory: LinuxDescriptor): Map<String, GccBoundExportFilePin> =
+        java.util.Collections.unmodifiableMap(files.mapNotNull { it.pinFor(directory) }.toMap())
 
     fun verify() {
         files.forEach { checkpoint(); it.verify() }
@@ -436,9 +440,22 @@ internal class GccBoundExportFiles private constructor(
 private class BoundExportFile(
     private val directory: LinuxDescriptor,
     private val name: String,
-    private val identity: LinuxFileIdentity,
-    private val metadata: Map<String, Any>,
+    private val pin: GccBoundExportFilePin,
 ) {
+    fun pinFor(candidate: LinuxDescriptor): Pair<String, GccBoundExportFilePin>? =
+        if (directory === candidate) name to pin else null
+
+    fun bindingJson() = pin.bindingJson()
+    fun verify() = pin.verify(directory, name)
+}
+
+/** Detached file commitment; it never retains or reopens an expired parent descriptor. */
+internal class GccBoundExportFilePin(
+    private val identity: LinuxFileIdentity,
+    metadata: Map<String, Any>,
+) {
+    private val metadata: Map<String, Any> = java.util.Collections.unmodifiableMap(HashMap(metadata))
+
     fun bindingJson() = JsonObject(mapOf(
         "device" to JsonPrimitive(identity.key.device), "inode" to JsonPrimitive(identity.key.inode),
         "mountId" to JsonPrimitive(identity.mountId), "uid" to JsonPrimitive(identity.uid), "gid" to JsonPrimitive(identity.gid),
@@ -446,7 +463,7 @@ private class BoundExportFile(
         "metadata" to JsonObject(metadata.mapValues { JsonPrimitive(it.value.toString()) }),
     ))
 
-    fun verify() {
+    fun verify(directory: LinuxDescriptor, name: String) {
         val selectedFile = LinuxFilesystemSyscalls.openRegularFileAtOrNull(directory.fd, name)
             ?: throw LinuxNamedRegularFileReplacedException()
         selectedFile.use { selected ->

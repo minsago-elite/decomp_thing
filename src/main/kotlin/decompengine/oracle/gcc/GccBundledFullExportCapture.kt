@@ -42,6 +42,7 @@ internal class GccBundledFullExportSnapshot internal constructor(
     programModel: ByteArray,
     sidecarManifest: ByteArray,
     functionEntryOffsets: List<ULong> = emptyList(),
+    private val retainedTreePins: GccBoundFullExportTreePins? = null,
 ) {
     private val model = programModel.copyOf()
     private val sidecars = sidecarManifest.copyOf()
@@ -57,9 +58,56 @@ internal class GccBundledFullExportSnapshot internal constructor(
     val sidecarManifest: ByteArray get() = sidecars.copyOf()
     val assessmentBytes: ByteArray get() = assessment.copyOf()
 
+    /** Native replay must still own the exact files read by the original full export capture. */
+    internal fun requireRetainedTree(reports: LinuxDescriptor, export: LinuxDescriptor) =
+        requireNotNull(retainedTreePins) { "native paired model lacks its original tree pins" }.verify(reports, export)
+
     init {
         require(programModelBytes == model.size.toLong() && OracleArtifacts.sha256(model) == programModelSha256)
         require(outputTreeSha256.matches(Regex("[a-f0-9]{64}")))
+    }
+}
+
+/** Host-only bindings; portable output-tree receipts stay byte-based and unchanged. */
+internal class GccBoundFullExportTreePins(
+    private val exportIdentity: LinuxFileIdentity,
+    private val reportFiles: Map<String, GccBoundExportFilePin>,
+    private val exportFiles: Map<String, GccBoundExportFilePin>,
+    private val directories: Map<String, Pair<LinuxFileIdentity, Map<String, GccBoundExportFilePin>>>,
+) {
+    /** No caller-provided checkpoint may run during this final metadata and membership sweep. */
+    fun verify(reports: LinuxDescriptor, export: LinuxDescriptor) {
+        require(export.identity == exportIdentity && LinuxFilesystemSyscalls.identity(export.fd) == exportIdentity) {
+            "native paired model export directory changed"
+        }
+        fun requireNames(directory: LinuxDescriptor, names: Set<String>) {
+            require(LinuxFilesystemSyscalls.directoryEntryNames(directory, names.size + 1).toSet() == names) {
+                "native paired model sidecar membership changed"
+            }
+        }
+        reportFiles.forEach { (name, pin) -> pin.verify(reports, name) }
+        exportFiles.forEach { (name, pin) -> pin.verify(export, name) }
+        requireNames(export, exportFiles.keys + directories.keys)
+        for ((name, retained) in directories) {
+            val (identity, files) = retained
+            LinuxFilesystemSyscalls.openDirectoryAt(export.fd, name).use { directory ->
+                require(directory.identity == identity) { "native paired model sidecar directory changed" }
+                requireNames(directory, files.keys)
+                files.forEach { (file, pin) -> pin.verify(directory, file) }
+                LinuxFilesystemSyscalls.openDirectoryAt(export.fd, name).use { current ->
+                    require(current.identity == identity && LinuxFilesystemSyscalls.identity(directory.fd) == identity) {
+                        "native paired model sidecar directory changed"
+                    }
+                }
+                requireNames(directory, files.keys)
+            }
+        }
+        requireNames(export, exportFiles.keys + directories.keys)
+        LinuxFilesystemSyscalls.openDirectoryAt(reports.fd, "program_model.json.export").use { current ->
+            require(current.identity == exportIdentity && LinuxFilesystemSyscalls.identity(export.fd) == exportIdentity) {
+                "native paired model export directory changed"
+            }
+        }
     }
 }
 
@@ -392,6 +440,15 @@ internal object GccBundledFullExportCapture {
                 checkpoint()
                 name.removePrefix("fn_").removeSuffix(".json").toULong(16)
             },
+            retainedTreePins = if ("native-calls-v1" in expectedReportNames) GccBoundFullExportTreePins(
+                export.identity,
+                capture.retainedPins(reports),
+                capture.retainedPins(export),
+                mapOf("planning-batches" to planning, "functions" to functions, "globals" to globals,
+                    "types" to types, "failures" to failures).mapValues { (_, directory) ->
+                    directory.identity to capture.retainedPins(directory)
+                },
+            ) else null,
         )
     }
 

@@ -99,6 +99,7 @@ internal object GccBundledNativeCallCapture {
                             requireNames(native, NATIVE_NAMES)
                         }
                         verifyDirectories()
+                        model.requireRetainedTree(reports, export)
                         val pins = linkedMapOf<String, GccNativeCallCapturedFile>()
                         for ((directory, name, key, digest) in listOf(
                             FileToPin(reports, "program_model.json", "programModel", model.programModelSha256),
@@ -174,11 +175,12 @@ internal object GccBundledNativeCallCapture {
                         require(summary.observationsBytes == observationSize)
                         pins["manifest"] = manifestPin
                         pins["observations"] = observationPin
+                        verifyDirectories()
                         pins.forEach { (key, pin) ->
                             val (directory, name) = locate(key, reports, native, export)
                             requireFileUnchanged(directory, name, pin)
                         }
-                        verifyDirectories()
+                        model.requireRetainedTree(reports, export)
                         val assessment = assessment(model, summary, target, controlName,
                             control.identity, reports.identity, native.identity, pins, manifest)
                         GccBundledNativeCallSnapshot(summary, target, reports.identity, native.identity,
@@ -196,6 +198,7 @@ internal object GccBundledNativeCallCapture {
         artifacts: List<GccCompilerEngineContainmentArtifactIdentity>,
         checkpoint: () -> Unit,
     ) {
+        val runIdentity = LinuxFilesystemSyscalls.identity(run.fd)
         checkpoint()
         val current = GccBundledFullExportCapture.captureWithNativeCallSibling(run, captured.reportsIdentity, artifacts,
             checkpoint = checkpoint)
@@ -223,6 +226,7 @@ internal object GccBundledNativeCallCapture {
             }
         }
         checkpoint()
+        requirePinnedMetadata(run, captured, model, runIdentity)
     }
 
     /** Recovery-only freeze from the original owned capture; this reader grants no capability. */
@@ -263,12 +267,12 @@ internal object GccBundledNativeCallCapture {
         requireUnchanged(run, captured, model, artifacts, checkpoint)
         // No mutation-capable checkpoint follows this final named-identity/metadata check.
         // The coordinator retains the lease and separately rechecks the snapshot during replay.
-        requirePinnedMetadata(run, captured, frozenRunIdentity)
+        require(LinuxFilesystemSyscalls.identity(run.fd) == frozenRunIdentity) { "native claim run root changed" }
         return frozen
     }
 
     private fun requirePinnedMetadata(run: LinuxDescriptor, captured: GccBundledNativeCallSnapshot,
-        frozenRunIdentity: LinuxFileIdentity) {
+        model: GccBundledFullExportSnapshot, frozenRunIdentity: LinuxFileIdentity) {
         require(LinuxFilesystemSyscalls.identity(run.fd) == frozenRunIdentity) { "native claim run root changed" }
         LinuxFilesystemSyscalls.openDirectoryAt(run.fd, "reports").use { reports ->
             requireNamedDirectory(run, "reports", captured.reportsIdentity)
@@ -283,6 +287,7 @@ internal object GccBundledNativeCallCapture {
                         val (directory, name) = locate(key, reports, native, export)
                         requireFileUnchanged(directory, name, pin)
                     }
+                    model.requireRetainedTree(reports, export)
                 }
             }
         }

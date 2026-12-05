@@ -101,6 +101,128 @@ class GccBundledNativeClaimFreezeTest {
     }
 
     @Test
+    fun `equal byte model sidecar replacement between full export and native capture is rejected`() = fixture { fixture ->
+        fixture.replace(FUNCTION_SIDECAR)
+        assertFails { fixture.capture() }
+    }
+
+    @Test
+    fun `final checkpoint refuses changed sidecar directory membership or identity`() {
+        var checkpoints = 0
+        fixture { fixture -> fixture.freeze(fixture.capture(), checkpoint = { checkpoints++ }) }
+        for (name in listOf("planning-batches", "functions", "globals", "types", "failures")) {
+            for (replaceDirectory in listOf(false, true)) fixture { fixture ->
+                val captured = fixture.capture()
+                var seen = 0
+                var mutated = false
+                assertFails("$name replaceDirectory=$replaceDirectory") {
+                    fixture.freeze(captured, checkpoint = {
+                        if (++seen == checkpoints) {
+                            val directory = fixture.root.resolve("reports/program_model.json.export/$name")
+                            if (replaceDirectory) {
+                                // Preserve final names and directory link counts, not merely the bytes.
+                                val original = directory.resolveSibling("original-sidecar-directory")
+                                Files.move(directory, original)
+                                privateDirectory(Files.createDirectory(directory))
+                                Files.list(original).use { paths ->
+                                    paths.forEach { Files.copy(it, directory.resolve(it.fileName), StandardCopyOption.COPY_ATTRIBUTES) }
+                                }
+                                Files.walk(original).use { paths ->
+                                    paths.sorted(Comparator.reverseOrder()).forEach(Files::delete)
+                                }
+                            } else {
+                                Files.writeString(directory.resolve("unexpected.json"), "{}")
+                            }
+                            mutated = true
+                        }
+                    })
+                }
+                assertTrue(mutated, "the final checkpoint must be reached")
+            }
+        }
+    }
+
+    @Test
+    fun `native model authentication entry points require the guarded freeze rather than a raw operation`() {
+        val freeze = GccBundledNativeClaimFreezeOperation::class.java
+        val raw = GccBundledNativeCallOperation::class.java
+        val capture = GccDriverStructuralAuthenticatedFullExportV1.Companion::class.java.declaredMethods
+            .filter { it.name.substringBefore('$') == "captureNative" }
+        val bind = GccDriverStructuralInputsV1::class.java.declaredMethods
+            .filter { it.name.substringBefore('$') == "bindNativeModel" }
+        assertEquals(1, capture.count { java.lang.reflect.Modifier.isPublic(it.modifiers) })
+        assertEquals(1, bind.count { java.lang.reflect.Modifier.isPublic(it.modifiers) })
+        // Kotlin also emits private lambda implementations; check those signatures too.
+        for (method in capture + bind) {
+            assertTrue(freeze in method.parameterTypes)
+            assertFalse(raw in method.parameterTypes)
+        }
+    }
+
+    @Test
+    fun `qualifier rederives every freeze receipt commitment and rejects altered or extra fields`() = fixture { fixture ->
+        val frozen = fixture.freeze(fixture.capture())
+        val manifest = Files.readAllBytes(fixture.native.resolve("manifest.json"))
+        val observations = Files.readAllBytes(fixture.native.resolve("native-calls.json"))
+        val model = Files.readAllBytes(fixture.root.resolve("reports/program_model.json"))
+        // A byte fixture only: no construction permit or production authority is fabricated.
+        val binding = "{}".toByteArray()
+        val expected = obj(
+            "provider" to JsonPrimitive("gcc-native-recovered-claim-freeze-v1"),
+            "schemaVersion" to JsonPrimitive(1),
+            "phase" to JsonPrimitive("after-native-absence-before-boundary-oracle"),
+            "nativeBindingSha256" to JsonPrimitive(OracleArtifacts.sha256(binding)),
+            "inputSha256" to JsonPrimitive(INPUT),
+            "programModelSha256" to JsonPrimitive(fixture.model.programModelSha256),
+            "programModelBytes" to JsonPrimitive(fixture.model.programModelBytes),
+            "nativeObservationsSha256" to JsonPrimitive(frozen.observationsSha256),
+            "nativeObservationsBytes" to JsonPrimitive(observations.size),
+            "nativeManifestSha256" to JsonPrimitive(OracleArtifacts.sha256(manifest)),
+            "rawRecordCount" to JsonPrimitive(9),
+            "rawSiteCount" to JsonPrimitive(3),
+            "claimsSha256" to JsonPrimitive(OracleArtifacts.sha256(frozen.canonicalEvidenceBytes)),
+            "callAuthority" to JsonPrimitive("unavailable-pending-population-and-external-composition"),
+            "negativeCompleteness" to JsonPrimitive(false),
+            "scored" to JsonPrimitive(false),
+            "complete" to JsonPrimitive(false),
+            "releaseEligible" to JsonPrimitive(false),
+        )
+        fun verify(document: JsonObject) = verifyRetainedNativeClaimFreezeReceipt(OracleJson.canonicalBytes(document),
+            binding, manifest, observations, model, frozen)
+        verify(expected)
+        for (field in expected.keys) {
+            assertFails(field) { verify(JsonObject(expected + (field to JsonPrimitive("substituted")))) }
+            assertFails(field) { verify(JsonObject(expected - field)) }
+        }
+        assertFails { verify(JsonObject(expected + ("unexpected" to JsonPrimitive(true)))) }
+    }
+
+    @Test
+    fun `qualifier checks each replay start exactly once and keeps its checked record`() {
+        val freeze = "{}".toByteArray()
+        val digest = OracleArtifacts.sha256(freeze)
+        val names = listOf("structural-replay", "independent-machine-call")
+        val retained = linkedMapOf<String, ByteArray>()
+        val starts = retainQualifiedNativeReplayStarts(freeze) { name ->
+            val bytes = OracleJson.canonicalBytes(obj("nativeClaimFreezeSha256" to JsonPrimitive(digest),
+                "retainedName" to JsonPrimitive(name)))
+            assertTrue(retained.put(name, bytes) == null, "replay-start must not be read twice")
+            bytes
+        }
+        assertEquals(names.map { "$it-start-authorized.json" }, retained.keys.toList())
+        for (prefix in names) {
+            assertContentEquals(retained.getValue("$prefix-start-authorized.json"),
+                OracleJson.canonicalBytes(starts.getValue(prefix)))
+            assertFails {
+                retainQualifiedNativeReplayStarts(freeze) { name ->
+                    OracleJson.canonicalBytes(obj("nativeClaimFreezeSha256" to JsonPrimitive(
+                        if (name == "$prefix-start-authorized.json") "0".repeat(64) else digest)))
+                }
+            }
+        }
+    }
+
+    @Test
     fun `replacement during the pinned native stream read is rejected before returning claims`() {
         for (relative in RETAINED_FILES) fixture { fixture ->
             val captured = fixture.capture()
@@ -272,7 +394,7 @@ class GccBundledNativeClaimFreezeTest {
             val path = root.resolve(relative)
             val replacement = root.resolve("replacement")
             Files.write(replacement, Files.readAllBytes(path))
-            Files.setPosixFilePermissions(replacement, PosixFilePermissions.fromString("rw-------"))
+            Files.setPosixFilePermissions(replacement, Files.getPosixFilePermissions(path))
             Files.move(replacement, path, StandardCopyOption.REPLACE_EXISTING)
         }
         fun writeNative() {
@@ -335,8 +457,8 @@ class GccBundledNativeClaimFreezeTest {
             privateDirectory(Files.createDirectory(root.resolve(CONTROL)))
             LinuxFilesystemSyscalls.openRoot(root).use { run ->
                 LinuxFilesystemSyscalls.openDirectoryAt(run.fd, "reports").use { reportsDescriptor ->
-                    val model = GccBundledFullExportCapture.capture(run, reportsDescriptor.identity, artifacts())
                     privateDirectory(Files.createDirectory(reports.resolve("native-calls-v1")))
+                    val model = GccBundledFullExportCapture.captureWithNativeCallSibling(run, reportsDescriptor.identity, artifacts())
                     LinuxFilesystemSyscalls.openDirectoryAt(run.fd, CONTROL).use { control ->
                         val fixture = Fixture(root, run, reportsDescriptor.identity, control.identity, model)
                         fixture.writeNative()
@@ -355,7 +477,9 @@ class GccBundledNativeClaimFreezeTest {
         val ARCHIVE = OracleArtifacts.sha256("claim-freeze-archive".toByteArray())
         val COLLECTOR = OracleArtifacts.sha256("claim-freeze-native-collector".toByteArray())
         val CONTROL = "control-${"a".repeat(64)}"
-        val RETAINED_FILES = listOf("reports/native-calls-v1/native-calls.json", "reports/native-calls-v1/manifest.json", "reports/program_model.json")
+        const val FUNCTION_SIDECAR = "reports/program_model.json.export/functions/fn_0000000000400010.json"
+        val RETAINED_FILES = listOf("reports/native-calls-v1/native-calls.json", "reports/native-calls-v1/manifest.json",
+            "reports/program_model.json", FUNCTION_SIDECAR)
         fun artifacts() = listOf(
             GccCompilerEngineContainmentArtifactIdentity(GccCompilerEngineContainmentArtifactRole.ENGINE_BINARY, Path.of("/fixture/engine"), 1, INPUT),
             GccCompilerEngineContainmentArtifactIdentity(GccCompilerEngineContainmentArtifactRole.EXPORTER_SOURCE, Path.of("/fixture/exporter"), 1, EXPORTER),
