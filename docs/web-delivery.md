@@ -179,7 +179,13 @@ view's initial-route metadata (or source rows for source views). Attempt metadat
 is not evidence/activity readiness: those routes intentionally require explicit reads. Before
 each layout/contrast/focus pass, the audit activates the activity/exploration/history/receipt
 controls and requires populated content and successful reads. The source-search form and
-populated results each have independent route coverage, and visible input values and placeholders
+populated results each have independent route coverage. The 19-route matrix includes
+the populated managed repository panel on job detail, virtualized attempt logs, source comparison
+and file diff, module inventory, module detail and function entity detail. Each is refreshed
+through its real read control and requires distinctive rendered fixture data before measurement.
+The named, keyboard-focusable log, Structure table and text-preview scrollers are checked
+alongside existing source and evidence regions. These checks do not replace manual assistive
+technology qualification or establish graph coverage before a graph view ships. Visible input values and placeholders
 are included in contrast measurements. Each explicit action's page, action, context, elapsed time
 and ordered fixture reads are validated against the trusted fixture contract. The finite,
 nonnegative raw interaction samples are tied to those records and their samples/median/p95 summary

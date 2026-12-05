@@ -110,7 +110,7 @@ function Ownership({ entity, basePath, selected, version }: { entity: StructureE
 function EntityTable({ items, basePath, selected, version, caption }: {
   items: (StructureEntity | StructureUnrecordedEntity)[]; basePath: string; selected: SourceSelection; version: string; caption: string;
 }) {
-  return <div class="structure-table"><table>
+  return <div class="structure-table" role="region" aria-label={caption} tabIndex={0}><table>
     <caption>{caption}</caption>
     <thead><tr>
       <th scope="col">{copy.columns.address}</th><th scope="col">{copy.columns.name}</th><th scope="col">{copy.columns.identity}</th>
@@ -226,7 +226,7 @@ function Modules({ selected, basePath, search }: { selected: SourceSelection; ba
     if (cursor || version) { moveFocus.current = true; location.route(structureListPath(basePath, selected, 'modules')); } else refresh();
   }} navigation={<p><a href={structureListPath(basePath, selected, 'functions')}>{copy.browseFunctions}</a></p>}>
     {summary && <>
-      <div class="structure-table"><table>
+      <div class="structure-table" role="region" aria-label={copy.summaryTitle} tabIndex={0}><table>
         <caption>{copy.summaryTitle}</caption>
         <thead><tr><th scope="col">{copy.summaryColumns.kind}</th><th scope="col">{copy.summaryColumns.total}</th>
           {EVIDENCE_CLASSES.map(value => <th scope="col" key={value}>{copy.evidence[value]}</th>)}
@@ -252,7 +252,7 @@ function Modules({ selected, basePath, search }: { selected: SourceSelection; ba
     <h2 ref={results} tabIndex={-1}>{copy.moduleResults}</h2>
     {data?.state === 'available' && (data.totalModules === null ? <p>{copy.noModules}</p> : <>
       <p role="status">{message(copy.moduleRange, { first: data.items.length ? offset + 1 : 0, last: offset + data.items.length, total: data.totalModules })}</p>
-      <div class="structure-table"><table>
+      <div class="structure-table" role="region" aria-label={copy.modulesTitle} tabIndex={0}><table>
         <caption>{copy.modulesTitle}</caption>
         <thead><tr>{Object.values(copy.moduleColumns).map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead>
         <tbody>{data.items.map(module => <tr key={module.moduleId}>
@@ -345,7 +345,7 @@ function Preview({ label, value }: { label: string; value: { recorded: boolean; 
   return <section>
     <h3>{label}</h3>
     {value.preview ? <>
-      <pre class="structure-preview">{value.preview.text}</pre>
+      <pre class="structure-preview" role="region" aria-label={label} tabIndex={0}>{value.preview.text}</pre>
       <p>{value.preview.truncated ? message(copy.textTruncated, { shown: value.preview.text.length, total: value.preview.characters })
         : message(copy.textComplete, { total: value.preview.characters })}</p>
     </> : <p>{copy.textNotRecorded}</p>}

@@ -10,7 +10,8 @@ import { join } from 'node:path';
 // response is a schema fixture the SPA validates exactly as it would a server response.
 
 export const auditPageNames = ['workspace', 'upload', 'runtime', 'job detail', 'attempt history',
-  'attempt overview', 'attempt activity', 'attempt evidence', 'source directory', 'source search form', 'source search results', 'source file', 'structure functions'];
+  'attempt overview', 'attempt activity', 'attempt evidence', 'source directory', 'source search form', 'source search results', 'source file', 'structure functions',
+  'attempt logs', 'source diff', 'source file diff', 'structure modules', 'structure module detail', 'structure entity detail'];
 export const auditTokenKinds = ['plain', 'keyword', 'string', 'comment', 'number'];
 export const focusInteractionContexts = Object.freeze(['focus light', 'focus dark']);
 export const supplementalInteractionContextNames = Object.freeze([...focusInteractionContexts,
@@ -362,6 +363,32 @@ export function auditFixtures(repo, buildId) {
   const sourceSearch = bound('source-search-complete', selected);
   // The lazily loaded Structure route reads the recorded function inventory for this revision.
   const functions = bound('function-inventory', selected);
+  const modules = bound('module-inventory', selected);
+  const moduleDetail = bound('module-detail', selected);
+  const entityDetail = bound('entity-detail-function', selected);
+  const diff = bound('source-diff-page', selected);
+  const fileDiff = bound('source-file-diff-text', selected);
+  const diffBase = { runId: 'run_audit_base', revisionId: 'revision_audit_base' };
+  for (const document of [diff, fileDiff]) document.data.base = diffBase;
+  Object.assign(diff.data, { items: [{ status: 'modified', baseFile: fileDiff.data.baseFile, headFile: fileDiff.data.headFile }, ...diff.data.items.slice(1)],
+    counts: { ...diff.data.counts, renamed: 0 }, totalChanged: 3 });
+  Object.assign(diff.data.page, { limit: 50, nextCursor: null });
+  const diffQuery = `baseRunId=${diffBase.runId}&baseRevisionId=${diffBase.revisionId}`;
+  const fileDiffQuery = `${diffQuery}&baseFileId=${fileDiff.data.baseFile.fileId}&headFileId=${fileDiff.data.headFile.fileId}`;
+  // A genuinely virtualized log: more rows than the viewport can mount, with a stable tail marker.
+  const log = load('log-range-available');
+  const logLines = Array.from({ length: 120 }, (_, index) => ({
+    number: String(index + 1), text: `Audit build output line ${index + 1}${index === 119 ? ' — ' + 'long-output-'.repeat(24) : ''}`,
+    truncated: false, replacedInvalidText: false, redacted: false }));
+  const logBytes = Buffer.from(logLines.map(line => line.text).join('\n') + '\n');
+  Object.assign(log.data, { jobId, runId, attempt: { state: run.data.state, startedAt: run.data.startedAt, endedAt: run.data.endedAt },
+    lines: logLines, totalLines: String(logLines.length), redactedLines: '0', search: null,
+    totalBytes: String(logBytes.length), sourceSha256: createHash('sha256').update(logBytes).digest('hex'),
+    range: { firstLine: '1', lineCount: String(logLines.length), truncatedBefore: false, truncatedAfter: false, byteLimited: false } });
+  const repositories = load('git-repositories');
+  const workspace = load('git-workspace-unborn-dirty');
+  Object.assign(bootstrap.data.capabilities.find(capability => capability.id === 'git'),
+    { state: 'supported', reasonCode: null, message: null });
   const owner = history.data.items[0];
   const validation = bound('report-normal-cases', { jobId, runId, revisionId: owner.candidateId });
   const routes = [
@@ -376,6 +403,15 @@ export function auditFixtures(repo, buildId) {
     [/^\/jobs$/, (accept, query) => query === jobFilter.filteredQuery ? ok(filteredJobs)
       : query === null || query === jobFilter.unfilteredQuery ? ok(jobs) : error(404, 'NOT_FOUND')],
     [new RegExp(`^/jobs/${jobId}$`), () => ok(job)],
+    [new RegExp(`^/jobs/${jobId}/repositories$`), () => ok(repositories)],
+    [new RegExp(`^/jobs/${jobId}/repositories/${workspace.data.repositoryId}$`), () => ok(workspace)],
+    [new RegExp(`^/jobs/${jobId}/runs/${runId}/logs/build$`), () => ok(log)],
+    [new RegExp(`^/jobs/${jobId}/runs/${runId}/logs/build/content$`), () => ({ status: 200, bytes: logBytes, contentType: 'text/plain; charset=utf-8' })],
+    [new RegExp(`^/jobs/${jobId}/runs/${runId}/revisions/${revisionId}/source-diff$`), () => ok(diff)],
+    [new RegExp(`^/jobs/${jobId}/runs/${runId}/revisions/${revisionId}/source-diff/file$`), () => ok(fileDiff)],
+    [new RegExp(`^/jobs/${jobId}/runs/${runId}/revisions/${revisionId}/modules$`), () => ok(modules)],
+    [new RegExp(`^/jobs/${jobId}/runs/${runId}/revisions/${revisionId}/modules/${moduleDetail.data.module.selector}$`), () => ok(moduleDetail)],
+    [new RegExp(`^/jobs/${jobId}/runs/${runId}/revisions/${revisionId}/functions/${entityDetail.data.entity.selector}$`), () => ok(entityDetail)],
     [new RegExp(`^/jobs/${jobId}/runs$`), () => ok(load('runs-page'))],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}$`), () => ok(run)],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}/snapshot$`), () => ok(load('snapshot'))],
@@ -416,11 +452,22 @@ export function auditFixtures(repo, buildId) {
   const inventoryRange = `Showing 1–${functions.data.items.length} of ${functions.data.matchedFunctions} matching functions (${functions.data.totalFunctions} recorded).`;
   // Unknown paths are a server 404 document, not an SPA view, so the router's not-found view
   // stays covered by the component accessibility gate.
+  const revisionApi = `${api}/revisions/${revisionId}`;
+  const populatedRead = (name, readPath, rendered, content, action, query = '') => ({
+    name, path: `/nested${readPath}${query}`, rendered,
+    preparation: [{ action, reads: [readPath], content }],
+  });
+  const structureRead = (name, suffix, rendered, content) =>
+    populatedRead(name, revisionApi + suffix, rendered, content, 'Refresh from the first page');
   const pages = [
     { name: 'workspace', path: '/nested/', rendered: longFilename },
     { name: 'upload', path: '/nested/upload', rendered: 'Binary file' },
     { name: 'runtime', path: '/nested/runtime', rendered: 'Page build identity' },
-    { name: 'job detail', path: `/nested/jobs/${jobId}`, rendered: 'Binary metadata' },
+    { name: 'job detail', path: `/nested/jobs/${jobId}`, rendered: 'Repository state was read from the server.',
+      preparation: [{ action: 'Refresh repository', reads: [`/jobs/${jobId}/repositories`, `/jobs/${jobId}/repositories/${workspace.data.repositoryId}`],
+        content: [{ selector: '.git-repository dd:nth-of-type(1)', text: 'Branch trunk (no commits yet)' },
+          { selector: '.git-repository dd:nth-of-type(2)', text: 'Has uncommitted or untracked files' },
+          { selector: '.git-repository button:not(:disabled)', text: 'Refresh repository' }] }] },
     { name: 'attempt history', path: `/nested/jobs/${jobId}/runs`, rendered: runId },
     { name: 'attempt overview', path: base, rendered: 'Attempt identity', preparation: [...activity, ...evidence] },
     { name: 'attempt activity', path: `${base}/activity`, rendered: 'Attempt identity', preparation: activity },
@@ -442,6 +489,30 @@ export function auditFixtures(repo, buildId) {
         { selector: '.structure-view [role="status"]', text: inventoryRange },
         { selector: '.structure-view tbody', text: functions.data.items.at(-1).address },
       ] }] },
+    { ...populatedRead('attempt logs', `${api}/logs/build`, 'Audit build output line 120',
+      [{ selector: '.log-viewport .log-row', text: 'Audit build output line 120' },
+        { selector: 'a[download]', text: 'Download the redacted log' }], 'Go to the newest lines'), path: `${base}/logs` },
+    populatedRead('source diff', `${revisionApi}/source-diff`, fileDiff.data.headFile.displayName,
+      [{ selector: '.source-diff-entries > li[data-diff-status="modified"]', text: fileDiff.data.headFile.displayName },
+        { selector: '.source-diff-entries > li[data-diff-status="added"]', text: 'UNRESOLVED.md' },
+        { selector: '.source-diff-entries > li[data-diff-status="removed"]', text: 'src/modules/old.c' }],
+      'Refresh comparison', '?' + diffQuery),
+    populatedRead('source file diff', `${revisionApi}/source-diff/file`, fileDiff.data.headFile.displayName,
+      [{ selector: '.source-diff-row.source-diff-added', text: fileDiff.data.hunks[0].lines.find(line => line.kind === 'added').text },
+        { selector: '.source-diff-row.source-diff-removed', text: fileDiff.data.hunks[0].lines.find(line => line.kind === 'removed').text }],
+      'Refresh comparison', '?' + fileDiffQuery),
+    structureRead('structure modules', '/modules', modules.data.items[0].moduleId, [
+      { selector: '.structure-table tbody tr:nth-child(2)', text: modules.data.items[1].moduleId },
+      { selector: '.structure-table tbody tr:nth-child(1)', text: modules.data.items[0].moduleId },
+    ]),
+    structureRead('structure module detail', `/modules/${moduleDetail.data.module.selector}`, moduleDetail.data.module.implementationPath, [
+      { selector: '.structure-table tbody', text: moduleDetail.data.owned.items[0].entityId },
+      { selector: '.job-facts', text: moduleDetail.data.module.interfacePath },
+    ]),
+    structureRead('structure entity detail', `/functions/${entityDetail.data.entity.selector}`, entityDetail.data.entity.entityId, [
+      { selector: '.structure-preview', text: entityDetail.data.entity.texts[0].preview.text },
+      { selector: '.structure-view li', text: entityDetail.data.entity.calledBy.items[0].entityId },
+    ]),
   ];
   return {
     pages, controls, csrfToken: bootstrap.data.csrfToken, sourceBytes: bytes, sourceName: file.data.item.displayName, runId, runVersion: run.data.version, retriedRunId: retried.data.runId, chartExpected,
@@ -662,7 +733,7 @@ export function chartCaptureFailures(capture, set) {
 // Runs in the page. Regions that require two-dimensional reading may scroll; nothing else may
 // push the page wider than its viewport or hide an action off-screen.
 export const measurePage = `(() => {
-  const scrollRegions = '.source-rows, .retained-case-table';
+  const scrollRegions = '.source-rows, .retained-case-table, .log-viewport, .structure-table, .structure-preview';
   const root = document.scrollingElement;
   const width = root.clientWidth;
   const describe = element => [element.tagName.toLowerCase(), element.id ? '#' + element.id : '',

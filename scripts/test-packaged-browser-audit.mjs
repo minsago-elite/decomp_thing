@@ -171,7 +171,7 @@ const verdict = (audit, served = responses) => assertAudit(audit, manifest, serv
 test('a clean audit with every packaged asset and the worker has no failures', () => {
   const audit = clean();
   assert.deepEqual(auditFixtures(repo, manifest.buildId).pages.map(page => page.name), auditPageNames);
-  assert.deepEqual([audit.layout.length, audit.contrast.length, audit.focus.length, audit.chart.length], [130, 52, 26, 10]);
+  assert.deepEqual([audit.layout.length, audit.contrast.length, audit.focus.length, audit.chart.length], [190, 76, 38, 10]);
   assert.deepEqual(verdict(audit), []);
 });
 
@@ -544,7 +544,7 @@ test('Firefox/WebKit focus contexts derive from every prepared fixture page (#18
   { page: 'source file', context: 'worker/CSP qualification' }];
   const legacyFailures = engineVerdict(hosted, legacy).join('\n');
   assert.match(legacyFailures, /unexpected action \["structure functions",0,"Refresh from the first page","focus light"\]/);
-  assert.match(legacyFailures, /requires 89 finite/);
+  assert.match(legacyFailures, /requires 124 finite/);
 
   // Missing focus record for structure functions fails closed.
   const missing = structuredClone(hosted);
@@ -1043,6 +1043,41 @@ test('fixtures bind one job, attempt and revision with long names and a self-con
   assert.equal(fixtures.respond('GET', events, 'application/json').status, 200);
 });
 
+test('expanded pages expose bound populated fixtures, including a virtualized log and repository panel', () => {
+  const fixtures = auditFixtures(repo, manifest.buildId);
+  const page = name => fixtures.pages.find(candidate => candidate.name === name);
+  const read = path => fixtures.respond('GET', path, 'application/json');
+  for (const [name, kind] of [
+    ['source diff', 'sourceDiff'], ['source file diff', 'sourceFileDiff'],
+    ['structure modules', 'moduleInventory'], ['structure module detail', 'moduleDetail'],
+    ['structure entity detail', 'entityDetail'],
+  ]) {
+    const selected = page(name);
+    const [path] = selected.preparation[0].reads;
+    const response = read(path);
+    assert.equal(response.status, 200);
+    assert.equal(response.document.kind, kind);
+    const [, jobId, runId, revisionId] = path.match(/^\/jobs\/([^/]+)\/runs\/([^/]+)\/revisions\/([^/]+)/);
+    assert.deepEqual(response.document.data.binding, { jobId, runId, revisionId });
+    assert.ok(selected.path.startsWith('/nested' + path));
+  }
+  const [logPath] = page('attempt logs').preparation[0].reads;
+  const log = read(logPath).document.data;
+  const download = read(logPath + '/content');
+  assert.equal(log.runId, fixtures.runId);
+  assert.equal(log.lines.length, 120);
+  assert.ok(log.lines.length > 480 / 20 + 20, 'log must exceed the virtualized viewport');
+  assert.equal(log.lines.at(-1).number, log.totalLines);
+  assert.equal(download.bytes.toString(), log.lines.map(line => line.text).join('\n') + '\n');
+  assert.equal(createHash('sha256').update(download.bytes).digest('hex'), log.sourceSha256);
+  const [repoPath, workspacePath] = page('job detail').preparation[0].reads;
+  const listing = read(repoPath).document.data;
+  const workspace = read(workspacePath).document.data;
+  assert.equal(listing.repositories[0].repositoryId, workspace.repositoryId);
+  assert.equal(listing.repositories[0].worktreeId, workspace.worktreeId);
+  assert.equal(read('/bootstrap').document.data.capabilities.find(capability => capability.id === 'git').state, 'supported');
+});
+
 // Dependency-free DOM models test the actual measurement/predicate strings. These controls
 // are not browser rendering evidence; the packaged CI run supplies that qualification.
 function contentModel(page, { omitRead = null, omitContent = null, onRead = () => {} } = {}) {
@@ -1151,7 +1186,7 @@ test('qualifyAudit prepares every fresh layout/contrast/focus navigation before 
       return current.evaluate(tab, expression);
     },
   }), error => error === completed);
-  assert.deepEqual(counts, { layout: 130, contrast: 52, focus: 52, chart: 10, navigations: 91, chartCaptureEvaluations: 4 });
+  assert.deepEqual(counts, { layout: 190, contrast: 76, focus: 76, chart: 10, navigations: 133, chartCaptureEvaluations: 4 });
   assert.deepEqual(calls.filter(([method]) => ['Emulation.setCPUThrottlingRate', 'Network.emulateNetworkConditions'].includes(method)), [
     ['Emulation.setCPUThrottlingRate', { rate: 4 }],
     ['Network.emulateNetworkConditions', { offline: false, latency: 100,
@@ -1224,7 +1259,7 @@ test('evidence fixtures preserve attempt identity, validation owner commitments 
 
 function geometryModel({ exempt = false, overflow = 'auto', outsideChild = false, visible = true,
   filePicker = false, filePickerOutside = false } = {}) {
-  const selectors = '.source-rows, .retained-case-table';
+  const selectors = '.source-rows, .retained-case-table, .log-viewport, .structure-table, .structure-preview';
   const node = (name, right = 300, left = 0) => ({
     tagName: name.toUpperCase(), id: '', classList: [], textContent: name, tabIndex: 0,
     clientWidth: 300, scrollWidth: 300,
