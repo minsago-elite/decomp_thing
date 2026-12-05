@@ -2635,15 +2635,21 @@ disclosed owner and candidate identities; withheld references cannot select evid
 Each inspectable owner carries the source and corpus commitments of its own recorded
 operation. An older receipt corpus can differ from the history's current corpus.
 Each owner also carries `origin`: `this-attempt` when its owning graph run is
-bound by the selected durable repair attempt to the exact captured graph;
-`inherited` when its owner and receipt commitments match the retained input
-graph; otherwise `unknown`. Input selection uses the prior durable attempts
-and the same accepted-revision preference as admission, never later attempts.
-Graph and durable job version checks bracket both metadata captures. Wall-clock
-timestamps do not establish ownership. This is recorded attribution metadata,
-not independent execution or acceptance evidence. An older API response without
-this optional field is displayed as unknown. The owner kind/id and selected
-receipt commitments remain the selectors regardless of origin.
+bound by the selected durable repair attempt to the exact captured graph.
+The durable repair binding is available only for a `FULLY_ACCEPTED` repair
+with a recorded publication commitment; the status alone is not sufficient.
+`inherited` means the owner and receipt commitments match the retained input
+graph; otherwise origin is `unknown`. Own evidence from compile-only, failed,
+cancelled, running, exhausted or no-change attempts can therefore have unknown origin.
+Input selection uses the prior durable attempts and the same accepted-revision
+preference as admission, never later attempts. Graph and selected-attempt
+and input-attempt version checks bracket both metadata captures; unrelated
+job updates do not change this selection. Wall-clock timestamps do not
+establish ownership. The SPA displays `this-attempt` as Recorded in this attempt
+and `unknown` (including older API responses without this optional field) as
+Not established, which does not mean a result came from elsewhere.
+Origin does not affect recorded results or repair acceptance. The owner
+kind/id and selected receipt commitments remain the selectors regardless of origin.
 
 Standalone build and validate workflows are currently unsupported
 (`WORKFLOW_NOT_IMPLEMENTED` in bootstrap capabilities); this history links the

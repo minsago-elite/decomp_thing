@@ -41,13 +41,24 @@ internal fun validationInputRunId(snapshot: WorkflowJobSnapshot, runId: String):
         ?: prior.lastOrNull { it.state == WorkflowRunState.COMPLETED && it.candidate?.revisionId == revision }?.runId
 }
 
+/** Only the selected attempt and the input resolved from its immutable admission prefix
+ * participate in this read. An unrelated attempt or job update cannot retarget that input. */
+internal data class WebValidationHistoryVersions(val selectedVersion: String, val inputRunId: String?, val inputVersion: String?)
+
+internal fun validationHistoryVersions(snapshot: WorkflowJobSnapshot, runId: String): WebValidationHistoryVersions {
+    val selected = snapshot.attempts.singleOrNull { it.runId == runId }
+        ?: throw WebJobServiceException("RUN_NOT_FOUND", "The requested attempt does not belong to this job.")
+    val input = validationInputRunId(snapshot, runId)?.let { source -> snapshot.attempts.single { it.runId == source } }
+    return WebValidationHistoryVersions(selected.version, input?.runId, input?.version)
+}
+
 internal fun WebJobService.readValidationHistory(jobId: String, runId: String,
     selection: RepairRecordedHistorySelection): WebValidationHistoryCapture {
     fun snapshot(): WorkflowJobSnapshot = when (val inspected = inspectDurableJob(jobId)) {
         is WorkflowJobInspection.Available -> inspected.snapshot
         is WorkflowJobInspection.Unavailable -> throw WebJobServiceException(inspected.diagnostic.code, inspected.diagnostic.message)
     }
-    return captureValidationHistory(selection, version = { snapshot().version },
+    return captureValidationHistory(selection, version = { validationHistoryVersions(snapshot(), runId) },
         history = { readRecordedRepairHistory(jobId, runId) }, originInputs = {
             val job = snapshot()
             val attempt = job.attempts.singleOrNull { it.runId == runId }
@@ -58,7 +69,7 @@ internal fun WebJobService.readValidationHistory(jobId: String, runId: String,
         })
 }
 
-internal fun captureValidationHistory(selection: RepairRecordedHistorySelection, version: () -> String,
+internal fun <V> captureValidationHistory(selection: RepairRecordedHistorySelection, version: () -> V,
     history: () -> RepairHistoryReadResult, originInputs: () -> WebValidationOriginInputs = { WebValidationOriginInputs() }): WebValidationHistoryCapture {
     val before = version()
     val origins = originInputs()
@@ -159,6 +170,6 @@ internal fun webValidationHistory(jobId: String, runId: String, value: WebValida
         put("items", JsonArray(items))
         put("limitations", JsonArray(listOf(
             JsonPrimitive("Recorded operation metadata only. Inspecting a selected receipt checks available case evidence; it does not run validation or accept a repair."),
-            JsonPrimitive("Origin uses durable repair binding and retained input graph commitments; unestablished ownership is unknown."))))
+            JsonPrimitive("Origin can be established for a fully accepted repair with a recorded link, or for results copied unchanged from the input revision. Not established may appear for compile-only, failed, cancelled, running, exhausted or no-change attempts. It does not mean the result came from elsewhere. Origin does not affect the recorded result or repair acceptance."))))
     }
 }

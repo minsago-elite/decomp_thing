@@ -28,7 +28,7 @@
         "sourceSha256": "2222222222222222222222222222222222222222222222222222222222222222",
         "corpusSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "normalOutcome": "behavior-checked",
-        "origin": "this-attempt"
+        "origin": "unknown"
       },
       {
         "ownerKind": "run-failure",
@@ -41,7 +41,7 @@
         "corpusSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         "normalOutcome": "compile-valid",
         "failureKind": "resource-exhausted",
-        "origin": "this-attempt"
+        "origin": "unknown"
       }
     ],
     "limitations": [

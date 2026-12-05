@@ -238,8 +238,9 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
       <ul aria-label={copy.limitations}>{history.limitations.map((text, index) => <li key={index}>{text}</li>)}</ul>
       {history.state === 'recorded' && <>
         <p>{copy.historyPage} {history.page} / {history.totalPages}</p>
+        <p id="validation-origin-explanation">{copy.originExplanation}</p>
         <div class="retained-case-table" role="region" aria-label={copy.owners} tabIndex={0}>
-          <table><caption>{copy.owners}</caption><thead><tr>
+          <table aria-describedby="validation-origin-explanation"><caption>{copy.owners}</caption><thead><tr>
             <th scope="col">{copy.operation}</th><th scope="col">{copy.origin}</th><th scope="col">{copy.candidate}</th><th scope="col">{copy.source}</th><th scope="col">{copy.receipt}</th>
           </tr></thead><tbody>{history.items.map(owner => <tr key={`${owner.ownerKind}:${owner.ownerId}`}>
             <th scope="row">{message(commonCopy.labeledValue, { label: owner.ownerKind, value: <code>{owner.ownerId}</code> })}</th>

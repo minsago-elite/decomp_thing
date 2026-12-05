@@ -1060,6 +1060,10 @@ class RecordedRepairValidationCasesTest {
         val result = webValidationHistory(apiJob, apiRun, discoveryCapture(discoverySnapshot(fixture(), count = 1)))
         for (row in result.getValue("items").jsonArray)
             assertEquals("unknown", row.jsonObject["origin"]?.jsonPrimitive?.content)
+        assertTrue(result.getValue("limitations").jsonArray.any {
+            it.jsonPrimitive.content.contains("Not established") &&
+                it.jsonPrimitive.content.contains("Origin does not affect the recorded result or repair acceptance.")
+        })
     }
     @Test fun `validation discovery uses historical admission input rather than later revision reuse`() {
         val revision = "source_" + "b".repeat(64)
@@ -1081,6 +1085,26 @@ class RecordedRepairValidationCasesTest {
         assertEquals(first.runId, validationInputRunId(snapshot(listOf(first, second)), apiRun))
         assertEquals(second.runId, validationInputRunId(snapshot(listOf(first.copy(acceptedRevision = null), second)), apiRun))
         assertNull(validationInputRunId(snapshot(emptyList()), apiRun))
+        val current = snapshot(listOf(first, second))
+        val expected = validationHistoryVersions(current, apiRun)
+        assertEquals(first.runId, expected.inputRunId)
+        assertEquals(selected.version, expected.selectedVersion)
+        assertEquals(first.version, expected.inputVersion)
+        val f = fixture(); val history = apiSnapshot(f)
+        fun captureWithMutation(mutated: WorkflowJobSnapshot): WebValidationHistoryCapture {
+            var observed = current
+            return captureValidationHistory(RepairRecordedHistorySelection(), { validationHistoryVersions(observed, apiRun) },
+                { observed = mutated; RepairHistoryReadResult.recorded(history) })
+        }
+        // Job/later attempt changes and an unrelated prior attempt transition do not refuse this read.
+        val unrelated = current.copy(version = "job_v2",
+            attempts = listOf(first, second.copy(version = "other_v2"), selected, later.copy(version = "later_v2")))
+        assertSame(history, captureWithMutation(unrelated).page!!.snapshot)
+        for (changed in listOf(first.copy(version = "input_v2"), selected.copy(version = "selected_v2"))) {
+            val mutation = current.copy(version = "job_v2",
+                attempts = current.attempts.map { if (it.runId == changed.runId) changed else it })
+            assertEquals(409, assertFailsWith<WebAccessDenied> { captureWithMutation(mutation) }.status)
+        }
     }
     @Test fun `validation discovery retains selected historical corpus separately from current corpus`() {
         val f = fixture(); val result = webValidationHistory(apiJob, apiRun, discoveryCapture(discoverySnapshot(f, count = 1, pending = false)))

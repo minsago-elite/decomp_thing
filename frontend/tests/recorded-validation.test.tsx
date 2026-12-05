@@ -70,8 +70,9 @@ it('shows validator origin per operation without changing the selected receipt o
   const legacy = { ...baseline, ownerId: 'run_legacy' }; delete legacy.origin;
   history.data.items = [
     { ...baseline, ownerId: 'run_earlier', origin: 'inherited' },
-    { ...baseline, origin: 'this-attempt' },
-    { ...failure, origin: 'this-attempt' },
+    { ...baseline, ownerId: 'run_accepted', origin: 'this-attempt' },
+    { ...baseline, origin: 'unknown' },
+    { ...failure, origin: 'unknown' },
     legacy,
   ];
   const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(response(history))
@@ -81,13 +82,36 @@ it('shows validator origin per operation without changing the selected receipt o
   const table = await screen.findByRole('table', { name: 'Recorded validation operations' });
   expect(within(table).getByRole('columnheader', { name: 'Origin' })).toBeTruthy();
   expect(within(within(table).getByRole('row', { name: /run-baseline: run_earlier/ })).getByText('Inherited with the input revision')).toBeTruthy();
-  expect(within(within(table).getByRole('row', { name: /run-failure: run_00000001/ })).getByText('This attempt')).toBeTruthy();
-  expect(within(within(table).getByRole('row', { name: /run-baseline: run_legacy/ })).getByText('Unknown')).toBeTruthy();
+  expect(within(within(table).getByRole('row', { name: /run-baseline: run_accepted/ })).getByText('Recorded in this attempt')).toBeTruthy();
+  expect(within(within(table).getByRole('row', { name: /run-failure: run_00000001/ })).getByText('Not established')).toBeTruthy();
+  expect(within(within(table).getByRole('row', { name: /run-baseline: run_legacy/ })).getByText('Not established')).toBeTruthy();
+  expectOriginExplanation(table);
   expect(fetcher).toHaveBeenCalledTimes(1);
   fireEvent.click(within(table).getByRole('button', { name: /Inspect failure.*run-failure/ }));
   await screen.findByRole('heading', { name: 'Recorded failed operation' });
   expect(fetcher.mock.calls[1]?.[0]).toContain('historyFailureRun=run_00000001');
   expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+function expectOriginExplanation(table: HTMLElement) {
+  const explanation = screen.getByText(/A result can be marked “Recorded in this attempt” only when the attempt ended in a fully accepted repair/);
+  expect(explanation.textContent).toContain('Results copied unchanged from the input revision can be marked inherited.');
+  expect(explanation.textContent).toContain('“Not established” may appear for compile-only, failed, cancelled, running, exhausted or no-change attempts, or records from older servers without origin tracking.');
+  expect(explanation.textContent).toContain('It does not mean the result came from elsewhere. Origin does not affect the recorded result or repair acceptance.');
+  expect(table.getAttribute('aria-describedby')).toBe(explanation.id);
+}
+
+it('explains not-established origin even when an older server omits every origin field', async () => {
+  const history = historyFixture();
+  for (const owner of history.data.items) delete owner.origin;
+  // Older servers do not know about origin and cannot supply an explanation.
+  history.data.limitations = ['Recorded metadata only.'];
+  const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(response(history));
+  vi.stubGlobal('fetch', fetcher); mount(); await discover();
+  const table = screen.getByRole('table', { name: 'Recorded validation operations' });
+  expect(within(table).getAllByRole('cell', { name: 'Not established' })).toHaveLength(history.data.items.length);
+  expectOriginExplanation(table);
+  expect(fetcher).toHaveBeenCalledTimes(1);
 });
 
 type SavedValidation = Pick<Report, 'reportId' | 'binding' | 'summary' | 'validationCases' | 'validationFailure'> & {
@@ -205,7 +229,7 @@ it('pins and compares observations without extra reads and inspects an exact lat
   vi.stubGlobal('fetch', fetcher); mount(); await discoverComparisons();
   const operations = screen.getByRole('table', { name: 'Recorded validation operations' });
   expect(within(within(operations).getByRole('row', { name: /attempt: attempt_before/ })).getByText('Inherited with the input revision')).toBeTruthy();
-  expect(within(within(operations).getByRole('row', { name: /attempt: attempt_after/ })).getByText('This attempt')).toBeTruthy();
+  expect(within(within(operations).getByRole('row', { name: /attempt: attempt_after/ })).getByText('Recorded in this attempt')).toBeTruthy();
   await inspectComparison('before');
   pinComparison(); expect(fetcher).toHaveBeenCalledTimes(2);
   await inspectComparison('after');
