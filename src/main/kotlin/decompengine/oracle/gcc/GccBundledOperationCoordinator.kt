@@ -1650,11 +1650,14 @@ internal class GccBundledPreparedOperation internal constructor(
             }
             LinuxFilesystemSyscalls.openRoot(cli.options.output).use { output ->
                 cli.requireCurrent()
+                cli.requireOutputDescriptor(output)
+                deadline.requireCurrent()
                 DescriptorBoundAtomicStateFile.publishNoReplace(output, GccBundledInterfaceCliResultV1.BINDING_NAME,
                     binding, GccBundledInterfaceCliResultV1.MAXIMUM_BINDING_BYTES)
                 DescriptorBoundAtomicStateFile.publishManifestNoReplace(output, GccBundledFullExportCliResultV2.TREE_MANIFEST_NAME,
                     treeManifest, GccBundledFullExportCliResultV2.MAXIMUM_TREE_MANIFEST_BYTES)
-                GccBundledInterfaceCliResultV1.publishResultMarker(output, result, beforeCommit = ::requireCapturedOutputs)
+                GccBundledInterfaceCliResultV1.publishResultMarker(hostWork, output, cli, result, deadline,
+                    beforeCommit = ::requireCapturedOutputs)
             }
             return cli.options.output.resolve("result.json")
         } catch (failure: Throwable) {

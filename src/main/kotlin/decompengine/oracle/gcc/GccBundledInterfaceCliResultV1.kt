@@ -1,8 +1,8 @@
 package decompengine.oracle.gcc
 
 import decompengine.acp.LinuxDescriptor
-import decompengine.oracle.core.DescriptorBoundAtomicStateFile
-import decompengine.oracle.core.DescriptorBoundStateFaultInjector
+import decompengine.oracle.core.DescriptorBoundCommitFaultInjector
+import decompengine.oracle.fulltree.ContainedCommandOperationDeadline
 import decompengine.oracle.core.OracleArtifacts
 import decompengine.oracle.core.OracleJson
 import java.nio.file.Path
@@ -134,16 +134,26 @@ internal object GccBundledInterfaceCliResultV1 {
         )))
     }
 
-    fun publishResultMarker(output: LinuxDescriptor, result: ByteArray, beforeCommit: () -> Unit,
-        faultInjector: DescriptorBoundStateFaultInjector? = null) {
+    fun publishResultMarker(work: GccBundledHostWorkTracker, output: LinuxDescriptor, cli: GccBundledCliInvocation,
+        result: ByteArray, deadline: ContainedCommandOperationDeadline, beforeCommit: () -> Unit,
+        faultInjector: DescriptorBoundCommitFaultInjector? = null) {
         val bytes = result.copyOf()
         val document = OracleJson.parseCanonical(bytes).jsonObject
         require(document.text("provider") == "gcc-bundled-cli-interface-observation-result-v1" &&
             document.number("schemaVersion") == 1L && !document.boolean("complete") &&
             !document.boolean("productionInterfacesAdmitted") && !document.boolean("scored") &&
             !document.boolean("authoritativeOracleEvidence") && !document.boolean("releaseEligible"))
+        cli.requireCurrent()
+        cli.requireOutputDescriptor(output)
+        deadline.requireCurrent()
+        // The coordinator's final captured-tree sweep runs on the owner thread, not in the
+        // publication worker (it requires the synchronized owner and retained lease).
         beforeCommit()
-        DescriptorBoundAtomicStateFile.publishNoReplace(output, "result.json", bytes, 256 * 1024, faultInjector)
+        deadline.requireCurrent()
+        cli.requireCurrent()
+        cli.requireOutputDescriptor(output)
+        GccBundledDeadlineBoundPublication.publish(work, output, cli.options.output, "result.json",
+            bytes, 256 * 1024, deadline, faultInjector, requireBindings = cli::requireCurrent)
     }
 
     private fun record(bytes: ByteArray, provider: String, payloadName: String, operationId: String,
