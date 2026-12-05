@@ -517,3 +517,84 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
     pinUi: { readBeforeChange: true, pinAndUnpinReconciled: true, auditedBrowserActor: true, otherAttemptDataPreserved: true },
     mutationRequests: 2, executionStarted: false };
 }
+
+/** Correlate the single foreground read with fixed, credential-free UI and network observations. */
+export async function checkForegroundPinRejection({ cdp, evaluate, ready, tab, pinUrl, trace, browserStopped }) {
+  const pinButton = `[...document.querySelectorAll('section[aria-label="Progress retention"] button')]
+    .find(button => button.textContent === 'Read progress pin')`;
+  const pinState = `(() => {
+    const button = ${pinButton};
+    const text = document.body.innerText;
+    return {
+      hidden: document.visibilityState === 'hidden', visible: document.visibilityState === 'visible', focused: document.hasFocus(),
+      connected: !!document.querySelector('.session-notice.is-connected'),
+      signInRequired: text.includes('To access private work, open the sign-in link'),
+      attemptLocked: text.includes('Connect a local session to view this attempt.'),
+      pinControl: button ? (button.disabled ? 'disabled' : 'enabled') : 'absent',
+      activityPresent: !!document.querySelector('ol[aria-label="Activity observations"]'),
+    };
+  })()`;
+  Object.assign(trace, { activationSource: null,
+    pinGets: 0, status: null, networkError: null, completed: false });
+  const initialExceptions = tab.exceptions.length;
+  let pinRequestId;
+  const listen = (event, listener) => cdp.on('Network.' + event, listener, tab.sessionId);
+  const listeners = [
+    listen('requestWillBeSent', ({ requestId, request }) => {
+      if (request.method !== 'GET' || request.url !== pinUrl) return;
+      trace.pinGets++;
+      pinRequestId ??= requestId;
+    }),
+    listen('responseReceived', ({ requestId, response }) => {
+      if (requestId === pinRequestId) trace.status = response.status;
+    }),
+    listen('loadingFailed', ({ requestId, canceled, errorText }) => {
+      if (requestId === pinRequestId) trace.networkError = canceled ? 'canceled'
+        : errorText === 'net::ERR_ABORTED' ? 'aborted' : 'other';
+    }),
+    listen('loadingFinished', ({ requestId }) => {
+      if (requestId === pinRequestId) trace.completed = true;
+    }),
+  ];
+  try {
+    // Exercise the first enabled foreground commit, even when the next browser paint is delayed.
+    // Observing this specific button avoids a CDP round trip between enabling it and clicking.
+    trace.background = await evaluate(tab, `(() => {
+      const background = ${pinState};
+      window.__pinActivation = null;
+      if (!background.hidden || background.pinControl !== 'disabled') return background;
+      const button = ${pinButton};
+      const observer = new MutationObserver(() => {
+        if (document.visibilityState !== 'visible' || !button.isConnected || button.disabled) return;
+        observer.disconnect();
+        window.__pinActivation = { source: 'disabled-attribute-observer', beforeClick: ${pinState} };
+        button.click();
+      });
+      window.__foregroundPinObserver = observer;
+      observer.observe(button, { attributes: true, attributeFilter: ['disabled'] });
+      return background;
+    })()`);
+    assert.ok(trace.background.hidden && trace.background.pinControl === 'disabled',
+      'Foreground pin observer requires a hidden tab with the read control disabled');
+    await cdp.call('Page.bringToFront', {}, tab.sessionId);
+    const activation = await ready(tab, 'window.__pinActivation', 'unnotified tab foreground controls');
+    assert.equal(activation.source, 'disabled-attribute-observer');
+    trace.activationSource = activation.source;
+    trace.beforeClick = activation.beforeClick;
+    await ready(tab, `document.body.innerText.includes('To access private work, open the sign-in link') && document.body.innerText.includes('Connect a local session to view this attempt.')`, 'server rejection clears shared attempt state');
+  } finally {
+    trace.after = await evaluate(tab, `(() => {
+      window.__foregroundPinObserver?.disconnect();
+      delete window.__foregroundPinObserver;
+      return ${pinState};
+    })()`).catch(() => null);
+    trace.targetExceptions = tab.exceptions.length - initialExceptions;
+    const releaseTrace = () => { for (const remove of listeners) remove(); };
+    // Disconnecting the observer prevents another click. A GET it already started can still settle during shutdown.
+    trace.settledAtCleanup = trace.completed || trace.networkError !== null;
+    if (browserStopped.aborted || (trace.after && trace.settledAtCleanup)) releaseTrace();
+    else browserStopped.addEventListener('abort', releaseTrace, { once: true });
+  }
+  assert.ok(trace.after, 'Could not confirm foreground pin observer cleanup');
+  return pinRequestId;
+}

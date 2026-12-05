@@ -585,6 +585,7 @@ async function runDriverFinalizer({ report, root, sensitiveValues, values = { mo
   const logs = [];
   const process = { exitCode: report.status === 'failed' ? 1 : undefined };
   const context = vm.createContext({ report, root, sensitiveValues, values, process, join, publishReport, boundReport, scrubTokens, recordCleanupTruth,
+    browserStopped: new AbortController(),
     cdp: { call: async method => { calls.push(`cdp ${method}`); }, lateEvidence: () => ({ settlements: [], dropped: 0 }) },
     stop: async child => { calls.push(`stop ${child}`); if (rejectStop && child === 'application') throw new Error(`stuck ${sensitiveValues[0]}`); },
     browser: 'browser', application: 'application', vite: null, forcedKill: new Set(), profile: '/fake/profile', browserTmp: null,

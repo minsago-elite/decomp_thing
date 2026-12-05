@@ -11,7 +11,7 @@ import { seedScale, qualifyScale, dashboardFiltersWithSnapshot, evaluateBudgetGa
 import { seedStructure, qualifyStructure, structureFailureEvidence } from './packaged-browser-structure.mjs';
 import { seedLive, qualifyLive } from './packaged-browser-live.mjs';
 import { qualifyLifecycle } from './packaged-browser-lifecycle.mjs';
-import { seedHistory, qualifyHistory } from './packaged-browser-history.mjs';
+import { seedHistory, qualifyHistory, checkForegroundPinRejection } from './packaged-browser-history.mjs';
 import { seedSources, qualifySources } from './packaged-browser-sources.mjs';
 import { seedLogs, qualifyLogs, logsFailureEvidence } from './packaged-browser-logs.mjs';
 import { seedLegacy, qualifyLegacy } from './packaged-browser-legacy.mjs';
@@ -161,6 +161,7 @@ const root = await fs.mkdtemp(join(repo, 'build/packaged-browser-'));
 let application;
 let applicationPhases = null;
 let browser;
+const browserStopped = new AbortController();
 let vite;
 let work;
 let browserTmp;
@@ -528,6 +529,11 @@ async function prepareArchive(archivePath) {
   // Gradle uses xargs with its default external echo command while parsing JVM options.
   await fs.symlink('/usr/bin/echo', join(bins, 'echo'));
   const environment = { PATH: bins, JAVA_HOME: javaHome, LANG: 'C.UTF-8' };
+  if (values.mode === 'scale') {
+    // Use the same heap ceiling for each dashboard JVM on both measurement profiles.
+    environment.JAVA_OPTS = '-Xmx512m';
+    report.scaleJvmOptions = environment.JAVA_OPTS;
+  }
   for (const name of ['node', 'npm']) assert.notEqual(spawnSync('/bin/sh', ['-c', `command -v ${name}`], { env: environment }).status, 0);
   const data = join(working, 'untouched jobs');
   return { ...setup, archivePath, archiveSha256, work, before, working, environment, data };
@@ -1292,18 +1298,18 @@ try {
     if (unnotified) {
       assert.equal(await evaluate(unnotified, `document.querySelector('section[aria-label="Progress retention"]') !== null`), true,
         'The test tab unexpectedly received a peer invalidation');
-      await cdp.call('Page.bringToFront', {}, unnotified.sessionId);
-      await ready(unnotified, `[...document.querySelectorAll('button')].some(button => button.textContent === 'Read progress pin' && !button.disabled)`, 'unnotified tab foreground controls');
+      const pinUrl = browserOrigin + `/nested/api/v1/jobs/${historyFixture.jobId}/runs/run_fixture_3/progress-pin`;
+      const trace = report.pinRejection = {};
       const before = unnotified.requests.length;
-      await evaluate(unnotified, `[...document.querySelectorAll('button')].find(button => button.textContent === 'Read progress pin').click()`);
-      await ready(unnotified, `document.body.innerText.includes('To access private work, open the sign-in link') && document.body.innerText.includes('Connect a local session to view this attempt.')`, 'server rejection clears shared attempt state');
+      const pinRequestId = await checkForegroundPinRejection({ cdp, evaluate, ready, tab: unnotified, pinUrl, trace,
+        browserStopped: browserStopped.signal });
       assert.equal(await evaluate(unnotified, `document.querySelector('section[aria-label="Progress retention"]') === null && document.querySelector('ol[aria-label="Activity observations"]') === null`), true);
       await delay(3000);
       const requests = unnotified.requests.slice(before);
       assert.equal(requests.length, 1, 'Session rejection must not trigger automatic probes or retries');
       assert.equal(requests[0].method, 'GET');
-      assert.equal(requests[0].url, browserOrigin + `/nested/api/v1/jobs/${historyFixture.jobId}/runs/run_fixture_3/progress-pin`);
-      assert.ok(unnotified.responses.some(response => response.url === requests[0].url && response.status === 401), 'Expected an actual server HTTP 401');
+      assert.equal(requests[0].url, pinUrl);
+      assert.ok(trace.status === 401 && pinRequestId === requests[0].requestId, 'Expected an actual server HTTP 401');
       assert.ok(unnotified.requests.every(request => ['GET', 'HEAD'].includes(request.method)));
       assert.equal(await evaluate(unnotified, 'localStorage.length + sessionStorage.length'), 0);
       assert.deepEqual(unnotified.exceptions, []);
@@ -1482,6 +1488,7 @@ try {
   if (cdp) await cdp.call('Browser.close').catch(() => {});
   const cleanup = await Promise.allSettled([stop(browser), stop(application), stop(vite)]);
   if (values.mode === 'logs') report.serverDownloadPhases = serverPhaseReport(applicationPhases);
+  if (cleanup[0].status === 'fulfilled') browserStopped.abort();
   if (values.mode === 'restart' && application && forcedKill.has(application)) {
     report.status = 'failed'; report.forcedShutdown = true; process.exitCode = 1;
   }
