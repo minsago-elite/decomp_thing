@@ -32,7 +32,11 @@ export async function nativeDownloadByClick({ cdp, tab, evaluate, waitFor, direc
     }));
     stopListening.push(cdp.on('Browser.downloadProgress', event => {
       const download = downloads.get(event.guid);
-      if (download) download.state = event.state;
+      if (download) {
+        download.state = event.state;
+        download.receivedBytes = event.receivedBytes;
+        download.totalBytes = event.totalBytes;
+      }
     }));
     await cdp.call('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: folder, eventsEnabled: true });
     if (activation === 'keyboard') {
@@ -47,8 +51,17 @@ export async function nativeDownloadByClick({ cdp, tab, evaluate, waitFor, direc
       await cdp.call('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', clickCount: 1, buttons: 1 }, tab.sessionId);
       await cdp.call('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', clickCount: 1, buttons: 0 }, tab.sessionId);
     }
-    const done = await waitFor(() => [...downloads.values()].find(event => event.state === 'completed' || event.state === 'canceled'),
-      `native download of ${text}`, timeout);
+    let done;
+    try {
+      done = await waitFor(() => [...downloads.values()].find(event => event.state === 'completed' || event.state === 'canceled'),
+        `native download of ${text}`, timeout);
+    } catch (cause) {
+      const files = await fs.readdir(folder);
+      const transfer = [...downloads.values()].slice(0, 3).map(({ state, receivedBytes, totalBytes }) =>
+        ({ state, receivedBytes, totalBytes }));
+      throw new Error(`${cause.message}: ${JSON.stringify({ began: downloads.size, transfer,
+        files: files.length, partialFiles: files.filter(name => name.endsWith('.crdownload')).length })}`, { cause });
+    }
     assert.equal(downloads.size, 1, `Expected one download from clicking ${text}`);
     assert.equal(done.state, 'completed', `Native download of ${text} ended ${done.state}`);
     assert.equal(done.frameId, frameTree.frame.id, `Download of ${text} must come from the active tab`);

@@ -58,7 +58,7 @@ test('pointer click with completed native download and matching bytes', async ()
 });
 test('missing download times out', async () => {
   const { result, b } = await run(async () => {}, 'missing');
-  await assert.rejects(result, /native download/);
+  await assert.rejects(result, /native download.*"began":0.*"files":0/);
   assert.deepEqual(b.calls.at(-1), ['Browser.setDownloadBehavior', { behavior: 'default' }]);
 });
 test('wrong saved bytes', async () => {
@@ -78,7 +78,12 @@ test('canceled download, other frame, other URL', async () => {
   await assert.rejects((await run(download(expected, { url: href + '2' }), 'url')).result, /clicked link/);
 });
 test('a download stuck in progress never qualifies', async () => {
-  await assert.rejects((await run(async ({ emit }) => { emit('Browser.downloadWillBegin', { guid: 'g', url: href, frameId: 'frame' }); emit('Browser.downloadProgress', { guid: 'g', state: 'inProgress' }); }, 'stuck')).result, /native download/);
+  const { result } = await run(async ({ emit, state }) => {
+    emit('Browser.downloadWillBegin', { guid: 'g', url: href, frameId: 'frame' });
+    await fs.writeFile(join(state.dir, 'g.crdownload'), expected);
+    emit('Browser.downloadProgress', { guid: 'g', state: 'inProgress', receivedBytes: expected.length, totalBytes: expected.length });
+  }, 'stuck');
+  await assert.rejects(result, new RegExp(`native download.*"state":"inProgress","receivedBytes":${expected.length},"totalBytes":${expected.length}.*"partialFiles":1`));
 });
 
 test('Enter on the focused link completes a native download', async () => {
