@@ -189,7 +189,7 @@ class BuiltinInvocationArchiveTest {
     @Test fun `even rehashed journals reject cross-paired tool results and executable schema extensions`() {
         val invocation = invocation()
         val original = root(capture(invocation))
-        for (damage in listOf("result", "schema")) {
+        for (damage in listOf("result", "schema", "result-version", "result-tool")) {
             var previous = "0".repeat(64)
             var totalBytes = 0L
             fun sorted(value: JsonElement): JsonElement = when (value) {
@@ -201,6 +201,10 @@ class BuiltinInvocationArchiveTest {
                 var record = JsonObject(item.jsonObject - "sha256" + ("previous" to JsonPrimitive(previous)))
                 if (damage == "result" && record["kind"] == JsonPrimitive("TOOL_RESULT")) record = JsonObject(record +
                     ("payload" to JsonObject(record.getValue("payload").jsonObject + ("callId" to JsonPrimitive("other-call")))))
+                if (damage in setOf("result-version", "result-tool") && record["kind"] == JsonPrimitive("TOOL_RESULT")) {
+                    val changed = if (damage == "result-version") "schemaVersion" to JsonPrimitive(2) else "name" to JsonPrimitive("other")
+                    record = JsonObject(record + ("payload" to JsonObject(record.getValue("payload").jsonObject + changed)))
+                }
                 if (damage == "schema" && record["kind"] == JsonPrimitive("MODEL_REQUEST")) {
                     val payload = record.getValue("payload").jsonObject
                     val context = payload.getValue("context").jsonObject

@@ -141,7 +141,10 @@ class OpenAiCompatibleModelProvider(private val configuration: OpenAiCompatibleC
             request.tools.forEach { tool ->
                 json.writeStartObject(); json.writeStringField("type", "function")
                 json.writeObjectFieldStart("function")
-                json.writeStringField("name", tool.name); json.writeStringField("description", tool.description)
+                json.writeStringField("name", tool.name)
+                // The OpenAI function wire format has no result-schema/version fields. Advertise
+                // them in the supported description; results retain their raw text/JSON encoding.
+                json.writeStringField("description", "${tool.description}\nTool schema version ${tool.schemaVersion}; successful result schema: ${tool.resultSchema}")
                 json.writeFieldName("parameters"); json.writeProviderValue(tool.parameters)
                 json.writeEndObject(); json.writeEndObject()
             }

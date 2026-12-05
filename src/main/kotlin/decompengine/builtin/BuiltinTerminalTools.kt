@@ -99,7 +99,7 @@ internal class BuiltinTerminalDispatcher private constructor(
          * Tool definition for the configured operations. Operation IDs and descriptions are operator
          * configuration; with none configured it yields the fixed schema vocabulary.
          */
-        internal fun definitionsFor(operations: List<BuiltinProcessOperation>) = listOf(ModelToolDefinition("run_process",
+        internal fun definitionsFor(operations: List<BuiltinProcessOperation>) = listOf(BuiltinToolSchemas.definition("run_process",
             "Run a profile-approved operation:\n" +
             operations.sortedBy { it.id }.joinToString("\n") { "${it.id} (${it.purpose.name.lowercase()}): ${it.description}" }, buildJsonObject {
             put("type", "object"); put("additionalProperties", false)

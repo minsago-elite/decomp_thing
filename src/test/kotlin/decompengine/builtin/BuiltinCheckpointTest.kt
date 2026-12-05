@@ -67,6 +67,7 @@ class BuiltinCheckpointTest {
             calls++
             assertEquals(ModelRole.TOOL, model.messages.last().role)
             assertEquals("call1", model.messages.last().toolCallId)
+            assertEquals(ModelToolResultIdentity("edit", 1), model.messages.last().toolResult)
             assertEquals("edited", model.messages.last().content)
             answer()
         }, reopened).resumeReceipt(request(), reference, acceptedRevision) {}
@@ -91,7 +92,7 @@ class BuiltinCheckpointTest {
         val checkpointRecord = BuiltinJournal.inspect(fixture.journal, AgentExecutionRequestBinding.capture(req), evidence.journal!!.commitment)
             .records.first { it["kind"] == JsonPrimitive("CHECKPOINT") }
         val state = checkpointRecord.getValue("payload").jsonObject.getValue("resumeState").jsonObject
-        assertEquals(JsonPrimitive(3), state.getValue("version"))
+        assertEquals(JsonPrimitive(BUILTIN_CHECKPOINT_STATE_VERSION), state.getValue("version"))
         assertEquals(JsonPrimitive(BUILTIN_TEST_PROVIDER_IDENTITY.provider), state.getValue("provider"))
         assertEquals(JsonPrimitive(BUILTIN_TEST_PROVIDER_IDENTITY.model), state.getValue("model"))
         assertEquals(JsonPrimitive(fixture.journal.identity.stageSha256), state.getValue("stageSha256"))
@@ -400,16 +401,17 @@ class BuiltinCheckpointTest {
 
     @Test fun `legacy checkpoint schemas with a valid journal and commitment are refused`() {
         val identityKeys = setOf("provider", "model", "stageSha256", "acceptedRevisionSha256")
-        for (legacy in listOf("schema-1", "schema-2", "version-2-with-identity")) {
+        for (legacy in listOf("schema-1", "schema-2", "version-2-with-identity", "version-3-without-versioned-tools")) {
             val fixture = fixture(legacy)
             val reference = suspended(fixture)
             val store = BuiltinCheckpointStore(fixture.checkpoint, fixture.journal, request())
             val (journal, payload) = BuiltinJournal.reopenCheckpoint(fixture.journal, request(), store.read(reference), emptyList())
             val current = payload.getValue("resumeState").jsonObject
-            assertEquals(JsonPrimitive(3), current["version"])
+            assertEquals(JsonPrimitive(BUILTIN_CHECKPOINT_STATE_VERSION), current["version"])
             val state = when (legacy) {
                 "schema-1" -> JsonObject(current.filterKeys { it !in identityKeys + "toolAuthoritySha256" } + ("version" to JsonPrimitive(1)))
                 "schema-2" -> JsonObject(current.filterKeys { it !in identityKeys } + ("version" to JsonPrimitive(2)))
+                "version-3-without-versioned-tools" -> JsonObject(current + ("version" to JsonPrimitive(3)))
                 else -> JsonObject(current + ("version" to JsonPrimitive(2)))
             }
             val commitment = journal.use {

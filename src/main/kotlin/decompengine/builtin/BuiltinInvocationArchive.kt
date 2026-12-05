@@ -255,6 +255,7 @@ internal fun verifyBuiltinInvocationArchive(bytes: ByteArray, identity: BuiltinI
 /** Rebuild action correlation and successful-invocation accounting without trusting receipt claims. */
 private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: JsonObject, candidateComplete: Boolean) {
     var definitions = emptyMap<String, JsonObject>()
+    var definitionVersions = emptyMap<String, JsonElement?>()
     var proposals = emptyList<JsonObject>()
     var policy: JsonObject? = null
     var activeTool: JsonObject? = null
@@ -274,6 +275,12 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
                 val tools = value.getValue("context").jsonObject.getValue("tools").jsonArray.map { it.jsonObject }
                 check(tools.map { it.getValue("name").jsonPrimitive.content }.distinct().size == tools.size)
                 definitions = tools.associate { it.getValue("name").jsonPrimitive.content to it.getValue("parameters").jsonObject }
+                definitionVersions = tools.associate { it.getValue("name").jsonPrimitive.content to it["schemaVersion"] }
+                tools.forEach { tool ->
+                    val version = tool["schemaVersion"]
+                    check((version == null) == (tool["resultSchema"] == null))
+                    if (version != null) check(version.jsonPrimitive.int > 0)
+                }
                 proposals = emptyList(); policy = null
             }
             BuiltinJournalKind.MODEL_RETRY -> { modelCalls++; attempts++ }
@@ -299,7 +306,12 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
                 activeTool = value; policy = null
             }
             BuiltinJournalKind.TOOL_RESULT -> {
-                check(value["callId"] == checkNotNull(activeTool)["id"])
+                val call = checkNotNull(activeTool)
+                check(value["callId"] == call["id"])
+                val version = definitionVersions.getValue(call.getValue("name").jsonPrimitive.content)
+                check(value["schemaVersion"] == version)
+                if (version != null) check(value["name"] == call["name"])
+                else check(value["name"] == null)
                 if (candidateComplete) check(value["failed"] == JsonPrimitive(false))
                 activeTool = null
             }

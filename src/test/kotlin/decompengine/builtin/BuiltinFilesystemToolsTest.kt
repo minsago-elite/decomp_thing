@@ -39,8 +39,12 @@ class BuiltinFilesystemToolsTest {
         val model = ModelProvider { request, _ ->
             when (step++) {
                 0 -> result(listOf(call("read_1", "read_text")))
-                1 -> { assertEquals("old source\n", request.messages.last().content); result(listOf(call("write_1", "write_text", extra = mapOf("content" to "new source\n")))) }
-                2 -> result(listOf(call("read_2", "read_text")))
+                1 -> { assertEquals(ModelToolResultIdentity("read_text", 1), request.messages.last().toolResult)
+                    assertEquals("old source\n", request.messages.last().content); result(listOf(call("write_1", "write_text", extra = mapOf("content" to "new source\n")))) }
+                2 -> {
+                    assertEquals(ModelToolResultIdentity("write_text", 1), request.messages.last().toolResult)
+                    result(listOf(call("read_2", "read_text")))
+                }
                 else -> { assertEquals("new source\n", request.messages.last().content); result() }
             }
         }
@@ -86,6 +90,7 @@ class BuiltinFilesystemToolsTest {
         val model = ModelProvider { request, _ ->
             if (step++ == 0) result(listOf(call("search", "search_text", extra = mapOf("query" to "needle"))))
             else {
+                assertEquals(ModelToolResultIdentity("search_text", 1), request.messages.last().toolResult)
                 val result = Json.parseToJsonElement(request.messages.last().content).jsonObject
                 assertTrue(result.getValue("truncated").jsonPrimitive.boolean)
                 assertEquals(100, result.getValue("matches").jsonArray.size)

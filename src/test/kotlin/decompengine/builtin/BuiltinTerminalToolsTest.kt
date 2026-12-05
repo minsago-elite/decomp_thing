@@ -173,6 +173,7 @@ class BuiltinTerminalToolsTest {
         val provider = ModelProvider { request, _ ->
             if (modelCalls++ == 0) ModelResponse("", listOf(call()), ModelFinishReason.TOOL_CALLS, ModelUsage(10, 10, false), 1)
             else {
+                assertEquals(ModelToolResultIdentity("run_process", 1), request.messages.last().toolResult)
                 val feedback = Json.parseToJsonElement(request.messages.last().content).jsonObject
                 assertTrue(feedback.getValue("passed").jsonPrimitive.boolean)
                 ModelResponse("", emptyList(), ModelFinishReason.STOP, ModelUsage(10, 10, false), 1)

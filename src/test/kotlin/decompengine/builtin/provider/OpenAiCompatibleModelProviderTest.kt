@@ -2,7 +2,10 @@ package decompengine.builtin.provider
 
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
-import decompengine.agent.AgentCancellationSource
+import decompengine.agent.*
+import decompengine.builtin.*
+import decompengine.repair.CapturedRepairStagingAuthority
+import decompengine.repair.RepairResourceBudget
 import kotlinx.serialization.json.*
 import java.net.InetSocketAddress
 import java.time.Duration
@@ -59,6 +62,44 @@ class OpenAiCompatibleModelProviderTest {
         assertIs<ModelEvent.Finished>(seen.last())
         assertEquals(1, response.attempts)
     }
+
+    @Test fun `real provider transport advertises versioned schemas and only reaches captured tool authority`() =
+        server({ exchange, ordinal ->
+            val body = Json.parseToJsonElement(exchange.requestBody.readAllBytes().decodeToString()).jsonObject
+            val definitions = body.getValue("tools").jsonArray.map { it.jsonObject.getValue("function").jsonObject }
+            assertEquals(setOf("read_text", "write_text", "search_text", "list_directory", "list_evidence", "read_evidence"),
+                definitions.map { it.getValue("name").jsonPrimitive.content }.toSet())
+            definitions.forEach {
+                assertContains(it.getValue("description").jsonPrimitive.content, "Tool schema version 1; successful result schema:")
+            }
+            if (ordinal == 1) {
+                exchange.sse(events(call(id = "approved_read", name = "read_text", args = """{"root":"project","path":"source.c"}"""),
+                    chunk(finish = "tool_calls"), usage(), "[DONE]"))
+            } else {
+                val observation = body.getValue("messages").jsonArray.last().jsonObject
+                assertEquals(JsonPrimitive("approved_read"), observation["tool_call_id"])
+                assertEquals(JsonPrimitive("original"), observation["content"])
+                exchange.sse(events(call(id = "denied_write", name = "write_text",
+                    args = """{"root":"project","path":"oracle.txt","content":"changed"}"""),
+                    chunk(finish = "tool_calls"), usage(), "[DONE]"))
+            }
+        }) { provider, count ->
+            val original = mapOf("source.c" to "original".encodeToByteArray(), "oracle.txt" to "immutable".encodeToByteArray())
+            val execution = CapturedRepairStagingAuthority.executeReceipt(BuiltinCapturedRepairHarness(provider), original,
+                setOf("source.c"), RepairResourceBudget(), { root ->
+                    AgentExecutionRequest("Inspect source", listOf(root), accessPolicy = AgentAccessPolicy(listOf(
+                        AgentPathRule(AgentWorkspacePath(root.id, "source.c"), setOf(AgentOperation.READ_FILE, AgentOperation.WRITE_FILE)),
+                        AgentPathRule(AgentWorkspacePath(root.id, "oracle.txt"), setOf(AgentOperation.READ_FILE)),
+                    )))
+                }) {}
+            assertEquals(2, count.get())
+            val proof = assertIs<BuiltinCapturedExecutionEvidence>(execution.receipt.providerEvidence)
+            assertEquals(BuiltinStop.TOOL_FAILED, proof.loop.stop)
+            assertEquals(listOf("approved_read", "denied_write"), proof.filesystemAudit.map { it.sessionId })
+            assertEquals(listOf(decompengine.acp.AcpFilesystemAuditReason.COMPLETED,
+                decompengine.acp.AcpFilesystemAuditReason.POLICY_DENIED), proof.filesystemAudit.map { it.reason })
+            for ((path, bytes) in original) assertContentEquals(bytes, execution.files.getValue(path))
+        }
 
     @Test fun `text callback occurs while server is still generating`() {
         val observed = CountDownLatch(1)

@@ -92,6 +92,32 @@ class BuiltinAgentHarnessTest {
         }
     }
 
+    @Test fun `dispatcher rejects mismatched result versions or shapes before another provider call`() {
+        val schema = buildJsonObject {
+            put("type", "object"); put("additionalProperties", false)
+            putJsonObject("properties") { putJsonObject("value") { put("type", "integer") } }
+            putJsonArray("required") { add("value") }
+        }
+        val definition = ModelToolDefinition("edit", "Fixture result contract", Session().definitions.single().parameters,
+            schemaVersion = 2, resultSchema = schema)
+        for (result in listOf(BuiltinToolResult("""{"value":1}""", schemaVersion = 1),
+            BuiltinToolResult("""{"value":"wrong"}""", schemaVersion = 2))) {
+            val base = Session()
+            var providerCalls = 0
+            val session = object : BuiltinToolSession by base {
+                override val definitions = listOf(definition)
+                override fun execute(call: ModelToolCall, control: BuiltinExecutionControl) = result
+            }
+            val receipt = BuiltinAgentHarness(ModelProvider { _, _ ->
+                providerCalls++
+                response(calls = listOf(call()))
+            }, { _, _ -> session }).executeReceipt(request()) {}
+            assertEquals(1, providerCalls)
+            assertTrue(base.closed)
+            assertEquals(BuiltinStop.TOOL_FAILED, evidence(receipt).stop)
+        }
+    }
+
     @Test fun `policy denial is audited and never runs the tool`() {
         val tools = Session(allowed = false)
         val events = mutableListOf<AgentExecutionEvent>()
