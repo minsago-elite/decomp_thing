@@ -169,7 +169,7 @@ internal storage optimization and must not merge identity, permissions or histor
 | `GET R/events?transport=poll` | `200 events` | Same retention/cursor semantics, bounded page; #174 |
 | `GET R/reports/{reportId}` | `200 report` | State may be missing/partial/unsupported/unknown; #165 |
 | `GET R/source-catalog` | `200 sourceCatalog` | Bounded flat manifest metadata; selected durable job/run; #490 |
-| `GET`, `HEAD R/reports/revision-validation` | `200 report` | Explicit graph and evidence-owner selection; checked normal summary and bounded case pages; #489, #543 |
+| `GET`, `HEAD R/reports/revision-validation` | `200 report` | Explicit graph and evidence-owner selection; checked normal summary and bounded case pages; `X-Decomp-Validation-Previews: withheld` declares withheld output previews; #489, #543, #520 |
 | `GET`, `HEAD R/validation-history` | `200 validationHistory` | Bounded finalized-attempt, baseline and failed-operation history windows; see validation history discovery |
 | `GET`, `HEAD R/revisions/{revisionId}/sources` | `200 revisionSources` | Bounded canonical input commitments for the selected persisted candidate; #490 |
 | `GET`, `HEAD R/revisions/{revisionId}/source-directories/{directoryId}` | `200 revisionDirectory` | Lazy immediate children of canonical input prefixes; use `root` for the first directory; #188 |
@@ -2213,8 +2213,11 @@ rather than silently losing one property. A configured literal still present in 
 the whole download to be withheld as JSON `null`. A download is byte-identical when nothing needs redaction. Versioned artifact content
 (`GET J/artifacts/{artifactId}/content`) applies the same report projection to the exploration report and progress
 journal families, with validators over the projected bytes and the stored digest in `X-Decomp-Artifact-SHA256`;
-source manifest, build contract and archive families remain verbatim digest-bound streams of the stored bytes. Committed job content (`sourceChunk`, the committed source-tree names in `revisionDirectory`, `revisionSources`, `revisionFile` and `sourceCatalog`, source-file downloads and the exact-byte
-validation output previews in reports) is digest-bound user data, not server configuration, and is served verbatim under job authorization. Progress events
+source manifest, build contract and archive families remain verbatim digest-bound streams of the stored bytes. Committed job content (`sourceChunk`, the committed source-tree names in `revisionDirectory`, `revisionSources`, `revisionFile` and `sourceCatalog` and source-file downloads) is digest-bound user data, not server configuration, and is served verbatim under job authorization.
+Recorded validation output previews are program output, not committed source, and pass through the listener policy as whole prefixes: a prefix
+whose bytes carry a configured credential, credential syntax or a private host path is served with `withheld: true`, an empty `hex` and null
+`text`/`textBytes` to a client that declares `X-Decomp-Validation-Previews: withheld`, and as a `partial` report without case detail to one
+that does not (see "Withheld output previews" below). Progress events
 remain allowlisted projections: journal prose, paths, usage that was not reported and any agent reasoning are never
 requested or displayed (the activity view shows "Not reported").
 
@@ -2570,7 +2573,8 @@ and reference, source and corpus digests, exact comparison policy, global input/
 counts, window/continuation numbers and stable case identities. At most20 rows retain
 four128-byte output prefixes each. Exact byte counts remain decimal strings. Each
 preview carries canonical hex, strict escaped UTF-8 when available, consumed/prefix
-byte counts and a truncation flag. Identical truncated prefixes can still belong to
+byte counts and a truncation flag, or is withheld by the redaction policy with its size
+facts only. Identical truncated prefixes can still belong to
 different full outputs. Compile-failed and compile-only rows retain null comparison,
 byte-count and preview fields; they are not skipped or successful behavior executions.
 
@@ -2714,11 +2718,76 @@ A normal selected validation result additionally checks the retained source inve
 
 Failed-operation reports recompute the retained source manifest and revision before attributing a diagnostic to the selected source. A failure before source capture, or a missing bound profile, leaves the report partial with no source-attributed failure detail. Such a report still provides neither per-case failure outcomes nor cleanup qualification.
 
+#### Withheld output previews
+
+A preview shows the same recorded bytes twice, as canonical hexadecimal and as escaped text, and both consumers
+recompute one spelling from the other. The listener redaction policy therefore never substitutes a span inside a
+preview. It decides on the whole prefix.
+
+Only the producer's own spelling is trusted. The policy decodes the hexadecimal bytes, recomputes the producer's
+preview from them and requires the served object to equal it exactly. That fixes one space between bytes in a row
+and one line feed after every sixteenth byte, a byte count equal to `prefixBytes` and to `min(totalBytes, 128)`,
+`truncated` equal to `totalBytes > prefixBytes`, a canonical decimal `totalBytes` within the producer's signed
+64-bit range, and `text`/`textBytes` equal to the escaped strict UTF-8 reading of those bytes (null when they do
+not decode). An object with the preview's field names that differs in any of these is withheld, whatever it shows.
+
+A canonical prefix is withheld when its decoded bytes carry a configured credential, credential syntax or a private
+host path. The policy checks ISO-8859-1 and UTF-8 readings and applies the same credential-syntax and
+private-path checks to complete UTF-16LE and UTF-16BE code units at either byte alignment. It also checks
+the exact UTF-8, UTF-16LE and UTF-16BE byte sequences of configured credentials and private roots. Roots use the normalized absolute path and, when available, its
+resolved real path. A complete configured root matches even when its encoding is shorter than four bytes.
+Even a literal embedded in binary data or another word withholds the whole preview.
+When the stream is truncated, a suffix of four or more bytes matching the beginning of one of those sequences
+also withholds it, including cuts inside a character. A one- to three-byte overlap alone leaves the preview
+visible. The byte matcher compares literal encodings directly, without Unicode normalization, alternative
+separator expansion or decoding of transformed output such as compressed data.
+
+A withheld preview keeps `totalBytes`, `prefixBytes` and `truncated` and carries `withheld: true`, `hex: ""`,
+`text: null` and `textBytes: null`. `withheld` is absent from every other preview, and an empty stream is never
+withheld. Byte counts, comparison flags, the case outcome, the summary and the complete-corpus comparison index are
+unchanged: they describe the retained full-byte observation, which the policy does not alter. Streams recorded as
+equal hold equal bytes, so both of their previews are withheld or neither is; consumers reject a report where they
+differ, and they do not check a withheld prefix against the comparison flag. The SPA and the legacy job page show
+"Preview withheld by the server’s privacy policy" in place of both spellings.
+
+Redaction is unconditional. How a withheld prefix is represented is negotiated, because a v1 client released before
+withheld previews cannot read one: its decoder drops the unknown `withheld` property and then rejects the whole
+report for a compared stream without prefix bytes. `GET`/`HEAD R/reports/revision-validation` accepts
+the request header `X-Decomp-Validation-Previews: withheld`, which the SPA sends on that read. Any other or repeated
+value is refused as `422 VALIDATION_FAILED` before a receipt is read. An older server ignores the header. A proxy serving a
+current workbench must forward this header for the client to receive the remaining case facts on an affected page.
+
+| Request | A page with a withheld prefix | A page without one |
+|---|---|---|
+| Declares `withheld` | `available`, with the withheld previews above and every other case fact | unchanged report |
+| Does not declare it | the same report as `partial`: `summary`, `validationCases` and `validationFailure` are null | the same unchanged report |
+
+The workbench keeps the requested case page in the saved address when a partial response omits the page number.
+Reopening the selection requests that page of the same report.
+
+The original v1 contract has no value for an absent prefix of a compared stream, requires every row of a case page
+and requires a `partial` report to carry no summary, so the undeclared response cannot keep part of the page. It
+keeps the report identity, binding, authority and acceptance fields, and its first limitation states that previews
+were withheld by the server’s privacy policy, that no output bytes are served and that no case result is
+inferred; the declared report's limitations follow it. It never carries placeholder bytes. Pages of the same
+receipt without a withheld prefix stay fully available to both kinds of client, including the summary and the
+complete-corpus comparison index.
+
+On an undeclared client, restoring a saved comparison requires its original baseline and
+comparison index. A partial baseline or a later comparison window whose selected page
+is partial triggers the saved-selection-unavailable message. The client keeps the URL
+and does not substitute another observation. Opening the affected owner directly
+still shows the partial report and its privacy limitation.
+
+The decision is made when a representation is served, from the retained receipt, so reading the same observation
+again, restoring it from a saved location and the legacy job page all reach it. The retained receipt itself is
+unchanged; this section does not describe raw receipt downloads.
+
 Server-rendered history withholds case rows and output previews when required diff evidence or owner/candidate identity is unavailable or corrupt. Both the SPA decoder and Python wire verifier independently derive escaped text from the exact hexadecimal preview, including strict UTF-8, incomplete suffixes, BOM and control/format escaping. Partial selected validation reports cannot carry a result summary or case detail.
 
 ### Save a selected validation observation
 
-The recorded-validation consumer offers an explicit JSON download only for an available observation bound to its selected job/run/revision, graph, owner, source and corpus. A normal export contains the currently inspected case page, including exact string counts, comparison flags and bounded previews. A failure export contains only the selected enclosing producer diagnostic, with no inferred case rows. The versioned export identifies its limited scope and preserves report identity; it is not a complete receipt, a full multi-page export, source content or an acceptance decision.
+The recorded-validation consumer offers an explicit JSON download only for an available observation bound to its selected job/run/revision, graph, owner, source and corpus. A normal export contains the currently inspected case page, including exact string counts, comparison flags and bounded previews. A preview the server withheld is exported as that same withheld preview: the export is built from the redacted observation already in memory and has no other source for the bytes. A failure export contains only the selected enclosing producer diagnostic, with no inferred case rows. The versioned export identifies its limited scope and preserves report identity; it is not a complete receipt, a full multi-page export, source content or an acceptance decision.
 
 Export uses the already-read observation, rechecks the shared closed wire projection and presentation semantics, strips additive private fields, and imposes a 192 KiB UTF-8 limit before producing a JSON data download. It makes no additional request or execution admission. Loading another page, refreshing, a denied read or a changed attempt removes the prior download with its prior observation. This does not qualify actual browser/download behavior, full validation export or physical D0 resource limits.
 

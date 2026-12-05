@@ -33,6 +33,55 @@ private fun selectedValidationBinding(page: RepairRecordedHistoryPage): RepairRe
     if (page.selection.evidenceRun != null) page.evidenceRuns.single().baselineValidationObservation
     else page.evidenceAttempts.single().validationObservation
 
+/** Shown wherever a recorded output prefix is withheld instead of its bytes. */
+internal const val RECORDED_VALIDATION_PREVIEW_WITHHELD = "Preview withheld by the server’s privacy policy"
+
+internal const val VALIDATION_PREVIEWS_HEADER = "X-Decomp-Validation-Previews"
+
+/**
+ * Explicit opt-in to withheld previews. A v1 client that does not send the header predates them: its decoder
+ * drops the marker and then rejects the whole report, so it receives [recordedValidationReportWithoutCaseDetail].
+ */
+internal fun validationPreviewsMayBeWithheld(values: List<String>?): Boolean {
+    if (values == null) return false
+    if (values != listOf("withheld")) throw WebAccessDenied(422, "VALIDATION_FAILED",
+        "$VALIDATION_PREVIEWS_HEADER accepts only one withheld value.")
+    return true
+}
+
+private val validationPreviewFields = listOf("originalStdoutPreview", "rebuiltStdoutPreview", "originalStderrPreview", "rebuiltStderrPreview")
+
+internal const val VALIDATION_PREVIEWS_UNSUPPORTED_LIMITATION =
+    "$RECORDED_VALIDATION_PREVIEW_WITHHELD: the server did not receive a request for withheld previews. " +
+        "Use a current workbench to read the remaining case facts. If this persists, ask your administrator to forward the X-Decomp-Validation-Previews request header. No output bytes are served and no case result is inferred from this response."
+
+/**
+ * The redacted report a client receives. Redaction is unconditional; negotiation only selects how a withheld
+ * prefix is represented. The original v1 contract has no value for an absent prefix of a compared stream, and
+ * every row of a case page is mandatory, so a page with a withheld prefix is served to such a client as the
+ * contract's existing partial report: same identity and binding, no case detail, no summary, and a stated
+ * reason. Pages without a withheld prefix are identical for both kinds of client.
+ */
+internal fun publicRecordedValidationReport(report: JsonObject, policy: WebRedactionPolicy, withheldAccepted: Boolean): JsonObject {
+    val public = publicWebApiData("report", report, policy).jsonObject
+    if (withheldAccepted) return public
+    val rows = (public["validationCases"] as? JsonObject)?.get("items") as? JsonArray ?: return public
+    val withheld = rows.any { row -> validationPreviewFields.any { field ->
+        ((row as? JsonObject)?.get(field) as? JsonObject)?.get("withheld") == JsonPrimitive(true) } }
+    return if (withheld) recordedValidationReportWithoutCaseDetail(public) else public
+}
+
+private fun recordedValidationReportWithoutCaseDetail(public: JsonObject): JsonObject = JsonObject(public + mapOf(
+    "state" to JsonPrimitive("partial"), "summary" to JsonNull, "validationCases" to JsonNull, "validationFailure" to JsonNull,
+    "limitations" to JsonArray(listOf(JsonPrimitive(VALIDATION_PREVIEWS_UNSUPPORTED_LIMITATION)) +
+        (public["limitations"] as? JsonArray).orEmpty().take(31))))
+
+/** The versioned route's response: the header is checked before any receipt is read. */
+internal fun sendRecordedValidationReport(exchange: com.sun.net.httpserver.HttpExchange, read: () -> JsonObject) {
+    val withheldAccepted = validationPreviewsMayBeWithheld(exchange.requestHeaders[VALIDATION_PREVIEWS_HEADER])
+    sendWebApiResponse(exchange, 200, "report", publicRecordedValidationReport(read(), WebRedactionPolicy.of(exchange), withheldAccepted))
+}
+
 /** One capture/projection at a time; callbacks also permit authored in-memory boundary controls. */
 internal class WebRevisionValidationReports(
     private val capture: (String, String, RepairRecordedHistorySelection) -> WebRevisionValidationCapture,

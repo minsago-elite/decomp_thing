@@ -1,0 +1,148 @@
+{
+  "apiVersion": 1,
+  "kind": "report",
+  "requestId": "request_withheld_previews",
+  "data": {
+    "reportId": "validation_0ed4f98b17c76359a75f146470ced2c734a25e8972b4acc3e436caeb81f2f1f6",
+    "binding": {
+      "jobId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "runId": "run_selected",
+      "revisionId": "root_111111111111111111111111"
+    },
+    "reportType": "revision-validation",
+    "adapterVersion": 1,
+    "producerSchemaVersion": 2,
+    "state": "available",
+    "authority": "observations",
+    "sourceArtifact": null,
+    "acceptance": "not-evaluated",
+    "acceptanceArtifactId": null,
+    "limitations": [
+      "Recorded operation observations bound to this source and corpus; not an acceptance or equivalence decision.",
+      "Integrity checks do not qualify independent containment, physical resource bounds, authentication or ACP decompilation effectiveness."
+    ],
+    "summary": {
+      "result": "failed",
+      "casesCompared": "2",
+      "sourceSha256": "52891e62ca02bbd62776cdea6769ebef0fe770395dfcfe6011734e8f6886be91"
+    },
+    "validationCases": {
+      "authority": "observations",
+      "comparisonPolicy": "exact-bytes-v1",
+      "graphSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "corpusSha256": "6d9e351abd2acf84ca8efeac5080e2d550166e590aafbfef0fb4506b06dbd574",
+      "sourceSha256": "52891e62ca02bbd62776cdea6769ebef0fe770395dfcfe6011734e8f6886be91",
+      "ownerKind": "run-baseline",
+      "ownerId": "run_00000001",
+      "normalOutcome": "behavior-checked",
+      "page": 1,
+      "pageSize": 20,
+      "totalPages": 1,
+      "totalInputs": "2",
+      "matchedInputs": "1",
+      "previousPage": null,
+      "nextPage": null,
+      "firstMismatchPage": 1,
+      "previousMismatchPage": null,
+      "nextMismatchPage": null,
+      "comparisonIndex": {
+        "referenceObservationsSha256": "a901a7e308cdac9d2f9aa1718b9849150cc8a2007af03fef722db4ea48ec68ec",
+        "mismatchBitmapHex": "02"
+      },
+      "items": [
+        {
+          "caseId": "case_6014a0e11787788be2cf4ffe53ba2e4d310aac8bb44c3f6bd762979d44a60854",
+          "ordinal": "1",
+          "outcome": "matched",
+          "exitCodeMatches": true,
+          "stdoutMatches": true,
+          "stderrMatches": true,
+          "originalStdoutBytes": "161",
+          "rebuiltStdoutBytes": "161",
+          "originalStderrBytes": "1",
+          "rebuiltStderrBytes": "1",
+          "originalStdoutPreview": {
+            "totalBytes": "161",
+            "prefixBytes": 128,
+            "hex": "",
+            "text": null,
+            "textBytes": null,
+            "truncated": true,
+            "withheld": true
+          },
+          "rebuiltStdoutPreview": {
+            "totalBytes": "161",
+            "prefixBytes": 128,
+            "hex": "",
+            "text": null,
+            "textBytes": null,
+            "truncated": true,
+            "withheld": true
+          },
+          "originalStderrPreview": {
+            "totalBytes": "1",
+            "prefixBytes": 1,
+            "hex": "0a",
+            "text": "\\n\n",
+            "textBytes": 1,
+            "truncated": false
+          },
+          "rebuiltStderrPreview": {
+            "totalBytes": "1",
+            "prefixBytes": 1,
+            "hex": "0a",
+            "text": "\\n\n",
+            "textBytes": 1,
+            "truncated": false
+          }
+        },
+        {
+          "caseId": "case_51fe494d028e8831c3952391146e53558c182aadca2816181bd8a3aefb873747",
+          "ordinal": "2",
+          "outcome": "mismatch",
+          "exitCodeMatches": true,
+          "stdoutMatches": false,
+          "stderrMatches": true,
+          "originalStdoutBytes": "161",
+          "rebuiltStdoutBytes": "21",
+          "originalStderrBytes": "1",
+          "rebuiltStderrBytes": "1",
+          "originalStdoutPreview": {
+            "totalBytes": "161",
+            "prefixBytes": 128,
+            "hex": "",
+            "text": null,
+            "textBytes": null,
+            "truncated": true,
+            "withheld": true
+          },
+          "rebuiltStdoutPreview": {
+            "totalBytes": "21",
+            "prefixBytes": 21,
+            "hex": "63 6c 65 61 6e 20 72 65 62 75 69 6c 74 20 6f 75\n74 70 75 74 0a",
+            "text": "clean rebuilt output\\n\n",
+            "textBytes": 21,
+            "truncated": false
+          },
+          "originalStderrPreview": {
+            "totalBytes": "1",
+            "prefixBytes": 1,
+            "hex": "0a",
+            "text": "\\n\n",
+            "textBytes": 1,
+            "truncated": false
+          },
+          "rebuiltStderrPreview": {
+            "totalBytes": "1",
+            "prefixBytes": 1,
+            "hex": "0a",
+            "text": "\\n\n",
+            "textBytes": 1,
+            "truncated": false
+          }
+        }
+      ]
+    },
+    "validationFailure": null
+  }
+}

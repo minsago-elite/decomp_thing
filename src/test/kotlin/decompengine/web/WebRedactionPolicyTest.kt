@@ -1,6 +1,9 @@
 package decompengine.web
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -243,16 +246,240 @@ class WebRedactionPolicyTest {
         assertFalse(policy.json(buildJsonObject { put("basePath", "/w/$canary/") }).toString().contains(canary))
     }
 
-    @Test fun `exact-byte validation previews keep their text consistent with their recorded bytes`() {
-        val preview = buildJsonObject {
-            put("totalBytes", "12"); put("prefixBytes", 12)
-            put("hex", "2f 74 6d 70 2f 65 78 61 6d 70 6c 65"); put("text", "/tmp/example")
-            put("textBytes", 12); put("truncated", false)
+    private fun wire(preview: RecordedRepairValidationPreview) = buildJsonObject {
+        put("totalBytes", preview.totalBytes.toString()); put("prefixBytes", preview.prefixBytes); put("hex", preview.hex)
+        put("text", preview.text?.let(::JsonPrimitive) ?: JsonNull); put("textBytes", preview.textBytes?.let(::JsonPrimitive) ?: JsonNull)
+        put("truncated", preview.truncated)
+    }
+
+    /** The producer's own spelling of these recorded bytes, as the versioned report serializes it. */
+    private fun bytePreview(bytes: ByteArray, total: Long = bytes.size.toLong()) = wire(canonicalRecordedValidationPreview(bytes, total))
+
+    private fun assertWithheld(preview: JsonObject, safe: JsonElement, active: WebRedactionPolicy = policy) {
+        assertEquals(buildJsonObject {
+            put("totalBytes", preview.getValue("totalBytes")); put("prefixBytes", preview.getValue("prefixBytes"))
+            put("hex", ""); put("text", JsonNull); put("textBytes", JsonNull)
+            put("truncated", preview.getValue("truncated")); put("withheld", true)
+        }, safe)
+        // The withheld projection is stable when a retained or replayed copy passes through the policy again.
+        assertEquals(safe, active.json(safe))
+    }
+
+    @Test fun `clean exact-byte validation previews keep both spellings of their recorded bytes`() {
+        for (preview in listOf(bytePreview("ordinary output\n".toByteArray()), bytePreview(byteArrayOf()),
+            bytePreview(byteArrayOf(0, -1, -61, 40)), bytePreview(ByteArray(128) { 65 }, total = 4096),
+            bytePreview(("line\r\n\t\\" + 0.toChar() + 0x202e.toChar() + "日本語").toByteArray()),
+            bytePreview(ByteArray(127) { 65 } + "€".toByteArray().copyOf(1), total = 131),
+            bytePreview(ByteArray(40) { it.toByte() }), bytePreview(ByteArray(128) { 65 }, total = Long.MAX_VALUE))) {
+            val report = buildJsonObject { put("message", "see /tmp/example"); put("originalStdoutPreview", preview) }
+            val safe = policy.json(report).jsonObject
+            assertSame(preview, safe.getValue("originalStdoutPreview"))
+            assertEquals("see [private-path]", safe.getValue("message").jsonPrimitive.content)
         }
-        val report = buildJsonObject { put("message", "see /tmp/example"); put("expected", preview) }
-        val safe = policy.json(report).jsonObject
-        assertEquals(preview, safe.getValue("expected"))
-        assertEquals("see [private-path]", safe.getValue("message").jsonPrimitive.content)
+    }
+
+    @Test fun `exact-byte validation previews carrying a private path or credential are withheld in both spellings`() {
+        val outputs = listOf("/tmp/example", "cwd=/home/someone/work\n", "open /srv/decomp-private-store/a/input.elf",
+            "C:\\Users\\someone\\secret.txt", "key $canary end", "Authorization: Bearer abcdefghijkl", "password=hunter2",
+            "https://user:pa55@example.test/x")
+        for (output in outputs) for (active in listOf(policy, WebRedactionPolicy.BASELINE)) {
+            if (active === WebRedactionPolicy.BASELINE && (canary in output || "decomp-private-store" in output)) continue
+            val preview = bytePreview(output.toByteArray())
+            val report = buildJsonObject { put("originalStdoutPreview", preview); put("rebuiltStdoutPreview", bytePreview("ok".toByteArray())) }
+            val safe = active.json(report).jsonObject
+            assertWithheld(preview, safe.getValue("originalStdoutPreview"), active)
+            assertEquals(report.getValue("rebuiltStdoutPreview"), safe.getValue("rebuiltStdoutPreview"))
+            val served = safe.toString()
+            assertFalse(preview.getValue("hex").jsonPrimitive.content in served, output)
+            assertFalse(output in served, output)
+        }
+    }
+
+    @Test fun `a credential inside bytes that are not UTF-8 text still withholds the hexadecimal preview`() {
+        val bytes = byteArrayOf(0, -1) + canary.toByteArray() + byteArrayOf(-61, 40)
+        val preview = bytePreview(bytes)
+        assertEquals(JsonNull, preview.getValue("text"))
+        val safe = policy.json(preview)
+        assertWithheld(preview, safe)
+        assertFalse(preview.getValue("hex").jsonPrimitive.content.substring(6, 30) in safe.toString())
+    }
+
+    @Test fun `a truncated preview that stops inside a configured credential is withheld`() {
+        for (kept in listOf(4, 10, canary.length - 1)) {
+            val bytes = ByteArray(128 - kept) { 65 } + canary.take(kept).toByteArray()
+            assertWithheld(bytePreview(bytes, total = 4096), policy.json(bytePreview(bytes, total = 4096)))
+            // The same bytes as a complete stream contain no credential: nothing follows the prefix.
+            val complete = bytePreview(bytes)
+            assertSame(complete, policy.json(complete))
+        }
+        val unrelated = ByteArray(125) { 65 } + canary.take(3).toByteArray()
+        assertEquals(bytePreview(unrelated, total = 4096), policy.json(bytePreview(unrelated, total = 4096)))
+    }
+
+    @Test fun `truncated credential overlap is measured in bytes even inside a UTF-8 character`() {
+        val secret = "日本語-canary-for-validation"
+        val active = WebRedactionPolicy.create(mapOf("DECOMP_TEST_TOKEN" to secret), emptyList(), emptyList())
+        for (count in listOf(3, 4, 6)) {
+            val bytes = ByteArray(128 - count) { 65 } + secret.toByteArray().copyOf(count)
+            val preview = bytePreview(bytes, total = 4096)
+            if (count < 4) assertSame(preview, active.json(preview))
+            else assertWithheld(preview, active.json(preview), active)
+        }
+    }
+
+    @Test fun `unconfigured credential syntax and private paths are withheld in UTF-16 previews`() {
+        val active = WebRedactionPolicy.create(emptyMap(), emptyList(), emptyList())
+        for (encoding in listOf(Charsets.UTF_16LE, Charsets.UTF_16BE)) {
+            for (offset in 0..1) {
+                for (sensitive in listOf("token=fixture-value", "/home/fixture/output")) {
+                    val bytes = ByteArray(offset) + sensitive.toByteArray(encoding)
+                    val complete = bytePreview(bytes)
+                    assertWithheld(complete, active.json(complete), active)
+
+                    val cut = bytePreview(bytes.copyOf(128), total = 140)
+                    assertWithheld(cut, active.json(cut), active)
+                }
+                val clean = bytePreview(ByteArray(offset) + "ordinary output".toByteArray(encoding))
+                assertSame(clean, active.json(clean))
+            }
+        }
+    }
+
+    @Test fun `configured roots and credentials are withheld across byte encodings and cut positions`() {
+        val root = Path.of("/設備", "unused", "..", "store")
+        val credential = "仮想🔑example-value"
+        val active = WebRedactionPolicy.create(mapOf("EXAMPLE_TOKEN" to credential), emptyList(), listOf(root))
+        for (literal in listOf(root.normalize().toString(), credential)) {
+            for (charset in listOf(Charsets.UTF_8, Charsets.UTF_16LE, Charsets.UTF_16BE)) {
+                val encoded = literal.toByteArray(charset)
+                val full = bytePreview(byteArrayOf(-1) + encoded + byteArrayOf(42))
+                assertWithheld(full, active.json(full), active)
+                for (count in 1 until encoded.size) {
+                    val bytes = ByteArray(128 - count) { 65 } + encoded.copyOf(count)
+                    val cut = bytePreview(bytes, total = 300)
+                    if (count >= 4) assertWithheld(cut, active.json(cut), active)
+                    else assertSame(cut, active.json(cut))
+                    val complete = bytePreview(bytes)
+                    assertSame(complete, active.json(complete))
+                }
+            }
+        }
+    }
+
+    @Test fun `a complete short private root is withheld regardless of its encoded length`() {
+        for (root in listOf(Path.of("/zx"), Path.of("/q"), Path.of("/"))) {
+            val active = WebRedactionPolicy.create(emptyMap(), emptyList(), listOf(root))
+            for (charset in listOf(Charsets.UTF_8, Charsets.UTF_16LE, Charsets.UTF_16BE)) {
+                val bytes = root.resolve("fixture").toString().toByteArray(charset)
+                val preview = bytePreview(byteArrayOf(65) + bytes)
+                assertWithheld(preview, active.json(preview), active)
+                val clean = bytePreview("fixture".toByteArray(charset))
+                assertSame(clean, active.json(clean))
+            }
+        }
+    }
+
+    @Test fun `a root longer than the entire preview is only a match at a truncated boundary`() {
+        val prefix = "/store/" + "p".repeat(121)
+        val active = WebRedactionPolicy.create(emptyMap(), emptyList(), listOf(Path.of("$prefix/private")))
+        val bytes = prefix.toByteArray()
+        val complete = bytePreview(bytes)
+        assertSame(complete, active.json(complete))
+        val cut = bytePreview(bytes, total = 160)
+        assertWithheld(cut, active.json(cut), active)
+        val different = bytePreview(bytes.copyOf().also { it[127] = 42 }, total = 160)
+        assertSame(different, active.json(different))
+    }
+
+    @Test fun `only the producer's canonical spelling of a preview is served`() {
+        // Harmless bytes throughout: each object is withheld only because it is not what the producer writes.
+        val bytes = ("ok\n" + "x".repeat(21)).toByteArray(); val clean = bytePreview(bytes)
+        assertSame(clean, policy.json(clean))
+        val hex = clean.getValue("hex").jsonPrimitive.content; val text = clean.getValue("text").jsonPrimitive.content
+        assertEquals('\n', hex[47]); assertEquals("ok\\n\n" + "x".repeat(21), text)
+        fun with(vararg fields: Pair<String, JsonElement>) = JsonObject(clean + fields)
+        fun hex(value: String) = with("hex" to JsonPrimitive(value))
+        fun text(value: String?, consumed: Int? = bytes.size) = with("text" to (value?.let(::JsonPrimitive) ?: JsonNull),
+            "textBytes" to (consumed?.let(::JsonPrimitive) ?: JsonNull))
+        val truncated = bytePreview(ByteArray(128) { 65 }, total = 300)
+        val malformed = bytePreview(byteArrayOf(0, -1, 10))
+        val crafted = mapOf(
+            // Separators: one space inside a row and one line feed after every sixteenth byte, nothing else.
+            "row separator" to hex(hex.replace('\n', ' ')),
+            "line feed inside a row" to hex(hex.replaceFirst(' ', '\n')),
+            "doubled separator" to hex(hex.replaceFirst(" ", "  ")),
+            "trailing separator" to hex("$hex "), "leading separator" to hex(" $hex"),
+            "carriage return" to hex(hex.replace("\n", "\r\n")), "tab" to hex(hex.replaceFirst(' ', '\t')),
+            "unseparated" to hex(hex.replace(" ", "").replace("\n", "")), "uppercase" to hex(hex.uppercase()),
+            "odd digit" to hex(hex.dropLast(1)), "not hexadecimal" to hex(hex.dropLast(2) + "zz"),
+            // Count: the bytes shown are exactly the first min(total, 128) observed bytes.
+            "missing byte" to hex(hex.dropLast(3)), "extra byte" to hex("$hex 78"),
+            "prefix above bytes" to with("prefixBytes" to JsonPrimitive(bytes.size + 1)),
+            "prefix below bytes" to with("prefixBytes" to JsonPrimitive(bytes.size - 1)),
+            "total below prefix" to with("totalBytes" to JsonPrimitive("3")),
+            "total above a short prefix" to with("totalBytes" to JsonPrimitive("4096"), "truncated" to JsonPrimitive(true)),
+            "truncation flag" to with("truncated" to JsonPrimitive(true)),
+            "untruncated long stream" to JsonObject(truncated + ("truncated" to JsonPrimitive(false))),
+            "129 bytes" to JsonObject(truncated + mapOf("hex" to JsonPrimitive(truncated.getValue("hex").jsonPrimitive.content + "\n41"),
+                "prefixBytes" to JsonPrimitive(129), "text" to JsonPrimitive("A".repeat(129)), "textBytes" to JsonPrimitive(129))),
+            "padded total" to with("totalBytes" to JsonPrimitive("0${bytes.size}")), "signed total" to with("totalBytes" to JsonPrimitive("+${bytes.size}")),
+            "numeric total" to with("totalBytes" to JsonPrimitive(bytes.size)), "total above the producer range" to
+                JsonObject(truncated + ("totalBytes" to JsonPrimitive("18446744073709551615"))),
+            "fractional prefix" to with("prefixBytes" to JsonPrimitive(24.0)), "string prefix" to with("prefixBytes" to JsonPrimitive("24")),
+            "negative prefix" to with("prefixBytes" to JsonPrimitive(-24)),
+            // Escaped text: exactly the producer's escaping of the strict UTF-8 reading, with its consumed byte count.
+            "fabricated text" to text("fabricated".padEnd(24, '.')), "unescaped line feed" to text("ok\n" + "x".repeat(21)),
+            "escape without its line feed" to text("ok\\n" + "x".repeat(21)), "different escape" to text("ok\\u000a" + "x".repeat(21)),
+            "trailing text" to text("$text!"), "shortened text" to text(text.dropLast(1)), "empty text" to text("", 0),
+            "absent text for valid UTF-8" to text(null, null), "text without a count" to text(text, null),
+            "count without text" to text(null), "count below the text" to text(text, bytes.size - 1),
+            "count above the text" to text(text, bytes.size + 1), "numeric text" to with("text" to JsonPrimitive(7)),
+            "string count" to with("textBytes" to JsonPrimitive("24")),
+            "text for malformed bytes" to JsonObject(malformed + mapOf("text" to JsonPrimitive("\\u0000\uFFFD\\n\n"), "textBytes" to JsonPrimitive(3))),
+            "partial text for malformed bytes" to JsonObject(malformed + mapOf("text" to JsonPrimitive("\\u0000"), "textBytes" to JsonPrimitive(1))),
+            // A lone UTF-16 surrogate cannot come from strict UTF-8, alone or in place of a real pair.
+            "lone high surrogate" to text("ok\\n\n" + "x".repeat(20) + "\uD83D"), "lone low surrogate" to text("\uDE00k\\n\n" + "x".repeat(21)),
+            "reversed surrogate pair" to text("ok\\n\n" + "x".repeat(19) + "\uDE00\uD83D"),
+            "flag as text" to with("truncated" to JsonPrimitive("false")), "absent flag" to with("truncated" to JsonNull),
+            "absent hexadecimal" to with("hex" to JsonNull),
+            // Only the policy may mark a preview withheld; a marked object never keeps recorded bytes.
+            "marked with bytes" to JsonObject(clean + ("withheld" to JsonPrimitive(true))),
+            "marked not withheld" to JsonObject(clean + ("withheld" to JsonPrimitive(false))),
+        )
+        for ((name, value) in crafted) {
+            val safe = policy.json(value).jsonObject
+            assertEquals(JsonPrimitive(""), safe.getValue("hex"), name)
+            assertEquals(JsonNull, safe.getValue("text"), name); assertEquals(JsonNull, safe.getValue("textBytes"), name)
+            assertEquals(JsonPrimitive(true), safe.getValue("withheld"), name)
+            assertEquals(safe, policy.json(safe), name)
+            for (shown in listOf("6f 6b", "xxxx", "fabricated", "41 41")) assertFalse(shown in safe.toString(), name)
+        }
+        // A real surrogate pair is ordinary text when the bytes hold that character.
+        val emoji = bytePreview("ok \uD83D\uDE00".toByteArray()); assertSame(emoji, policy.json(emoji))
+    }
+
+    @Test fun `objects shaped like a byte preview cannot smuggle a value past the policy`() {
+        val clean = bytePreview("ok".toByteArray())
+        fun with(vararg fields: Pair<String, JsonElement>) = JsonObject(clean + fields)
+        val crafted = listOf(
+            with("text" to JsonPrimitive("key $canary end")),
+            with("text" to JsonPrimitive("/home/someone/x")),
+            with("hex" to JsonPrimitive(canary)),
+            with("totalBytes" to JsonPrimitive(canary)),
+            JsonObject(bytePreview("/tmp/example".toByteArray()) + ("withheld" to JsonPrimitive(true))),
+        )
+        for (value in crafted) {
+            val safe = policy.json(value).jsonObject
+            assertEquals(JsonPrimitive(""), safe.getValue("hex"), value.toString())
+            assertEquals(JsonNull, safe.getValue("text")); assertEquals(JsonNull, safe.getValue("textBytes"))
+            assertEquals(JsonPrimitive(true), safe.getValue("withheld"))
+            assertFalse(canary in safe.toString()); assertFalse("/home/someone" in safe.toString())
+            assertEquals(safe, policy.json(safe))
+        }
+        assertTrue(policy.withholdsBytePreview(canonicalRecordedValidationPreview("/tmp/e".toByteArray(), 6)))
+        assertFalse(policy.withholdsBytePreview(canonicalRecordedValidationPreview("ok".toByteArray(), 2)))
+        assertFalse(policy.withholdsBytePreview(canonicalRecordedValidationPreview(byteArrayOf(), 0)))
+        assertTrue(policy.withholdsBytePreview(RecordedRepairValidationPreview(2, 2, "6f 6b", "no", 2)))
     }
 
     @Test fun `committed source tree names keep their exact unique ordered spellings`() {
