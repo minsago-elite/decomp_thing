@@ -58,10 +58,19 @@ REQUEST_TARGET = re.compile(
     r"(?i)(\b(?:GET|POST|HEAD|PUT|DELETE|OPTIONS|PATCH)\s+)(\S+)(\s+HTTP/[0-9.]+)"
 )
 LOCATION = re.compile(r"(?i)(\bLocation\s*:\s*)(\S+)")
-HEADER_FIELD = re.compile(r"^\s*([!#$%&'*+.^_`|~0-9A-Za-z-]+)[ \t]*:")
+FIELD_TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]"
+HEADER_FIELD = re.compile(rf"(?<!{FIELD_TOKEN})({FIELD_TOKEN}+)[ \t]*:")
+URL_SYNTAX = re.compile(rf"(?i)(?<!{FIELD_TOKEN})https?://(?:[^/\s@?#\"'<>]+@)?")
+RELATIVE_USERINFO = re.compile(
+    r"(?i)(^Location\s*:\s*)//[^/\s@?#\"'<>]+@"
+)
 HTTP_FIELDS = {"host", "location", "content-length", "content-type", "date", "last-modified"}
 SOURCE_FIELDS = {"types", "uris", "suites", "components", "architectures", "signed-by"}
 APT_PROGRESS = re.compile(r"^(?:Get|Hit|Ign|Err):[0-9]+\s+https?://\S+")
+REPLAY_PREFIX = re.compile(
+    r"[ \t]*(?:#\d+(?:[ \t]+\d+(?:\.\d+)?(?=[ \t]))?|\d+\.\d+|[<>]|"
+    r"(?:<=|=>)[ \t]+(?:Recv|Send) header:)[ \t]"
+)
 
 
 class Refusal(Exception):
@@ -142,9 +151,13 @@ with os.fdopen(os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK), "rb") as strea
     if not stat.S_ISREG(info.st_mode) or info.st_size > cap:
         raise SystemExit(1)
     data = stream.read(cap + 1)
-    if len(data) > cap:
+    if len(data) != info.st_size or len(data) > cap:
         raise SystemExit(1)
-    print(hashlib.sha256(data).hexdigest())
+    digest = hashlib.sha256(data).hexdigest()
+    final = os.fstat(stream.fileno())
+    if final.st_size != info.st_size or final.st_mtime_ns != info.st_mtime_ns:
+        raise SystemExit(1)
+    print(digest)
 '''
 
 
@@ -178,9 +191,9 @@ def sanitize_output(raw: bytes) -> bytes:
     source_stanzas = False
     previous_header = False
     for line in text.splitlines():
-        # Strip the BuildKit prefix for classification only, leaving any
-        # indentation of a folded HTTP header visible.
-        payload = re.sub(r"^\s*#\d+(?:[ \t]+[0-9]+(?:\.[0-9]+)?(?=[ \t]))?[ \t]", "", line)
+        # Unwrap replay and trace prefixes before classifying, leaving
+        # continuation indentation intact at the innermost layer.
+        payload = _without_buildkit_prefix(line)
         if previous_header and payload.startswith((" ", "\t")):
             lines.append("[REDACTED_SECRET_FIELD]")
             continue
@@ -189,21 +202,34 @@ def sanitize_output(raw: bytes) -> bytes:
             source_stanzas = True
         elif normalized == "DIAG_SOURCE_STANZAS_END":
             source_stanzas = False
-        header = HEADER_FIELD.match(payload)
-        previous_header = False
-        if header:
-            field = header.group(1).lower()
-            if not (source_stanzas and field in SOURCE_FIELDS):
-                progress = APT_PROGRESS.match(normalized)
-                if progress:
-                    # APT progress labels aren't HTTP headers. Retain only
-                    # their label and endpoint, not arbitrary trailing text.
-                    line = progress.group()
-                else:
-                    previous_header = True
-                    if field not in HTTP_FIELDS:
-                        lines.append("[REDACTED_SECRET_FIELD]")
-                        continue
+        progress = APT_PROGRESS.match(normalized)
+        if progress:
+            # APT progress labels aren't HTTP headers. Retain only their
+            # label and endpoint, not arbitrary trailing text.
+            line = progress.group()
+        # Ignore only the structural colons of known diagnostic records
+        # and URL syntax whose userinfo will be removed below. Scan the
+        # original text so URL rewriting cannot hide an unknown field.
+        scan = _without_buildkit_prefix(line).strip()
+        if progress:
+            scan = re.sub(r"^(?:Get|Hit|Ign|Err):[0-9]+\s+", "", scan)
+        scan = re.sub(r"^201 URI Done:\s+(?:(?:sqv|gpgv):(?=/))?", "", scan)
+        scan = re.sub(r"^Signature verification succeeded:\s+", "", scan)
+        scan = URL_SYNTAX.sub(" ", scan)
+        scan = RELATIVE_USERINFO.sub(r"\1//", scan)
+        date = re.fullmatch(
+            r"(?i)(Date|Last-Modified)\s*:\s*[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} "
+            r"\d{2}:\d{2}:\d{2} GMT", scan
+        )
+        if date:
+            scan = date.group(1) + ":"
+        fields = {match.group(1).lower() for match in HEADER_FIELD.finditer(scan)}
+        allowed = HTTP_FIELDS | SOURCE_FIELDS if source_stanzas else HTTP_FIELDS
+        previous_header = bool(fields) or progress is not None
+        if fields - allowed:
+            previous_header = True
+            lines.append("[REDACTED_SECRET_FIELD]")
+            continue
         line = REQUEST_TARGET.sub(
             lambda match: match.group(1) + _safe_target(match.group(2)) + match.group(3), line
         )
@@ -212,6 +238,7 @@ def sanitize_output(raw: bytes) -> bytes:
         )
         line = URL.sub(lambda match: _safe_url(match.group(0)), line)
         if SECRET_LINE.search(line):
+            previous_header = True
             lines.append("[REDACTED_SECRET_FIELD]")
             continue
         line = BEARER.sub("Bearer [REDACTED]", line)
@@ -276,7 +303,10 @@ def _block(sanitized: bytes, begin: bytes, end: bytes) -> bytes:
 
 
 def _without_buildkit_prefix(line: str) -> str:
-    return re.sub(r"^\s*#\d+\s+(?:[0-9]+(?:\.[0-9]+)?\s+)?", "", line)
+    offset = 0
+    while match := REPLAY_PREFIX.match(line, offset):
+        offset = match.end()
+    return line[offset:]
 
 
 def summarize_verifier_observations(sanitized: bytes) -> dict:

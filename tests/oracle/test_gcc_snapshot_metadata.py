@@ -431,6 +431,17 @@ class RecipeAndSanitizerTest(unittest.TestCase):
                 "X.Custom_Header: header-fixture-secret",
                 "#1 2.002 X-Debug: HTTP/1.1 200 header-fixture-secret",
                 "#1 2.003 X-Debug: Location: /header-fixture-secret",
+                "0.123 X-Auth-Token: HTTP/1.1 200 replay-fixture-secret",
+                "> X-Auth-Token: Location: /trace-fixture-secret",
+                "#1 2.009 < X-Auth-Token: Location: /trace-fixture-secret",
+                "#1 2.010 #2 0.123 > X-Auth-Token: HTTP/1.1 200 nested-fixture-secret",
+                "#1 2.011 #2 0.124 >  nested-fold-fixture-secret",
+                "#1 2.012 Content-Type: text/plain X-Other: Location: /embedded-fixture-secret",
+                "0.125 <= Recv header: X-Auth-Token: HTTP/1.1 200 trace-fixture-secret",
+                "0.126 <= Recv header:  nested-fold-fixture-secret",
+                "#1 2.013 unknown trace X-Auth-Token: Location: /embedded-fixture-secret",
+                "#1 2.014 X-https://url-header-fixture-secret",
+                "#1 2.015 https://X-Auth-Token: url-header-fixture-secret",
                 "#1 2.004 GET /index?token=header-fixture-secret HTTP/1.1",
                 "#1 2.005 Host: snapshot.example",
                 "#1 2.006 Content-Length: 42",
@@ -470,8 +481,11 @@ class RecipeAndSanitizerTest(unittest.TestCase):
             receipt_path = output / "receipt.json"
             receipt = json.loads(receipt_path.read_bytes())
             for retained in (output / "apt-diagnostic.log", receipt_path):
-                with self.subTest(retained=retained.name):
-                    self.assertNotIn(b"header-fixture-secret", retained.read_bytes())
+                for secret in (b"header-fixture-secret", b"replay-fixture-secret", b"trace-fixture-secret",
+                               b"nested-fixture-secret", b"nested-fold-fixture-secret",
+                               b"embedded-fixture-secret", b"url-header-fixture-secret"):
+                    with self.subTest(retained=retained.name, secret=secret):
+                        self.assertNotIn(secret, retained.read_bytes())
             self.assertEqual("complete", receipt["status"])
             self.assertEqual(2, receipt["schemaVersion"])
             self.assertTrue(receipt["provenance"]["worktreeClean"])
@@ -538,11 +552,49 @@ class RecipeAndSanitizerTest(unittest.TestCase):
             self.assertIsNone(oversized_receipt["builderEvidenceSha256"])
             self.assertTrue(oversized_receipt["process"]["complete"])
             self.assertIn("provenance", oversized_receipt["error"])
+
+            builder.write_bytes(b"abcdef")
+            truncation_source = diagnostic.BUILDER_HASH_SOURCE.replace(
+                "    data = stream.read(cap + 1)",
+                "    os.truncate(sys.argv[1], 3)\n    data = stream.read(cap + 1)",
+            )
+            self.assertNotEqual(diagnostic.BUILDER_HASH_SOURCE, truncation_source)
+            truncated_relative = str((scratch / "truncated-builder").relative_to(ROOT))
+            with patch.object(diagnostic, "BUILDER_EVIDENCE", builder), \
+                 patch.object(diagnostic, "BUILDER_HASH_SOURCE", truncation_source), \
+                 patch.object(diagnostic, "_git_value", side_effect=lambda *args, **kwargs: git_values.get(args)):
+                truncated_status, truncated_output = diagnostic.capture(
+                    truncated_relative, "unix:///run/docker.sock", environ=late_env,
+                )
+            truncated_receipt = json.loads((truncated_output / "receipt.json").read_bytes())
+            self.assertEqual(b"abc", builder.read_bytes())
+            self.assertNotEqual(0, truncated_status)
+            self.assertEqual("incomplete", truncated_receipt["status"])
+            self.assertIsNone(truncated_receipt["builderEvidenceSha256"])
+            self.assertTrue(truncated_receipt["process"]["complete"])
+            self.assertIn("provenance", truncated_receipt["error"])
         finally:
             shutil.rmtree(scratch)
 
 
 class ProcessBoundsTest(unittest.TestCase):
+    def test_builder_hash_rejects_file_changed_during_read(self):
+        (ROOT / "build").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as scratch:
+            builder = Path(scratch) / "builder.txt"
+            original = diagnostic.BUILDER_HASH_SOURCE
+            for mutation in (
+                '    os.truncate(sys.argv[1], 3)\n    data = stream.read(cap + 1)',
+                '    data = stream.read(cap + 1)\n'
+                '    os.utime(sys.argv[1], ns=(info.st_atime_ns, info.st_mtime_ns + 1000000000))',
+            ):
+                with self.subTest(mutation=mutation):
+                    builder.write_bytes(b"abcdef")
+                    source = original.replace("    data = stream.read(cap + 1)", mutation)
+                    self.assertNotEqual(original, source)
+                    with patch.object(diagnostic, "BUILDER_HASH_SOURCE", source):
+                        self.assertIsNone(diagnostic._builder_evidence_hash(builder, time.monotonic() + 5))
+
     def test_builder_hash_does_not_run_past_provenance_deadline(self):
         (ROOT / "build").mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=ROOT / "build") as scratch:
