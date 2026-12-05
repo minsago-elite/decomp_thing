@@ -7,6 +7,7 @@ import decompengine.oracle.gcc.GccKotlinBootClasspathReference
 import decompengine.oracle.fulltree.FullTreeFunctionObservationRuntimeArtifactRole
 import decompengine.oracle.gcc.gccIndependentMachineCallJvmArguments
 import decompengine.oracle.fulltree.OracleNativeLibraries
+import decompengine.testing.ChildJvm
 import java.io.File
 import java.util.concurrent.TimeUnit
 import java.net.URLClassLoader
@@ -235,8 +236,7 @@ class IndependentMachineCallWorkerV1Test {
         assertFailsWith<IllegalArgumentException> { gccIndependentMachineCallJvmArguments(root, root.resolve("native")) }
         fun launch(name: String, jvmArguments: List<String>): Pair<Int, String> {
             val log = root.resolve("$name.log")
-            val process = ProcessBuilder(listOf(Path.of(System.getProperty("java.home"), "bin/java").toString(),
-                "-Xmx256m", "-XX:-UsePerfData") + jvmArguments + listOf("-cp", classpath,
+            val process = ProcessBuilder(ChildJvm.command("-Xmx256m", *jvmArguments.toTypedArray(), "-cp", classpath,
                 IndependentMachineCallWorkerV1::class.java.name, requestPath.toString(), "0".repeat(64)))
                 .directory(root.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).apply {
                     environment().clear()
@@ -283,11 +283,11 @@ class IndependentMachineCallWorkerV1Test {
                 reports.resolve("independent-machine-call-observations.json"))
             val requestPath = Files.write(root.resolve("request.json"), request.canonicalBytes)
             val requestSha = OracleArtifacts.sha256(request.canonicalBytes)
-            val process = ProcessBuilder(listOf(Path.of(System.getProperty("java.home"), "bin/java").toString(), "-Xmx512m",
-                "-XX:-UsePerfData") + gccIndependentMachineCallJvmArguments(root,
-                    Path.of(checkNotNull(System.getProperty("decompengine.oracle.nativeLibraryDirectory")))) +
-                listOf("-cp", classpath, IndependentMachineCallWorkerV1::class.java.name,
-                    requestPath.toString(), requestSha)).directory(root.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).apply {
+            val process = ProcessBuilder(ChildJvm.command("-Xmx512m",
+                *gccIndependentMachineCallJvmArguments(root,
+                    Path.of(checkNotNull(System.getProperty("decompengine.oracle.nativeLibraryDirectory")))).toTypedArray(),
+                "-cp", classpath, IndependentMachineCallWorkerV1::class.java.name,
+                requestPath.toString(), requestSha)).directory(root.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).apply {
                     environment().clear()
                     environment()["HOME"] = home.toString()
                     environment()["TMPDIR"] = temporary.toString()
