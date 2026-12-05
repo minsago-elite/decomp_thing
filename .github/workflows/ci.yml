@@ -164,7 +164,7 @@ jobs:
     name: Packaged web contracts and browser
     runs-on: ubuntu-24.04
     # The structure stack also runs both cold-process and paged budget profiles.
-    timeout-minutes: 60
+    timeout-minutes: 35
     permissions:
       contents: read
     defaults:
