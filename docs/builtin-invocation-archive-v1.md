@@ -71,3 +71,10 @@ lineage still require ACP receipts. This document is the built-in producer/verif
 provider-neutral integration; it has not relaxed those gates. Factory provenance, immutable repair
 history publication, project archive registration, compile/full retained-regression acceptance,
 rollback lineage and comparative release evidence still require implementation and qualification.
+
+Versioned tool observations additionally bind the registered tool name, call ID and schema
+version. Verification checks every versioned result schema against a finite, non-executable
+vocabulary and the known built-in contract, and validates successful text/JSON results against
+it. Structured result redaction preserves JSON shape; only an exact redaction marker may
+substitute for a masked integer, never a missing field or a container. Historical unversioned
+tool records retain opaque-string verification and are not retrospectively assigned a schema.

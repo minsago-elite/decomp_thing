@@ -21,7 +21,7 @@ class BuiltinInvocationArchiveTest {
     private data class Invocation(val configuration: BuiltinJournalConfiguration, val request: AgentExecutionRequest,
         val receipt: AgentExecutionReceipt, val identity: BuiltinInvocationArchiveIdentity, val secrets: List<String>)
     private fun invocation(name: String = "invocation", ending: String = "done", declaredSecrets: List<String> = listOf("private-secret"),
-        echoedProviderState: String = ""): Invocation {
+        echoedProviderState: String = "", firstCalls: List<ModelToolCall> = listOf(write())): Invocation {
         val root = Files.createDirectory(directory.resolve(name))
         Files.setPosixFilePermissions(root, PosixFilePermissions.fromString("rwx------"))
         val source = BuiltinWorkspaceSnapshot.capture(base.mapKeys { AgentWorkspacePath("project", it.key) })
@@ -29,7 +29,7 @@ class BuiltinInvocationArchiveTest {
             "b".repeat(64), "c".repeat(64)))
         var turns = 0
         val provider = ModelProvider { _, _ ->
-            if (turns++ == 0) response(listOf(write()), text = echoedProviderState)
+            if (turns++ == 0) response(firstCalls, text = echoedProviderState)
             else when (ending) {
                 "failed" -> throw ModelProviderException(ModelFailureKind.TRANSPORT, usage = ModelUsage(80, 7, true))
                 "refused" -> response(finish = ModelFinishReason.REFUSED, text = echoedProviderState)
@@ -222,9 +222,13 @@ class BuiltinInvocationArchiveTest {
     }
 
     @Test fun `rehashed journals reject invalid tool correlation schemas and usage but retain legacy archive verification`() {
-        val invocation = invocation()
+        val search = ModelToolCall("search1", "search_text", buildJsonObject {
+            put("root", "project"); put("path", "source.c"); put("query", "candidate")
+        })
+        val invocation = invocation(firstCalls = listOf(write(), search))
         val original = root(capture(invocation))
-        for (damage in listOf("result", "schema", "result-version", "result-tool", "usage", "legacy")) {
+        for (damage in listOf("result", "schema", "result-version", "result-tool", "result-schema",
+            "result-schema-weakened", "result-body", "result-redacted-shape", "usage", "legacy", "legacy-tools")) {
             var previous = "0".repeat(64)
             var totalBytes = 0L
             fun sorted(value: JsonElement): JsonElement = when (value) {
@@ -240,16 +244,45 @@ class BuiltinInvocationArchiveTest {
                     val changed = if (damage == "result-version") "schemaVersion" to JsonPrimitive(2) else "name" to JsonPrimitive("other")
                     record = JsonObject(record + ("payload" to JsonObject(record.getValue("payload").jsonObject + changed)))
                 }
-                if (damage == "schema" && record["kind"] == JsonPrimitive("MODEL_REQUEST")) {
+                if (damage in setOf("result-body", "result-redacted-shape") && record["kind"] == JsonPrimitive("TOOL_RESULT") &&
+                    record.getValue("payload").jsonObject["callId"] == JsonPrimitive("search1")) {
+                    val content = if (damage == "result-body") """{"truncated":false,"matches":[{"line":"not an integer","text":"candidate"}]}"""
+                        else """{"truncated":false,"matches":"[REDACTED]"}"""
+                    record = JsonObject(record + ("payload" to JsonObject(record.getValue("payload").jsonObject + ("content" to JsonPrimitive(content)))))
+                }
+                if (damage in setOf("schema", "result-schema", "result-schema-weakened", "legacy-tools") &&
+                    record["kind"] == JsonPrimitive("MODEL_REQUEST")) {
                     val payload = record.getValue("payload").jsonObject
                     val context = payload.getValue("context").jsonObject
                     val tools = context.getValue("tools").jsonArray.map { tool ->
                         val definition = tool.jsonObject
-                        if (definition["name"] == JsonPrimitive("write_text")) JsonObject(definition +
-                            ("parameters" to JsonObject(definition.getValue("parameters").jsonObject +
-                                ("\$ref" to JsonPrimitive("https://invalid.example/schema"))))) else definition
+                        when {
+                            damage == "legacy-tools" -> JsonObject(definition - setOf("schemaVersion", "resultSchema"))
+                            damage == "schema" && definition["name"] == JsonPrimitive("write_text") -> JsonObject(definition +
+                                ("parameters" to JsonObject(definition.getValue("parameters").jsonObject +
+                                    ("\$ref" to JsonPrimitive("https://invalid.example/schema")))))
+                            damage == "result-schema" && definition["name"] == JsonPrimitive("search_text") -> JsonObject(definition +
+                                ("resultSchema" to JsonObject(definition.getValue("resultSchema").jsonObject +
+                                    ("\$ref" to JsonPrimitive("https://invalid.example/schema")))))
+                            damage == "result-schema-weakened" && definition["name"] == JsonPrimitive("search_text") ->
+                                JsonObject(definition + ("resultSchema" to buildJsonObject { put("type", "string") }))
+                            else -> definition
+                        }
                     }
                     record = JsonObject(record + ("payload" to JsonObject(payload + ("context" to JsonObject(context + ("tools" to JsonArray(tools)))))))
+                }
+                if (damage == "legacy-tools") {
+                    val value = record.getValue("payload").jsonObject
+                    if (record["kind"] == JsonPrimitive("TOOL_RESULT"))
+                        record = JsonObject(record + ("payload" to JsonObject(value - setOf("schemaVersion", "name"))))
+                    // Old contexts carry no result identities, and definitions lack result schemas.
+                    if ("context" in value) {
+                        val ctx = value.getValue("context").jsonObject
+                        val stripped = JsonObject(ctx + mapOf(
+                            "messages" to JsonArray(ctx.getValue("messages").jsonArray.map { JsonObject(it.jsonObject - "toolResult") }),
+                            "tools" to JsonArray(ctx.getValue("tools").jsonArray.map { JsonObject(it.jsonObject - setOf("schemaVersion", "resultSchema")) })))
+                        record = JsonObject(record + ("payload" to JsonObject(value + ("context" to stripped))))
+                    }
                 }
                 val payload = record.getValue("payload").jsonObject
                 if (damage == "usage" && record["kind"] == JsonPrimitive("MODEL_RESPONSE")) {
@@ -278,8 +311,10 @@ class BuiltinInvocationArchiveTest {
                 val legacy = JsonObject(changed + mapOf("schemaVersion" to JsonPrimitive(1),
                     "receipt" to JsonObject(changed.getValue("receipt").jsonObject - BUILTIN_USAGE_SUBTOTAL_KEYS)))
                 assertTrue(verifyBuiltinInvocationArchive(encode(legacy), invocation.identity, expected).candidateEvidenceComplete)
+            } else if (damage == "legacy-tools") {
+                assertTrue(verifyBuiltinInvocationArchive(encode(changed), invocation.identity, expected).candidateEvidenceComplete)
             } else {
-                assertFailsWith<BuiltinJournalException> { verifyBuiltinInvocationArchive(encode(changed), invocation.identity, expected) }
+                assertFailsWith<BuiltinJournalException>(damage) { verifyBuiltinInvocationArchive(encode(changed), invocation.identity, expected) }
             }
         }
     }
@@ -325,9 +360,13 @@ class BuiltinInvocationArchiveTest {
                 put("type", "object"); put("additionalProperties", false)
                 putJsonObject("properties") { putJsonObject("position") { put("type", "integer") } }
                 putJsonArray("required") { add("position") }
+            }, resultSchema = buildJsonObject {
+                put("type", "object"); put("additionalProperties", false)
+                putJsonObject("properties") { putJsonObject("position") { put("type", "integer") } }
+                putJsonArray("required") { add("position") }
             }))
             override fun authorize(call: ModelToolCall, control: BuiltinExecutionControl) = true
-            override fun execute(call: ModelToolCall, control: BuiltinExecutionControl) = BuiltinToolResult("sought")
+            override fun execute(call: ModelToolCall, control: BuiltinExecutionControl) = BuiltinToolResult("""{"position":-9182736455}""")
             override fun changes(control: BuiltinExecutionControl) = emptyList<AgentFileChange>()
             override fun close() = Unit
         }
@@ -347,6 +386,9 @@ class BuiltinInvocationArchiveTest {
         val requested = Json.parseToJsonElement(serialized).jsonObject.getValue("records").jsonArray
             .single { it.jsonObject["kind"] == JsonPrimitive("TOOL_REQUEST") }.jsonObject.getValue("payload").jsonObject
         assertEquals(JsonPrimitive("[REDACTED]"), requested.getValue("arguments").jsonObject["position"])
+        val result = root(document).getValue("records").jsonArray
+            .single { it.jsonObject["kind"] == JsonPrimitive("TOOL_RESULT") }.jsonObject.getValue("payload").jsonObject
+        assertEquals(JsonPrimitive("[REDACTED]"), Json.parseToJsonElement(result.getValue("content").jsonPrimitive.content).jsonObject["position"])
         val commitment = assertIs<BuiltinLoopEvidence>(receipt.providerEvidence).journal!!.commitment
         Files.delete(configuration.path)
         assertTrue(verifyBuiltinInvocationArchive(document.bytes, identity, commitment).candidateEvidenceComplete)

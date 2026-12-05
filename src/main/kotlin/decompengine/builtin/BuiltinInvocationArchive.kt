@@ -263,6 +263,8 @@ internal fun verifyBuiltinInvocationArchive(bytes: ByteArray, identity: BuiltinI
 private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: JsonObject, candidateComplete: Boolean, reconciled: Boolean) {
     var definitions = emptyMap<String, JsonObject>()
     var definitionVersions = emptyMap<String, JsonElement?>()
+    var resultSchemas = emptyMap<String, JsonObject>()
+    var versionedToolsSeen = false
     var proposals = emptyList<JsonObject>()
     var policy: JsonObject? = null
     var activeTool: JsonObject? = null
@@ -296,11 +298,26 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
                 check(tools.map { it.getValue("name").jsonPrimitive.content }.distinct().size == tools.size)
                 definitions = tools.associate { it.getValue("name").jsonPrimitive.content to it.getValue("parameters").jsonObject }
                 definitionVersions = tools.associate { it.getValue("name").jsonPrimitive.content to it["schemaVersion"] }
-                tools.forEach { tool ->
+                val versioned = tools.any { "schemaVersion" in it }
+                check(tools.all { ("schemaVersion" in it) == versioned })
+                check(!versionedToolsSeen || versioned || tools.isEmpty())
+                versionedToolsSeen = versionedToolsSeen || versioned
+                resultSchemas = tools.mapNotNull { tool ->
                     val version = tool["schemaVersion"]
                     check((version == null) == (tool["resultSchema"] == null))
-                    if (version != null) check(version.jsonPrimitive.int > 0)
-                }
+                    val name = tool.getValue("name").jsonPrimitive.content
+                    if (version == null) null else {
+                        val number = version.jsonPrimitive.int
+                        check(number > 0 && version == JsonPrimitive(number))
+                        val schema = tool.getValue("resultSchema").jsonObject
+                        check(schema["type"] in setOf(JsonPrimitive("string"), JsonPrimitive("object")))
+                        validateArchivedResultSchema(schema)
+                        BuiltinToolSchemas.registeredResult(name)?.let {
+                            check(number == 1 && schema == it)
+                        }
+                        name to schema
+                    }
+                }.toMap()
                 proposals = emptyList(); policy = null
             }
             BuiltinJournalKind.MODEL_RETRY -> { check(!failureRecorded); modelCalls++; attempts++ }
@@ -346,8 +363,22 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
                 check(value["callId"] == call["id"])
                 val version = definitionVersions.getValue(call.getValue("name").jsonPrimitive.content)
                 check(value["schemaVersion"] == version)
-                if (version != null) check(value["name"] == call["name"])
-                else check(value["name"] == null)
+                val body = value.getValue("content").jsonPrimitive
+                check(body.isString)
+                check(value["failed"] in setOf(JsonPrimitive(false), JsonPrimitive(true)))
+                if (version != null) {
+                    check(value["name"] == call["name"])
+                    if (value["failed"] == JsonPrimitive(false)) {
+                        val schema = resultSchemas.getValue(call.getValue("name").jsonPrimitive.content)
+                        val decoded = if (schema["type"] == JsonPrimitive("string")) body
+                            else parseProviderObject(body.content, body.content.toByteArray().size.coerceAtLeast(1))
+                        validateArchivedResultBody(schema, decoded)
+                    }
+                } else {
+                    // Legacy records committed only a bounded opaque string, not a result contract.
+                    // Never infer a version or execute an archive-supplied schema.
+                    check(value["name"] == null)
+                }
                 if (candidateComplete) check(value["failed"] == JsonPrimitive(false))
                 activeTool = null
             }
@@ -361,6 +392,62 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
         check(receipt["inputTokens"] == JsonPrimitive(inputTokens) && receipt["outputTokens"] == JsonPrimitive(outputTokens))
         check(finish == "STOP" && activeTool == null)
         check(validation == if (receipt["stop"] == JsonPrimitive(BuiltinStop.VALIDATION_REQUIRED.name)) "REQUIRED" else "VALIDATED")
+    }
+}
+
+/**
+ * Strict finite result-schema vocabulary. Walk even unused nested fields before accepting a
+ * definition; archived schemas are data, never handed to a general schema evaluator.
+ */
+private fun validateArchivedResultSchema(schema: JsonObject, depth: Int = 0) {
+    check(depth <= 16)
+    when (val type = schema.getValue("type")) {
+        JsonPrimitive("object") -> {
+            check(schema.keys == setOf("type", "properties", "required", "additionalProperties"))
+            check(schema["additionalProperties"] == JsonPrimitive(false))
+            val properties = schema.getValue("properties").jsonObject
+            val required = schema.getValue("required").jsonArray
+            check(properties.size <= 1024 && required.all { it is JsonPrimitive && it.isString })
+            val names = required.map { it.jsonPrimitive.content }
+            check(names.size == names.distinct().size && names.toSet() == properties.keys)
+            properties.values.forEach { validateArchivedResultSchema(it.jsonObject, depth + 1) }
+        }
+        JsonPrimitive("array") -> {
+            check(schema.keys == setOf("type", "items"))
+            validateArchivedResultSchema(schema.getValue("items").jsonObject, depth + 1)
+        }
+        JsonPrimitive("string"), JsonPrimitive("integer"), JsonPrimitive("boolean") ->
+            check(schema.keys == setOf("type"))
+        else -> {
+            check(schema.keys == setOf("type"))
+            check(type == JsonArray(listOf(JsonPrimitive("string"), JsonPrimitive("null"))) ||
+                type == JsonArray(listOf(JsonPrimitive("integer"), JsonPrimitive("null"))))
+        }
+    }
+}
+
+private fun validateArchivedResultBody(schema: JsonObject, value: JsonElement, depth: Int = 0) {
+    check(depth <= 16)
+    when (val type = schema.getValue("type")) {
+        JsonPrimitive("object") -> {
+            val properties = schema.getValue("properties").jsonObject
+            val fields = value.jsonObject
+            check(fields.keys == properties.keys)
+            fields.forEach { (key, child) -> validateArchivedResultBody(properties.getValue(key).jsonObject, child, depth + 1) }
+        }
+        JsonPrimitive("array") -> value.jsonArray.forEach {
+            validateArchivedResultBody(schema.getValue("items").jsonObject, it, depth + 1)
+        }
+        JsonPrimitive("string") -> check(value is JsonPrimitive && value.isString)
+        JsonPrimitive("integer") -> {
+            // Declared secret redaction may replace a scalar integer with exactly this marker.
+            // It never excuses a missing field, malformed JSON, or invalid object/array shape.
+            if (value != JsonPrimitive(BUILTIN_REDACTION_MARKER))
+                check(value is JsonPrimitive && !value.isString && value.longOrNull != null)
+        }
+        JsonPrimitive("boolean") -> check(value == JsonPrimitive(true) || value == JsonPrimitive(false))
+        else -> if (value != JsonNull)
+            validateArchivedResultBody(JsonObject(mapOf("type" to type.jsonArray.first())), value, depth + 1)
     }
 }
 

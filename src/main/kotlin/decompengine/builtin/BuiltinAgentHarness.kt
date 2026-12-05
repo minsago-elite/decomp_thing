@@ -150,6 +150,7 @@ class BuiltinAgentHarness(
         var journal: BuiltinJournal? = null
         var checkpoint: BuiltinCheckpointReference? = null
         var restoredContext: JsonObject? = null
+        var restoredLegacyTools = false
         var restoredSourceSha256: String? = null
         var restoredAuthoritySha256: String? = null
         var resumeAdmitted = resume == null
@@ -325,7 +326,11 @@ class BuiltinAgentHarness(
                 contextEntries = context.entries
                 control.evidenceDigests = context.entries.associate { it.id to it.sha256 }
             } else {
-                check(journalContext(definitions) == restoredContext)
+                // Compare the registered authority with the *original* format before adding metadata.
+                check(journalContext(definitions, versioned = !restoredLegacyTools) == restoredContext)
+                if (restoredLegacyTools) check(definitions.all { it.schemaVersion == 1 })
+                restoreToolResultIdentities(definitions)
+                contextBytes(definitions) // Account for migrated metadata without increasing context limits.
                 check(tools.checkpointAuthoritySha256(control) == restoredAuthoritySha256)
                 tools.restoreCheckpointStage(checkNotNull(restoredSourceSha256), control)
                 check(tools.checkpointSnapshot(control)?.sha256 == restoredSourceSha256)
@@ -505,14 +510,20 @@ class BuiltinAgentHarness(
                         throw BuiltinAbort(BuiltinStop.EXHAUSTED)
                     val definition = definitionsByName.getValue(call.name)
                     check(result.schemaVersion == definition.schemaVersion) { "Tool result schema version mismatch" }
-                    if (!result.failed) {
-                        val body = if (definition.resultSchema["type"] == JsonPrimitive("string")) JsonPrimitive(result.content)
-                            else Json.parseToJsonElement(result.content)
-                        check(resultSchemas.getValue(call.name).validate(body) {}) { "Invalid tool result" }
+                    val body = if (result.failed) null else toolResultBody(definition, result.content).also {
+                        check(resultSchemas.getValue(call.name).validate(it) {}) { "Invalid tool result" }
                     }
                     val resultIdentity = ModelToolResultIdentity(call.name, result.schemaVersion)
                     journal?.append(BuiltinJournalKind.TOOL_RESULT, buildJsonObject {
-                        put("callId", identifier("call", call.id)); put("content", content(result.content)); put("failed", result.failed)
+                        put("callId", identifier("call", call.id))
+                        // Redact structured leaves before serializing. In particular a redacted
+                        // integer becomes a quoted marker, not malformed JSON. The journal's raw
+                        // secret scan still fails closed for spellings spanning structural syntax.
+                        val archived = if (body is JsonObject) {
+                            val masked = content(body)
+                            if (masked == body) JsonPrimitive(result.content) else JsonPrimitive(masked.toString())
+                        } else content(result.content)
+                        put("content", archived); put("failed", result.failed)
                         put("name", identifier("tool", call.name)); put("schemaVersion", result.schemaVersion)
                     })
                     control.checkpoint()
@@ -581,8 +592,10 @@ class BuiltinAgentHarness(
             val required = setOf("version", "state", "provider", "model", "stageSha256", "acceptedRevisionSha256", "loopLimitsSha256", "context", "contextSha256", "sourceSha256", "toolAuthoritySha256", "usage",
                 "eventSequence", "remainingWallClockNanos", "deadlineEpochMillis", "elapsedWallClockNanos", "usedCallIds", "repeated", "records", "contextEntries")
             check(value.keys == required || value.keys == required + "toolAudit")
-            val legacyUsage = value["version"] == JsonPrimitive(3)
-            check((legacyUsage || value["version"] == JsonPrimitive(BUILTIN_CHECKPOINT_STATE_VERSION)) &&
+            val version = value.getValue("version")
+            val legacyUsage = version == JsonPrimitive(3)
+            restoredLegacyTools = legacyUsage || version == JsonPrimitive(4)
+            check((restoredLegacyTools || version == JsonPrimitive(BUILTIN_CHECKPOINT_STATE_VERSION)) &&
                 value["state"] == JsonPrimitive("READY_FOR_MODEL"))
             val identity = journalConfiguration!!.identity
             val providerIdentity = checkNotNull(configuredProviderIdentity)
@@ -640,6 +653,7 @@ class BuiltinAgentHarness(
             check(context.keys == setOf("messages", "tools"))
             context.getValue("messages").jsonArray.forEach { item ->
                 val message = item.jsonObject
+                check(!restoredLegacyTools || "toolResult" !in message)
                 val calls = message.getValue("toolCalls").jsonArray.map { element ->
                     val call = element.jsonObject
                     ModelToolCall(call.getValue("id").jsonPrimitive.content, call.getValue("name").jsonPrimitive.content, call.getValue("arguments").jsonObject)
@@ -653,15 +667,59 @@ class BuiltinAgentHarness(
             check(messages.filter { it.role == ModelRole.TOOL }.map { it.toolCallId }.toSet() == usedCallIds)
             val definitions = context.getValue("tools").jsonArray.map { item ->
                 val tool = item.jsonObject
-                ModelToolDefinition(tool.getValue("name").jsonPrimitive.content, tool.getValue("description").jsonPrimitive.content, tool.getValue("parameters").jsonObject,
+                val name = tool.getValue("name").jsonPrimitive.content
+                val description = tool.getValue("description").jsonPrimitive.content
+                val parameters = tool.getValue("parameters").jsonObject
+                if (restoredLegacyTools) {
+                    check(tool.keys == setOf("name", "description", "parameters"))
+                    // A placeholder only for hashing; the registered result contract is used after
+                    // the original definition is matched at the authority boundary.
+                    ModelToolDefinition(name, description, parameters)
+                } else ModelToolDefinition(name, description, parameters,
                     tool.getValue("schemaVersion").jsonPrimitive.int, tool.getValue("resultSchema").jsonObject)
             }
-            check(value["contextSha256"] == JsonPrimitive(digest(contextBytes(definitions))))
+            check(definitions.map { it.name }.distinct().size == definitions.size)
+            check(value["contextSha256"] == JsonPrimitive(digest(contextBytes(definitions, versioned = !restoredLegacyTools))))
             restoredSourceSha256 = value.getValue("sourceSha256").jsonPrimitive.content
             check(restoredSourceSha256!!.matches(Regex("[a-f0-9]{64}")))
             restoredAuthoritySha256 = value.getValue("toolAuthoritySha256").jsonPrimitive.contentOrNull
             check(restoredAuthoritySha256 == null || restoredAuthoritySha256!!.matches(Regex("[a-f0-9]{64}")))
             hasModelUsage = modelCalls > 0
+        }
+
+        /** Retain existing call IDs and observations; no model or broker call is replayed. */
+        fun restoreToolResultIdentities(definitions: List<ModelToolDefinition>) {
+            val registered = definitions.associateBy { it.name }
+            val schemas = definitions.associate { it.name to JsonSchema.fromDefinition(it.resultSchema.toString()) }
+            val pending = linkedMapOf<String, ModelToolCall>()
+            val observed = mutableSetOf<String>()
+            messages.forEachIndexed { index, message ->
+                when (message.role) {
+                    ModelRole.ASSISTANT -> {
+                        check(pending.isEmpty())
+                        message.toolCalls.forEach { call ->
+                            check(call.id !in observed && pending.put(call.id, call) == null)
+                            check(call.name in registered)
+                        }
+                    }
+                    ModelRole.TOOL -> {
+                        val id = checkNotNull(message.toolCallId)
+                        val call = checkNotNull(pending.remove(id))
+                        val definition = registered.getValue(call.name)
+                        check(observed.add(id))
+                        val expected = ModelToolResultIdentity(call.name, definition.schemaVersion)
+                        if (!restoredLegacyTools) check(message.toolResult == expected)
+                        check(message.content.length <= limits.maxToolResultBytes &&
+                            message.content.toByteArray().size <= limits.maxToolResultBytes)
+                        val body = toolResultBody(definition, message.content)
+                        check(schemas.getValue(call.name).validate(body) {})
+                        if (restoredLegacyTools) messages[index] =
+                            ModelMessage(ModelRole.TOOL, message.content, toolCallId = id, toolResult = expected)
+                    }
+                    else -> check(pending.isEmpty())
+                }
+            }
+            check(pending.isEmpty() && observed == usedCallIds)
         }
 
         /**
@@ -697,11 +755,11 @@ class BuiltinAgentHarness(
         }
 
         /** Message text, call IDs and tool names/descriptions are content; tool parameter schemas are schema-owned. */
-        fun journalContext(definitions: List<ModelToolDefinition>, redact: Boolean = true) = buildJsonObject {
+        fun journalContext(definitions: List<ModelToolDefinition>, redact: Boolean = true, versioned: Boolean = true) = buildJsonObject {
             put("messages", JsonArray(messages.map { message -> buildJsonObject {
                 put("role", message.role.name); put("content", content(message.content, redact))
                 put("toolCallId", identifier("call", message.toolCallId, redact))
-                message.toolResult?.let { result -> putJsonObject("toolResult") {
+                if (versioned) message.toolResult?.let { result -> putJsonObject("toolResult") {
                     put("name", identifier("tool", result.name, redact)); put("schemaVersion", result.schemaVersion)
                 } }
                 put("toolCalls", JsonArray(message.toolCalls.map { journalCall(it, redact) }))
@@ -709,7 +767,9 @@ class BuiltinAgentHarness(
             put("tools", JsonArray(definitions.sortedBy { it.name }.map { definition -> buildJsonObject {
                 put("name", identifier("tool", definition.name, redact)); put("description", content(definition.description, redact))
                 put("parameters", canonical(definition.parameters))
-                put("schemaVersion", definition.schemaVersion); put("resultSchema", canonical(definition.resultSchema))
+                if (versioned) {
+                    put("schemaVersion", definition.schemaVersion); put("resultSchema", canonical(definition.resultSchema))
+                }
             } }))
         }
 
@@ -744,13 +804,13 @@ class BuiltinAgentHarness(
             outputBytes += bytes
         }
 
-        fun contextBytes(definitions: List<ModelToolDefinition>, candidateMessages: List<ModelMessage> = messages): ByteArray = boundedProviderJson(limits.maxContextBytes) { json ->
+        fun contextBytes(definitions: List<ModelToolDefinition>, candidateMessages: List<ModelMessage> = messages, versioned: Boolean = true): ByteArray = boundedProviderJson(limits.maxContextBytes) { json ->
             json.writeStartArray()
             candidateMessages.forEach { message ->
                 json.writeStartObject(); json.writeStringField("role", message.role.name)
                 json.writeStringField("content", message.content)
                 message.toolCallId?.let { json.writeStringField("callId", it) }
-                message.toolResult?.let { result ->
+                if (versioned) message.toolResult?.let { result ->
                     json.writeStringField("resultTool", result.name); json.writeNumberField("schemaVersion", result.schemaVersion)
                 }
                 json.writeArrayFieldStart("calls")
@@ -760,11 +820,18 @@ class BuiltinAgentHarness(
             definitions.sortedBy { it.name }.forEach {
                 json.writeStartObject(); json.writeStringField("tool", it.name); json.writeStringField("description", it.description)
                 json.writeFieldName("parameters"); json.writeProviderValue(canonical(it.parameters))
-                json.writeNumberField("schemaVersion", it.schemaVersion)
-                json.writeFieldName("resultSchema"); json.writeProviderValue(canonical(it.resultSchema)); json.writeEndObject()
+                if (versioned) {
+                    json.writeNumberField("schemaVersion", it.schemaVersion)
+                    json.writeFieldName("resultSchema"); json.writeProviderValue(canonical(it.resultSchema))
+                }
+                json.writeEndObject()
             }
             json.writeEndArray()
         }
+
+        fun toolResultBody(definition: ModelToolDefinition, text: String): JsonElement =
+            if (definition.resultSchema["type"] == JsonPrimitive("string")) JsonPrimitive(text)
+            else parseProviderObject(text, limits.maxToolResultBytes)
 
         fun canonicalCall(call: ModelToolCall): ByteArray = boundedProviderJson(limits.maxContextBytes) {
             it.writeStartObject(); it.writeStringField("name", call.name)

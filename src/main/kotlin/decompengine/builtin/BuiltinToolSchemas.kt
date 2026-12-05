@@ -41,6 +41,8 @@ internal object BuiltinToolSchemas {
             "truncated" to boolean, "output" to string),
     )
 
+    fun registeredResult(name: String): JsonObject? = results[name]
+
     fun definition(name: String, description: String, parameters: JsonObject) =
         ModelToolDefinition(name, description, parameters, schemaVersion = 1, resultSchema = results.getValue(name))
 }

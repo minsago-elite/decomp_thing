@@ -101,7 +101,7 @@ internal object BuiltinTranscriptSchema {
         fixedNumbers[it].orEmpty() + tools.literals[it].orEmpty()
     }
     private val fixedNumbers: Map<String, Set<String>> = mapOf(
-        "version" to setOf("1", "3", BUILTIN_CHECKPOINT_STATE_VERSION.toString()), "schemaVersion" to setOf("1", "2"),
+        "version" to setOf("1", "3", "4", BUILTIN_CHECKPOINT_STATE_VERSION.toString()), "schemaVersion" to setOf("1", "2"),
         "contractVersion" to setOf(AGENT_EXECUTION_CONTRACT_VERSION.toString()),
     )
 

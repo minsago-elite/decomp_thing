@@ -11,7 +11,7 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parent.parent
 EXPECTED = {
     "decompengine.agent.AgentExecutionContractTest": 10,
-    "decompengine.builtin.BuiltinAgentHarnessTest": 19,
+    "decompengine.builtin.BuiltinAgentHarnessTest": 20,
     "decompengine.builtin.BuiltinFilesystemToolsTest": 7,
     "decompengine.builtin.BuiltinCapturedContextToolsTest": 15,
     "decompengine.builtin.BuiltinContextPackageTest": 8,
@@ -22,7 +22,8 @@ EXPECTED = {
     "decompengine.builtin.BuiltinSourceStoreTest": 9,
     "decompengine.builtin.BuiltinInvocationArchiveTest": 15,
     "decompengine.builtin.BuiltinTerminalToolsTest": 8,
-    "decompengine.builtin.provider.OpenAiCompatibleModelProviderTest": 32,
+    "decompengine.builtin.provider.ModelProviderAuthorityBoundaryTest": 2,
+    "decompengine.builtin.provider.OpenAiCompatibleModelProviderTest": 33,
 }
 
 
@@ -63,7 +64,7 @@ def main():
     if not source_clean:
         failures.append("Source worktree is not clean")
     verdict = {
-        "schemaVersion": 1, "corpus": "builtin-core-contract-v16",
+        "schemaVersion": 1, "corpus": "builtin-core-contract-v17",
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         "requiredHost": True, "sourceClean": source_clean, "forcedTestExecution": True, "gradleExitCode": result.returncode,
         "passed": result.returncode == 0 and not failures,

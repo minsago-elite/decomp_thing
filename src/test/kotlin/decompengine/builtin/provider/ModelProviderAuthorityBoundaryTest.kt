@@ -60,7 +60,7 @@ class ModelProviderAuthorityBoundaryTest {
             "Object", "Class", "String", "StringBuilder", "CharSequence", "Character", "Number", "Integer",
             "Long", "Boolean", "Byte", "Short", "Double", "Float", "Enum", "Math", "Comparable", "Iterable",
             "AutoCloseable", "Throwable", "Exception", "RuntimeException", "IllegalArgumentException",
-            "IllegalStateException", "InterruptedException", "System", "Thread", "Void", "Error", "AssertionError",
+            "IllegalStateException", "InterruptedException", "ArithmeticException", "System", "Thread", "Void", "Error", "AssertionError",
             "NullPointerException", "IndexOutOfBoundsException", "UnsupportedOperationException",
         )
         type.startsWith("java/io/") -> type in setOf("java/io/ByteArrayOutputStream", "java/io/OutputStream",
