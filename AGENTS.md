@@ -21,9 +21,9 @@
 - Use T3 orchestration for every subagent assignment and follow-up. Check `orchestrator_capabilities` before the first delegation and use supported provider, model and effort settings. Do not silently substitute a different provider or model when the requested one is unavailable; report the limitation and continue only with independent work.
 - Always delegate to the newest available version of each model family, as listed by `orchestrator_capabilities` at dispatch time (for example, prefer `gpt-6.2-sol` over `gpt-6.1-sol`). Family names below (Opus, Sonnet, Fable, Sol, Astra, Luna) mean that newest version; do not pin older version numbers.
 - Use Sol at high effort. When a Sol task needs more reasoning depth, assign Astra at high effort. Prefer xhigh for work assigned directly to Astra. Use high or xhigh for Opus, and medium, high or xhigh for Fable.
-- For backend work, use Claude Opus for substantial planning, Codex Sol as the technical middle layer for design decisions, integration and review, and Codex Luna for implementation.
+- Outside UI design, use Claude Opus only for general planning and review. For backend work, use Codex Sol as the technical middle layer for design decisions, integration and review, and Codex Luna for implementation.
 - Delegate hard backend tasks with detailed implementation decisions to Fable or Astra when those agents are available. Keep the work focused on a concrete acceptance boundary and retain exact-source test and review evidence.
-- For frontend work, use Claude Opus through Claude Code at high or xhigh effort for planning and implementation direction. Use Claude Sonnet only when a second frontend implementation or review pass is useful. Preserve this UI routing unless the user explicitly authorizes an exception.
+- For UI design, use Claude Opus through Claude Code at high or xhigh effort for design direction and implementation of the design. Frontend logic, API contracts, and browser qualification follow the non-design routing above. Use Claude Sonnet only when a second frontend implementation or review pass is useful. Preserve this UI routing unless the user explicitly authorizes an exception.
 - Use the council skill when a change alters what the user sees. Internal changes use their normal engineering review.
 - Fan out independent work when requested or when it shortens the critical path. Give each agent a separate Git worktree under the repository root. Assign implementation agents explicit file or module ownership and acceptance criteria. Agents share the repository and must preserve one another's changes.
 - Delegate high-detail or high-impact work to the requested planning and review models before implementation. Verify the resulting artifacts and evidence before landing them.
@@ -51,8 +51,8 @@
 
 - The active project goal is to finish every open milestone, prioritizing remaining UI milestone work and backend completion. Before implementation, audit all milestones and issues against the repository sanity checks above; work from GitHub's current scope and acceptance criteria, not assumptions.
 - Follow the T3 delegation and model-effort rules above throughout milestone work.
-- Backend: use Codex Sol as the technical middle layer/reviewer, Claude Opus for planning where useful, and Codex Luna for implementation tasks. Keep Ghidra bundled through Java APIs, isolated worker execution, and authenticated oracle boundaries.
-- Frontend/UI: use Claude Opus for planning and implementation direction at the effort levels above; use Claude Sonnet only where useful and available. Do not substitute backend model routing for UI work.
+- Backend: use Codex Sol as the technical middle layer/reviewer, Claude Opus for general planning and review where useful, and Codex Luna for implementation tasks. Keep Ghidra bundled through Java APIs, isolated worker execution, and authenticated oracle boundaries.
+- UI design: use Claude Opus for design direction and implementation of the design at the effort levels above; use Claude Sonnet only where useful and available. Do not substitute backend model routing for UI work.
 - Keep delegated tasks scoped to explicit milestone/issue acceptance criteria. Review delegated changes and evidence before landing them. Commit frequently at meaningful checkpoints, referencing the relevant issue, and push when practical.
 - Keep worktrees and their temporary files under the repository root.
 - `CLAUDE.md` must remain a symlink to `AGENTS.md` so Claude Code follows the same repository instructions.

@@ -36,14 +36,7 @@ internal class BuiltinTerminalDispatcher private constructor(
 ) : AutoCloseable {
     private val operations = operations.associateBy { it.id }
     private var closed = false
-    val definitions = listOf(ModelToolDefinition("run_process", "Run a profile-approved operation:\n" +
-        operations.sortedBy { it.id }.joinToString("\n") { "${it.id} (${it.purpose.name.lowercase()}): ${it.description}" }, buildJsonObject {
-        put("type", "object"); put("additionalProperties", false)
-        putJsonObject("properties") {
-            putJsonObject("operation") { put("type", "string"); putJsonArray("enum") { operations.sortedBy { it.id }.forEach { add(it.id) } } }
-        }
-        putJsonArray("required") { add("operation") }
-    }))
+    val definitions = definitionsFor(operations)
 
     fun execute(call: ModelToolCall, control: BuiltinExecutionControl): BuiltinToolResult {
         check(!closed) { "Built-in process session is closed" }
@@ -102,6 +95,19 @@ internal class BuiltinTerminalDispatcher private constructor(
     }
 
     companion object {
+        /**
+         * Tool definition for the configured operations. Operation IDs and descriptions are operator
+         * configuration; with none configured it yields the fixed schema vocabulary.
+         */
+        internal fun definitionsFor(operations: List<BuiltinProcessOperation>) = listOf(ModelToolDefinition("run_process",
+            "Run a profile-approved operation:\n" +
+            operations.sortedBy { it.id }.joinToString("\n") { "${it.id} (${it.purpose.name.lowercase()}): ${it.description}" }, buildJsonObject {
+            put("type", "object"); put("additionalProperties", false)
+            putJsonObject("properties") {
+                putJsonObject("operation") { put("type", "string"); putJsonArray("enum") { operations.sortedBy { it.id }.forEach { add(it.id) } } }
+            }
+            putJsonArray("required") { add("operation") }
+        }))
         private const val SESSION = "builtin-process-session"
 
         fun open(
