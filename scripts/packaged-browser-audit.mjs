@@ -377,14 +377,17 @@ export function auditFixtures(repo, buildId) {
   const fileDiffQuery = `${diffQuery}&baseFileId=${fileDiff.data.baseFile.fileId}&headFileId=${fileDiff.data.headFile.fileId}`;
   // A genuinely virtualized log: more rows than the viewport can mount, with a stable tail marker.
   const log = load('log-range-available');
-  const logLines = Array.from({ length: 120 }, (_, index) => ({
-    number: String(index + 1), text: `Audit build output line ${index + 1}${index === 119 ? ' — ' + 'long-output-'.repeat(24) : ''}`,
+  const logLines = Array.from({ length: 240 }, (_, index) => ({
+    number: String(index + 1), text: `Audit build output line ${index + 1}${index === 189 ? ' — ' + 'long-output-'.repeat(24) : ''}`,
     truncated: false, replacedInvalidText: false, redacted: false }));
   const logBytes = Buffer.from(logLines.map(line => line.text).join('\n') + '\n');
   Object.assign(log.data, { jobId, runId, attempt: { state: run.data.state, startedAt: run.data.startedAt, endedAt: run.data.endedAt },
-    lines: logLines, totalLines: String(logLines.length), redactedLines: '0', search: null,
+    totalLines: String(logLines.length), redactedLines: '0', search: null,
     totalBytes: String(logBytes.length), sourceSha256: createHash('sha256').update(logBytes).digest('hex'),
-    range: { firstLine: '1', lineCount: String(logLines.length), truncatedBefore: false, truncatedAfter: false, byteLimited: false } });
+  });
+  const logRange = (first, end) => ({ ...log, data: { ...log.data, lines: logLines.slice(first - 1, end),
+    range: { firstLine: String(first), lineCount: String(end - first + 1), truncatedBefore: first > 1,
+      truncatedAfter: end < logLines.length, byteLimited: false } } });
   const repositories = load('git-repositories');
   const workspace = load('git-workspace-unborn-dirty');
   Object.assign(bootstrap.data.capabilities.find(capability => capability.id === 'git'),
@@ -405,7 +408,8 @@ export function auditFixtures(repo, buildId) {
     [new RegExp(`^/jobs/${jobId}$`), () => ok(job)],
     [new RegExp(`^/jobs/${jobId}/repositories$`), () => ok(repositories)],
     [new RegExp(`^/jobs/${jobId}/repositories/${workspace.data.repositoryId}$`), () => ok(workspace)],
-    [new RegExp(`^/jobs/${jobId}/runs/${runId}/logs/build$`), () => ok(log)],
+    [new RegExp(`^/jobs/${jobId}/runs/${runId}/logs/build$`), (accept, query) => query === 'tail=true&limit=200' ? ok(logRange(41, 240))
+      : query === 'beforeLine=41&limit=500' ? ok(logRange(1, 40)) : error(404, 'NOT_FOUND')],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}/logs/build/content$`), () => ({ status: 200, bytes: logBytes, contentType: 'text/plain; charset=utf-8' })],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}/revisions/${revisionId}/source-diff$`), () => ok(diff)],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}/revisions/${revisionId}/source-diff/file$`), () => ok(fileDiff)],
@@ -489,9 +493,10 @@ export function auditFixtures(repo, buildId) {
         { selector: '.structure-view [role="status"]', text: inventoryRange },
         { selector: '.structure-view tbody', text: functions.data.items.at(-1).address },
       ] }] },
-    { ...populatedRead('attempt logs', `${api}/logs/build`, 'Audit build output line 120',
-      [{ selector: '.log-viewport .log-row', text: 'Audit build output line 120' },
-        { selector: 'a[download]', text: 'Download the redacted log' }], 'Go to the newest lines'), path: `${base}/logs` },
+    { ...populatedRead('attempt logs', `${api}/logs/build`, 'Download the redacted log',
+      [{ selector: '#log-title ~ p', text: 'Showing lines 1–240 of 240.' },
+        { selector: '.log-viewport .log-row', text: 'Audit build output line 190' },
+        { selector: 'a[download]', text: 'Download the redacted log' }], 'Load earlier lines'), path: `${base}/logs` },
     populatedRead('source diff', `${revisionApi}/source-diff`, fileDiff.data.headFile.displayName,
       [{ selector: '.source-diff-entries > li[data-diff-status="modified"]', text: fileDiff.data.headFile.displayName },
         { selector: '.source-diff-entries > li[data-diff-status="added"]', text: 'UNRESOLVED.md' },

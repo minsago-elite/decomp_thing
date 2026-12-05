@@ -1062,13 +1062,16 @@ test('expanded pages expose bound populated fixtures, including a virtualized lo
     assert.ok(selected.path.startsWith('/nested' + path));
   }
   const [logPath] = page('attempt logs').preparation[0].reads;
-  const log = read(logPath).document.data;
+  const log = fixtures.respond('GET', logPath, 'application/json', 'tail=true&limit=200').document.data;
+  const earlier = fixtures.respond('GET', logPath, 'application/json', 'beforeLine=41&limit=500').document.data;
   const download = read(logPath + '/content');
   assert.equal(log.runId, fixtures.runId);
-  assert.equal(log.lines.length, 120);
+  assert.equal(log.lines.length, 200);
+  assert.equal(earlier.lines.length, 40);
+  assert.equal(log.range.firstLine, '41');
   assert.ok(log.lines.length > 480 / 20 + 20, 'log must exceed the virtualized viewport');
   assert.equal(log.lines.at(-1).number, log.totalLines);
-  assert.equal(download.bytes.toString(), log.lines.map(line => line.text).join('\n') + '\n');
+  assert.equal(download.bytes.toString(), [...earlier.lines, ...log.lines].map(line => line.text).join('\n') + '\n');
   assert.equal(createHash('sha256').update(download.bytes).digest('hex'), log.sourceSha256);
   const [repoPath, workspacePath] = page('job detail').preparation[0].reads;
   const listing = read(repoPath).document.data;
