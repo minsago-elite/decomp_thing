@@ -802,6 +802,10 @@ test('requires each connection condition to show its own notice and no other (#5
   assertDistinctCondition('reconnecting', reconnecting, CONDITION_NOTICES);
   const restarted = facts('Delivery: Paused.', ['Local session connected. Application instance changed. It may have restarted.'], 'Refresh loaded information');
   assertDistinctCondition('restarted', restarted, CONDITION_NOTICES);
+  for (const [name, observation] of [['reconnecting', reconnecting], ['restarted', restarted]]) {
+    assert.throws(() => assertDistinctCondition(name, { ...observation, connection: 'Browser reports offline' }, CONDITION_NOTICES),
+      /also showed the offline notice/);
+  }
   assert.throws(() => assertDistinctCondition('reconnecting', offline, CONDITION_NOTICES), /did not show/);
   assert.throws(() => assertDistinctCondition('restarted', { ...restarted, activity: reconnecting.activity }, CONDITION_NOTICES),
     /also showed the reconnecting notice/);

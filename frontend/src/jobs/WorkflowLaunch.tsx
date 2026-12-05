@@ -170,7 +170,11 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   const [startedPath, setStartedPath] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
   const jobBusy = job.status === 'queued' || job.status === 'running';
-  const { revisions, failed: revisionsFailed, retry: retryRevisions } = useRevisions(basePath, job, selected?.launch.input === 'recorded-required'
+  const preservingIntent = intent && !intent.refused && !startedPath;
+  // Keep the entire revision observation (including the accepted revision) tied to the preserved form.
+  const revisionJob = useRef(job);
+  if (!preservingIntent) revisionJob.current = job;
+  const { revisions, failed: revisionsFailed, retry: retryRevisions } = useRevisions(basePath, revisionJob.current, selected?.launch.input === 'recorded-required'
     || selected?.launch.input === 'accepted-optional', onDeleted);
   useEffect(() => () => { active.current?.abort(); active.current = null; }, []);
   const section = useRef<HTMLElement>(null);
@@ -183,10 +187,18 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
    */
   const settledFrom = useRef<{ from: Element; fallback: 'notice' | 'heading' | 'input' } | null>(null);
   const inputHeading = useRef<HTMLHeadingElement>(null);
+  const retryControl = useRef<HTMLButtonElement>(null);
+  // Capture the departing revision control before a changed read key removes it during this render.
+  const formVersion = useRef(job.version);
   const settle = (fallback: 'notice' | 'heading' | 'input') => {
     const from = departingFocus();
     settledFrom.current = from && section.current?.contains(from) ? { from, fallback } : null;
   };
+  const focused = departingFocus();
+  if (revisions === null && !revisionsFailed && focused
+    && (focused.id === 'launch-input' || focused === retryControl.current)) {
+    settle(formVersion.current !== job.version && !preservingIntent && !active.current ? 'heading' : 'input');
+  }
   useLayoutEffect(() => {
     const settled = settledFrom.current; settledFrom.current = null;
     if (!settled) return;
@@ -195,12 +207,11 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
     if (!document.activeElement || document.activeElement === document.body) fallback?.focus();
   });
   // Keep the original form and command while a start is pending or its outcome is still unknown after a refresh.
-  const formVersion = useRef(job.version);
   useLayoutEffect(() => {
     if (formVersion.current === job.version) return;
     formVersion.current = job.version;
     if (active.current) return;
-    if (intent && !intent.refused && !startedPath) {
+    if (preservingIntent) {
       const from = departingFocus();
       if (jobBusy && from?.matches('button[type="submit"]:disabled') && section.current?.contains(from)) {
         heading.current?.focus();
@@ -209,7 +220,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
     }
     settle('heading');
     setSelectedId(null); setLimits(null); setInputRevisionId(''); setNotice(null); setIntent(null); setStartedPath(null);
-  }, [job.version, jobBusy, intent, startedPath, departingFocus]);
+  }, [job.version, jobBusy, preservingIntent, departingFocus]);
 
   function choose(option: LaunchOption) {
     if (pending) return;
@@ -305,9 +316,9 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
           {selected.launch.input === 'recorded-required' && <p id="launch-input-help">{copy.inputRequired}</p>}
           {revisions === null && !revisionsFailed && <p role="status">{copy.loadingRevisions}</p>}
           {revisionsFailed && <>
-            <p role="alert">{copy.revisionsUnavailable}</p>
+            <p role="alert">{preservingIntent ? copy.revisionsUnavailableUnconfirmed : copy.revisionsUnavailable}</p>
             {/* Retrying removes this button; focus lands on the section heading rather than the document. */}
-            <button type="button" onClick={() => { settle('input'); retryRevisions(); }}>{copy.retryRevisions}</button>
+            <button type="button" ref={retryControl} onClick={() => { settle('input'); retryRevisions(); }}>{copy.retryRevisions}</button>
           </>}
           {revisions !== null && selected.launch.input === 'recorded-required' && revisions.length === 0 && <p>{copy.noRecordedRevisions}</p>}
           {revisions !== null && (revisions.length > 0 || selected.launch.input === 'accepted-optional') && <>
@@ -316,7 +327,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
               aria-describedby={selected.launch.input === 'recorded-required' ? 'launch-input-help' : undefined}
               onChange={event => { setInputRevisionId(event.currentTarget.value); }}>
               {selected.launch.input === 'recorded-required' ? <option value="">{copy.chooseRevision}</option> : <option value="">{copy.inputUploaded}</option>}
-              {revisions.filter(revision => selected.launch.input === 'recorded-required' || revision.id === job.acceptedRevisionId)
+              {revisions.filter(revision => selected.launch.input === 'recorded-required' || revision.id === revisionJob.current.acceptedRevisionId)
                 .map(revision => <option key={revision.id} value={revision.id}>{revision.label}</option>)}
             </select>
           </>}

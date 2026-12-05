@@ -7,6 +7,7 @@ import { ApiClientError } from '../src/api/client';
 import type { Bootstrap, Capability, Job, Run, WorkflowStart } from '../src/api/generated';
 import { WorkflowLaunch } from '../src/jobs/WorkflowLaunch';
 import type { RuntimeSnapshot } from '../src/session/session';
+import { blurBeforeRemoval } from './blur-before-removal';
 
 type Post = (kind: string, path: string, request: string, data: WorkflowStart,
   settings: { csrfToken: string; ifMatch: string; idempotencyKey: string; signal: AbortSignal }) => Promise<unknown>;
@@ -520,4 +521,86 @@ it.each(['Start', 'another control'])('preserves the uncertain start and recover
   await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
   const commands = transport.post.mock.calls.map(([, , , body, options]) => [body, options.idempotencyKey, options.ifMatch]);
   expect(commands).toEqual([commands[0], commands[0]]);
+});
+
+it.each(['selector', 'elsewhere'] as const)('preserves a focused repair revision and its unconfirmed command across refresh (focus: %s)', async placement => {
+  const restore = blurBeforeRemoval();
+  const initial = { ...job, acceptedRevisionId: 'source_original' };
+  transport.get.mockResolvedValueOnce({ data: { jobId: job.jobId, items: [],
+    page: { nextCursor: null, limit: 200, snapshotVersion: 'snapshot_1' } } })
+    .mockRejectedValue(new ApiClientError('network_error'));
+  transport.post.mockRejectedValueOnce(new ApiClientError('network_error')).mockImplementationOnce(recorded());
+  const { observe, onStarted } = mount({ selected: initial, capabilities: supported('workflow-repair-agent') });
+  try {
+    const option = screen.getByLabelText('Repair: configured agent');
+    fireEvent.click(option);
+    const select = await screen.findByLabelText<HTMLSelectElement>('Input revision');
+    fireEvent.change(select, { target: { value: 'source_original' } });
+    fireEvent.click(start(/Start Repair/));
+    await screen.findByText(/did not confirm/);
+    (placement === 'selector' ? select : option).focus();
+    observe({ ...initial, version: 'job_version_2', acceptedRevisionId: 'source_new' });
+    expect(document.activeElement).toBe(placement === 'selector' ? select : option);
+    expect(screen.getByLabelText('Input revision')).toBe(select);
+    expect(select.value).toBe('source_original');
+    expect(transport.get).toHaveBeenCalledOnce();
+    expect(screen.queryByText(/Nothing was started/)).toBeNull();
+    fireEvent.click(start(/Start Repair/));
+    await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+    const commands = transport.post.mock.calls.map(([, , , body, settings]) => [body, settings.ifMatch, settings.idempotencyKey]);
+    expect(commands).toEqual([commands[0], commands[0]]);
+  } finally { restore(); }
+});
+
+it('focuses the section heading when a fresh version resets a selected repair revision', async () => {
+  const restore = blurBeforeRemoval();
+  transport.get.mockResolvedValue({ data: { jobId: job.jobId, items: [],
+    page: { nextCursor: null, limit: 200, snapshotVersion: 'snapshot_1' } } });
+  const initial = { ...job, acceptedRevisionId: 'source_original' };
+  const { observe } = mount({ selected: initial, capabilities: supported('workflow-repair-agent') });
+  try {
+    fireEvent.click(screen.getByLabelText('Repair: configured agent'));
+    const select = await screen.findByLabelText<HTMLSelectElement>('Input revision');
+    select.focus();
+    observe({ ...initial, version: 'job_version_2' });
+    expect(select.isConnected).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Start a workflow' }));
+  } finally { restore(); }
+});
+
+it('does not claim nothing started if a revision read fails while a start is unconfirmed', async () => {
+  transport.post.mockRejectedValueOnce(new ApiClientError('network_error'));
+  transport.get.mockRejectedValueOnce(new ApiClientError('network_error'));
+  mount({ capabilities: supported('workflow-repair-agent') });
+  fireEvent.click(screen.getByLabelText('Exploration: local tools'));
+  fireEvent.click(start());
+  await screen.findByText(/did not confirm/);
+  fireEvent.click(screen.getByLabelText('Repair: configured agent'));
+  expect(await screen.findByText(/revisions recorded by this job could not be loaded/)).toBeTruthy();
+  expect(screen.queryByText(/Nothing was started/)).toBeNull();
+});
+
+it('hands focus to the input heading when a capacity refusal releases pinned revisions for reload', async () => {
+  const restore = blurBeforeRemoval();
+  const initial = { ...job, acceptedRevisionId: 'source_original' };
+  const page = { data: { jobId: job.jobId, items: [], page: { nextCursor: null, limit: 200, snapshotVersion: 'snapshot_1' } } };
+  transport.get.mockResolvedValueOnce(page).mockReturnValueOnce(new Promise(() => {}));
+  let refuse!: () => void;
+  transport.post.mockImplementationOnce(() => new Promise((_, reject) => {
+    refuse = () => reject(new ApiClientError('http_error', { status: 429, serverCode: 'QUOTA_EXCEEDED' }));
+  }));
+  const { observe } = mount({ selected: initial, capabilities: supported('workflow-repair-agent') });
+  try {
+    fireEvent.click(screen.getByLabelText('Repair: configured agent'));
+    const select = await screen.findByLabelText<HTMLSelectElement>('Input revision');
+    fireEvent.change(select, { target: { value: 'source_original' } });
+    select.focus();
+    fireEvent.click(start(/Start Repair/));
+    observe({ ...initial, version: 'job_version_2', acceptedRevisionId: 'source_new' });
+    expect(select.isConnected).toBe(true);
+    refuse();
+    await screen.findByText(/workflow capacity/);
+    expect(select.isConnected).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Input revision' }));
+  } finally { restore(); }
 });

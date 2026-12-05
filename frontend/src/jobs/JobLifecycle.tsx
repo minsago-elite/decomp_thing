@@ -36,7 +36,12 @@ export function JobOrganization({ job, client, basePath, session, onChanged, rea
   const [label, setLabel] = useState(job.label ?? '');
   const [archived, setArchived] = useState(job.archived ?? false);
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState('');
+  const [notice, setNoticeState] = useState<{ text: string; refreshVersion?: string }>({ text: '' });
+  // A refresh instruction belongs to the version the save used, including a late failure after a newer read.
+  function setNotice(text: string, failure?: unknown) {
+    const needsRefresh = [copy.savedUnread, copy.refused, copy.unconfirmed, copy.failed].some(value => value === text);
+    setNoticeState({ text: withApiFailureReference(text, failure), ...(needsRefresh ? { refreshVersion: job.version } : {}) });
+  }
   const active = useRef<AbortController | null>(null);
   useEffect(() => { setLabel(job.label ?? ''); setArchived(job.archived ?? false); }, [job.jobId, job.version, job.label, job.archived]);
   useEffect(() => () => { active.current?.abort(); }, [job.jobId, available]);
@@ -83,16 +88,16 @@ export function JobOrganization({ job, client, basePath, session, onChanged, rea
       answered = true;
       if (isDeletedJob(failure) && onDeleted) { onDeleted(failure); return; }
       // The change is durable; the shown job is not current. Nothing is resent.
-      if (saved) { setNotice(withApiFailureReference(copy.savedUnread, failure)); return; }
+      if (saved) { setNotice(copy.savedUnread, failure); return; }
       // A refusal names the current version as shown only once its readback is applied (#635).
-      setNotice(withApiFailureReference(status(failure) === 412 ? copy.refused
+      setNotice(status(failure) === 412 ? copy.refused
         : status(failure) === 422 ? copy.invalidLabel
         : [401, 403].includes(status(failure)) ? copy.denied
         : code(failure) === 'STORAGE_UNAVAILABLE' ? copy.storage
-        : code(failure) === 'STORAGE_UNCONFIRMED' ? copy.unconfirmed : copy.failed, failure));
+        : code(failure) === 'STORAGE_UNCONFIRMED' ? copy.unconfirmed : copy.failed, failure);
       if (status(failure) === 412) {
         try {
-          if (await reread(controller.signal, 'retry')) setNotice(withApiFailureReference(copy.changed, failure));
+          if (await reread(controller.signal, 'retry')) setNotice(copy.changed, failure);
         } catch (readFailure: unknown) {
           if (!controller.signal.aborted && isDeletedJob(readFailure)) onDeleted?.(readFailure);
         }
@@ -121,7 +126,7 @@ export function JobOrganization({ job, client, basePath, session, onChanged, rea
         onChange={event => setArchived(event.currentTarget.checked)} /> {copy.archived}</label>
       <div class="job-actions"><button type="submit" disabled={busy || !available}>{copy.save}</button></div>
     </form>
-    <p role="status">{!available ? copy.paused : notice}</p>
+    <p role="status">{!available ? copy.paused : notice.refreshVersion === undefined || notice.refreshVersion === job.version ? notice.text : ''}</p>
   </section>;
 }
 

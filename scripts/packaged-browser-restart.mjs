@@ -526,6 +526,8 @@ export function assertDistinctCondition(name, facts, notices) {
   for (const [other, marker] of Object.entries(notices)) {
     if (other !== name) assert.ok(!text.includes(marker), `The ${name} condition also showed the ${other} notice "${marker}"`);
   }
+  if (name !== 'offline') assert.notEqual(facts.connection, 'Browser reports offline',
+    `The ${name} condition also showed the offline notice in the connection heading`);
   return { condition: name, connection: facts.connection, session: facts.session, activity: facts.activity };
 }
 

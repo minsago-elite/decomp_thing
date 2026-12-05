@@ -100,6 +100,7 @@ export function SourceArchive({ selected, basePath, session, onDeleted }: {
   const owner = useRef({ binding, session, onDeleted });
   useEffect(() => {
     if (owner.current.binding === binding && owner.current.session === session && owner.current.onDeleted === onDeleted) return;
+    if (owner.current.session !== session) unconfirmed.current = null;
     owner.current = { binding, session, onDeleted };
     stop.current?.(); stop.current = null; busy.current = false; awaiting.current = null; focusResult.current = null; heldLink.current = null;
     setProgress(null);

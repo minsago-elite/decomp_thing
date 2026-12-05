@@ -251,3 +251,19 @@ it('abandons a held verification and its feedback when the selected revision or 
   expect(screen.queryByText(copy.submitting)).toBeNull();
   expect(screen.getByRole('button', { name: copy.verify }).hasAttribute('aria-disabled')).toBe(false);
 });
+
+it('does not reuse an unconfirmed verification key in a different session', async () => {
+  transport.get.mockResolvedValue({ data: fixture('source-archive-verified') });
+  transport.post.mockRejectedValueOnce(new ApiClientError('network_error'))
+    .mockReturnValueOnce(new Promise(() => {}));
+  const view = mount();
+  fireEvent.click(await openVerify());
+  await screen.findByRole('alert');
+  view.rerender(<LocationProvider scope="/"><SourceArchive selected={selected} basePath="/" session={{ csrf: () => 'csrf_token_2' }} /></LocationProvider>);
+  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+  fireEvent.click(screen.getByRole('button', { name: copy.verify }));
+  expect(transport.post).toHaveBeenCalledTimes(2);
+  const [first, second] = transport.post.mock.calls;
+  expect(second![4].idempotencyKey).not.toBe(first![4].idempotencyKey);
+  expect(second![3]).toEqual(first![3]);
+});
