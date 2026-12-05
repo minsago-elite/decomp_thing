@@ -143,14 +143,14 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
       message = copy.thisPageSnapshotExpiredRefreshJobsToStartANew;
       retainPrevious = true;
     } else if (['LISTING_UNAVAILABLE', 'JOB_RECORD_UNAVAILABLE', 'JOB_STORAGE_UNAVAILABLE', 'CORRUPT_WORKFLOW_STATE',
-      'CORRUPT_LEGACY_JOB', 'INVALID_STORAGE_ENTRY', 'STORE_LIMIT'].includes(serverCode ?? '')) {
+      'CORRUPT_LEGACY_JOB', 'INVALID_STORAGE_ENTRY', 'STORE_LIMIT', 'RECOVERY_REQUIRED'].includes(serverCode ?? '')) {
       // The server could not verify a complete collection, so an earlier page is not current evidence.
       message = copy.storedJobsCouldNotBeListedCompletelyTheServerHas;
       retainPrevious = false;
     } else {
       message = {
         missing: copy.jobLibraryRouteUnavailableCheckServerVersion,
-        unsupported: copy.jobLibraryResponseUnsupportedUpdateApplication,
+        unsupported: copy.jobLibraryResponseUnsupportedReloadApplication,
         unverified: copy.jobLibraryResponseUnverifiedRetry,
         failed: copy.jobsCouldNotBeLoadedRefreshToTryAgain,
       }[category];

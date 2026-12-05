@@ -109,7 +109,7 @@ it('retains a saved window only for transient failures and classifies unsupporte
   transport.get.mockResolvedValueOnce(snapshot).mockRejectedValueOnce(new ApiClientError('unsupported_contract'));
   fireEvent.click(screen.getByRole('button', { name: 'Retry saved activity window' }));
   expect(await screen.findByRole('alert')).toHaveProperty('textContent',
-    'This server version cannot verify the saved activity window. No other window was substituted.');
+    'This interface cannot read the saved activity window format. Reload the application to load a matching version; no other window was substituted.');
   expect(screen.queryAllByRole('listitem')).toHaveLength(0);
   expect(screen.queryByText(/Current snapshot state:/)).toBeNull();
   expect(transport.stream).not.toHaveBeenCalled();

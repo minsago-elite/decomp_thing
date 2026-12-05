@@ -98,12 +98,15 @@ export function GitRepositoryPanel({ job, capabilities, basePath, session, onDel
       if (onDeleted && isDeletedJob(failure)) { onDeleted(failure); return; }
       setObserved(null);
       const status = failure instanceof ApiClientError ? failure.status ?? 0 : 0;
+      const serverCode = failure instanceof ApiClientError && failure.code === 'http_error' ? failure.serverCode ?? '' : '';
       const message = initialize
         ? status === 401 || status === 403 ? copy.accessDenied
           : status === 412 ? copy.jobChanged
           : status === 409 ? copy.conflict
           : status === 503 ? copy.unavailableNow
           : copy.initializationUnconfirmed
+        : ['REPOSITORY_CORRUPT', 'REPOSITORY_CONFIG_UNTRUSTED'].includes(serverCode) ? copy.readUnverified
+        : ['CAPABILITY_UNAVAILABLE', 'STORAGE_UNAVAILABLE'].includes(serverCode) ? copy.unavailableNow
         : {
           session: copy.readSessionExpired,
           denied: copy.readDenied,

@@ -2,7 +2,7 @@ import { storageSummaryCopy as copy } from '../copy/runtime';
 import { textMessage } from '../shared/messages';
 import { Fragment } from 'preact';
 import { useRef, useState } from 'preact/hooks';
-import { withApiFailureReference } from '../api/client';
+import { ApiClientError, withApiFailureReference } from '../api/client';
 import { registerContractExtension } from '../api/decode';
 import { lazyContractSchema } from '../api/generated-schema-lazy';
 import type { MaintenancePreview, StorageSummary as Summary } from '../api/generated';
@@ -11,6 +11,8 @@ import { formatExactBytes, formatExactCount } from '../copy/format';
 import { metadataFailureKind } from '../shared/retainMetadata';
 
 registerContractExtension(lazyContractSchema);
+
+const storedDataCodes = new Set(['JOB_STORAGE_UNAVAILABLE', 'STORE_LIMIT', 'INVALID_STORAGE_ENTRY', 'RECOVERY_REQUIRED']);
 
 const CATEGORIES = ['originalInputs', 'reports', 'sourceSnapshots', 'logs', 'archives', 'metadata', 'temporary', 'other'] as const;
 
@@ -36,12 +38,14 @@ export function StorageSummary({ basePath }: { basePath: string }) {
         setSummary(storage.status === 'fulfilled' ? storage.value.data : null);
         setPreview(maintenance.status === 'fulfilled' ? maintenance.value.data : null);
         const describe = (failure: unknown) => {
-          const message = {
+          const serverCode = failure instanceof ApiClientError && failure.code === 'http_error' ? failure.serverCode ?? '' : '';
+          // Server storage codes describe stored data; other unverified failures are this client's response checks.
+          const message = storedDataCodes.has(serverCode) || serverCode.startsWith('CORRUPT_') ? copy.storedDataUnverified : {
             session: copy.sessionExpired,
             denied: copy.accessDenied,
             missing: copy.missing,
             unsupported: copy.unsupported,
-            unverified: copy.unverified,
+            unverified: copy.responseUnverified,
             failed: copy.failed,
           }[metadataFailureKind(failure)];
           return withApiFailureReference(message, failure);

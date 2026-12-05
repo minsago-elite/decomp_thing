@@ -40,10 +40,10 @@ it('distinguishes progress policy read failures with safe correlation and leaves
   const failures: [ApiClientError, string, boolean][] = [
     [new ApiClientError('http_error', { status: 401, requestId, serverCode: 'SESSION_EXPIRED' }), 'Reconnect the local session to read progress-retention policy.', true],
     [new ApiClientError('http_error', { status: 403, requestId, serverCode: 'ACCESS_DENIED' }), 'Access to progress-retention policy was denied.', true],
-    [new ApiClientError('http_error', { status: 404, requestId, serverCode: 'NOT_FOUND' }), 'unavailable at this server address', true],
-    [new ApiClientError('unsupported_contract', { serverCode: 'PRIVATE_DIAGNOSTIC' }), 'cannot read the progress-retention response', false],
+    [new ApiClientError('http_error', { status: 404, requestId, serverCode: 'NOT_FOUND' }), 'unavailable for this job and attempt', true],
+    [new ApiClientError('unsupported_contract', { serverCode: 'PRIVATE_DIAGNOSTIC' }), 'cannot read the progress-retention format', false],
     [new ApiClientError('invalid_response', { serverCode: 'CORRUPT_WORKFLOW_STATE' }), 'current pin policy could not be verified', false],
-    [new ApiClientError('http_error', { status: 503, requestId, serverCode: 'INTERNAL_ERROR' }), 'policy could not be read. Check the server', true],
+    [new ApiClientError('http_error', { status: 503, requestId, serverCode: 'INTERNAL_ERROR' }), 'policy could not be read. Read progress pin again', true],
   ];
   const messages = new Set<string>();
   for (const [failure, expected, hasReference] of failures) {
