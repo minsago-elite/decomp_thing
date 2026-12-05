@@ -6,6 +6,7 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.time.Duration
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal data class GhidraEntryCensusRequest(val invocation: GhidraEntryCensusInvocation, val timeout: Duration)
 
@@ -57,7 +58,7 @@ internal object GhidraEntryCensusDiagnostic {
                 "entry-census scripts directory has no regular $name"
             }
         }
-        require(!Files.exists(output, LinkOption.NOFOLLOW_LINKS)) { "entry-census output already exists" }
+        // An existing destination is not a usage error: the worker's no-replace publication owns that outcome.
         require(output.parent != null && Files.isDirectory(output.parent, LinkOption.NOFOLLOW_LINKS)) {
             "entry-census output parent is not an existing directory"
         }
@@ -68,40 +69,103 @@ internal object GhidraEntryCensusDiagnostic {
         )
     }
 
+    /** The complete command: usage errors are 2, a worker that could not start is 1, otherwise [run]'s result. */
+    fun execute(
+        args: List<String>,
+        parentEnvironment: Map<String, String> = System.getenv(),
+        commandFactory: (GhidraEntryCensusInvocation, Path) -> List<String> = DEFAULT_COMMAND_FACTORY,
+    ): Int {
+        val request = try {
+            parse(args)
+        } catch (failure: IllegalArgumentException) {
+            System.err.println(failure.message)
+            System.err.println(USAGE)
+            return 2
+        }
+        return try {
+            run(request, parentEnvironment, commandFactory)
+        } catch (failure: Exception) {
+            System.err.println("bundled Ghidra entry census could not start: ${failure.message}")
+            1
+        }
+    }
+
     /**
      * Returns the worker's exit code, or [TIMEOUT_EXIT_CODE] after stopping a worker that outlived its bound.
-     * [parse]'s destination check is advisory: the worker alone publishes, atomically and without replacement,
-     * and reports [PUBLICATION_CONFLICT_EXIT_CODE] when another capture holds the destination.
+     * The worker alone publishes, atomically and without replacement, and reports
+     * [PUBLICATION_CONFLICT_EXIT_CODE] when another capture holds the destination, whenever that capture published.
+     *
+     * This launcher owns the invocation's private staging directory beside the destination. A worker that is
+     * stopped cannot clean up after itself, so the directory is removed here, on every exit, once the worker
+     * and its descendants are confirmed terminated; if that cannot be confirmed it is retained and reported.
      */
     fun run(
         request: GhidraEntryCensusRequest,
         parentEnvironment: Map<String, String> = System.getenv(),
-        commandFactory: (GhidraEntryCensusInvocation) -> List<String> = { BundledGhidra.locate().entryCensusCommand(it) },
+        commandFactory: (GhidraEntryCensusInvocation, Path) -> List<String> = DEFAULT_COMMAND_FACTORY,
     ): Int {
-        val process = ProcessBuilder(commandFactory(request.invocation)).apply {
-            environment().clear()
-            environment().putAll(parentEnvironment - CLEARED_VARIABLES.toSet())
-            redirectInput(ProcessBuilder.Redirect.from(File("/dev/null")))
-            redirectOutput(ProcessBuilder.Redirect.INHERIT)
-            redirectError(ProcessBuilder.Redirect.INHERIT)
-        }.start()
-        // A cancelled or terminated launcher must not leave the analysis worker running.
-        val stopOnExit = Thread { stop(process) }
-        Runtime.getRuntime().addShutdownHook(stopOnExit)
+        val invocation = request.invocation
+        val staging = Files.createTempDirectory(invocation.output.parent, GhidraEntryCensusInvocation.STAGING_PREFIX)
+        var process: Process? = null
+        val settled = AtomicBoolean()
+        fun settle() {
+            if (!settled.compareAndSet(false, true)) return
+            if (process?.let(::stop) ?: true) removeStaging(staging)
+            else System.err.println("bundled Ghidra entry-census worker termination is unconfirmed; staging retained at $staging")
+        }
+        // A cancelled or terminated launcher must not leave the analysis worker or its staging behind.
+        val settleOnExit = Thread { settle() }
+        Runtime.getRuntime().addShutdownHook(settleOnExit)
         try {
-            if (process.waitFor(request.timeout.toMillis(), TimeUnit.MILLISECONDS)) return process.exitValue()
+            val started = ProcessBuilder(commandFactory(invocation, staging)).apply {
+                environment().clear()
+                environment().putAll(parentEnvironment - CLEARED_VARIABLES.toSet())
+                redirectInput(ProcessBuilder.Redirect.from(File("/dev/null")))
+                redirectOutput(ProcessBuilder.Redirect.INHERIT)
+                redirectError(ProcessBuilder.Redirect.INHERIT)
+            }.start()
+            process = started
+            if (started.waitFor(request.timeout.toMillis(), TimeUnit.MILLISECONDS)) return started.exitValue()
             System.err.println("bundled Ghidra entry census exceeded its ${request.timeout.toMinutes()}-minute bound")
             return TIMEOUT_EXIT_CODE
         } finally {
-            stop(process)
-            runCatching { Runtime.getRuntime().removeShutdownHook(stopOnExit) }
+            settle()
+            runCatching { Runtime.getRuntime().removeShutdownHook(settleOnExit) }
         }
     }
 
-    private fun stop(process: Process) {
+    /** Stops the worker tree and reports whether every member is confirmed terminated. */
+    private fun stop(process: Process): Boolean {
         val descendants = process.descendants().toList()
         process.destroyForcibly()
         descendants.forEach { it.destroyForcibly() }
-        process.waitFor(10, TimeUnit.SECONDS)
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(TERMINATION_WAIT_SECONDS)
+        if (!process.waitFor(TERMINATION_WAIT_SECONDS, TimeUnit.SECONDS)) return false
+        for (descendant in descendants) {
+            val remaining = deadline - System.nanoTime()
+            if (!descendant.isAlive) continue
+            if (remaining <= 0) return false
+            try {
+                descendant.onExit().get(remaining, TimeUnit.NANOSECONDS)
+            } catch (_: java.util.concurrent.TimeoutException) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /** Only the worker's staged census and the script's own temporary file can be here; neither is the publication. */
+    private fun removeStaging(staging: Path) {
+        try {
+            Files.list(staging).use { entries -> entries.forEach(Files::delete) }
+            Files.delete(staging)
+        } catch (failure: Exception) {
+            System.err.println("bundled Ghidra entry-census staging could not be removed at $staging: ${failure.message}")
+        }
+    }
+
+    private const val TERMINATION_WAIT_SECONDS = 10L
+    private val DEFAULT_COMMAND_FACTORY: (GhidraEntryCensusInvocation, Path) -> List<String> = { invocation, staging ->
+        BundledGhidra.locate().entryCensusCommand(invocation, staging)
     }
 }

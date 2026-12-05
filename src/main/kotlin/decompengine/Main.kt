@@ -96,20 +96,7 @@ private fun runRecordedRepairHistory(args: List<String>) {
 }
 
 private fun runGhidraEntryCensusDiagnostic(args: List<String>) {
-    val diagnostic = decompengine.analysis.GhidraEntryCensusDiagnostic
-    val request = try {
-        diagnostic.parse(args)
-    } catch (failure: IllegalArgumentException) {
-        System.err.println(failure.message)
-        System.err.println(diagnostic.USAGE)
-        kotlin.system.exitProcess(2)
-    }
-    val exitCode = try {
-        diagnostic.run(request)
-    } catch (failure: Exception) {
-        System.err.println("bundled Ghidra entry census could not start: ${failure.message}")
-        1
-    }
+    val exitCode = decompengine.analysis.GhidraEntryCensusDiagnostic.execute(args)
     if (exitCode != 0) kotlin.system.exitProcess(exitCode)
 }
 

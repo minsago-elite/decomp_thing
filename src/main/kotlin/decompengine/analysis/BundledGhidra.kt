@@ -53,12 +53,20 @@ internal data class GhidraEntryCensusInvocation(
         }
     }
 
-    fun arguments(): List<String> = listOf(
-        OPERATION, project.absolute(), projectName, input.absolute(), scripts.absolute(), output.absolute(),
-    ) + if (disabledAnalyzers.isEmpty()) emptyList() else listOf(disabledAnalyzers.joinToString(","))
+    /** [staging] is the launcher-owned private directory beside [output] that this one invocation stages into. */
+    fun arguments(staging: Path): List<String> {
+        val directory = staging.toAbsolutePath().normalize()
+        require(directory.parent == output.toAbsolutePath().normalize().parent &&
+            directory.fileName.toString().startsWith(STAGING_PREFIX)) { "Entry-census staging directory is not beside the output" }
+        return listOf(
+            OPERATION, project.absolute(), projectName, input.absolute(), scripts.absolute(), output.absolute(),
+            directory.toString(),
+        ) + if (disabledAnalyzers.isEmpty()) emptyList() else listOf(disabledAnalyzers.joinToString(","))
+    }
 
     companion object {
         const val OPERATION = "analyze-entry-census-v1"
+        const val STAGING_PREFIX = ".entry-census-staging-"
         const val MAXIMUM_ANALYSIS_THREADS = 64
         val SCRIPTS = listOf("DisableAnalyzers.java", "FunctionCensus.java")
     }
@@ -87,13 +95,17 @@ class BundledGhidra private constructor(val root: Path) {
     }
 
     /** Diagnostic-only: the same verified bundle and worker prefix as [analysisCommand], with the fixed census operation. */
-    internal fun entryCensusCommand(invocation: GhidraEntryCensusInvocation, checkpoint: (String) -> Unit = {}): List<String> {
+    internal fun entryCensusCommand(
+        invocation: GhidraEntryCensusInvocation,
+        staging: Path,
+        checkpoint: (String) -> Unit = {},
+    ): List<String> {
         val libraries = BundledGhidraVerificationProcess().verifyAndGetLibraries(root, checkpoint)
         val worker = workerCommand(checkpoint, libraries)
         // The only variable JVM option is the explicit, bounded analysis thread count; the launcher
         // clears inherited JVM option variables instead of accepting caller-selected options.
         val command = listOf(worker.first(), "-Dcpu.core.override=${invocation.analysisThreads}") + worker.drop(1) +
-            invocation.arguments()
+            invocation.arguments(staging)
         checkpoint("before returning bundled Ghidra entry-census command")
         return command
     }

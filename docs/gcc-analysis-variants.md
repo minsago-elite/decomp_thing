@@ -24,9 +24,17 @@ Ghidra logs a failed script without throwing, and two captures may be given the
 same destination. The census script therefore writes only to a fresh path in a
 staging directory private to its invocation, beside the destination. The worker
 alone publishes that staged file, with an atomic hard link that never replaces an
-existing destination, and removes the staging directory. It exits 0 only when its
-own staged census was published, 73 when the destination already holds another
-publication (before or after analysis), and 1 for every other failure.
+existing destination. It exits 0 only when its own staged census was published,
+73 when the destination already holds another publication (before or after
+analysis), and 1 for every other failure.
+
+The launcher creates and owns that staging directory, because a worker stopped at
+its bound cannot clean up after itself. On every exit, including the timeout
+(124) and a cancelled launcher, it stops the worker and its descendants, confirms
+they have terminated, and only then removes the directory; if termination cannot
+be confirmed it leaves the directory in place and says so. The launcher does not
+judge the destination: a census that already exists is the worker's conflict
+(73) however early another capture published it, never a usage error (2).
 
 Each variant now retains `function-census.json` beside `headless.log` (the
 worker's combined output) and `capture-identity.txt`, which records the source
