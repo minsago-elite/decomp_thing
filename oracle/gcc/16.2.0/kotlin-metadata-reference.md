@@ -212,6 +212,9 @@ the private archive and as a top-level artifact copied without elevation through
 a no-follow file descriptor, including when a later metadata
 capture fails. For a completed report, collection must verify the declaration's
 recorded byte count and SHA-256 against the retained bytes before scratch release.
+The runtime cleanup repeats the same read-only binding check before removing the
+extension. Artifact digests are computed from no-follow regular-file descriptors;
+symlink entries fail collection without being hashed.
 A declaration receipt does not establish candidate behavior or a
 completed metadata capture. The earlier v1 qualification format and nine-input
 registration remain valid only at their own recorded source; this implementation
