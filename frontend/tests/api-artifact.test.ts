@@ -99,7 +99,6 @@ it('refuses cross-paired identity, foreign URLs and unsupported descriptor limit
     value => { value.contentHref += '?path=private'; },
     value => { value.sha256 = 'BAD'; },
     value => { value.sha256 += '\n'; },
-    value => { value.sizeBytes = '1048577'; },
     value => { value.sizeBytes = '01'; },
     value => { value.sizeBytes += '\n'; },
     value => { value.role = 'sanitized-derivative'; },
@@ -111,6 +110,14 @@ it('refuses cross-paired identity, foreign URLs and unsupported descriptor limit
     const artifact = descriptor('{}'); change(artifact);
     await expect(client.readArtifactText(artifact, binding)).rejects.toMatchObject({ code: 'invalid_request' });
   }
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
+it('classifies an oversized valid artifact descriptor before sending a request', async () => {
+  const fetcher = vi.fn<typeof fetch>();
+  const client = createApiClient({ basePath: '/nested', fetch: fetcher });
+  const artifact = { ...descriptor('{}'), sizeBytes: '1048577' };
+  await expect(client.readArtifactText(artifact, binding)).rejects.toMatchObject({ code: 'response_too_large' });
   expect(fetcher).not.toHaveBeenCalled();
 });
 

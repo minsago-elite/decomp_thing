@@ -38,6 +38,7 @@ export const dashboardCopy = {
   "jobLibraryAccessDeniedCheckPermissions": "Access to the job library was denied. Check the local session and server permissions.",
   "jobLibraryRouteUnavailableCheckServerVersion": "The job library is unavailable at this address. Check the server version and base path.",
   "jobLibraryResponseUnsupportedUpdateApplication": "This interface cannot read the job library response format. Update the application before retrying.",
+  "jobLibraryResponseUnverifiedRetry": "The job library could not verify the server’s response. Refresh jobs to retry.",
   "storedJobsCouldNotBeListedCompletelyTheServerHas": "Stored jobs could not be listed completely. The server has not returned a partial library; inspect job storage before retrying.",
   "anotherJobListingIsInProgressWaitAMomentThen": "Another job listing is in progress. Wait a moment, then refresh jobs to retry.",
   "thisLibraryExceedsAListingLimitNoPartialResultsWere": "This library exceeds a listing limit. No partial results were returned. Narrowing filters may help; if the limit persists, the stored library needs attention.",

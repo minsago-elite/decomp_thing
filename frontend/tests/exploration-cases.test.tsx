@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { ApiClientError } from '../src/api/errors';
+import type * as ClientModule from '../src/api/client';
 import type { Artifact } from '../src/api/generated';
 import { ExplorationCases } from '../src/jobs/ExplorationCases';
 import { bytePreview, MAX_RETAINED_CASES, MAX_RETAINED_CORPUS, parseRetainedCases, textPreview } from '../src/jobs/explorationCases';
@@ -144,6 +145,19 @@ it('distinguishes retained-artifact read failures with sanitized request correla
   }
   expect(messages.size).toBe(failures.length);
   expect(transport.readArtifactText).toHaveBeenCalledTimes(failures.length);
+});
+
+it('shows viewer-limit guidance for an oversized descriptor without sending a network request', async () => {
+  const { createApiClient } = await vi.importActual<typeof ClientModule>('../src/api/client');
+  const fetcher = vi.fn<typeof fetch>();
+  const client = createApiClient({ basePath: '/nested', fetch: fetcher });
+  transport.readArtifactText.mockImplementation((descriptor, expected, options) => client.readArtifactText(descriptor, expected, options));
+  render(view({ ...artifact, sizeBytes: '1048577' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Read retained case details' }));
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent',
+    'The retained case artifact could not be verified or exceeds this viewer’s format limits. Refresh the report or download its observed JSON.');
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(screen.queryByRole('table')).toBeNull();
 });
 
 it('renders bounded byte and Unicode previews without control interpretation or split surrogate pairs', () => {

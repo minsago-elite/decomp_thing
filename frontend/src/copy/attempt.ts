@@ -428,6 +428,7 @@ export const activityHistoryCopy = {
   save: 'Open this paused activity window',
   invalid: 'The saved activity window is invalid or unsupported. Keep this address to inspect its selection, or explicitly open live activity.',
   unavailable: 'The requested activity window could not be verified within its read limits. No other window was substituted.',
+  readFailed: 'The saved activity window could not be read. Retry this window; no other window was substituted.',
   expired: 'The requested activity window is no longer retained. No fresh history was substituted.',
   session: 'Reconnect the local session to read this activity window.',
   denied: 'Access to this activity window was denied.',

@@ -54,17 +54,17 @@ it.each([
   expect(screen.queryByText(/queued tasks/)).toBeNull();
 });
 
-it('discards an earlier sample when a refresh fails or answers for another attempt', async () => {
+it.each([{ jobId: 'job_other' }, { runId: 'run_other_1' }])('discards an earlier sample on a read failure or mismatched %o binding', async mismatch => {
   transport.get.mockResolvedValueOnce({ data: queued }).mockRejectedValueOnce(new ApiClientError('network_error'))
-    .mockResolvedValueOnce({ data: { ...queued, runId: 'run_other_1' } });
+    .mockResolvedValueOnce({ data: { ...queued, ...mismatch } });
   render(<QueuePosition jobId={queued.jobId} runId={queued.runId} basePath="/nested" />);
   fireEvent.click(screen.getByRole('button', { name: 'Check queue position' }));
   await screen.findByText(/About 3 of 5/);
   fireEvent.click(screen.getByRole('button', { name: 'Check queue position' }));
-  expect(await screen.findByRole('alert')).toBeTruthy();
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'Queue position could not be read. The attempt state above remains the authority. Retry this read.');
   expect(screen.queryByText(/About 3 of 5/)).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Check queue position' }));
-  await screen.findByRole('alert');
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'Queue position could not be verified. The attempt state above remains the authority.');
   expect(screen.queryByText(/About 3 of 5/)).toBeNull();
 });
 

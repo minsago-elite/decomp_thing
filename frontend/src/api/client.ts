@@ -165,11 +165,12 @@ export function createApiClient(options: ClientOptions) {
       if (observed.binding.jobId !== expected.jobId || observed.binding.runId !== expected.runId
         || observed.binding.revisionId !== null || observed.role !== 'raw-evidence' || observed.derivedFromArtifactId !== null || observed.mediaType !== 'application/json'
         || observed.sha256.length !== 64 || !/^[0-9a-f]{64}$/.test(observed.sha256) || !/^(0|[1-9][0-9]{0,19})$/.test(observed.sizeBytes)
-        || BigInt(observed.sizeBytes).toString() !== observed.sizeBytes || BigInt(observed.sizeBytes) > BigInt(maxBytes)
+        || BigInt(observed.sizeBytes).toString() !== observed.sizeBytes
         || (observed.content !== undefined && !['verbatim', 'redacted'].includes(observed.content.projection))) throw new ApiClientError('invalid_request');
       try {
         validateResourceHref(basePath, observed.contentHref, { kind: 'artifact-content', jobId: expected.jobId, artifactId: observed.artifactId });
       } catch { throw new ApiClientError('invalid_request'); }
+      if (BigInt(observed.sizeBytes) > BigInt(maxBytes)) throw new ApiClientError('response_too_large');
       return await request(null, `/jobs/${expected.jobId}/artifacts/${observed.artifactId}/content`, 'GET', undefined, settings, false, false, observed) as string;
     },
     async get<K extends ResponseKind>(kind: K, path: string, settings: RequestOptions = {}): Promise<ResponseOf<K>> {

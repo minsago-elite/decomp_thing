@@ -4,7 +4,7 @@ import { queuePositionCopy as copy } from '../copy/attemptOutcome';
 import { message as displayMessage } from '../shared/messages';
 import { formatExactTimestamp } from './metadataFormat';
 import { usePrivateTransport } from '../session/PrivateTransport';
-import { withApiFailureReference, type createApiClient } from '../api/client';
+import { ApiClientError, withApiFailureReference, type createApiClient } from '../api/client';
 import type { QueuePosition as QueueSample } from '../api/generated';
 import { isDeletedJob, metadataFailureKind } from '../shared/retainMetadata';
 import { restoreSettledFocus, useDepartingFocus } from '../shared/departingFocus';
@@ -31,7 +31,7 @@ export function useQueueObservation(client: Client, jobId: string, runId: string
         const controller = current = new AbortController();
         return client.get('queuePosition', `/jobs/${jobId}/runs/${runId}/queue-position`, { signal: controller.signal }).then(({ data }): QueueOutcome => {
           if (controller.signal.aborted) return null;
-          if (data.jobId !== jobId || data.runId !== runId) throw new Error('binding');
+          if (data.jobId !== jobId || data.runId !== runId) throw new ApiClientError('invalid_response');
           return { sample: data };
         }).catch((failure: unknown): QueueOutcome => {
           if (controller.signal.aborted) return null;

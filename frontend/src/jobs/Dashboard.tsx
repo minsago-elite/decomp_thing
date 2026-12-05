@@ -125,7 +125,7 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
   }, [binding, client, selection]);
   const failRead = useCallback((failure: unknown) => {
     setPhase('error');
-    const serverCode = failure instanceof ApiClientError ? failure.serverCode : undefined;
+    const serverCode = failure instanceof ApiClientError && failure.code === 'http_error' ? failure.serverCode : undefined;
     const category = metadataFailureKind(failure);
     let message: string;
     let retainPrevious: boolean;
@@ -142,7 +142,8 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
       // A failed continuation leaves its last verified page in place until the user refreshes.
       message = copy.thisPageSnapshotExpiredRefreshJobsToStartANew;
       retainPrevious = true;
-    } else if (serverCode === 'LISTING_UNAVAILABLE') {
+    } else if (['LISTING_UNAVAILABLE', 'JOB_RECORD_UNAVAILABLE', 'JOB_STORAGE_UNAVAILABLE', 'CORRUPT_WORKFLOW_STATE',
+      'CORRUPT_LEGACY_JOB', 'INVALID_STORAGE_ENTRY', 'STORE_LIMIT'].includes(serverCode ?? '')) {
       // The server could not verify a complete collection, so an earlier page is not current evidence.
       message = copy.storedJobsCouldNotBeListedCompletelyTheServerHas;
       retainPrevious = false;
@@ -150,7 +151,7 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
       message = {
         missing: copy.jobLibraryRouteUnavailableCheckServerVersion,
         unsupported: copy.jobLibraryResponseUnsupportedUpdateApplication,
-        unverified: copy.storedJobsCouldNotBeListedCompletelyTheServerHas,
+        unverified: copy.jobLibraryResponseUnverifiedRetry,
         failed: copy.jobsCouldNotBeLoadedRefreshToTryAgain,
       }[category];
       retainPrevious = canRetainMetadata(failure);
@@ -220,7 +221,11 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
       }
       if (!pinReceivedPage(page)) return;
       const received = receive(response.data);
-      if (!cursor) firstPage.current = { selection, refresh, client, basePath, data: received };
+      if (!cursor) {
+        firstPage.current = { selection, refresh, client, basePath, data: received };
+        // A verified new first page supersedes the old legacy cursor chain.
+        setCursors([null]);
+      }
       setData(received); setDisplayedPageIndex(pageIndex); setPhase('ready'); setRetainedPageNavigation(false);
     }).catch((failure: unknown) => {
       if (controller.signal.aborted) return;
@@ -353,7 +358,8 @@ export function Dashboard({ basePath, draftOwner = null }: { basePath: string; d
       history.pushState(null, '', `${location.pathname}${search ? `?${search}` : ''}`);
       setSelection({ ...selection, cursor: null, invalidCursor: false });
     }
-    moveFocus.current = true; setPageNotice(''); setCursors([null]); setPageIndex(0); setRefresh(value => value + 1);
+    // Keep the displayed legacy page's cursor chain until a new first page is verified.
+    moveFocus.current = true; setPageNotice(''); setPageIndex(0); setRefresh(value => value + 1);
   }
   function field(key: keyof JobFilters, value: string) { setDraft(previous => ({ ...previous, [key]: value })); }
   function fieldA11y(key: keyof JobFilters) {

@@ -11,7 +11,7 @@ import { ActivityRow } from './ActivityRow';
 import { ActivityStages } from './ActivityStages';
 import { useIdentityDigests } from './activityCorrelation';
 import { activityWindowCapacity, activityWindowLocation, activityWindowPageLimit, activityWindowSearch,
-  appendActivityWindowPage, invalidActivityWindow, type ActivityNavigation, type ActivityWindow } from './activityNavigation';
+  appendActivityWindowPage, invalidActivityWindow, InvalidActivityWindowError, type ActivityNavigation, type ActivityWindow } from './activityNavigation';
 
 /** Saved windows are read-only. They never enter the live follower or its reconnect loop. */
 export function ActivityHistory({ jobId, runId, basePath, navigation, window, onDeleted }: {
@@ -57,14 +57,15 @@ export function ActivityHistory({ jobId, runId, basePath, navigation, window, on
       } catch (failure: unknown) {
         if (!current()) return;
         const kind = metadataFailureKind(failure);
-        const message = kind === 'session' ? copy.session : kind === 'denied' ? copy.denied
+        const message = failure instanceof InvalidActivityWindowError ? copy.unavailable
+          : kind === 'session' ? copy.session : kind === 'denied' ? copy.denied
           : isDeletedJob(failure) ? runCopy.thisJobWasDeleted
           : failure instanceof ApiClientError && (failure.status === 410 || failure.serverCode === 'INVALID_CURSOR')
           ? copy.expired : {
             missing: copy.missing,
             unsupported: copy.unsupported,
             unverified: copy.unverified,
-            failed: copy.unavailable,
+            failed: copy.readFailed,
           }[kind];
         setStored(previous => ({ binding,
           rows: previous.binding === binding && canRetainMetadata(failure) ? previous.rows : [],
