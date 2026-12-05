@@ -47,7 +47,7 @@ export type RevisionCorrelation =
    * `split`: different earlier rows each differ from the completion on a different reference, and no
    * single row differs on both, so no one request is said to differ on both.
    */
-  | { state: 'completion-differs'; part: RevisionPart | 'split' | null; rowsAgree: boolean }
+  | { state: 'completion-differs'; part: RevisionPart | 'split' | 'missing' | null; rowsAgree: boolean }
   | { state: 'row-differs'; part: RevisionPart }
   | { state: 'turn-flagged'; recorded: boolean }
   | { state: 'duplicate-completion' }
@@ -195,6 +195,7 @@ function completionRevision(own: Revisions | undefined, turn: Turn | undefined, 
   if (unverified) return { state: 'unverified' };
   // Name every part that any earlier row's revisions differ in; agreement needs all of them equal.
   const requested = [...turn?.requested.values() ?? []];
+  if (!own && requested.length > 0) return { state: 'completion-differs', part: 'missing', rowsAgree: false };
   const parts = own ? requested.map(named => differingPart(named, own)).filter(part => part !== null) : [];
   const baseline = parts.some(part => part !== 'parent'), parent = parts.some(part => part !== 'baseline');
   const part: RevisionPart | 'split' | null = baseline && parent ? parts.includes('both') ? 'both' : 'split'
