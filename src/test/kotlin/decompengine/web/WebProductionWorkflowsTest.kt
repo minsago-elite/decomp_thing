@@ -275,6 +275,346 @@ class WebProductionWorkflowsTest {
     }
 
     @Test
+    fun `publication requested after the service stop signal is rejected before its decision`() = withRoot { root ->
+        for (workflow in listOf(WorkflowKind.RECONSTRUCT, WorkflowKind.REPAIR)) {
+            val store = JobStore(root.resolve("stop-first-${workflow.wireName}"))
+            val job = store.createFromUpload("stop-first.elf", elfFixture())
+            val enteredStage = CountDownLatch(1)
+            val releaseStage = CountDownLatch(1)
+            val hold = AtomicBoolean(false)
+            fun holdStage() { if (hold.get()) { enteredStage.countDown(); check(releaseStage.await(10, TimeUnit.SECONDS)) } }
+            val engines = FakeEngines().apply {
+                reconstructBody = { reports, _, _ -> holdStage(); writeSourceTree(reports.resolve("source-tree"), "base") }
+                repairBody = { project -> holdStage(); acceptRepairGraph(project) }
+            }
+            // One output sample at the start only: a metering walk that races the refused stage's removal counts
+            // as an exhausted limit and would interrupt the pre-decision abort this control observes.
+            val unsampled = BoundedWorkflowExecutor(pollMillis = 10, outputPollMillis = 10_000)
+            val registered = listOf<DurableWebWorkflowAdapter>(
+                ReconstructWorkflowAdapter(engines, unsampled, WebReconstructionMode.EVIDENCE_ONLY, EVIDENCE_ONLY_CAPABILITY, emptyList()),
+                RepairWorkflowAdapter(engines, unsampled, "agent-acp"),
+            )
+            val worker = Executors.newSingleThreadExecutor()
+            // The selected input (repair only) is produced inline; only the held attempt runs on the worker.
+            val service = service(store, registered, Executor { command -> if (hold.get()) worker.execute(command) else command.run() })
+            val runId = try {
+                service.initializeExistingStorage()
+                fun start(request: NewWorkflowAttempt, key: String) =
+                    service.requestDurableStart(job.id, version(service, job.id), request, key).attempt
+                val reconstruct = NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, WebWorkflowDefaults.RECONSTRUCT_EVIDENCE,
+                    harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY)
+                val started = if (workflow == WorkflowKind.RECONSTRUCT) {
+                    hold.set(true)
+                    start(reconstruct, "stop_first_reconstruct")
+                } else {
+                    val selected = assertNotNull(start(reconstruct, "stop_first_input_tree").candidate)
+                    hold.set(true)
+                    start(NewWorkflowAttempt(WorkflowKind.REPAIR, WebWorkflowDefaults.REPAIR, selected.revisionId, "agent-acp"),
+                        "stop_first_repair_run")
+                }
+                assertTrue(enteredStage.await(15, TimeUnit.SECONDS), "$workflow did not reach its staged build")
+                // Shutdown publishes this signal before it interrupts ordinary workers: the worker's own
+                // interrupt flag and execution meter are still clean when it asks to publish.
+                service.signalShutdown()
+                releaseStage.countDown()
+                worker.shutdown()
+                assertTrue(worker.awaitTermination(20, TimeUnit.SECONDS), "$workflow did not return after the stop signal")
+                started.runId
+            } finally {
+                releaseStage.countDown()
+                worker.shutdownNow()
+                worker.awaitTermination(5, TimeUnit.SECONDS)
+                runCatching { service.close() }
+            }
+            val reports = store.runReportsDirectory(job.id, runId)
+            assertFalse(reports.resolve("source-tree").exists(), "$workflow published output after the stop signal")
+            assertFalse(reports.resolve(ReconstructionOutputWorkspace.PUBLICATION).exists(), "$workflow left a publication journal")
+            service(store, adapters(engines)).use { reopened ->
+                reopened.initializeExistingStorage()
+                val stopped = reopened.getAttempt(job.id, runId)
+                assertEquals(WorkflowRunState.INTERRUPTED, stopped.state, "$workflow completed after shutdown had already won")
+                assertEquals(WorkflowTerminalReason.PROCESS_INTERRUPTED, stopped.terminalReason)
+                assertNull(stopped.candidate)
+            }
+        }
+    }
+
+    @Test
+    fun `publication admitted before the service stop signal keeps its committed outcome`() = withRoot { root ->
+        for (workflow in listOf(WorkflowKind.RECONSTRUCT, WorkflowKind.REPAIR)) {
+            val store = JobStore(root.resolve("admit-first-${workflow.wireName}"))
+            val job = store.createFromUpload("admit-first.elf", elfFixture())
+            val admitted = CountDownLatch(1)
+            val releaseDecision = CountDownLatch(1)
+            val hold = AtomicBoolean(false)
+            val engines = FakeEngines()
+            // Hold each worker between its granted permit and the output decision that follows it.
+            val held = adapters(engines).map { adapter ->
+                object : DurableWebWorkflowAdapter by adapter {
+                    override fun execute(context: DurableWebWorkflowContext) = adapter.execute(context.copy(admitPublication = {
+                        checkNotNull(context.admitPublication) { "the service must supply the final publication permit" }.invoke()
+                        if (hold.get()) { admitted.countDown(); check(releaseDecision.await(10, TimeUnit.SECONDS)) }
+                    }))
+                }
+            }
+            val worker = Executors.newSingleThreadExecutor()
+            // The selected input (repair only) is produced inline; only the held attempt runs on the worker.
+            val service = service(store, held, Executor { command -> if (hold.get()) worker.execute(command) else command.run() })
+            val runId = try {
+                service.initializeExistingStorage()
+                fun start(request: NewWorkflowAttempt, key: String) =
+                    service.requestDurableStart(job.id, version(service, job.id), request, key).attempt
+                val reconstruct = NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, WebWorkflowDefaults.RECONSTRUCT_EVIDENCE,
+                    harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY)
+                val started = if (workflow == WorkflowKind.RECONSTRUCT) {
+                    hold.set(true)
+                    start(reconstruct, "admit_first_reconstruct")
+                } else {
+                    val selected = assertNotNull(start(reconstruct, "admit_first_input_tree").candidate)
+                    hold.set(true)
+                    start(NewWorkflowAttempt(WorkflowKind.REPAIR, WebWorkflowDefaults.REPAIR, selected.revisionId, "agent-acp"),
+                        "admit_first_repair_run")
+                }
+                assertTrue(admitted.await(15, TimeUnit.SECONDS), "$workflow did not request its publication permit")
+                service.signalShutdown()
+                releaseDecision.countDown()
+                worker.shutdown()
+                assertTrue(worker.awaitTermination(20, TimeUnit.SECONDS), "$workflow did not finish its admitted decision")
+                started.runId
+            } finally {
+                releaseDecision.countDown()
+                worker.shutdownNow()
+                worker.awaitTermination(5, TimeUnit.SECONDS)
+                runCatching { service.close() }
+            }
+            val reports = store.runReportsDirectory(job.id, runId)
+            assertTrue(reports.resolve("source-tree/reports/build_contract.json").exists(), "$workflow lost its admitted publication")
+            assertFalse(reports.resolve(ReconstructionOutputWorkspace.PUBLICATION).exists(),
+                "$workflow must acknowledge its admitted decision before shutdown releases storage")
+            service(store, adapters(engines)).use { reopened ->
+                reopened.initializeExistingStorage()
+                val kept = reopened.getAttempt(job.id, runId)
+                assertEquals(WorkflowRunState.COMPLETED, kept.state, "$workflow lost a decision admitted before the stop signal")
+                assertEquals(WorkflowTerminalReason.COMPLETED, kept.terminalReason)
+                assertNotNull(kept.candidate)
+            }
+        }
+    }
+
+    @Test
+    fun `lost repair acknowledgement recovers its exact graph run when run timestamps overlap the attempt`() = withRoot { root ->
+        data class Case(val label: String, val bound: Boolean, val copiedPredecessor: Boolean, val attemptClockSkew: java.time.Duration)
+        val cases = listOf(
+            // The attempt's clock reads earlier than the graph's: the copied predecessor run and the
+            // dispatched run both start inside the attempt's window.
+            Case("unbound-predecessor-in-window", bound = false, copiedPredecessor = true, java.time.Duration.ofHours(-1)),
+            // The graph's clock stepped backward: the dispatched run starts before its own attempt.
+            Case("unbound-run-before-attempt", bound = false, copiedPredecessor = false, java.time.Duration.ofHours(1)),
+            Case("bound-run-before-attempt", bound = true, copiedPredecessor = false, java.time.Duration.ofHours(1)),
+        )
+        for (case in cases) {
+            val store = JobStore(root.resolve(case.label))
+            val job = store.createFromUpload("overlap.elf", elfFixture())
+            val faultArmed = AtomicBoolean(false)
+            val publicationWrites = AtomicInteger()
+            val engines = FakeEngines().apply {
+                reconstructBody = { reports, _, _ ->
+                    val tree = reports.resolve("source-tree")
+                    writeSourceTree(tree, "base")
+                    if (case.copiedPredecessor) acceptRepairBaseline(tree)
+                }
+                if (case.bound) ownedRepair = { project, owner -> commitFixtureObservation(project, owner).also { faultArmed.set(true) } }
+                else repairBody = { project -> acceptRepairGraph(project); faultArmed.set(true) }
+            }
+            val attemptClock = Clock.offset(Clock.systemUTC(), case.attemptClockSkew)
+            fun storeFactory(loseAcknowledgement: Boolean): (Path) -> WorkflowAttemptStore = { storage ->
+                WorkflowAttemptStore.open(storage, attemptClock, WorkflowStoreFaultInjector { point ->
+                    if (loseAcknowledgement && faultArmed.get() && point == WorkflowStoreFaultPoint.BEFORE_RENAME &&
+                        publicationWrites.incrementAndGet() == 2 && faultArmed.compareAndSet(true, false)) {
+                        throw java.io.IOException("lost terminal acknowledgement")
+                    }
+                })
+            }
+            val runId = service(store, adapters(engines, acceptTestOnly = !case.bound), storeFaultInjector = storeFactory(true)).use { service ->
+                service.initializeExistingStorage()
+                val input = service.requestDurableStart(job.id, version(service, job.id),
+                    NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, WebWorkflowDefaults.RECONSTRUCT_EVIDENCE,
+                        harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY), "overlap_reconstruct_01").attempt
+                val repair = service.requestDurableStart(job.id, version(service, job.id),
+                    NewWorkflowAttempt(WorkflowKind.REPAIR, WebWorkflowDefaults.REPAIR, input.candidate!!.revisionId,
+                        "agent-acp"), "overlap_repair_start_1").attempt
+                assertTrue(store.runReportsDirectory(job.id, repair.runId).resolve(ReconstructionOutputWorkspace.PUBLICATION).exists(),
+                    "${case.label}: the lost acknowledgement must retain the decided repair journal")
+                repair.runId
+            }
+            val project = store.runReportsDirectory(job.id, runId).resolve("source-tree")
+            val graph = assertNotNull(readProjectRecordedRepairHistory(project).snapshot)
+            val attemptStarted = WorkflowAttemptStore.open(store.storageRoot).use { owner ->
+                (owner.inspect(job.id) as WorkflowJobInspection.Available).snapshot.attempts.single { it.runId == runId }
+            }
+            val prepared = assertNotNull(attemptStarted.repairPublicationReceipt)
+            val started = assertNotNull(attemptStarted.startedAt).toEpochMilli()
+            assertNotEquals(1, graph.runs.count { it.startedEpochMillis >= started },
+                "${case.label}: the fixture must make a start-time window ambiguous or empty")
+
+            service(store, adapters(engines, acceptTestOnly = !case.bound), storeFaultInjector = storeFactory(false)).use { reopened ->
+                reopened.initializeExistingStorage()
+                val recovered = reopened.getAttempt(job.id, runId)
+                assertEquals(WorkflowRunState.COMPLETED, recovered.state, case.label)
+                assertEquals(prepared.candidate, recovered.candidate, case.label)
+                assertEquals(prepared.usage, recovered.usage, case.label)
+                assertEquals(prepared.binding, recovered.repairBinding, case.label)
+                assertEquals(case.bound, recovered.repairBinding != null, case.label)
+                assertNull(recovered.repairPublicationReceipt, case.label)
+                assertFalse(store.runReportsDirectory(job.id, runId).resolve(ReconstructionOutputWorkspace.PUBLICATION).exists(), case.label)
+            }
+            assertEquals(2, engines.calls.get(), "${case.label}: restart executed an engine")
+        }
+    }
+
+    @Test
+    fun `recovered repair attempt records the exact dispatched graph run and its acceptance ignores start times`() = withRoot { root ->
+        val store = JobStore(root)
+        val job = store.createFromUpload("exact-run.elf", elfFixture())
+        val engines = FakeEngines().apply {
+            // The selected input already carries an accepted predecessor run in its repair graph.
+            reconstructBody = { reports, _, _ ->
+                val tree = reports.resolve("source-tree"); writeSourceTree(tree, "base"); acceptRepairBaseline(tree)
+            }
+        }
+        // The attempt store's clock runs ahead, so the dispatched run starts before its own attempt.
+        val ahead = Clock.offset(Clock.systemUTC(), java.time.Duration.ofHours(1))
+        service(store, adapters(engines, acceptTestOnly = true), storeFaultInjector = { WorkflowAttemptStore.open(it, ahead) }).use { service ->
+            service.initializeExistingStorage()
+            val input = service.requestDurableStart(job.id, version(service, job.id),
+                NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, WebWorkflowDefaults.RECONSTRUCT_EVIDENCE,
+                    harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY), "exact_run_reconstruct").attempt
+            val repaired = service.requestDurableStart(job.id, version(service, job.id),
+                NewWorkflowAttempt(WorkflowKind.REPAIR, WebWorkflowDefaults.REPAIR, input.candidate!!.revisionId, "agent-acp"),
+                "exact_run_repair_01").attempt
+            assertEquals(WorkflowRunState.COMPLETED, repaired.state)
+            assertEquals("run_00000002", repaired.repairGraphRunId, "the copied predecessor run must not be selected")
+            val project = store.runReportsDirectory(job.id, repaired.runId).resolve("source-tree")
+            assertEquals(acceptedHeadCandidate(project), repaired.candidate)
+            assertNotNull(repaired.acceptedRevision, "acceptance binds the recorded run, not a start-time window")
+        }
+    }
+
+    @Test
+    fun `repair publication refuses a recorded graph whose dispatched run is unnamed or not the outcome`() = withRoot { root ->
+        val selectedRoot = root.resolve("selected-input").createDirectories()
+        val workflowContext = context(root, root.resolve("unused").createDirectories(),
+            WorkflowExecutionLimits(30_000uL, 30_000uL, 64uL * 1024uL * 1024uL, 10uL))
+        val input = selectedRoot.resolve("source-tree")
+        ReconstructionOutputWorkspace.open(selectedRoot, workflowContext.job.binaryPath).use { writeSourceTree(input, "selected") }
+        fun refused(label: String, graphRunId: String?) {
+            val reports = root.resolve(label).createDirectories()
+            val engines = object : WebWorkflowEngines by FakeEngines() {
+                override fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: String,
+                    owner: RepairPublicationOwner?): WebRepairResult {
+                    acceptRepairGraph(project)
+                    return WebRepairResult(RepairRunStatus.FULLY_ACCEPTED, null, true, graphRunId)
+                }
+            }
+            // One output sample at the start only: a metering walk that races the refused stage's removal counts
+            // as an exhausted limit and would interrupt the abort this control observes.
+            val unsampled = BoundedWorkflowExecutor(pollMillis = 10, outputPollMillis = 10_000)
+            val result = RepairWorkflowAdapter(engines, unsampled, "agent-acp").execute(workflowContext.copy(reportsDirectory = reports,
+                inputSourceTree = input))
+            assertNull(assertIs<DurableWebWorkflowOutcome.Failed>(result, label).candidate)
+            assertFalse(reports.resolve("source-tree").exists(), "$label: an unidentified graph run must be refused before the decision")
+        }
+        refused("unnamed-run", null)
+        refused("absent-run", "run_00000009")
+    }
+
+    @Test
+    fun `restart repair graph capture is charged and cancellable and keeps the decided journal`() = withRoot { root ->
+        val store = JobStore(root)
+        val job = store.createFromUpload("capture-cancel.elf", elfFixture())
+        val faultArmed = AtomicBoolean(false)
+        val publicationWrites = AtomicInteger()
+        val engines = FakeEngines().apply { repairBody = { project -> acceptRepairGraph(project); faultArmed.set(true) } }
+        val runId = service(store, adapters(engines), storeFaultInjector = { storage ->
+            WorkflowAttemptStore.open(storage, Clock.systemUTC(), WorkflowStoreFaultInjector { point ->
+                if (faultArmed.get() && point == WorkflowStoreFaultPoint.BEFORE_RENAME &&
+                    publicationWrites.incrementAndGet() == 2 && faultArmed.compareAndSet(true, false)) {
+                    throw java.io.IOException("lost terminal acknowledgement")
+                }
+            })
+        }).use { service ->
+            service.initializeExistingStorage()
+            val input = service.requestDurableStart(job.id, version(service, job.id),
+                NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, WebWorkflowDefaults.RECONSTRUCT_EVIDENCE,
+                    harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY), "capture_cancel_input").attempt
+            service.requestDurableStart(job.id, version(service, job.id),
+                NewWorkflowAttempt(WorkflowKind.REPAIR, WebWorkflowDefaults.REPAIR, input.candidate!!.revisionId, "agent-acp"),
+                "capture_cancel_repair").attempt.runId
+        }
+        val journal = store.runReportsDirectory(job.id, runId).resolve(ReconstructionOutputWorkspace.PUBLICATION)
+        assertTrue(journal.exists())
+        // No acceptance publisher is registered, so the only graph capture at startup is the acknowledgement's.
+        var cancelledInsideCapture = false
+        service(store, adapters(engines)).use { reopened ->
+            val failure = assertFailsWith<WorkflowStoreException> {
+                reopened.initializeExistingStorage(WorkflowStartupRecoveryLimits()) {
+                    if (!cancelledInsideCapture) cancelledInsideCapture = Thread.currentThread().stackTrace.any {
+                        it.className.startsWith("decompengine.repair.") && it.className.contains("History")
+                    }
+                    cancelledInsideCapture
+                }
+            }
+            assertEquals("RECOVERY_CANCELLED", failure.code)
+        }
+        assertTrue(cancelledInsideCapture, "startup cancellation must be consulted while the repair graph is captured")
+        assertTrue(journal.exists(), "a cancelled acknowledgement must keep its decided journal")
+        // The capture is also charged: an allowance that covers every metadata read but not the graph refuses.
+        val metadata = Files.size(root.resolve("${job.id}/job.json")) + Files.size(root.resolve("${job.id}/workflow-state.json"))
+        service(store, adapters(engines)).use { reopened ->
+            val failure = assertFailsWith<WorkflowStoreException> {
+                reopened.initializeExistingStorage(WorkflowStartupRecoveryLimits(maximumReadBytes = 2 * metadata + 512)) { false }
+            }
+            assertEquals("STORE_LIMIT", failure.code)
+        }
+        assertTrue(journal.exists(), "an exhausted acknowledgement must keep its decided journal")
+        service(store, adapters(engines)).use { reopened ->
+            reopened.initializeExistingStorage()
+            assertEquals(WorkflowRunState.COMPLETED, reopened.getAttempt(job.id, runId).state)
+            assertFalse(journal.exists())
+        }
+    }
+
+    @Test
+    fun `clean library startup stays within a metadata budget that admits each record once`() = withRoot { root ->
+        val store = JobStore(root)
+        val engines = FakeEngines()
+        val jobs = List(6) { store.createFromUpload("clean-$it.elf", elfFixture()) }
+        service(store, adapters(engines, acceptTestOnly = true)).use { service ->
+            service.initializeExistingStorage()
+            jobs.forEachIndexed { index, job ->
+                val completed = service.requestDurableStart(job.id, version(service, job.id),
+                    NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, WebWorkflowDefaults.RECONSTRUCT_EVIDENCE,
+                        harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY), "clean_library_start_$index").attempt
+                assertEquals(WorkflowRunState.COMPLETED, completed.state)
+            }
+        }
+        val metadata = jobs.sumOf { Files.size(root.resolve("${it.id}/job.json")) + Files.size(root.resolve("${it.id}/workflow-state.json")) }
+        val smallestRecord = jobs.minOf { Files.size(root.resolve("${it.id}/job.json")) }
+        // Near the budget: the admitted scan fits with less than one further job record to spare, so any
+        // second read of a clean job's metadata would exhaust the allowance.
+        val allowance = metadata + smallestRecord / 2
+        service(store, adapters(engines, acceptTestOnly = true)).use { service ->
+            service.initializeExistingStorage(WorkflowStartupRecoveryLimits(maximumReadBytes = allowance)) { false }
+            val reconciliation = assertNotNull(service.startupReconciliation())
+            assertEquals(jobs.size, reconciliation.dispositions[WorkflowRecoveryDisposition.COMPLETED_UNPUBLISHED])
+            assertEquals(jobs.size, reconciliation.dispositions.values.sum())
+            assertEquals(0, reconciliation.publishedAcceptances)
+            jobs.forEach { assertEquals(WorkflowRunState.COMPLETED, service.presentation(it.id).snapshot!!.latestRun!!.state) }
+        }
+        assertEquals(jobs.size, engines.calls.get(), "restart executed an engine")
+    }
+
+    @Test
     fun `artifact presence during an output publication is contention instead of absence`() = withRoot { root ->
         val store = JobStore(root)
         val job = store.createFromUpload("presence.elf", elfFixture())
@@ -1741,7 +2081,10 @@ class WebProductionWorkflowsTest {
             val publication = ownedRepair?.invoke(project, requireNotNull(owner))
             if (publication == null) repairBody(project)
             lastPublication = publication
-            return WebRepairResult(repairStatus, publication, repairRecoveryComplete)
+            // As the production runtime does from its run state: the run this dispatch created is the graph's newest.
+            val graphRunId = publication?.invocation?.runId
+                ?: readProjectRecordedRepairHistory(project).snapshot?.runs?.maxOfOrNull { it.identity.value }
+            return WebRepairResult(repairStatus, publication, repairRecoveryComplete, graphRunId)
         }
     }
 

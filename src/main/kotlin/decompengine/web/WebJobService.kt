@@ -73,10 +73,10 @@ internal fun <T> withWebUploadPublicationOutcome(
 }
 
 /**
- * Terminal publication, shutdown signalling and continuation launch permits share this fence, independently
- * of cleanup locks. A permit is granted only before the shutdown signal, under the same lock that publishes
- * it, so shutdown either refuses a launch or finds its permit and interrupts the holder. At most
- * [maximumLaunches] permits are outstanding at once.
+ * Terminal publication, shutdown signalling, publication decision permits and continuation launch permits share
+ * this fence, independently of cleanup locks. A launch permit is granted only before the shutdown signal, under
+ * the same lock that publishes it, so shutdown either refuses a launch or finds its permit and interrupts the
+ * holder. At most [maximumLaunches] launch permits are outstanding at once.
  */
 internal class WebCompletionPublicationFence(private val maximumLaunches: Int = 1, private val publishShutdown: () -> Unit) {
     init { require(maximumLaunches in 1..64) }
@@ -88,6 +88,16 @@ internal class WebCompletionPublicationFence(private val maximumLaunches: Int = 
         try { publishShutdown() } finally { launches.forEach { it.holder.interrupt() } }
     }
     fun <T> publishCompletion(publish: () -> T): T = mutex.withLock { publish() }
+
+    /**
+     * The final permit for one output publication decision, ordered against the shutdown signal under the same
+     * lock that publishes it. [admit] runs only while the signal is unpublished and the result says whether it
+     * ran. A permit granted here is never revoked: shutdown then waits for that decision's terminal
+     * acknowledgement in [publishCompletion] instead of racing it.
+     */
+    fun admitDecision(admit: () -> Unit): Boolean = mutex.withLock {
+        if (shutdownSignalled) false else { admit(); true }
+    }
 
     /**
      * Grants the calling thread a permit, or returns null after the shutdown signal or at capacity. [prepare]
@@ -619,8 +629,12 @@ class WebJobService(
         val seedRows = ArrayList<WebJobCollectionRow>()
         var seedBytes = 0L
         var seedEligible = seedBefore != null
+        // The one admitted scan's run inventory. Later startup phases use it instead of reading every job's
+        // records again, which could exhaust the metadata allowance of a clean library by rereads alone.
+        val inventory = LinkedHashMap<String, decompengine.jobs.WorkflowStartupJobInventory>()
         try {
             val admittedIds = acquired.recoverForStartup(limits = startupRecoveryLimits, budget = budget,
+                inventory = { inventory[it.jobId] = it },
                 observe = { jobId, inspected, jobJson, mutationPlanned ->
                     if (seedEligible) {
                         if (mutationPlanned) { seedEligible = false; seedRows.clear() }
@@ -670,7 +684,7 @@ class WebJobService(
                 decompengine.jobs.UploadStagingRecovery.recover(store.storageRoot, check)
             })
             recoveryCompleted = true
-            recoverPendingOutputPublications(acquired, admittedIds, budget)
+            val rereadJobs = recoverPendingOutputPublications(acquired, admittedIds, inventory, budget)
             if (seedEligible && seedBefore != null) try {
                 val after = dashboardStorageStamp(freshSince, ::seedCheckpoint)
                 val idsDigest = MessageDigest.getInstance("SHA-256").also { hash -> seedRows.map { it.jobId }.sorted().forEach { hash.update(it.toByteArray(StandardCharsets.UTF_8)); hash.update(0.toByte()) } }
@@ -686,7 +700,9 @@ class WebJobService(
                 }
             }
             attemptReadLifetime.write { attempts = acquired }
-            if (registrations.values.any { it.adapter.publication != null }) reconcileStartupPublications(acquired, admittedIds, budget)
+            if (registrations.values.any { it.adapter.publication != null }) {
+                reconcileStartupPublications(acquired, admittedIds, inventory, rereadJobs, budget)
+            }
             budget.checkpoint()
             return acquired
         } catch (failure: Throwable) {
@@ -709,33 +725,41 @@ class WebJobService(
      * A process can die after the publication decision but before the durable attempt transition.
      * Recover every retained run journal before serving reads or admitting another attempt; run
      * roots are distinct, so opening only the next attempt would never reach the interrupted root.
+     *
+     * Report roots come from [inventory], the admitted scan's bounded run inventory. A clean root costs
+     * only its bounded directory listing; job and attempt records are read again (against [budget]) only
+     * for a job that has transaction residue or a retained repair receipt. Returns the jobs whose
+     * recorded attempts recovery may have changed.
      */
     private fun recoverPendingOutputPublications(
         owner: WorkflowAttemptStore,
         admittedIds: List<String>,
+        inventory: Map<String, decompengine.jobs.WorkflowStartupJobInventory>,
         budget: decompengine.jobs.WorkflowStartupRecoveryBudget,
-    ) {
+    ): Set<String> {
         val residuePrefixes = listOf(".reconstruction-stage-", ".reconstruction-previous-", ".publication-")
+        val changed = LinkedHashSet<String>()
         for (jobId in admittedIds) {
             budget.checkpoint()
-            val snapshot = (owner.inspectForStartupRecovery(jobId, budget) as? WorkflowJobInspection.Available)?.snapshot ?: continue
-            val job = store.getForStartupRecovery(jobId, budget)
+            val runs = inventory[jobId]?.runs.orEmpty()
             // Legacy reconstructions publish in reports/; durable attempts publish in their
             // isolated reports/runs/<runId>/ roots. Both need journal recovery before the
             // service accepts readers. Reopening storage must not leave a legacy transaction
             // stranded merely because it has no WorkflowAttempt record.
-            val reportRoots = buildList<Pair<Path, decompengine.jobs.WorkflowAttempt?>> {
+            val reportRoots = buildList<Pair<Path, String?>> {
                 store.existingReportsDirectory(jobId)?.let { add(it to null) }
-                snapshot.attempts.forEach { attempt ->
+                runs.forEach { run ->
                     budget.publicationRecoveryEntry()
                     budget.checkpoint()
-                    val publicationAttempt = attempt.takeIf { it.workflow in setOf(
+                    val publicationRun = run.runId.takeIf { run.workflow in setOf(
                         decompengine.jobs.WorkflowKind.RECONSTRUCT, decompengine.jobs.WorkflowKind.REPAIR,
                     ) }
-                    add(store.runReportsDirectory(jobId, attempt.runId) to publicationAttempt)
+                    add(store.runReportsDirectory(jobId, run.runId) to publicationRun)
                 }
             }.distinctBy { it.first }
-            for ((reports, publicationAttempt) in reportRoots) {
+            // Recovery-specific metadata, loaded at most once and only for a job with residue.
+            var recoveryRecords: Pair<Job, decompengine.jobs.WorkflowJobSnapshot>? = null
+            for ((reports, publicationRunId) in reportRoots) {
                 budget.publicationRecoveryEntry()
                 budget.checkpoint()
                 if (!Files.isDirectory(reports, NOFOLLOW_LINKS)) continue
@@ -750,6 +774,17 @@ class WebJobService(
                 }
                 if (hasTransactionState) {
                     budget.checkpoint()
+                    val (job, snapshot) = recoveryRecords ?: run {
+                        val inspected = owner.inspectForStartupRecovery(jobId, budget)
+                        // An exhausted or cancelled budget is latched; report it rather than the unread record.
+                        budget.checkpoint()
+                        val recorded = (inspected as? WorkflowJobInspection.Available)?.snapshot
+                            ?: throw WorkflowStoreException("STARTUP_RECOVERY_INCOMPLETE",
+                                "A job with a retained publication transaction has no readable workflow record.")
+                        (store.getForStartupRecovery(jobId, budget) to recorded).also { recoveryRecords = it }
+                    }
+                    changed += jobId
+                    val publicationAttempt = publicationRunId?.let { runId -> snapshot.attempts.singleOrNull { it.runId == runId } }
                     val reconcileCommitted = {
                         when (publicationAttempt?.workflow) {
                             decompengine.jobs.WorkflowKind.RECONSTRUCT -> {
@@ -758,18 +793,8 @@ class WebJobService(
                                         "The committed reconstruction has no verifiable candidate receipt.")
                                 owner.reconcileCommittedReconstruction(jobId, publicationAttempt.runId, candidate, budget)
                             }
-                            decompengine.jobs.WorkflowKind.REPAIR -> {
-                                val committed = committedRepairPublication(
-                                    reports.resolve("source-tree"), publicationAttempt.startedAt?.toEpochMilli(),
-                                ) ?: throw WorkflowStoreException("COMMITTED_REPAIR_CANDIDATE_UNAVAILABLE",
-                                    "The committed repair has no verifiable terminal outcome and candidate.")
-                                val binding = publicationAttempt.repairBinding ?: publicationAttempt.repairPublicationReceipt?.binding
-                                if (binding != null && !matchesCommittedRepairBinding(reports.resolve("source-tree"), binding)) {
-                                    throw WorkflowStoreException("COMMITTED_REPAIR_CANDIDATE_UNAVAILABLE", "The recovered repair graph differs from its prepared dispatch binding.")
-                                }
-                                owner.reconcileCommittedRepair(jobId, publicationAttempt.runId,
-                                    committed.candidate, committed.state, committed.reason, startup = budget, binding = binding)
-                            }
+                            decompengine.jobs.WorkflowKind.REPAIR -> reconcileCommittedRepairAtStartup(
+                                owner, jobId, publicationAttempt, reports.resolve("source-tree"), budget)
                             else -> Unit
                         }
                         Unit
@@ -781,12 +806,44 @@ class WebJobService(
             }
             // A prepared receipt whose journal was recovered as `preparing`/`staged` never
             // committed a tree. Clear it only after every run root has completed recovery.
-            snapshot.attempts.filter { it.workflow == decompengine.jobs.WorkflowKind.REPAIR &&
-                it.repairPublicationReceipt != null }.forEach { attempt ->
+            runs.filter { it.workflow == decompengine.jobs.WorkflowKind.REPAIR && it.repairPublicationReceipt }.forEach { run ->
                 budget.checkpoint()
-                owner.clearAbortedRepairPublicationReceipt(jobId, attempt.runId, budget)
+                changed += jobId
+                owner.clearAbortedRepairPublicationReceipt(jobId, run.runId, budget)
             }
         }
+        return changed
+    }
+
+    /**
+     * Bind a committed repair tree to its attempt from ONE budget-charged, cancellable capture of the tree's
+     * graph. The run is the exact one named by the attempt's dispatch binding or pre-decision receipt; the
+     * candidate, the terminal outcome and the binding check all come from that capture.
+     */
+    private fun reconcileCommittedRepairAtStartup(
+        owner: WorkflowAttemptStore,
+        jobId: String,
+        attempt: WorkflowAttempt,
+        project: Path,
+        budget: decompengine.jobs.WorkflowStartupRecoveryBudget,
+    ) {
+        val receipt = attempt.repairPublicationReceipt
+        val binding = attempt.repairBinding ?: receipt?.binding
+        val graphRunId = binding?.graphRunId ?: receipt?.graphRunId ?: attempt.repairGraphRunId
+        val committed = captureRepairPublication(project, graphRunId, binding, allowTestOnly = true,
+            reserveCapture = budget::reserveEvidence, cancel = budget::checkpoint)
+        budget.checkpoint()
+        // A tree without a repair graph is identified by its build contract; only the durable receipt (or the
+        // already acknowledged attempt) can then supply the terminal classification.
+        val terminal = committed?.terminal
+            ?: receipt?.let { it.state to it.reason }
+            ?: attempt.takeIf { it.state in setOf(WorkflowRunState.COMPLETED, WorkflowRunState.FAILED) }
+                ?.let { recorded -> recorded.terminalReason?.let { recorded.state to it } }
+        if (committed == null || terminal == null) throw WorkflowStoreException("COMMITTED_REPAIR_CANDIDATE_UNAVAILABLE",
+            if (binding != null) "The recovered repair graph differs from its prepared dispatch binding."
+            else "The committed repair has no verifiable terminal outcome and candidate.")
+        owner.reconcileCommittedRepair(jobId, attempt.runId, committed.candidate, terminal.first, terminal.second,
+            startup = budget, binding = binding, graphRunId = committed.graphRunId)
     }
 
 
@@ -1946,6 +2003,7 @@ class WebJobService(
      * existing acceptance is never repeated. Nothing here executes a binary, model or adapter body.
      */
     private fun reconcileStartupPublications(owner: WorkflowAttemptStore, admittedIds: List<String>,
+        inventory: Map<String, decompengine.jobs.WorkflowStartupJobInventory>, rereadJobs: Set<String>,
         budget: decompengine.jobs.WorkflowStartupRecoveryBudget,
     ) {
         val counts = IntArray(decompengine.jobs.WorkflowRecoveryDisposition.entries.size)
@@ -1953,6 +2011,15 @@ class WebJobService(
         // Reuse the complete admitted inventory, not a second unaccounted root enumeration.
         for (jobId in admittedIds) {
             budget.checkpoint()
+            // The admitted scan's inventory already holds a clean job's dispositions. Records are read again
+            // only where publication recovery may have changed them, or where a registered publisher has a
+            // completed candidate to verify.
+            val scanned = inventory[jobId]
+            val verifiable = scanned?.pendingPublication?.let { registrations[it]?.adapter?.publication != null } == true
+            if (scanned != null && jobId !in rereadJobs && !verifiable) {
+                scanned.runs.forEach { counts[it.disposition.ordinal]++ }
+                continue
+            }
             var jobBytes: ByteArray? = null
             val snapshot = (owner.inspectForListing(
                 jobId,
@@ -2707,9 +2774,10 @@ class WebJobService(
                         onRepairPublicationCommitted = { candidate, state, reason, usage, binding ->
                             commitRepairPublication(candidate, state, reason, usage, binding)
                         },
-                        onRepairPublicationPrepared = { candidate, state, reason, usage, binding ->
-                            prepareRepairPublication(candidate, state, reason, usage, binding)
-                        })
+                        onRepairPublicationPrepared = { candidate, state, reason, usage, binding, graphRunId ->
+                            prepareRepairPublication(candidate, state, reason, usage, binding, graphRunId)
+                        },
+                        admitPublication = ::admitPublication)
                 }
                 val outcome = when {
                     !matchesAdmission(context.attempt) -> DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.REFUSED)
@@ -2809,7 +2877,29 @@ class WebJobService(
         }
 
         override fun stopPending() = finish(interrupted())
-        private fun commitReconstructionPublication(candidate: decompengine.jobs.WorkflowCandidate) = synchronized(this) {
+
+        // Guarded by the completion fence.
+        private var publicationAdmitted = false
+
+        /**
+         * The last step before an output decision. Shutdown publishes its signal before it interrupts ordinary
+         * workers, so the worker's interrupt flag alone cannot order a decision against it: the permit is granted
+         * under the fence that publishes the signal, and refused once that signal is out.
+         */
+        private fun admitPublication() {
+            if (!completionPublication.admitDecision { publicationAdmitted = true }) {
+                throw InterruptedException("The service stopped before this publication decision was admitted.")
+            }
+        }
+
+        /** Terminal acknowledgement of an admitted decision, serialized with shutdown and [finish] by the fence. */
+        private fun <T> acknowledgeAdmittedPublication(acknowledge: () -> T): T = completionPublication.publishCompletion {
+            if (!publicationAdmitted) throw WorkflowStoreException("PUBLICATION_ATTEMPT_CONFLICT",
+                "The publication decision was not admitted by the owning service.")
+            synchronized(this) { acknowledge() }
+        }
+
+        private fun commitReconstructionPublication(candidate: decompengine.jobs.WorkflowCandidate) = acknowledgeAdmittedPublication {
             if (terminal) {
                 throw WorkflowStoreException("PUBLICATION_ATTEMPT_CONFLICT",
                     "The reconstruction attempt is no longer the active publication owner.")
@@ -2825,10 +2915,10 @@ class WebJobService(
             reason: WorkflowTerminalReason,
             usage: decompengine.jobs.WorkflowUsage,
             binding: decompengine.jobs.WorkflowRepairBinding?,
-        ) = synchronized(this) {
+        ) = acknowledgeAdmittedPublication {
             if (terminal) {
                 if (attempt.state == state && attempt.terminalReason == reason && attempt.candidate == candidate &&
-                    attempt.usage == usage && attempt.repairBinding == binding) return@synchronized
+                    attempt.usage == usage && attempt.repairBinding == binding) return@acknowledgeAdmittedPublication
                 throw WorkflowStoreException("PUBLICATION_ATTEMPT_CONFLICT",
                     "The repair attempt no longer owns its committed publication.")
             }
@@ -2844,10 +2934,12 @@ class WebJobService(
             reason: WorkflowTerminalReason,
             usage: decompengine.jobs.WorkflowUsage,
             binding: decompengine.jobs.WorkflowRepairBinding?,
+            graphRunId: String?,
         ) = synchronized(this) {
             if (terminal || active[jobId] !== this) throw WorkflowStoreException("PUBLICATION_ATTEMPT_CONFLICT",
                 "The repair attempt is no longer the active publication owner.")
-            attempt = checkNotNull(attempts).prepareRepairPublication(jobId, attempt.runId, candidate, state, reason, usage, binding).attempt
+            attempt = checkNotNull(attempts).prepareRepairPublication(jobId, attempt.runId, candidate, state, reason, usage,
+                binding, graphRunId).attempt
         }
         fun finish(transition: WorkflowTransition.Finish, preserveCompletedOutcome: Boolean = false) =
             completionPublication.publishCompletion<Unit> {

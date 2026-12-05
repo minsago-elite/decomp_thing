@@ -50,8 +50,19 @@ internal data class WebRepairResult(
     val publication: RepairPublicationCommitment? = null,
     /** True only if recovery is complete, the graph is terminal and no rollback remains unresolved. */
     val recoveryComplete: Boolean = false,
+    /**
+     * The repair-graph run this dispatch created. Publication and restart recovery select exactly this run,
+     * never a run chosen by its recorded start time. Null only when the engine recorded no graph run.
+     */
+    val graphRunId: String? = null,
 ) {
-    init { require(publication == null || status == RepairRunStatus.FULLY_ACCEPTED) }
+    init {
+        require(publication == null || status == RepairRunStatus.FULLY_ACCEPTED)
+        require(graphRunId == null || graphRunId.matches(Regex("run_[0-9]{8}")))
+        require(publication == null || graphRunId == null || publication.invocation.runId == graphRunId) {
+            "repair publication names a different graph run than its dispatch"
+        }
+    }
 }
 
 /**
@@ -110,7 +121,8 @@ internal interface WebWorkflowEngines {
                         else runtime.runOwnedRepair(project, binary, inputs, reportsDirectory, REPAIR_ITERATIONS, owner)
                     WebRepairResult(result.runState.status, result.publication,
                         result.recoveryComplete && result.runState.terminal &&
-                            result.runState.rollbackFailureAttemptId == null && result.runState.rollbackResolution == null)
+                            result.runState.rollbackFailureAttemptId == null && result.runState.rollbackResolution == null,
+                        result.runState.id)
                 }
             }
         }
@@ -243,6 +255,8 @@ internal class ReconstructWorkflowAdapter(
                         engines.reconstruct(context.job.binaryPath, context.reportsDirectory, mode, progress, workspace, {
                             if (Thread.currentThread().isInterrupted) throw InterruptedException("reconstruction cancelled before publication")
                             meter.admitPublication(context.attempt.limits)
+                            // Last: the owning service orders this permit against its shutdown signal.
+                            context.admitPublication?.invoke()
                         }, context.onReconstructionPublicationCommitted ?: {})
                     } catch (failure: Exception) {
                         progress.phase(AgentWorkflowPhase.FAILED)
@@ -324,6 +338,7 @@ internal class RepairWorkflowAdapter(
         var preparedState: Pair<decompengine.jobs.WorkflowRunState, WorkflowTerminalReason>? = null
         var preparedUsage: WorkflowUsage? = null
         var preparedBinding: WorkflowRepairBinding? = null
+        var preparedGraphRunId: String? = null
         val (result, usage) = executor.run(context.attempt.limits, meter) {
             ReconstructionOutputWorkspace.open(context.reportsDirectory, context.job.binaryPath).use { workspace ->
                 var repairOutcome: WebRepairResult? = null
@@ -345,38 +360,49 @@ internal class RepairWorkflowAdapter(
                         if (Thread.currentThread().isInterrupted) throw InterruptedException("repair cancelled before publication")
                         meter.admitPublication(context.attempt.limits)
                     }
+                    // Last: the owning service orders this permit against its shutdown signal.
+                    context.admitPublication?.invoke()
                 }, {
-                    val outcome = checkNotNull(repairOutcome) { "repair did not return before publication" }
-                    val candidate = checkNotNull(repairCandidate(context.reportsDirectory.resolve("source-tree"),
-                        context.attempt.startedAt?.toEpochMilli(), allowTestOnly = acceptTestOnlyPublication)) {
-                        "committed repair has no verifiable candidate identity"
-                    }
-                    val (state, reason) = repairWorkflowTerminal(outcome.status)
+                    checkNotNull(repairOutcome) { "repair did not return before publication" }
                     val expectedCandidate = checkNotNull(preparedCandidate)
                     val expectedState = checkNotNull(preparedState)
                     val expectedUsage = checkNotNull(preparedUsage)
-                    check(candidate == expectedCandidate && expectedState == (state to reason)) {
+                    // One capture of the committed graph: the exact prepared run supplies the candidate,
+                    // the terminal outcome and the binding check together.
+                    val committed = checkNotNull(captureRepairPublication(context.reportsDirectory.resolve("source-tree"),
+                        preparedGraphRunId, preparedBinding, allowTestOnly = acceptTestOnlyPublication)) {
+                        "committed repair has no verifiable candidate identity"
+                    }
+                    check(committed.candidate == expectedCandidate &&
+                        (committed.terminal == null || committed.terminal == expectedState)) {
                         "committed repair differs from its durable pre-decision receipt"
                     }
-                    preparedBinding?.let { check(matchesCommittedRepairBinding(context.reportsDirectory.resolve("source-tree"), it)) }
-                    context.onRepairPublicationCommitted?.invoke(candidate, state, reason, expectedUsage, preparedBinding)
-                    publishedCandidate = candidate
+                    context.onRepairPublicationCommitted?.invoke(expectedCandidate, expectedState.first, expectedState.second,
+                        expectedUsage, preparedBinding)
+                    publishedCandidate = expectedCandidate
                 }, beforeDecision = { stage ->
                     val outcome = checkNotNull(repairOutcome) { "repair did not return before publication" }
-                    val candidate = checkNotNull(repairCandidate(stage.resolve("source-tree"),
-                        context.attempt.startedAt?.toEpochMilli(), allowTestOnly = acceptTestOnlyPublication)) {
-                        "staged repair has no verifiable candidate identity"
-                    }
                     val terminal = repairWorkflowTerminal(outcome.status)
-                    val usage = meter.usageSoFar()
                     val binding = outcome.publication?.let { WorkflowRepairBinding.from(context.attempt, it) }
                     if (binding != null) {
                         check(terminal.first == decompengine.jobs.WorkflowRunState.COMPLETED && terminal.second == WorkflowTerminalReason.COMPLETED)
-                        check(binding.sourceSha256 == candidate.sourceSha256 && matchesCommittedRepairBinding(stage.resolve("source-tree"), binding))
                     }
+                    // Validate the dispatched run's exact identity before the decision, so neither the
+                    // acknowledgement nor a restart ever has to choose among the graph's recorded runs.
+                    val staged = checkNotNull(captureRepairPublication(stage.resolve("source-tree"),
+                        outcome.graphRunId, binding, allowTestOnly = acceptTestOnlyPublication)) {
+                        "staged repair has no verifiable candidate identity"
+                    }
+                    check(staged.terminal == null || staged.terminal == terminal) {
+                        "staged repair graph run differs from the dispatched repair outcome"
+                    }
+                    check(binding == null || binding.sourceSha256 == staged.candidate.sourceSha256)
+                    val usage = meter.usageSoFar()
                     preparedBinding = binding
-                    context.onRepairPublicationPrepared?.invoke(candidate, terminal.first, terminal.second, usage, binding)
-                    preparedCandidate = candidate
+                    preparedGraphRunId = staged.graphRunId
+                    context.onRepairPublicationPrepared?.invoke(staged.candidate, terminal.first, terminal.second, usage, binding,
+                        staged.graphRunId)
+                    preparedCandidate = staged.candidate
                     preparedState = terminal
                     preparedUsage = usage
                 })
@@ -423,14 +449,35 @@ private fun nodeSource(snapshot: RepairHistorySnapshot, identity: decompengine.r
     return source?.takeIf { it.matches(DIGEST) }
 }
 
+/** How an accepted head is tied to the attempt that claims it. */
+private sealed interface RepairRunSelection {
+    /** The exact graph run a dispatch recorded before its publication decision. */
+    data class Exact(val graphRunId: String) : RepairRunSelection
+    /**
+     * Attempts recorded before run identities were persisted have nothing better than their start time. This
+     * window is consulted only when verifying acceptance of such an attempt; it can refuse an acceptance but is
+     * never used to choose the run of a publication decision or of its restart recovery.
+     */
+    data class LegacyStartedAt(val epochMillis: Long) : RepairRunSelection
+}
+
+private fun recordedRun(snapshot: RepairHistorySnapshot, graphRunId: String) =
+    snapshot.runs.singleOrNull { !it.identity.rawIdentityWithheld && it.identity.value == graphRunId }
+
 /**
- * The repair graph's fully accepted head, bound to a fully accepted run that began within this
- * attempt (a copied input history cannot lend its earlier acceptance) and published for release.
+ * The repair graph's fully accepted head, bound to the fully accepted run selected for this attempt (a copied
+ * input history cannot lend its earlier acceptance) and published for release.
  */
-private fun acceptedHead(snapshot: RepairHistorySnapshot, attemptStartedMillis: Long?, allowTestOnly: Boolean): Pair<String, String>? {
+private fun acceptedHead(snapshot: RepairHistorySnapshot, selection: RepairRunSelection, allowTestOnly: Boolean): Pair<String, String>? {
     val head = snapshot.fullyAcceptedHead ?: return null
-    val started = attemptStartedMillis ?: return null
-    if (snapshot.runs.none { it.status == RepairRunStatus.FULLY_ACCEPTED && it.acceptedHead == head && it.startedEpochMillis >= started }) return null
+    val accepted = when (selection) {
+        is RepairRunSelection.Exact -> recordedRun(snapshot, selection.graphRunId)
+            ?.let { it.status == RepairRunStatus.FULLY_ACCEPTED && it.acceptedHead == head } == true
+        is RepairRunSelection.LegacyStartedAt -> snapshot.runs.any {
+            it.status == RepairRunStatus.FULLY_ACCEPTED && it.acceptedHead == head && it.startedEpochMillis >= selection.epochMillis
+        }
+    }
+    if (!accepted) return null
     if (head.rawIdentityWithheld || !head.value.matches(GRAPH_IDENTITY)) return null
     // A baseline that already validated is the accepted root itself; it has no iteration entry.
     snapshot.acceptedBaseline?.takeIf { it.identity == head }?.let { baseline ->
@@ -443,31 +490,20 @@ private fun acceptedHead(snapshot: RepairHistorySnapshot, attemptStartedMillis: 
     return head.value to (nodeSource(snapshot, head) ?: return null)
 }
 
-private fun recordedHistory(project: Path): RepairHistorySnapshot? {
-    val history = try { readProjectRecordedRepairHistory(project) } catch (_: Exception) { return null }
-    return history.snapshot?.takeIf { history.status == RepairHistoryReadStatus.RECORDED }
-}
-
-private fun repairCandidate(project: Path, attemptStartedMillis: Long?, allowTestOnly: Boolean): WorkflowCandidate? {
-    val snapshot = recordedHistory(project)
-    // Prefer the accepted head; otherwise the published head remains an unaccepted candidate.
-    val sha = snapshot?.let { acceptedHead(it, attemptStartedMillis, allowTestOnly)?.second ?: nodeSource(it, it.publishedHead) }
-        ?: return reconstructionCandidate(project)
-    return WorkflowCandidate(webSourceRevisionId(sha), sha)
-}
-
-internal fun matchesCommittedRepairBinding(project: Path, binding: WorkflowRepairBinding): Boolean {
-    val snapshot = recordedHistory(project) ?: return false
-    return snapshot.graphSha256 == binding.graphSha256 &&
+private fun matchesRepairBinding(snapshot: RepairHistorySnapshot, binding: WorkflowRepairBinding): Boolean =
+    snapshot.graphSha256 == binding.graphSha256 &&
         snapshot.fullyAcceptedHead?.value == binding.graphNodeId &&
         nodeSource(snapshot, snapshot.fullyAcceptedHead) == binding.sourceSha256 &&
-        snapshot.runs.any { it.identity.value == binding.graphRunId && it.status == RepairRunStatus.FULLY_ACCEPTED }
-}
+        recordedRun(snapshot, binding.graphRunId)?.status == RepairRunStatus.FULLY_ACCEPTED
 
-internal data class CommittedRepairPublication(
+/**
+ * One verified view of a repair tree for a publication decision, its acknowledgement or its restart recovery.
+ * [terminal] is null only when the tree records no repair graph; the caller's durable receipt then supplies it.
+ */
+internal data class CapturedRepairPublication(
     val candidate: WorkflowCandidate,
-    val state: decompengine.jobs.WorkflowRunState,
-    val reason: WorkflowTerminalReason,
+    val terminal: Pair<decompengine.jobs.WorkflowRunState, WorkflowTerminalReason>?,
+    val graphRunId: String?,
 )
 
 private fun repairWorkflowTerminal(status: RepairRunStatus): Pair<decompengine.jobs.WorkflowRunState, WorkflowTerminalReason> =
@@ -481,15 +517,47 @@ private fun repairWorkflowTerminal(status: RepairRunStatus): Pair<decompengine.j
         else -> decompengine.jobs.WorkflowRunState.FAILED to WorkflowTerminalReason.FAILED
     }
 
-/** Reconstruct the committed repair outcome from its durable graph after process death. */
-internal fun committedRepairPublication(project: Path, attemptStartedMillis: Long?): CommittedRepairPublication? {
-    val started = attemptStartedMillis ?: return null
-    val snapshot = recordedHistory(project) ?: return null
-    val run = snapshot.runs.singleOrNull { it.startedEpochMillis >= started } ?: return null
+/**
+ * Captures the tree's recorded repair graph ONCE and derives the candidate, the terminal outcome and the dispatch
+ * binding check from that single capture. The run is selected only by the exact identity the dispatch recorded
+ * ([binding], else [graphRunId]); recorded start times are never consulted, so a clock step or a copied
+ * predecessor run cannot change or refuse the selection. [reserveCapture] and [cancel] charge and interrupt the
+ * capture when the caller owns an operation budget (startup recovery).
+ *
+ * Returns null when the outcome cannot be verified: the named run is absent, still running or carries
+ * unresolved rollback state, the binding does not describe this graph, or a recorded graph has no named run.
+ */
+internal fun captureRepairPublication(
+    project: Path,
+    graphRunId: String?,
+    binding: WorkflowRepairBinding?,
+    allowTestOnly: Boolean,
+    reserveCapture: ((Long) -> Unit)? = null,
+    cancel: () -> Unit = {},
+): CapturedRepairPublication? {
+    if (binding != null && graphRunId != null && binding.graphRunId != graphRunId) return null
+    val selected = binding?.graphRunId ?: graphRunId
+    cancel()
+    val history = try {
+        if (reserveCapture == null) readProjectRecordedRepairHistory(project, cancel)
+        else readProjectRecordedRepairHistory(project, reserveCapture, cancel)
+    } catch (_: Exception) { null }
+    // The diagnostic reader withholds a snapshot on any failure; never swallow the caller's latch.
+    cancel()
+    val snapshot = history?.snapshot?.takeIf { history.status == RepairHistoryReadStatus.RECORDED }
+    if (snapshot == null) {
+        // Without a recorded graph only an outcome that named no run is identifiable, by its build contract.
+        if (selected != null) return null
+        return reconstructionCandidate(project)?.let { CapturedRepairPublication(it, null, null) }
+    }
+    val run = recordedRun(snapshot, selected ?: return null) ?: return null
     if (run.status == RepairRunStatus.RUNNING || run.rollbackFailureAttempt != null || run.rollbackResolution != null) return null
-    val candidate = repairCandidate(project, started, allowTestOnly = true) ?: return null
-    val (state, reason) = repairWorkflowTerminal(run.status)
-    return CommittedRepairPublication(candidate, state, reason)
+    if (binding != null && !matchesRepairBinding(snapshot, binding)) return null
+    // Prefer the accepted head; otherwise the published head remains an unaccepted candidate.
+    val sha = acceptedHead(snapshot, RepairRunSelection.Exact(selected), allowTestOnly)?.second
+        ?: nodeSource(snapshot, snapshot.publishedHead)
+    val candidate = sha?.let { WorkflowCandidate(webSourceRevisionId(it), it) } ?: reconstructionCandidate(project) ?: return null
+    return CapturedRepairPublication(candidate, repairWorkflowTerminal(run.status), selected)
 }
 
 /**
@@ -507,7 +575,9 @@ internal fun verifyRepairAcceptance(context: DurableWebWorkflowPublicationContex
     // The diagnostic reader withholds a snapshot on any failure; never swallow the caller's latch.
     context.checkpoint()
     val snapshot = history.snapshot?.takeIf { history.status == RepairHistoryReadStatus.RECORDED } ?: return null
-    val (node, sha) = acceptedHead(snapshot, context.attempt.startedAt?.toEpochMilli(), allowTestOnly) ?: return null
+    val selection = (context.attempt.repairBinding?.graphRunId ?: context.attempt.repairGraphRunId)?.let(RepairRunSelection::Exact)
+        ?: RepairRunSelection.LegacyStartedAt(context.attempt.startedAt?.toEpochMilli() ?: return null)
+    val (node, sha) = acceptedHead(snapshot, selection, allowTestOnly) ?: return null
     if (candidate != WorkflowCandidate(webSourceRevisionId(sha), sha) || !snapshot.graphSha256.matches(DIGEST)) return null
     return WorkflowAcceptanceReference(context.attempt.jobId, context.attempt.runId, candidate.revisionId, sha,
         node, "repair-graph", snapshot.graphSha256)

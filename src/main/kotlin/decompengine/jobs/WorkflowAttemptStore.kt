@@ -168,6 +168,8 @@ data class WorkflowAttempt(
     internal val repairPublicationNonce: String? = null,
     internal val repairBinding: WorkflowRepairBinding? = null,
     val launchSelection: WorkflowLaunchSelection? = null,
+    /** The exact repair-graph run whose committed outcome this attempt records; never inferred from time. */
+    internal val repairGraphRunId: String? = null,
 ) {
     val publicationPending: Boolean get() = state == WorkflowRunState.COMPLETED && candidate != null && acceptedRevision == null
 }
@@ -179,6 +181,25 @@ data class WorkflowRepairPublicationReceipt(
     val usage: WorkflowUsage,
     val preparedAt: Instant,
     val binding: WorkflowRepairBinding? = null,
+    /** The exact repair-graph run validated before the decision; null only for a tree without a repair graph. */
+    val graphRunId: String? = null,
+)
+
+/** One retained run root of an admitted job, as observed by the startup scan. */
+internal data class WorkflowStartupRunRecord(
+    val runId: String, val workflow: WorkflowKind, val disposition: WorkflowRecoveryDisposition,
+    val repairPublicationReceipt: Boolean,
+)
+
+/**
+ * The bounded run inventory startup carries forward from its single admitted metadata scan, so later startup
+ * phases need not read a clean job's records again. Every field already reflects the planned interruption of
+ * unfinished attempts. Its size is bounded by the scan's own aggregate read allowance.
+ */
+internal data class WorkflowStartupJobInventory(
+    val jobId: String, val runs: List<WorkflowStartupRunRecord>,
+    /** The latest attempt's workflow and harness when it is a completed candidate awaiting acceptance. */
+    val pendingPublication: Pair<WorkflowKind, String?>?,
 )
 
 /**
@@ -524,7 +545,9 @@ class WorkflowAttemptStore private constructor(
         reason: WorkflowTerminalReason,
         usage: WorkflowUsage,
         binding: WorkflowRepairBinding? = null,
+        graphRunId: String? = binding?.graphRunId,
     ): WorkflowMutation = withJob(jobId) { directory ->
+        require(binding == null || graphRunId == binding.graphRunId) { "a bound repair receipt must name its bound graph run" }
         val current = available(jobId, directory).snapshot
         requireRecovered(current, directory)
         val old = current.attempts.singleOrNull { it.runId == runId }
@@ -536,9 +559,10 @@ class WorkflowAttemptStore private constructor(
         validateTerminal(state, reason)
         val existing = old.repairPublicationReceipt
         val receipt = existing ?: WorkflowRepairPublicationReceipt(candidate, state, reason, usage,
-            maxOf(clock.instant(), old.startedAt), binding)
+            maxOf(clock.instant(), old.startedAt), binding, graphRunId)
         if (existing != null && (existing.candidate != candidate || existing.state != state ||
-                existing.reason != reason || existing.usage != usage || existing.binding != binding)) {
+                existing.reason != reason || existing.usage != usage || existing.binding != binding ||
+                existing.graphRunId != graphRunId)) {
             fail("PUBLICATION_ATTEMPT_CONFLICT", "The repair publication receipt cannot be replaced.")
         }
         if (existing != null) return@withJob WorkflowMutation(current, old)
@@ -632,6 +656,7 @@ class WorkflowAttemptStore private constructor(
         usage: WorkflowUsage? = null,
         startup: WorkflowStartupRecoveryBudget? = null,
         binding: WorkflowRepairBinding? = null,
+        graphRunId: String? = null,
     ): WorkflowMutation = withJob(jobId) { directory ->
         startup?.checkpoint()
         require(state in setOf(WorkflowRunState.COMPLETED, WorkflowRunState.FAILED))
@@ -646,7 +671,8 @@ class WorkflowAttemptStore private constructor(
             fail("PUBLICATION_ATTEMPT_CONFLICT", "The committed output does not bind to the latest repair attempt.")
         }
         if (old.state == state && old.terminalReason == reason && old.candidate == candidate) {
-            if ((usage != null && old.usage != usage) || (binding != null && old.repairBinding != binding))
+            if ((usage != null && old.usage != usage) || (binding != null && old.repairBinding != binding) ||
+                (graphRunId != null && old.repairGraphRunId != graphRunId))
                 fail("PUBLICATION_ATTEMPT_CONFLICT", "Committed repair usage cannot be replaced.")
             startup?.checkpoint()
             return@withJob WorkflowMutation(current, old)
@@ -661,14 +687,16 @@ class WorkflowAttemptStore private constructor(
         }
         val receipt = old.repairPublicationReceipt
         if (receipt != null && (receipt.candidate != candidate || receipt.state != state || receipt.reason != reason ||
-                (usage != null && receipt.usage != usage) || (binding != null && receipt.binding != binding))) {
+                (usage != null && receipt.usage != usage) || (binding != null && receipt.binding != binding) ||
+                (graphRunId != null && receipt.graphRunId != graphRunId))) {
             fail("PUBLICATION_ATTEMPT_CONFLICT", "The committed repair differs from its pre-decision receipt.")
         }
         val committedUsage = receipt?.usage ?: usage
         val committedAt = receipt?.preparedAt ?: maxOf(old.endedAt ?: old.startedAt, clock.instant())
         val repaired = old.copy(version = newId("version"), state = state,
             endedAt = committedAt,
-            terminalReason = reason, candidate = candidate, usage = committedUsage, repairPublicationReceipt = null, repairBinding = receipt?.binding ?: binding)
+            terminalReason = reason, candidate = candidate, usage = committedUsage, repairPublicationReceipt = null, repairBinding = receipt?.binding ?: binding,
+            repairGraphRunId = receipt?.graphRunId ?: graphRunId)
         val updated = replace(current, repaired)
         if (startup == null) persist(directory, updated) else {
             val replacement = encodeSnapshot(updated)
@@ -748,6 +776,7 @@ class WorkflowAttemptStore private constructor(
         budget: WorkflowStartupRecoveryBudget = WorkflowStartupRecoveryBudget(limits, cancellation),
         beforeChanges: (() -> Unit) -> Unit = {},
         observe: ((String, WorkflowJobInspection.Available, ByteArray, Boolean) -> Unit)? = null,
+        inventory: ((WorkflowStartupJobInventory) -> Unit)? = null,
     ) = lifetime.write {
         ensureOpen()
         try {
@@ -778,7 +807,15 @@ class WorkflowAttemptStore private constructor(
                             fail("CORRUPT_WORKFLOW_STATE", "The reserved pending state file is invalid; preserve storage for recovery.")
                         }
                         budget.checkpoint()
-                        val replacement = recoveredWorkflowSnapshot(inspected.snapshot, clock::instant, newId)?.let(::encodeSnapshot)
+                        val recovered = recoveredWorkflowSnapshot(inspected.snapshot, clock::instant, newId)
+                        val replacement = recovered?.let(::encodeSnapshot)
+                        // Required, unlike the optional observation below: later startup phases rely on it
+                        // instead of reading this job's records again.
+                        inventory?.invoke((recovered ?: inspected.snapshot).let { planned ->
+                            WorkflowStartupJobInventory(jobId, immutable(planned.attempts.map {
+                                WorkflowStartupRunRecord(it.runId, it.workflow, it.recoveryDisposition, it.repairPublicationReceipt != null)
+                            }), planned.latestRun?.takeIf(WorkflowAttempt::publicationPending)?.let { it.workflow to it.harnessCapabilityId })
+                        })
                         try { observe?.invoke(jobId, inspected, checkNotNull(legacyBytes), replacement != null || hasPending) }
                         catch (_: Exception) { /* Optional read-only cache observation never changes recovery. */ }
                         if (replacement == null && !hasPending) null else WorkflowStartupRecoveryMutation(
@@ -1019,6 +1056,7 @@ class WorkflowAttemptStore private constructor(
         internal const val LISTING_STATE_FILE = STATE_FILE
         internal const val LISTING_PENDING_FILE = PENDING_FILE
         private const val STATE_BYTES = 8 * 1024 * 1024
+        private val GRAPH_RUN_ID = Regex("run_[0-9]{8}")
         private const val LEGACY_BYTES = 1024 * 1024
         private const val MAX_ATTEMPTS = 1024
         private const val MAX_JOBS = 10_000
@@ -1097,6 +1135,10 @@ class WorkflowAttemptStore private constructor(
                     require(it.jobId == attempt.jobId && it.runId == attempt.runId && it.nonce == attempt.repairPublicationNonce)
                     require(attempt.candidate == WorkflowCandidate("source_${it.sourceSha256}", it.sourceSha256))
                 }
+                attempt.repairGraphRunId?.let {
+                    require(it.matches(GRAPH_RUN_ID) && attempt.workflow == WorkflowKind.REPAIR && attempt.candidate != null)
+                    require(attempt.repairBinding == null || attempt.repairBinding.graphRunId == it)
+                }
                 attempt.startReceipt?.validate(attempt)
                 attempt.repairPublicationReceipt?.let { receipt ->
                     require(attempt.workflow == WorkflowKind.REPAIR && attempt.startedAt != null &&
@@ -1110,6 +1152,8 @@ class WorkflowAttemptStore private constructor(
                         require(it.jobId == attempt.jobId && it.runId == attempt.runId && it.nonce == attempt.repairPublicationNonce)
                         require(receipt.candidate == WorkflowCandidate("source_${it.sourceSha256}", it.sourceSha256))
                     }
+                    receipt.graphRunId?.let { require(it.matches(GRAPH_RUN_ID)) }
+                    require(receipt.binding == null || receipt.binding.graphRunId == receipt.graphRunId)
                 }
                 require(attempt.recovery == null || (attempt.previousRunId != null && attempt.startReceipt != null)) {
                     "a recovery attempt requires its predecessor and keyed receipt"
@@ -1166,10 +1210,12 @@ class WorkflowAttemptStore private constructor(
                 put("usage", encodeUsage(receipt.usage))
                 put("preparedAt", receipt.preparedAt.toString())
                 receipt.binding?.let { put("binding", it.encode()) }
+                receipt.graphRunId?.let { put("graphRunId", it) }
             }) }
             a.repairPublicationNonce?.let { put("repairPublicationNonce", it) }
             a.repairBinding?.let { put("repairBinding", it.encode()) }
             a.launchSelection?.let { put("launchSelection", it.encode()) }
+            a.repairGraphRunId?.let { put("repairGraphRunId", it) }
         }
         private fun encodeUsage(u: WorkflowUsage): JsonObject = buildJsonObject {
             put("inputTokens", u.inputTokens?.toString()); put("outputTokens", u.outputTokens?.toString())
@@ -1181,12 +1227,12 @@ class WorkflowAttemptStore private constructor(
             put("graphNodeId", a.graphNodeId); put("artifactId", a.artifactId); put("artifactSha256", a.artifactSha256)
         }
         private fun parseAttempt(value: JsonElement): WorkflowAttempt {
-            val a = value.asObject().also { JsonObject(it - "progressRetentionPinned" - "startReceipt" - "recovery" - "repairPublicationReceipt" - "repairPublicationNonce" - "repairBinding" - "launchSelection").keysExactly("runId", "jobId", "workflow", "state", "version", "createdAt", "startedAt", "endedAt", "previousRunId", "inputRevisionId", "harnessCapabilityId", "limits", "terminalReason", "usage", "candidate", "acceptedRevision") }
+            val a = value.asObject().also { JsonObject(it - "progressRetentionPinned" - "startReceipt" - "recovery" - "repairPublicationReceipt" - "repairPublicationNonce" - "repairBinding" - "launchSelection" - "repairGraphRunId").keysExactly("runId", "jobId", "workflow", "state", "version", "createdAt", "startedAt", "endedAt", "previousRunId", "inputRevisionId", "harnessCapabilityId", "limits", "terminalReason", "usage", "candidate", "acceptedRevision") }
             val limits = a.getValue("limits").asObject().also { it.keysExactly("wallClockMs", "idleMs", "maxOutputBytes", "maxToolCalls") }
             val usage = a.optional("usage")?.asObject()?.also { it.keysExactly("inputTokens", "outputTokens", "cachedInputTokens", "toolCalls", "wallClockMs") }
             val candidate = a.optional("candidate")?.asObject()?.also { it.keysExactly("revisionId", "sourceSha256") }
             val publicationReceipt = a["repairPublicationReceipt"]?.takeUnless { it == JsonNull }?.asObject()?.also {
-                JsonObject(it - "binding").keysExactly("candidate", "state", "reason", "usage", "preparedAt")
+                JsonObject(it - "binding" - "graphRunId").keysExactly("candidate", "state", "reason", "usage", "preparedAt")
             }?.let { receipt ->
                 val receiptCandidate = receipt.getValue("candidate").asObject().also { it.keysExactly("revisionId", "sourceSha256") }
                 val receiptUsage = receipt.getValue("usage").asObject().also {
@@ -1201,6 +1247,7 @@ class WorkflowAttemptStore private constructor(
                         receiptUsage.optionalUInt("wallClockMs")),
                     Instant.parse(receipt.string("preparedAt")),
                     receipt["binding"]?.let { WorkflowRepairBinding.decode(it.asObject()) },
+                    if ("graphRunId" in receipt) receipt.string("graphRunId") else null,
                 )
             }
             return WorkflowAttempt(a.string("runId"), a.string("jobId"), WorkflowKind.entries.single { it.wireName == a.string("workflow") }, WorkflowRunState.entries.single { it.wireName == a.string("state") }, a.string("version"),
@@ -1214,7 +1261,8 @@ class WorkflowAttemptStore private constructor(
                 publicationReceipt,
                 if ("repairPublicationNonce" in a) a.string("repairPublicationNonce") else null,
                 if ("repairBinding" in a) WorkflowRepairBinding.decode(a.getValue("repairBinding").asObject()) else null,
-                if ("launchSelection" in a) WorkflowLaunchSelection.decode(a.getValue("launchSelection").asObject()) else null)
+                if ("launchSelection" in a) WorkflowLaunchSelection.decode(a.getValue("launchSelection").asObject()) else null,
+                if ("repairGraphRunId" in a) a.string("repairGraphRunId") else null)
         }
         private fun parseAcceptance(value: JsonElement): WorkflowAcceptanceReference {
             val a = value.asObject().also { it.keysExactly("jobId", "runId", "revisionId", "sourceSha256", "graphNodeId", "artifactId", "artifactSha256") }

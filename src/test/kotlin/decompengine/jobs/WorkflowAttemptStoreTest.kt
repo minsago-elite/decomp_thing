@@ -990,6 +990,55 @@ class WorkflowAttemptStoreTest {
         }
     }
 
+    @Test fun `repair receipt persists its exact graph run and only that run can be acknowledged`() = withRoot { root ->
+        val job = upload(root)
+        val candidate = WorkflowCandidate("source_$SHA", SHA)
+        val usage = WorkflowUsage(null, null, null, null, 5uL)
+        lateinit var runId: String
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val queued = store.create(job, store.available(job).snapshot.version, NewWorkflowAttempt(WorkflowKind.REPAIR, LIMITS)).attempt
+            runId = store.transition(job, queued.runId, queued.version, WorkflowTransition.Start).attempt.runId
+            assertFailsWith<IllegalArgumentException> {
+                store.prepareRepairPublication(job, runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                    usage, graphRunId = "newest-run")
+            }
+            store.prepareRepairPublication(job, runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                usage, graphRunId = "run_00000002")
+            // The receipt is immutable: the same decision cannot be re-prepared for another run.
+            assertCode("PUBLICATION_ATTEMPT_CONFLICT") {
+                store.prepareRepairPublication(job, runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                    usage, graphRunId = "run_00000001")
+            }
+        }
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            // A process death after the decision leaves the receipt on the interrupted attempt.
+            val interrupted = (store.recoverAfterRestart(job) as WorkflowJobInspection.Available).snapshot.attempts.single()
+            assertEquals(WorkflowRunState.INTERRUPTED, interrupted.state)
+            assertEquals("run_00000002", assertNotNull(interrupted.repairPublicationReceipt).graphRunId)
+            assertCode("PUBLICATION_ATTEMPT_CONFLICT") {
+                store.reconcileCommittedRepair(job, runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                    graphRunId = "run_00000001")
+            }
+            val committed = store.reconcileCommittedRepair(job, runId, candidate, WorkflowRunState.COMPLETED,
+                WorkflowTerminalReason.COMPLETED, graphRunId = "run_00000002").attempt
+            assertEquals("run_00000002", committed.repairGraphRunId)
+            assertNull(committed.repairPublicationReceipt)
+            assertEquals(usage, committed.usage)
+        }
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val reread = store.available(job).snapshot.attempts.single()
+            assertEquals(WorkflowRunState.COMPLETED, reread.state)
+            assertEquals("run_00000002", reread.repairGraphRunId)
+            // Replaying the acknowledgement is idempotent for the same run and refused for any other.
+            store.reconcileCommittedRepair(job, runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                graphRunId = "run_00000002")
+            assertCode("PUBLICATION_ATTEMPT_CONFLICT") {
+                store.reconcileCommittedRepair(job, runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                    graphRunId = "run_00000003")
+            }
+        }
+    }
+
     private fun completeCandidate(store: WorkflowAttemptStore, job: String): WorkflowMutation {
         val queued = store.create(job, store.available(job).snapshot.version, NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, LIMITS))
         val running = store.transition(job, queued.attempt.runId, queued.attempt.version, WorkflowTransition.Start)

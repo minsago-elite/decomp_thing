@@ -164,8 +164,17 @@ data class DurableWebWorkflowContext(val job: Job, val attempt: WorkflowAttempt,
     val onReconstructionPublicationCommitted: (() -> Unit)? = null,
     /** Invoked only after the output journal durably records a committed repair tree. */
     val onRepairPublicationCommitted: ((WorkflowCandidate, decompengine.jobs.WorkflowRunState, WorkflowTerminalReason, WorkflowUsage, decompengine.jobs.WorkflowRepairBinding?) -> Unit)? = null,
-    /** Invoked after stage verification but before the durable publication decision. */
-    val onRepairPublicationPrepared: ((WorkflowCandidate, decompengine.jobs.WorkflowRunState, WorkflowTerminalReason, WorkflowUsage, decompengine.jobs.WorkflowRepairBinding?) -> Unit)? = null)
+    /**
+     * Invoked after stage verification but before the durable publication decision. The final argument is the
+     * exact repair-graph run this dispatch produced (null only when the staged tree records no repair graph).
+     */
+    val onRepairPublicationPrepared: ((WorkflowCandidate, decompengine.jobs.WorkflowRunState, WorkflowTerminalReason, WorkflowUsage, decompengine.jobs.WorkflowRepairBinding?, String?) -> Unit)? = null,
+    /**
+     * The final publication permit, requested as the last step before an output decision. The owning service
+     * orders it against its shutdown signal: it throws once that signal is published, and a permit granted
+     * before the signal keeps its decision through shutdown.
+     */
+    val admitPublication: (() -> Unit)? = null)
 
 sealed interface DurableWebWorkflowOutcome {
     data class Completed(val candidate: WorkflowCandidate? = null, val usage: WorkflowUsage? = null,
