@@ -37,7 +37,6 @@ RECIPE_PUBLISH_SECONDS = 5
 CALL_SECONDS = 30
 OUTPUT_CAP = 2 * 1024 * 1024
 EVIDENCE_CAP = 8 * 1024 * 1024
-MAX_VERIFIER_SCHEMES = 16
 UNKNOWN = "UNKNOWN"
 APT_UPDATE_MARKER = b"    && apt-get -o Acquire::Check-Valid-Until=false update \\\n"
 APT_DEBUG_OPTIONS = (
@@ -59,6 +58,10 @@ REQUEST_TARGET = re.compile(
     r"(?i)(\b(?:GET|POST|HEAD|PUT|DELETE|OPTIONS|PATCH)\s+)(\S+)(\s+HTTP/[0-9.]+)"
 )
 LOCATION = re.compile(r"(?i)(\bLocation\s*:\s*)(\S+)")
+HEADER_FIELD = re.compile(r"^\s*([!#$%&'*+.^_`|~0-9A-Za-z-]+)[ \t]*:")
+HTTP_FIELDS = {"host", "location", "content-length", "content-type", "date", "last-modified"}
+SOURCE_FIELDS = {"types", "uris", "suites", "components", "architectures", "signed-by"}
+APT_PROGRESS = re.compile(r"^(?:Get|Hit|Ign|Err):[0-9]+\s+https?://\S+")
 
 
 class Refusal(Exception):
@@ -132,6 +135,18 @@ os.rename(receipt[1], receipt[2])
 os._exit(0)
 '''
 
+BUILDER_HASH_SOURCE = r'''import hashlib, os, stat, sys
+cap = int(sys.argv[2])
+with os.fdopen(os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
+    info = os.fstat(stream.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_size > cap:
+        raise SystemExit(1)
+    data = stream.read(cap + 1)
+    if len(data) > cap:
+        raise SystemExit(1)
+    print(hashlib.sha256(data).hexdigest())
+'''
+
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -160,7 +175,35 @@ def sanitize_output(raw: bytes) -> bytes:
     text = raw.decode("utf-8", errors="replace")
     text = _redact_private_key_blocks(text)
     lines = []
+    source_stanzas = False
+    previous_header = False
     for line in text.splitlines():
+        # Strip the BuildKit prefix for classification only, leaving any
+        # indentation of a folded HTTP header visible.
+        payload = re.sub(r"^\s*#\d+(?:[ \t]+[0-9]+(?:\.[0-9]+)?(?=[ \t]))?[ \t]", "", line)
+        if previous_header and payload.startswith((" ", "\t")):
+            lines.append("[REDACTED_SECRET_FIELD]")
+            continue
+        normalized = payload.strip()
+        if normalized == "DIAG_SOURCE_STANZAS_BEGIN":
+            source_stanzas = True
+        elif normalized == "DIAG_SOURCE_STANZAS_END":
+            source_stanzas = False
+        header = HEADER_FIELD.match(payload)
+        previous_header = False
+        if header:
+            field = header.group(1).lower()
+            if not (source_stanzas and field in SOURCE_FIELDS):
+                progress = APT_PROGRESS.match(normalized)
+                if progress:
+                    # APT progress labels aren't HTTP headers. Retain only
+                    # their label and endpoint, not arbitrary trailing text.
+                    line = progress.group()
+                else:
+                    previous_header = True
+                    if field not in HTTP_FIELDS:
+                        lines.append("[REDACTED_SECRET_FIELD]")
+                        continue
         line = REQUEST_TARGET.sub(
             lambda match: match.group(1) + _safe_target(match.group(2)) + match.group(3), line
         )
@@ -238,30 +281,31 @@ def _without_buildkit_prefix(line: str) -> str:
 
 def summarize_verifier_observations(sanitized: bytes) -> dict:
     """Retain bounded APT method labels, never infer an executable identity."""
-    schemes = set()
-    uri_done_count = 0
+    verifier_schemes = set()
+    transport_schemes = set()
+    verifier_count = 0
+    transport_count = 0
     signature_success_count = 0
-    schemes_truncated = False
     for raw_line in sanitized.splitlines():
         line = _without_buildkit_prefix(raw_line.decode("utf-8", errors="replace")).strip()
         match = re.match(r"^201 URI Done: ([A-Za-z][A-Za-z0-9+.-]*):", line)
         if match:
-            uri_done_count += 1
             scheme = match.group(1).lower()
-            if len(scheme) > 32:
-                schemes_truncated = True
-            else:
-                schemes.add(scheme)
-                if len(schemes) > MAX_VERIFIER_SCHEMES:
-                    schemes_truncated = True
-                    schemes.remove(max(schemes))
+            if scheme in ("sqv", "gpgv"):
+                verifier_count += 1
+                verifier_schemes.add(scheme)
+            elif scheme in ("http", "https"):
+                transport_count += 1
+                transport_schemes.add(scheme)
         if re.match(r"^Signature verification succeeded:\s+\S+\s*$", line):
             signature_success_count += 1
     return {
-        "verifierUriSchemesObserved": sorted(schemes),
-        "verifierUriDoneCountObserved": uri_done_count,
+        "verifierUriSchemesObserved": sorted(verifier_schemes),
+        "verifierUriDoneCountObserved": verifier_count,
+        "transportUriSchemesObserved": sorted(transport_schemes),
+        "transportUriDoneCountObserved": transport_count,
         "signatureVerificationSuccessCountObserved": signature_success_count,
-        "verifierObservationTruncated": schemes_truncated,
+        "verifierObservationTruncated": False,  # Only two known verifier methods.
     }
 
 
@@ -479,6 +523,26 @@ def _git_value(*args: str, deadline: float | None = None,
         return value if value else ("" if empty_ok else None)
     except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
+
+
+def _builder_evidence_hash(path: Path, deadline: float) -> str | None:
+    """Hash a bounded regular file in a child without spending the seal reserve."""
+    remaining = min(5.0, deadline - time.monotonic())
+    if remaining <= 0:
+        return None
+    try:
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", BUILDER_HASH_SOURCE, str(path), str(EVIDENCE_CAP)],
+            cwd=ROOT, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=remaining, check=True,
+        )
+        digest = result.stdout.decode("ascii").strip()
+        if time.monotonic() < deadline and re.fullmatch(r"[0-9a-f]{64}", digest):
+            return digest
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        pass
+    return None
 
 
 def _seal_files(output: Path, files: dict[str, bytes], *, existing_files: dict[str, dict], deadline: float,
@@ -780,8 +844,7 @@ def capture(output_relative: str, docker_host: str, environ: dict[str, str] | No
         except BaseException:
             return 1, None
 
-    existing_builder = BUILDER_EVIDENCE
-    builder_hash = sha256(existing_builder.read_bytes()) if existing_builder.is_file() else None
+    builder_hash = _builder_evidence_hash(BUILDER_EVIDENCE, end - SEAL_SECONDS - SEAL_CLEANUP_SECONDS)
     env_receipt = environ or os.environ
     provenance = {
         "requestedHead": env_receipt.get("GCC_REPRODUCTION_HEAD"),

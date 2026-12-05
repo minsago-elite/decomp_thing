@@ -263,13 +263,17 @@ class RecipeAndSanitizerTest(unittest.TestCase):
                     b"#8 1.003 201 URI Done: sqv:/var/lib/apt/lists/b\n"
                     b"#8 1.004 Signature verification succeeded: /var/lib/apt/lists/b\n"
                     b"#8 1.005 201 URI Done: gpgv:/var/lib/apt/lists/c\n"
-                    b"#8 1.006 Signature verification succeeded: /var/lib/apt/lists/c\n")
+                    b"#8 1.006 Signature verification succeeded: /var/lib/apt/lists/c\n"
+                    b"#8 1.007 201 URI Done: https://snapshot.example/InRelease\n"
+                    b"#8 1.008 201 URI Done: http://snapshot.example/Release\n")
         self.assertEqual({
             "verifierUriSchemesObserved": ["gpgv", "sqv"],
             "verifierUriDoneCountObserved": 3,
+            "transportUriSchemesObserved": ["http", "https"],
+            "transportUriDoneCountObserved": 2,
             "signatureVerificationSuccessCountObserved": 3,
             "verifierObservationTruncated": False,
-        }, diagnostic.summarize_verifier_observations(observed))
+        }, diagnostic.summarize_verifier_observations(diagnostic.sanitize_output(observed)))
         self.assertEqual("2.2.40", parsed["gpgvVersion"])
         self.assertEqual("2.2.40", parsed["packageVersions"]["gpgv"])
         sqv_only = diagnostic.summarize_verifier_observations(
@@ -292,19 +296,19 @@ class RecipeAndSanitizerTest(unittest.TestCase):
 
         many_schemes = b"".join(
             f"#8 1.{i:03d} 201 URI Done: method{i:02d}:/opaque\n".encode()
-            for i in range(diagnostic.MAX_VERIFIER_SCHEMES + 1)
+            for i in range(17)
         )
         many = diagnostic.summarize_verifier_observations(many_schemes)
-        self.assertEqual(diagnostic.MAX_VERIFIER_SCHEMES, len(many["verifierUriSchemesObserved"]))
-        self.assertEqual(diagnostic.MAX_VERIFIER_SCHEMES + 1, many["verifierUriDoneCountObserved"])
-        self.assertTrue(many["verifierObservationTruncated"])
-        self.assertEqual(sorted(many["verifierUriSchemesObserved"]), many["verifierUriSchemesObserved"])
+        self.assertEqual([], many["verifierUriSchemesObserved"])
+        self.assertEqual(0, many["verifierUriDoneCountObserved"])
+        self.assertEqual(0, many["transportUriDoneCountObserved"])
+        self.assertFalse(many["verifierObservationTruncated"])
         overlong_scheme = diagnostic.summarize_verifier_observations(
             b"#8 1.999 201 URI Done: " + b"a" * 33 + b":/opaque\n"
         )
         self.assertEqual([], overlong_scheme["verifierUriSchemesObserved"])
-        self.assertEqual(1, overlong_scheme["verifierUriDoneCountObserved"])
-        self.assertTrue(overlong_scheme["verifierObservationTruncated"])
+        self.assertEqual(0, overlong_scheme["verifierUriDoneCountObserved"])
+        self.assertFalse(overlong_scheme["verifierObservationTruncated"])
 
         hostile = (
             valid.replace(b"debian-archive-keyring=2023.3\n", b"", 1),
@@ -417,8 +421,21 @@ class RecipeAndSanitizerTest(unittest.TestCase):
                 "#1 1.004 Signature verification succeeded: /var/lib/apt/lists/b",
                 "#1 1.005 201 URI Done: sqv:/var/lib/apt/lists/c",
                 "#1 1.006 Signature verification succeeded: /var/lib/apt/lists/c",
+                "#1 1.007 201 URI Done: https://snapshot.example/InRelease",
                 "#1 Location: https://snapshot.example/final?token=do-not-retain",
                 "#1 Authorization: Bearer do-not-retain",
+                "#1 2.001 X-Auth-Token: header-fixture-secret",
+                "#1 2.001  header-fixture-secret",
+                "#1 x-API-Key:header-fixture-secret",
+                "  Proxy-Authenticate : header-fixture-secret",
+                "X.Custom_Header: header-fixture-secret",
+                "#1 2.002 X-Debug: HTTP/1.1 200 header-fixture-secret",
+                "#1 2.003 X-Debug: Location: /header-fixture-secret",
+                "#1 2.004 GET /index?token=header-fixture-secret HTTP/1.1",
+                "#1 2.005 Host: snapshot.example",
+                "#1 2.006 Content-Length: 42",
+                "#1 2.007 Content-Type: text/plain",
+                "#1 2.008 Date: Wed, 01 Jan 2025 00:00:00 GMT",
             ]) + "\n"
             expected_recipe = diagnostic.derive_diagnostic_recipe(
                 diagnostic.DOCKERFILE.read_bytes(), json.loads(diagnostic.LOCK.read_bytes())
@@ -452,9 +469,13 @@ class RecipeAndSanitizerTest(unittest.TestCase):
             self.assertEqual(0, status, (output / "receipt.json").read_text())
             receipt_path = output / "receipt.json"
             receipt = json.loads(receipt_path.read_bytes())
+            for retained in (output / "apt-diagnostic.log", receipt_path):
+                with self.subTest(retained=retained.name):
+                    self.assertNotIn(b"header-fixture-secret", retained.read_bytes())
             self.assertEqual("complete", receipt["status"])
             self.assertEqual(2, receipt["schemaVersion"])
             self.assertTrue(receipt["provenance"]["worktreeClean"])
+            self.assertEqual(diagnostic.sha256(builder.read_bytes()), receipt["builderEvidenceSha256"])
             self.assertEqual(100, receipt["aptObservation"]["updateExitCode"])
             self.assertEqual(1, receipt["aptObservation"]["statusLineCountObserved"])
             self.assertIn("404 Not Found", receipt["aptObservation"]["statusLinesFromAptDebug"][0])
@@ -464,6 +485,8 @@ class RecipeAndSanitizerTest(unittest.TestCase):
             self.assertEqual("UNKNOWN", receipt["aptMetadata"]["packageVersions"]["gpgv"])
             self.assertEqual(["sqv"], receipt["aptObservation"]["verifierUriSchemesObserved"])
             self.assertEqual(3, receipt["aptObservation"]["verifierUriDoneCountObserved"])
+            self.assertEqual(["https"], receipt["aptObservation"]["transportUriSchemesObserved"])
+            self.assertEqual(1, receipt["aptObservation"]["transportUriDoneCountObserved"])
             self.assertEqual(3, receipt["aptObservation"]["signatureVerificationSuccessCountObserved"])
             self.assertFalse(receipt["aptObservation"]["verifierObservationTruncated"])
             self.assertIn("apt-diagnostic.log", receipt["evidenceFiles"])
@@ -471,6 +494,10 @@ class RecipeAndSanitizerTest(unittest.TestCase):
             log = (output / "apt-diagnostic.log").read_bytes()
             self.assertNotIn(b"do-not-retain", log)
             self.assertIn(b"[REDACTED_SECRET_FIELD]", log)
+            for line in (b"GET /index?[REDACTED] HTTP/1.1", b"Host: snapshot.example",
+                         b"Content-Length: 42", b"Content-Type: text/plain",
+                         b"Date: Wed, 01 Jan 2025 00:00:00 GMT"):
+                self.assertIn(line, log)
             self.assertEqual(diagnostic.sha256(log), receipt["evidenceFiles"]["apt-diagnostic.log"]["sha256"])
             total = sum(p.stat().st_size for p in output.iterdir() if p.is_file())
             self.assertLessEqual(total, diagnostic.EVIDENCE_CAP)
@@ -482,7 +509,7 @@ class RecipeAndSanitizerTest(unittest.TestCase):
                         "GITHUB_SHA": "a" * 40}
             def delayed_git(*args, **kwargs):
                 if args == ("rev-parse", "HEAD"):
-                    time.sleep(1.0)
+                    time.sleep(max(0.0, kwargs["deadline"] - time.monotonic()) + 0.01)
                 return git_values.get(args)
             with patch.object(diagnostic, "TOTAL_SECONDS", 1.5), \
                  patch.object(diagnostic, "CLEANUP_SECONDS", 0.1), \
@@ -496,11 +523,36 @@ class RecipeAndSanitizerTest(unittest.TestCase):
             self.assertNotEqual(0, late_status)
             self.assertEqual("incomplete", late_receipt["status"])
             self.assertIn("provenance", late_receipt["error"])
+
+            oversized_relative = str((scratch / "oversized-builder").relative_to(ROOT))
+            with builder.open("wb") as stream:
+                stream.truncate(diagnostic.EVIDENCE_CAP + 1)
+            with patch.object(diagnostic, "BUILDER_EVIDENCE", builder), \
+                 patch.object(diagnostic, "_git_value", side_effect=lambda *args, **kwargs: git_values.get(args)):
+                oversized_status, oversized_output = diagnostic.capture(
+                    oversized_relative, "unix:///run/docker.sock", environ=late_env,
+                )
+            oversized_receipt = json.loads((oversized_output / "receipt.json").read_bytes())
+            self.assertNotEqual(0, oversized_status)
+            self.assertEqual("incomplete", oversized_receipt["status"])
+            self.assertIsNone(oversized_receipt["builderEvidenceSha256"])
+            self.assertTrue(oversized_receipt["process"]["complete"])
+            self.assertIn("provenance", oversized_receipt["error"])
         finally:
             shutil.rmtree(scratch)
 
 
 class ProcessBoundsTest(unittest.TestCase):
+    def test_builder_hash_does_not_run_past_provenance_deadline(self):
+        (ROOT / "build").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as scratch:
+            builder = Path(scratch) / "builder.txt"
+            builder.write_text("builder identity\n")
+            with patch.object(diagnostic, "BUILDER_HASH_SOURCE", "import time; time.sleep(30)"):
+                start = time.monotonic()
+                self.assertIsNone(diagnostic._builder_evidence_hash(builder, start + 0.2))
+                self.assertLess(time.monotonic() - start, 1.5)
+
     def test_clean_source_excludes_only_root_managed_docker_directory(self):
         (ROOT / "build").mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=ROOT / "build") as scratch:
