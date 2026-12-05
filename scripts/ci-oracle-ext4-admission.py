@@ -156,6 +156,15 @@ def entry_names(path, maximum):
     return sorted(names)
 
 
+def descriptor_mount_id(descriptor):
+    with open(f"/proc/self/fdinfo/{descriptor}", "r", encoding="ascii") as source:
+        text = source.read(4097)
+    matches = re.findall(r"^mnt_id:\s*([0-9]+)$", text, re.MULTILINE)
+    if len(text) > 4096 or len(matches) != 1:
+        fail("fixture directory descriptor lacks a bounded mount identity")
+    return int(matches[0])
+
+
 def loop_identity(path):
     if not LOOP_PATTERN.fullmatch(path):
         fail("loop device name is outside the fixed device family")
@@ -453,6 +462,47 @@ def mutate(state, action):
     snapshot(state, action)
 
 
+def unmount_empty_tmpfs(state, target):
+    # main() authenticates the inventory under the controller lock before
+    # restoration. Recheck it before changing the exact temporary mount.
+    recorded = state["mounts"]
+    matches = [row for row in recorded if row["path"] == str(target) and row["type"] == "tmpfs" and row["root"] == "/"]
+    if len(matches) != 1 or fixture_mounts() != recorded:
+        fail("fixture tmpfs mount identity changed before remount")
+    mount = matches[0]
+    frozen = dict(mount)
+    for key in ("options", "superOptions"):
+        if "rw" not in mount[key] or "ro" in mount[key]:
+            fail("fixture tmpfs mount is not in its recorded writable state")
+        frozen[key] = sorted("ro" if flag == "rw" else flag for flag in mount[key])
+    expected = [frozen if row["id"] == mount["id"] else row for row in recorded]
+    # A writable descriptor or inflight writer must not survive a successful
+    # read-only superblock remount. A failed remount cannot proceed to unmount.
+    run("mount", ["-o", "remount," + BASE_OPTIONS.replace("rw,", "ro,"), target])
+    if fixture_mounts() != expected:
+        fail("fixture tmpfs mount identity or read-only state changed after remount")
+    descriptor = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        metadata = os.fstat(descriptor)
+        device = f"{os.major(metadata.st_dev)}:{os.minor(metadata.st_dev)}"
+        if descriptor_mount_id(descriptor) != mount["id"] or device != mount["device"]:
+            fail("fixture tmpfs directory descriptor mount identity changed")
+        if not os.fstatvfs(descriptor).f_flag & os.ST_RDONLY:
+            fail("fixture tmpfs directory descriptor is not read-only")
+        # Scan the authenticated descriptor, not a second path lookup.
+        with os.scandir(descriptor) as entries:
+            if next(entries, None) is not None:
+                fail("fixture tmpfs root has residue; refusing unmount")
+    finally:
+        os.close(descriptor)
+    # Closing the directory permits normal (non-lazy) unmount. The mount is
+    # private, and changing its topology or read-only state requires privilege.
+    # Recheck the exact inventory at the last action boundary.
+    if fixture_mounts() != expected:
+        fail("fixture tmpfs mount identity or read-only state changed before unmount")
+    run("umount", ["--", target])
+
+
 def restore(state):
     mode = state["mode"]
     if mode == READY:
@@ -463,12 +513,7 @@ def restore(state):
         os.chown(PATHS["scratch"], state["owner"]["uid"], state["owner"]["gid"])
     elif mode in {"tmpfs", "nested"}:
         target = PATHS["scratch"] if mode == "tmpfs" else PATHS["scratch"] / "nested"
-        # The caller has authenticated the mount inventory. Inspect the live
-        # volatile root before unmount, which would irreversibly discard residue.
-        with os.scandir(target) as entries:
-            if next(entries, None) is not None:
-                fail("fixture tmpfs root has residue; refusing unmount")
-        run("umount", ["--", target])
+        unmount_empty_tmpfs(state, target)
         if mode == "nested":
             if identity(target, directory=True) != state["fixtureDirectory"]["identity"]:
                 fail("underlying nested-mount directory changed; preserving residue")
