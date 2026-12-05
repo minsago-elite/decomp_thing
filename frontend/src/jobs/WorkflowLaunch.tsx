@@ -185,12 +185,21 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   const settings = body ? JSON.stringify([job.jobId, body]) : null;
 
   const preservingIntent = intent && !intent.refused && !startedPath;
+  const exactRetry = preservingIntent && intent.settings === settings;
   // Pin the revision observation only for the form still representing that exact uncertain command.
   // A different configuration needs the latest accepted revision, without discarding the uncertain retry identity.
   const revisionJob = useRef(job);
-  if (!preservingIntent || intent.settings !== settings) revisionJob.current = job;
+  if (!exactRetry) revisionJob.current = job;
   const { revisions, failed: revisionsFailed, retry: retryRevisions } = useRevisions(basePath, revisionJob.current, selected?.launch.input === 'recorded-required'
     || selected?.launch.input === 'accepted-optional', onDeleted);
+  const offeredRevisions = revisions?.filter(revision => selected?.launch.input === 'recorded-required'
+    || revision.id === revisionJob.current.acceptedRevisionId);
+  // A changed command cannot name an input the current selector has not confirmed. An exact retry is still a replay.
+  const inputUnavailable = inputRevisionId !== '' && !exactRetry
+    && !offeredRevisions?.some(revision => revision.id === inputRevisionId);
+  useLayoutEffect(() => {
+    if (inputUnavailable && revisions !== null) setInputRevisionId('');
+  }, [inputUnavailable, revisions]);
   useEffect(() => () => { active.current?.abort(); active.current = null; }, []);
   const section = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
@@ -244,7 +253,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
 
   async function submit(event: Event) {
     event.preventDefault();
-    if (!body || !settings || pending || active.current || jobBusy) return;
+    if (!body || !settings || inputUnavailable || pending || active.current || jobBusy) return;
     const csrfToken = session.csrf();
     if (!csrfToken) { setNotice({ text: copy.sessionLost, refresh: false, alert: true }); return; }
     // An uncertain answer may have been recorded, so its exact command is resent. A confirmed capacity refusal recorded
@@ -329,8 +338,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
               aria-describedby={selected.launch.input === 'recorded-required' ? 'launch-input-help' : undefined}
               onChange={event => { setInputRevisionId(event.currentTarget.value); }}>
               {selected.launch.input === 'recorded-required' ? <option value="">{copy.chooseRevision}</option> : <option value="">{copy.inputUploaded}</option>}
-              {revisions.filter(revision => selected.launch.input === 'recorded-required' || revision.id === revisionJob.current.acceptedRevisionId)
-                .map(revision => <option key={revision.id} value={revision.id}>{revision.label}</option>)}
+              {offeredRevisions?.map(revision => <option key={revision.id} value={revision.id}>{revision.label}</option>)}
             </select>
           </>}
         </>}
@@ -347,7 +355,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
           {limitKeys.map(key => <Fragment key={key}><dt>{copy[key]}</dt><dd><code>{selected.limits[key]}</code></dd></Fragment>)}
         </dl>}
       </fieldset>}
-      {body && <section aria-labelledby="launch-summary-title" class="launch-summary">
+      {body && !inputUnavailable && <section aria-labelledby="launch-summary-title" class="launch-summary">
         <h4 id="launch-summary-title">{copy.summary}</h4>
         <p>{copy.summaryIntroduction}</p>
         <dl class="job-facts">
@@ -360,7 +368,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
             output: body.limits.maxOutputBytes, tools: body.limits.maxToolCalls })}</dd>
         </dl>
       </section>}
-      <button type="submit" disabled={!body || pending || jobBusy}>
+      <button type="submit" disabled={!body || inputUnavailable || pending || jobBusy}>
         {textMessage(copy.start, { workflow: selected ? workflowLabels[selected.workflows[0]!] : copy.workflowOption })}</button>
     </form>
     <div>

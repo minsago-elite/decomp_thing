@@ -635,3 +635,72 @@ it('loads the current accepted revision when switching workflows after an unconf
   expect(second![4].ifMatch).toBe('"job_version_2"');
   expect(second![4].idempotencyKey).not.toBe(first![4].idempotencyKey);
 });
+
+it.each(['while loading', 'after loading'] as const)('clears an old accepted optional revision when a changed command reloads the current options (%s)', async phase => {
+  const initial = { ...job, acceptedRevisionId: 'source_original' };
+  const capabilities = launchBootstrap.capabilities.map(capability => capability.id === 'workflow-reconstruct-evidence-only' && capability.launch
+    ? { ...capability, launch: { ...capability.launch, input: 'accepted-optional' as const } } : capability);
+  const page = { data: { jobId: job.jobId, items: [
+    { ...run().data, runId: 'run_original', state: 'completed', resultRevisionId: 'source_original' },
+  ], page: { nextCursor: null, limit: 200, snapshotVersion: 'snapshot_1' } } };
+  let release!: () => void;
+  transport.get.mockResolvedValueOnce(page).mockImplementationOnce(() => new Promise(resolve => {
+    release = () => { resolve({ data: { ...page.data, page: { ...page.data.page, snapshotVersion: 'snapshot_2' } } }); };
+  }));
+  transport.post.mockRejectedValueOnce(new ApiClientError('network_error')).mockImplementationOnce(recorded());
+  const { observe, onStarted } = mount({ selected: initial, capabilities });
+  fireEvent.click(screen.getByLabelText('Reconstruction: evidence only'));
+  const select = await screen.findByLabelText<HTMLSelectElement>('Input revision');
+  expect(select.value).toBe('');
+  fireEvent.click(start(/Start Reconstruction/));
+  await screen.findByText(/did not confirm/);
+  observe({ ...initial, version: 'job_version_2', acceptedRevisionId: 'source_new' });
+  expect(screen.getByLabelText('Input revision')).toBe(select);
+  expect(Array.from(select.options).map(option => option.value)).toEqual(['', 'source_original']);
+  expect(transport.get).toHaveBeenCalledOnce();
+  fireEvent.change(select, { target: { value: 'source_original' } });
+  await screen.findByText(/Loading revisions recorded by this job/);
+  if (phase === 'while loading') {
+    expect(start(/Start Reconstruction/)).toHaveProperty('disabled', true);
+    fireEvent.submit(start(/Start Reconstruction/).closest('form')!);
+    expect(transport.post).toHaveBeenCalledOnce();
+  }
+  release();
+  const refreshed = await screen.findByLabelText<HTMLSelectElement>('Input revision');
+  expect(Array.from(refreshed.options).map(option => option.value)).toEqual(['', 'source_new']);
+  expect(refreshed.value).toBe('');
+  const summary = within(screen.getByRole('region', { name: 'Configuration to submit' }));
+  expect(summary.getByText('Input revision', { selector: 'dt' }).nextElementSibling?.textContent).toBe('The uploaded binary');
+  fireEvent.change(refreshed, { target: { value: 'source_new' } });
+  expect(start(/Start Reconstruction/)).toHaveProperty('disabled', false);
+  fireEvent.click(start(/Start Reconstruction/));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  const [first, second] = transport.post.mock.calls;
+  expect(second![3].inputRevisionId).toBe('source_new');
+  expect(second![4].ifMatch).toBe('"job_version_2"');
+  expect(second![4].idempotencyKey).not.toBe(first![4].idempotencyKey);
+});
+
+it('keeps an exact uncertain accepted-optional revision retry pinned after a new acceptance', async () => {
+  const capabilities = launchBootstrap.capabilities.map(capability => capability.id === 'workflow-reconstruct-evidence-only' && capability.launch
+    ? { ...capability, launch: { ...capability.launch, input: 'accepted-optional' as const } } : capability);
+  const initial = { ...job, acceptedRevisionId: 'source_original' };
+  transport.get.mockResolvedValueOnce({ data: { jobId: job.jobId, items: [],
+    page: { nextCursor: null, limit: 200, snapshotVersion: 'snapshot_1' } } });
+  transport.post.mockRejectedValueOnce(new ApiClientError('network_error')).mockImplementationOnce(recorded());
+  const { observe, onStarted } = mount({ selected: initial, capabilities });
+  fireEvent.click(screen.getByLabelText('Reconstruction: evidence only'));
+  const select = await screen.findByLabelText<HTMLSelectElement>('Input revision');
+  fireEvent.change(select, { target: { value: 'source_original' } });
+  fireEvent.click(start(/Start Reconstruction/));
+  await screen.findByText(/did not confirm/);
+  observe({ ...initial, version: 'job_version_2', acceptedRevisionId: 'source_new' });
+  expect(screen.getByLabelText('Input revision')).toBe(select);
+  expect(select.value).toBe('source_original');
+  expect(transport.get).toHaveBeenCalledOnce();
+  expect(start(/Start Reconstruction/)).toHaveProperty('disabled', false);
+  fireEvent.click(start(/Start Reconstruction/));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  const commands = transport.post.mock.calls.map(([, , , body, settings]) => [body, settings.ifMatch, settings.idempotencyKey]);
+  expect(commands).toEqual([commands[0], commands[0]]);
+});
