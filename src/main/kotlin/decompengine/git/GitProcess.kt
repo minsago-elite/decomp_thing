@@ -241,6 +241,9 @@ class GitCommandRunner internal constructor(
         // check-ignore takes plain path names and refuses pathspec magic, including `literal`.
         if (invocation.subcommand != "check-ignore") add("--literal-pathspecs")
         environment.configuration().forEach { (key, value) -> add("-c"); add("$key=$value") }
+        // The source-only policy must not inherit filesystem-dependent case behavior.
+        // Limit this override to check-ignore; ordinary repository operations retain their semantics.
+        if (invocation.subcommand == "check-ignore") { add("-c"); add("core.ignoreCase=true") }
         invocation.gitDir?.let { add("--git-dir=$it") }
         invocation.workTree?.let { add("--work-tree=$it") }
         add(invocation.subcommand)

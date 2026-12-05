@@ -38,6 +38,9 @@ object GitConfigurationAudit {
         if (!Files.isRegularFile(file, NOFOLLOW_LINKS) || Files.size(file) > MAX_CONFIG_BYTES) {
             throw GitRepositoryException("REPOSITORY_UNSUPPORTED", "The repository configuration is missing, linked or too large.")
         }
+        // This isolated --file/--no-includes parser is the audit itself, not a Git command
+        // run in or against the registered repository. All such repository commands wait
+        // for the audit to succeed; initialization of the server-owned policy directory is separate.
         val result = try {
             runner.run(GitInvocation("config", listOf("--file", file.toAbsolutePath().toString(), "--no-includes", "--null", "--list"),
                 allowedExitCodes = setOf(0, 1), limits = GitExecutionLimits(Duration.ofSeconds(10), 256 * 1024, 16 * 1024,

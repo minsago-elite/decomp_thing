@@ -2,6 +2,7 @@ package decompengine.git
 
 import decompengine.git.GitStorage.hex
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -21,6 +22,7 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.security.SecureRandom
 import java.time.Clock
 import java.time.Instant
+import java.util.Base64
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
@@ -167,7 +169,7 @@ data class GitRetentionReason(val code: String, val message: String) {
 
 /** Crash points for recovery tests; a crash leaves records and staging exactly as a process death would. */
 enum class GitOperationCrashPoint { AFTER_RUNNING, AFTER_STAGING, BEFORE_PUBLISH, AFTER_PUBLISH, AFTER_SNAPSHOT_CAPTURE,
-    AFTER_WORKSPACE_VALIDATION, AFTER_WORKSPACE_CAPTURE }
+    AFTER_WORKSPACE_VALIDATION, AFTER_WORKSPACE_CAPTURE, AFTER_WORKSPACE_RETIREMENT, AFTER_WORKSPACE_ADMISSION_REPLACEMENT }
 internal class SimulatedGitCrash : Error("simulated process death")
 
 /**
@@ -1048,6 +1050,7 @@ class ManagedGitRepositories(
                         directory.resolve("repositories").resolve(repository.repositoryId).resolve(GIT_DIR))
                 }
             }
+            recoverWorkspaceAdmission(jobId, directory.resolve("operations"))
             for (operation in operations(jobId)) {
                 if (operation.state.terminal || operation.operationId in active) continue
                 val staging = directory.resolve("staging").resolve(operation.operationId)
@@ -1147,28 +1150,114 @@ class ManagedGitRepositories(
             .sortedBy { it.createdAt }.take(excess)
     }
 
-    /** Retire only after validated admission; retain exact old bytes for rollback of a failed write. */
+    /**
+     * Write a bounded durable undo journal before retiring any record. The original strict
+     * record quota stays intact: old names disappear before the new name is published. Until
+     * the journal is removed durably, no operation is exposed or dispatched.
+     */
     private fun persistWorkspaceAdmission(directory: Path, operation: GitOperationRecord, retirements: List<GitOperationRecord>) {
-        val operations = GitStorage.directories(directory, "operations")
-        val retained = retirements.associate { record ->
-            val file = operations.resolve("${record.operationId}.json")
-            file to GitStorage.read(file, MAX_RECORD_BYTES)
-        }
-        val removed = mutableListOf<Path>()
-        try {
-            for (file in retained.keys) {
-                Files.delete(file)
-                removed.add(file)
-            }
+        if (retirements.isEmpty()) {
             persist(directory, operation)
+            return
+        }
+        require(retirements.size <= MAX_ADMISSION_RETIREMENTS)
+        val operations = GitStorage.directories(directory, "operations")
+        val journal = operations.resolve(ADMISSION_JOURNAL)
+        val replacement = encode(operation).toByteArray()
+        require(replacement.size <= MAX_RECORD_BYTES)
+        fun entry(id: String, bytes: ByteArray) = buildJsonObject {
+            put("operationId", id)
+            put("record", Base64.getEncoder().encodeToString(bytes))
+        }
+        val retained = retirements.map { record ->
+            entry(record.operationId, GitStorage.read(operations.resolve("${record.operationId}.json"), MAX_RECORD_BYTES))
+        }
+        val journalBytes = buildJsonObject {
+            put("schemaVersion", 1)
+            put("replacement", entry(operation.operationId, replacement))
+            put("retired", JsonArray(retained))
+        }.toString().toByteArray()
+        require(journalBytes.size <= MAX_ADMISSION_JOURNAL_BYTES)
+        // Disallow reads/admission if either the write or rollback fails. Explicit audited
+        // recovery must finish the transaction before the job becomes readable again.
+        reconciled.remove(operation.jobId)
+        check(Files.notExists(journal, NOFOLLOW_LINKS))
+        try {
+            GitStorage.replaceAtomically(journal, journalBytes)
+            for (record in retirements) Files.delete(operations.resolve("${record.operationId}.json"))
+            GitStorage.forceDirectory(operations)
+            crash(GitOperationCrashPoint.AFTER_WORKSPACE_RETIREMENT)
+            persist(directory, operation)
+            crash(GitOperationCrashPoint.AFTER_WORKSPACE_ADMISSION_REPLACEMENT)
+            Files.delete(journal)
+            GitStorage.forceDirectory(operations)
+            reconciled += operation.jobId
         } catch (failure: Exception) {
-            // A failed fsync may leave the new name visible. Remove it before restoring old
-            // records, so even rollback never exceeds the admitted operation-record bound.
             try {
-                Files.deleteIfExists(operations.resolve("${operation.operationId}.json"))
-                for (file in removed) GitStorage.replaceAtomically(file, retained.getValue(file))
+                recoverWorkspaceAdmission(operation.jobId, operations)
+                // If the marker was already removed, keep the job unreconciled: the replacement
+                // may have been published durably but has not been dispatched.
+                if (Files.notExists(operations.resolve("${operation.operationId}.json"), NOFOLLOW_LINKS)) {
+                    reconciled += operation.jobId
+                }
             } catch (rollback: Exception) { failure.addSuppressed(rollback) }
             throw failure
+        }
+    }
+
+    /** Undo an unacknowledged admission, including a crash after replacement but before commit. */
+    private fun recoverWorkspaceAdmission(jobId: String, operations: Path) {
+        val journal = operations.resolve(ADMISSION_JOURNAL)
+        if (Files.notExists(journal, NOFOLLOW_LINKS)) return
+        try {
+            require(Files.isDirectory(operations, NOFOLLOW_LINKS))
+            val value = Json.parseToJsonElement(GitStorage.read(journal, MAX_ADMISSION_JOURNAL_BYTES).toString(Charsets.UTF_8)).jsonObject
+            require(value.keys == setOf("schemaVersion", "replacement", "retired") && value.int("schemaVersion") == 1)
+            fun entry(value: JsonElement): Pair<GitOperationRecord, ByteArray> {
+                val item = value.jsonObject
+                require(item.keys == setOf("operationId", "record"))
+                val id = item.text("operationId")
+                require(id.matches(OPERATION_ID))
+                val bytes = Base64.getDecoder().decode(item.text("record"))
+                require(bytes.size in 1..MAX_RECORD_BYTES)
+                return decodeOperation(jobId, id, bytes) to bytes
+            }
+            val (replacement, replacementBytes) = entry(value.getValue("replacement"))
+            val retiredArray = value.getValue("retired") as JsonArray
+            require(retiredArray.size in 1..MAX_ADMISSION_RETIREMENTS)
+            val retired = retiredArray.map(::entry)
+            require(replacement.action.workspace && replacement.state == GitOperationState.QUEUED && replacement.revision == 1)
+            require(retired.all { (record, _) ->
+                record.action.workspace && record.state.terminal && record.state != GitOperationState.RECOVERY_REQUIRED
+            })
+            val entries = retired + (replacement to replacementBytes)
+            require(entries.map { it.first.operationId }.toSet().size == entries.size)
+            fun file(record: GitOperationRecord) = operations.resolve("${record.operationId}.json")
+            // Check every surviving name before modifying anything. A conflicting record or
+            // corrupt journal refuses recovery rather than replacing unrelated evidence.
+            for ((record, bytes) in entries) {
+                val path = file(record)
+                if (!Files.notExists(path, NOFOLLOW_LINKS)) {
+                    require(GitStorage.read(path, MAX_RECORD_BYTES).contentEquals(bytes))
+                }
+            }
+            val replacementPresent = Files.exists(file(replacement), NOFOLLOW_LINKS)
+            val missing = retired.count { (record, _) -> Files.notExists(file(record), NOFOLLOW_LINKS) }
+            val count = Files.newDirectoryStream(operations).use { files ->
+                files.filter { OPERATION_ID.matches(it.fileName.toString().removeSuffix(".json")) && it.fileName.toString().endsWith(".json") }
+                    .take(MAX_OPERATIONS + 2).count()
+            }
+            // Recovery never introduces more than the existing bounded scan can account for.
+            require(count <= MAX_OPERATIONS + 1 && count - (if (replacementPresent) 1 else 0) + missing <= MAX_OPERATIONS + 1)
+            Files.deleteIfExists(file(replacement))
+            GitStorage.forceDirectory(operations)
+            for ((record, bytes) in retired) {
+                if (Files.notExists(file(record), NOFOLLOW_LINKS)) GitStorage.replaceAtomically(file(record), bytes)
+            }
+            Files.delete(journal)
+            GitStorage.forceDirectory(operations)
+        } catch (_: Exception) {
+            throw ManagedGitException("STORAGE_FAILED", "A repository admission journal could not be recovered. Preserve storage and inspect it.")
         }
     }
 
@@ -1240,7 +1329,12 @@ class ManagedGitRepositories(
     }.toString()
 
     private fun decodeOperation(jobId: String, operationId: String, file: Path): GitOperationRecord = try {
-        val bytes = GitStorage.read(file, MAX_RECORD_BYTES)
+        decodeOperation(jobId, operationId, GitStorage.read(file, MAX_RECORD_BYTES))
+    } catch (_: Exception) {
+        throw ManagedGitException("STORAGE_FAILED", "A repository operation record is unreadable. Preserve storage and inspect it.")
+    }
+
+    private fun decodeOperation(jobId: String, operationId: String, bytes: ByteArray): GitOperationRecord = try {
         val value = Json.parseToJsonElement(bytes.toString(Charsets.UTF_8)).jsonObject
         require(value.int("schemaVersion") == 1 && value.text("operationId") == operationId && value.text("jobId") == jobId)
         val action = GitOperationAction.entries.single { it.wireName == value.text("action") }
@@ -1300,6 +1394,11 @@ class ManagedGitRepositories(
         const val MAX_LISTED_OPERATIONS = 20
         const val MAX_QUEUED = 8
         const val MAX_RECORD_BYTES = 16 * 1024
+        private const val ADMISSION_JOURNAL = ".admission-journal.json"
+        // The bounded scan sees at most MAX_OPERATIONS + 1 records, so at most two retire.
+        private const val MAX_ADMISSION_RETIREMENTS = 2
+        private const val MAX_ADMISSION_JOURNAL_BYTES = (MAX_ADMISSION_RETIREMENTS + 1) * (MAX_RECORD_BYTES * 2 + 256)
+        private val OPERATION_ID = Regex("operation_[0-9a-f]{32}")
         /** Local branch/tag tips inspected for unpushed work; excess tips retain conservatively. */
         const val MAX_RETENTION_BRANCHES = 256
         val JOB_ID = Regex("[a-f0-9]{32}")

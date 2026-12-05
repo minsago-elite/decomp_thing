@@ -689,56 +689,58 @@ class GitWorkspaceMutationsTest {
         }
     }
 
-    @Test fun `commit policy refuses excluded index additions and updates but permits removing them`(): Unit = Fixture().use { f ->
-        val service = f.open()
-        val repositoryId = service.initialized()
-        val gitDir = f.store.resolve("$jobId/git/repositories/$repositoryId/repository.git")
-        val workTree = gitDir.parent.resolve("worktree")
-        fun raw(vararg args: String) = f.repositories.git("--git-dir=$gitDir", "--work-tree=$workTree", *args, cwd = workTree)
-        val base = f.repositories.commitAll(gitDir, workTree, "source baseline")
-        Files.writeString(workTree.resolve("src/main.c"), "int reviewed;\n")
-        raw("add", "--", "src/main.c")
-        val prior = service.workspace(jobId, repositoryId)
-        // Synthetic, non-secret fixture staged by an external Git writer.
-        val excluded = workTree.resolve(".env")
-        Files.writeString(excluded, "FIXTURE=placeholder\n")
-        raw("add", "-f", "--", ".env")
-        fun refuseCommit(key: String) {
-            val (view, guards) = service.guards(repositoryId)
-            val staged = view.ids { it.staged != GitIndexChange.NONE }
-            assertTrue(view.observation.status.entries.any { it.path.exact == ".env" && it.path.fileId(view.record.worktreeId) in staged })
-            val before = raw("ls-files", "--stage", "-z")
-            assertEquals("EXCLUDED_PATH", assertFailsWith<ManagedGitException> {
-                service.requestWorkspace(jobId, repositoryId,
-                    GitCommitRequest(view.record.worktreeId, guards, staged, "Reviewed source"), key)
-            }.code)
-            assertEquals(before, raw("ls-files", "--stage", "-z"))
-            assertEquals(guards.expectedHeadObjectId, service.workspace(jobId, repositoryId).observation.head.objectId)
-        }
-        refuseCommit("excluded_added_0001")
-        // Captured-index validation is independent of the earlier admission observation.
-        val staging = Files.createDirectory(f.repositories.root.resolve("excluded-private-index"))
-        val message = Files.writeString(staging.resolve("message"), "Reviewed source")
-        assertEquals("EXCLUDED_PATH", assertFailsWith<GitOperationRefusal> {
-            GitWorkspaceMutations.withCommitLocks(gitDir, staging, "capture_excluded") {
-                GitWorkspaceMutations.createCommit(f.repositories.runner, gitDir, workTree, message,
-                    GitRepositoryPolicy(), prior.observation)
+    @Test fun `commit policy refuses excluded index additions and updates but permits removing them`(): Unit {
+        for (excludedName in listOf(".env", ".ENV", "Credentials.json")) Fixture().use { f ->
+            val service = f.open()
+            val repositoryId = service.initialized()
+            val gitDir = f.store.resolve("$jobId/git/repositories/$repositoryId/repository.git")
+            val workTree = gitDir.parent.resolve("worktree")
+            fun raw(vararg args: String) = f.repositories.git("--git-dir=$gitDir", "--work-tree=$workTree", *args, cwd = workTree)
+            val base = f.repositories.commitAll(gitDir, workTree, "source baseline")
+            Files.writeString(workTree.resolve("src/main.c"), "int reviewed;\n")
+            raw("add", "--", "src/main.c")
+            val prior = service.workspace(jobId, repositoryId)
+            // Synthetic, non-secret fixture staged by an external Git writer.
+            val excluded = workTree.resolve(excludedName)
+            Files.writeString(excluded, "FIXTURE=placeholder\n")
+            raw("add", "-f", "--", excludedName)
+            fun refuseCommit(key: String) {
+                val (view, guards) = service.guards(repositoryId)
+                val staged = view.ids { it.staged != GitIndexChange.NONE }
+                assertTrue(view.observation.status.entries.any { it.path.exact == excludedName && it.path.fileId(view.record.worktreeId) in staged })
+                val before = raw("ls-files", "--stage", "-z")
+                assertEquals("EXCLUDED_PATH", assertFailsWith<ManagedGitException> {
+                    service.requestWorkspace(jobId, repositoryId,
+                        GitCommitRequest(view.record.worktreeId, guards, staged, "Reviewed source"), key)
+                }.code)
+                assertEquals(before, raw("ls-files", "--stage", "-z"))
+                assertEquals(guards.expectedHeadObjectId, service.workspace(jobId, repositoryId).observation.head.objectId)
             }
-        }.code)
-        assertTrue(Files.isRegularFile(staging.resolve("reviewed-index")))
-        assertEquals(base, raw("rev-parse", "HEAD").trim())
+            refuseCommit("excluded_added_0001")
+            // Captured-index validation is independent of the earlier admission observation.
+            val staging = Files.createDirectory(f.repositories.root.resolve("excluded-private-index"))
+            val message = Files.writeString(staging.resolve("message"), "Reviewed source")
+            assertEquals("EXCLUDED_PATH", assertFailsWith<GitOperationRefusal> {
+                GitWorkspaceMutations.withCommitLocks(gitDir, staging, "capture_excluded") {
+                    GitWorkspaceMutations.createCommit(f.repositories.runner, gitDir, workTree, message,
+                        GitRepositoryPolicy(), prior.observation)
+                }
+            }.code)
+            assertTrue(Files.isRegularFile(staging.resolve("reviewed-index")))
+            assertEquals(base, raw("rev-parse", "HEAD").trim())
 
-        // A previously tracked exclusion can be removed, but its contents cannot be updated.
-        raw("commit", "-q", "-m", "external fixture baseline")
-        Files.writeString(excluded, "FIXTURE=changed\n")
-        raw("add", "-f", "--", ".env")
-        refuseCommit("excluded_updated_01")
-        raw("rm", "-f", "--", ".env")
-        val (view, guards) = service.guards(repositoryId)
-        val removed = service.run(repositoryId, GitCommitRequest(view.record.worktreeId, guards,
-            view.ids { it.staged != GitIndexChange.NONE }, "Remove excluded fixture"), "excluded_deleted_01")
-        assertEquals(GitOperationState.COMPLETED, removed.state, removed.message)
-        assertTrue(!raw("ls-tree", "-r", "--name-only", "HEAD").lineSequence().contains(".env"))
+            // A previously tracked exclusion can be removed, but its contents cannot be updated.
+            raw("commit", "-q", "-m", "external fixture baseline")
+            Files.writeString(excluded, "FIXTURE=changed\n")
+            raw("add", "-f", "--", excludedName)
+            refuseCommit("excluded_updated_01")
+            raw("rm", "-f", "--", excludedName)
+            val (view, guards) = service.guards(repositoryId)
+            val removed = service.run(repositoryId, GitCommitRequest(view.record.worktreeId, guards,
+                view.ids { it.staged != GitIndexChange.NONE }, "Remove excluded fixture"), "excluded_deleted_01")
+            assertEquals(GitOperationState.COMPLETED, removed.state, removed.message)
+            assertTrue(!raw("ls-tree", "-r", "--name-only", "HEAD").lineSequence().contains(excludedName))
+        }
     }
 
     @Test fun `captured commit indices refuse gitlinks even when the observation predates their staging`(): Unit = Fixture().use { f ->
@@ -797,16 +799,19 @@ class GitWorkspaceMutationsTest {
     }
 
     @Test fun `routine work-tree operations retire old terminal records instead of exhausting the quota`(): Unit = Fixture().use { f ->
-        val service = f.open()
+        var service = f.open()
         val repositoryId = service.initialized()
         val operations = f.store.resolve(jobId).resolve("git").resolve("operations")
         val first = mutableListOf<String>()
+        val issued = linkedMapOf<String, Pair<GitStageRequest, String>>()
         repeat(ManagedGitRepositories.MAX_OPERATIONS / 2 + 2) { cycle ->
             for (stage in listOf(true, false)) {
                 val (view, guards) = service.guards(repositoryId)
-                val record = service.run(repositoryId, GitStageRequest(view.record.worktreeId, guards, view.ids { it.path.exact == "src/main.c" }, stage),
-                    "cycle_${if (stage) "s" else "u"}_${"%04d".format(cycle)}_000000")
+                val intent = GitStageRequest(view.record.worktreeId, guards, view.ids { it.path.exact == "src/main.c" }, stage)
+                val key = "cycle_${if (stage) "s" else "u"}_${"%04d".format(cycle)}_000000"
+                val record = service.run(repositoryId, intent, key)
                 assertEquals(GitOperationState.COMPLETED, record.state, record.message)
+                issued[record.operationId] = intent to key
                 if (cycle == 0) first += record.operationId
             }
         }
@@ -851,6 +856,33 @@ class GitWorkspaceMutationsTest {
             release.countDown()
         }
         assertTrue(service.awaitIdle(60_000))
+        // Crash at both sides of replacement publication. Until acknowledgement, recovery
+        // restores the exact old bounded record set and preserves the retired replay key.
+        for (point in listOf(GitOperationCrashPoint.AFTER_WORKSPACE_RETIREMENT, GitOperationCrashPoint.AFTER_WORKSPACE_ADMISSION_REPLACEMENT)) {
+            f.hook = { if (it == point) throw SimulatedGitCrash() }
+            assertFailsWith<SimulatedGitCrash> {
+                service.requestWorkspace(jobId, repositoryId, request, "quota_crash_recovery_01")
+            }
+            val journal = operations.resolve(".admission-journal.json")
+            assertTrue(Files.isRegularFile(journal))
+            val intermediate = recordBytes()
+            val missing = before.keys - intermediate.keys
+            assertEquals(1, missing.size, "the oldest replayable record has been retired")
+            val newRecords = intermediate.keys.filter { it.endsWith(".json") && !it.startsWith(".") && it !in before }
+            assertEquals(if (point == GitOperationCrashPoint.AFTER_WORKSPACE_RETIREMENT) 0 else 1, newRecords.size)
+            assertTrue(intermediate.keys.count { it.startsWith("operation_") } <= ManagedGitRepositories.MAX_OPERATIONS)
+            service.close()
+            f.hook = {}
+            service = f.open()
+            service.recover(listOf(jobId))
+            assertTrue(Files.notExists(journal))
+            assertEquals(before, recordBytes(), "restart restores the exact retired record and no replacement")
+            val retiredId = missing.single().removeSuffix(".json")
+            val (oldRequest, oldKey) = issued.getValue(retiredId)
+            val replay = service.requestWorkspace(jobId, repositoryId, oldRequest, oldKey)
+            assertTrue(replay.replayed)
+            assertEquals(retiredId, replay.operation.operationId)
+        }
         // The newest key still replays its original record.
         val latest = service.run(repositoryId, request, "cycle_latest_key_0000")
         assertEquals(GitOperationState.COMPLETED, latest.state, latest.message)

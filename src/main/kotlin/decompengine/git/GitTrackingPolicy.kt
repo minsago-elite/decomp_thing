@@ -65,7 +65,8 @@ object GitTrackingPolicy {
      * `info/exclude` only makes excluded files appear ignored, and a `.gitignore` in source content
      * outranks it (`!secret.key` would re-include a credential). The decision is therefore made in a
      * server-owned scratch repository whose only ignore source is this policy, with `--no-index`, so
-     * nothing a repository contains can override it. Staging enforces this result.
+     * nothing a repository contains can override it. The runner explicitly forces case-insensitive
+     * check-ignore matching; status, staging, commit and mapping all use this same decision.
      */
     fun excluded(runner: GitCommandRunner, paths: Collection<String>, readOnly: Boolean = false): Set<String> {
         if (paths.isEmpty()) return emptySet()
