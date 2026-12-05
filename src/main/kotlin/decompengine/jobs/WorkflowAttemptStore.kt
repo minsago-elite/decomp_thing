@@ -74,7 +74,9 @@ data class WorkflowLaunchSelection(val capabilityId: String, val mode: String) {
 data class WorkflowExecutionLimits(val wallClockMs: ULong, val idleMs: ULong, val maxOutputBytes: ULong, val maxToolCalls: ULong) {
     init { require(wallClockMs > 0uL && idleMs > 0uL && idleMs <= wallClockMs && maxOutputBytes > 0uL) { "invalid workflow execution limits" } }
 }
-data class WorkflowLocalMeasurement(val sampledAt: Instant, val fields: List<String>) {
+class WorkflowLocalMeasurement(val sampledAt: Instant, fields: List<String>) {
+    val fields: List<String> = immutable(fields)
+
     // Java Instant also represents expanded years. Only four-digit UTC years fit the web contract.
     internal val hasWireTimestamp: Boolean
         get() = sampledAt >= FIRST_WIRE_INSTANT && sampledAt < END_OF_WIRE_INSTANTS
@@ -85,9 +87,16 @@ data class WorkflowLocalMeasurement(val sampledAt: Instant, val fields: List<Str
     }
 
     init {
-        require(fields.size in 1..2 && fields.distinct() == fields)
-        require(fields.all { it == "wallClockMs" || it == "toolCalls" })
+        require(this.fields.size in 1..2 && this.fields.distinct() == this.fields)
+        require(this.fields.all { it == "wallClockMs" || it == "toolCalls" })
     }
+
+    override fun equals(other: Any?): Boolean =
+        other is WorkflowLocalMeasurement && sampledAt == other.sampledAt && fields == other.fields
+
+    override fun hashCode(): Int = 31 * sampledAt.hashCode() + fields.hashCode()
+
+    override fun toString(): String = "WorkflowLocalMeasurement(sampledAt=$sampledAt, fields=$fields)"
 }
 
 internal fun localMeasurementJson(value: WorkflowLocalMeasurement): JsonObject = buildJsonObject {

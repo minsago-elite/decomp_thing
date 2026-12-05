@@ -16,6 +16,18 @@ import kotlin.test.*
 
 @ExtendWith(RecoveryMatrixEvidence::class)
 class WorkflowUsageProvenanceTest {
+    @Test fun `local measurement defensively copies fields before validation`() {
+        val sampleTime = Instant.parse("2026-01-02T03:04:05Z")
+        val fields = mutableListOf("wallClockMs", "toolCalls")
+        val measurement = WorkflowLocalMeasurement(sampleTime, fields)
+        fields.clear()
+        assertEquals(listOf("wallClockMs", "toolCalls"), measurement.fields)
+        assertFailsWith<UnsupportedOperationException> { (measurement.fields as MutableList<String>).clear() }
+        assertEquals(JsonArray(listOf(JsonPrimitive("wallClockMs"), JsonPrimitive("toolCalls"))),
+            localMeasurementJson(measurement)["fields"])
+        assertEquals(WorkflowLocalMeasurement(sampleTime, listOf("wallClockMs", "toolCalls")), measurement)
+    }
+
     @Test fun `meter provenance and nullable counters survive store reload and public projection`() {
         val root = recoveryMatrixTempDirectory("usage-provenance-")
         try {

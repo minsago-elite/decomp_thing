@@ -435,6 +435,22 @@ class WebProductionWorkflowsTest {
     }
 
     @Test
+    fun `evidence-only reconstruction exhausts its zero tool call limit on an observed call`() = withRoot { root ->
+        val engines = FakeEngines().apply {
+            reconstructBody = { _, mode, progress ->
+                assertEquals(WebReconstructionMode.EVIDENCE_ONLY, mode)
+                progress.beginTask("module", request(root))
+                    .event(AgentToolEvent(0, "call-1", "inert tool", AgentToolStatus.SUCCEEDED))
+            }
+        }
+        val evidence = ReconstructWorkflowAdapter(engines, FAST, WebReconstructionMode.EVIDENCE_ONLY, EVIDENCE_ONLY_CAPABILITY, emptyList())
+        val outcome = evidence.execute(context(root, root.resolve("tools"), WebWorkflowDefaults.RECONSTRUCT_EVIDENCE))
+        assertLimitExhausted(outcome)
+        assertEquals(1uL, (outcome as DurableWebWorkflowOutcome.Failed).usage?.toolCalls)
+        assertEquals(listOf("wallClockMs", "toolCalls"), outcome.usage?.localMeasurement?.fields)
+    }
+
+    @Test
     fun `production agent reconstruction is unavailable until module compiler containment is qualified`() = withRoot { root ->
         val engines = FakeEngines()
         val adapter = ReconstructWorkflowAdapter(engines, FAST, WebReconstructionMode.AGENT, "agent-acp", emptyList())
