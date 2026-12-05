@@ -97,6 +97,16 @@ class FullTreeBaselineRegressionCliTest {
                 val data = result.comparisons.single { it.subsystem == "data" }
                 assertEquals(BaselineGateStatus.FAILED, data.status)
                 assertTrue(expected in data.detail, "$expected: $data")
+                if (candidate == swapped) {
+                    val allowance = JsonObject(mapOf(
+                        id to JsonObject(mapOf("reason" to JsonPrimitive("fixture replacement"),
+                            "reviewReference" to JsonPrimitive("#831 test"))),
+                    ))
+                    val explained = JsonObject(changed + ("data" to JsonObject(
+                        changed.controlObject("data") + ("allowances" to allowance),
+                    )))
+                    assertTrue(FullTreeBaselineRegressionCli.compare(explained, fixture, scratch).passed)
+                }
             }
         }
 
