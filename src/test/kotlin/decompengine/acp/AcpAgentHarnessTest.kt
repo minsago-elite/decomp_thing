@@ -1,5 +1,7 @@
 package decompengine.acp
 
+import decompengine.testing.ChildJvm
+import org.junit.jupiter.api.extension.ExtendWith
 import com.agentclientprotocol.model.LATEST_PROTOCOL_VERSION
 import decompengine.agent.AgentAccessPolicy
 import decompengine.agent.AgentCancellation
@@ -70,6 +72,7 @@ import kotlinx.coroutines.flow.collect
 import org.junit.jupiter.api.Timeout
 
 @Timeout(value = 60, unit = TimeUnit.SECONDS)
+@ExtendWith(AcpHostMountChurnRestartReport::class)
 class AcpAgentHarnessTest {
     private fun assertFixtureManifestAcquisitionBounds() {
         val events = List(3) { java.io.IOException("host mounts changed during runtime manifest") }
@@ -219,9 +222,13 @@ class AcpAgentHarnessTest {
             val diagnostic = constructor.newInstance(
                 phase.enumConstants.single { (it as Enum<*>).name == "CHECKPOINT" },
                 outcome.enumConstants.single { (it as Enum<*>).name == "EVENT" }, 1, 10, null, admission) as Throwable
+            val timing = "mount-timing-v1 clock=System.nanoTime origin=unspecified createdNs=-5 " +
+                "admittedNs=NA lastCleanNs=NA firstObservedNs=-1 cleanPolls=0"
+            diagnostic.javaClass.getDeclaredField("timingContext").apply { isAccessible = true }.set(diagnostic, timing)
             val bounded = sessionPreferencePhaseFailureContext("known-case", AgentExecutionException(
                 decompengine.agent.AgentFailure(AgentFailureKind.CONFIGURATION, "PRIVATE"), diagnostic), null)
             assertTrue(requireNotNull(contextMountWitness().message) in bounded, bounded)
+            assertTrue(timing in bounded, bounded)
             if (admission == constructing || admission == admitted) assertTrue(requireNotNull(admission) in bounded, bounded)
             else assertFalse("mount-admission-v1" in bounded, bounded)
             assertFalse("PRIVATE" in bounded || "/" in bounded, bounded)
@@ -1346,7 +1353,7 @@ class AcpAgentHarnessTest {
                 }
             }
         }
-        assertEquals(105, acpTestMethods.size, acpTestMethods.joinToString { it.name })
+        assertEquals(108, acpTestMethods.size, acpTestMethods.joinToString { it.name })
         assertTrue(
             acpTestMethods.all { it.returnType == Void.TYPE },
             acpTestMethods.filter { it.returnType != Void.TYPE }.joinToString {
@@ -1855,7 +1862,8 @@ class AcpAgentHarnessTest {
             (observed.javaClass.getDeclaredField("admissionContext").apply { isAccessible = true }.get(observed) as? String)
                 ?.takeIf { it.length <= 256 && preparationMountAdmissionPattern.matches(it) }
         } catch (_: Throwable) { null }
-        return witness + (admission?.let { ";$it" } ?: "")
+        return witness + (admission?.let { ";$it" } ?: "") +
+            (validatedAcpMountTiming((observed as? AcpMountEventWitness)?.timingRecord)?.let { ";$it" } ?: "")
     }
 
     @Test
@@ -1871,7 +1879,11 @@ class AcpAgentHarnessTest {
             val owned = constructor.newInstance(
                 phase.enumConstants.single { (it as Enum<*>).name == "CHECKPOINT" },
                 outcome.enumConstants.single { (it as Enum<*>).name == "EVENT" }, 1, 10, null, admission) as Throwable
+            val timing = "mount-timing-v1 clock=System.nanoTime origin=unspecified createdNs=-5 " +
+                "admittedNs=NA lastCleanNs=NA firstObservedNs=-1 cleanPolls=0"
+            owned.javaClass.getDeclaredField("timingContext").apply { isAccessible = true }.set(owned, timing)
             val rendered = boundedPreparationCauseForTest(java.io.IOException("PRIVATE /PRIVATE/path", owned))
+            assertTrue(timing in rendered, rendered)
             assertTrue(expectedWitness in rendered, rendered)
             assertEquals(admission == validAdmission, "mount-admission-v1" in rendered, rendered)
             if (admission == validAdmission) assertTrue(validAdmission in rendered, rendered)
@@ -2867,7 +2879,16 @@ class AcpAgentHarnessTest {
                 throw wrapped.cause ?: wrapped
             }
 
-            assertEquals(AgentFailureKind.RESOURCE_EXHAUSTED, failure.failure.kind)
+            assertEquals(
+                AgentFailureKind.RESOURCE_EXHAUSTED,
+                failure.failure.kind,
+                if (failure.failure.kind == AgentFailureKind.RESOURCE_EXHAUSTED) null else try {
+                    (safeCleanupFailureContext("protocol frame flood", failure) +
+                        " cause=${boundedPreparationCauseForTest(failure)}").take(4096)
+                } catch (_: Throwable) {
+                    "protocol-frame-flood recordedContext=UNAVAILABLE"
+                },
+            )
             assertTrue(failure.message.orEmpty().contains("8-frame protocol limit"), failure.message)
             assertEquals("original artifact\n", fixture.source.readText())
             assertCleanTermination(
@@ -3356,6 +3377,9 @@ class AcpAgentHarnessTest {
                             ?.takeIf { value -> value.length <= 256 && preparationMountAdmissionPattern.matches(value) }
                     } catch (_: Throwable) { null }
                     if (admissionRecord != null) append(";admission=").append(admissionRecord)
+                    validatedAcpMountTiming((observed as? AcpMountEventWitness)?.timingRecord)?.let { timing ->
+                        append(";timing=").append(timing)
+                    }
                 }
             }
             observed.cause?.let { if (pending.size < 16) pending.add(it) }
@@ -3657,10 +3681,9 @@ class AcpAgentHarnessTest {
     }
 
     private fun javap(type: Class<*>): String {
-        val executable = Path.of(System.getProperty("java.home"), "bin", "javap")
         val classPath = Path.of(requireNotNull(type.protectionDomain.codeSource).location.toURI()).toString()
         val process = ProcessBuilder(
-            executable.toString(),
+            *ChildJvm.toolCommand("javap").toTypedArray(),
             "-p",
             "-classpath",
             classPath,

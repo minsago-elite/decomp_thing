@@ -49,6 +49,23 @@ async function read(value: unknown, observedBody?: string) {
   return { fetcher, mounted, artifact: report.data.sourceArtifact };
 }
 
+it('shows a summary-free partial version-two report without offering retained cases it cannot contain', async () => {
+  // A version-two report that omits its `state` is classified partial with producer schema version 2.
+  const body = JSON.stringify({ schema: 'decomp-exploration', schemaVersion: 2, candidateCount: 1 });
+  const report = structuredClone(frozen);
+  report.data.binding.revisionId = null; report.data.state = 'partial'; report.data.summary = null; report.data.producerSchemaVersion = 2;
+  report.data.sourceArtifact = descriptor(body);
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response(JSON.stringify(report), { headers: { 'Content-Type': 'application/json', 'X-Request-ID': report.requestId } }));
+  vi.stubGlobal('fetch', fetcher);
+  render(<ExplorationEvidence jobId={report.data.binding.jobId} runId={report.data.binding.runId!} basePath="/" />);
+  fireEvent.click(screen.getByRole('button', { name: 'Read exploration evidence' }));
+  expect(await screen.findByText('No numeric summary is available from these report bytes. Missing or malformed values are not zero-valued results.')).toBeTruthy();
+  expect(screen.getByRole('link', { name: 'Download observed exploration JSON' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Read retained case details' })).toBeNull();
+  expect(fetcher).toHaveBeenCalledOnce();
+});
+
 it('preserves repeated IDs at their exact sample positions with independent observations and missing outcomes', () => {
   const value = parse(fixture());
   expect(value.cases.map(v => [v.sample, v.index, v.id, v.outcome])).toEqual([
@@ -67,11 +84,21 @@ it('keeps the entire expanded sample unobserved after a baseline failure', () =>
 
 it.each([
   ['timeout', 'behavior-deadline-exceeded'], ['tooling-unavailable', 'sandbox-unavailable'],
+  ['execution-failure', 'sandbox-wrapper-start-failed'],
   ['execution-failure', 'output-limit-exceeded'], ['execution-failure', 'completion-unverified'],
   ['interrupted', 'producer-interrupted'], ['execution-failure', 'execution-io-failed'], ['unclassified', 'unclassified-exception'],
 ])('recognizes only the exact typed reason pair %s / %s', (kind, code) => {
   const value = fixture(); value.failure.kind = kind; value.failure.code = code;
   expect(parse(value).failure.code).toBe(code); expect(parse(value).cases[0]?.observation?.exitCode).toBe(124);
+});
+
+it('renders sandbox launcher start failure separately from generic execution I/O failure', async () => {
+  const value = fixture(); value.failure.kind = 'execution-failure'; value.failure.code = 'sandbox-wrapper-start-failed';
+  await read(value);
+  await screen.findByRole('table', { name: 'Retained candidate records' });
+  fireEvent.click(screen.getByRole('button', { name: 'Inspect case expanded position 1: "repeat"' }));
+  expect(screen.getAllByText('Producer-reported that the sandbox invocation wrapper process could not start.').length).toBeGreaterThan(0);
+  expect(screen.queryByText(/execution I\/O failure/)).toBeNull();
 });
 
 it('rejects forged progress, mismatched positions, signatures, reason pairs and unsupported candidate fields', () => {
