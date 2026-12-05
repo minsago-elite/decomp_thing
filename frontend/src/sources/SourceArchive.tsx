@@ -22,6 +22,13 @@ type Withdrawal = keyof typeof withdrawals;
 const withdrawal = (failure: unknown): Withdrawal | null => failure instanceof ApiClientError && failure.code === 'http_error'
   && failure.serverCode !== undefined && Object.hasOwn(withdrawals, failure.serverCode)
   && withdrawals[failure.serverCode as Withdrawal] === failure.status ? failure.serverCode as Withdrawal : null;
+// Only a refusal from the verifier settles this intent. A transport or authorization refusal can precede key lookup.
+function definiteRefusal(failure: unknown) {
+  if (!(failure instanceof ApiClientError) || failure.code !== 'http_error') return false;
+  return withdrawal(failure) !== null
+    || (failure.status === 409 && failure.serverCode === 'IDEMPOTENCY_CONFLICT')
+    || (failure.status === 429 && failure.serverCode === 'ARCHIVE_VERIFICATION_BUSY');
+}
 type Progress = { state: 'submitting' } | { state: 'running' | 'done'; value: Operation }
   | { state: 'paused'; readKey: string } | { state: 'failed'; failure: unknown };
 
@@ -88,6 +95,8 @@ export function SourceArchive({ selected, basePath, session, onDeleted }: {
   useEffect(() => () => { stop.current?.(); stop.current = null; }, []);
   // A verification belongs to the selected revision and session; changing either abandons it and its feedback.
   const binding = [selected.jobId, selected.runId, selected.revisionId].join('/');
+  /** The verification request sent without a confirmed answer, for one revision binding and displayed digest. */
+  const unconfirmed = useRef<{ binding: string; archiveSha256: string; key: string } | null>(null);
   const owner = useRef({ binding, session, onDeleted });
   useEffect(() => {
     if (owner.current.binding === binding && owner.current.session === session && owner.current.onDeleted === onDeleted) return;
@@ -143,10 +152,17 @@ export function SourceArchive({ selected, basePath, session, onDeleted }: {
     setProgress({ state: 'submitting' });
     const controller = new AbortController();
     stop.current = () => { controller.abort(); };
+    // An explicit retry of a request whose answer was lost repeats its key, so the server replays the verification it
+    // may already have admitted instead of starting a second one (#525). Only a returned operation or a definite
+    // refusal ends that intent.
+    const command = unconfirmed.current?.binding === binding && unconfirmed.current.archiveSha256 === archiveSha256
+      ? unconfirmed.current : { binding, archiveSha256, key: crypto.randomUUID() };
+    unconfirmed.current = command;
     void (async () => {
       try {
         let value = bindArchiveOperation((await client.post('operation', archiveVerificationsRoute(selected), 'archiveVerificationRequest',
-          { archiveSha256 }, { csrfToken, idempotencyKey: crypto.randomUUID(), signal: controller.signal })).data, selected.jobId);
+          { archiveSha256 }, { csrfToken, idempotencyKey: command.key, signal: controller.signal })).data, selected.jobId);
+        if (unconfirmed.current === command) unconfirmed.current = null;
         if (controller.signal.aborted) return;
         // Every later poll is bound to the operation and job the POST created; a response naming another fails safely.
         const operationId = value.operationId;
@@ -174,6 +190,7 @@ export function SourceArchive({ selected, basePath, session, onDeleted }: {
           return count + 1;
         });
       } catch (failure) {
+        if (definiteRefusal(failure) && unconfirmed.current === command) unconfirmed.current = null;
         if (controller.signal.aborted) return;
         busy.current = false;
         awaiting.current = null;

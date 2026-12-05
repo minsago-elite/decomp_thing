@@ -48,15 +48,20 @@ function limitProblem(key: LimitKey, value: string, ceiling: string, values: Rec
   return null;
 }
 
-function failureMessage(failure: unknown): { text: string; refresh: boolean; renew: boolean } {
+/**
+ * `renew` drops the saved command; `refused` marks a definite refusal that recorded no attempt, so the saved command
+ * may be resent only while the job version it is bound to is still the one the page shows (#525).
+ */
+function failureMessage(failure: unknown): { text: string; refresh: boolean; renew: boolean; refused: boolean } {
   const status = failure instanceof ApiClientError ? failure.status : undefined;
   const code = failure instanceof ApiClientError ? failure.serverCode : undefined;
-  const result = (text: string, refresh = false, renew = false) => ({ text: withApiFailureReference(text, failure), refresh, renew });
+  const result = (text: string, refresh = false, renew = false, refused = false) => ({ text: withApiFailureReference(text, failure), refresh, renew, refused });
   if (status === 401 || status === 403) return result(copy.sessionLost);
   if (status === 412) return result(copy.versionConflict, true, true);
   if (status === 409 && code === 'IDEMPOTENCY_CONFLICT') return result(copy.keyConflict, false, true);
   if (status === 409) return result(copy.activeConflict, true, true);
-  if (status === 429) return result(copy.atCapacity);
+  // Workflow admission checks for a recorded key before checking quota. A transport-level 429 skips that lookup.
+  if (status === 429 && code === 'QUOTA_EXCEEDED') return result(copy.atCapacity, false, false, true);
   // A definite refusal for a job this server no longer starts: nothing was recorded, so a later start is a new request.
   if (status === 404 || status === 405 || status === 410) return result(copy.jobUnavailable, true, true);
   if (status === 422 && (code === 'INPUT_REVISION_UNAVAILABLE' || code === 'INPUT_REVISION_REQUIRED')) return result(copy.revisionUnavailable, true, true);
@@ -161,7 +166,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState<{ text: string; refresh: boolean; alert: boolean } | null>(null);
   /** The command as first sent: an unchanged resend repeats its key, body and `If-Match` even after a newer observation. */
-  const [intent, setIntent] = useState<{ settings: string; key: string; body: WorkflowStart; version: string } | null>(null);
+  const [intent, setIntent] = useState<{ settings: string; key: string; body: WorkflowStart; version: string; refused?: true } | null>(null);
   const [startedPath, setStartedPath] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
   const jobBusy = job.status === 'queued' || job.status === 'running';
@@ -189,16 +194,22 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
     restoreSettledFocus(settled.from, fallback);
     if (!document.activeElement || document.activeElement === document.body) fallback?.focus();
   });
-  // A newer observation of the same job resets the form, except while a request is outstanding: that command, its key
-  // and the navigation to the attempt it records stay alive, and the next start is bound to the newer version.
+  // Keep the original form and command while a start is pending or its outcome is still unknown after a refresh.
   const formVersion = useRef(job.version);
   useLayoutEffect(() => {
     if (formVersion.current === job.version) return;
     formVersion.current = job.version;
     if (active.current) return;
+    if (intent && !intent.refused && !startedPath) {
+      const from = departingFocus();
+      if (jobBusy && from?.matches('button[type="submit"]:disabled') && section.current?.contains(from)) {
+        heading.current?.focus();
+      }
+      return;
+    }
     settle('heading');
     setSelectedId(null); setLimits(null); setInputRevisionId(''); setNotice(null); setIntent(null); setStartedPath(null);
-  }, [job.version]);
+  }, [job.version, jobBusy, intent, startedPath, departingFocus]);
 
   function choose(option: LaunchOption) {
     if (pending) return;
@@ -223,7 +234,12 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
     if (!body || !settings || pending || active.current || jobBusy) return;
     const csrfToken = session.csrf();
     if (!csrfToken) { setNotice({ text: copy.sessionLost, refresh: false, alert: true }); return; }
-    const command = intent?.settings === settings ? intent
+    // An uncertain answer may have been recorded, so its exact command is resent. A confirmed capacity refusal recorded
+    // nothing: once a newer job version has been observed, its old If-Match would only earn an avoidable 412 (#525).
+    const reusable = intent?.settings === settings && (!intent.refused || intent.version === job.version);
+    // Sending again makes the outcome unknown until this request is answered: the refusal mark is dropped and only
+    // another definite capacity refusal of this request restores it.
+    const command = reusable ? { settings: intent.settings, key: intent.key, body: intent.body, version: intent.version }
       : { settings, key: crypto.randomUUID().replaceAll('-', ''), body, version: job.version };
     setIntent(command);
     const { key, body: sent, version } = command;
@@ -246,6 +262,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
       if (onDeleted && isDeletedJob(failure)) { setIntent(null); onDeleted(failure); return; }
       const result = failureMessage(failure);
       if (result.renew) setIntent(null);
+      else if (result.refused) setIntent({ ...command, refused: true });
       settle('notice');
       setNotice({ text: result.text, refresh: result.refresh, alert: true });
     } finally {

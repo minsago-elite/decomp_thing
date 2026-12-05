@@ -1109,7 +1109,8 @@ it('applies an unopposed organization reread and still reports a current failure
     fail = true;
     fireEvent.input(field, { target: { value: 'Other' } });
     fireEvent.submit(field.closest('form')!);
-    expect((await screen.findByText(/could not be confirmed/)).textContent).toContain(jobOrganizationCopy.failed);
+    // The PATCH was answered, so the change is saved; only its readback failed (#525).
+    expect((await screen.findByText(/could not be read again/)).textContent).toContain(jobOrganizationCopy.savedUnread);
     expect(screen.getByRole('heading', { name: 'Router firmware' })).toBeTruthy();
   } finally { auth.dispose(); }
 });
@@ -1760,7 +1761,7 @@ it('R11: a Retry overtaken by a failed Refresh still ends the overview when its 
   expect(document.activeElement).toBe(notice);
 });
 
-it('R11: an organization save whose reread a failed Refresh overtook is still reported as saved', async () => {
+it('R11: an acknowledged save asks for refresh when its readback was never applied', async () => {
   const before = acceptedJob({ latestRunId: 'run_b', version: v('A') });
   const saved = acceptedJob({ label: 'Router firmware', latestRunId: 'run_b', version: v('labelled') });
   let held: (() => void) | undefined;
@@ -1786,7 +1787,9 @@ it('R11: an organization save whose reread a failed Refresh overtook is still re
   await settleReads();
   await act(() => { held!(); });
   await settleReads();
-  expect(screen.getByText(jobOrganizationCopy.saved)).toBeTruthy();
+  expect(screen.getByText(jobOrganizationCopy.savedUnread)).toBeTruthy();
+  expect(screen.queryByRole('heading', { name: 'Router firmware' })).toBeNull();
+  expect(transport.put).toHaveBeenCalledOnce();
   expect(screen.getByText(jobCopy.previousJobMetadataMayBeOutdated)).toBeTruthy();
   expect(reads().filter(kind => kind === 'runs')).toHaveLength(1);
 });
