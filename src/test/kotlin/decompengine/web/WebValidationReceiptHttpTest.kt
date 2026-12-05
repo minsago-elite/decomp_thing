@@ -278,9 +278,11 @@ class WebValidationReceiptHttpTest {
                     else server.artifactDownloads.admit("fixture-$slots") { withOccupiedSlots(slots - 1, check) }
                 }
                 withOccupiedSlots(4) {
-                    val refused = get(primary)
-                    assertEquals(429, refused.statusCode())
-                    assertContains(refused.text(), "DOWNLOAD_LIMIT")
+                    for (path in listOf(primary, alias, old)) {
+                        val refused = get(path)
+                        assertEquals(429, refused.statusCode(), path.toString())
+                        assertContains(refused.text(), "DOWNLOAD_LIMIT")
+                    }
                 }
                 for (path in staged + listOf(orphan, foreign, rootCopy)) {
                     val response = get(path)

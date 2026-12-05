@@ -1316,17 +1316,25 @@ class UploadServer(
             return
         }
         val progress = isProgressJournalArtifact(relativePath)
-        val artifact = jobs.readArtifact(jobId, relativePath, WebReportProjection.limit(progress))
         // Server-produced reports pass through the shared report projection; committed source-tree files are job content.
         // The build contract is a committed artifact identity; other generated diagnostics
         // under reports must pass the report projection rather than the source exemption.
         val committedSource = sourcePath.isNotEmpty() && (!sourcePath.startsWith("reports/") || sourcePath == "reports/build_contract.json")
-        val public = when {
-            !committedSource && name.toString().endsWith(".validation.json") ->
+        if (!committedSource && name.toString().endsWith(".validation.json")) {
+            artifactDownloads.admit(sessionId) {
+                val cancel = webExchangeCancellation(exchange)
+                val artifact = jobs.readArtifact(jobId, relativePath, WebReportProjection.limit(progress), cancellationCheck = cancel)
                 // Older producers also used this suffix. Return just the file identity for unknown formats.
-                WebValidationReceiptProjection.project(artifact.bytes) ?: buildJsonObject {
+                val summary = WebValidationReceiptProjection.project(artifact.bytes) ?: buildJsonObject {
                     put("storedSha256", artifact.sha256); put("sizeBytes", artifact.bytes.size.toString())
                 }.toString().toByteArray()
+                cancel()
+                exchange.sendUntrustedAttachment(200, summary, contentType(name), name.toString())
+            }
+            return
+        }
+        val artifact = jobs.readArtifact(jobId, relativePath, WebReportProjection.limit(progress))
+        val public = when {
             committedSource -> progressArtifactProjection(relativePath, artifact.bytes)
             progress || name.toString().endsWith(".json", ignoreCase = true) -> WebReportProjection.project(progress, artifact.bytes, redaction)
             else -> WebReportProjection.legacyText(artifact.bytes, redaction)
