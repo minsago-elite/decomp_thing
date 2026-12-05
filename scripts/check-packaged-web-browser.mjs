@@ -1516,7 +1516,11 @@ try {
   report.viteError = safeDiagnostic(viteError);
   console.error(safeDiagnostic(error.stack));
   process.exitCode = 1;
-  if (lastTarget && cdp && lastTarget.initializationComplete) {
+  if (values.mode === 'trusted-proxy') {
+    // This mode's redaction list includes private upstream credentials, which
+    // must never be included in JavaScript sent to the browser.
+    report.failureScreenshotSkipped = 'Trusted-proxy upstream credentials are driver-only';
+  } else if (lastTarget && cdp && lastTarget.initializationComplete) {
     // Fail closed if the handoff has not been scrubbed. Hide editable fields
     // before a diagnostic capture, and never capture visible credential text.
     // failure.png is ledgered as failure-diagnostic and never replaces report.error.

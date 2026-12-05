@@ -176,7 +176,6 @@ listening socket to nginx at startup, as the fixture does for its test port.
 ```nginx
 server {
     listen 443 ssl;
-    http2 on;
     server_name decomp.example;
     ssl_certificate     /etc/ssl/decomp.example/fullchain.pem;
     ssl_certificate_key /etc/ssl/decomp.example/privkey.pem;

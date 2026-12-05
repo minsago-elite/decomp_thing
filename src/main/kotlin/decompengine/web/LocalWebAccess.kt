@@ -478,7 +478,7 @@ class LocalWebAccess(
         if (failure.status == 429) exchange.responseHeaders.set("Retry-After", "30")
     }
 
-    /** Apply the same transport checks before a proxy request reaches route selection or audit attribution. */
+    /** Apply the transport checks as part of the route's access policy. */
     internal fun validateTransport(exchange: HttpExchange): String? {
         if (exchange.requestHeaders.size > 64) deny(400, "INVALID_HEADER", "The request contains too many headers.")
         val proxy = configuration.reverseProxy
@@ -511,12 +511,9 @@ class LocalWebAccess(
         }
     }
 
-    /**
-     * Admit only configured proxy peers presenting the private upstream credential, then require
-     * forwarding headers to agree with the configured public origin and base path. Exact Host/Origin pairing and the Secure session cookie
-     * still apply afterwards; a header value can refuse a request but never widens authority.
-     */
-    private fun validateProxyHop(exchange: HttpExchange, proxy: WebReverseProxyProfile) {
+    /** Authenticate the upstream peer before it can reach route selection or audit attribution. */
+    internal fun validateProxyPeer(exchange: HttpExchange) {
+        val proxy = configuration.reverseProxy ?: return
         val peer = exchange.remoteAddress?.address
         if (peer == null || peer !in proxy.trustedPeers) {
             deny(403, "PROXY_PEER_DENIED", "This workbench accepts requests only through its configured reverse proxy.")
@@ -527,6 +524,15 @@ class LocalWebAccess(
         if (secrets == null || secrets.size != 1 || !proxy.authenticates(secrets.single())) {
             deny(403, "PROXY_PEER_DENIED", "This workbench accepts requests only through its configured reverse proxy.")
         }
+    }
+
+    /**
+     * Require forwarding headers to agree with the configured public origin and base path.
+     * Exact Host/Origin pairing and the Secure session cookie still apply afterwards;
+     * a header value can refuse a request but never widens authority.
+     */
+    private fun validateProxyHop(exchange: HttpExchange, proxy: WebReverseProxyProfile) {
+        validateProxyPeer(exchange)
         val names = exchange.requestHeaders.keys.map(String::lowercase)
         if (names.any { it in PROXY_IDENTITY_HEADERS || it.startsWith("x-auth-request-") } ||
             names.any { (it.startsWith("x-forwarded-") || it == "forwarded" || it == "x-real-ip") && it !in WebReverseProxyProfile.FORWARDING_HEADERS }) {

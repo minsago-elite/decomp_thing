@@ -133,7 +133,17 @@ internal class WebApiController(
             val scope = try { WebSupportExportScope.parse(exchange.requestURI.rawQuery) } catch (_: WebAccessDenied) { null }
             if (scope is WebSupportExportScope.Job) target = target.copy(jobId = scope.jobId)
         }
-        return auditRecorder.around(exchange, audited?.first, target) { dispatch(exchange) }
+        return auditRecorder.around(exchange, audited?.first, target) {
+            // The upstream peer has already been authenticated. Record browser and
+            // forwarding refusals within the same audit scope as other route denials.
+            try {
+                if (access.configuration.reverseProxy != null) access.validateTransport(exchange)
+            } catch (failure: WebAccessDenied) {
+                access.sendDenied(exchange, failure)
+                return@around true
+            }
+            dispatch(exchange)
+        }
     }
 
     private fun dispatch(exchange: HttpExchange): Boolean {

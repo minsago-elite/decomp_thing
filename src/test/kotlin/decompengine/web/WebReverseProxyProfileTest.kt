@@ -229,6 +229,42 @@ class WebReverseProxyProfileTest {
     }
 
     @Test
+    fun `an authenticated upstream session exchange with a refused browser origin is audited once`() {
+        val server = server()
+        val denied = try {
+            exchangeToken(server, origin = "https://other.example").also {
+                assertEquals(403, it.status)
+                assertEquals("ORIGIN_DENIED", it.code)
+            }
+        } finally { server.stop() }
+        val entry = server.audit.read().entries.single()
+        assertEquals(WebAuditAction.SESSION_START, entry.action)
+        assertEquals(WebAuditOutcome.REJECTED, entry.outcome)
+        assertEquals(403, entry.status)
+        assertEquals("ORIGIN_DENIED", entry.reasonCode)
+        assertEquals(denied.header("X-Request-ID"), entry.requestId)
+    }
+
+    @Test
+    fun `an authenticated upstream upload with a refused browser origin is audited once`() {
+        val server = server()
+        val denied = try {
+            raw(server.serverPort, TRUSTED_PEER, "POST", "${BASE}api/v1/jobs",
+                forwarding + listOf("Origin" to "https://other.example", "Content-Type" to "multipart/form-data; boundary=test",
+                    "Accept" to "application/json"), "").also {
+                assertEquals(403, it.status)
+                assertEquals("ORIGIN_DENIED", it.code)
+            }
+        } finally { server.stop() }
+        val entry = server.audit.read().entries.single()
+        assertEquals(WebAuditAction.JOB_UPLOAD, entry.action)
+        assertEquals(WebAuditOutcome.REJECTED, entry.outcome)
+        assertEquals(403, entry.status)
+        assertEquals("ORIGIN_DENIED", entry.reasonCode)
+        assertEquals(denied.header("X-Request-ID"), entry.requestId)
+    }
+
+    @Test
     fun `only the trusted proxy peer is admitted and it receives a Secure SameSite base-path session cookie`() {
         val server = server()
         try {
