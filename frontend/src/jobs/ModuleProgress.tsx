@@ -3,6 +3,7 @@ import { isDeletedJob } from '../shared/retainMetadata';
 import type { ModuleProgress as Progress, ModuleStage } from '../api/generated';
 import { withApiFailureReference } from '../api/errors';
 import { moduleProgressCopy as copy } from '../copy/attempt';
+import { pluralForm } from '../copy/format';
 import { usePrivateTransport } from '../session/PrivateTransport';
 import { message, textMessage } from '../shared/messages';
 
@@ -19,14 +20,14 @@ const compatibilityLabels = { compatible: copy.compatible, stale: copy.stale, in
 function Stage({ item }: { item: ModuleStage }) {
   return <li>
     {message(copy.stageStatus, { stage: <strong>{stageLabels[item.stage]}</strong>, state: stateLabels[item.state] })}
-    {item.completedUnits !== null && item.totalUnits !== null && textMessage(copy.units, { completed: item.completedUnits, total: item.totalUnits })}
+    {item.completedUnits !== null && item.totalUnits !== null && textMessage(pluralForm(Number(item.totalUnits), copy.units), { completed: item.completedUnits, total: item.totalUnits })}
     {item.outcome && textMessage(copy.stageOutcome, { outcome: outcomeLabels[item.outcome] })}
   </li>;
 }
 
 /**
  * Stage-separated progress of one reconstruction attempt, read explicitly from its own retained reports.
- * The recovery section explains whether the retained plan could be reused; it never starts work.
+ * The recovery section compares current options with the attempt's recorded scope; it never starts work.
  */
 export function ModuleProgress({ jobId, runId, basePath, onDeleted }: { jobId: string; runId: string; basePath: string; onDeleted?: (failure: unknown) => void }) {
   const deletedHandler = useRef(onDeleted); deletedHandler.current = onDeleted;
@@ -70,23 +71,27 @@ export function ModuleProgress({ jobId, runId, basePath, onDeleted }: { jobId: s
       {unresolved && <>
         <h3>{copy.unresolvedTitle}</h3>
         <p>{unresolved.moduleCount === null ? copy.unresolvedUnknown : unresolved.moduleCount === '0' ? copy.unresolvedNone
-          : textMessage(copy.unresolvedCount, { count: unresolved.moduleCount })}</p>
+          : textMessage(pluralForm(Number(unresolved.moduleCount), copy.unresolvedCount), { count: unresolved.moduleCount })}</p>
         {unresolved.moduleIds.length > 0 && <ul aria-label={copy.unresolvedTitle}>
           {unresolved.moduleIds.map(id => <li key={id}><code>{id}</code></li>)}
         </ul>}
-        {unresolved.truncated && <p>{textMessage(copy.unresolvedTruncated, { shown: unresolved.moduleIds.length })}</p>}
+        {unresolved.truncated && <p>{textMessage(pluralForm(unresolved.moduleIds.length, copy.unresolvedTruncated), { shown: unresolved.moduleIds.length })}</p>}
         {unresolved.entityCount !== null && <p>{textMessage(copy.unresolvedEntities, { count: unresolved.entityCount })}</p>}
       </>}
       {recovery && <>
         <h3>{copy.recoveryTitle}</h3>
         {recovery.reasonCode ? <p>{copy.recoveryUnavailable[recovery.reasonCode]}</p> : <>
-          {recovery.retainedModules !== null && <p>{textMessage(copy.retained, { modules: recovery.retainedModules })}</p>}
+          {recovery.retainedModules !== null && <p>{textMessage(pluralForm(Number(recovery.retainedModules), copy.retained), { modules: recovery.retainedModules })}</p>}
           {recovery.recordedContextCharacters !== null && <p>{textMessage(copy.recordedContext, { characters: recovery.recordedContextCharacters })}</p>}
           <p>{copy.compatibilityIntro}</p>
-          <ul aria-label={copy.recoveryTitle}>{recovery.options.map(option => <li key={option.optionId}>
-            {message(copy.optionStatus, { option: <code>{option.optionId}</code>, status: compatibilityLabels[option.compatibility] })}
-            {option.reasonCode && <>{' '}{copy.reasons[option.reasonCode]}</>}
-          </li>)}</ul>
+          <ul aria-label={copy.recoveryTitle}>{recovery.options.map(option => {
+            // Unknown with a context difference is exactly the case admission refuses; say so rather than "unknown".
+            const refused = option.compatibility === 'unknown' && option.reasonCode === 'CONTEXT_DIFFERS';
+            return <li key={option.optionId}>
+              {message(copy.optionStatus, { option: <code>{option.optionId}</code>, status: refused ? copy.contextRefused : compatibilityLabels[option.compatibility] })}
+              {!refused && option.reasonCode && <>{' '}{copy.reasons[option.reasonCode]}</>}
+            </li>;
+          })}</ul>
         </>}
         <p>{copy.recoveryBoundary}</p>
       </>}

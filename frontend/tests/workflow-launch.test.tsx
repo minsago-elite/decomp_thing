@@ -102,7 +102,7 @@ it('does not send unsupported scope fields to a pre-scope v1 server', async () =
   transport.post.mockImplementation(recorded());
   mount({ capabilities: fixture<Bootstrap>('legacy-bootstrap-before-configuration').capabilities });
   fireEvent.click(screen.getByLabelText('Reconstruction: evidence only'));
-  expect(screen.queryByLabelText('Maximum context characters per module')).toBeNull();
+  expect(screen.queryByLabelText('Per-module agent context (characters)')).toBeNull();
   fireEvent.click(start(/Start Reconstruction/));
   expect(transport.post).toHaveBeenCalledOnce();
   const body = transport.post.mock.calls[0]![3];

@@ -49,15 +49,15 @@ it('lists unresolved modules separately from completed generation and publicatio
   expect(screen.getByText(/The attempt completed, so there is nothing to resume/)).toBeTruthy();
 });
 
-it('explains which current options could reuse a retained plan without offering to start anything', async () => {
+it('compares current options with the recorded attempt without offering to start anything', async () => {
   mount(progress('module-progress-interrupted'));
   fireEvent.click(screen.getByRole('button', { name: 'Read module progress' }));
   const options = within(await screen.findByRole('list', { name: 'Retained plan and recovery' })).getAllByRole('listitem').map(item => item.textContent);
   expect(options).toEqual([
-    "workflow-reconstruct-agent-acp: Unknown: compatibility cannot be determined. the option cannot preserve the recorded context budget.",
-    'workflow-reconstruct-evidence-only: Incompatible: this option would produce a different plan. the reconstruction profile differs from the one recorded.',
+    'workflow-reconstruct-agent-acp: Refused: the recorded context budget is outside this option\'s current range, so the server refuses recovery with it.',
+    'workflow-reconstruct-evidence-only: Incompatible: this option would produce a different plan. The reconstruction profile differs from the one recorded.',
   ]);
-  expect(screen.getByText('7 module checkpoints were retained before the attempt ended.')).toBeTruthy();
+  expect(screen.getByText('7 modules finished generating before the attempt ended.')).toBeTruthy();
   expect(screen.getByText('Recorded per-module context budget: 60000 characters.')).toBeTruthy();
   expect(screen.getByText('d'.repeat(64))).toBeTruthy();
   expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual(['Refresh module progress']);
