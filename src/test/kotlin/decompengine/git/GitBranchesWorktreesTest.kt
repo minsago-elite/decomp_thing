@@ -393,6 +393,104 @@ class GitBranchesWorktreesTest {
         assertEquals(listOf(GitRetentionReason.UNPUSHED_COMMITS), service.retentionHolds(jobId))
     }
 
+    @Test fun `linked retention holds hidden local files even with all history remotely contained`(): Unit = Fixture().use { f ->
+        val base = f.prepare()
+        f.raw("update-ref", "refs/remotes/origin/trunk", base)
+        val primary = service.workspace(jobId, repositoryId).worktreeId
+        val linked = run(GitRefRequest(GitOperationAction.WORKTREE_ADD, primary, guards().second, objectId = base)).worktreeId
+        val path = f.gitDir().parent.resolve("worktrees/$linked")
+        val admin = f.gitDir().resolve("worktrees/$linked")
+        fun held() = assertEquals(listOf(GitRetentionReason.UNCOMMITTED_CHANGES), service.retentionHolds(jobId))
+        assertTrue(service.retentionHolds(jobId).isEmpty())
+        Files.writeString(path.resolve("result.log"), "local ignored output")
+        held()
+        Files.delete(path.resolve("result.log"))
+        for ((flag, clear) in listOf("--skip-worktree" to "--no-skip-worktree", "--assume-unchanged" to "--no-assume-unchanged")) {
+            val source = path.resolve("src/main.c")
+            val original = Files.readString(source)
+            f.raw("update-index", flag, "--", "src/main.c", worktree = path, gitDir = admin)
+            Files.writeString(source, "int local_edit;\n")
+            held()
+            f.raw("update-index", clear, "--", "src/main.c", worktree = path, gitDir = admin)
+            Files.writeString(source, original)
+            assertTrue(service.retentionHolds(jobId).isEmpty())
+        }
+        f.raw("update-index", "--add", "--cacheinfo", "160000,$base,vendor", worktree = path, gitDir = admin)
+        f.raw("commit", "-q", "-m", "gitlink", worktree = path, gitDir = admin)
+        val tip = f.raw("rev-parse", "HEAD", worktree = path, gitDir = admin).trim()
+        f.raw("update-ref", "refs/remotes/origin/linked", tip)
+        Files.createDirectories(path.resolve("vendor"))
+        assertTrue(service.retentionHolds(jobId).isEmpty())
+        Files.writeString(path.resolve("vendor/local.txt"), "local result")
+        held()
+    }
+
+    @Test fun `linked retention requires complete agreeing registration and directory inventories`() {
+        for (damage in listOf("malformed-record", "missing-record", "missing-checkout", "missing-admin", "extra-checkout", "extra-admin")) Fixture().use { f ->
+            val base = f.prepare()
+            f.raw("update-ref", "refs/remotes/origin/trunk", base)
+            val primary = service.workspace(jobId, repositoryId).worktreeId
+            val linked = run(GitRefRequest(GitOperationAction.WORKTREE_ADD, primary, guards().second, objectId = base)).worktreeId
+            val directory = f.gitDir().parent
+            val record = directory.resolve("worktree-records/$linked.json")
+            val path = directory.resolve("worktrees/$linked")
+            val admin = f.gitDir().resolve("worktrees/$linked")
+            assertTrue(service.retentionHolds(jobId).isEmpty())
+            when (damage) {
+                "malformed-record" -> Files.writeString(record, "{")
+                "missing-record" -> Files.delete(record)
+                "missing-checkout" -> Files.move(path, directory.resolve("preserved-checkout"))
+                "missing-admin" -> Files.move(admin, directory.resolve("preserved-admin"))
+                "extra-checkout" -> Files.createDirectory(path.parent.resolve("worktree_${"0".repeat(32)}"))
+                "extra-admin" -> Files.createDirectory(admin.parent.resolve("worktree_${"0".repeat(32)}"))
+            }
+            assertEquals(listOf(GitRetentionReason.UNREADABLE), service.retentionHolds(jobId), damage)
+        }
+    }
+
+    @Test fun `unpublished checkout recovery preserves uncertain ownership and refused removal`() {
+        for (damage in listOf("checkout-pointer", "admin-backlink", "locked", "local-file")) Fixture().use { f ->
+            val base = f.prepare()
+            val primary = service.workspace(jobId, repositoryId).worktreeId
+            f.hook = { if (it == GitOperationCrashPoint.AFTER_STAGING) throw SimulatedGitCrash() }
+            val admitted = service.requestWorkspace(jobId, repositoryId, GitRefRequest(GitOperationAction.WORKTREE_ADD,
+                primary, guards().second, name = "recovery", objectId = base), "owned_recovery_fixture")
+            assertTrue(service.awaitIdle(60_000)); service.close(); f.hook = {}
+            val path = f.gitDir().parent.resolve("worktrees/${admitted.operation.worktreeId}")
+            val admin = f.gitDir().resolve("worktrees/${admitted.operation.worktreeId}")
+            when (damage) {
+                "checkout-pointer" -> Files.writeString(path.resolve(".git"), "invalid fixture pointer\n")
+                "admin-backlink" -> Files.writeString(admin.resolve("gitdir"), "invalid fixture backlink\n")
+                "locked" -> Files.writeString(admin.resolve("locked"), "operator hold\n")
+                "local-file" -> Files.writeString(path.resolve("result.log"), "local result\n")
+            }
+            service = f.open()
+            val operationPath = f.store.resolve("$jobId/git/operations/${admitted.operation.operationId}.json")
+            val persisted = kotlinx.serialization.json.Json.parseToJsonElement(Files.readString(operationPath)) as kotlinx.serialization.json.JsonObject
+            assertEquals("recovery-required", (persisted.getValue("state") as kotlinx.serialization.json.JsonPrimitive).content, damage)
+            val expected = if (damage.endsWith("pointer") || damage.endsWith("backlink")) "WORKTREE_OWNERSHIP_UNKNOWN" else "WORKTREE_RECOVERY_REQUIRED"
+            assertEquals(expected, (persisted.getValue("failureCode") as kotlinx.serialization.json.JsonPrimitive).content, damage)
+            assertTrue(path.resolve("src/main.c").exists(), damage)
+            assertTrue(admin.exists(), damage)
+            assertEquals(base, GitRefOperations.refObject(f.repositories.runner, f.gitDir(), GitObjectFormat.SHA1, "refs/heads/recovery"))
+            assertTrue(service.retentionHolds(jobId).isNotEmpty(), damage)
+        }
+    }
+
+    @Test fun `interrupted named switch at the same detached commit is not completed`(): Unit = Fixture().use { f ->
+        val base = f.prepare()
+        val primary = service.workspace(jobId, repositoryId).worktreeId
+        run(GitRefRequest(GitOperationAction.BRANCH_CREATE, primary, guards().second, name = "reviewed", objectId = base))
+        f.raw("checkout", "-q", "--detach", base)
+        f.hook = { if (it == GitOperationCrashPoint.BEFORE_PUBLISH) throw SimulatedGitCrash() }
+        val admitted = service.requestWorkspace(jobId, repositoryId,
+            GitRefRequest(GitOperationAction.SWITCH, primary, guards().second, refId = refId("refs/heads/reviewed"), objectId = base),
+            "detached_named_switch")
+        assertTrue(service.awaitIdle(60_000)); service.close(); f.hook = {}; service = f.open()
+        assertEquals(GitOperationState.INTERRUPTED, service.operation(jobId, repositoryId, admitted.operation.operationId).state)
+        assertEquals(GitHeadState.DETACHED, service.workspace(jobId, repositoryId).observation.head.state)
+    }
+
     @Test fun `linked commit restart preserves an unproven common branch lock`(): Unit = Fixture().use { f ->
         val base = f.prepare()
         val primary = service.workspace(jobId, repositoryId).worktreeId
@@ -877,6 +975,37 @@ class GitBranchesWorktreesTest {
             assertFalse(GitSourceExports.verify(changed, GitObjectFormat.SHA1, export.blobs), "metadata at $at")
         }
         assertFalse(GitSourceExports.verify(export.bytes + byteArrayOf(0), GitObjectFormat.SHA1, export.blobs))
+    }
+
+    @Test fun `verification rejects an otherwise canonical archive with reverse path order`(): Unit = Fixture().use { f ->
+        val base = f.prepare()
+        val export = service.export(jobId, repositoryId, base)
+        val entries = java.util.zip.ZipInputStream(export.bytes.inputStream()).use { zip ->
+            buildList {
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    add(entry.name to zip.readBytes())
+                }
+            }
+        }
+        fun encode(order: List<Pair<String, ByteArray>>): ByteArray {
+            val output = java.io.ByteArrayOutputStream()
+            java.util.zip.ZipOutputStream(output).use { zip ->
+                for ((name, bytes) in order) {
+                    val entry = java.util.zip.ZipEntry(name).apply {
+                        method = java.util.zip.ZipEntry.STORED
+                        size = bytes.size.toLong(); compressedSize = size
+                        crc = java.util.zip.CRC32().apply { update(bytes) }.value
+                        timeLocal = java.time.LocalDateTime.of(1980, 1, 2, 0, 0)
+                    }
+                    zip.putNextEntry(entry); zip.write(bytes); zip.closeEntry()
+                }
+            }
+            return output.toByteArray()
+        }
+        assertTrue(entries.size > 1)
+        assertContentEquals(export.bytes, encode(entries))
+        assertFalse(GitSourceExports.verify(encode(entries.reversed()), GitObjectFormat.SHA1, export.blobs))
     }
 
     @Test fun `a large file exports within the capture bounds`(): Unit = Fixture().use { f ->

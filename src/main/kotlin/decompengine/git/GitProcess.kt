@@ -215,7 +215,7 @@ data class GitInvocation(
             require(allowedExitCodes == setOf(0, 1) && !truncateStdout) { "Stash reflog checks must use closed exits and complete output" }
         }
         if (subcommand == "worktree") {
-            require(arguments.firstOrNull() in setOf("add", "remove", "prune")) { "Only managed work-tree operations are allowlisted" }
+            require(arguments.firstOrNull() in setOf("add", "remove")) { "Only managed work-tree operations are allowlisted" }
             require(gitDir != null && workTree == null && !truncateStdout) { "Work-tree operations require a common Git directory and complete output" }
         }
     }

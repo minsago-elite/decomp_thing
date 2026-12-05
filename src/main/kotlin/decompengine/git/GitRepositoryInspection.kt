@@ -68,6 +68,21 @@ object GitConfigurationAudit {
         if (!valid) throw GitRepositoryException("REPOSITORY_CONFIG_UNTRUSTED", "The linked work tree is not owned by its managed repository.")
     }
 
+    /** Prove that the checkout and its administrative directory are mutually owned, without following links. */
+    fun requireManagedLinkedCheckout(runner: GitCommandRunner, commonDir: Path, linkedDir: Path, workTree: Path) {
+        requireManagedWorktree(runner, commonDir, linkedDir)
+        GitManagedLayout.requireUnlinkedDirectory(workTree)
+        val admin = linkedDir.toAbsolutePath().normalize()
+        val checkout = workTree.toAbsolutePath().normalize()
+        val expected = commonDir.toAbsolutePath().normalize().parent.resolve("worktrees").resolve(admin.fileName)
+        val valid = try {
+            checkout == expected &&
+                GitStorage.read(workTree.resolve(".git"), 8192).contentEquals("gitdir: $admin\n".toByteArray(Charsets.UTF_8)) &&
+                GitStorage.read(linkedDir.resolve("gitdir"), 8192).contentEquals("${checkout.resolve(".git")}\n".toByteArray(Charsets.UTF_8))
+        } catch (_: IOException) { false }
+        if (!valid) throw GitRepositoryException("REPOSITORY_CONFIG_UNTRUSTED", "The linked checkout ownership pointers do not match.")
+    }
+
     fun requireManaged(runner: GitCommandRunner, gitDir: Path) {
         requireManagedConfiguration(runner, gitDir)
         requireSafeAttributes(gitDir)
@@ -303,7 +318,7 @@ object GitRepositoryInspector {
     fun inspect(runner: GitCommandRunner, gitDir: Path, workTree: Path, commonDir: Path = gitDir): GitWorkspaceObservation {
         GitManagedLayout.requireUnlinkedDirectory(workTree)
         if (commonDir == gitDir) GitConfigurationAudit.requireManaged(runner, gitDir)
-        else GitConfigurationAudit.requireManagedWorktree(runner, commonDir, gitDir)
+        else GitConfigurationAudit.requireManagedLinkedCheckout(runner, commonDir, gitDir, workTree)
         try {
             val format = objectFormat(runner, gitDir)
             if (format == GitObjectFormat.UNKNOWN) throw GitRepositoryException("REPOSITORY_UNSUPPORTED", "The repository object format is not supported.")

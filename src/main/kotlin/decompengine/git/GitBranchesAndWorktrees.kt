@@ -174,15 +174,35 @@ internal object GitRefOperations {
         }
     }
 
-    /** Refuse removal when index flags could hide tracked local edits from ordinary status. */
-    fun requireNoHiddenIndexEntries(runner: GitCommandRunner, gitDir: Path, workTree: Path) {
-        val result = runner.run(GitInvocation("ls-files", listOf("-v", "-z"), gitDir = gitDir, workTree = workTree, limits = LIMITS))
-        val hasHiddenEntries = result.stdout.toString(Charsets.ISO_8859_1).split('\u0000').any { entry ->
-            val tag = entry.firstOrNull()
-            tag == 'S' || tag?.isLowerCase() == true
+    /**
+     * A single conservative local-file gate for retention, explicit removal and recovery.
+     * Ordinary status hides submodule contents and index flags; even apparently clean hidden
+     * entries require operator review. Ignored entries and incomplete status also hold storage.
+     */
+    fun hasLocalFiles(runner: GitCommandRunner, gitDir: Path, workTree: Path, observation: GitWorkspaceObservation): Boolean {
+        if (!observation.status.complete || observation.status.entries.isNotEmpty()) return true
+        val flags = runner.run(GitInvocation("ls-files", listOf("-v", "-z"), gitDir = gitDir, workTree = workTree, limits = LIMITS))
+        if (flags.stdoutTruncated || flags.stdout.toString(Charsets.ISO_8859_1).split('\u0000').any { entry ->
+                val tag = entry.firstOrNull()
+                tag == 'S' || tag?.isLowerCase() == true
+            }) return true
+        return gitlinkPaths(runner, gitDir, workTree).any { path ->
+            // Do not follow an intermediate symlink, or assume an unreadable path is empty.
+            val relative = path?.let(Path::of) ?: return@any true
+            if (relative.isAbsolute || relative.nameCount == 0 || relative.any { it.toString() in setOf(".", "..") }) return@any true
+            var current = workTree
+            for (part in relative) {
+                current = current.resolve(part)
+                if (Files.notExists(current, NOFOLLOW_LINKS)) return@any false
+                if (!Files.isDirectory(current, NOFOLLOW_LINKS)) return@any true
+            }
+            Files.newDirectoryStream(current).use { it.iterator().hasNext() }
         }
-        if (hasHiddenEntries) refuse("WORKTREE_DIRTY",
-            "The work tree has tracked files hidden by index flags. Clear the flags and review the files before removal; nothing was discarded.")
+    }
+
+    fun requireNoLocalFiles(runner: GitCommandRunner, gitDir: Path, workTree: Path, observation: GitWorkspaceObservation) {
+        if (hasLocalFiles(runner, gitDir, workTree, observation)) refuse("WORKTREE_DIRTY",
+            "The work tree has local files, hidden index entries or an incomplete status. Review and preserve them first; nothing was removed.")
     }
 
     fun addWorktree(runner: GitCommandRunner, commonDir: Path, path: Path, objectId: String, branch: String?) {
@@ -191,11 +211,10 @@ internal object GitRefOperations {
     }
 
     /** Without force: Git itself refuses a work tree with modifications or untracked files. */
-    fun removeWorktree(runner: GitCommandRunner, commonDir: Path, path: Path, force: Boolean = false) {
-        val result = runner.run(GitInvocation("worktree", listOf("remove") + listOfNotNull("--force".takeIf { force }) + path.toString(),
+    fun removeWorktree(runner: GitCommandRunner, commonDir: Path, path: Path) {
+        val result = runner.run(GitInvocation("worktree", listOf("remove", path.toString()),
             gitDir = commonDir, allowedExitCodes = setOf(0, 1, 128), limits = LIMITS))
         if (result.exitCode != 0) refuse("WORKTREE_DIRTY", "Git refused to remove the work tree because it holds changes. Nothing was discarded.")
-        runner.run(GitInvocation("worktree", listOf("prune"), gitDir = commonDir, limits = LIMITS))
     }
 
     fun encodeWorktree(record: GitWorktreeRecord): String = buildJsonObject {
@@ -207,9 +226,10 @@ internal object GitRefOperations {
     fun decodeWorktree(repositoryId: String, worktreeId: String, bytes: ByteArray): GitWorktreeRecord? = try {
         val value = Json.parseToJsonElement(bytes.toString(Charsets.UTF_8)).jsonObject
         fun text(name: String) = (value.getValue(name) as JsonPrimitive).also { require(it.isString) }.content
+        require(value.keys == setOf("schemaVersion", "worktreeId", "repositoryId", "jobId", "operationId", "ownerRunId", "createdAt"))
         require(value.getValue("schemaVersion").jsonPrimitive.intOrNull == 1 && text("worktreeId") == worktreeId && text("repositoryId") == repositoryId)
         GitWorktreeRecord(worktreeId, repositoryId, text("jobId"), text("operationId"),
-            value.getValue("ownerRunId").let { if (it == JsonNull) null else (it as JsonPrimitive).content },
+            value.getValue("ownerRunId").let { if (it == JsonNull) null else (it as JsonPrimitive).also { primitive -> require(primitive.isString) }.content },
             Instant.parse(text("createdAt")))
     } catch (_: Exception) { null }
 }

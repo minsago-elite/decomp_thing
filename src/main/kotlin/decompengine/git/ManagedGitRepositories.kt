@@ -353,7 +353,7 @@ class ManagedGitRepositories(
                     val linkedGitDir = gitDir.resolve("worktrees").resolve(linked.worktreeId)
                     val linkedPath = directory.resolve(LINKED_WORK_TREES).resolve(linked.worktreeId)
                     val linkedObservation = GitRepositoryInspector.inspect(runner, linkedGitDir, linkedPath, gitDir)
-                    if (linkedObservation.dirty) reasons += GitRetentionReason.UNCOMMITTED_CHANGES
+                    if (GitRefOperations.hasLocalFiles(runner, linkedGitDir, linkedPath, linkedObservation)) reasons += GitRetentionReason.UNCOMMITTED_CHANGES
                     if (unpushed(runner, gitDir, linkedObservation.head.objectId)) reasons += GitRetentionReason.UNPUSHED_COMMITS
                 }
             } catch (_: Exception) {
@@ -491,15 +491,41 @@ class ManagedGitRepositories(
     private fun repositoryDirectory(jobId: String, repositoryId: String): Path =
         root.resolve(jobId).resolve("git/repositories").resolve(repositoryId)
 
+    /** Registrations and both physical directory inventories must agree before a checkout can be trusted. */
     private fun linkedWorktrees(jobId: String, record: GitRepositoryRecord): List<GitWorktreeRecord> {
-        val directory = repositoryDirectory(jobId, record.repositoryId).resolve(WORKTREE_RECORDS)
-        if (!Files.isDirectory(directory, NOFOLLOW_LINKS)) return emptyList()
-        return Files.newDirectoryStream(directory).use { entries ->
-            entries.filter { it.fileName.toString().matches(Regex("worktree_[0-9a-f]{32}\\.json")) }.take(GitRefOperations.MAX_LINKED_WORKTREES + 1).mapNotNull { file ->
-                GitRefOperations.decodeWorktree(record.repositoryId, file.fileName.toString().removeSuffix(".json"),
-                    try { GitStorage.read(file, MAX_RECORD_BYTES) } catch (_: IOException) { return@mapNotNull null })
-            }.sortedBy { it.createdAt }
+        val directory = repositoryDirectory(jobId, record.repositoryId)
+        val registrationDir = directory.resolve(WORKTREE_RECORDS)
+        val checkoutDir = directory.resolve(LINKED_WORK_TREES)
+        val adminDir = directory.resolve(GIT_DIR).resolve("worktrees")
+        fun unavailable(): Nothing = throw ManagedGitException("REPOSITORY_UNAVAILABLE",
+            "Linked work-tree storage could not be reconciled. Preserve it and inspect the repository.")
+        fun entries(parent: Path): List<Path> {
+            if (Files.notExists(parent, NOFOLLOW_LINKS)) return emptyList()
+            GitManagedLayout.requireUnlinkedDirectory(parent)
+            return Files.newDirectoryStream(parent).use { stream ->
+                stream.take(GitRefOperations.MAX_LINKED_WORKTREES + 1).also {
+                    if (it.size > GitRefOperations.MAX_LINKED_WORKTREES) unavailable()
+                }
+            }
         }
+        return try {
+            val records = entries(registrationDir).map { file ->
+                val name = file.fileName.toString()
+                if (!name.endsWith(".json") || !WORKTREE_ID.matches(name.removeSuffix(".json"))) unavailable()
+                val decoded = GitRefOperations.decodeWorktree(record.repositoryId, name.removeSuffix(".json"), GitStorage.read(file, MAX_RECORD_BYTES))
+                    ?: unavailable()
+                if (decoded.jobId != jobId || !OPERATION_ID.matches(decoded.operationId) ||
+                    decoded.ownerRunId?.let { !ID.matches(it) } == true) unavailable()
+                decoded
+            }
+            val ids = records.map { it.worktreeId }.toSet()
+            fun physicalIds(parent: Path) = entries(parent).map { path ->
+                if (!Files.isDirectory(path, NOFOLLOW_LINKS) || !WORKTREE_ID.matches(path.fileName.toString())) unavailable()
+                path.fileName.toString()
+            }.toSet()
+            if (ids != physicalIds(checkoutDir) || ids != physicalIds(adminDir)) unavailable()
+            records.sortedBy { it.createdAt }
+        } catch (_: Exception) { unavailable() }
     }
 
     private fun locate(jobId: String, repositoryId: String, worktreeId: String? = null): Located = synchronized(lock) {
@@ -531,7 +557,7 @@ class ManagedGitRepositories(
 
     private fun audit(runner: GitCommandRunner, located: Located) =
         if (located.primary) GitConfigurationAudit.requireManaged(runner, located.gitDir)
-        else GitConfigurationAudit.requireManagedWorktree(runner, located.commonDir, located.gitDir)
+        else GitConfigurationAudit.requireManagedLinkedCheckout(runner, located.commonDir, located.gitDir, located.workTree)
 
     /** History from a fixed start object; null starts at the selected work tree's HEAD (an unborn HEAD has none). */
     fun history(jobId: String, repositoryId: String, start: String?, skip: Int, limit: Int, worktreeId: String? = null): Pair<String?, GitHistoryPage> {
@@ -923,7 +949,9 @@ class ManagedGitRepositories(
     /** Every work tree's symbolic HEAD, so a branch checked out anywhere is never deleted. */
     private fun checkedOutBranches(runner: GitCommandRunner, located: Located): Set<String> {
         val linked = linkedWorktrees(located.record.jobId, located.record).map { located.commonDir.resolve("worktrees").resolve(it.worktreeId) }
-        return (listOf(located.commonDir) + linked).filter { Files.isDirectory(it, NOFOLLOW_LINKS) }.mapNotNull { gitDir ->
+        return (listOf(located.commonDir) + linked).mapNotNull { gitDir ->
+            if (gitDir != located.commonDir) GitConfigurationAudit.requireManagedLinkedCheckout(runner, located.commonDir, gitDir,
+                located.commonDir.parent.resolve(LINKED_WORK_TREES).resolve(gitDir.fileName))
             val result = runner.run(GitInvocation("symbolic-ref", listOf("-q", "HEAD"), gitDir = gitDir, allowedExitCodes = setOf(0, 1)))
             result.text.trim().takeIf { result.exitCode == 0 && it.isNotEmpty() }
         }.toSet()
@@ -1010,20 +1038,7 @@ class ManagedGitRepositories(
             GitOperationAction.WORKTREE_REMOVE -> {
                 if (located.primary) GitRefOperations.refuse("WORKTREE_PRIMARY", "The primary work tree cannot be removed.")
                 requireNoLease(located)
-                GitRefOperations.requireNoHiddenIndexEntries(runner, located.gitDir, located.workTree)
-                // Ignored files count too: `git worktree remove` deletes them without --force,
-                // and they are often experiment output. An incomplete status is never clean.
-                if (observation.status.entries.isNotEmpty() || !observation.status.complete) GitRefOperations.refuse("WORKTREE_DIRTY",
-                    "The work tree has uncommitted, untracked or ignored local files. Commit or move them first; nothing is force-removed.")
-                // Status ignores submodules, so files inside a gitlink's directory are invisible to it;
-                // look at those directories directly (nothing is initialized or executed).
-                GitRefOperations.gitlinkPaths(runner, located.gitDir, located.workTree).forEach { path ->
-                    val directory = path?.let(located.workTree::resolve)
-                    val occupied = directory == null || (Files.isDirectory(directory, NOFOLLOW_LINKS) &&
-                        Files.newDirectoryStream(directory).use { it.iterator().hasNext() })
-                    if (occupied) GitRefOperations.refuse("WORKTREE_DIRTY",
-                        "A submodule directory in the work tree holds local files. Move them first; nothing is force-removed.")
-                }
+                GitRefOperations.requireNoLocalFiles(runner, located.gitDir, located.workTree, observation)
                 val head = observation.head
                 if (head.state == GitHeadState.DETACHED) {
                     val unmerged = GitRefOperations.unmergedCount(runner, located.commonDir, checkNotNull(head.objectId), null)
@@ -1240,9 +1255,9 @@ class ManagedGitRepositories(
                 objectId
             }
             GitOperationAction.WORKTREE_REMOVE -> {
-                // Recheck immediately before deletion: an external writer may set an index flag
-                // after final request validation and hide a tracked edit from Git's removal check.
-                GitRefOperations.requireNoHiddenIndexEntries(runner, located.gitDir, located.workTree)
+                // Repeat the full local-file and ownership gate at the destructive boundary.
+                val current = GitRepositoryInspector.inspect(runner, located.gitDir, located.workTree, located.commonDir)
+                GitRefOperations.requireNoLocalFiles(runner, located.gitDir, located.workTree, current)
                 GitRefOperations.removeWorktree(runner, located.commonDir, located.workTree)
                 crash(GitOperationCrashPoint.AFTER_STAGING)
                 Files.deleteIfExists(repositoryDirectory(operation.jobId, operation.repositoryId).resolve(WORKTREE_RECORDS).resolve("${located.worktreeId}.json"))
@@ -1313,6 +1328,13 @@ class ManagedGitRepositories(
                 val commonDir = root.resolve(jobId).resolve("git/repositories").resolve(record.repositoryId).resolve(GIT_DIR)
                 val gitDir = if (operation.worktreeId == record.worktreeId) commonDir
                     else commonDir.resolve("worktrees").resolve(operation.worktreeId)
+                if (gitDir != commonDir) try {
+                    val checkout = commonDir.parent.resolve(LINKED_WORK_TREES).resolve(operation.worktreeId)
+                    GitConfigurationAudit.requireManagedLinkedCheckout(requireRunner(), commonDir, gitDir, checkout)
+                } catch (_: Exception) {
+                    return finish(operation, GitOperationState.RECOVERY_REQUIRED, "WORKTREE_OWNERSHIP_UNKNOWN",
+                        "The linked checkout could not be confirmed. Preserve it and inspect ownership before retrying.")
+                }
                 GitWorkspaceMutations.reclaimCommitLocks(gitDir,
                     root.resolve(jobId).resolve("git/staging").resolve(operation.operationId), operation.operationId, commonDir)
             }
@@ -1327,6 +1349,8 @@ class ManagedGitRepositories(
             val commonDir = root.resolve(jobId).resolve("git/repositories").resolve(record.repositoryId).resolve(GIT_DIR)
             // Index and HEAD are private to a linked work tree; branch refs are shared.
             val gitDir = if (operation.worktreeId == record.worktreeId) commonDir else commonDir.resolve("worktrees").resolve(operation.worktreeId)
+            if (gitDir != commonDir) GitConfigurationAudit.requireManagedLinkedCheckout(runner, commonDir, gitDir,
+                commonDir.parent.resolve(LINKED_WORK_TREES).resolve(operation.worktreeId))
             val observed = GitRepositoryInspector.head(runner, gitDir, record.objectFormat)
             GitWorkspaceMutations.reclaimCommitLocks(gitDir, root.resolve(jobId).resolve("git/staging").resolve(operation.operationId), operation.operationId, commonDir)
             val locks = listOf(gitDir.resolve("index.lock"), gitDir.resolve("HEAD.lock")) +
@@ -1379,6 +1403,8 @@ class ManagedGitRepositories(
                 }
                 GitOperationAction.SWITCH -> {
                     val gitDir = if (operation.worktreeId == record.worktreeId) commonDir else commonDir.resolve("worktrees").resolve(operation.worktreeId)
+                    if (gitDir != commonDir) GitConfigurationAudit.requireManagedLinkedCheckout(runner, commonDir, gitDir,
+                        commonDir.parent.resolve(LINKED_WORK_TREES).resolve(operation.worktreeId))
                     val staging = root.resolve(jobId).resolve("git/staging").resolve(operation.operationId)
                     GitWorkspaceMutations.reclaimCommitLocks(gitDir, staging, operation.operationId, commonDir)
                     val head = GitRepositoryInspector.head(runner, gitDir, format)
@@ -1397,7 +1423,7 @@ class ManagedGitRepositories(
                         target != null && head.refName == target && (expectedTarget == null || head.objectId != expectedTarget) ->
                             recovery("REF_CHANGED", "The destination's reviewed object cannot be confirmed after restart. Inspect the checkout before any new request.", head.objectId)
                         target != null && head.refName == target -> completed("The switch finished before the server restarted.", expectedTarget)
-                        request.objectId != null && head.state == GitHeadState.DETACHED && head.objectId == request.objectId ->
+                        request.refId == null && request.objectId != null && head.state == GitHeadState.DETACHED && head.objectId == request.objectId ->
                             completed("The switch finished before the server restarted.", head.objectId)
                         head.objectId == request.guards.expectedHeadObjectId && (request.guards.expectedRefId == null ||
                             head.refName?.let { GitWorkspaceVersions.refId(record.repositoryId, it) } == request.guards.expectedRefId) ->
@@ -1408,49 +1434,79 @@ class ManagedGitRepositories(
                 }
                 GitOperationAction.WORKTREE_ADD -> {
                     val recordFile = directory.resolve(WORKTREE_RECORDS).resolve("${operation.worktreeId}.json")
-                    if (Files.isRegularFile(recordFile, NOFOLLOW_LINKS)) completed("The work tree was created before the server restarted.", request.objectId)
-                    else {
-                        val path = directory.resolve(LINKED_WORK_TREES).resolve(operation.worktreeId)
-                        val worktreeAdmin = commonDir.resolve("worktrees").resolve(operation.worktreeId)
-                        // A matching branch tip is not ownership evidence: a queued request, or a
-                        // failed `worktree add -b`, may have collided with an external writer. Only
-                        // clean up and roll back when Git registered this operation's work tree.
-                        val registeredWorktree = Files.isDirectory(path, NOFOLLOW_LINKS) &&
-                            Files.isDirectory(worktreeAdmin, NOFOLLOW_LINKS)
-                        if (!registeredWorktree && (Files.exists(path, NOFOLLOW_LINKS) || Files.exists(worktreeAdmin, NOFOLLOW_LINKS))) {
-                            return recovery("WORKTREE_OWNERSHIP_UNKNOWN",
-                                "An unregistered work-tree path or Git entry exists. Preserve it and inspect ownership before any new request.")
-                        }
+                    val path = directory.resolve(LINKED_WORK_TREES).resolve(operation.worktreeId)
+                    val worktreeAdmin = commonDir.resolve("worktrees").resolve(operation.worktreeId)
+                    val recordsDir = recordFile.parent
+                    // A non-directory regular file may obstruct initial registration, but cannot
+                    // contain one. A linked or otherwise unreadable parent is not evidence of absence.
+                    if (!Files.notExists(recordsDir, NOFOLLOW_LINKS) && !Files.isRegularFile(recordsDir, NOFOLLOW_LINKS)) {
+                        GitManagedLayout.requireUnlinkedDirectory(recordsDir)
+                    }
+                    val registrationAbsent = Files.isRegularFile(recordsDir, NOFOLLOW_LINKS) || Files.notExists(recordFile, NOFOLLOW_LINKS)
+                    val bothAbsent = Files.notExists(path, NOFOLLOW_LINKS) && Files.notExists(worktreeAdmin, NOFOLLOW_LINKS)
+                    val owned = if (bothAbsent) false else try {
+                        GitConfigurationAudit.requireManagedLinkedCheckout(runner, commonDir, worktreeAdmin, path)
+                        true
+                    } catch (_: Exception) { false }
+                    if (!bothAbsent && !owned) return recovery("WORKTREE_OWNERSHIP_UNKNOWN",
+                        "The checkout and Git administrative entry could not be proven to belong together. Preserve them and inspect ownership.")
+                    if (!registrationAbsent) {
+                        val registered = try {
+                            GitRefOperations.decodeWorktree(record.repositoryId, operation.worktreeId, GitStorage.read(recordFile, MAX_RECORD_BYTES))
+                        } catch (_: Exception) { null }
+                        if (!owned || registered == null || registered.jobId != jobId || registered.operationId != operation.operationId ||
+                            registered.ownerRunId != request.runId) return recovery("WORKTREE_OWNERSHIP_UNKNOWN",
+                            "The work-tree registration could not be confirmed. Preserve the checkout and inspect ownership.")
+                        completed("The work tree was created before the server restarted.", request.objectId)
+                    } else {
                         val branch = request.name?.let { "refs/heads/$it" }
                         val tip = branch?.let { GitRefOperations.refObject(runner, commonDir, format, it) }
                         when {
                             branch != null && tip != null && tip != request.objectId ->
                                 recovery("REF_CONFLICT", "The work tree's new branch now names a different commit. Inspect it before any new request.")
-                            branch != null && tip == request.objectId && !registeredWorktree ->
+                            branch != null && tip == request.objectId && !owned ->
                                 recovery("WORKTREE_BRANCH_OWNERSHIP_UNKNOWN",
                                     "The requested branch exists at the start commit, but this operation cannot prove that it created the branch. Preserve it and inspect ownership before any new request.")
                             else -> {
-                                // Compare-and-delete while the work-tree registration still proves
-                                // ownership. If an external writer moved the ref, leave both intact.
-                                if (branch != null && tip != null) GitRefOperations.deleteRef(runner, commonDir, branch, tip)
-                                if (registeredWorktree) {
-                                    try { GitRefOperations.removeWorktree(runner, commonDir, path, force = true) } catch (_: GitOperationRefusal) { }
-                                    GitStorage.deleteTree(path)
+                                if (owned) {
+                                    val observation = GitRepositoryInspector.inspect(runner, worktreeAdmin, path, commonDir)
+                                    val expectedRef = branch
+                                    if (observation.head.objectId != request.objectId || observation.head.refName != expectedRef ||
+                                        GitRefOperations.hasLocalFiles(runner, worktreeAdmin, path, observation)) {
+                                        return recovery("WORKTREE_RECOVERY_REQUIRED",
+                                            "The unpublished work tree may hold local work or a changed HEAD. Preserve it and inspect before retrying.")
+                                    }
+                                    // Never force removal, and never substitute a recursive deletion
+                                    // if Git refuses. Keep the branch until the checkout is gone.
+                                    try {
+                                        GitRefOperations.removeWorktree(runner, commonDir, path)
+                                    } catch (_: Exception) {
+                                        return recovery("WORKTREE_RECOVERY_REQUIRED",
+                                            "Git could not remove the unpublished work tree. Preserve it and inspect before retrying.")
+                                    }
+                                    if (!Files.notExists(path, NOFOLLOW_LINKS) || !Files.notExists(worktreeAdmin, NOFOLLOW_LINKS)) {
+                                        return recovery("WORKTREE_RECOVERY_REQUIRED",
+                                            "Git did not confirm complete work-tree removal. Preserve remaining storage and inspect before retrying.")
+                                    }
                                 }
-                                runner.run(GitInvocation("worktree", listOf("prune"), gitDir = commonDir))
-                                if (branch != null && tip != null) {
-                                    interrupted("Interrupted by a server restart before the work tree was registered; its operation-owned branch was rolled back and nothing remains.")
-                                } else interrupted("Interrupted by a server restart before the work tree was registered; nothing was created.")
+                                if (branch != null && tip != null) GitRefOperations.deleteRef(runner, commonDir, branch, tip)
+                                interrupted("Interrupted by a server restart before the work tree was registered; nothing remains.")
                             }
                         }
                     }
                 }
                 GitOperationAction.WORKTREE_REMOVE -> {
                     val path = directory.resolve(LINKED_WORK_TREES).resolve(operation.worktreeId)
-                    if (Files.exists(path, NOFOLLOW_LINKS)) interrupted("Interrupted by a server restart before the work tree was removed; it is unchanged.")
-                    else {
-                        Files.deleteIfExists(directory.resolve(WORKTREE_RECORDS).resolve("${operation.worktreeId}.json"))
+                    val admin = commonDir.resolve("worktrees").resolve(operation.worktreeId)
+                    if (Files.notExists(path, NOFOLLOW_LINKS) && Files.notExists(admin, NOFOLLOW_LINKS)) {
+                        val records = directory.resolve(WORKTREE_RECORDS)
+                        GitManagedLayout.requireUnlinkedDirectory(records)
+                        Files.deleteIfExists(records.resolve("${operation.worktreeId}.json"))
                         completed("The work tree was removed before the server restarted.")
+                    } else {
+                        try { GitConfigurationAudit.requireManagedLinkedCheckout(runner, commonDir, admin, path) }
+                        catch (_: Exception) { return recovery("WORKTREE_OWNERSHIP_UNKNOWN", "Work-tree removal cannot be confirmed. Preserve remaining storage and inspect ownership.") }
+                        interrupted("Interrupted by a server restart before the work tree was removed; it is unchanged.")
                     }
                 }
                 else -> interrupted("Interrupted by a server restart.")
@@ -1889,6 +1945,7 @@ class ManagedGitRepositories(
         private const val MAX_ADMISSION_RETIREMENTS = 1
         private const val MAX_ADMISSION_JOURNAL_BYTES = (MAX_ADMISSION_RETIREMENTS + 1) * (MAX_RECORD_BYTES * 2 + 256)
         private val OPERATION_ID = Regex("operation_[0-9a-f]{32}")
+        private val WORKTREE_ID = Regex("worktree_[0-9a-f]{32}")
         /** Local branch/tag tips inspected for unpushed work; excess tips retain conservatively. */
         const val MAX_RETENTION_BRANCHES = 256
         val JOB_ID = Regex("[a-f0-9]{32}")

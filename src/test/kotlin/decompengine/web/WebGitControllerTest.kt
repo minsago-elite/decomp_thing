@@ -464,6 +464,42 @@ class WebGitControllerTest {
             assertFalse(Files.exists(f.root.resolve("${f.job.id}/git")))
         }
 
+    @Test fun `deletion preview holds remotely contained linked ignored files`(): Unit = Fixture().use { f ->
+        val (base, directory) = f.initialized()
+        val git = directory.resolve("repository.git")
+        val workTree = directory.resolve("worktree")
+        decompengine.git.GitTestRepositories().use { g ->
+            val head = g.commitAll(git, workTree, "baseline")
+            g.git("--git-dir=$git", "update-ref", "refs/remotes/origin/main", head)
+        }
+        val workspace = data(f.read(base), 200, "gitWorkspace")
+        val guards = buildJsonObject {
+            put("repositoryVersion", workspace.getValue("repositoryVersion"))
+            put("worktreeVersion", workspace.getValue("worktreeVersion"))
+            put("expectedHeadObjectId", workspace.getValue("headObjectId"))
+            put("expectedRefId", workspace.getValue("headRefId"))
+            put("expectedRefObjectId", workspace.getValue("headObjectId"))
+        }
+        val request = buildJsonObject {
+            put("action", "git.worktree.add"); put("worktreeId", workspace.getValue("worktreeId"))
+            put("guards", guards); put("startObjectId", workspace.getValue("headObjectId"))
+            put("branchName", JsonNull); put("runId", JsonNull)
+        }
+        val response = f.send("POST", request.toString(), f.headers(
+            version = workspace.getValue("worktreeVersion").jsonPrimitive.content, key = "linked_preview_add_0001"), "$base/operations")
+        data(response, 202, "operation")
+        val operation = f.awaitOperation(response.headers().firstValue("Location").orElseThrow())
+        assertEquals("completed", operation.getValue("state").jsonPrimitive.content, operation.toString())
+        val linked = directory.resolve("worktrees").resolve(operation.getValue("worktreeId").jsonPrimitive.content)
+        fun holds() = data(f.read("/workbench/api/v1/jobs/${f.job.id}/deletion-preview"), 200, "jobDeletionPreview")
+            .getValue("protections").jsonArray.map { it.jsonObject.getValue("code").jsonPrimitive.content }.filter { it.startsWith("GIT_") }
+        assertTrue(holds().isEmpty())
+        Files.writeString(linked.resolve("result.log"), "ignored experiment output")
+        assertEquals(listOf("GIT_UNCOMMITTED_CHANGES"), holds())
+        assertEquals(listOf("GIT_UNCOMMITTED_CHANGES"), retentionCodes(f.delete("linked_preview_delete_01")))
+        assertEquals("ignored experiment output", Files.readString(linked.resolve("result.log")))
+    }
+
     /** The Git protections of a refused deletion; the fixture's completed attempt adds its own workflow protection. */
     private fun retentionCodes(response: HttpResponse<String>): List<String> =
         error(response, 409, "RETENTION_PROTECTED").getValue("details").jsonArray.map { it.jsonObject.getValue("code").jsonPrimitive.content }

@@ -154,12 +154,16 @@ object GitSourceExports {
         val seen = HashMap<String, String>()
         val paths = GitExportPaths()
         var total = 0
+        var previousPath: ByteArray? = null
         val comparison = ExportByteComparison(bytes)
         ZipOutputStream(comparison).use { canonical ->
             ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
                 while (true) {
                     val entry = zip.nextEntry ?: break
                     if (entry.isDirectory || seen.size >= MAX_FILES || !paths.add(entry.name)) return false
+                    val path = entry.name.toByteArray(Charsets.UTF_8)
+                    if (previousPath?.let { java.util.Arrays.compareUnsigned(it, path) >= 0 } == true) return false
+                    previousPath = path
                     val content = zip.readNBytes(MAX_BYTES - total + 1)
                     total += content.size
                     if (total > MAX_BYTES) return false
