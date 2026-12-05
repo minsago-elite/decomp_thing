@@ -35,6 +35,7 @@ export async function openEngineAuditPage(target, { origin, page, fulfilled, con
   await target.waitForFunction(enginePageReady, { rendered: page.rendered }, { timeout: 30000 });
   const interactions = [];
   if (!prepare) return interactions; // Initial-route metadata timing is not explicit-read coverage.
+  if (page.initialContent) await target.waitForFunction(engineContentReady, page.initialContent, { timeout: 30000 });
   for (const [stepIndex, step] of (page.preparation ?? []).entries()) {
     const before = fulfilled.length;
     const started = Date.now();

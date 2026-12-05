@@ -366,6 +366,10 @@ export function auditFixtures(repo, buildId) {
   const modules = bound('module-inventory', selected);
   const moduleDetail = bound('module-detail', selected);
   const entityDetail = bound('entity-detail-function', selected);
+  // Keep the bounded preview length but force vertical overflow even at the desktop viewport.
+  // The prototype remains a fitting one-line control in the same populated entity.
+  const bodyPreview = entityDetail.data.entity.texts.find(text => text.field === 'decompiledC').preview;
+  bodyPreview.text = bodyPreview.text.replace(/.{32}/g, group => group.slice(0, -1) + '\n');
   const diff = bound('source-diff-page', selected);
   const fileDiff = bound('source-file-diff-text', selected);
   const diffBase = { runId: 'run_audit_base', revisionId: 'revision_audit_base' };
@@ -467,7 +471,9 @@ export function auditFixtures(repo, buildId) {
     { name: 'workspace', path: '/nested/', rendered: longFilename },
     { name: 'upload', path: '/nested/upload', rendered: 'Binary file' },
     { name: 'runtime', path: '/nested/runtime', rendered: 'Page build identity' },
-    { name: 'job detail', path: `/nested/jobs/${jobId}`, rendered: 'Repository state was read from the server.',
+    { name: 'job detail', path: `/nested/jobs/${jobId}`, rendered: 'Binary metadata',
+      initialContent: [{ selector: '.git-repository > button:not(:disabled)', text: 'Refresh repository' },
+        { selector: '.git-repository [role="status"]', text: 'Repository state was read from the server.' }],
       preparation: [{ action: 'Refresh repository', reads: [`/jobs/${jobId}/repositories`, `/jobs/${jobId}/repositories/${workspace.data.repositoryId}`],
         content: [{ selector: '.git-repository dd:nth-of-type(1)', text: 'Branch trunk (no commits yet)' },
           { selector: '.git-repository dd:nth-of-type(2)', text: 'Has uncommitted or untracked files' },
@@ -738,7 +744,8 @@ export function chartCaptureFailures(capture, set) {
 // Runs in the page. Regions that require two-dimensional reading may scroll; nothing else may
 // push the page wider than its viewport or hide an action off-screen.
 export const measurePage = `(() => {
-  const scrollRegions = '.source-rows, .retained-case-table, .log-viewport, .structure-table, .structure-preview';
+  const scrollRegions = '.source-rows, .retained-case-table, .log-viewport';
+  const structureSelector = '.structure-table, .structure-preview';
   const root = document.scrollingElement;
   const width = root.clientWidth;
   const describe = element => [element.tagName.toLowerCase(), element.id ? '#' + element.id : '',
@@ -750,9 +757,41 @@ export const measurePage = `(() => {
     const style = getComputedStyle(element);
     return style.visibility === 'visible' && style.display !== 'none';
   };
+  const structureRegions = [...document.querySelectorAll(structureSelector)].filter(shown);
+  // Only a genuine user-scrollable region may exempt descendants from root reflow.
+  // Programmatic scrollLeft alone is insufficient: overflow:hidden is not keyboard-scrollable.
+  const canScroll = (region, axis, excess) => {
+    if (excess <= 0) return false;
+    const horizontal = axis === 'X';
+    if (!['auto', 'scroll'].includes(getComputedStyle(region)['overflow' + axis])) return false;
+    const position = horizontal ? 'scrollLeft' : 'scrollTop';
+    const original = region[position];
+    try {
+      region[position] = excess;
+      if (region[position] !== original) return true;
+      region[position] = -excess;
+      return region[position] !== original;
+    } finally { region[position] = original; }
+  };
+  const structureMeasurements = new Map(structureRegions.map(region => {
+    const x = Math.max(0, region.scrollWidth - region.clientWidth);
+    const y = Math.max(0, region.scrollHeight - region.clientHeight);
+    const box = region.getBoundingClientRect();
+    return [region, { kind: region.matches('.structure-table') ? 'table' : 'preview',
+      fits: box.left >= -1 && box.right <= width + 1,
+      horizontalOverflow: x, verticalOverflow: y,
+      horizontalScrollable: canScroll(region, 'X', x), verticalScrollable: canScroll(region, 'Y', y),
+      focusable: region.tabIndex === 0, named: !!region.getAttribute('aria-label'), name: region.getAttribute('aria-label'),
+      actionsChecked: 0, offscreenActions: 0, unreachableActions: [] }];
+  }));
+  const structureRegionFor = element => {
+    const region = element.closest(structureSelector);
+    return structureMeasurements.get(region)?.horizontalScrollable ? region : null;
+  };
+  const regionFor = element => element.closest(scrollRegions) ?? structureRegionFor(element);
   const overflow = [];
   for (const element of document.body.querySelectorAll('*')) {
-    const region = element.closest(scrollRegions);
+    const region = regionFor(element);
     if ((region && region !== element) || !shown(element)) continue;
     const box = element.getBoundingClientRect();
     const outside = box.width > 0 && (box.right > width + 1 || box.left < -1);
@@ -767,6 +806,33 @@ export const measurePage = `(() => {
   const actions = [...document.querySelectorAll('button, a[href], input, select, textarea, summary')].filter(shown);
   const clipped = actions.filter(element => {
     if (element.closest(scrollRegions)) return false;
+    const region = element.closest(structureSelector);
+    const measured = structureMeasurements.get(region);
+    if (measured && region !== element) {
+      measured.actionsChecked++;
+      const limits = () => {
+        const box = region.getBoundingClientRect();
+        const left = box.left + region.clientLeft;
+        return { left, right: left + region.clientWidth };
+      };
+      const inside = () => {
+        const box = element.getBoundingClientRect(), bounds = limits();
+        return box.left >= bounds.left - 1 && box.right <= bounds.right + 1;
+      };
+      if (inside()) return false;
+      measured.offscreenActions++;
+      const original = region.scrollLeft;
+      let reachable = false;
+      try {
+        if (measured.horizontalScrollable) {
+          const box = element.getBoundingClientRect(), bounds = limits();
+          region.scrollLeft += box.left < bounds.left ? box.left - bounds.left : box.right - bounds.right;
+          reachable = inside();
+        }
+      } finally { region.scrollLeft = original; }
+      if (!reachable) measured.unreachableActions.push(describe(element));
+      return !reachable;
+    }
     const box = element.getBoundingClientRect();
     return box.right > width + 1 || box.left < -1;
   }).map(describe);
@@ -789,6 +855,7 @@ export const measurePage = `(() => {
     navigation: { narrow, toggleShown: !!toggle && shown(toggle), linksShown: !!links && shown(links) },
     headingWithinWidth: !!headingBox && headingBox.left >= -1 && headingBox.right <= width + 1,
     animations: document.getAnimations().length,
+    structureRegions: [...structureMeasurements.values()],
     scrollRegions: [...document.querySelectorAll(scrollRegions)].filter(shown).map(region => ({
       fits: region.getBoundingClientRect().right <= width + 1, scrolls: region.scrollWidth > region.clientWidth,
       focusable: region.tabIndex === 0, named: !!region.getAttribute('aria-label') })),
@@ -942,6 +1009,7 @@ export const auditContentReady = (checks) => `(${JSON.stringify(checks)}).every(
 /** Runs after every fresh navigation, before any layout/contrast/focus measurement. */
 export async function prepareAuditPage({ tab, page, evaluate, ready, fulfilled }) {
   const interactions = [];
+  if (page.initialContent) await ready(tab, auditContentReady(page.initialContent), `${page.name}: initial content`);
   for (const [stepIndex, step] of (page.preparation ?? []).entries()) {
     const before = fulfilled.length;
     const started = Date.now();
@@ -1683,6 +1751,8 @@ export function assertAudit(audit, manifest, responses, origin, budgets = {}, {
       || actualBarWidths.some((width, index) => !Number.isFinite(width) || Math.abs(width - expectedBarWidths[index]) > 0.1))
       failures.push(`${where}: visual bar widths do not represent the reported counts`);
   }
+  const expectedStructureRegions = { 'structure functions': ['table'], 'structure modules': ['table', 'table'],
+    'structure module detail': ['table'], 'structure entity detail': ['preview', 'preview'] };
   for (const entry of layout) {
     const where = `${entry.page} @ ${entry.viewport} (${entry.scheme})`;
     if (entry.pageOverflowPx > 1) failures.push(`${where}: page scrolls horizontally by ${entry.pageOverflowPx}px: ${entry.overflow.join('; ')}`);
@@ -1695,6 +1765,25 @@ export function assertAudit(audit, manifest, responses, origin, budgets = {}, {
     if (entry.animations !== 0) failures.push(`${where}: ${entry.animations} animations under reduced motion`);
     for (const region of entry.scrollRegions) if (!region.fits || !region.focusable || !region.named)
       failures.push(`${where}: scroll region ${JSON.stringify(region)}`);
+    const expectedKinds = expectedStructureRegions[entry.page] ?? [];
+    const actual = entry.structureRegions;
+    if (!Array.isArray(actual) || JSON.stringify(actual.map(region => region?.kind)) !== JSON.stringify(expectedKinds)) {
+      failures.push(`${where}: missing or unexpected Structure scroll-region evidence`);
+      continue;
+    }
+    for (const region of actual) {
+      const x = region.horizontalOverflow, y = region.verticalOverflow;
+      if (!Number.isFinite(x) || x < 0 || !Number.isFinite(y) || y < 0 || !region.fits || !region.named || typeof region.name !== 'string' || !region.name.trim()
+        || region.horizontalScrollable !== (x > 0) || region.verticalScrollable !== (y > 0)
+        || region.focusable !== (x > 0 || y > 0)
+        || !Number.isInteger(region.actionsChecked) || !Number.isInteger(region.offscreenActions)
+        || region.offscreenActions < 0 || region.actionsChecked < region.offscreenActions
+        || !Array.isArray(region.unreachableActions) || region.unreachableActions.length)
+        failures.push(`${where}: Structure scroll region ${JSON.stringify(region)}`);
+    }
+    if (entry.page === 'structure entity detail' && actual.length === 2
+      && (actual[0].focusable !== false || actual[1].focusable !== true || !(actual[1].verticalOverflow > 0)))
+      failures.push(`${where}: expected a fitting prototype and an overflowing body preview`);
   }
   for (const entry of contrast) {
     const where = `${entry.page} @ ${entry.viewport} (${entry.scheme})`;
@@ -1708,6 +1797,15 @@ export function assertAudit(audit, manifest, responses, origin, budgets = {}, {
   }
   for (const entry of focus) {
     if (entry.stops.length < 3) failures.push(`${entry.page} (${entry.scheme}): only ${entry.stops.length} Tab stops`);
+    const desktop = layout.find(record => record.page === entry.page && record.scheme === entry.scheme && record.viewport === 'desktop 1440x900');
+    for (const region of Array.isArray(desktop?.structureRegions) ? desktop.structureRegions.filter(Boolean) : []) {
+      const target = (region.kind === 'table' ? 'div' : 'pre') + ' ' + JSON.stringify(region.name?.slice(0, 40));
+      for (const direction of ['forward', 'backward']) {
+        const count = entry.stops.filter(stop => stop.target === target && stop.direction === direction).length;
+        if (count !== (region.focusable ? 1 : 0))
+          failures.push(`${entry.page} (${entry.scheme}): expected ${region.focusable ? 1 : 0} ${direction} Tab stops for ${target}, found ${count}`);
+      }
+    }
     for (const stop of entry.stops) {
       if (!stop.focusVisible || stop.outlineStyle === 'none' || stop.outlineWidth < 2 || stop.contrast === null || stop.contrast < 3 || !stop.inViewport || !stop.unobscured)
         failures.push(`${entry.page} (${entry.scheme}): focus ${JSON.stringify(stop)}`);

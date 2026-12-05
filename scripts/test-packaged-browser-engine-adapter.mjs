@@ -19,7 +19,8 @@ function modeledPage(page, { omitRead, omitContent, hidden = false, status = 200
   };
   const invoke = (predicate, arg) => runInNewContext(`(${predicate.toString()})(arg)`, { document, arg });
   const target = {
-    async goto(url) { assert.equal(url, origin + page.path); nodes.clear(); actions.length = 0; },
+    async goto(url) { assert.equal(url, origin + page.path); nodes.clear(); actions.length = 0;
+      for (const check of page.initialContent ?? []) nodes.set(check.selector, { textContent: check.text, getClientRects: () => [{}] }); },
     async waitForFunction(predicate, arg) {
       assert.equal(typeof predicate, 'function', 'CSP-safe predicates must not be eval strings');
       assert.ok(invoke(predicate, arg), `${page.name}: missing populated content`);

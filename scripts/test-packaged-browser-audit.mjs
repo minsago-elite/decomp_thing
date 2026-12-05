@@ -103,6 +103,16 @@ function jobFilterEvidence() {
   }) };
 }
 const fileBinding = () => ({ jobId: fileOpenContract.jobId, runId: fileOpenContract.runId, revisionId: fileOpenContract.revisionId });
+function modeledStructureRegions(page) {
+  const region = (kind, name, y = 0) => ({ kind, name, named: true, fits: true,
+    horizontalOverflow: 0, verticalOverflow: y, horizontalScrollable: false, verticalScrollable: y > 0,
+    focusable: y > 0, actionsChecked: 0, offscreenActions: 0, unreachableActions: [] });
+  if (page === 'structure functions') return [region('table', 'Functions')];
+  if (page === 'structure modules') return [region('table', 'Summary'), region('table', 'Modules')];
+  if (page === 'structure module detail') return [region('table', 'Owned functions')];
+  if (page === 'structure entity detail') return [region('preview', 'Recorded prototype'), region('preview', 'Recorded decompiler output', 300)];
+  return [];
+}
 function clean(captures = cleanCaptures) {
   const fixtures = auditFixtures(repo, manifest.buildId);
   const matrix = fixtures.pages.flatMap(({ name: page }) => auditViewports.flatMap(viewport =>
@@ -135,11 +145,13 @@ function clean(captures = cleanCaptures) {
     profile: auditProfileEvidence('reference'),
     layout: matrix.map(identity => ({ ...identity, pageOverflowPx: 0, overflow: [], overflowCount: 0, clippedActions: [], smallTargets: [],
       headingWithinWidth: true, navigation: { narrow: true, toggleShown: true, linksShown: false }, animations: 0,
-      scrollRegions: [{ fits: true, scrolls: true, focusable: true, named: true }] })),
+      scrollRegions: [{ fits: true, scrolls: true, focusable: true, named: true }], structureRegions: modeledStructureRegions(identity.page) })),
     contrast: matrix.filter(entry => ['desktop 1440x900', 'reflow 320'].includes(entry.viewport)).map(identity => ({ ...identity,
       measured: 40, minimum: 4.8, failures: [], failureCount: 0, unsupported: [], tokens: Object.fromEntries(auditTokenKinds.map(kind => [kind, 1])) })),
     focus: fixtures.pages.flatMap(({ name: page }) => ['light', 'dark'].map(scheme => ({ page, scheme,
-      stops: [{ ...stop }, { ...stop, key: 2 }, { ...stop, key: 3 }] }))),
+      stops: [{ ...stop }, { ...stop, key: 2 }, { ...stop, key: 3 },
+        ...modeledStructureRegions(page).filter(region => region.focusable).flatMap(region =>
+          ['forward', 'backward'].map(direction => ({ ...stop, key: 4, direction, target: 'pre ' + JSON.stringify(region.name) }))) ] }))),
     interactions,
     unmapped: [],
     fulfilled: [...filterRequests, ...opened.fulfilled],
@@ -1084,7 +1096,8 @@ test('expanded pages expose bound populated fixtures, including a virtualized lo
 // Dependency-free DOM models test the actual measurement/predicate strings. These controls
 // are not browser rendering evidence; the packaged CI run supplies that qualification.
 function contentModel(page, { omitRead = null, omitContent = null, onRead = () => {} } = {}) {
-  const nodes = new Map();
+  const nodes = new Map((page.initialContent ?? []).map(check => [check.selector,
+    { textContent: check.text, getClientRects: () => [{}] }]));
   const fulfilled = []; const actions = [];
   const document = {
     body: { innerText: page.rendered },
@@ -1119,7 +1132,7 @@ test('shells are not populated activity, chart/table, validation receipt or high
     await prepareAuditPage({ tab: null, page, ...model });
     assert.equal(await model.evaluate(null, auditPageReady(page, true)), true);
     assert.deepEqual(model.actions, page.preparation.map(step => step.action));
-    for (const selector of [...model.nodes.keys()]) {
+    for (const selector of new Set(page.preparation.flatMap(step => step.content.map(check => check.selector)))) {
       const element = model.nodes.get(selector);
       model.nodes.delete(selector);
       assert.equal(await model.evaluate(null, auditPageReady(page, true)), false, `missing ${selector}`);
@@ -1262,7 +1275,7 @@ test('evidence fixtures preserve attempt identity, validation owner commitments 
 
 function geometryModel({ exempt = false, overflow = 'auto', outsideChild = false, visible = true,
   filePicker = false, filePickerOutside = false } = {}) {
-  const selectors = '.source-rows, .retained-case-table, .log-viewport, .structure-table, .structure-preview';
+  const selectors = '.source-rows, .retained-case-table, .log-viewport';
   const node = (name, right = 300, left = 0) => ({
     tagName: name.toUpperCase(), id: '', classList: [], textContent: name, tabIndex: 0,
     clientWidth: 300, scrollWidth: 300,
@@ -1319,6 +1332,98 @@ test('measurement and verdict reject bounded non-exempt scrolling and clipping w
   assert.equal(measured.overflowCount, 0);
   const audit = clean(); Object.assign(audit.layout[0], measured);
   assert.deepEqual(verdict(audit), []);
+});
+
+// A clipped action is outside its own table viewport even though the page itself fits.
+// Model actual scrollLeft movement separately from the CSS overflow declaration.
+function structureTableGeometry({ overflowX = 'auto', moves = true } = {}) {
+  const selector = '.structure-table, .structure-preview';
+  const rect = (left, right) => ({ left, right, width: right - left, height: 32 });
+  const node = (tag, text) => ({ tagName: tag.toUpperCase(), id: '', classList: [], textContent: text,
+    tabIndex: 0, clientWidth: 300, scrollWidth: 300, clientHeight: 32, scrollHeight: 32, clientLeft: 0,
+    closest: () => null, matches: () => false, checkVisibility: () => true,
+    getBoundingClientRect: () => rect(0, 300), getAttribute: () => 'Functions' });
+  const table = node('div', 'Functions');
+  table.scrollWidth = 900; table.classList = ['structure-table'];
+  let scroll = 0;
+  Object.defineProperty(table, 'scrollLeft', { get: () => scroll,
+    set: value => { if (moves) scroll = Math.min(600, Math.max(0, value)); } });
+  table.matches = query => query === '.structure-table';
+  table.closest = query => query === selector ? table : null;
+  const link = node('a', 'far function'); link.clientWidth = 50; link.scrollWidth = 50;
+  link.getBoundingClientRect = () => rect(500 - scroll, 550 - scroll);
+  link.closest = table.closest;
+  const heading = node('h1', 'Structure'); const toggle = node('button', 'Navigation');
+  const document = {
+    scrollingElement: { clientWidth: 320, scrollWidth: 320 },
+    body: { querySelectorAll: () => [table, link, heading] },
+    querySelectorAll(query) {
+      if (query === selector) return [table];
+      if (query.startsWith('button, a[href]')) return [link];
+      return [];
+    },
+    querySelector(query) {
+      return query === 'main h1' ? heading : query === '.navigation-toggle' ? toggle : null;
+    },
+    getAnimations: () => [],
+  };
+  const result = runInNewContext(measurePage, { document, innerWidth: 320, innerHeight: 640, devicePixelRatio: 1,
+    matchMedia: () => ({ matches: true }),
+    getComputedStyle: () => ({ visibility: 'visible', display: 'block', overflowX, overflowY: 'auto' }),
+  });
+  assert.equal(scroll, 0, 'measurement must restore the original scroll offset');
+  return result;
+}
+
+test('Structure table exemption requires real horizontal scrolling and reachable actions; clipped link fails the verdict', () => {
+  const apply = measured => {
+    const audit = clean();
+    Object.assign(audit.layout.find(record => record.page === 'structure functions' && record.viewport === 'reflow 320'), measured);
+    return verdict(audit);
+  };
+  const positive = structureTableGeometry();
+  assert.equal(positive.overflowCount, 0);
+  assert.equal(positive.clippedActions.length, 0);
+  assert.equal(positive.structureRegions[0].horizontalScrollable, true);
+  assert.equal(positive.structureRegions[0].offscreenActions, 1);
+  assert.deepEqual(apply(positive), []);
+  for (const options of [{ overflowX: 'hidden' }, { overflowX: 'clip' }, { moves: false }]) {
+    const negative = structureTableGeometry(options);
+    assert.equal(negative.pageOverflowPx, 0);
+    assert.equal(negative.structureRegions[0].horizontalScrollable, false);
+    assert.equal(negative.clippedActions.length, 1);
+    assert.match(negative.clippedActions[0], /far function/);
+    const rejected = apply(negative).join('\n');
+    assert.match(rejected, /non-exempt horizontal overflow/);
+    assert.match(rejected, /actions outside the viewport:.*far function/);
+    assert.match(rejected, /Structure scroll region/);
+  }
+});
+
+test('Structure evidence rejects extra fitting stops, missing overflowing stops and missing regions', () => {
+  const page = 'structure entity detail';
+  const modify = mutator => {
+    const audit = clean();
+    mutator(audit.layout.find(record => record.page === page), audit.focus.find(record => record.page === page));
+    return verdict(audit).join('\n');
+  };
+  assert.match(modify(layout => { layout.structureRegions[0].focusable = true; }), /Structure scroll region/);
+  assert.match(modify(layout => { layout.structureRegions[1].focusable = false; }), /Structure scroll region/);
+  assert.match(modify(layout => { layout.structureRegions = []; }), /missing or unexpected Structure scroll-region evidence/);
+  assert.match(modify((_layout, focus) => { focus.stops.push({ ...stop, direction: 'forward', target: 'pre "Recorded prototype"' }); }),
+    /expected 0 forward Tab stops for pre "Recorded prototype"/);
+  assert.match(modify((_layout, focus) => { focus.stops = focus.stops.filter(entry => entry.direction !== 'backward'); }),
+    /expected 1 backward Tab stops for pre "Recorded decompiler output"/);
+});
+
+test('Git refresh cannot substitute for binary metadata readiness on job detail', async () => {
+  const page = interactionPages.find(candidate => candidate.name === 'job detail');
+  assert.equal(page.rendered, 'Binary metadata');
+  const model = contentModel(page);
+  await prepareAuditPage({ tab: null, page, ...model });
+  assert.equal(await model.evaluate(null, auditPageReady(page, true)), true);
+  model.document.body.innerText = 'Repository state was read from the server.';
+  assert.equal(await model.evaluate(null, auditPageReady(page, true)), false);
 });
 
 test('clipped native file-picker internals do not masquerade as page overflow or hide an off-screen control', () => {

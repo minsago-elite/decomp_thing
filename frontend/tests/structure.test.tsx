@@ -342,6 +342,19 @@ it('summarizes recorded totals and diagnostics in the module inventory', async (
   try {
     render(<App basePath="/nested" session={auth} />);
     const summary = await screen.findByRole('table', { name: copy.summaryTitle });
+    const summaryRegion = screen.getByRole('region', { name: copy.summaryTitle });
+    const modulesRegion = screen.getByRole('table', { name: copy.modulesTitle }).closest('.structure-table') as HTMLElement;
+    expect(modulesRegion.getAttribute('aria-label')).toBe(copy.modulesTitle);
+    expect(summaryRegion.tabIndex).toBe(-1);
+    expect(modulesRegion.tabIndex).toBe(-1);
+    let width = 100;
+    Object.defineProperties(summaryRegion, { scrollWidth: { get: () => 200 }, clientWidth: { get: () => width } });
+    fireEvent(window, new Event('resize'));
+    await waitFor(() => expect(summaryRegion.tabIndex).toBe(0));
+    expect(modulesRegion.tabIndex).toBe(-1);
+    width = 200;
+    fireEvent(window, new Event('resize'));
+    await waitFor(() => expect(summaryRegion.tabIndex).toBe(-1));
     expect(within(summary).getByRole('rowheader', { name: copy.summaryKinds.functions })).toBeTruthy();
     expect(screen.getByText(copy.unresolvedCalls).nextElementSibling?.textContent).toBe('1');
     const list = screen.getByRole('table', { name: copy.modulesTitle });
@@ -423,5 +436,35 @@ it('uses identical count units for non-BMP structure preview text and its advert
     render(<App basePath="/nested" session={auth} />);
     const expected = copy.textTruncated.replace('{shown}', String(text.length)).replace('{total}', '5000');
     await screen.findByText(expected);
+  } finally { auth.dispose(); }
+});
+
+it('adds a named Structure scroll stop only while its wrapper actually overflows and updates on resize', async () => {
+  const auth = await session();
+  const detail = fixture<EntityDetail>('entity-detail-function');
+  transport.get.mockResolvedValue({ data: detail });
+  history.replaceState(null, '', `${revision}/functions/fn_0000000000401100`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const prototype = await screen.findByRole('region', { name: copy.textFields.prototype });
+    const body = screen.getByRole('region', { name: copy.textFields.decompiledC });
+    let horizontal = 0, vertical = 0;
+    Object.defineProperties(body, {
+      clientWidth: { get: () => 200 }, scrollWidth: { get: () => 200 + horizontal },
+      clientHeight: { get: () => 100 }, scrollHeight: { get: () => 100 + vertical },
+    });
+    expect(prototype.tabIndex).toBe(-1);
+    expect(body.tabIndex).toBe(-1);
+    vertical = 50;
+    fireEvent(window, new Event('resize'));
+    await waitFor(() => expect(body.tabIndex).toBe(0));
+    expect(prototype.tabIndex).toBe(-1);
+    vertical = 0;
+    horizontal = 40;
+    fireEvent(window, new Event('resize'));
+    expect(body.tabIndex).toBe(0);
+    horizontal = 0;
+    fireEvent(window, new Event('resize'));
+    await waitFor(() => expect(body.tabIndex).toBe(-1));
   } finally { auth.dispose(); }
 });

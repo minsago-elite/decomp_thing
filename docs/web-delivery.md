@@ -183,8 +183,10 @@ populated results each have independent route coverage. The 19-route matrix incl
 the populated managed repository panel on job detail, virtualized attempt logs, source comparison
 and file diff, module inventory, module detail and function entity detail. Each is refreshed
 through its real read control and requires distinctive rendered fixture data before measurement.
-The named, keyboard-focusable log, Structure table and text-preview scrollers are checked
-alongside existing source and evidence regions. These checks do not replace manual assistive
+The named log and Structure regions are checked alongside existing source and evidence
+regions. Structure wrappers enter the Tab order only while their content overflows;
+horizontal overflow is permitted only when it can really scroll and offscreen actions
+can be brought into view. These checks do not replace manual assistive
 technology qualification or establish graph coverage before a graph view ships. Visible input values and placeholders
 are included in contrast measurements. Each explicit action's page, action, context, elapsed time
 and ordered fixture reads are validated against the trusted fixture contract. The finite,
