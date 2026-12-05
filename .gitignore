@@ -1,4 +1,5 @@
 .gradle/
+.gradle-ci-user-home/
 .ci-observations/
 .kotlin/
 .env

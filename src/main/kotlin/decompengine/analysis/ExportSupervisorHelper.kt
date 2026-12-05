@@ -31,10 +31,18 @@ internal object ExportSupervisorHelper {
         operatingSystem.equals("Linux", ignoreCase = true)
 
     /** The pinned supervisor command for [worker]; see [AnalysisNativeIoHelper.beforeLaunch] for its lifecycle. */
-    fun command(worker: List<String>, leftoverGraceMillis: Long): List<String> = commandAt(null, worker, leftoverGraceMillis)
+    fun command(worker: List<String>, leftoverGraceMillis: Long): Command = commandAt(null, worker, leftoverGraceMillis)
 
     /** Fixed verification seam: an alternate path is still checked against this application's reference. */
-    internal fun commandAt(override: Path?, worker: List<String>, leftoverGraceMillis: Long): List<String> {
+    internal fun commandAt(override: Path?, worker: List<String>, leftoverGraceMillis: Long): Command =
+        Command(override, worker, leftoverGraceMillis)
+
+    /** Every instance pins an authenticated supervisor, including when a test supplies its path. */
+    class Command(override: Path?, worker: List<String>, leftoverGraceMillis: Long) {
+        val pinned = pinCommand(override, worker, leftoverGraceMillis)
+    }
+
+    private fun pinCommand(override: Path?, worker: List<String>, leftoverGraceMillis: Long): List<String> {
         AnalysisNativeIoHelper.requireSupportedHost()
         require(leftoverGraceMillis in 0..MAXIMUM_LEFTOVER_GRACE_MILLIS) { "export supervisor leftover grace is out of range" }
         require(worker.isNotEmpty() && worker.all { it.isNotEmpty() && '\u0000' !in it } && Path.of(worker.first()).isAbsolute) {

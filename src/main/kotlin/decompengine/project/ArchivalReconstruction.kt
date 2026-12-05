@@ -11,6 +11,14 @@ import decompengine.analysis.ExportSupervisorHelper
 import decompengine.analysis.GhidraAnalysisException
 import decompengine.analysis.GhidraInvocation
 import decompengine.analysis.GhidraPostScript
+import decompengine.analysis.GhidraProjectLocation
+import decompengine.analysis.PreparedGhidraCommand
+import decompengine.analysis.GhidraCommandKind
+import decompengine.analysis.GhidraProcessStarterKind
+import decompengine.analysis.GhidraInvocationReceipt
+import decompengine.analysis.ModelWithInvocationReceipt
+import java.io.IOException
+import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -77,33 +85,36 @@ data class GhidraProgramModelExportLimits(
 }
 
 class GhidraHeadlessProgramModelAnalyzer private constructor(
-    private val commandFactory: (GhidraInvocation, (String) -> Unit) -> List<String>,
+    private val commandFactory: (GhidraInvocation, (String) -> Unit) -> PreparedGhidraCommand,
     private val limits: GhidraProgramModelExportLimits,
     private val analysisToolSha256: String,
     private val recoveryMode: GhidraProgramModelRecoveryMode,
     private val processStarter: (List<String>, Path) -> Process,
+    private val processStarterKind: GhidraProcessStarterKind,
     private val requiresLaunchPermit: Boolean,
     private val processLaunch: BoundedAnalysisProcessLaunch,
-    private val processTreeFactory: (Process, Duration) -> ExportProcessTree,
+    private val processTreePolicy: ((ExportProcessView) -> ExportProcessTreePolicy)?,
     private val streamCloseSubmitter: (Runnable) -> CompletableFuture<*> = { task -> CompletableFuture.runAsync(task) },
     private val analysisTaskExecutor: Executor = ForkJoinPool.commonPool(),
+    private val prePermitObserver: ((ExportProcessView) -> Unit)? = null,
 ) : ExportBudgetedProgramModelAnalyzer {
     internal constructor(
         commandFactory: (GhidraInvocation) -> List<String>,
         limits: GhidraProgramModelExportLimits = GhidraProgramModelExportLimits(),
         analysisToolSha256: String = UNAUTHENTICATED_ANALYSIS_TOOL_SHA256,
         recoveryMode: GhidraProgramModelRecoveryMode = GhidraProgramModelRecoveryMode.FULL,
-    ) : this({ invocation, _ -> commandFactory(invocation) }, limits, analysisToolSha256, recoveryMode,
-        exportProcessStarter(limits.terminationGrace), false, EXPORT_PROCESS_LAUNCH, ::ExportProcessTree)
+    ) : this({ invocation, checkpoint -> PreparedGhidraCommand.custom(commandFactory(invocation), { checkpoint("while snapshotting custom Ghidra command") }) }, limits, analysisToolSha256, recoveryMode,
+        exportProcessStarter(limits.terminationGrace), GhidraProcessStarterKind.DEFAULT_PROCESS_BUILDER, false,
+        EXPORT_PROCESS_LAUNCH, null)
 
     internal constructor(
         commandFactory: (GhidraInvocation) -> List<String>,
         limits: GhidraProgramModelExportLimits,
         processStarter: (List<String>, Path) -> Process,
         requiresLaunchPermit: Boolean = false,
-    ) : this({ invocation, _ -> commandFactory(invocation) }, limits,
-        UNAUTHENTICATED_ANALYSIS_TOOL_SHA256, GhidraProgramModelRecoveryMode.FULL, processStarter, requiresLaunchPermit,
-        EXPORT_PROCESS_LAUNCH, ::ExportProcessTree)
+    ) : this({ invocation, checkpoint -> PreparedGhidraCommand.custom(commandFactory(invocation), { checkpoint("while snapshotting custom Ghidra command") }) }, limits,
+        UNAUTHENTICATED_ANALYSIS_TOOL_SHA256, GhidraProgramModelRecoveryMode.FULL, processStarter, GhidraProcessStarterKind.INJECTED, requiresLaunchPermit,
+        EXPORT_PROCESS_LAUNCH, null)
 
     constructor(
         limits: GhidraProgramModelExportLimits = GhidraProgramModelExportLimits(),
@@ -111,8 +122,8 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
         recoveryMode: GhidraProgramModelRecoveryMode = GhidraProgramModelRecoveryMode.FULL,
     ) : this({ invocation, checkpoint ->
         BundledGhidra.locate().analysisCommandForOwnedLaunch(invocation, checkpoint)
-    }, limits, analysisToolSha256, recoveryMode, exportProcessStarter(limits.terminationGrace), true, EXPORT_PROCESS_LAUNCH,
-        ::ExportProcessTree)
+    }, limits, analysisToolSha256, recoveryMode, exportProcessStarter(limits.terminationGrace),
+        GhidraProcessStarterKind.DEFAULT_PROCESS_BUILDER, true, EXPORT_PROCESS_LAUNCH, null)
 
     init {
         require(analysisToolSha256.matches(Regex("[0-9a-f]{64}"))) {
@@ -130,27 +141,37 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
             analysisToolSha256 = analysisToolSha256,
             recoveryMode = recoveryMode,
             processStarter = processStarter,
+            processStarterKind = processStarterKind,
             requiresLaunchPermit = requiresLaunchPermit,
             processLaunch = processLaunch,
-            processTreeFactory = processTreeFactory,
+            processTreePolicy = processTreePolicy,
             streamCloseSubmitter = streamCloseSubmitter,
             analysisTaskExecutor = analysisTaskExecutor,
+            prePermitObserver = prePermitObserver,
+        )
+
+    internal fun withPrePermitObserverForTests(observer: (ExportProcessView) -> Unit) =
+        GhidraHeadlessProgramModelAnalyzer(
+            commandFactory, limits, analysisToolSha256, recoveryMode, processStarter, processStarterKind,
+            requiresLaunchPermit, processLaunch, processTreePolicy, streamCloseSubmitter, analysisTaskExecutor, observer,
         )
 
     internal fun withProcessLifecycleForTests(
         controller: BoundedAnalysisProcessLaunch,
-        treeFactory: (Process, Duration) -> ExportProcessTree,
+        treePolicy: (ExportProcessView) -> ExportProcessTreePolicy,
     ): GhidraHeadlessProgramModelAnalyzer = GhidraHeadlessProgramModelAnalyzer(
         commandFactory = commandFactory,
         limits = limits,
         analysisToolSha256 = analysisToolSha256,
         recoveryMode = recoveryMode,
         processStarter = processStarter,
+        processStarterKind = processStarterKind,
         requiresLaunchPermit = requiresLaunchPermit,
         processLaunch = controller,
-        processTreeFactory = treeFactory,
+        processTreePolicy = treePolicy,
         streamCloseSubmitter = streamCloseSubmitter,
         analysisTaskExecutor = analysisTaskExecutor,
+        prePermitObserver = prePermitObserver,
     )
 
     internal fun withStreamCloseSubmitterForTests(
@@ -161,11 +182,13 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
         analysisToolSha256 = analysisToolSha256,
         recoveryMode = recoveryMode,
         processStarter = processStarter,
+        processStarterKind = processStarterKind,
         requiresLaunchPermit = requiresLaunchPermit,
         processLaunch = processLaunch,
-        processTreeFactory = processTreeFactory,
+        processTreePolicy = processTreePolicy,
         streamCloseSubmitter = submitter,
         analysisTaskExecutor = analysisTaskExecutor,
+        prePermitObserver = prePermitObserver,
     )
 
     internal fun withAnalysisTaskExecutorForTests(executor: Executor): GhidraHeadlessProgramModelAnalyzer =
@@ -175,22 +198,29 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
             analysisToolSha256 = analysisToolSha256,
             recoveryMode = recoveryMode,
             processStarter = processStarter,
+            processStarterKind = processStarterKind,
             requiresLaunchPermit = requiresLaunchPermit,
             processLaunch = processLaunch,
-            processTreeFactory = processTreeFactory,
+            processTreePolicy = processTreePolicy,
             streamCloseSubmitter = streamCloseSubmitter,
             analysisTaskExecutor = executor,
+            prePermitObserver = prePermitObserver,
         )
 
     override fun analyze(binaryPath: Path, workDir: Path): RecoveredProgramModel =
-        analyzeInternal(binaryPath, workDir, false, null).first
+        analyzeInternal(binaryPath, workDir, false, null).model
 
     internal fun analyzeWithDeadline(binaryPath: Path, workDir: Path, deadline: AnalysisDeadline): RecoveredProgramModel =
-        analyzeInternal(binaryPath, workDir, false, deadline).first
+        analyzeInternal(binaryPath, workDir, false, deadline).model
+
+    internal fun analyzeWithInvocationReceipt(binaryPath: Path, workDir: Path, deadline: AnalysisDeadline): ModelWithInvocationReceipt {
+        val result = analyzeInternal(binaryPath, workDir, false, deadline)
+        return ModelWithInvocationReceipt(result.model, result.invocationReceipt)
+    }
 
     fun analyzeWithCallSites(binaryPath: Path, workDir: Path): RecoveredProgramWithCallSites {
-        val (model, calls) = analyzeInternal(binaryPath, workDir, true, null)
-        return RecoveredProgramWithCallSites(model, checkNotNull(calls))
+        val result = analyzeInternal(binaryPath, workDir, true, null)
+        return RecoveredProgramWithCallSites(result.model, checkNotNull(result.callSites))
     }
 
     private fun analyzeInternal(
@@ -198,7 +228,7 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
         workDir: Path,
         includeCallSites: Boolean,
         parentDeadline: AnalysisDeadline?,
-    ): Pair<RecoveredProgramModel, RecoveredCallSiteReceipt?> {
+    ): ExportResult {
         val deadline = AnalysisDeadline.start(
             limits.wallClockTimeout.toNanos(), "Ghidra program recovery", parentDeadline,
             AnalysisDeadline.RECOVERY_TIMEOUT_ADVICE,
@@ -226,7 +256,7 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
             val callCandidate = callScriptBytes?.let { uniqueExportCandidate(callOutput, "calls") }
             callScriptBytes?.let { scripts.resolve("ExportRecoveredCallSites.java").writeBytes(it) }
             deadline.checkpoint("before creating export project")
-            val project = workDir.resolve("ghidra_project").createDirectories()
+            val project = GhidraProjectLocation.forWorker(workDir.resolve("ghidra_project").createDirectories(), workDir)
             val postScripts = listOf(GhidraPostScript("ExportProgramModelOwned.java", listOf(
                 exporterSha256, analysisToolSha256, recoveryMode.wireName, output.toAbsolutePath().normalize().pathString,
                 OWNED_MODEL_CANDIDATE_ARGUMENT,
@@ -240,8 +270,14 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
             deadline.checkpoint("before constructing export command")
             val command = commandFactory(GhidraInvocation(project, "archival_reconstruction", binaryPath, scripts, postScripts), deadline::checkpoint)
             deadline.checkpoint("after constructing export command")
-            val exitCode = executeExport(command, workDir, reports, deadline,
+            val launchDirectory = workDir.toAbsolutePath()
+            val directoryText = launchDirectory.toString()
+            PreparedGhidraCommand.validateWorkingDirectory(directoryText, command) {
+                deadline.checkpoint("while snapshotting Ghidra working directory")
+            }
+            val execution = executeExport(command, launchDirectory, directoryText, reports, deadline,
                 listOfNotNull(modelCandidate, callCandidate))
+            val exitCode = execution.exitCode
             deadline.checkpoint("before export result validation")
             require(exitCode == 0) {
                 "Ghidra program recovery failed with exit code $exitCode; see ${reports.resolve("ghidra_stderr.log")}"
@@ -285,24 +321,31 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
                 deadline.checkpoint("before publishing validated call-site evidence")
                 moveExportCandidate(callCandidate, callOutput)
             }
-            model to calls?.copy(path = callOutput.toAbsolutePath().normalize())
+            ExportResult(model, calls?.copy(path = callOutput.toAbsolutePath().normalize()), execution.receipt)
         }
     }
 
+    private data class ExportResult(
+        val model: RecoveredProgramModel,
+        val callSites: RecoveredCallSiteReceipt?,
+        val invocationReceipt: GhidraInvocationReceipt,
+    )
+
     private fun executeExport(
-        command: List<String>,
+        command: PreparedGhidraCommand,
         workDir: Path,
+        directoryText: String,
         reports: Path,
         deadline: AnalysisDeadline,
         outputCandidates: List<Path>,
-    ): Int {
+    ): ExportExecution {
         val remainingNanosAtLaunch = deadline.remainingNanos("before worker launch")
         val process = processLaunch.start(
             deadline::checkpoint,
-            { processStarter(command, workDir) },
+            { processStarter(command.command, workDir) },
             { lateProcess -> stopLateExportProcess(lateProcess, limits.terminationGrace, processLaunch, outputCandidates) },
         )
-        val processTree = processTreeFactory(process, limits.terminationGrace)
+        var processTree = ExportProcessTree(process, limits.terminationGrace)
         val taskSettlements = ArrayList<AtomicBoolean>()
         val captureSettlements = ArrayList<AtomicBoolean>()
         val taskFailures = ConcurrentLinkedQueue<Throwable>()
@@ -333,8 +376,63 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
             )
             diagnosticsPublished = true
         }
+        var callbackSettlement: AtomicBoolean? = null
+        fun <T> awaitLifecycleCallback(name: String, action: () -> T): T {
+            deadline.checkpoint("before pre-permit $name")
+            val settled = AtomicBoolean()
+            val result = CompletableFuture<T>()
+            val actor = Thread({
+                try {
+                    result.complete(action())
+                } catch (failure: Throwable) {
+                    result.completeExceptionally(failure)
+                } finally {
+                    settled.set(true)
+                }
+            }, "ghidra-pre-permit-$name").apply { isDaemon = true }
+            // Only one callback can be outstanding. A cancelled result never acknowledges its actor.
+            callbackSettlement = settled
+            taskSettlements += settled
+            tasks += result
+            try {
+                actor.start()
+            } catch (failure: Throwable) {
+                settled.set(actor.state == Thread.State.NEW)
+                throw failure
+            }
+            try {
+                TimeUnit.NANOSECONDS.timedJoin(actor, minOf(TimeUnit.SECONDS.toNanos(5),
+                    deadline.remainingNanos("during pre-permit $name")))
+                if (actor.isAlive) throw GhidraAnalysisException("Pre-permit $name did not settle")
+                val value = try { result.join() } catch (failed: java.util.concurrent.CompletionException) {
+                    throw failed.cause ?: failed
+                }
+                deadline.checkpoint("after pre-permit $name")
+                return value
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw interrupted
+            } finally {
+                if (actor.isAlive) {
+                    result.cancel(false)
+                    actor.interrupt()
+                }
+            }
+        }
         try {
             deadline.checkpoint("after worker launch")
+            // Callbacks never see the Process: its standard input is the launch channel, and a supervisor's
+            // is also its control pipe, so only this owner may write the permit or close it.
+            val view = LaunchedExportProcessView(process)
+            processTreePolicy?.let { configure ->
+                // The callback returns configuration only; this owner alone builds the replacement
+                // cleanup tree, and only after a timely, settled return.
+                val policy = awaitLifecycleCallback("tree-factory") { configure(view) }
+                processTree = policy.treeFor(process, limits.terminationGrace)
+            }
+            prePermitObserver?.let { observe ->
+                awaitLifecycleCallback("observer") { observe(view) }
+            }
             val supervised = process is SupervisedExportProcess
             if (requiresLaunchPermit || supervised) {
                 // A newly started bundled worker stays inert until its handle is owned here.
@@ -434,7 +532,8 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
                 )
             }
             deadline.checkpoint("after export diagnostics")
-            return process.exitValue()
+            val exitCode = process.exitValue()
+            return ExportExecution(exitCode, GhidraInvocationReceipt.captured(command, directoryText, exitCode, processStarterKind))
         } catch (failure: Throwable) {
             val reported = if (failure is java.util.concurrent.TimeoutException) {
                 try {
@@ -505,7 +604,12 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
                 streamSettlements += settled
                 taskSettlements += settled
                 val closeTask = try { streamCloseSubmitter(Runnable {
-                    try { stream.close() } catch (failure: Throwable) {
+                    try {
+                        if (process is AuthenticatedExportSupervisor && stream === process.outputStream &&
+                            treeResult.confirmedAbsent && treeResult.failure == null) {
+                            process.closeReapedControlPipe { (processTree.remainingCleanupNanosOrNull() ?: 0L) > 0L }
+                        } else stream.close()
+                    } catch (failure: Throwable) {
                         streamCloseFailures.add(failure)
                         throw failure
                     } finally {
@@ -532,10 +636,16 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
                     taskCleanupInterrupted = true
                 }
             }
+            val callbackUnsettled = callbackSettlement?.get() == false
             val allSettlementsConfirmed = taskSettlements.all { it.get() }
             preserveTaskFailures()
             val captureTasksConfirmed = captureSettlements.all { it.get() }
             val streamClosuresConfirmed = streamSettlements.all { it.get() }
+            if (callbackUnsettled) {
+                recordCleanupFailure(GhidraAnalysisException(
+                    "Ghidra export cleanup could not prove pre-permit callback completion within its original window",
+                ))
+            }
             if (!captureTasksConfirmed) {
                 recordCleanupFailure(GhidraAnalysisException(
                     "Ghidra export cleanup could not prove bounded capture/monitor completion within its original window",
@@ -621,6 +731,8 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
         }
     }
 
+    private data class ExportExecution(val exitCode: Int, val receipt: GhidraInvocationReceipt)
+
     private fun readStableProgramModel(path: Path, deadline: AnalysisDeadline): ByteArray {
         return MODEL_ACQUISITION.read(path, path.toAbsolutePath().normalize().parent,
             limits.maximumProgramModelBytes, limits.maximumResidentBytes, deadline)
@@ -629,6 +741,43 @@ class GhidraHeadlessProgramModelAnalyzer private constructor(
     companion object {
         private val EXPORT_PROCESS_LAUNCH = BoundedAnalysisProcessLaunch()
         private val MODEL_ACQUISITION = BoundedProgramModelAcquisitionProcess()
+
+        internal fun forInvocationReceiptTests(
+            command: PreparedGhidraCommand,
+            limits: GhidraProgramModelExportLimits = GhidraProgramModelExportLimits(),
+            processStarter: (List<String>, Path) -> Process,
+        ): GhidraHeadlessProgramModelAnalyzer {
+            require(command.kind != GhidraCommandKind.CUSTOM && command.mainClassIndex != null && command.analysisArgumentsIndex != null) {
+                "Invocation receipt test command must have a typed Java layout"
+            }
+            val mainClassIndex = checkNotNull(command.mainClassIndex)
+            val analysisArgumentsIndex = checkNotNull(command.analysisArgumentsIndex)
+            return GhidraHeadlessProgramModelAnalyzer(
+                { invocation, checkpoint ->
+                    PreparedGhidraCommand.controlledTest(
+                        command.command.take(analysisArgumentsIndex) + invocation.arguments(),
+                        mainClassIndex,
+                        analysisArgumentsIndex,
+                    ) { checkpoint("while snapshotting controlled test Ghidra command") }
+                }, limits, UNAUTHENTICATED_ANALYSIS_TOOL_SHA256,
+                GhidraProgramModelRecoveryMode.FULL, processStarter, GhidraProcessStarterKind.INJECTED,
+                false, EXPORT_PROCESS_LAUNCH, null,
+            )
+        }
+
+        /** Admission seam for malformed/layout boundary controls. Always downgrades to controlled test evidence. */
+        internal fun forInvocationReceiptFactoryTests(
+            factory: (GhidraInvocation, (String) -> Unit) -> PreparedGhidraCommand,
+            processStarter: (List<String>, Path) -> Process,
+        ): GhidraHeadlessProgramModelAnalyzer = GhidraHeadlessProgramModelAnalyzer(
+            { invocation, checkpoint ->
+                val command = factory(invocation, checkpoint)
+                PreparedGhidraCommand.controlledTest(command.command, checkNotNull(command.mainClassIndex),
+                    checkNotNull(command.analysisArgumentsIndex)) { checkpoint("while snapshotting controlled command") }
+            }, GhidraProgramModelExportLimits(), UNAUTHENTICATED_ANALYSIS_TOOL_SHA256,
+            GhidraProgramModelRecoveryMode.FULL, processStarter, GhidraProcessStarterKind.INJECTED,
+            false, EXPORT_PROCESS_LAUNCH, null,
+        )
 
         internal const val UNAUTHENTICATED_ANALYSIS_TOOL_SHA256 =
             "0000000000000000000000000000000000000000000000000000000000000000"
@@ -665,7 +814,7 @@ internal data class ExportProcessRefusal(val pid: Long, val startInstant: java.t
  * The export supervisor's Process. Its standard input is the supervisor's control channel, so a
  * destroy request becomes a control command and can never kill the supervisor ahead of its tree.
  */
-internal class SupervisedExportProcess(private val supervisor: Process) : Process() {
+internal open class SupervisedExportProcess(private val supervisor: Process) : Process() {
     /** Sends one control command; false once the channel is closed. */
     @Synchronized
     fun send(command: Char): Boolean = try {
@@ -692,6 +841,98 @@ internal class SupervisedExportProcess(private val supervisor: Process) : Proces
     override fun onExit(): CompletableFuture<Process> = supervisor.onExit().thenApply { this }
     override fun children(): java.util.stream.Stream<ProcessHandle> = supervisor.children()
     override fun descendants(): java.util.stream.Stream<ProcessHandle> = supervisor.descendants()
+}
+
+/** Constructed only after the pinned supervisor's exec acknowledgement. */
+private class AuthenticatedExportSupervisor(supervisor: Process) : SupervisedExportProcess(supervisor) {
+    fun closeReapedControlPipe(withinCleanupWindow: () -> Boolean) {
+        val pipe = outputStream
+        try {
+            pipe.close()
+        } catch (failure: IOException) {
+            // In OpenJDK 21, ProcessPipeOutputStream.processExited closes its descriptor and replaces
+            // its sink with NullOutputStream. A buffered command can then fail in close's final flush.
+            // FilterOutputStream.close still closes that sink in finally. Any different close outcome,
+            // including an additional exception or a close past cutoff, remains a cleanup failure.
+            if (pipe.javaClass.module !== OutputStream::class.java.module ||
+                pipe.javaClass.name != "java.lang.ProcessImpl\$ProcessPipeOutputStream" ||
+                failure.javaClass != IOException::class.java || failure.cause != null || failure.suppressed.isNotEmpty() ||
+                !isDetachedPipeClose(failure.stackTrace) || !withinCleanupWindow()) throw failure
+        }
+    }
+
+    private fun isDetachedPipeClose(trace: Array<StackTraceElement>): Boolean {
+        val path = listOf(
+            "java.lang.ProcessBuilder\$NullOutputStream.write",
+            "java.io.OutputStream.write",
+            "java.io.BufferedOutputStream.flushBuffer",
+            "java.io.BufferedOutputStream.implFlush",
+            "java.io.BufferedOutputStream.flush",
+            "java.io.FilterOutputStream.close",
+        )
+        return trace.size >= path.size && path.indices.all { index ->
+            val frame = trace[index]
+            frame.moduleName == "java.base" && frame.className + "." + frame.methodName == path[index]
+        }
+    }
+}
+
+/**
+ * What a pre-permit lifecycle callback may see of a launched export process: identity and liveness only.
+ * It offers no stream, no Process and no ProcessHandle, so a callback can neither write the launch permit,
+ * close or write a supervisor's control pipe, nor signal any process.
+ */
+internal interface ExportProcessView {
+    fun pid(): Long
+    fun isAlive(): Boolean
+    fun info(): ProcessHandle.Info
+    /** The PIDs of the process's current direct children, at most [MAXIMUM_CHILD_PIDS]. */
+    fun childPids(): List<Long>
+
+    companion object {
+        const val MAXIMUM_CHILD_PIDS = 256L
+    }
+}
+
+private class LaunchedExportProcessView(private val process: Process) : ExportProcessView {
+    override fun pid(): Long = process.pid()
+    override fun isAlive(): Boolean = process.isAlive
+    override fun info(): ProcessHandle.Info = process.info()
+    override fun childPids(): List<Long> = process.children().use { children ->
+        children.limit(ExportProcessView.MAXIMUM_CHILD_PIDS).map { it.pid() }.toList()
+    }
+    override fun toString(): String = "ExportProcessView(pid=${process.pid()})"
+}
+
+/** A read-only snapshot of a process for observation hooks: its PID and start instant, never a handle. */
+internal data class ExportProcessSnapshot(val pid: Long, val startInstant: java.time.Instant?)
+
+/**
+ * Test-only cleanup configuration that a pre-permit tree-policy callback returns. The callback never
+ * receives a Process, a ProcessHandle or an [ExportProcessTree]: the launch owner alone constructs the
+ * cleanup tree from this policy, so the callback can neither terminate nor kill the launch, nor write
+ * its permit or a supervisor's control pipe. Its [descendantObservation] hook sees only a read-only
+ * [ExportProcessSnapshot] of the root and may hand the tree authored handles to retain.
+ *
+ * This is a language-level boundary for test seams with no production callers, not an OS boundary:
+ * nothing here stops a callback from calling `ProcessHandle.of(pid)` on the PID it can see. Preventing
+ * that would need a separate OS security boundary, which is out of scope.
+ */
+internal class ExportProcessTreePolicy(
+    val nanoTime: () -> Long = System::nanoTime,
+    val sleepNanos: (Long) -> Unit = { TimeUnit.NANOSECONDS.sleep(it) },
+    /** Supplies descendants to retain for the root; null observes the root's real descendants. */
+    val descendantObservation: ((ExportProcessSnapshot, (ProcessHandle) -> Unit) -> Unit)? = null,
+)
+
+// File-private: only the launch owner turns a policy into a tree over the process it owns.
+private fun ExportProcessTreePolicy.treeFor(process: Process, gracefulTermination: Duration): ExportProcessTree {
+    val observe = descendantObservation
+    return if (observe == null) ExportProcessTree(process, gracefulTermination, nanoTime, sleepNanos)
+    else ExportProcessTree(process, gracefulTermination, nanoTime, sleepNanos) { root, retain ->
+        val start = runCatching { root.info().startInstant().orElse(null) }.getOrNull()
+        observe(ExportProcessSnapshot(root.pid(), start), retain)
+    }
 }
 
 /** References retained after unresolved cleanup prevent another launch from assuming capacity. */
@@ -1154,7 +1395,8 @@ private fun startExportProcess(command: List<String>, workDir: Path, termination
 }
 
 /** Launches a pinned supervisor command; the supervisor starts no worker before its launch permit. */
-internal fun startSupervisedExportProcess(supervisorCommand: List<String>, workDir: Path): Process {
+internal fun startSupervisedExportProcess(command: ExportSupervisorHelper.Command, workDir: Path): Process {
+    val supervisorCommand = command.pinned
     AnalysisNativeIoHelper.beforeLaunch(supervisorCommand)
     val started = try {
         ProcessBuilder(supervisorCommand).directory(workDir.toFile()).start()
@@ -1169,7 +1411,7 @@ internal fun startSupervisedExportProcess(supervisorCommand: List<String>, workD
         try { started.outputStream.close() } catch (closeFailure: Throwable) { failure.addSuppressed(closeFailure) }
         throw failure
     }
-    return SupervisedExportProcess(started)
+    return AuthenticatedExportSupervisor(started)
 }
 
 private fun stopLateExportProcess(
