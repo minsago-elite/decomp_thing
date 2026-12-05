@@ -449,7 +449,9 @@ internal class WebRedactionPolicy private constructor(
         private const val CREDENTIAL_KEYS = "api[_-]?key|access[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|" +
             "auth[_-]?token|client[_-]?secret|password|passwd|passphrase|secret|token|(?:proxy-)?authorization"
         private val DOCUMENT_CREDENTIAL_KEY = Regex("(?i)(?:$CREDENTIAL_KEYS|cookie|set-cookie)")
-        private const val URL_SCHEME = "(?i)\\b([a-z][a-z0-9+.-]{1,31}://)"
+        // Every RFC 3986 scheme ends in one of these characters. Deciding on that last character alone covers
+        // one-letter and arbitrarily long schemes in linear time, and a few non-schemes such as "1://" besides.
+        private const val URL_SCHEME = "(?i)((?<=[a-z0-9+.-])://)"
         private val URL_USER_INFO = Regex("$URL_SCHEME[^/\\s:@\"<>]*+(?::[^/\\s@\"<>]*+)?@")
         /** The same field running to the end of a truncated prefix, before any "@" or "/" could end it. */
         private val CUT_URL_USER_INFO = Regex("$URL_SCHEME[^/\\s@\"<>]*+\\z")

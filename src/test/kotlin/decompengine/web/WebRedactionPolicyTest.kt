@@ -48,6 +48,9 @@ class WebRedactionPolicyTest {
         assertEquals("api_key: [redacted], ok", policy.text("api_key: 'k-123', ok"))
         assertEquals("use [redacted] now", policy.text("use sk-abcdefghijklmnopqrstuvwx now"))
         assertEquals("https://[redacted]@example.test/x", policy.text("https://user:pa55@example.test/x"))
+        // The scheme grammar has no minimum or maximum length and need not start at a word boundary.
+        for (scheme in listOf("x", "a".repeat(40), "log_x", "9x"))
+            assertEquals("$scheme://[redacted]@example.test/x", policy.text("$scheme://user:pa55@example.test/x"))
         assertEquals("open [private-path] failed", policy.text("open /srv/decomp-private-store/abc/input.elf failed"))
         assertEquals("[private-path]", policy.text("/home/someone/.config/agent.json"))
         assertEquals("see file://[private-path]", policy.text("see file:///home/someone/x.txt"))
@@ -281,7 +284,7 @@ class WebRedactionPolicyTest {
     @Test fun `exact-byte validation previews carrying a private path or credential are withheld in both spellings`() {
         val outputs = listOf("/tmp/example", "cwd=/home/someone/work\n", "open /srv/decomp-private-store/a/input.elf",
             "C:\\Users\\someone\\secret.txt", "key $canary end", "Authorization: Bearer abcdefghijkl", "password=hunter2",
-            "https://user:pa55@example.test/x")
+            "https://user:pa55@example.test/x", "x://user:pa55@example.test/x")
         for (output in outputs) for (active in listOf(policy, WebRedactionPolicy.BASELINE)) {
             if (active === WebRedactionPolicy.BASELINE && (canary in output || "decomp-private-store" in output)) continue
             val preview = bytePreview(output.toByteArray())
@@ -350,7 +353,7 @@ class WebRedactionPolicyTest {
         for (encoding in listOf(Charsets.UTF_8, Charsets.UTF_16LE, Charsets.UTF_16BE)) {
             fun prefix(ending: String) = ending.toByteArray(encoding).let { tail -> ByteArray(128 - tail.size) { 32 } + tail }
             // The "@" that makes these a credential is byte 129 or later, outside the recorded prefix.
-            for (ending in listOf(" https://user:p4ssw0rd-cut", " postgres://p4ssw0rd-cut", " https://user:")) {
+            for (ending in listOf(" https://user:p4ssw0rd-cut", " postgres://p4ssw0rd-cut", " https://user:", " x://user:p4ssw0rd-cut")) {
                 val cut = bytePreview(prefix(ending), total = 140)
                 assertWithheld(cut, active.json(cut), active)
             }
@@ -714,7 +717,7 @@ class WebRedactionPolicyTest {
         ).apply { isAccessible = true }
         val urlField = policyClass.getDeclaredField("URL_USER_INFO").apply { isAccessible = true }
         val urlPattern = urlField.get(null) as Regex
-        assertEquals("""(?i)\b([a-z][a-z0-9+.-]{1,31}://)[^/\s:@"<>]*+(?::[^/\s@"<>]*+)?@""", urlPattern.pattern)
+        assertEquals("""(?i)((?<=[a-z0-9+.-])://)[^/\s:@"<>]*+(?::[^/\s@"<>]*+)?@""", urlPattern.pattern)
         assertEquals(setOf(RegexOption.IGNORE_CASE), urlPattern.options)
 
         fun signature(match: MatchResult, keepPrefix: Boolean, endOffset: Int = 1): String {
@@ -833,10 +836,10 @@ class WebRedactionPolicyTest {
         assertEquals(true, permitsUrl.invoke(constructor.newInstance("https://alpha@example.test/x")))
         assertEquals(false, permitsUrl.invoke(constructor.newInstance("plain opaque input")))
         val urlMatch = urlPattern.find("https://alpha@example.test/x")!!
-        assertEquals("https://alpha@", urlMatch.value)
-        assertEquals(0..13, urlMatch.range)
-        assertEquals("https://", urlMatch.groups[1]!!.value)
-        assertEquals(0..7, urlMatch.groups[1]!!.range)
+        assertEquals("://alpha@", urlMatch.value)
+        assertEquals(5..13, urlMatch.range)
+        assertEquals("://", urlMatch.groups[1]!!.value)
+        assertEquals(5..7, urlMatch.groups[1]!!.range)
         assertEquals(8, urlMatch.groups[1]!!.range.last + 1)
         assertEquals(13, urlMatch.range.last)
         for (source in corpus) {
