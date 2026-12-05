@@ -246,10 +246,9 @@ when it is enabled again, provided focus is still available.
 Each comparison is bound to the attempt version shown when it was requested. Refreshing the
 attempt to another version discards the comparison, settled or in flight, and asks for a
 new one. An attempt version that recurs later does not revive a discarded comparison. The settled result is also announced through a polite status summary, and the
-section is `aria-busy` while it reads. The read settles in one render, so a Compare
-button that the browser blurred while disabled gets focus back. The control offers
-**Compare again** only after a job record has been compared. A job
-record that lists no latest attempt shows no standing. A response for another job is
+section is `aria-busy` while it reads. The read settles in one render. The control
+offers **Compare again** only after a job record has been compared. A job record
+that lists no latest attempt shows no standing. A response for another job is
 refused, and a confirmed deletion ends the attempt route. This is covered by
 `frontend/tests/attempt-standing.test.tsx`. The real-listener test
 `WebRevisionSourceRoutesTest` covers the earlier attempt's artifact catalog. It checks
