@@ -947,6 +947,8 @@ class WebProductionWorkflowsTest {
     fun `each attempt records its own validated configuration and a later change never rewrites it`() = withRoot { root ->
         val store = JobStore(root); val job = store.createFromUpload("configuration.elf", elfFixture())
         val engines = FakeEngines()
+        lateinit var evidenceRunId: String
+        val selectedEvidenceProfile = selectWebReconstructionStrategy(mapOf("WEB_RECONSTRUCTION_MODE" to "evidence-only")).profile.id
         val first = service(store, adapters(engines)).use { service ->
             service.initializeExistingStorage()
             val attempt = service.requestDurableStart(job.id, version(service, job.id), NewWorkflowAttempt(WorkflowKind.RECONSTRUCT,
@@ -964,7 +966,11 @@ class WebProductionWorkflowsTest {
             val evidence = service.requestDurableStart(job.id, version(service, job.id), NewWorkflowAttempt(WorkflowKind.RECONSTRUCT,
                 WebWorkflowDefaults.RECONSTRUCT_EVIDENCE, harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY), "configured_evidence_01",
                 harnessPrerequisites(acp = ACP_PROVENANCE)).attempt
-            assertNull(assertNotNull(evidence.configuration).harness); assertEquals("evidence-only", evidence.configuration?.mode)
+            assertNull(assertNotNull(evidence.configuration).harness); assertEquals("evidence-only", evidence.configuration.mode)
+            assertEquals(selectedEvidenceProfile, evidence.configuration.profileId)
+            assertEquals(selectedEvidenceProfile, webRun(evidence).getValue("configuration").jsonObject.getValue("profileId").jsonPrimitive.content)
+            assertEquals(WorkflowRunState.COMPLETED, evidence.state)
+            evidenceRunId = evidence.runId
             attempt
         }
         val changed = ACP_PROVENANCE.copy(configurationSha256 = "b".repeat(64),
@@ -978,6 +984,8 @@ class WebProductionWorkflowsTest {
             assertEquals("b".repeat(64), second.configuration?.harness?.configurationSha256)
             val retained = service.presentation(job.id).snapshot!!.attempts.single { it.runId == first.runId }
             assertEquals(first.configuration, retained.configuration, "a later admission rewrote earlier provenance")
+            val reopenedEvidence = service.presentation(job.id).snapshot!!.attempts.single { it.runId == evidenceRunId }
+            assertEquals(selectedEvidenceProfile, reopenedEvidence.configuration?.profileId)
             // A keyed replay returns the original record, not one derived from the current configuration.
             val replay = service.requestDurableStart(job.id, expected, NewWorkflowAttempt(WorkflowKind.RECONSTRUCT,
                 WebWorkflowDefaults.RECONSTRUCT_AGENT, harnessCapabilityId = "agent-acp"), "configured_reconstruct_2",
@@ -1117,6 +1125,61 @@ class WebProductionWorkflowsTest {
         val unreproducible = WebAdmittedHarness.of(WebAgentHarness.ACP, WorkflowAttemptHarness("acp", "fixture-agent", 1, 1, null, null, false))
         assertFailsWith<WebHarnessConfigurationChanged> { unreproducible.requireResolved(ACP_PROVENANCE.stableDescriptor) }
         assertNull(WebAdmittedHarness.of(WebAgentHarness.ACP, null).expectedDescriptor, "an unchecked admission invented provenance")
+    }
+
+    @Test
+    fun `removing admitted ACP configuration refuses reconstruction and repair through the shared resolution boundary`() = withRoot { root ->
+        val config = root.resolve("acp.json")
+        val environment = mapOf("ACP_CONFIG_FILE" to config.toString())
+        val store = JobStore(root.resolve("jobs"))
+        val job = store.createFromUpload("removed-config.elf", elfFixture())
+        val engines = FakeEngines()
+        val pending = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
+        val adapters = adapters(engines)
+        fun provision(): WebWorkflowPrerequisites {
+            Files.copy(Path.of("config/acp-v1.example.json"), config)
+            Files.setPosixFilePermissions(config, java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
+            val provenance = WebHarnessReadinessProjector.harnessFacts(environment).getValue(WebAgentHarness.ACP).provenance
+            return harnessPrerequisites(acp = assertNotNull(provenance))
+        }
+        WebJobService(store, JobAnalyzer { _, _ -> error("legacy fallback") },
+            JobReconstructor { _, _ -> error("legacy fallback") }, Executor { pending.add(it) },
+            durableAdapters = adapters, attemptStoreFactory = { WorkflowAttemptStore.open(it, Clock.systemUTC()) }).use { service ->
+            service.initializeExistingStorage()
+            // Produce inert retained input for repair using the separate evidence-only option.
+            val evidence = service.requestDurableStart(job.id, version(service, job.id),
+                NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, WebWorkflowDefaults.RECONSTRUCT_EVIDENCE,
+                    harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY), "removed_config_evidence").attempt
+            pending.remove().run()
+            val revision = assertNotNull(service.getAttempt(job.id, evidence.runId).candidate).revisionId
+            // Inert engines invoke exactly the same resolution used by production, but never run a
+            // binary, create a repair session, or launch an agent. The production gates stay intact.
+            engines.reconstructBody = { _, _, progress ->
+                val admitted = assertNotNull(engines.harnesses.last())
+                selectWebReconstructionStrategy(environment, progress, expectedHarnessDescriptor = admitted.expectedDescriptor)
+                error("removed configuration resolved")
+            }
+            engines.repairBody = {
+                val admitted = assertNotNull(engines.harnesses.last())
+                decompengine.acp.AcpHarnessFactory.resolveAdmitted(environment, admitted.expectedDescriptor)
+                error("removed configuration resolved")
+            }
+            for ((index, request) in listOf(
+                NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, WebWorkflowDefaults.RECONSTRUCT_AGENT, harnessCapabilityId = "agent-acp"),
+                NewWorkflowAttempt(WorkflowKind.REPAIR, WebWorkflowDefaults.REPAIR, revision, "agent-acp")
+            ).withIndex()) {
+                val ready = provision()
+                val queued = service.requestDurableStart(job.id, version(service, job.id), request, "removed_config_start_$index", ready).attempt
+                assertEquals(WorkflowRunState.QUEUED, queued.state)
+                assertNotNull(queued.configuration?.harness?.configurationSha256)
+                Files.delete(config)
+                pending.remove().run()
+                val refused = service.getAttempt(job.id, queued.runId)
+                assertEquals(WorkflowRunState.FAILED, refused.state)
+                assertEquals(WorkflowTerminalReason.REFUSED, refused.terminalReason)
+                assertEquals(queued.configuration, refused.configuration)
+            }
+        }
     }
 
     @Test

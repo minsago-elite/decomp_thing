@@ -69,8 +69,7 @@ internal interface WebWorkflowEngines {
                 // The explicit request mode and harness replace the legacy environment choices.
                 var selected = environment + (WEB_RECONSTRUCTION_MODE_KEY to mode.configurationValue)
                 if (harness != null) selected = selected + ("ACP_HARNESS" to harness.selector)
-                val strategy = selectWebReconstructionStrategy(selected, progress)
-                harness?.requireResolved(strategy.harnessProvenance?.stableDescriptor)
+                val strategy = selectWebReconstructionStrategy(selected, progress, expectedHarnessDescriptor = harness?.expectedDescriptor)
                 Files.createDirectories(reportsDirectory)
                 Files.writeString(reportsDirectory.resolve("reconstruction_harness_selection.json"), renderWebReconstructionHarnessSelection(strategy))
                 ArchivalReconstructionService(GhidraHeadlessProgramModelAnalyzer.bundled(), strategy.reconstructor,
@@ -80,7 +79,7 @@ internal interface WebWorkflowEngines {
             override fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: WebAdmittedHarness,
                 owner: RepairPublicationOwner?): WebRepairResult {
                 val configuration = RepairRuntimeConfiguration("generated-c-make-v1", reportsDirectory.resolve("repair_history.json"),
-                    harnessOverride = harness.selector)
+                    harnessOverride = harness.selector, expectedHarnessDescriptor = harness.expectedDescriptor)
                 return SecureRepairRuntime.open(configuration).use { runtime ->
                     // The gate made the sole selection; refuse before any repair if it is not the admitted one.
                     harness.requireResolved(runtime.harnessProvenance)
@@ -121,7 +120,7 @@ internal data class WebAdmittedHarness(val harness: WebAgentHarness, val expecte
 }
 
 /** The harness resolved at execution differs from the one recorded at admission; nothing ran under it. */
-internal class WebHarnessConfigurationChanged : RuntimeException("the agent harness configuration changed after admission")
+internal typealias WebHarnessConfigurationChanged = decompengine.acp.AcpHarnessConfigurationChanged
 
 private const val WEB_RECONSTRUCTION_MODE_KEY = "WEB_RECONSTRUCTION_MODE"
 private const val REPAIR_ITERATIONS = 5
@@ -222,6 +221,7 @@ internal class ReconstructWorkflowAdapter(
     private val agent = mode == WebReconstructionMode.AGENT
     override val harnessCapabilityId: String = harness?.capabilityId ?: EVIDENCE_ONLY_CAPABILITY
     override val workflow = WorkflowKind.RECONSTRUCT
+    override val reconstructionProfileId = webReconstructionProfile(mode).id
     // Agent attempts reconcile their journals read-only (#2018). No continuation is registered, so POST R/recover
     // still reports resume as RESUME_UNSUPPORTED (live resume is #2020); an explicit retry starts a fresh attempt.
     override val checkpoints: DurableWebWorkflowCheckpointPolicy? = if (agent) AgentSessionCheckpointPolicy() else null

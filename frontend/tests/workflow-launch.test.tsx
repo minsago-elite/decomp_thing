@@ -76,6 +76,21 @@ it('describes every server option and allows an explicit choice only among suppo
   expect(screen.queryByText(/workflow-build/)).toBeNull();
 });
 
+it.each([
+  ['workflow-reconstruct-agent-acp', 'Reconstruction: configured agent', 'MODULE_COMPILATION_UNQUALIFIED', 'generated-C compilation must be contained and qualified'],
+  ['workflow-repair-agent-acp', 'Repair: configured agent', 'REPAIR_VALIDATOR_UNQUALIFIED', 'the contained repair validator must be qualified'],
+  ['workflow-explore-tools', 'Exploration: local tools', 'EXPLORATION_HELPERS_UNQUALIFIED', 'exploration helper ownership and cancellation must be qualified'],
+])('reports qualification guidance for disabled %s', (id, label, reasonCode, requirement) => {
+  mount({ capabilities: launchBootstrap.capabilities.map(option => option.id === id
+    ? { ...option, state: 'unavailable', reasonCode, message: 'Qualification required.' } : option) });
+  const control = screen.getByLabelText<HTMLInputElement>(label);
+  expect(control.disabled).toBe(true);
+  const facts = document.getElementById(control.getAttribute('aria-describedby')!)!;
+  expect(facts.textContent).toContain(`Requirement: ${requirement}`);
+  expect(within(facts).getByRole('link', { name: 'Open the runtime status page' }).getAttribute('href')).toBe('/nested/runtime');
+  expect(transport.post).not.toHaveBeenCalled();
+});
+
 it('labels omitted older-server harness facts as not reported without inferring provenance', () => {
   mount({ capabilities: fixture<Bootstrap>('legacy-bootstrap-before-configuration').capabilities });
   expect(screen.getAllByText('This server did not report harness provenance for this option.')).toHaveLength(2);

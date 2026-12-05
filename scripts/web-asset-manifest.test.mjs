@@ -260,13 +260,18 @@ test('source and graph modules must stay outside the initial closure', () => {
 });
 
 test('only the three fixed built-in prerequisite navigation URLs are reviewed, never remote loads', () => {
+  const renderer = { chunk: 'assets/renderer.js', exports: ['jsx'] };
+  const prefix = 'import {jsx as h} from "./renderer.js";';
+  const check = source => assertNoRemoteLoads(prefix + source, 'assets/fixture.js', renderer);
   for (const number of [76, 77, 79]) {
     const url = `https://github.com/minsago-elite/decomp_thing/issues/${number}`;
     for (const quote of ['"', "'", '`']) {
-      assert.doesNotThrow(() => assertNoRemoteLoads(`h(${quote}a${quote}, { href: ${quote}${url}${quote}, rel: ${quote}noreferrer${quote}, children: label })`, 'fixture'));
+      assert.doesNotThrow(() => check(`h(${quote}a${quote}, { href: ${quote}${url}${quote}, rel: ${quote}noreferrer${quote}, children: label })`));
     }
+    assert.throws(() => assertNoRemoteLoads(`h("a", {href: "${url}", rel: "noreferrer"})`, 'assets/fixture.js', renderer), /loads a remote resource/);
     const anchor = `h("a", { href: "${url}", rel: "noreferrer", children: label });`;
-    for (const source of [`import("${url}")`, `new Worker("${url}")`, `<script src="${url}"></script>`,
+    for (const source of [`unrelated("a", { href: "${url}", rel: "noreferrer", children: label })`,
+      `function shadow(h) { return ${anchor} }`, `import {jsx as other} from "./unrelated.js"; other("a", {href: "${url}", rel: "noreferrer"})`,`import("${url}")`, `new Worker("${url}")`, `<script src="${url}"></script>`,
       `body { background: url("${url}") }`, `fetch("${url}")`, `fetch(\`${url}\`)`,
       `navigator.sendBeacon("${url}", privateData)`, `h("img", {src: "${url}"})`,
       `h("script", {src: "${url}"})`, `h("link", {href: "${url}", rel: "stylesheet"})`,
@@ -279,12 +284,12 @@ test('only the three fixed built-in prerequisite navigation URLs are reviewed, n
       `// ${anchor}`, `const markup = '${anchor}';`,
       anchor + `fetch("${url}")`, anchor + `navigator.sendBeacon("${url}", privateData)`,
       anchor + `h("img", {src: "${url}"})`]) {
-      assert.throws(() => assertNoRemoteLoads(source, 'fixture'), /loads a remote resource/);
+      assert.throws(() => check(source), /loads a remote resource/);
     }
     for (const unreviewed of [url + '/other', url + '?redirect=https://evil.test', url + '#extra',
       url.replace('github.com', 'github.com.evil.test'), url.replace('github.com', 'github.com@evil.test'),
       url.replace('github.com', 'github.com:8443'), url.replace('https:', 'http:')]) {
-      assert.throws(() => assertNoRemoteLoads(`h("a", { href: "${unreviewed}", rel: "noreferrer" })`, 'fixture'), /loads a remote resource/);
+      assert.throws(() => check(`h("a", { href: "${unreviewed}", rel: "noreferrer" })`), /loads a remote resource/);
     }
   }
   assert.throws(() => assertNoRemoteLoads('const link = "https://github.com/minsago-elite/decomp_thing/issues/80"', 'fixture'), /loads a remote resource/);
@@ -292,11 +297,46 @@ test('only the three fixed built-in prerequisite navigation URLs are reviewed, n
 
 test('actual producer refuses prerequisite URLs used for fetch, beacon and compiled resources', async t => {
   const url = 'https://github.com/minsago-elite/decomp_thing/issues/79';
-  for (const source of [`fetch("${url}")`, `navigator.sendBeacon("${url}", privateData)`, `h("img", {src: "${url}"})`]) {
+  for (const source of [`fetch("${url}")`, `navigator.sendBeacon("${url}", privateData)`, `h("img", {src: "${url}"})`,
+    `unrelated("a", {href: "${url}", rel: "noreferrer", children: label})`]) {
     const root = fixture(t, true);
     writeFileSync(join(root, 'dist/assets/index-abc12345.js'), source);
     await assert.rejects(buildBundleReport(pathToFileURL(root + '/')), /loads a remote resource/);
   }
+});
+
+test('actual producer binds anchor exceptions to the verified renderer bytes and imported export', async t => {
+  const root = fixture(t, true);
+  const dist = join(root, 'dist');
+  const chunk = 'assets/renderer.js';
+  const facade = 'assets/jsx-renderer.js';
+  const rendererBytes = 'export function r(type, props) { return {type, props}; }';
+  const facadeBytes = 'import {r as render} from "./renderer.js"; export {render as jsx, render as jsxs};';
+  const hash = text => createHash('sha256').update(text).digest('hex');
+  writeFileSync(join(dist, chunk), rendererBytes);
+  writeFileSync(join(dist, facade), facadeBytes);
+  const manifestPath = join(dist, '.vite/manifest.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  manifest.renderer = { file: chunk };
+  manifest.facade = { file: facade, name: 'jsx-renderer', isEntry: true, imports: ['renderer'] };
+  manifest['index.html'].imports.push('renderer');
+  writeFileSync(manifestPath, JSON.stringify(manifest));
+  writeFileSync(join(root, 'bundle-composition.json'), JSON.stringify([{ chunk, owner: 'preact',
+    jsxRenderer: { sha256: hash(rendererBytes), facade: { chunk: facade, sha256: hash(facadeBytes) } } }]));
+  const url = 'https://github.com/minsago-elite/decomp_thing/issues/79';
+  const target = join(dist, 'assets/index-abc12345.js');
+  const args = `("a", {href: "${url}", rel: "noreferrer", children: label})`;
+  const prefix = 'import {r as h} from "./renderer.js";';
+  writeFileSync(target, prefix + `h${args};`);
+  await assert.doesNotReject(buildBundleReport(pathToFileURL(root + '/')));
+  for (const source of [prefix + `unrelated${args};`, prefix + `function shadow(h) { h${args}; }`,
+    `import {r as h} from "./lazy-def67890.js"; h${args};`]) {
+    writeFileSync(target, source);
+    await assert.rejects(buildBundleReport(pathToFileURL(root + '/')), /loads a remote resource/);
+  }
+  writeFileSync(target, prefix + `h${args};`);
+  writeFileSync(join(dist, chunk), rendererBytes + ';');
+  await assert.rejects(buildBundleReport(pathToFileURL(root + '/')), /JSX renderer bytes changed/);
 });
 
 test('shipped assets reject remote resource loads but keep inert namespace strings', () => {

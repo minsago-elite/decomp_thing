@@ -25,6 +25,8 @@ interface DurableWebWorkflowAdapter {
     val input: DurableWebWorkflowInput get() = DurableWebWorkflowInput.ACCEPTED_OPTIONAL
     /** Public launch facts, or null for an inert registration that does not describe itself. */
     val launch: DurableWebWorkflowLaunch? get() = null
+    /** Server-selected reconstruction profile identity, when applicable. */
+    val reconstructionProfileId: String? get() = null
     /** Read-only acceptance attestation for a completed candidate; never executes work. */
     val publication: DurableWebWorkflowPublication? get() = null
     /** Null means checkpoint resume is unsupported; explicit retry remains a separate new attempt. */

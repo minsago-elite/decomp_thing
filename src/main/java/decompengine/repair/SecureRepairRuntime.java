@@ -65,8 +65,8 @@ public final class SecureRepairRuntime {
         }
         // This is the sole repair harness selection. The caller supplies at most an exact string;
         // it never receives or injects a transport, filesystem authority, or constructed harness.
-        AcpHarnessSelection harnessSelection = AcpHarnessFactory.INSTANCE.fromEnvironment(
-            effectiveEnvironment
+        AcpHarnessSelection harnessSelection = AcpHarnessFactory.INSTANCE.resolveAdmitted(
+            effectiveEnvironment, configuration.getExpectedHarnessDescriptor()
         );
         AgentHarness harness = harnessSelection.createHarness();
         RepairHistory history = new RepairHistory(

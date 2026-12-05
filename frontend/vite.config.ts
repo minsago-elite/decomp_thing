@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import preact from '@preact/preset-vite';
@@ -7,7 +8,8 @@ import type { Plugin, UserConfig } from 'vite';
 const outputRoot = fileURLToPath(new URL('../build/frontend/', import.meta.url));
 const displayBootstrapSource = fileURLToPath(new URL('./src/app/display-preferences-bootstrap.js', import.meta.url));
 const displayBootstrapName = 'display-preferences-bootstrap';
-interface ModuleOwner { chunk: string; owner: string; feature?: DeferredFeature }
+const jsxRuntimeSource = fileURLToPath(new URL('./node_modules/preact/jsx-runtime/dist/jsxRuntime.module.js', import.meta.url));
+interface ModuleOwner { chunk: string; owner: string; feature?: DeferredFeature; jsxRenderer?: { sha256: string; facade: { chunk: string; sha256: string } } }
 type DeferredFeature = 'sources' | 'graph';
 
 /** Application areas that must load on demand (#622); recorded without host paths. */
@@ -91,6 +93,23 @@ function bundleComposition(workerModules: ModuleOwner[]): Plugin {
         .map(({ chunk, owner, feature }): ModuleOwner => ({ chunk, owner, ...(feature ? { feature } : {}) }))
         .concat(workerModules)
         .sort((left, right) => `${left.chunk}/${left.owner}`.localeCompare(`${right.chunk}/${right.owner}`));
+      // The explicit pinned runtime entry preserves its public export names even when Rolldown
+      // puts their implementation in a shared Preact chunk. Bind both emitted byte sequences.
+      const facades = Object.values(bundle).filter(entry => entry.type === 'chunk' && entry.facadeModuleId === jsxRuntimeSource);
+      const facade = facades[0];
+      if (facades.length !== 1 || !facade || facade.type !== 'chunk' || !facade.isEntry ||
+        !facade.exports.includes('jsx') || !facade.exports.includes('jsxs') || facade.imports.length !== 1) {
+        throw new Error('Unable to verify the pinned Preact JSX entry.');
+      }
+      const renderer = bundle[facade.imports[0]!];
+      if (!renderer || renderer.type !== 'chunk' || !(jsxRuntimeSource in renderer.modules) ||
+        Object.keys(renderer.modules).some(id => productionModuleOwner(id, 0) !== 'preact')) {
+        throw new Error('Unable to verify the bundled Preact JSX implementation.');
+      }
+      const record = modules.find(module => module.chunk === renderer.fileName && module.owner === 'preact');
+      if (!record) throw new Error('Missing Preact renderer module inventory.');
+      record.jsxRenderer = { sha256: createHash('sha256').update(renderer.code).digest('hex'),
+        facade: { chunk: facade.fileName, sha256: createHash('sha256').update(facade.code).digest('hex') } };
       await mkdir(outputRoot, { recursive: true });
       await writeFile(`${outputRoot}bundle-composition.json`, JSON.stringify(modules, null, 2) + '\n');
     },
@@ -122,9 +141,11 @@ export default defineConfig(async ({ command, mode, isPreview }): Promise<UserCo
       sourcemap: false,
       target: 'es2022',
       rolldownOptions: {
+        preserveEntrySignatures: 'strict',
         input: {
           index: fileURLToPath(new URL('./index.html', import.meta.url)),
           [displayBootstrapName]: displayBootstrapSource,
+          'jsx-renderer': jsxRuntimeSource,
         },
       },
     },

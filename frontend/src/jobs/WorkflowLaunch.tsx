@@ -29,6 +29,8 @@ const requirements: Partial<Record<string, string>> = {
   HARNESS_NOT_CONFIGURED: copy.requirementHarnessNotConfigured, HARNESS_CONFIGURATION_INVALID: copy.requirementHarnessInvalid,
   HARNESS_UNSUPPORTED: copy.requirementHarnessUnsupported, AGENT_PREFLIGHT_FAILED: copy.requirementPreflightFailed,
   SANDBOX_HELPER_MISSING: copy.requirementSandbox, GHIDRA_MISSING: copy.requirementGhidra,
+  MODULE_COMPILATION_UNQUALIFIED: copy.requirementModuleCompilation, REPAIR_VALIDATOR_UNQUALIFIED: copy.requirementRepairValidator,
+  EXPLORATION_HELPERS_UNQUALIFIED: copy.requirementExplorationHelpers,
   PROBE_TIMEOUT: copy.requirementUnknown, PROBE_FAILED: copy.requirementUnknown, PREREQUISITES_UNKNOWN: copy.requirementUnknown,
 };
 const toolLabels = {

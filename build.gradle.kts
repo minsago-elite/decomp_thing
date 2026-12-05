@@ -309,7 +309,7 @@ tasks.withType<AbstractArchiveTask>().configureEach {
 val testFrontendAssetManifest = tasks.register<Exec>("testFrontendAssetManifest") {
     group = "verification"
     description = "Checks split UI bundles and rejection of omitted, duplicate, stale or changed resources"
-    dependsOn(verifyFrontendToolchain)
+    dependsOn(frontendInstall)
     inputs.files(layout.projectDirectory.file("scripts/web-asset-manifest.mjs"),
         layout.projectDirectory.file("scripts/web-asset-manifest.test.mjs"),
         layout.projectDirectory.file("frontend/scripts/bundle-report.mjs"))

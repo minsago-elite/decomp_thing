@@ -120,7 +120,7 @@ internal fun webAttemptConfiguration(adapter: DurableWebWorkflowAdapter, prerequ
             provenance?.protocolVersion, provenance?.sdkVersion, provenance?.configurationSha256, selected.deprecated)
     }
     return WorkflowAttemptConfiguration(webWorkflowCapabilityId(adapter), launch.mode.wireName, launch.executesBinary,
-        launch.contactsAgent, launch.requiredTools, adapter.input.wireName(), adapter.limitsAdjustable, harness)
+        launch.contactsAgent, launch.requiredTools, adapter.input.wireName(), adapter.limitsAdjustable, harness, adapter.reconstructionProfileId)
 }
 
 private fun capability(id: String, state: String, reason: String?, message: String, workflows: List<WorkflowKind>,
