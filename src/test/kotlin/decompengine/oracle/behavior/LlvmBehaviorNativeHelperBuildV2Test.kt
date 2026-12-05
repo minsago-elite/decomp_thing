@@ -78,6 +78,56 @@ class LlvmBehaviorNativeHelperBuildV2Test {
         assertFalse(validated.releaseEligible)
     }
 
+    @Test fun `compiler banner path text is neutralized in both shipped records while the raw output stays committed`() = withNativeHelperTestDirectory { root ->
+        // A toolchain may print its installation, SDK or include roots in `--version`; none of that
+        // is under the checkout, so only the producer can keep it out of the shipped records.
+        val banner = "cc 1.0 ('/home/builder/sdk') -I/home/builder/include \"/opt/sdk\"\nInstalledDir: /home/builder/sdk/bin\n"
+        val compilerExecutable = root.resolve("cc")
+        Files.writeString(compilerExecutable, "#!/bin/sh\nif [ \"\$1\" = --version ]; then cat <<'BANNER'\n${banner}BANNER\nexit 0; fi\n" +
+            "exec '${nativeHelperTestCompiler().toString().replace("'", "'\\''")}' \"\$@\"\n")
+        Files.setPosixFilePermissions(compilerExecutable, PosixFilePermissions.fromString("rwxr-xr-x"))
+        val output = Files.createDirectory(root.resolve("output"))
+        LlvmBehaviorNativeHelperBuildV2.build(compilerExecutable, nativeHelperTestSource(), output)
+        val source = Files.readAllBytes(output.resolve(NATIVE_HELPER_SOURCE_NAME))
+        val build = Files.readAllBytes(output.resolve(NATIVE_HELPER_BUILD_NAME))
+        val reference = Files.readAllBytes(output.resolve(NATIVE_HELPER_REFERENCE_NAME))
+        parseNativeHelperReference(reference, source, build)
+        val record = OracleJson.parseCanonical(build) as JsonObject
+        val deployment = OracleJson.parseCanonical(reference) as JsonObject
+        val compiler = deployment.getValue("compiler") as JsonObject
+        val token = NATIVE_HELPER_RECORDED_REDACTED_PATH
+        val recorded = JsonPrimitive("cc 1.0 $token $token $token")
+        assertEquals(recorded, compiler["version"])
+        assertEquals(recorded, (record.getValue("compiler") as JsonObject)["version"])
+        assertEquals(helperFileRecord("stdout", banner.encodeToByteArray()), (compiler.getValue("result") as JsonObject)["stdout"])
+        for (bytes in listOf(build, reference)) {
+            val text = bytes.decodeToString()
+            assertTrue("builder" !in text && "/opt" !in text && root.toString() !in text, text)
+        }
+        // Rebinding the build-record identity and closure cannot reintroduce the raw banner.
+        for (version in listOf(banner.lineSequence().first(), "cc 1.0 -I/home/builder/include", "cc 1.0 sdk/bin")) {
+            val rewrittenBuild = OracleJson.canonicalBytes(JsonObject(record + ("compiler" to JsonObject(
+                (record.getValue("compiler") as JsonObject) + ("version" to JsonPrimitive(version))))))
+            val unsigned = JsonObject(deployment - "closureSha256" + ("compiler" to JsonObject(compiler + ("version" to JsonPrimitive(version)))) +
+                ("buildRecord" to helperFileRecord(NATIVE_HELPER_BUILD_NAME, rewrittenBuild)))
+            val rewritten = OracleJson.canonicalBytes(JsonObject(unsigned + ("closureSha256" to JsonPrimitive(
+                OracleArtifacts.sha256(OracleJson.canonicalBytes(unsigned))))))
+            val failure = assertFailsWith<IllegalArgumentException>(version) { parseNativeHelperReference(rewritten, source, rewrittenBuild) }
+            assertTrue(failure.message.orEmpty().contains("path text"), failure.message)
+        }
+    }
+
+    @Test fun `recorded compiler version drops every slash bearing run and stays bounded`() {
+        val token = NATIVE_HELPER_RECORDED_REDACTED_PATH
+        assertEquals("cc (Distribution 14.2.0-1) 14.2.0", nativeHelperRecordedCompilerVersion("cc (Distribution 14.2.0-1) 14.2.0"))
+        for (run in listOf("/home/builder/sdk", "'/home/builder/sdk'", "(\"/home/builder/sdk\")", "-I/home/builder/sdk", "--sysroot=/opt/sdk",
+            "~/sdk", "sdk/bin", "file:///home/builder/sdk", "https://example.invalid/toolchain.git", "/")) {
+            assertEquals("cc 1.0 $token end", nativeHelperRecordedCompilerVersion("cc 1.0 $run end"), run)
+        }
+        assertEquals("$token $token", nativeHelperRecordedCompilerVersion("/home/my user/sdk"))
+        assertFailsWith<IllegalArgumentException> { nativeHelperRecordedCompilerVersion("/ ".repeat(2048)) }
+    }
+
     @Test fun `substituted source and failed compiler never publish deployment authority`() = withNativeHelperTestDirectory { root ->
         val source = root.resolve(NATIVE_HELPER_SOURCE_NAME)
         Files.writeString(source, "int main(void) { return 0; }\n")

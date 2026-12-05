@@ -462,6 +462,16 @@ working directory `/` and search path `/usr/bin:/bin` are recipe constants, not 
 host-specific locations. A different toolchain is a different input, and the JAR is expected
 to change with it. Producer regression controls build with a user-local compiler wrapper and
 then relocate identical wrapper bytes, requiring byte-identical metadata without host paths.
+
+The compiler's `--version` banner is free text and can name an installation, SDK or include
+root. The records keep its first line, but both producers replace every whitespace-delimited
+run that contains `/` with the fixed token `${REDACTED_PATH}`. That covers bare, quoted and
+embedded spellings such as `'/home/…'`, `-I/home/…` and URLs. The recorded `version` is
+therefore a neutralized projection of the banner, not its exact bytes; the exact `--version`
+output stays committed by the recorded stdout size and SHA-256. The installed analysis
+verifier, the deployment-reference parser and the sandbox draft verifier refuse a `version`
+containing `/`. A producer control builds with a wrapper whose banner prints quoted and
+embedded absolute paths outside the checkout and requires the neutralized records.
 These records remain passive provenance; they do not authenticate an implicit toolchain
 closure or confer execution authority.
 
@@ -472,9 +482,10 @@ python3 scripts/check-reproducible-jar.py --gradle-arg=--offline
 The script builds the JAR, then reruns resource generation and the JAR task. It fails
 if the digests differ, naming the changed entries. It also fails if any entry embeds the
 repository's absolute path, or a resource names a producer's private build directory. It also
-scans all three shipped helper JSON records for absolute paths, including compiler locations
-outside the checkout or paths in version text. Only the exact fixed platform working directory
-and search path above are allowed in their specific fields. Fast positive/negative controls
+closes all three shipped helper JSON records over path text: any string containing `/` must be
+a whole `${BUILD_ROOT}/<name>` location or the exact fixed platform working directory or search
+path above in its specific field. That refuses compiler locations outside the checkout and
+quoted, embedded or relative paths in version text. Fast positive/negative controls
 run via `python3 -B scripts/test-reproducible-jar.py`; the full rebuild check runs in the packaged
 web CI job.
 

@@ -199,6 +199,7 @@ internal fun parseNativeHelperReference(bytes: ByteArray, source: ByteArray, bui
     require(helperString(compiler, "sha256").matches(Regex("[0-9a-f]{64}")))
     val version = helperString(compiler, "version")
     require(version.isNotEmpty() && version.encodeToByteArray().size <= 4096 && version.none { it.code < 0x20 || it.code == 0x7f })
+    require('/' !in version) { "native helper compiler version carries path text" }
     require(compiler["versionCommand"] == helperStrings(listOf(compilerPath, "--version")))
     verifyHelperProcessRecord(helperObject(compiler["result"], "compiler result"))
     val record = helperObject(OracleJson.parseCanonical(build, NATIVE_HELPER_JSON_LIMITS), "build record")

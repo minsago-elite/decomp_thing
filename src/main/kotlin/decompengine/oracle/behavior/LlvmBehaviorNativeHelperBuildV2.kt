@@ -74,6 +74,7 @@ object LlvmBehaviorNativeHelperBuildV2 {
                     require(firstLine.isNotEmpty() && firstLine.encodeToByteArray().size <= 4096 &&
                         firstLine.none { it.code < 0x20 || it.code == 0x7f }) { "compiler version is invalid" }
                     rejectHelperLegacy(firstLine)
+                    val recordedVersion = nativeHelperRecordedCompilerVersion(firstLine)
                     val helper = temporary.resolve(NATIVE_HELPER_NAME)
                     val arguments = listOf(compiler.toString()) + NATIVE_HELPER_ARGUMENT_TEMPLATE.map {
                         when (it) { "\${SOURCE}" -> stagedSource.toString(); "\${OUTPUT}" -> helper.toString(); else -> it }
@@ -92,7 +93,7 @@ object LlvmBehaviorNativeHelperBuildV2 {
                         val record = JsonObject(linkedMapOf(
                             "schemaVersion" to JsonPrimitive(2),
                             "kind" to JsonPrimitive("llvm-behavior-native-helper-build-record"),
-                            "compiler" to JsonObject(mapOf("executable" to JsonPrimitive(NATIVE_HELPER_RECORDED_COMPILER), "version" to JsonPrimitive(firstLine))),
+                            "compiler" to JsonObject(mapOf("executable" to JsonPrimitive(NATIVE_HELPER_RECORDED_COMPILER), "version" to JsonPrimitive(recordedVersion))),
                             "argumentTemplate" to helperStrings(NATIVE_HELPER_ARGUMENT_TEMPLATE),
                             "source" to helperFileRecord(NATIVE_HELPER_SOURCE_NAME, capturedSource),
                             "output" to helperFileRecord(NATIVE_HELPER_NAME, helperBytes),
@@ -110,7 +111,7 @@ object LlvmBehaviorNativeHelperBuildV2 {
                             "buildRecord" to helperFileRecord(NATIVE_HELPER_BUILD_NAME, recordBytes),
                             "compiler" to JsonObject(linkedMapOf("path" to JsonPrimitive(NATIVE_HELPER_RECORDED_COMPILER),
                                 "bytes" to JsonPrimitive(compilerGuard.size), "sha256" to JsonPrimitive(compilerGuard.authenticatedSha256),
-                                "version" to JsonPrimitive(firstLine), "versionCommand" to helperStrings(listOf(NATIVE_HELPER_RECORDED_COMPILER, "--version")),
+                                "version" to JsonPrimitive(recordedVersion), "versionCommand" to helperStrings(listOf(NATIVE_HELPER_RECORDED_COMPILER, "--version")),
                                 "result" to helperProcessRecord(version))),
                             "compilation" to JsonObject(linkedMapOf("arguments" to helperStrings(nativeHelperRecordedArguments()),
                                 "environment" to JsonObject(nativeHelperRecordedEnvironment(environment).mapValues { JsonPrimitive(it.value) }),
@@ -149,6 +150,20 @@ object LlvmBehaviorNativeHelperBuildV2 {
  */
 internal const val NATIVE_HELPER_RECORDED_BUILD_ROOT = "\${BUILD_ROOT}"
 internal const val NATIVE_HELPER_RECORDED_COMPILER = "$NATIVE_HELPER_RECORDED_BUILD_ROOT/compiler"
+
+/**
+ * A compiler banner is free text and may name its installation, SDK or source checkout. Both
+ * shipped records keep the banner's first line but replace every whitespace-delimited run
+ * containing `/` with this fixed token, so no host path (bare, quoted, embedded as `-I/...` or
+ * inside a URL) can ship. The raw `--version` output stays committed by its size and SHA-256.
+ */
+internal const val NATIVE_HELPER_RECORDED_REDACTED_PATH = "\${REDACTED_PATH}"
+private val nativeHelperSlashBearingRun = Regex("""\S*/\S*""")
+
+internal fun nativeHelperRecordedCompilerVersion(firstLine: String): String =
+    nativeHelperSlashBearingRun.replace(firstLine, Regex.escapeReplacement(NATIVE_HELPER_RECORDED_REDACTED_PATH)).also {
+        require('/' !in it && it.encodeToByteArray().size <= 4096) { "compiler version is invalid" }
+    }
 
 internal fun nativeHelperRecordedArguments(): List<String> =
     listOf(NATIVE_HELPER_RECORDED_COMPILER) + NATIVE_HELPER_ARGUMENT_TEMPLATE.map {

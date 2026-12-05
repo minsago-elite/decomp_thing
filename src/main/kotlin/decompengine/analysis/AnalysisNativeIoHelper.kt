@@ -314,7 +314,8 @@ internal object AnalysisNativeIoHelper {
         require(loads > 0)
     }
 
-    private fun verifyBuildRecord(bytes: ByteArray, properties: Map<String, String>) {
+    /** Pure closed-record check; internal so producer output and rebound records are testable directly. */
+    internal fun verifyBuildRecord(bytes: ByteArray, properties: Map<String, String>) {
         // Reuse only a bounded, duplicate-rejecting parser; no oracle execution authority is used.
         val root = OracleJson.parse(bytes, StrictJsonLimits(
             maximumInputBytes = MAXIMUM_RECORD_BYTES, maximumCanonicalBytes = MAXIMUM_RECORD_BYTES,
@@ -332,7 +333,8 @@ internal object AnalysisNativeIoHelper {
         compiler.keysExactly("path", "bytes", "sha256", "version", "versionCommand", "result")
         val compilerPath = compiler.string("path")
         require(compilerPath == ANALYSIS_IO_RECORDED_COMPILER && compiler.number("bytes") in 1..(512L * 1024 * 1024) &&
-            sha256Pattern.matches(compiler.string("sha256")) && compiler.string("version").isNotBlank())
+            sha256Pattern.matches(compiler.string("sha256")) && compiler.string("version").isNotBlank() &&
+            '/' !in compiler.string("version"))
         require(compiler.array("versionCommand").map(::jsonString) == listOf(compilerPath, "--version"))
         verifySuccessfulResult(compiler.obj("result"))
         val compilation = root.obj("compilation")

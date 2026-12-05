@@ -62,6 +62,19 @@ class LlvmBehaviorNativeSandboxPolicyV2Test {
     }
 
     @Test
+    fun `compiler version must not carry path text even with rebound digests`() = withFixture { fixture ->
+        for (version in listOf("cc 1.0 ('/home/developer/sdk')", "cc 1.0 -I/home/developer/include", "cc 1.0 sdk/bin")) {
+            fixture.writeBuildRecord(compilerVersion = version)
+            fixture.writePolicy(fixture.validPolicy())
+            val failure = assertFailsWith<LlvmBehaviorNativeSandboxPolicyV2Exception> { fixture.verify() }
+            assertTrue(failure.message.orEmpty().contains("must not carry path text"), failure.message)
+        }
+        fixture.writeBuildRecord(compilerVersion = "cc 1.0 $NATIVE_HELPER_RECORDED_REDACTED_PATH")
+        fixture.writePolicy(fixture.validPolicy())
+        fixture.verify()
+    }
+
+    @Test
     fun `bundled draft pins independently reviewed platform roles IO and nonauthority`() {
         val static = staticSchemaProperties()
         assertEquals(JsonPrimitive(2), static.getValue("schemaVersion"))

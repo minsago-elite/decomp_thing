@@ -76,6 +76,7 @@ object AnalysisIoHelperBuildV1 {
                     val firstLine = versionText.lineSequence().firstOrNull().orEmpty()
                     require(firstLine.isNotEmpty() && firstLine.encodeToByteArray().size <= 4096 &&
                         firstLine.none { it.code < 0x20 || it.code == 0x7f }) { "compiler version is not bounded text" }
+                    val recordedVersion = analysisRecordedCompilerVersion(firstLine)
                     val helper = temporary.resolve(ANALYSIS_IO_BINARY_NAME)
                     val arguments = listOf(compiler.toString()) + ANALYSIS_IO_COMPILER_ARGUMENTS.map {
                         when (it) { "\${SOURCE}" -> stagedSource.toString(); "\${OUTPUT}" -> helper.toString(); else -> it }
@@ -99,7 +100,7 @@ object AnalysisIoHelperBuildV1 {
                             "helperBytes" to JsonPrimitive(helperBytes.size),
                             "compiler" to JsonObject(linkedMapOf("path" to JsonPrimitive(ANALYSIS_IO_RECORDED_COMPILER),
                                 "bytes" to JsonPrimitive(compilerGuard.size), "sha256" to JsonPrimitive(compilerGuard.authenticatedSha256),
-                                "version" to JsonPrimitive(firstLine), "versionCommand" to analysisBuildStrings(listOf(ANALYSIS_IO_RECORDED_COMPILER, "--version")),
+                                "version" to JsonPrimitive(recordedVersion), "versionCommand" to analysisBuildStrings(listOf(ANALYSIS_IO_RECORDED_COMPILER, "--version")),
                                 "result" to analysisBuildProcessResult(version))),
                             "compilation" to JsonObject(linkedMapOf("arguments" to analysisBuildStrings(analysisRecordedArguments()),
                                 "environment" to JsonObject(analysisRecordedEnvironment(environment).mapValues { JsonPrimitive(it.value) }),
@@ -157,6 +158,20 @@ object AnalysisIoHelperBuildV1 {
  */
 internal const val ANALYSIS_IO_RECORDED_BUILD_ROOT = "\${BUILD_ROOT}"
 internal const val ANALYSIS_IO_RECORDED_COMPILER = "$ANALYSIS_IO_RECORDED_BUILD_ROOT/compiler"
+
+/**
+ * A compiler banner is free text and may name its installation, SDK or source checkout. The
+ * shipped record keeps the banner's first line but replaces every whitespace-delimited run
+ * containing `/` with this fixed token, so no host path (bare, quoted, embedded as `-I/...` or
+ * inside a URL) can ship. The raw `--version` output stays committed by its size and SHA-256.
+ */
+internal const val ANALYSIS_IO_RECORDED_REDACTED_PATH = "\${REDACTED_PATH}"
+private val analysisSlashBearingRun = Regex("""\S*/\S*""")
+
+internal fun analysisRecordedCompilerVersion(firstLine: String): String =
+    analysisSlashBearingRun.replace(firstLine, Regex.escapeReplacement(ANALYSIS_IO_RECORDED_REDACTED_PATH)).also {
+        require('/' !in it && it.encodeToByteArray().size <= 4096) { "compiler version is not bounded text" }
+    }
 
 internal fun analysisRecordedArguments(): List<String> =
     listOf(ANALYSIS_IO_RECORDED_COMPILER) + ANALYSIS_IO_COMPILER_ARGUMENTS.map {

@@ -6,8 +6,10 @@ reproducible from source when two Gradle invocations produce the same bytes (#17
 invocation reruns the generated-resource producers (the native helpers are never up to date),
 resource processing and the JAR task itself. Every entry is also scanned for the repository's
 absolute path and for the producers' private build-directory names. Shipped helper JSON records
-are additionally checked for absolute paths outside the fixed platform recipe constants, including
-compiler locations outside the checkout (for example a user-local toolchain).
+are additionally closed over path text: a string that contains "/" anywhere must be either an
+exact fixed platform recipe constant in its own field or a whole `${BUILD_ROOT}/<name>` logical
+location. That refuses compiler locations outside the checkout (for example a user-local
+toolchain) and paths that are quoted or embedded in other text such as a compiler banner.
 """
 
 import argparse
@@ -31,7 +33,9 @@ PLATFORM_PATHS = {
     ("compilation", "workingDirectory"): "/",
     ("compilation", "environment", "PATH"): "/usr/bin:/bin",
 }
-ABSOLUTE_PATH = re.compile(r"(?:^|[\s=(])/(?!/)\S*")
+# The only slash-bearing spelling a producer writes besides the constants above. Each component
+# is a plain name, so `..`, a second root, or surrounding text cannot ride along with the token.
+BUILD_ROOT_LOCATION = re.compile(r"\$\{BUILD_ROOT\}(?:/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)+")
 
 
 def build_record_path_failures(archive: dict[str, bytes]) -> list[str]:
@@ -44,9 +48,9 @@ def build_record_path_failures(archive: dict[str, bytes]) -> list[str]:
         elif isinstance(value, list):
             for index, child in enumerate(value):
                 visit(child, (*path, str(index)))
-        elif isinstance(value, str) and ABSOLUTE_PATH.search(value):
-            if PLATFORM_PATHS.get(path) != value:
-                failures.append("absolute build-host path in " + name + ": " + ".".join(path))
+        elif isinstance(value, str) and "/" in value:
+            if PLATFORM_PATHS.get(path) != value and not BUILD_ROOT_LOCATION.fullmatch(value):
+                failures.append("build-host path text in " + name + ": " + ".".join(path))
 
     for name in BUILD_RECORDS:
         if name not in archive:

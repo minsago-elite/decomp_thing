@@ -36,7 +36,7 @@ class BuildRecordPathsTest(unittest.TestCase):
         archive = records()
         name = reproducible_jar.BUILD_RECORDS[1]
         archive[name] = json.dumps({"compiler": {"executable": "/home/developer/toolchain/cc"}}).encode()
-        self.assertEqual([f"absolute build-host path in {name}: compiler.executable"],
+        self.assertEqual([f"build-host path text in {name}: compiler.executable"],
                          reproducible_jar.build_record_path_failures(archive))
 
     def test_version_text_and_rewritten_platform_paths_cannot_hide_host_paths(self):
@@ -55,6 +55,42 @@ class BuildRecordPathsTest(unittest.TestCase):
                     document["compilation"][path] = value
                 archive[name] = json.dumps(document).encode()
                 self.assertEqual(1, len(reproducible_jar.build_record_path_failures(archive)))
+
+    def test_quoted_embedded_and_relative_path_text_fails_in_any_field(self):
+        banners = ("cc 1.0 ('/home/builder/sdk')", 'cc 1.0 "/home/builder/sdk"', "cc 1.0 -I/home/builder/sdk",
+                   "cc 1.0 --sysroot=/opt/sdk", "cc 1.0 [/opt/sdk]", "cc 1.0 prefix:/opt/sdk", "cc 1.0 ~/sdk",
+                   "cc 1.0 sdk/bin", "cc 1.0 (file:///home/builder/sdk)", "cc 1.0 ${BUILD_ROOT}/compiler")
+        for name in reproducible_jar.BUILD_RECORDS:
+            for banner in banners:
+                with self.subTest(name=name, banner=banner):
+                    archive = records()
+                    document = json.loads(archive[name])
+                    document["compiler"]["version"] = banner
+                    archive[name] = json.dumps(document).encode()
+                    self.assertEqual([f"build-host path text in {name}: compiler.version"],
+                                     reproducible_jar.build_record_path_failures(archive))
+
+    def test_only_whole_plain_build_root_locations_are_logical(self):
+        for location in ("${BUILD_ROOT}/../compiler", "${BUILD_ROOT}/tmp/../../etc", "${BUILD_ROOT}//compiler",
+                         "${BUILD_ROOT}/", "${BUILD_ROOT}/compiler/", "-I${BUILD_ROOT}/include",
+                         "${BUILD_ROOT}/compiler /home/builder", "${BUILD_ROOT}/home:/home/builder",
+                         "${BUILD_ROOT}/.hidden", "/${BUILD_ROOT}/compiler"):
+            with self.subTest(location=location):
+                archive = records()
+                name = reproducible_jar.BUILD_RECORDS[2]
+                document = json.loads(archive[name])
+                document["compilation"]["environment"]["HOME"] = location
+                archive[name] = json.dumps(document).encode()
+                self.assertEqual([f"build-host path text in {name}: compilation.environment.HOME"],
+                                 reproducible_jar.build_record_path_failures(archive))
+
+    def test_neutralized_banner_passes(self):
+        archive = records()
+        for name in reproducible_jar.BUILD_RECORDS:
+            document = json.loads(archive[name])
+            document["compiler"]["version"] = "cc 1.0 ${REDACTED_PATH}"
+            archive[name] = json.dumps(document).encode()
+        self.assertEqual([], reproducible_jar.build_record_path_failures(archive))
 
     def test_missing_or_invalid_records_fail_closed(self):
         self.assertEqual(3, len(reproducible_jar.build_record_path_failures({})))

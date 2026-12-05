@@ -328,6 +328,9 @@ private fun verifyBuildRecord(record: JsonObject, facts: RawPolicyFacts) {
     ) {
         policyFail("native sandbox helper compiler version is invalid")
     }
+    if ('/' in version) {
+        policyFail("native sandbox helper compiler version must not carry path text")
+    }
     rejectForbiddenRuntimeText(version, "native sandbox helper compiler version")
     val arguments = record.requiredArray("argumentTemplate", "native sandbox helper build record")
         .mapIndexed { index, element -> element.requiredString("native sandbox build argument $index") }
