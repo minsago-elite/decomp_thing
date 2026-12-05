@@ -207,12 +207,9 @@ Each history row also links its attempt's artifacts. The Evidence view opens wit
 the link succeeds, the catalog requests focus for its heading if focus is free or
 still belongs to the route heading, the catalog heading, or the control that started
 the read. This allows the browser to scroll the heading into view. On Back, Forward,
-and reload, any focus the catalog moves
-leaves scroll restoration to the browser. If the browser blurs a focused Compare
-button when it becomes disabled, focus returns to the button when it is enabled
-again, provided focus is still available. A page whose binding names another
-attempt is withheld. The row shows the attempt's recorded acceptance as readable
-copy beside its recorded value (#502).
+and reload, the catalog leaves scroll restoration to the browser. A page whose binding
+names another attempt is withheld. The row shows the attempt's recorded acceptance as
+readable copy beside its recorded value (#502).
 
 Every attempt view has a **This attempt and the job** section. It states that the page's
 evidence, report snapshots and artifacts belong to that attempt, and that its sources and
@@ -221,7 +218,9 @@ exploration reports have no revision binding. The section links to the job overv
 owns the accepted reconstruction. On request it reads `GET /jobs/{jobId}` once and states
 the attempt's position: the job's `latestRunId`, or an earlier attempt (which links the
 latest). It then compares two separate facts with the job's `acceptedRevisionId`: the
-attempt's own `resultRevisionId` and its recorded acceptance.
+attempt's own `resultRevisionId` and its recorded acceptance. If the browser blurs
+a focused Compare button when it becomes disabled, focus returns to the button
+when it is enabled again, provided focus is still available.
 
 - A match means both records name the same revision ID. Source-byte equality requires
   a separate check of the source commitment.
@@ -247,7 +246,7 @@ attempt's own `resultRevisionId` and its recorded acceptance.
 Each comparison is bound to the attempt version shown when it was requested. Refreshing the
 attempt to another version discards the comparison, settled or in flight, and asks for a
 new one. An attempt version that recurs later does not revive a discarded comparison. The settled result is also announced through a polite status summary, and the
-section is `aria-busy` while it reads. The read settles in one state update, so a Compare
+section is `aria-busy` while it reads. The read settles in one render, so a Compare
 button that the browser blurred while disabled gets focus back. The control offers
 **Compare again** only after a job record has been compared. A job
 record that lists no latest attempt shows no standing. A response for another job is
