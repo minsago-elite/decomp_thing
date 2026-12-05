@@ -2,6 +2,7 @@
 """Credential-free Docker build canary. Never publish unscanned command output."""
 import argparse
 import gzip
+import lzma
 import json
 import os
 import signal
@@ -10,10 +11,18 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import zipfile
+import zlib
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 CHUNK = 1024 * 1024
+MAX_ARCHIVE_BYTES = 1024 ** 3
+MAX_EXPANDED_BYTES = 4 * 1024 ** 3
+MAX_ARCHIVE_ENTRIES = 100_000
+MAX_ARCHIVE_DEPTH = 4
+ZIP_MAGIC = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
 KEYS = ("API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
         "AUTHORIZATION", "DECOMP_REQUEST_SECRET", "DECOMP_SENSITIVE_ENV")
 
@@ -49,39 +58,177 @@ def scan_file(path, canaries, surface):
         scan(stream, canaries, surface)
 
 
+class StrictTarInfo(tarfile.TarInfo):
+    @classmethod
+    def fromtarfile(cls, archive):
+        try:
+            return super().fromtarfile(archive)
+        except (tarfile.InvalidHeaderError, tarfile.EmptyHeaderError,
+                tarfile.TruncatedHeaderError) as failure:
+            # tarfile normally treats these as EOF after the first member.
+            raise tarfile.ReadError("invalid layer header") from failure
+
+
+def is_plain_tar(header):
+    if len(header) < tarfile.BLOCKSIZE:
+        return False
+    try:
+        tarfile.TarInfo.frombuf(header[:tarfile.BLOCKSIZE], "utf-8", "surrogateescape")
+        return True
+    except tarfile.EOFHeaderError:
+        return True  # Empty tar; scan_layer still requires a complete terminator.
+    except tarfile.HeaderError:
+        return False
+
+
+def is_zip(name, magic):
+    return name.lower().endswith((".jar", ".zip")) or magic.startswith(ZIP_MAGIC)
+
+
+def inspect_zip(entry, size, canaries, scratch, depth=1, budget=None):
+    """Inspect nested JAR/ZIP entries without extracting files or trusting filenames."""
+    if budget is None:
+        budget = [MAX_EXPANDED_BYTES, MAX_ARCHIVE_ENTRIES]
+    if depth > MAX_ARCHIVE_DEPTH or size > MAX_ARCHIVE_BYTES:
+        raise ScanFailure("nested image archive exceeds depth or size limit")
+    # ZIP needs random access to the central directory. Only the current archive
+    # and its parents are spooled, never a whole image or inflated layer.
+    with tempfile.TemporaryFile(dir=scratch) as spool:
+        reader = CheckedReader(entry, canaries, "image archive entry")
+        written = 0
+        while chunk := reader.read(CHUNK):
+            written += len(chunk)
+            if written > size or written > MAX_ARCHIVE_BYTES:
+                raise ScanFailure("image archive exceeds size limit")
+            spool.write(chunk)
+        if written != size:
+            raise ScanFailure("truncated image archive")
+        spool.seek(0)
+        try:
+            with zipfile.ZipFile(spool) as archive:
+                for info in archive.infolist():
+                    budget[0] -= info.file_size
+                    budget[1] -= 1
+                    if budget[0] < 0 or budget[1] < 0:
+                        raise ScanFailure("image archive exceeds expansion or entry limit")
+                    with archive.open(info) as child:
+                        if not info.is_dir() and is_zip(info.filename, child.peek(4)):
+                            inspect_zip(child, info.file_size, canaries, scratch, depth + 1, budget)
+                        else:
+                            scan(child, canaries, "image archive entry")
+        except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError,
+                ValueError, zlib.error, lzma.LZMAError) as failure:
+            raise ScanFailure("invalid or unreadable image archive entry") from failure
+
+
+def scan_layer(stream, canaries, scratch, surface):
+    """Require a valid tar, scan its raw bytes, and inspect embedded ZIP/JARs."""
+    checked = CheckedReader(stream, canaries, surface)
+    try:
+        with tarfile.open(fileobj=checked, mode="r|", bufsize=CHUNK,
+                          tarinfo=StrictTarInfo) as layer:
+            for member in layer:
+                if member.isfile():
+                    with layer.extractfile(member) as entry:
+                        if is_zip(member.name, entry.peek(4)):
+                            inspect_zip(entry, member.size, canaries, scratch)
+                        else:
+                            # The checked tar reader already scans every raw byte.
+                            while entry.read(CHUNK):
+                                pass
+            # tarfile has consumed the first zero block. Require the second and
+            # all remaining padding to be zero, rather than accepting junk at EOF.
+            if layer.fileobj.read(tarfile.BLOCKSIZE) != b"\0" * tarfile.BLOCKSIZE:
+                raise ScanFailure("unsupported or invalid image layer: missing tar terminator")
+            while padding := layer.fileobj.read(CHUNK):
+                if padding.strip(b"\0"):
+                    raise ScanFailure("unsupported or invalid image layer: nonzero tar padding")
+    except (tarfile.TarError, OSError, EOFError) as failure:
+        raise ScanFailure("unsupported or invalid image layer") from failure
+
+
+def is_zstd(magic):
+    # The first frame can be an ordinary data frame or any of the 16 skippable frames.
+    return (magic == b"\x28\xb5\x2f\xfd" or
+            (len(magic) == 4 and magic[1:] == b"\x2a\x4d\x18" and 0x50 <= magic[0] <= 0x5f))
+
+
+def scan_zstd_layer(entry, canaries, scratch):
+    # zstd CLI supports concatenated/skippable frames on Python versions without
+    # a standard-library zstd decoder. Feed it concurrently to keep the scan streaming.
+    try:
+        process = subprocess.Popen(["zstd", "-q", "-d", "-c"], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError as failure:
+        raise ScanFailure("unsupported or invalid image layer: zstd decoder unavailable") from failure
+    failures = []
+
+    def feed():
+        try:
+            with process.stdin:
+                while chunk := entry.read(CHUNK):
+                    process.stdin.write(chunk)
+        except Exception as failure:
+            failures.append(failure)
+
+    feeder = threading.Thread(target=feed)
+    feeder.start()
+    try:
+        scan_layer(process.stdout, canaries, scratch, "compressed image layer")
+    finally:
+        process.stdout.close()
+        # On successful scan stdout reached EOF; otherwise stop the decoder to
+        # release the feeder's pipe before joining it.
+        if sys.exc_info()[0] is not None:
+            process.kill()
+        feeder.join()
+        status = process.wait()
+    if failures or status:
+        raise ScanFailure("unsupported or invalid image layer: zstd decoding failed")
+
+
 def scan_archive(stream, canaries):
     """Inspect a Docker save stream, not the merged container filesystem.
 
-    The outer reader checks archive bytes (including config/history, tar headers
-    and raw layers). Inflate gzip entries as well; deleted files in older layers
-    must still fail. Stream directly from the engine to avoid multi-GB disk copies.
+    The outer reader checks archive bytes, including config/history and tar
+    headers. Validate and scan layer candidates before the manifest is known,
+    then require every referenced layer to have passed tar parsing.
     """
     checked = CheckedReader(stream, canaries, "image archive (layer or metadata)")
     members = {}
+    validated_layers = set()
     manifest = None
-    with tarfile.open(fileobj=checked, mode="r|", bufsize=CHUNK) as archive:
-        for member in archive:
-            if member.name in members:
-                raise ScanFailure("duplicate image archive entries")
-            members[member.name] = member.isfile()
-            if not member.isfile():
-                continue
-            with archive.extractfile(member) as entry:
-                if member.name == "manifest.json":
-                    if member.size > 1024 * 1024:
-                        raise ScanFailure("image manifest unexpectedly large")
-                    manifest = json.load(entry)
-                elif entry.peek(4).startswith(b"\x1f\x8b"):
-                    # Newer Docker saves layers as digest-named blobs, not necessarily
-                    # layer.tar. Inflate any gzip blob, before the manifest is known.
-                    with gzip.GzipFile(fileobj=entry) as inflated:
-                        scan(inflated, canaries, "compressed image layer")
-                elif entry.peek(4).startswith(b"\x28\xb5\x2f\xfd"):
-                    raise ScanFailure("unsupported compressed image layer")
-                else:
-                    # Consume every regular entry so tarfile cannot skip its data.
-                    while entry.read(CHUNK):
-                        pass
+    scratch_parent = ROOT / "build"
+    scratch_parent.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch_parent, prefix="image-scan-") as scratch:
+        with tarfile.open(fileobj=checked, mode="r|", bufsize=CHUNK) as archive:
+            for member in archive:
+                if member.name in members:
+                    raise ScanFailure("duplicate image archive entries")
+                members[member.name] = member.isfile()
+                if not member.isfile():
+                    continue
+                with archive.extractfile(member) as entry:
+                    if member.name == "manifest.json":
+                        if member.size > 1024 * 1024:
+                            raise ScanFailure("image manifest unexpectedly large")
+                        manifest = json.load(entry)
+                        continue
+                    magic = entry.peek(512)
+                    if magic.startswith(b"\x1f\x8b"):
+                        with gzip.GzipFile(fileobj=entry) as inflated:
+                            scan_layer(inflated, canaries, scratch, "compressed image layer")
+                    elif is_zstd(magic[:4]):
+                        scan_zstd_layer(entry, canaries, scratch)
+                    elif is_plain_tar(magic):
+                        scan_layer(entry, canaries, scratch, "image layer")
+                    else:
+                        # Metadata is allowed, but an unknown blob cannot satisfy a
+                        # manifest layer reference even if its raw bytes were scanned.
+                        while entry.read(CHUNK):
+                            pass
+                        continue
+                    validated_layers.add(member.name)
     while checked.read(CHUNK):
         pass
     if not isinstance(manifest, list) or len(manifest) != 1:
@@ -93,6 +240,8 @@ def scan_archive(stream, canaries):
     for name in [config, *layers]:
         if not members.get(name):
             raise ScanFailure("missing image config or layer")
+    if any(name not in validated_layers for name in layers):
+        raise ScanFailure("unsupported or invalid image layer")
     return len(layers)
 
 

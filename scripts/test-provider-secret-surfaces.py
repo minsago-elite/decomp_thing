@@ -7,7 +7,11 @@ import json
 from pathlib import Path
 import tarfile
 import tempfile
+import subprocess
+import struct
+import zipfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("scanner", ROOT / "scripts/check-provider-secret-surfaces.py")
@@ -37,6 +41,29 @@ def saved_image(first, second, config=b"{}", compressed=False):
         "old/layer.tar": layers[0],
         "new/layer.tar": layers[1],
     })
+
+
+def image_with_layer(layer):
+    # Save archives can put the manifest after digest-named blobs.
+    return archive({
+        "blobs/sha256/layer": layer,
+        "config.json": b"{}",
+        "manifest.json": b'[{"Config":"config.json","Layers":["blobs/sha256/layer"]}]',
+    })
+
+
+def zipped(entries):
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as jar:
+        for name, data in entries.items():
+            jar.writestr(name, data)
+    return output.getvalue()
+
+
+def skippable_zstd(layer):
+    compressed = subprocess.check_output(["zstd", "-q", "-c"], input=layer)
+    # Valid zstd stream: an arbitrary skippable frame preceding the data frame.
+    return struct.pack("<II", 0x184D2A50, 4) + b"skip" + compressed
 
 
 class TestScanner(unittest.TestCase):
@@ -73,6 +100,60 @@ class TestScanner(unittest.TestCase):
         with self.assertRaisesRegex(scanner.ScanFailure, "missing image config or layer"):
             self.check(archive({"manifest.json": b'[{"Config":"config","Layers":["missing"]}]',
                                 "config": b"{}"}))
+
+    def test_zstd_skippable_frame_canary(self):
+        layer = skippable_zstd(archive({"resource": CANARY * 40}))
+        self.assertNotIn(CANARY, layer)
+        with self.assertRaisesRegex(scanner.ScanFailure, "compressed image layer"):
+            self.check(image_with_layer(layer))
+
+    def test_deflated_jar_canary(self):
+        jar = zipped({"resource.properties": CANARY * 40})
+        self.assertNotIn(CANARY, jar)
+        with self.assertRaisesRegex(scanner.ScanFailure, "archive entry"):
+            self.check(image_with_layer(archive({"opt/app.jar": jar})))
+
+    def test_nested_deflated_archive_canary(self):
+        jar = zipped({"nested.zip": zipped({"config": CANARY * 40})})
+        self.assertNotIn(CANARY, jar)
+        with self.assertRaisesRegex(scanner.ScanFailure, "archive entry"):
+            self.check(image_with_layer(gzip.compress(archive({"opt/app.jar": jar}))))
+
+    def test_unknown_layer_encoding_rejected(self):
+        with self.assertRaisesRegex(scanner.ScanFailure, "unsupported or invalid image layer"):
+            self.check(image_with_layer(b"not a supported tar archive"))
+
+    def test_supported_clean_layers(self):
+        layer = archive({"opt/app.jar": zipped({"nested.zip": zipped({"config": b"clean"})})})
+        for encoded in (layer, gzip.compress(layer), skippable_zstd(layer), archive({})):
+            with self.subTest(length=len(encoded)):
+                self.assertEqual(1, self.check(image_with_layer(encoded)))
+
+    def test_invalid_tar_after_valid_header_rejected(self):
+        layer = archive({"file": b"clean"})
+        # Header + padded file body are valid, but the next header is corrupt.
+        broken = layer[:1024] + b"invalid".ljust(512, b"x") + layer[1536:]
+        for encoded in (broken, gzip.compress(broken), skippable_zstd(broken)):
+            with self.subTest(length=len(encoded)), self.assertRaisesRegex(
+                    scanner.ScanFailure, "unsupported or invalid image layer"):
+                self.check(image_with_layer(encoded))
+
+    def test_archive_depth_and_size_limits_fail_closed(self):
+        jar = zipped({"nested.jar": zipped({"config": b"clean"})})
+        image = image_with_layer(archive({"opt/app.jar": jar}))
+        with patch.object(scanner, "MAX_ARCHIVE_DEPTH", 1), self.assertRaisesRegex(
+                scanner.ScanFailure, "depth or size limit"):
+            self.check(image)
+        with patch.object(scanner, "MAX_ARCHIVE_BYTES", len(jar) - 1), self.assertRaisesRegex(
+                scanner.ScanFailure, "depth or size limit"):
+            self.check(image)
+        with patch.object(scanner, "MAX_EXPANDED_BYTES", 1), self.assertRaisesRegex(
+                scanner.ScanFailure, "expansion or entry limit"):
+            self.check(image)
+
+    def test_unreadable_jar_fails_closed(self):
+        with self.assertRaisesRegex(scanner.ScanFailure, "invalid or unreadable image archive"):
+            self.check(image_with_layer(archive({"opt/app.jar": b"invalid zip"})))
 
     def test_cross_read_boundary(self):
         with self.assertRaisesRegex(scanner.ScanFailure, "stdout"):
