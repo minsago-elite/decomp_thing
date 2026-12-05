@@ -27,6 +27,20 @@ function page(items: Observation[]) {
   value.data.items = items; value.data.nextCursor = items.at(-1)!.cursor!; value.data.hasMore = false;
   return value;
 }
+// Stage-bearing observations from RepairRunSemanticsTest's compile-only repair.
+function compileOnlyObservations(task: string): Observation[] {
+  const run = 'b'.repeat(64);
+  return [
+    observation(0, 'run_started', { status: 'running' }),
+    observation(1, 'task_started', { taskIdSha256: task, workflowRunIdSha256: run, phase: 'agent_running' }),
+    observation(2, 'agent_finished', { taskIdSha256: task, workflowRunIdSha256: run, validationPending: true, stopReason: 'completed' }),
+    observation(3, 'workflow_run_state', { taskIdSha256: task, revisionIdSha256: task, workflowRunIdSha256: run, phase: 'policy_checking' }),
+    observation(4, 'workflow_run_state', { taskIdSha256: task, revisionIdSha256: task, workflowRunIdSha256: run, phase: 'build_validating' }),
+    observation(5, 'workflow_run_state', { taskIdSha256: task, revisionIdSha256: task, workflowRunIdSha256: run, phase: 'provisional' }),
+    observation(6, 'workflow_run_state', { taskIdSha256: task, revisionIdSha256: task, workflowRunIdSha256: run, phase: 'compile_valid' }),
+    observation(7, 'workflow_run_state', { revisionIdSha256: task, workflowRunIdSha256: run, phase: 'compile_valid' }),
+  ];
+}
 beforeEach(() => { transport.get.mockReset(); });
 
 describe('stage derivation', () => {
@@ -64,17 +78,12 @@ describe('stage derivation', () => {
 
   it('settles a compile-only producer sequence without claiming acceptance', () => {
     const task = 'a'.repeat(64);
-    const stages = taskStages([
-      observation(0, 'task_started', { taskIdSha256: task }),
-      observation(1, 'agent_finished', { taskIdSha256: task, validationPending: true, stopReason: 'completed' }),
-      observation(2, 'workflow_phase', { taskIdSha256: task, phase: 'build_validating' }),
-      observation(3, 'workflow_run_state', { taskIdSha256: task, phase: 'compile_valid' }),
-      observation(4, 'context_usage', { taskIdSha256: task }),
-    ]);
+    const stages = taskStages(compileOnlyObservations(task));
     expect(stages).toEqual([
-      expect.objectContaining({ taskDigest: task, state: 'completed', sequence: '3', observations: 5 }),
+      expect.objectContaining({ taskDigest: null, state: 'completed', sequence: '7', observations: 2 }),
+      expect.objectContaining({ taskDigest: task, state: 'completed', sequence: '6', observations: 6 }),
     ]);
-    expect(stageTone(stages[0]!.state)).toBe('settled');
+    expect(stageTone(stages[1]!.state)).toBe('settled');
     expect(observationStage(observation(5, 'workflow_phase', { phase: 'provisional' }).payload)).toBe('validating');
     expect(observationStage(observation(6, 'workflow_run_state', { phase: 'accepted' }).payload)).toBe('accepted');
   });
@@ -168,12 +177,7 @@ describe('activity stages view', () => {
   it('renders terminal compile-valid task and attempt observations as settled, not validating or accepted', async () => {
     const task = 'a'.repeat(64);
     const { current } = mount({ state: 'running', startedAt: '2026-09-05T00:00:01Z' });
-    transport.get.mockResolvedValueOnce(current).mockResolvedValueOnce(page([
-      observation(0, 'task_started', { taskIdSha256: task }),
-      observation(1, 'workflow_phase', { taskIdSha256: task, phase: 'build_validating' }),
-      observation(2, 'workflow_run_state', { taskIdSha256: task, phase: 'compile_valid' }),
-      observation(3, 'workflow_run_state', { phase: 'compile_valid' }),
-    ]));
+    transport.get.mockResolvedValueOnce(current).mockResolvedValueOnce(page(compileOnlyObservations(task)));
     fireEvent.click(screen.getByRole('button', { name: 'Follow activity' }));
     const table = await screen.findByRole('table', { name: 'Reported task stages' });
     const rows = within(table).getAllByRole('row').slice(1);
