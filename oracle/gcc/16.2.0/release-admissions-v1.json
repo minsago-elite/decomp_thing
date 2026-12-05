@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "contractSha256": "5fe258b27a74ab6dd1900ddca7e7a38179aa91442b0b99a4a26aba7e21b4b837",
+  "admissions": {
+    "reference-populations": null,
+    "candidate-populations": null,
+    "candidate-build": null,
+    "run-1": null,
+    "run-2": null,
+    "real-preprocessing-and-dependency-observations": null,
+    "real-compile-link-and-produced-program-observations": null,
+    "real-metadata-and-diagnostic-observations": null
+  },
+  "workflowInventories": {
+    "real-metadata-and-diagnostic-observations": {
+      "metadata-diagnostic-reference.json": "e2b0af0f212f38fdc2dde56e7803f05e26cd87f2c8c412a2384e478d4cc839fb"
+    },
+    "real-preprocessing-and-dependency-observations": {
+      "preprocessing-reference-evidence.json": "347d88acaf44609c27aebd6a7c3e0a484cd2997505a49472a2051943b9bb9401",
+      "dependency-generation-reference.json": "9b8147608e016541470a5366009fae6f7ceca7803d1b0b5f2103e28e57f6e694"
+    },
+    "real-compile-link-and-produced-program-observations": {
+      "orchestration-phase-reference.json": "41768c5ff120e4f749d02859437b122c223e2cfaea44151c044aeaf5c3bf24d1"
+    }
+  },
+  "callOracle": {
+    "path": "call-edge-score.json",
+    "sha256": "35ea0fb20d45b8ec6e08e5044144d4f2df844e310baf2172d2946a0c4eec2785"
+  },
+  "orchestrationContract": {
+    "path": "orchestration-identity-contract.json",
+    "sha256": "ac57bfaf55d38db1c6270437f948db9ed295eb1cb4732e79e436cce69a156bbe"
+  }
+}

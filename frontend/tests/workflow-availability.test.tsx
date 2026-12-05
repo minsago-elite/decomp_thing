@@ -16,7 +16,7 @@ function snapshot(capabilities: Capability[] = []): RuntimeSnapshot {
 
 function capability(state: Capability['state'], workflows: Capability['workflows'] = ['repair']): Capability {
   return { id: 'harness_acp', state, reasonCode: 'SELECTED_HARNESS_NOT_READY',
-    message: 'The selected harness cannot start this workflow.', workflows, agentContractVersion: 1, limits: null };
+    message: 'The selected harness cannot start this workflow.', workflows, agentContractVersion: 1, limits: null, launch: null };
 }
 
 it('shows all five workflow states without start controls or alternate-harness selection', () => {
@@ -28,7 +28,7 @@ it('shows all five workflow states without start controls or alternate-harness s
   const view = render(<WorkflowAvailability runtime={runtime} />);
   expect(view.getAllByRole('heading', { level: 4 }).map(heading => heading.textContent))
     .toEqual(['Exploration', 'Reconstruction', 'Build', 'Validation', 'Repair']);
-  expect(view.getAllByText('Starting this workflow is unavailable in this preview.')).toHaveLength(5);
+  expect(view.getAllByText('The server offers no start option for this workflow.')).toHaveLength(5);
   expect(view.getAllByText('SELECTED_HARNESS_NOT_READY')).toHaveLength(5);
   expect(view.getAllByText('Another harness reports support.')).toHaveLength(5);
   expect(view.getByText(/A supported harness alone does not confirm/)).toBeTruthy();
@@ -58,7 +58,7 @@ it('retains every reported capability and readiness state without inferring job 
     expect(repair.getByText(state)).toBeTruthy();
     expect(view.getByText(/^Last reported server readiness:/).textContent)
       .toBe('Last reported server readiness: ' + readiness[index]);
-    expect(view.getByText(/Job-specific input and revision prerequisites have not been reported/)).toBeTruthy();
+    expect(view.getByText(/Starting also needs this job to have no active attempt/)).toBeTruthy();
     expect(view.queryByRole('button')).toBeNull();
     view.unmount();
   }
@@ -86,7 +86,7 @@ it('replaces obsolete reports when the authenticated runtime snapshot changes', 
 
 it('retains the server preview refusal without assigning an undeclared workflow', () => {
   const preview: Capability = { id: 'workflows', state: 'unavailable', reasonCode: 'PREVIEW_UNAVAILABLE',
-    message: 'Workflow actions are unavailable in this preview.', workflows: [], agentContractVersion: null, limits: null };
+    message: 'Workflow actions are unavailable in this preview.', workflows: [], agentContractVersion: null, limits: null, launch: null };
   const view = render(<WorkflowAvailability runtime={snapshot([preview, capability('unsupported')])} />);
   const general = within(view.getByRole('list', { name: 'General capability reports' }));
   expect(general.getByText('workflows')).toBeTruthy();
@@ -112,7 +112,7 @@ it('preserves every general report state without promoting it to job readiness',
   const workflows = within(view.getByRole('list', { name: 'Workflow availability' }));
   expect(workflows.getAllByText('No capability for this workflow was reported. Its availability is unknown.')).toHaveLength(5);
   expect(workflows.queryByText('supported')).toBeNull();
-  expect(view.getByText(/Job-specific input and revision prerequisites have not been reported/)).toBeTruthy();
+  expect(view.getByText(/Starting also needs this job to have no active attempt/)).toBeTruthy();
   expect(view.queryByRole('button')).toBeNull();
 });
 
@@ -128,4 +128,50 @@ it('renders general report text literally and replaces it when its declared scop
   expect(repair.getByText('Scoped report.')).toBeTruthy();
   expect(repair.getByText('SELECTED_HARNESS_NOT_READY')).toBeTruthy();
   expect(view.queryByRole('button')).toBeNull();
+});
+
+it('explains per workflow whether a launch option is ready and which prerequisite is missing', () => {
+  const launch = (JSON.parse(readFileSync(resolve(process.cwd(), '../contracts/web/v1/fixtures/bootstrap-workflow-launch.json'), 'utf8')) as { data: Bootstrap }).data;
+  const view = render(<WorkflowAvailability runtime={snapshot(launch.capabilities)} />);
+  const status = (name: string) => within(view.getByRole('heading', { name }).closest('li')!);
+  expect(status('Exploration').getByText(/At least one option for this workflow is ready/)).toBeTruthy();
+  expect(status('Reconstruction').getByText(/At least one option for this workflow is ready/)).toBeTruthy();
+  expect(status('Reconstruction').getByText('HARNESS_NOT_CONFIGURED')).toBeTruthy();
+  expect(status('Repair').getByText(/No option for this workflow is ready to start/)).toBeTruthy();
+  expect(status('Repair').getByText('HARNESS_NOT_CONFIGURED')).toBeTruthy();
+  expect(status('Build').getByText('The server offers no start option for this workflow.')).toBeTruthy();
+  expect(status('Build').getByText('WORKFLOW_NOT_IMPLEMENTED')).toBeTruthy();
+  expect(view.queryByRole('button')).toBeNull();
+});
+
+function launchSnapshot(): RuntimeSnapshot {
+  const { data } = JSON.parse(readFileSync(resolve(process.cwd(), '../contracts/web/v1/fixtures/bootstrap-workflow-launch.json'), 'utf8')) as { data: Bootstrap };
+  const { applicationBuildId, uiBuildId, readiness, capabilities, limits, runtime } = data;
+  return { applicationBuildId, uiBuildId, readiness, capabilities, limits, runtime };
+}
+
+it('shows job input and tool requirements alongside each workflow option in the session report', () => {
+  const view = render(<WorkflowAvailability runtime={launchSnapshot()} job={{ acceptedRevisionId: null }} />);
+  const workflow = (name: string) => within(view.getByRole('heading', { name }).closest('li')!);
+  expect(workflow('Exploration').getByText('sandbox, angr')).toBeTruthy();
+  expect(workflow('Exploration').getByText('This workflow uses the uploaded binary directly.')).toBeTruthy();
+  expect(workflow('Reconstruction').getByText('HARNESS_NOT_CONFIGURED')).toBeTruthy();
+  expect(workflow('Repair').getByText(/names no accepted revision, so use the result of a completed attempt/)).toBeTruthy();
+  expect(workflow('Repair').getByText(/and use its Result revision\./)).toBeTruthy();
+  // Without a route, the panel names the attempt history in text but links nowhere of its own.
+  expect(workflow('Repair').queryByRole('link')).toBeNull();
+  expect(workflow('Build').getByText(/did not report the input or tools/)).toBeTruthy();
+  expect(workflow('Validation').getByText(/No capability for this workflow/)).toBeTruthy();
+  expect(view.queryByRole('button')).toBeNull();
+});
+
+it('reports an accepted revision without guaranteeing availability of its retained source', () => {
+  const view = render(<WorkflowAvailability runtime={launchSnapshot()} job={{ acceptedRevisionId: 'revision_accepted_1' }} />);
+  const repair = within(view.getByRole('heading', { name: 'Repair' }).closest('li')!);
+  const input = repair.getByText('revision_accepted_1').parentElement!.textContent;
+  expect(input).toContain('Source is unverified here.');
+  expect(input).toContain('Launch rechecks the revision and source.');
+  expect(input).not.toMatch(/only when work starts|until work starts/);
+  view.rerender(<WorkflowAvailability runtime={snapshot([])} job={{ acceptedRevisionId: 'revision_accepted_1' }} />);
+  expect(view.queryByText('revision_accepted_1')).toBeNull();
 });
