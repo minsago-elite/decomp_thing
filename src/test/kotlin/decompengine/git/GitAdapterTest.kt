@@ -74,6 +74,8 @@ class GitAdapterTest {
         assertFailsWith<IllegalArgumentException> { GitInvocation("-c") }
         assertFailsWith<IllegalArgumentException> { GitInvocation("--git-dir=/") }
         assertFailsWith<IllegalArgumentException> { GitInvocation("push") }
+        assertFailsWith<IllegalArgumentException> { GitInvocation("add") }
+        assertFailsWith<IllegalArgumentException> { GitInvocation("commit") }
         assertFailsWith<IllegalArgumentException> { GitInvocation("status", listOf("a\u0000b")) }
         assertFailsWith<IllegalArgumentException> { GitInvocation("status", List(257) { "x" }) }
         assertFailsWith<IllegalArgumentException> { GitInvocation("status", gitDir = Path.of("relative")) }

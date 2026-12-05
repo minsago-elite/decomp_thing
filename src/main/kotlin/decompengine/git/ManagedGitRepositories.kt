@@ -746,13 +746,16 @@ class ManagedGitRepositories(
             if (operations.any { !it.state.terminal }) {
                 throw ManagedGitException("WORKTREE_BUSY", "Another repository operation is still running for this job.")
             }
-            if (retireTerminalWorkspace(jobId, operations).size >= MAX_OPERATIONS || executor.queue.remainingCapacity() == 0) {
+            val retirements = retirementCandidates(operations)
+            if (operations.size - retirements.size >= MAX_OPERATIONS || executor.queue.remainingCapacity() == 0) {
                 throw ManagedGitException("QUOTA_EXCEEDED", "Repository operation capacity is exhausted. Review existing operations first.")
             }
             refusing { validate(runner, located, request) }
+            // Only an admission that has passed both capacity and all reviewed guards can
+            // retire replayable records. Keep the record count within its original bound.
             val operation = GitOperationRecord(identity("operation"), jobId, repositoryId, located.record.worktreeId,
                 request.action, GitOperationState.QUEUED, 1, clock.instant(), null, null, null, QUEUED_WORKSPACE_MESSAGE, keyDigest, request)
-            persist(directory, operation)
+            persistWorkspaceAdmission(directory, operation, retirements)
             active += operation.operationId
             try {
                 executor.execute { executeWorkspace(operation, located) }
@@ -799,7 +802,7 @@ class ManagedGitRepositories(
                 if (policy.requireSignedCommits) GitWorkspaceMutations.refuse("SIGNING_UNAVAILABLE",
                     "Policy requires signed commits, but this server has no signing capability. Nothing was committed.")
                 GitWorkspaceMutations.checkGuards(located.record, observation, request.guards)
-                GitWorkspaceMutations.requireNoStagedGitlinks(runner, located.gitDir, located.workTree, observation.head.objectId)
+                GitWorkspaceMutations.requireCommittableIndex(runner, located.gitDir, located.workTree, observation.head.objectId)
                 GitWorkspaceMutations.requireStagedSet(located.record, observation, request.fileIds)
             }
             else -> error("not a workspace request")
@@ -1033,7 +1036,18 @@ class ManagedGitRepositories(
         if (jobId in reconciled) return
         val directory = root.resolve(jobId).resolve("git")
         if (Files.isDirectory(directory, NOFOLLOW_LINKS)) {
-            val published = repositories(jobId).associateBy { it.operationId }
+            val registered = repositories(jobId)
+            val published = registered.associateBy { it.operationId }
+            // Recovery is the sole authority for the explicit legacy-attributes upgrade.
+            // Audit every registered repository before changing any operation or staging
+            // evidence. In particular, workspace recovery may invoke Git and reclaim locks.
+            if (registered.isNotEmpty()) {
+                val prepared = runner ?: requireRunner()
+                for (repository in registered) {
+                    GitConfigurationAudit.migrateLegacyAttributes(prepared,
+                        directory.resolve("repositories").resolve(repository.repositoryId).resolve(GIT_DIR))
+                }
+            }
             for (operation in operations(jobId)) {
                 if (operation.state.terminal || operation.operationId in active) continue
                 val staging = directory.resolve("staging").resolve(operation.operationId)
@@ -1063,14 +1077,6 @@ class ManagedGitRepositories(
                         try { GitStorage.deleteTree(stale) } catch (_: Exception) { /* retained for inspection */ }
                     }
                 }
-            }
-        }
-        // Recovery is the sole authority for the explicit legacy-attributes upgrade.
-        if (Files.isDirectory(directory, NOFOLLOW_LINKS)) {
-            val prepared = runner ?: requireRunner()
-            for (repository in repositories(jobId)) {
-                GitConfigurationAudit.migrateLegacyAttributes(prepared,
-                    directory.resolve("repositories").resolve(repository.repositoryId).resolve(GIT_DIR))
             }
         }
         reconciled += jobId
@@ -1133,15 +1139,37 @@ class ManagedGitRepositories(
      * and its reviewed guards then refuse it unless the state it was reviewed against still
      * holds.
      */
-    private fun retireTerminalWorkspace(jobId: String, operations: List<GitOperationRecord>): List<GitOperationRecord> {
+    private fun retirementCandidates(operations: List<GitOperationRecord>): List<GitOperationRecord> {
         val excess = operations.size - (MAX_OPERATIONS - 1)
-        if (excess <= 0) return operations
-        val directory = root.resolve(jobId).resolve("git").resolve("operations")
+        if (excess <= 0) return emptyList()
         // A recovery-required record awaits an operator and keeps its staging tree; it is never retired.
-        val retired = operations.filter { it.action.workspace && it.state.terminal && it.state != GitOperationState.RECOVERY_REQUIRED }
+        return operations.filter { it.action.workspace && it.state.terminal && it.state != GitOperationState.RECOVERY_REQUIRED }
             .sortedBy { it.createdAt }.take(excess)
-        retired.forEach { Files.deleteIfExists(directory.resolve("${it.operationId}.json")) }
-        return operations - retired.toSet()
+    }
+
+    /** Retire only after validated admission; retain exact old bytes for rollback of a failed write. */
+    private fun persistWorkspaceAdmission(directory: Path, operation: GitOperationRecord, retirements: List<GitOperationRecord>) {
+        val operations = GitStorage.directories(directory, "operations")
+        val retained = retirements.associate { record ->
+            val file = operations.resolve("${record.operationId}.json")
+            file to GitStorage.read(file, MAX_RECORD_BYTES)
+        }
+        val removed = mutableListOf<Path>()
+        try {
+            for (file in retained.keys) {
+                Files.delete(file)
+                removed.add(file)
+            }
+            persist(directory, operation)
+        } catch (failure: Exception) {
+            // A failed fsync may leave the new name visible. Remove it before restoring old
+            // records, so even rollback never exceeds the admitted operation-record bound.
+            try {
+                Files.deleteIfExists(operations.resolve("${operation.operationId}.json"))
+                for (file in removed) GitStorage.replaceAtomically(file, retained.getValue(file))
+            } catch (rollback: Exception) { failure.addSuppressed(rollback) }
+            throw failure
+        }
     }
 
     private fun operations(jobId: String): List<GitOperationRecord> {

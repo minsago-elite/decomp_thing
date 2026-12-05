@@ -1258,8 +1258,8 @@ and never contain a path or pathspec. `If-Match` must name the guarded `worktree
 
 Routine work-tree operations never use up the job's operation quota. When an admission would
 reach it, the oldest terminal work-tree records are retired, and the newest 63 stay replayable by
-their keys. Initialization, import and `recovery-required` records are never retired. If a
-retired key is sent again, it is admitted as a new request, and its guards refuse it unless the
+their keys. Retirement occurs only after the admission passes capacity and reviewed guards.
+Initialization, import and `recovery-required` records are never retired. If a retired key is sent again, it is admitted as a new request, and its guards refuse it unless the
 reviewed state still holds.
 
 After `git rm --cached`, a path is both staged for deletion and untracked, in one status entry.
@@ -1285,6 +1285,8 @@ Because read-only status suppresses submodules, commit validation separately rea
 gitlink-inclusive index comparison at admission, execution and from the captured private index.
 Any staged gitlink addition, pointer change, deletion or type change is refused with
 `EXCLUDED_PATH`, even if it is absent from status and has not changed the status-derived guards.
+Every addition or update in the captured index also passes the source-only tracking policy,
+including entries staged by external Git writers. Removing an already tracked excluded file is allowed.
 An incomplete index comparison fails closed with `STATUS_INCOMPLETE`.
 
 | Refusal | Meaning |
@@ -1324,8 +1326,9 @@ never turns that commit into an apparently uncommitted failure. Other post-publi
 report `recovery-required`, retaining the exact published `resultObjectId` when known, rather
 than reading a possibly later writer's HEAD as this operation's result.
 
-After a restart, stage and unstage operations become `interrupted`: their index publication may
-have completed, so status must be re-read; they are never replayed. All mutation locks have private inode witnesses persisted
+After a restart, the registered repository layout/configuration audit and legacy migration must succeed
+before workspace recovery may change retained evidence or reclaim locks. Stage and unstage operations
+become `interrupted`: their index publication may have completed, so status must be re-read; they are never replayed. All mutation locks have private inode witnesses persisted
 before the public lock names are linked, so owned locks can be reclaimed even with empty or
 partial contents. A replacement inode is never reclaimed on the basis of matching contents when
 a witness exists. Complete operation markers from older versions remain recoverable; legacy

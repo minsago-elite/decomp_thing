@@ -175,7 +175,15 @@ internal object GitWorkspaceMutations {
      * commit. Inspect the complete index comparison (including removed gitlinks) and refuse
      * unsupported submodule changes, even when the ordinary selected files still match.
      */
-    fun requireNoStagedGitlinks(runner: GitCommandRunner, gitDir: Path, workTree: Path, headObjectId: String?, index: Path? = null) {
+    fun requireNoStagedGitlinks(runner: GitCommandRunner, gitDir: Path, workTree: Path, headObjectId: String?, index: Path? = null) =
+        requireSupportedIndexChanges(runner, gitDir, workTree, headObjectId, index, committing = false)
+
+    /** The actual index, not status display or selection alone, must enforce source-only commit policy. */
+    fun requireCommittableIndex(runner: GitCommandRunner, gitDir: Path, workTree: Path, headObjectId: String?, index: Path? = null) =
+        requireSupportedIndexChanges(runner, gitDir, workTree, headObjectId, index, committing = true)
+
+    private fun requireSupportedIndexChanges(runner: GitCommandRunner, gitDir: Path, workTree: Path,
+        headObjectId: String?, index: Path?, committing: Boolean) {
         val result = runner.run(GitInvocation("diff", listOf("--cached", "--raw", "-z", "--no-abbrev", "--no-renames",
             "--no-ext-diff", "--no-textconv", "--ignore-submodules=none") + listOfNotNull(headObjectId) + "--",
             gitDir = gitDir, workTree = workTree, variables = index?.let { mapOf("GIT_INDEX_FILE" to it.toString()) } ?: emptyMap(),
@@ -184,6 +192,7 @@ internal object GitWorkspaceMutations {
         // With rename detection disabled, each NUL-delimited header has exactly one path record.
         val records = GitReads.records(result.stdout)
         if (records.size % 2 != 0) throw GitRepositoryException("REPOSITORY_CORRUPT", "Git index comparison output is malformed.")
+        val updatedPaths = mutableListOf<String>()
         for (position in records.indices step 2) {
             val fields = records[position].toString(Charsets.US_ASCII).split(' ')
             if (fields.size != 5 || !fields[0].startsWith(':')) {
@@ -192,6 +201,16 @@ internal object GitWorkspaceMutations {
             if (fields[0] == ":160000" || fields[1] == "160000") {
                 refuse("EXCLUDED_PATH", "Staged submodule changes cannot be committed by the workbench. Remove them from the index before committing source files.")
             }
+            // A deletion removes existing history content; it introduces no new bytes. With
+            // --no-renames, a rename is a deletion plus an addition at its destination.
+            if (committing && fields[1] != "000000") {
+                val path = GitPath.of(records[position + 1]).exact
+                    ?: refuse("EXCLUDED_PATH", "A staged path cannot be checked against the source-only tracking policy.")
+                updatedPaths += path
+            }
+        }
+        if (committing && GitTrackingPolicy.excluded(runner, updatedPaths).isNotEmpty()) {
+            refuse("EXCLUDED_PATH", "A staged file is excluded by the source-only tracking policy. Remove it from the staged changes before committing.")
         }
     }
 
@@ -377,7 +396,7 @@ internal object GitWorkspaceMutations {
         val index = messageFile.parent.resolve("reviewed-index")
         Files.copy(gitDir.resolve("index"), index)
         // Validate the actual captured index as well, never a later read of the live index.
-        requireNoStagedGitlinks(runner, gitDir, workTree, observation.head.objectId, index)
+        requireCommittableIndex(runner, gitDir, workTree, observation.head.objectId, index)
         val tree = runner.run(GitInvocation("write-tree", gitDir = gitDir, workTree = workTree,
             variables = mapOf("GIT_INDEX_FILE" to index.toString()), limits = COMMIT_LIMITS)).text.trim()
         check(observation.objectFormat.objectIdOrNull(tree) != null)
