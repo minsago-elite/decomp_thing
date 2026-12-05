@@ -419,6 +419,40 @@ it.each([
   } finally { channel.close(); auth.dispose(); }
 });
 
+it('keeps Refresh focused and prevents a second read during a library update', async () => {
+  const auth = await session();
+  const channel = new BroadcastChannel('decomp-jobs-v1:/nested');
+  history.replaceState(null, '', catalog({ cursor: 'cursor_artifacts_2' }));
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText('Showing 1 artifacts on this page.');
+    const refresh = screen.getByRole('button', { name: 'Refresh artifact list from its first page' });
+    let settle!: (value: Response) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise<Response>(resolve => { settle = resolve; }));
+    refresh.focus();
+    channel.postMessage({ version: 1, type: 'jobs-changed' });
+    await waitFor(() => expect(settle).toBeTypeOf('function'));
+    expect(refresh.getAttribute('aria-disabled')).toBe('true');
+    expect((refresh as HTMLButtonElement).disabled).toBe(false);
+    expect(document.activeElement).toBe(refresh);
+    const pendingReadCount = vi.mocked(fetch).mock.calls.length;
+    fireEvent.click(refresh);
+    expect(here()).toBe(catalog({ cursor: 'cursor_artifacts_2' }));
+    settle(new Response(JSON.stringify(jobSecond), { headers: {
+      'Content-Type': 'application/json', 'X-Request-ID': jobSecond.requestId,
+    } }));
+    await screen.findByText('Showing 1 artifacts on this page.');
+    expect(vi.mocked(fetch).mock.calls).toHaveLength(pendingReadCount);
+    expect(refresh.hasAttribute('aria-disabled')).toBe(false);
+    expect(document.activeElement).toBe(refresh);
+    fireEvent.click(refresh);
+    await screen.findByText('Showing 2 artifacts on this page.');
+    expect(here()).toBe(catalog());
+    expect(catalogReads().at(-1)).toBe(`${api}?limit=50`);
+    expect(vi.mocked(fetch).mock.calls).toHaveLength(pendingReadCount + 1);
+  } finally { channel.close(); auth.dispose(); }
+});
+
 it.each([
   [catalog({ run: runId }), 'link', 'Show artifacts from every attempt'],
   [catalog({ cursor: 'expired' }), 'button', 'Return to the first page'],

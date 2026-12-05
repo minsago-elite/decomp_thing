@@ -225,7 +225,9 @@ function Catalog({ jobId, basePath, route, onDeleted }: {
       ? message(copy.scopeRun, { runId: <code>{run}</code> })
       : message(copy.scopeRevision, { runId: <code>{run}</code>, revisionId: <code>{revision}</code> })}</p>
     {run !== null && <p><a href={href({ run: null, revision: null, cursor: null })} onClick={event => { focusLink(event, 'list'); }}>{copy.showAllAttempts}</a></p>}
-    <button type="button" disabled={page.loading} onClick={event => { replace({ cursor: null }, event.currentTarget); }}>{copy.refresh}</button>
+    <button type="button" aria-disabled={page.loading || undefined} onClick={event => {
+      if (!page.loading) replace({ cursor: null }, event.currentTarget);
+    }}>{copy.refresh}</button>
 
     {artifact !== null && <section ref={selection} aria-labelledby="selected-artifact-title" class="artifact-selected">
       <h2 id="selected-artifact-title" ref={detailHeading} tabIndex={-1}>{copy.selectedTitle}</h2>

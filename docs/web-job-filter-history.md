@@ -50,6 +50,7 @@ Stale identities are never substituted. An attempt or revision the server no lon
 named in the explanation and the list stays empty; widening to every attempt is an explicit, pushed choice.
 A saved artifact the server no longer retains, or whose bytes changed since it was listed, is named in the
 explanation without showing other bytes in its place. A saved artifact outside the current filter is still
-opened by its identity, with a note that it belongs to another attempt. Every entry states whether it is an
-available file with an observed digest or an inventory-checked file; neither is a validated artifact.
+opened by its identity, with a note that it falls outside the current attempt or revision filter.
+Every entry states whether it is an available file with an observed digest or an inventory-checked file.
+That label alone does not establish verification.
 Each page includes all artifact families returned by the catalog API for the selected scope.
