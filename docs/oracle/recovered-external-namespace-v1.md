@@ -56,8 +56,9 @@ Weak/null, IFUNC, unsupported memory transfers and uncertain relocation writes
 remain explicit unresolved outcomes. Raw native labels and library names remain
 claims in the original observations and are not rewritten from the ELF.
 
-The standalone worker authenticates the bundled Ghidra decoder and holds the
-input descriptors through publication. It uses the byte-only Java decoder APIs;
+The standalone worker authenticates the bundled Ghidra decoder from the pinned
+bridge and bundle-manifest snapshots named in its request and holds the input
+descriptors through publication. It uses the byte-only Java decoder APIs;
 it does not load a Program or run recovery analysis. Its owner must separately
 provide process containment, resource limits, immutable capture and a guarded
 production operation. A parsed report alone supplies none of that authority.

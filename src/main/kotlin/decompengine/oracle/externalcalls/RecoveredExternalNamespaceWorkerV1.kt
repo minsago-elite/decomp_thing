@@ -5,9 +5,9 @@ import decompengine.oracle.core.OracleJson
 import decompengine.oracle.core.StrictJsonLimits
 import decompengine.oracle.fulltree.StableControlFile
 import decompengine.oracle.fulltree.requireStableDirectory
-import decompengine.oracle.machinecalls.AuthenticatedMachineCallRuntimeV1
+import decompengine.oracle.machinecalls.AuthenticatedMachineCallRuntimeV2
 import decompengine.oracle.machinecalls.MachineCallFileV1
-import decompengine.oracle.machinecalls.MachineCallRuntimeV1
+import decompengine.oracle.machinecalls.MachineCallRuntimeV2
 import decompengine.oracle.machinecalls.publishMachineCallResultV1
 import decompengine.project.NativeCallAddressV1
 import decompengine.project.NativeCallBindingsV1
@@ -26,7 +26,7 @@ internal data class RecoveredExternalNamespaceRequestV1(
     val richFile: MachineCallFileV1,
     val strippedFile: MachineCallFileV1,
     val expectedNativeBindings: NativeCallBindingsV1,
-    val runtime: MachineCallRuntimeV1,
+    val runtime: MachineCallRuntimeV2,
     val outputPath: Path,
     val limits: RecoveredExternalNamespaceLimitsV1 = RecoveredExternalNamespaceLimitsV1(),
 ) {
@@ -36,8 +36,9 @@ internal data class RecoveredExternalNamespaceRequestV1(
             artifactManifest.bytes <= 2L * 1024 * 1024 && richFile.bytes <= 512L * 1024 * 1024 &&
             strippedFile.bytes <= 512L * 1024 * 1024) { "recovered external namespace input exceeds its bound" }
         val inputs = listOf(nativeManifest.path, nativeObservations.path, artifactManifest.path, richFile.path, strippedFile.path)
-        require(inputs.distinct().size == inputs.size && outputPath !in inputs && outputPath != runtime.ghidraArchivePath &&
-            !outputPath.startsWith(runtime.bundleRoot)) { "recovered external namespace input/output paths overlap" }
+        require(inputs.distinct().size == inputs.size && outputPath !in inputs && outputPath !in listOf(
+            runtime.ghidraArchivePath, runtime.bridgeSnapshot.path, runtime.bundleManifestSnapshot.path,
+        ) && !outputPath.startsWith(runtime.bundleRoot)) { "recovered external namespace input/output paths overlap" }
         with(expectedNativeBindings) {
             listOf(collectorSha256, ghidraArchiveSha256, inputSha256, programModelExporterSha256, programModelSha256).forEach(::requireDigest)
             require(programModelBytes in 1..512L * 1024 * 1024 && !imageBase.isNoAddress && imageBase.spaceIndex!! < 256)
@@ -79,14 +80,21 @@ internal data class RecoveredExternalNamespaceRequestV1(
                 binding.string("inputSha256"), binding.string("languageId"), binding.number("programModelBytes"),
                 binding.string("programModelExporterSha256"), binding.string("programModelSha256"))
             val runtime = root.obj("runtime")
-            runtime.fields("bundleRoot", "ghidraArchivePath", "archiveSha256", "archiveBytes", "bridgeSha256", "bundleManifestSha256", "languageId", "languageVersion")
+            runtime.fields("bundleRoot", "ghidraArchivePath", "archiveSha256", "archiveBytes", "bridgeSha256", "bundleManifestSha256",
+                "languageId", "languageVersion", "bridgeSnapshot", "bundleManifestSnapshot")
+            fun runtimeInput(key: String): MachineCallFileV1 {
+                val record = runtime.obj(key)
+                record.fields("path", "bytes", "sha256")
+                return MachineCallFileV1(Path.of(record.string("path")), record.number("bytes"), record.string("sha256"))
+            }
             val limits = root.obj("limits")
             limits.fields("maximumSites", "maximumWorkUnits", "maximumOutputBytes", "maximumWallMillis")
             return RecoveredExternalNamespaceRequestV1(input("nativeManifest"), input("nativeObservations"), input("artifactManifest"),
                 input("richFile"), input("strippedFile"), native,
-                MachineCallRuntimeV1(Path.of(runtime.string("bundleRoot")), Path.of(runtime.string("ghidraArchivePath")),
+                MachineCallRuntimeV2(Path.of(runtime.string("bundleRoot")), Path.of(runtime.string("ghidraArchivePath")),
                     runtime.string("archiveSha256"), runtime.number("archiveBytes"), runtime.string("bridgeSha256"),
-                    runtime.string("bundleManifestSha256"), runtime.string("languageId"), runtime.string("languageVersion")),
+                    runtime.string("bundleManifestSha256"), runtime.string("languageId"), runtime.string("languageVersion"),
+                    runtimeInput("bridgeSnapshot"), runtimeInput("bundleManifestSnapshot")),
                 Path.of(root.string("outputPath")), RecoveredExternalNamespaceLimitsV1(Math.toIntExact(limits.number("maximumSites")),
                     limits.number("maximumWorkUnits"), Math.toIntExact(limits.number("maximumOutputBytes")), limits.number("maximumWallMillis")))
         }
@@ -109,8 +117,9 @@ object RecoveredExternalNamespaceWorkerV1 {
             val request = RecoveredExternalNamespaceRequestV1.parse(requestFile.readExactly(0, requestFile.size.toInt(), "recovered namespace request", budget::step))
             budget.configure(request.limits)
             val inputPaths = listOf(request.nativeManifest.path, request.nativeObservations.path, request.artifactManifest.path, request.richFile.path, request.strippedFile.path)
-            require(requestPath !in inputPaths && request.outputPath != requestPath && requestPath != request.runtime.ghidraArchivePath &&
-                !requestPath.startsWith(request.runtime.bundleRoot)) { "recovered namespace request path overlaps an input or output" }
+            require(requestPath !in inputPaths && request.outputPath != requestPath && requestPath !in listOf(
+                request.runtime.ghidraArchivePath, request.runtime.bridgeSnapshot.path, request.runtime.bundleManifestSnapshot.path,
+            ) && !requestPath.startsWith(request.runtime.bundleRoot)) { "recovered namespace request path overlaps an input or output" }
             requireStableDirectory(requireNotNull(request.outputPath.parent), "recovered namespace output parent")
             require(!Files.exists(request.outputPath, LinkOption.NOFOLLOW_LINKS)) { "recovered namespace output already exists" }
             openCommitted(request.nativeManifest, "native external manifest", budget::step).use { nativeManifest ->
@@ -130,12 +139,12 @@ object RecoveredExternalNamespaceWorkerV1 {
                                 val pair = ElfExternalNamespacePairV1.prove(artifactManifest, request.artifactManifest.sha256, rich, stripped,
                                     ElfExternalNamespacePairLimitsV1(maximumWorkUnits = maxOf(16, request.limits.maximumWorkUnits),
                                         maximumOutputBytes = request.limits.maximumOutputBytes, maximumWallMillis = request.limits.maximumWallMillis), budget::step)
-                                AuthenticatedMachineCallRuntimeV1.open(request.runtime, budget::step).use { runtime ->
+                                AuthenticatedMachineCallRuntimeV2.open(request.runtime, budget::step).use { runtime ->
                                     val result = runtime.withDecoder { basic -> runtime.withStaticMemoryTransferDecoder { memory ->
                                         RecoveredExternalNamespaceV1.compose(frozen, pair, basic, memory, request.limits, budget::step)
                                     } }
                                     val final = JsonObject(result + mapOf(
-                                        "requestSha256" to JsonPrimitive(requestSha256), "runtime" to request.runtime.json(),
+                                        "requestSha256" to JsonPrimitive(requestSha256), "runtime" to request.runtime.reportJson(),
                                         "decoderAuthentication" to JsonPrimitive("authenticated-bundled-worker-v1"),
                                         "containmentStatus" to JsonPrimitive("external-owner-required"),
                                     ))
@@ -169,7 +178,7 @@ internal fun validateRecoveredExternalWorkerCommitmentsV1(
     require(document.keys == COMPONENT_FIELDS + setOf("requestSha256", "runtime", "containmentStatus")) { "unexpected recovered namespace worker fields" }
     require(document["schemaVersion"] == JsonPrimitive(1) && document["kind"] == JsonPrimitive("recovered-external-namespace-component-v1") &&
         document["scope"] == JsonPrimitive("component") && document["policy"] == JsonPrimitive("native-claim-before-pair-v1"))
-    require(document["requestSha256"] == JsonPrimitive(expectedRequestSha256) && document["runtime"] == request.runtime.json() &&
+    require(document["requestSha256"] == JsonPrimitive(expectedRequestSha256) && document["runtime"] == request.runtime.reportJson() &&
         document["limits"] == request.limits.toJson()) { "recovered namespace worker commitments differ" }
     require(document["decoderAuthentication"] == JsonPrimitive("authenticated-bundled-worker-v1") &&
         document["containmentStatus"] == JsonPrimitive("external-owner-required") && document["rawSitesEnumerated"] == JsonPrimitive(true))
