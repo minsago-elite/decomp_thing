@@ -1236,7 +1236,7 @@ try {
       report.jobDataCreated = true;
     }
     if (historyFixture) {
-      report.populatedHistory = await qualifyHistory({ fixture: historyFixture, makeTarget, cdp, evaluate, ready, browserOrigin });
+      report.populatedHistory = await qualifyHistory({ fixture: historyFixture, makeTarget, cdp, evaluate, ready, waitFor, browserOrigin });
       report.jobDataCreated = true;
     }
     if (sourcesFixture) {
