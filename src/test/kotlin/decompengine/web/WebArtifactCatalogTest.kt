@@ -33,8 +33,13 @@ class WebArtifactCatalogTest {
         var inventoryReads = 0
         var inventoryBytes = 0L
         var beforeStream: () -> Unit = {}
+        /** Artifacts whose attempt output is held by a publication right now. */
+        val publishing = mutableSetOf<Pair<String, String>>()
         override fun attempts(jobId: String) = attempts
-        override fun present(jobId: String, runId: String, path: String) = (runId to path) in files
+        override fun present(jobId: String, runId: String, path: String): Boolean {
+            if ((runId to path) in publishing) throw WebArtifactPublicationBusy()
+            return (runId to path) in files
+        }
         override fun stream(jobId: String, runId: String, path: String, declaredSize: (Long) -> Unit,
             consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit): StableFileDigest {
             beforeStream()
@@ -257,6 +262,26 @@ class WebArtifactCatalogTest {
         assertEquals("ARTIFACT_CHANGED", assertFailsWith<WebAccessDenied> { catalog.detail(jobId, id, "/") }.code)
         store.files.clear()
         assertEquals("NOT_FOUND", assertFailsWith<WebAccessDenied> { catalog.detail(jobId, id, "/") }.code)
+    }
+
+    @Test fun `publication contention is temporary unavailability and never a missing artifact`() {
+        val store = Store(listOf(attempt("run_a", 1)), mutableMapOf(("run_a" to "exploration.json") to "{\"x\":1}".toByteArray()))
+        val catalog = WebArtifactCatalog(store)
+        val id = field(items(catalog.page("s", jobId, null, "/")).single(), "artifactId")
+        // Between a publication's backup and install renames the file has no name at all; the read lease
+        // reports that window as contention, so the entry is neither omitted nor answered as absent.
+        store.publishing += "run_a" to "exploration.json"
+        store.files.clear()
+        val during = catalog.page("s", jobId, null, "/")
+        assertTrue(items(during).isEmpty())
+        assertEquals(1, during.getValue("unavailableFiles").jsonPrimitive.int, "a contended artifact must be reported, not skipped")
+        val denied = assertFailsWith<WebAccessDenied> { catalog.detail(jobId, id, "/") }
+        assertEquals(503, denied.status); assertEquals("ARTIFACT_UNAVAILABLE", denied.code)
+
+        store.publishing.clear()
+        store.files["run_a" to "exploration.json"] = "{\"x\":1}".toByteArray()
+        assertEquals(id, field(items(catalog.page("s", jobId, null, "/")).single(), "artifactId"))
+        assertEquals(id, field(catalog.detail(jobId, id, "/"), "artifactId"))
     }
 
     @Test fun `byte ranges follow single range semantics and refuse unsatisfiable requests`() {

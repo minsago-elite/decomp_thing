@@ -321,6 +321,27 @@ class JobStore internal constructor(
         return current
     }
 
+    /**
+     * Presence of one attempt artifact: a singly linked regular file at its fixed path. A member that
+     * output publication can replace is checked under the same fail-fast read lease as the read that
+     * follows, so the window between a publication's backup and install renames reports contention
+     * ([decompengine.project.ReconstructionOutputReadUnavailableException]) instead of absence.
+     */
+    internal fun runArtifactPresent(jobId: String, runId: String, relativePath: String): Boolean {
+        val present = {
+            try {
+                val path = resolveRunArtifact(jobId, runId, relativePath)
+                // A second name (hard link to bytes owned elsewhere) is never a cataloged artifact; streaming refuses it too.
+                (Files.getAttribute(path, "unix:nlink", java.nio.file.LinkOption.NOFOLLOW_LINKS) as? Number)?.toLong() == 1L
+            } catch (_: JobStoreException) { false } catch (_: IOException) { false }
+            catch (_: UnsupportedOperationException) { false } catch (_: IllegalArgumentException) { false }
+        }
+        val publicationRoot = try { publicationRoot("reports/runs/$runId/$relativePath") } catch (_: IllegalArgumentException) { null }
+            ?: return present()
+        val root = try { jobDirectory(jobId).resolve(publicationRoot) } catch (_: JobStoreException) { return false }
+        return decompengine.project.ReconstructionOutputWorkspace.withReadLeaseIfManaged(root, failFast = true, action = present)
+    }
+
     fun resolveArtifact(jobId: String, relativePath: String): Path {
         requireCanonicalReportPath(relativePath)
         val jobDir = jobDirectory(jobId).toAbsolutePath().normalize()

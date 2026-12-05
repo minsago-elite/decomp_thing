@@ -274,6 +274,31 @@ class WebProductionWorkflowsTest {
         assertEquals(2, engines.calls.get())
     }
 
+    @Test
+    fun `artifact presence during an output publication is contention instead of absence`() = withRoot { root ->
+        val store = JobStore(root)
+        val job = store.createFromUpload("presence.elf", elfFixture())
+        service(store, adapters(FakeEngines())).use { service ->
+            service.initializeExistingStorage()
+            val attempt = service.requestDurableStart(job.id, version(service, job.id),
+                NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, WebWorkflowDefaults.RECONSTRUCT_EVIDENCE,
+                    harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY), "presence_reconstruct_1").attempt
+            val artifacts = WebJobArtifactStore(service)
+            val contract = "source-tree/reports/build_contract.json"
+            assertTrue(artifacts.present(job.id, attempt.runId, contract))
+            assertFalse(artifacts.present(job.id, attempt.runId, "source-tree/reports/absent.json"))
+            // A publisher owns the attempt's output. Between its backup and install renames a replaced member
+            // has no name, so only the read lease can tell that window from a missing artifact.
+            ReconstructionOutputWorkspace.open(store.runReportsDirectory(job.id, attempt.runId), store.get(job.id).binaryPath).use {
+                assertFailsWith<WebArtifactPublicationBusy> { artifacts.present(job.id, attempt.runId, contract) }
+                assertFailsWith<WebArtifactPublicationBusy> { artifacts.present(job.id, attempt.runId, "source-tree/reports/absent.json") }
+                // Members no publication replaces stay answerable while the publisher holds the output.
+                assertFalse(artifacts.present(job.id, attempt.runId, "exploration.json"))
+            }
+            assertTrue(artifacts.present(job.id, attempt.runId, contract))
+        }
+    }
+
     /** Inert owner-side graph metadata. The receipt is deliberately opaque to a binding producer. */
     private fun commitFixtureObservation(project: Path, owner: RepairPublicationOwner): RepairPublicationCommitment =
         ModuleRevisionGraph.open(project, PROFILE).use { graph ->

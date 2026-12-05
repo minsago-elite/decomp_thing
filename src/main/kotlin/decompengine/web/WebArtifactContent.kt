@@ -11,7 +11,12 @@ internal class WebJobArtifactStore(private val jobs: WebJobService) : WebArtifac
         is WorkflowJobInspection.Available -> inspection.snapshot.attempts
         is WorkflowJobInspection.Unavailable -> throw WebAccessDenied(404, "NOT_FOUND", "The requested job is unavailable.")
     }
-    override fun present(jobId: String, runId: String, path: String) = jobs.runArtifactPresent(jobId, runId, path)
+    override fun present(jobId: String, runId: String, path: String) = try {
+        jobs.runArtifactPresent(jobId, runId, path)
+    } catch (_: decompengine.project.ReconstructionOutputReadUnavailableException) {
+        // A publication owns this attempt's output right now: neither present nor absent can be reported.
+        throw WebArtifactPublicationBusy()
+    }
     override fun stream(jobId: String, runId: String, path: String, declaredSize: (Long) -> Unit,
         consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit) =
         jobs.streamRunArtifact(jobId, runId, path, declaredSize, consume, cancellationCheck)
@@ -95,7 +100,7 @@ internal class WebArtifactContent(private val store: WebArtifactStore,
             if (values.size != 1 || values.single().length > 1024) throw WebAccessDenied(400, "INVALID_HEADER", "A conditional or range header is repeated or too long.")
         }
         val selection = resolveWebArtifact(store, jobId, artifactId)
-        if (!store.present(jobId, selection.attempt.runId, selection.family.path)) webArtifactUnavailable()
+        if (!webArtifactPresent(store, jobId, selection)) webArtifactUnavailable()
         val cancellation = webExchangeCancellation(exchange)
         val deadline = WebRequestDeadline.of(exchange)
         val family = selection.family
