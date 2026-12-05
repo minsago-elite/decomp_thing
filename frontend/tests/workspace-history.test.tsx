@@ -294,6 +294,28 @@ it('moves focus across Back and Forward between a saved Activity window and live
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
+it('focuses the recovery heading when Back restores an Activity window whose live link is too long', async () => {
+  const auth = await session();
+  const saved = `${at('activity')}?after=cursor_a&through=cursor_b&x=${'y'.repeat(4100)}`;
+  history.replaceState(null, '', saved);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await shows('activity');
+    await screen.findByRole('heading', { level: 2, name: 'Saved activity window' });
+    expect(await screen.findByText(/so the activity window saved in it is not read/u)).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Open live activity explicitly' })).toBeNull();
+    fireEvent.click(screen.getByRole('link', { name: 'Activity' }));
+    await waitFor(() => expect(`${location.pathname}${location.search}`).toBe(at('activity')));
+    const control = await screen.findByRole('combobox', { name: 'Observation category' });
+    control.focus();
+    expect(document.activeElement).toBe(control);
+    await traverse('back', saved);
+    const heading = await screen.findByRole('heading', { level: 2, name: 'Saved activity window' });
+    expect(screen.queryByRole('link', { name: 'Open live activity explicitly' })).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(heading));
+  } finally { auth.dispose(); cleanup(); }
+}, 15000);
+
 it('reveals the route heading a pathname Back focuses when the restored entry was scrolled below it', async () => {
   const auth = await session();
   const focus = vi.spyOn(HTMLElement.prototype, 'focus');

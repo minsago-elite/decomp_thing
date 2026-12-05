@@ -37,10 +37,11 @@ type ActivityProps = {
 /** Retained journal observations are display evidence, never acceptance receipts. */
 export function Activity(props: ActivityProps) {
   // Back or Forward between a saved window and live activity swaps the whole panel; this root survives the swap, so
-  // focus removed with one panel lands on the first available control of the panel restored (#495).
+  // focus removed with one panel lands on the first available control or the recovery heading (#495).
   const root = useRef<HTMLDivElement>(null);
   useTraversalFocus(root, props.navigation?.search ?? '',
-    () => root.current?.querySelector<HTMLElement>('button:not(:disabled), select:not(:disabled), a[href]'));
+    () => root.current?.querySelector<HTMLElement>('button:not(:disabled), select:not(:disabled), a[href]')
+      ?? root.current?.querySelector<HTMLElement>('[data-activity-recovery-heading]'));
   return <div ref={root}><ActivityPanel {...props} /></div>;
 }
 
@@ -50,7 +51,7 @@ function ActivityPanel({ jobId, runId, basePath, navigation, onDeleted }: Activi
   catch (failure: unknown) {
     const live = activityWindowLinks(runViewPath(basePath, jobId, runId, 'activity'), navigation?.search ?? '').live;
     return <section aria-labelledby="activity-history-title">
-      <h2 id="activity-history-title">{activityHistoryCopy.title}</h2>
+      <h2 id="activity-history-title" tabIndex={-1} data-activity-recovery-heading>{activityHistoryCopy.title}</h2>
       <p role="alert">{failure instanceof AddressTooLong ? activityHistoryCopy.tooLong : activityHistoryCopy.invalid}</p>
       {live ? <a href={live}>{activityHistoryCopy.fresh}</a> : <p>{activityHistoryCopy.linkTooLong}</p>}
     </section>;
