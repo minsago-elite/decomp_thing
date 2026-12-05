@@ -39,6 +39,7 @@ class WebRecoveryControllerTest {
         val duringLaunch: () -> Unit = {},
         seed: ((WorkflowAttemptStore, String) -> Unit)? = null,
         private val deleteRoot: Boolean = true,
+        @Volatile var reconstructionScope: DurableWebReconstructionScope? = null,
     ) : AutoCloseable {
         val store = JobStore(root)
         val job = reuseJob?.let(store::get) ?: store.createFromUpload("authored.elf", elfFixture())
@@ -70,6 +71,7 @@ class WebRecoveryControllerTest {
                     override val limits = LIMITS
                     override val harnessCapabilityId = CAPABILITY
                     override val launch = this@Fixture.launch
+                    override val reconstruction get() = this@Fixture.reconstructionScope
                     override val checkpoints = policy
                     override val continuation = if (policy == null) null else object : DurableWebWorkflowContinuation {
                         override fun capture(request: DurableWebWorkflowCheckpointRequest): VerifiedWebCheckpoint {
@@ -219,6 +221,45 @@ class WebRecoveryControllerTest {
             assertEquals(CAPABILITY, resumed.getValue("harnessCapabilityId").jsonPrimitive.content)
             assertEquals(WorkflowLaunchSelection("workflow-reconstruct-agent", "agent"),
                 f.attempt(resumed.getValue("runId").jsonPrimitive.content).launchSelection)
+        }
+    }
+
+    @Test
+    fun `retry and resume preserve omitted start scope when current default rises and replay stays read-only`() {
+        val scope = DurableWebReconstructionScope("generated-c-make-v1", "a".repeat(64), 24, 250_000,
+            2_000_000L, 50_000_000L, 60_000, 4_096)
+        for (mode in listOf("retry", "resume")) {
+            Fixture(checkpoints = { DurableWebWorkflowCheckpoint.Verified(SHA, WorkflowResumeRestoration.PROJECT_EVIDENCE) },
+                launch = DurableWebWorkflowLaunch(DurableWebWorkflowMode.AGENT, true, true, listOf("agent-harness"), WebAgentHarness.ACP),
+                reconstructionScope = scope).use { f ->
+                val startKey = "http_scope_default_start_$mode"
+                val expectedJobVersion = f.jobVersion()
+                val predecessorId = f.start(startKey)
+                val predecessor = f.attempt(predecessorId)
+                assertEquals(WorkflowRunState.FAILED, predecessor.state)
+                assertNull(predecessor.scope)
+                assertEquals(60_000uL, predecessor.configuration?.reconstruction?.maxContextCharacters)
+                f.reconstructionScope = scope.copy(defaultContextCharacters = 120_000)
+                // A scope-less historical start receipt must still replay exactly as it was recorded.
+                val beforeReplay = f.state().readBytes()
+                val startReplay = f.service.requestDurableStart(f.job.id, expectedJobVersion,
+                    NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, LIMITS, harnessCapabilityId = CAPABILITY,
+                        launchSelection = WorkflowLaunchSelection("workflow-reconstruct-agent", "agent")), startKey)
+                assertTrue(startReplay.replayed); assertEquals(predecessor, startReplay.attempt)
+                assertContentEquals(beforeReplay, f.state().readBytes())
+                f.outcomes += DurableWebWorkflowOutcome.Completed()
+                val recovered = run(f.recover(predecessorId, mode = mode))
+                val successor = f.attempt(recovered.getValue("runId").jsonPrimitive.content)
+                assertEquals(60_000uL, successor.configuration?.reconstruction?.maxContextCharacters)
+                assertEquals(WorkflowReconstructionScope(60_000uL), successor.scope)
+                assertEquals(60_000uL, f.contexts.last().attempt.configuration?.reconstruction?.maxContextCharacters)
+                assertEquals(predecessor, f.attempt(predecessorId))
+                val retained = f.state().readBytes()
+                val replay = f.recover(predecessorId, mode = mode, version = predecessor.version)
+                assertEquals(successor.runId, run(replay).getValue("runId").jsonPrimitive.content)
+                assertEquals("true", replay.headers().firstValue("Idempotency-Replayed").orElseThrow())
+                assertContentEquals(retained, f.state().readBytes()); assertEquals(2, f.contexts.size)
+            }
         }
     }
 

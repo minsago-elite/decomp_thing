@@ -69,7 +69,7 @@
       "options": [
         {
           "optionId": "workflow-reconstruct-agent-acp",
-          "compatibility": "stale",
+          "compatibility": "unknown",
           "reasonCode": "CONTEXT_DIFFERS"
         },
         {

@@ -54,7 +54,7 @@ it('explains which current options could reuse a retained plan without offering 
   fireEvent.click(screen.getByRole('button', { name: 'Read module progress' }));
   const options = within(await screen.findByRole('list', { name: 'Retained plan and recovery' })).getAllByRole('listitem').map(item => item.textContent);
   expect(options).toEqual([
-    "workflow-reconstruct-agent-acp: Stale: the plan still applies, but its module checkpoints would be regenerated. the option's default context budget differs from the recorded one.",
+    "workflow-reconstruct-agent-acp: Unknown: compatibility cannot be determined. the option cannot preserve the recorded context budget.",
     'workflow-reconstruct-evidence-only: Incompatible: this option would produce a different plan. the reconstruction profile differs from the one recorded.',
   ]);
   expect(screen.getByText('7 module checkpoints were retained before the attempt ended.')).toBeTruthy();

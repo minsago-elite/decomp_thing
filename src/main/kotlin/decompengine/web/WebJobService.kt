@@ -2005,9 +2005,9 @@ class WebJobService(
         if (!decision.registration.admits(predecessor.limits)) {
             throw WebJobServiceException("WORKFLOW_LIMITS_UNAVAILABLE", "The attempt's recorded limits are no longer server-approved.")
         }
-        // Recovery has no caller scope control: preserve an explicit lowering rather than silently
-        // raising its context budget back to the option default. Revalidate it against the current option.
-        val scope = predecessor.scope
+        // Recovery has no caller scope control: revalidate the recorded effective budget,
+        // including defaults from an omitted scope, against the current option.
+        val scope = recoveryReconstructionScope(predecessor)
         val request = NewWorkflowAttempt(predecessor.workflow, predecessor.limits, predecessor.inputRevisionId,
             decision.registration.harnessCapabilityId, predecessor.runId, recovery = decision.recovery, launchSelection = predecessor.launchSelection,
             configuration = webAttemptConfiguration(decision.registration.adapter, prerequisites, scope), scope = scope)

@@ -217,11 +217,12 @@ class WebModuleProgressTest {
                 acp.configurationSha256, false),
             WorkflowAttemptReconstruction(agentProfile.profileId, agentProfile.profileSha256, 120_000uL))
         fun recovery(attempt: WorkflowAttempt, harness: WebHarnessProvenance? = acp, plan: Boolean = true,
-            progress: String = """{"phase":"modules","completed":2,"total":3}"""): JsonObject {
+            progress: String = """{"phase":"modules","completed":2,"total":3}""",
+            optionsToCompare: List<DurableWebWorkflowAdapter> = adapters): JsonObject {
             val prerequisites = WebWorkflowPrerequisites(WebPrerequisite.AVAILABLE, WebPrerequisite.AVAILABLE, WebPrerequisite.AVAILABLE,
                 harnesses = if (harness == null) emptyMap() else mapOf(WebAgentHarness.ACP to WebHarnessFacts(WebPrerequisite.AVAILABLE, harness, true)))
             return webModuleProgress(JOB, WebModuleProgressCapture(attempt, progress.toByteArray(), null, if (plan) PLAN.toByteArray() else null,
-                null), adapters, prerequisites).getValue("recovery").jsonObject
+                null), optionsToCompare, prerequisites).getValue("recovery").jsonObject
         }
         fun options(value: JsonObject) = value.getValue("options").jsonArray.associate { option ->
             option.jsonObject.getValue("optionId").jsonPrimitive.content to (option.jsonObject.getValue("compatibility").jsonPrimitive.content to
@@ -240,8 +241,14 @@ class WebModuleProgressTest {
         assertEquals("stale" to "HARNESS_CONFIGURATION_CHANGED", options(changed)["workflow-reconstruct-agent-acp"])
         assertEquals("unknown" to "HARNESS_UNRESOLVED", options(recovery(interrupted, harness = null))["workflow-reconstruct-agent-acp"])
         val narrower = attempt(WorkflowRunState.FAILED, reason = WorkflowTerminalReason.LIMIT_EXHAUSTED,
-            configuration = recorded.copy(reconstruction = recorded.reconstruction!!.copy(maxContextCharacters = 8_192uL)))
-        assertEquals("stale" to "CONTEXT_DIFFERS", options(recovery(narrower))["workflow-reconstruct-agent-acp"])
+            configuration = recorded.copy(reconstruction = recorded.reconstruction!!.copy(maxContextCharacters = 60_000uL)))
+            .copy(scope = WorkflowReconstructionScope(60_000uL))
+        assertEquals("compatible" to null, options(recovery(narrower))["workflow-reconstruct-agent-acp"])
+        val tighter = object : DurableWebWorkflowAdapter by adapters[1] {
+            override val reconstruction = agentProfile.copy(defaultContextCharacters = 50_000)
+        }
+        assertEquals("unknown" to "CONTEXT_DIFFERS",
+            options(recovery(narrower, optionsToCompare = listOf(tighter)))["workflow-reconstruct-agent-acp"])
         val upgraded = attempt(WorkflowRunState.CANCELLED, reason = WorkflowTerminalReason.CANCELLED,
             configuration = recorded.copy(reconstruction = recorded.reconstruction!!.copy(profileSha256 = "f".repeat(64))))
         assertEquals("incompatible" to "PROFILE_CHANGED", options(recovery(upgraded))["workflow-reconstruct-agent-acp"])

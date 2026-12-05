@@ -449,7 +449,7 @@ export const moduleProgressCopy = {
     HARNESS_DIFFERS: 'the option uses a different agent harness or none.',
     HARNESS_CONFIGURATION_CHANGED: 'the agent harness configuration changed since the attempt was admitted.',
     HARNESS_UNRESOLVED: 'the option\'s agent harness is not currently resolved.',
-    CONTEXT_DIFFERS: 'the option\'s default context budget differs from the recorded one.',
+    CONTEXT_DIFFERS: 'the option cannot preserve the recorded context budget.',
   },
   recoveryBoundary: 'This explains reuse in advance only. It starts nothing and changes no attempt; recovery commands are separate.',
 } as const;

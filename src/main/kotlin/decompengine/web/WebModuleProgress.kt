@@ -191,8 +191,13 @@ internal fun webPlanCompatibility(attempt: WorkflowAttempt, adapter: DurableWebW
         if (current.stableDescriptor != WebAdmittedHarness.of(harness, recordedHarness).expectedDescriptor)
             return result("stale", "HARNESS_CONFIGURATION_CHANGED")
     }
-    if (reconstruction.maxContextCharacters != null && scope.defaultContextCharacters?.toULong() != reconstruction.maxContextCharacters)
-        return result("stale", "CONTEXT_DIFFERS")
+    val recoveryContext = try { scope.effectiveContext(recoveryReconstructionScope(attempt))?.toULong() }
+    catch (failure: WebJobServiceException) {
+        if (failure.code != "RECONSTRUCTION_SCOPE_UNAVAILABLE") throw failure
+        // Admission would refuse this option, so do not claim its checkpoints would be regenerated.
+        return result("unknown", "CONTEXT_DIFFERS")
+    }
+    if (recoveryContext != reconstruction.maxContextCharacters) return result("stale", "CONTEXT_DIFFERS")
     return result("compatible", null)
 }
 

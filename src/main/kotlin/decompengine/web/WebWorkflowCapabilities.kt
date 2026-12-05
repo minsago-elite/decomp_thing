@@ -1,5 +1,6 @@
 package decompengine.web
 
+import decompengine.jobs.WorkflowAttempt
 import decompengine.jobs.WorkflowAttemptConfiguration
 import decompengine.jobs.WorkflowAttemptHarness
 import decompengine.jobs.WorkflowAttemptReconstruction
@@ -128,6 +129,12 @@ private fun harnessFacts(harness: WebAgentHarness, prerequisites: WebWorkflowPre
     }
 }
 
+/** Recovery preserves recorded effective scope, even when the original caller omitted its scope.
+ * Historical records without effective context retain any explicit scope; neither intent digest changes.
+ */
+internal fun recoveryReconstructionScope(predecessor: WorkflowAttempt): WorkflowReconstructionScope? =
+    predecessor.configuration?.reconstruction?.maxContextCharacters?.let(::WorkflowReconstructionScope) ?: predecessor.scope
+
 /**
  * The server-validated configuration recorded with a newly admitted attempt. Harness provenance is the
  * admission-time resolution of the option's single harness; a caller can neither supply nor change it.
@@ -135,7 +142,8 @@ private fun harnessFacts(harness: WebAgentHarness, prerequisites: WebWorkflowPre
 internal fun webAttemptConfiguration(adapter: DurableWebWorkflowAdapter, prerequisites: WebWorkflowPrerequisites?,
     scope: WorkflowReconstructionScope? = null): WorkflowAttemptConfiguration? {
     // Validate the requested scope against the option even when it describes no launch facts.
-    val contextBudget = adapter.reconstruction?.effectiveContext(scope) ?: if (scope != null) throw WebJobServiceException(
+    val reconstruction = adapter.reconstruction
+    val contextBudget = reconstruction?.effectiveContext(scope) ?: if (scope != null) throw WebJobServiceException(
         "RECONSTRUCTION_SCOPE_UNAVAILABLE", "This option has no adjustable reconstruction scope.") else null
     val launch = adapter.launch ?: return null
     val harness = launch.harness?.let { selected ->
@@ -145,7 +153,8 @@ internal fun webAttemptConfiguration(adapter: DurableWebWorkflowAdapter, prerequ
     }
     return WorkflowAttemptConfiguration(webWorkflowCapabilityId(adapter), launch.mode.wireName, launch.executesBinary,
         launch.contactsAgent, launch.requiredTools, adapter.input.wireName(), adapter.limitsAdjustable, harness,
-        adapter.reconstruction?.let { WorkflowAttemptReconstruction(it.profileId, it.profileSha256, contextBudget?.toULong()) })
+        reconstruction?.let { WorkflowAttemptReconstruction(it.profileId, it.profileSha256, contextBudget?.toULong()) },
+        legacyProfileId = if (reconstruction == null) adapter.reconstructionProfileId else null)
 }
 
 private fun capability(id: String, state: String, reason: String?, message: String, workflows: List<WorkflowKind>,

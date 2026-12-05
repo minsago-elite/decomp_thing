@@ -1061,6 +1061,73 @@ class WebProductionWorkflowsTest {
     }
 
     @Test
+    fun `report and retry agree for the same explicitly lowered reconstruction predecessor`() = withRoot { root ->
+        val store = JobStore(root); val job = store.createFromUpload("scope-compatible.elf", elfFixture())
+        val plan = decompengine.project.ModulePlan(modules = listOf(decompengine.project.PlannedModule(
+            "fixture", "src/modules/fixture.c", "include/modules/fixture.h", listOf("fn_fixture"), emptyList(), boundaryEvidence = emptyList())))
+        val engines = FakeEngines().apply {
+            reconstructBody = { reports, _, _ ->
+                reports.resolve("source-tree/reports").createDirectories().resolve("module_plan.json").writeText(plan.toJson())
+                reports.resolve("reconstruction_progress.json").writeText("""{"phase":"modules","completed":0,"total":1}""")
+                error("inert initial failure")
+            }
+        }
+        val prerequisites = harnessPrerequisites(acp = ACP_PROVENANCE)
+        service(store, adapters(engines)).use { service ->
+            service.initializeExistingStorage()
+            val failed = service.requestDurableStart(job.id, version(service, job.id), NewWorkflowAttempt(WorkflowKind.RECONSTRUCT,
+                WebWorkflowDefaults.RECONSTRUCT_AGENT, harnessCapabilityId = "agent-acp",
+                scope = WorkflowReconstructionScope(60_000uL)), "scope_compatible_start", prerequisites).attempt
+            assertEquals(WorkflowRunState.FAILED, failed.state)
+            val capture = service.readModuleProgress(job.id, failed.runId)
+            assertEquals(failed, capture.attempt)
+            val report = webModuleProgress(job.id, capture, service.durableRegistrations(), prerequisites).getValue("recovery").jsonObject
+            assertEquals("60000", report.getValue("recordedContextCharacters").jsonPrimitive.content)
+            val option = report.getValue("options").jsonArray.map { it.jsonObject }
+                .single { it.getValue("optionId").jsonPrimitive.content == "workflow-reconstruct-agent-acp" }
+            assertEquals("compatible", option.getValue("compatibility").jsonPrimitive.content)
+            assertEquals(JsonNull, option.getValue("reasonCode"))
+            engines.reconstructBody = { reports, _, _ -> writeSourceTree(reports.resolve("source-tree"), "base") }
+            val successor = service.requestDurableRecovery(job.id, failed.runId, failed.version, WorkflowRecoveryMode.RETRY,
+                null, "scope_compatible_retry", prerequisites).attempt
+            assertEquals(failed.runId, successor.previousRunId)
+            assertEquals(failed.configuration?.reconstruction, successor.configuration?.reconstruction)
+            assertEquals(60_000uL, successor.configuration?.reconstruction?.maxContextCharacters)
+            assertEquals(listOf<Int?>(60_000, 60_000), engines.contexts)
+        }
+    }
+
+    @Test
+    fun `legacy adapter profile identity is recorded without inventing a digest or context budget`() = withRoot { root ->
+        val store = JobStore(root); val job = store.createFromUpload("legacy-profile.elf", elfFixture())
+        val engines = FakeEngines()
+        val evidence = adapters(engines)[2]
+        val legacy = object : DurableWebWorkflowAdapter by evidence {
+            override val reconstruction: DurableWebReconstructionScope? = null
+            override val reconstructionProfileId = "legacy-profile-v1"
+        }
+        val request = NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, WebWorkflowDefaults.RECONSTRUCT_EVIDENCE,
+            harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY)
+        lateinit var expected: String
+        val attempt = service(store, listOf(legacy)).use { service ->
+            service.initializeExistingStorage()
+            expected = version(service, job.id)
+            service.requestDurableStart(job.id, expected, request, "legacy_profile_identity", harnessPrerequisites(ACP_PROVENANCE)).attempt
+        }
+        assertEquals("legacy-profile-v1", attempt.configuration?.profileId)
+        assertNull(attempt.configuration?.reconstruction)
+        val dto = webRun(attempt).getValue("configuration").jsonObject
+        assertEquals("legacy-profile-v1", dto.getValue("profileId").jsonPrimitive.content)
+        assertEquals(JsonNull, dto.getValue("reconstruction"))
+        service(store, listOf(legacy)).use { service ->
+            service.initializeExistingStorage()
+            val replay = service.requestDurableStart(job.id, expected, request, "legacy_profile_identity", harnessPrerequisites(ACP_PROVENANCE))
+            assertTrue(replay.replayed)
+            assertEquals(attempt.configuration, replay.attempt.configuration)
+        }
+    }
+
+    @Test
     fun `real legacy settings survive restart and changed settings bind only new admissions`() = withRoot { root ->
         val environment = mapOf("ACP_HARNESS" to "legacy-openai", "BASE_URL" to "https://first.invalid/v1",
             "API_KEY" to "legacy-secret-canary", "MODEL" to "first-model", "REASONING_EFFORT" to "medium")

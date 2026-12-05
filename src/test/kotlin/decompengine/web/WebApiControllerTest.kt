@@ -5,6 +5,19 @@ import decompengine.testing.recoveryMatrixTempDirectory as createTempDirectory
 import org.junit.jupiter.api.extension.ExtendWith
 import decompengine.jobs.JobStore
 import decompengine.jobs.elfFixture
+import decompengine.jobs.WorkflowAttemptConfiguration
+import decompengine.jobs.WorkflowAttemptReconstruction
+import decompengine.jobs.WorkflowAttemptStore
+import decompengine.jobs.WorkflowJobInspection
+import decompengine.jobs.WorkflowKind
+import decompengine.jobs.WorkflowTransition
+import decompengine.jobs.NewWorkflowAttempt
+import decompengine.project.DeterministicModulePlanner
+import decompengine.project.ReconstructionHostSafetyLimits
+import decompengine.project.RecoveredFunction
+import decompengine.project.RecoveredProgramModel
+import decompengine.project.SourceTreeGenerator
+import decompengine.project.sha256
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -21,6 +34,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
@@ -619,6 +633,77 @@ class WebApiControllerTest {
         val body = Json.parseToJsonElement(response.body()).jsonObject
         assertEquals(kind, body.getValue("kind").jsonPrimitive.content)
         return body.getValue("data").jsonObject
+    }
+
+    @Test
+    fun `module progress endpoint reads the canonical plan retained when real module generation is interrupted`() {
+        val root = createTempDirectory("web-interrupted-plan-")
+        try {
+            val store = JobStore(root)
+            val fixture = elfFixture()
+            val job = store.createFromUpload("inert.elf", fixture)
+            // Two inert model modules, reconstructed by the real evidence-only generator; no analyzer or agent is launched.
+            val model = RecoveredProgramModel(inputSha256 = sha256(fixture), functions = listOf(
+                RecoveredFunction("fn_0000000000401000", "parse_input", 0x401000UL, "int parse_input(void)",
+                    calls = setOf("fn_0000000000401020")),
+                RecoveredFunction("fn_0000000000401020", "render_page", 0x401020UL, "int render_page(void)"),
+            ), globals = emptyList(), types = emptyList())
+            val strategy = selectWebReconstructionStrategy(mapOf("WEB_RECONSTRUCTION_MODE" to "evidence-only"))
+            val profile = strategy.profile
+            val canonicalPlan = DeterministicModulePlanner.forProfile(profile).plan(model)
+            assertEquals(2, canonicalPlan.modules.size)
+            val configuration = WorkflowAttemptConfiguration("workflow-reconstruct-evidence-only", "evidence-only", false, false,
+                listOf("ghidra", "c-toolchain"), "none", true, null,
+                WorkflowAttemptReconstruction(profile.id, profile.sha256, null))
+            val run = WorkflowAttemptStore.open(root).use { owner ->
+                val snapshot = (owner.inspect(job.id) as WorkflowJobInspection.Available).snapshot
+                val queued = owner.create(job.id, snapshot.version, NewWorkflowAttempt(WorkflowKind.RECONSTRUCT,
+                    WebWorkflowDefaults.RECONSTRUCT_EVIDENCE, harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY,
+                    configuration = configuration)).attempt
+                owner.transition(job.id, queued.runId, queued.version, WorkflowTransition.Start).attempt
+            }
+            val reports = store.runReportsDirectory(job.id, run.runId, create = true)
+            val tree = reports.resolve("source-tree")
+            val planPath = tree.resolve(profile.layout.declaration("module-plan-evidence").materialize())
+            val progressPath = reports.resolve("reconstruction_progress.json")
+            assertFailsWith<InterruptedException> {
+                SourceTreeGenerator.generateObserved(model, tree, ReconstructionHostSafetyLimits.DEFAULT, null,
+                    strategy.reconstructor, emptyMap(), null, profile, decompengine.agent.AgentWorkflowProgress.NONE,
+                    { total ->
+                        assertEquals(2, total)
+                        assertEquals(canonicalPlan.toJson(), Files.readString(planPath))
+                        Files.writeString(progressPath, """{"phase":"modules","completed":0,"total":$total}""")
+                    }) { completed, total, module ->
+                    assertEquals(1, completed)
+                    assertTrue(Files.isRegularFile(tree.resolve(profile.layout.declaration("module-evidence").materialize(mapOf("module" to module)))))
+                    Files.writeString(progressPath, """{"phase":"modules","completed":$completed,"total":$total,"module":"$module"}""")
+                    throw InterruptedException("inert interruption between modules")
+                }
+            }
+            assertEquals(canonicalPlan.toJson(), Files.readString(planPath))
+            assertFalse(Files.exists(tree.resolve("source_tree_manifest.json")))
+            val server = UploadServer("127.0.0.1", 0, root, JobAnalyzer { _, _ -> error("unexpected analysis") },
+                JobReconstructor { _, _ -> error("unexpected reconstruction") }, uiMode = WebUiMode.SPA, basePath = "/workbench/")
+            server.start()
+            try {
+                val moduleProgress = assertEnvelope(request(server, "/workbench/api/v1/jobs/${job.id}/runs/${run.runId}/reports/module-progress",
+                    headers = mapOf("Cookie" to establish(server))), 200, "moduleProgress")
+                assertEquals("interrupted", moduleProgress.getValue("attemptState").jsonPrimitive.content)
+                val plan = moduleProgress.getValue("plan").jsonObject
+                assertEquals(sha256(canonicalPlan.toJson().toByteArray()), plan.getValue("sha256").jsonPrimitive.content)
+                assertEquals("2", plan.getValue("moduleCount").jsonPrimitive.content)
+                val generation = moduleProgress.getValue("stages").jsonArray[2].jsonObject
+                assertEquals("stopped", generation.getValue("state").jsonPrimitive.content)
+                assertEquals("1", generation.getValue("completedUnits").jsonPrimitive.content)
+                val recovery = moduleProgress.getValue("recovery").jsonObject
+                assertEquals("true", recovery.getValue("eligible").jsonPrimitive.content)
+                assertEquals("null", recovery.getValue("reasonCode").toString())
+                assertEquals("1", recovery.getValue("retainedModules").jsonPrimitive.content)
+                val option = recovery.getValue("options").jsonArray.map { it.jsonObject }
+                    .single { it.getValue("optionId").jsonPrimitive.content == "workflow-reconstruct-evidence-only" }
+                assertEquals("compatible", option.getValue("compatibility").jsonPrimitive.content)
+            } finally { server.stopWhenIdle() }
+        } finally { root.toFile().deleteRecursively() }
     }
 
     @Test

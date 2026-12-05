@@ -742,8 +742,8 @@ Consumers preserve that identity without inferring a digest or budget. New serve
 `configuration.profileId` alongside the additive `reconstruction` facts, so older clients can
 still decode run details, run lists and snapshots. Malformed reconstruction records are refused;
 earlier records retain their original configuration and no reconstruction digest or scope is inferred.
-Recovery also preserves an explicitly lowered scope, revalidating it against the current
-option; it never silently raises that budget to the default. A scope no longer approved by
+Recovery also preserves the recorded effective scope, even for an omitted start scope,
+revalidating it against the current option; it never silently raises that budget to a new default. A scope no longer approved by
 the option refuses recovery as `503 CAPABILITY_UNAVAILABLE` before admitting any successor.
 
 ### Module progress and retained plans
@@ -766,7 +766,7 @@ digest reports `build-failed` for a nonzero exit, unstable inputs or a missing o
 and `build-passed` otherwise. A missing, unsupported or malformed contract does not invent an
 outcome. These are reported build facts, not current-source verification or acceptance. A
 candidate retained after an unfinished build or failed packaging is `stopped` with
-`candidate-recorded`; a completed build alone never completes publication. Reconstruction records generation start (`modules`, 0 of N) before the first module, so a long first module shows generation active. `lastGeneratedModuleId` names the most recently finished module while others are still generating (the progress record names a module only after it finishes); `plan` carries the recorded plan digest and module count;
+`candidate-recorded`; a completed build alone never completes publication. Reconstruction atomically records the canonical plan before publishing generation start (`modules`, 0 of N), so a long first module shows generation active and interrupted generation retains its plan. `lastGeneratedModuleId` names the most recently finished module while others are still generating (the progress record names a module only after it finishes); `plan` carries the recorded plan digest and module count;
 `unresolved` lists up to 100 planned modules the generation record reports as unresolved,
 with the total and the archive's unresolved entity count. Module outcomes are interpreted
 only for confidence report schema 2 with generation-budget evidence schema 1, with exactly
@@ -779,8 +779,8 @@ not validation or acceptance authority.
 configuration, how each current reconstruction option relates to it: `compatible` (same
 profile, harness resolution and context budget, so the core generator can verify and reuse
 its module checkpoints), `stale` (`HARNESS_DIFFERS`, `HARNESS_CONFIGURATION_CHANGED` or
-`CONTEXT_DIFFERS`: the plan applies but modules are regenerated), `incompatible`
-(`PROFILE_CHANGED`: a different plan) or `unknown`. `retainedModules` counts modules that
+`CONTEXT_DIFFERS`: the plan applies but context or harness facts differ), `incompatible`
+(`PROFILE_CHANGED`: a different plan) or `unknown` (including `CONTEXT_DIFFERS` when the current option refuses the recorded context budget). `retainedModules` counts modules that
 finished generating before the attempt ended. Otherwise `eligible` is false with
 `ATTEMPT_ACTIVE`, `ATTEMPT_COMPLETED`, `CONFIGURATION_NOT_RECORDED` or `PLAN_NOT_RECORDED`
 and no options. This is an explanation only: it starts nothing, and the core generator
