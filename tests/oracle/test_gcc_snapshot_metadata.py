@@ -182,6 +182,17 @@ class RecipeAndSanitizerTest(unittest.TestCase):
             self.assertNotIn(b"protocol-secret", retained)
         self.assertIn(b"redirect.example/path", safe)
 
+    def test_folded_timestamp_values_are_redacted_before_prefix_unwrapping(self):
+        for prefix in (b"", b"#1 ", b"#1 2.001 ", b"#1 2.001 #2 0.123 > "):
+            for value in (b"0.456", b"[0.456]"):
+                with self.subTest(prefix=prefix, value=value):
+                    raw = (prefix + b"X-Auth-Token: header-canary\n"
+                           + prefix + b"\t" + value + b" folded-canary\n")
+                    self.assertEqual(
+                        b"[REDACTED_SECRET_FIELD]\n[REDACTED_SECRET_FIELD]\n",
+                        diagnostic.sanitize_output(raw),
+                    )
+
     def test_buildkit_echoed_command_does_not_make_exact_marker_blocks_ambiguous(self):
         raw = (b"#4 0.001 RUN printf 'DIAG_APT_VERSION_BEGIN\\nDIAG_APT_VERSION_END\\n'\n"
                b"#4 0.002 DIAG_APT_VERSION_BEGIN\n#4 0.003 apt 2.6.1 (amd64)\n"
@@ -442,6 +453,9 @@ class RecipeAndSanitizerTest(unittest.TestCase):
                 "#1 2.013 unknown trace X-Auth-Token: Location: /embedded-fixture-secret",
                 "#1 2.014 X-https://url-header-fixture-secret",
                 "#1 2.015 https://X-Auth-Token: url-header-fixture-secret",
+                "#1 2.016 X-Auth-Token: header-fixture-secret",
+                "#1 2.017  0.456 HTTP/1.1 200 decimal-fold-fixture-secret",
+                "#1 2.018  [0.456] HTTP/1.1 200 bracketed-fold-fixture-secret",
                 "#1 2.004 GET /index?token=header-fixture-secret HTTP/1.1",
                 "#1 2.005 Host: snapshot.example",
                 "#1 2.006 Content-Length: 42",
@@ -483,7 +497,8 @@ class RecipeAndSanitizerTest(unittest.TestCase):
             for retained in (output / "apt-diagnostic.log", receipt_path):
                 for secret in (b"header-fixture-secret", b"replay-fixture-secret", b"trace-fixture-secret",
                                b"nested-fixture-secret", b"nested-fold-fixture-secret",
-                               b"embedded-fixture-secret", b"url-header-fixture-secret"):
+                               b"embedded-fixture-secret", b"url-header-fixture-secret",
+                               b"decimal-fold-fixture-secret", b"bracketed-fold-fixture-secret"):
                     with self.subTest(retained=retained.name, secret=secret):
                         self.assertNotIn(secret, retained.read_bytes())
             self.assertEqual("complete", receipt["status"])

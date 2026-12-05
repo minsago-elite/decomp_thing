@@ -67,8 +67,10 @@ RELATIVE_USERINFO = re.compile(
 HTTP_FIELDS = {"host", "location", "content-length", "content-type", "date", "last-modified"}
 SOURCE_FIELDS = {"types", "uris", "suites", "components", "architectures", "signed-by"}
 APT_PROGRESS = re.compile(r"^(?:Get|Hit|Ign|Err):[0-9]+\s+https?://\S+")
+# Consume only one separator inside a vertex/timestamp prefix, so a
+# continuation after the vertex cannot be mistaken for its elapsed time.
 REPLAY_PREFIX = re.compile(
-    r"[ \t]*(?:#\d+(?:[ \t]+\d+(?:\.\d+)?(?=[ \t]))?|\d+\.\d+|[<>]|"
+    r"[ \t]*(?:#\d+(?:[ \t]\d+(?:\.\d+)?(?=[ \t]))?|\d+\.\d+|[<>]|"
     r"(?:<=|=>)[ \t]+(?:Recv|Send) header:)[ \t]"
 )
 
@@ -193,7 +195,7 @@ def sanitize_output(raw: bytes) -> bytes:
     for line in text.splitlines():
         # Unwrap replay and trace prefixes before classifying, leaving
         # continuation indentation intact at the innermost layer.
-        payload = _without_buildkit_prefix(line)
+        payload = _without_buildkit_prefix(line, preserve_continuation=previous_header)
         if previous_header and payload.startswith((" ", "\t")):
             lines.append("[REDACTED_SECRET_FIELD]")
             continue
@@ -302,9 +304,14 @@ def _block(sanitized: bytes, begin: bytes, end: bytes) -> bytes:
     return b"\n".join(lines[begins[0] + 1:ends[0]]) + b"\n"
 
 
-def _without_buildkit_prefix(line: str) -> str:
+def _without_buildkit_prefix(line: str, *, preserve_continuation: bool = False) -> str:
     offset = 0
-    while match := REPLAY_PREFIX.match(line, offset):
+    while not (preserve_continuation and line.startswith((" ", "\t"), offset)):
+        # Never let a nested prefix consume indentation that belongs to
+        # a header continuation, even if its value looks like a timestamp.
+        match = REPLAY_PREFIX.match(line, offset)
+        if not match:
+            break
         offset = match.end()
     return line[offset:]
 
