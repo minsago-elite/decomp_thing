@@ -296,9 +296,11 @@ class WebGitControllerTest {
         val replay = change(commit, commitGuards.getValue("worktreeVersion").jsonPrimitive.content, "http_commit_intent_1")
         assertEquals(committed.getValue("operationId"), data(replay, 202, "operation")["operationId"])
         assertEquals("true", replay.headers().firstValue("Idempotency-Replayed").orElseThrow())
-        val refusedRead = f.send(headers = mapOf("Cookie" to f.cookie), target = "$base/operations")
-        error(refusedRead, 405)
-        assertEquals("POST", refusedRead.headers().firstValue("Allow").orElseThrow())
+        for (method in listOf("GET", "PUT", "HEAD")) {
+            val refused = f.send(method, headers = mapOf("Cookie" to f.cookie), target = "$base/operations")
+            assertEquals(405, refused.statusCode())
+            assertEquals("POST", refused.headers().firstValue("Allow").orElseThrow())
+        }
         val (action, target) = checkNotNull(WebAuditRecorder.versionedAction("POST", "$base/operations".removePrefix("/workbench/api/v1/")))
         assertEquals(WebAuditAction.GIT_REPOSITORY_MUTATION, action)
         assertEquals(f.job.id, target.jobId)

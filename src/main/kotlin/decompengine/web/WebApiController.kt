@@ -601,10 +601,14 @@ internal class WebApiController(
      */
     private fun withResourceMethods(failure: WebAccessDenied, resource: String): WebAccessDenied {
         if (failure.status != 405) return failure
+        // The workspace-operations collection is strictly POST-only, even when a rejected
+        // request was authorized against a generic private-read policy.
+        if (resource.matches(Regex("jobs/[^/]+/repositories/[^/]+/operations"))) {
+            return WebAccessDenied(405, failure.code, failure.message ?: "The endpoint does not support this method.", setOf("POST"))
+        }
         val methods = when {
             resource == "jobs" || resource == "agent/preflight" -> setOf("GET", "POST")
             resource.matches(Regex("jobs/[^/]+/repositories")) -> setOf("GET", "POST")
-            resource.matches(Regex("jobs/[^/]+/repositories/[^/]+/operations")) -> setOf("POST")
             resource.matches(Regex("jobs/[^/]+/runs")) -> setOf("GET", "POST")
             resource.matches(Regex("jobs/[^/]+/repositories/[^/]+(?:/operations/[^/]+)?")) -> setOf("GET")
             resource.matches(Regex("jobs/[^/]+/runs/[^/]+/progress-pin")) -> setOf("GET", "PUT")
