@@ -287,10 +287,21 @@ internal class ReconstructWorkflowAdapter(
     }
 }
 
+/**
+ * Reads one bounded evidence file below a source tree. Startup recovery supplies a reader that charges its
+ * aggregate allowance and checks cancellation; a reader's latched refusal must be rechecked by its caller,
+ * because candidate derivation reports every failed read as "no candidate".
+ */
+internal typealias WebContractReader = (tree: Path, relative: String, maximumBytes: Int) -> ByteArray
+
+private val UNBUDGETED_CONTRACT_READER: WebContractReader = { tree, relative, maximumBytes ->
+    readStableRegularFile(tree, relative, maximumBytes.toLong()).bytes
+}
+
 /** The schema-3 build contract records the canonical source digest of the generated inputs. */
-internal fun reconstructionCandidate(sourceTree: Path): WorkflowCandidate? {
+internal fun reconstructionCandidate(sourceTree: Path, read: WebContractReader = UNBUDGETED_CONTRACT_READER): WorkflowCandidate? {
     return try {
-        val contract = readStableRegularFile(sourceTree, "reports/build_contract.json", MAXIMUM_CONTRACT_BYTES).bytes
+        val contract = read(sourceTree, "reports/build_contract.json", MAXIMUM_CONTRACT_BYTES.toInt())
         val document = OracleJson.parse(contract, StrictJsonLimits(MAXIMUM_CONTRACT_BYTES.toInt(),
             MAXIMUM_CONTRACT_BYTES.toInt(), 16, 100_000, 64 * 1024, MAXIMUM_CONTRACT_BYTES.toInt(), 32)) as? JsonObject ?: return null
         val sha = (document["sourceRevisionSha256"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
@@ -522,7 +533,8 @@ private fun repairWorkflowTerminal(status: RepairRunStatus): Pair<decompengine.j
  * binding check from that single capture. The run is selected only by the exact identity the dispatch recorded
  * ([binding], else [graphRunId]); recorded start times are never consulted, so a clock step or a copied
  * predecessor run cannot change or refuse the selection. [reserveCapture] and [cancel] charge and interrupt the
- * capture when the caller owns an operation budget (startup recovery).
+ * capture when the caller owns an operation budget (startup recovery); [readContract] does the same for the
+ * build contract a fallback may need.
  *
  * Returns null when the outcome cannot be verified: the named run is absent, still running or carries
  * unresolved rollback state, the binding does not describe this graph, or a recorded graph has no named run.
@@ -534,6 +546,7 @@ internal fun captureRepairPublication(
     allowTestOnly: Boolean,
     reserveCapture: ((Long) -> Unit)? = null,
     cancel: () -> Unit = {},
+    readContract: WebContractReader = UNBUDGETED_CONTRACT_READER,
 ): CapturedRepairPublication? {
     if (binding != null && graphRunId != null && binding.graphRunId != graphRunId) return null
     val selected = binding?.graphRunId ?: graphRunId
@@ -546,9 +559,12 @@ internal fun captureRepairPublication(
     cancel()
     val snapshot = history?.snapshot?.takeIf { history.status == RepairHistoryReadStatus.RECORDED }
     if (snapshot == null) {
+        // Only a tree that explicitly records no repair graph is graphless. An unreadable or malformed graph is
+        // not: its readable build contract must never stand in for a graph that could not be verified.
+        if (history?.status != RepairHistoryReadStatus.NOT_RECORDED) return null
         // Without a recorded graph only an outcome that named no run is identifiable, by its build contract.
         if (selected != null) return null
-        return reconstructionCandidate(project)?.let { CapturedRepairPublication(it, null, null) }
+        return contractCandidate(project, readContract, cancel)?.let { CapturedRepairPublication(it, null, null) }
     }
     val run = recordedRun(snapshot, selected ?: return null) ?: return null
     if (run.status == RepairRunStatus.RUNNING || run.rollbackFailureAttempt != null || run.rollbackResolution != null) return null
@@ -556,8 +572,15 @@ internal fun captureRepairPublication(
     // Prefer the accepted head; otherwise the published head remains an unaccepted candidate.
     val sha = acceptedHead(snapshot, RepairRunSelection.Exact(selected), allowTestOnly)?.second
         ?: nodeSource(snapshot, snapshot.publishedHead)
-    val candidate = sha?.let { WorkflowCandidate(webSourceRevisionId(it), it) } ?: reconstructionCandidate(project) ?: return null
+    val candidate = sha?.let { WorkflowCandidate(webSourceRevisionId(it), it) }
+        ?: contractCandidate(project, readContract, cancel) ?: return null
     return CapturedRepairPublication(candidate, repairWorkflowTerminal(run.status), selected)
+}
+
+/** The build-contract candidate through the caller's reader, never swallowing that reader's latched refusal. */
+private fun contractCandidate(project: Path, read: WebContractReader, cancel: () -> Unit): WorkflowCandidate? {
+    cancel()
+    return reconstructionCandidate(project, read).also { cancel() }
 }
 
 /**

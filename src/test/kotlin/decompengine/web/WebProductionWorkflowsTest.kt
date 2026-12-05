@@ -639,6 +639,234 @@ class WebProductionWorkflowsTest {
         }
     }
 
+    @Test
+    fun `restart accepts bound repair records written before the run identity had its own field`() = withRoot { root ->
+        // 40ea77280 named the dispatched run only inside the binding. Two retained shapes must still open:
+        // a prepared receipt whose acknowledgement was lost, and an acknowledged attempt whose journal remains.
+        for ((label, lostAt) in listOf("prepared-receipt" to WorkflowStoreFaultPoint.BEFORE_RENAME,
+            "acknowledged-attempt" to WorkflowStoreFaultPoint.AFTER_RENAME)) {
+            val store = JobStore(root.resolve(label))
+            val job = store.createFromUpload("prior-format.elf", elfFixture())
+            val faultArmed = AtomicBoolean(false)
+            val publicationWrites = AtomicInteger()
+            val engines = FakeEngines().also {
+                it.ownedRepair = { project, owner -> commitFixtureObservation(project, owner).also { faultArmed.set(true) } }
+            }
+            val runId = service(store, adapters(engines), storeFaultInjector = { storage ->
+                WorkflowAttemptStore.open(storage, Clock.systemUTC(), WorkflowStoreFaultInjector { point ->
+                    if (faultArmed.get() && point == lostAt && publicationWrites.incrementAndGet() == 2 &&
+                        faultArmed.compareAndSet(true, false)) throw java.io.IOException("interrupted terminal acknowledgement")
+                })
+            }).use { service ->
+                service.initializeExistingStorage()
+                val input = service.requestDurableStart(job.id, version(service, job.id),
+                    NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, WebWorkflowDefaults.RECONSTRUCT_EVIDENCE,
+                        harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY), "prior_format_input_1").attempt
+                service.requestDurableStart(job.id, version(service, job.id),
+                    NewWorkflowAttempt(WorkflowKind.REPAIR, WebWorkflowDefaults.REPAIR, input.candidate!!.revisionId, "agent-acp"),
+                    "prior_format_repair_1").attempt.runId
+            }
+            val journal = store.runReportsDirectory(job.id, runId).resolve(ReconstructionOutputWorkspace.PUBLICATION)
+            assertTrue(journal.exists(), "$label: the interrupted acknowledgement must retain the decided journal")
+
+            // Rewrite the record into the prior format: no run identity outside the binding.
+            val state = store.storageRoot.resolve(job.id).resolve("workflow-state.json")
+            val document = kotlinx.serialization.json.Json.parseToJsonElement(state.readText()).jsonObject
+            var binding: JsonObject? = null
+            val priorAttempts = document.getValue("attempts").jsonArray.map { element ->
+                val attempt = element.jsonObject
+                if (attempt.getValue("runId").jsonPrimitive.content != runId) attempt else {
+                    val receipt = attempt["repairPublicationReceipt"]?.jsonObject
+                    if (label == "prepared-receipt") {
+                        assertEquals("running", attempt.getValue("state").jsonPrimitive.content, label)
+                        binding = assertNotNull(assertNotNull(receipt, label)["binding"], label).jsonObject
+                        assertNotNull(receipt["graphRunId"], "$label: the fixture must start from the current format")
+                    } else {
+                        assertEquals("completed", attempt.getValue("state").jsonPrimitive.content, label)
+                        assertNull(receipt, label)
+                        binding = assertNotNull(attempt["repairBinding"], label).jsonObject
+                        assertNotNull(attempt["repairGraphRunId"], "$label: the fixture must start from the current format")
+                    }
+                    JsonObject((attempt - "repairGraphRunId") + (receipt?.let {
+                        mapOf("repairPublicationReceipt" to JsonObject(it - "graphRunId"))
+                    } ?: emptyMap()))
+                }
+            }
+            state.writeText(JsonObject(document + ("attempts" to kotlinx.serialization.json.JsonArray(priorAttempts))).toString())
+            assertTrue(state.readText().contains("\"graphRunId\""), "$label: the binding still names its run")
+            assertFalse(state.readText().contains("repairGraphRunId"), label)
+
+            service(store, adapters(engines)).use { reopened ->
+                reopened.initializeExistingStorage()
+                val recovered = reopened.getAttempt(job.id, runId)
+                assertEquals(WorkflowRunState.COMPLETED, recovered.state, label)
+                assertEquals(assertNotNull(binding).getValue("graphRunId").jsonPrimitive.content,
+                    assertNotNull(recovered.repairBinding, label).graphRunId, label)
+                assertNull(recovered.repairPublicationReceipt, label)
+                assertFalse(journal.exists(), "$label: the journal is removed once its outcome is durable")
+            }
+            assertEquals(2, engines.calls.get(), "$label: restart executed an engine")
+        }
+    }
+
+    @Test
+    fun `clean library startup still refuses a job record bound to another location`() = withRoot { root ->
+        val store = JobStore(root)
+        val engines = FakeEngines()
+        val jobs = List(3) { store.createFromUpload("validated-$it.elf", elfFixture()) }
+        service(store, adapters(engines)).use { service ->
+            service.initializeExistingStorage()
+            jobs.forEachIndexed { index, job ->
+                assertEquals(WorkflowRunState.COMPLETED, service.requestDurableStart(job.id, version(service, job.id),
+                    NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, WebWorkflowDefaults.RECONSTRUCT_EVIDENCE,
+                        harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY), "validated_library_$index").attempt.state)
+            }
+        }
+        // A clean root (no transaction residue) whose record names a binary outside its own job directory.
+        val moved = jobs[1]
+        val record = root.resolve("${moved.id}/job.json")
+        val payload = kotlinx.serialization.json.Json.parseToJsonElement(record.readText()).jsonObject
+        record.writeText(JsonObject(payload + ("binary_path" to
+            kotlinx.serialization.json.JsonPrimitive(root.resolve("elsewhere/input.elf").toString()))).toString())
+        val metadata = jobs.sumOf { Files.size(root.resolve("${it.id}/job.json")) + Files.size(root.resolve("${it.id}/workflow-state.json")) }
+        val smallestRecord = jobs.minOf { Files.size(root.resolve("${it.id}/job.json")) }
+        // Seeding is optional work and must not be what validates a record. The allowance admits each record
+        // once, so the refusal comes from the bytes the mandatory scan already captured.
+        val seedProperty = "decomp.web.dashboardSeedDisabled"
+        val previous = System.getProperty(seedProperty)
+        System.setProperty(seedProperty, "true")
+        try {
+            service(store, adapters(engines)).use { service ->
+                val failure = assertFailsWith<WebJobServiceException> {
+                    service.initializeExistingStorage(WorkflowStartupRecoveryLimits(maximumReadBytes = metadata + smallestRecord / 2)) { false }
+                }
+                assertEquals("JOB_STORAGE_UNAVAILABLE", failure.code)
+            }
+        } finally {
+            if (previous == null) System.clearProperty(seedProperty) else System.setProperty(seedProperty, previous)
+        }
+        assertEquals(jobs.size, engines.calls.get(), "restart executed an engine")
+    }
+
+    @Test
+    fun `restart charges a committed build contract to the startup budget and keeps the decided journal`() = withRoot { root ->
+        val store = JobStore(root)
+        val job = store.createFromUpload("contract-budget.elf", elfFixture())
+        val faultArmed = AtomicBoolean(false)
+        val publicationWrites = AtomicInteger()
+        val contractPadding = 256 * 1024
+        val engines = FakeEngines().apply {
+            // A graphless tree: its candidate is the build contract, here far larger than the job's metadata.
+            reconstructBody = { reports, _, _ ->
+                val tree = reports.resolve("source-tree")
+                writeSourceTree(tree, "base")
+                tree.resolve("reports/build_contract.json").writeText(
+                    """{"schemaVersion":3,"sourceRevisionSha256":"${sha256("base".toByteArray())}"${" ".repeat(contractPadding)}}""")
+            }
+            repairBody = { project -> project.resolve("code.c").writeText("repaired without a graph"); faultArmed.set(true) }
+        }
+        val runId = service(store, adapters(engines), storeFaultInjector = { storage ->
+            WorkflowAttemptStore.open(storage, Clock.systemUTC(), WorkflowStoreFaultInjector { point ->
+                if (faultArmed.get() && point == WorkflowStoreFaultPoint.BEFORE_RENAME &&
+                    publicationWrites.incrementAndGet() == 2 && faultArmed.compareAndSet(true, false)) {
+                    throw java.io.IOException("lost terminal acknowledgement")
+                }
+            })
+        }).use { service ->
+            service.initializeExistingStorage()
+            val input = service.requestDurableStart(job.id, version(service, job.id),
+                NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, WebWorkflowDefaults.RECONSTRUCT_EVIDENCE,
+                    harnessCapabilityId = EVIDENCE_ONLY_CAPABILITY), "contract_budget_input").attempt
+            service.requestDurableStart(job.id, version(service, job.id),
+                NewWorkflowAttempt(WorkflowKind.REPAIR, WebWorkflowDefaults.REPAIR, input.candidate!!.revisionId, "agent-acp"),
+                "contract_budget_repair").attempt.runId
+        }
+        val reports = store.runReportsDirectory(job.id, runId)
+        val journal = reports.resolve(ReconstructionOutputWorkspace.PUBLICATION)
+        assertTrue(journal.exists(), "the lost acknowledgement must retain the decided journal")
+        val contract = Files.size(reports.resolve("source-tree/reports/build_contract.json"))
+        val metadata = Files.size(root.resolve("${job.id}/job.json")) + Files.size(root.resolve("${job.id}/workflow-state.json"))
+        assertTrue(contract > 4 * metadata + contractPadding / 2, "the contract must dominate every metadata reread")
+        // Enough for every metadata read of this restart, but not for the committed contract.
+        val allowance = 4 * metadata + contractPadding / 2
+        service(store, adapters(engines)).use { reopened ->
+            val failure = assertFailsWith<WorkflowStoreException> {
+                reopened.initializeExistingStorage(WorkflowStartupRecoveryLimits(maximumReadBytes = allowance)) { false }
+            }
+            assertEquals("STORE_LIMIT", failure.code)
+        }
+        assertTrue(journal.exists(), "an uncharged contract read must not let recovery finish past its budget")
+        WorkflowAttemptStore.open(store.storageRoot).use { owner ->
+            val retained = (owner.inspect(job.id) as WorkflowJobInspection.Available).snapshot.attempts.single { it.runId == runId }
+            assertNotEquals(WorkflowRunState.COMPLETED, retained.state)
+            assertNotNull(retained.repairPublicationReceipt, "the receipt stays with its unacknowledged journal")
+        }
+        // Cancellation is consulted inside the contract read as well.
+        var cancelledInsideContract = false
+        service(store, adapters(engines)).use { reopened ->
+            val failure = assertFailsWith<WorkflowStoreException> {
+                reopened.initializeExistingStorage(WorkflowStartupRecoveryLimits()) {
+                    if (!cancelledInsideContract) cancelledInsideContract = Thread.currentThread().stackTrace.any {
+                        it.methodName.contains("reconstructionCandidate")
+                    }
+                    cancelledInsideContract
+                }
+            }
+            assertEquals("RECOVERY_CANCELLED", failure.code)
+        }
+        assertTrue(cancelledInsideContract, "startup cancellation must be consulted while the contract is read")
+        assertTrue(journal.exists())
+        service(store, adapters(engines)).use { reopened ->
+            reopened.initializeExistingStorage()
+            val recovered = reopened.getAttempt(job.id, runId)
+            assertEquals(WorkflowRunState.COMPLETED, recovered.state)
+            assertEquals(baseCandidate(), recovered.candidate)
+            assertFalse(journal.exists())
+        }
+    }
+
+    @Test
+    fun `a malformed repair graph never falls back to its readable build contract`() = withRoot { root ->
+        val graphless = root.resolve("graphless").also { writeSourceTree(it, "contract") }
+        val contractDigest = sha256("contract".toByteArray())
+        // Explicitly graphless: no recorded history at all, and no run named.
+        assertEquals(RepairHistoryReadStatus.NOT_RECORDED, readProjectRecordedRepairHistory(graphless).status)
+        assertEquals(WorkflowCandidate(webSourceRevisionId(contractDigest), contractDigest),
+            assertNotNull(captureRepairPublication(graphless, null, null, allowTestOnly = true)).candidate)
+        assertNull(captureRepairPublication(graphless, "run_00000001", null, allowTestOnly = true),
+            "a named run cannot be verified without its graph")
+
+        // The same readable contract beside a graph that cannot be read as recorded history.
+        val malformed = root.resolve("malformed").also { writeSourceTree(it, "contract"); acceptRepairGraph(it) }
+        val revisions = malformed.resolve("reports/repair-revisions")
+        Files.list(revisions).use { entries -> entries.filter { Files.isRegularFile(it) }.forEach { it.writeText("{ not a repair graph") } }
+        assertEquals(RepairHistoryReadStatus.UNAVAILABLE, readProjectRecordedRepairHistory(malformed).status)
+        assertNotNull(reconstructionCandidate(malformed), "the fixture's contract itself stays readable")
+        assertNull(captureRepairPublication(malformed, null, null, allowTestOnly = true),
+            "an unverifiable graph is not the absence of a graph")
+
+        // Through the adapter the publication is refused before its decision.
+        val selectedRoot = root.resolve("selected-input").createDirectories()
+        val reports = root.resolve("repair-attempt").createDirectories()
+        val workflowContext = context(root, reports, WorkflowExecutionLimits(30_000uL, 30_000uL, 64uL * 1024uL * 1024uL, 10uL))
+        val input = selectedRoot.resolve("source-tree")
+        ReconstructionOutputWorkspace.open(selectedRoot, workflowContext.job.binaryPath).use { writeSourceTree(input, "selected") }
+        val engines = object : WebWorkflowEngines by FakeEngines() {
+            override fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: String,
+                owner: RepairPublicationOwner?): WebRepairResult {
+                acceptRepairGraph(project)
+                Files.list(project.resolve("reports/repair-revisions")).use { entries ->
+                    entries.filter { Files.isRegularFile(it) }.forEach { it.writeText("{ not a repair graph") }
+                }
+                return WebRepairResult(RepairRunStatus.FULLY_ACCEPTED, null, true, null)
+            }
+        }
+        val unsampled = BoundedWorkflowExecutor(pollMillis = 10, outputPollMillis = 10_000)
+        val result = RepairWorkflowAdapter(engines, unsampled, "agent-acp").execute(workflowContext.copy(inputSourceTree = input))
+        assertNull(assertIs<DurableWebWorkflowOutcome.Failed>(result).candidate)
+        assertFalse(reports.resolve("source-tree").exists(), "a malformed graph must be refused before the decision")
+    }
+
     /** Inert owner-side graph metadata. The receipt is deliberately opaque to a binding producer. */
     private fun commitFixtureObservation(project: Path, owner: RepairPublicationOwner): RepairPublicationCommitment =
         ModuleRevisionGraph.open(project, PROFILE).use { graph ->

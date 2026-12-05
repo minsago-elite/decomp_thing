@@ -10,6 +10,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -1037,6 +1038,87 @@ class WorkflowAttemptStoreTest {
                     graphRunId = "run_00000003")
             }
         }
+    }
+
+    @Test fun `bound receipt without its own run field takes the binding run and an explicit mismatch stays corrupt`() = withRoot { root ->
+        val job = upload(root)
+        val metadata = stateJson(root, job)
+        val candidate = WorkflowCandidate("source_$SHA", SHA)
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val queued = store.create(job, store.available(job).snapshot.version, NewWorkflowAttempt(WorkflowKind.REPAIR, LIMITS)).attempt
+            val run = store.transition(job, queued.runId, queued.version, WorkflowTransition.Start).attempt
+            val owner = decompengine.repair.RepairPublicationOwner(job, run.runId, assertNotNull(run.repairPublicationNonce))
+            val invocation = decompengine.repair.RepairValidationInvocation("validation_" + "a".repeat(32),
+                "run_00000003", "root_" + "b".repeat(24), SHA, SHA, SHA, SHA)
+            val binding = assertNotNull(WorkflowRepairBinding.from(run,
+                decompengine.repair.RepairPublicationCommitment(owner, SHA, invocation, SHA)))
+            store.prepareRepairPublication(job, run.runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                WorkflowUsage(null, null, null, null, 5uL), binding)
+        }
+        val current = Json.parseToJsonElement(metadata.readText()).jsonObject
+        fun withReceipt(change: (JsonObject) -> JsonObject): String {
+            val attempt = current.getValue("attempts").jsonArray.single().jsonObject
+            val receipt = change(attempt.getValue("repairPublicationReceipt").jsonObject)
+            return JsonObject(current + ("attempts" to JsonArray(listOf(JsonObject(attempt + ("repairPublicationReceipt" to receipt)))))).toString()
+        }
+        assertEquals("run_00000003", current.getValue("attempts").jsonArray.single().jsonObject
+            .getValue("repairPublicationReceipt").jsonObject.getValue("graphRunId").jsonPrimitive.content)
+
+        // The format written before the receipt had its own field: the run is named only by the binding.
+        val prior = withReceipt { JsonObject(it - "graphRunId") }
+        metadata.writeText(prior)
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val receipt = assertNotNull(store.available(job).snapshot.attempts.single().repairPublicationReceipt)
+            assertEquals("run_00000003", receipt.graphRunId)
+            assertEquals("run_00000003", assertNotNull(receipt.binding).graphRunId)
+        }
+        assertEquals(prior, metadata.readText(), "reading a prior-format record must not rewrite it")
+
+        // An explicit field that disagrees with the binding is still a corrupt record.
+        metadata.writeText(withReceipt { JsonObject(it + ("graphRunId" to JsonPrimitive("run_00000004"))) })
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            assertIs<WorkflowJobInspection.Unavailable>(store.inspect(job))
+        }
+    }
+
+    @Test fun `acknowledged bound attempt without its own run field replays only for its binding run`() = withRoot { root ->
+        val job = upload(root)
+        val metadata = stateJson(root, job)
+        val candidate = WorkflowCandidate("source_$SHA", SHA)
+        lateinit var runId: String
+        lateinit var binding: WorkflowRepairBinding
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val queued = store.create(job, store.available(job).snapshot.version, NewWorkflowAttempt(WorkflowKind.REPAIR, LIMITS)).attempt
+            val run = store.transition(job, queued.runId, queued.version, WorkflowTransition.Start).attempt
+            runId = run.runId
+            val owner = decompengine.repair.RepairPublicationOwner(job, run.runId, assertNotNull(run.repairPublicationNonce))
+            val invocation = decompengine.repair.RepairValidationInvocation("validation_" + "a".repeat(32),
+                "run_00000003", "root_" + "b".repeat(24), SHA, SHA, SHA, SHA)
+            binding = assertNotNull(WorkflowRepairBinding.from(run,
+                decompengine.repair.RepairPublicationCommitment(owner, SHA, invocation, SHA)))
+            store.prepareRepairPublication(job, runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                WorkflowUsage(null, null, null, null, 5uL), binding)
+            assertEquals("run_00000003", store.reconcileCommittedRepair(job, runId, candidate, WorkflowRunState.COMPLETED,
+                WorkflowTerminalReason.COMPLETED, binding = binding).attempt.repairGraphRunId)
+        }
+        val current = Json.parseToJsonElement(metadata.readText()).jsonObject
+        val attempt = current.getValue("attempts").jsonArray.single().jsonObject
+        assertNotNull(attempt["repairGraphRunId"])
+        val prior = JsonObject(current + ("attempts" to JsonArray(listOf(JsonObject(attempt - "repairGraphRunId"))))).toString()
+        metadata.writeText(prior)
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val acknowledged = store.available(job).snapshot.attempts.single()
+            assertEquals(WorkflowRunState.COMPLETED, acknowledged.state)
+            assertEquals(binding, acknowledged.repairBinding)
+            // Restart replays the acknowledgement with the run it captured from the committed graph.
+            store.reconcileCommittedRepair(job, runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                binding = binding, graphRunId = "run_00000003")
+            assertCode("PUBLICATION_ATTEMPT_CONFLICT") {
+                store.reconcileCommittedRepair(job, runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                    binding = binding, graphRunId = "run_00000004")
+            }
+        }
+        assertEquals(prior, metadata.readText(), "an idempotent replay must not rewrite the record")
     }
 
     private fun completeCandidate(store: WorkflowAttemptStore, job: String): WorkflowMutation {

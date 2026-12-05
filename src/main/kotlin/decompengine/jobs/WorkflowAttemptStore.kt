@@ -671,8 +671,10 @@ class WorkflowAttemptStore private constructor(
             fail("PUBLICATION_ATTEMPT_CONFLICT", "The committed output does not bind to the latest repair attempt.")
         }
         if (old.state == state && old.terminalReason == reason && old.candidate == candidate) {
+            // An attempt acknowledged before the run identity had its own field names the run only in its binding.
+            val acknowledgedRun = old.repairGraphRunId ?: old.repairBinding?.graphRunId
             if ((usage != null && old.usage != usage) || (binding != null && old.repairBinding != binding) ||
-                (graphRunId != null && old.repairGraphRunId != graphRunId))
+                (graphRunId != null && acknowledgedRun != graphRunId))
                 fail("PUBLICATION_ATTEMPT_CONFLICT", "Committed repair usage cannot be replaced.")
             startup?.checkpoint()
             return@withJob WorkflowMutation(current, old)
@@ -776,7 +778,7 @@ class WorkflowAttemptStore private constructor(
         budget: WorkflowStartupRecoveryBudget = WorkflowStartupRecoveryBudget(limits, cancellation),
         beforeChanges: (() -> Unit) -> Unit = {},
         observe: ((String, WorkflowJobInspection.Available, ByteArray, Boolean) -> Unit)? = null,
-        inventory: ((WorkflowStartupJobInventory) -> Unit)? = null,
+        inventory: ((WorkflowStartupJobInventory, ByteArray) -> Unit)? = null,
     ) = lifetime.write {
         ensureOpen()
         try {
@@ -810,12 +812,13 @@ class WorkflowAttemptStore private constructor(
                         val recovered = recoveredWorkflowSnapshot(inspected.snapshot, clock::instant, newId)
                         val replacement = recovered?.let(::encodeSnapshot)
                         // Required, unlike the optional observation below: later startup phases rely on it
-                        // instead of reading this job's records again.
+                        // instead of reading this job's records again. The job record bytes are the ones this
+                        // scan already captured, so the owner can validate them without another read.
                         inventory?.invoke((recovered ?: inspected.snapshot).let { planned ->
                             WorkflowStartupJobInventory(jobId, immutable(planned.attempts.map {
                                 WorkflowStartupRunRecord(it.runId, it.workflow, it.recoveryDisposition, it.repairPublicationReceipt != null)
                             }), planned.latestRun?.takeIf(WorkflowAttempt::publicationPending)?.let { it.workflow to it.harnessCapabilityId })
-                        })
+                        }, checkNotNull(legacyBytes))
                         try { observe?.invoke(jobId, inspected, checkNotNull(legacyBytes), replacement != null || hasPending) }
                         catch (_: Exception) { /* Optional read-only cache observation never changes recovery. */ }
                         if (replacement == null && !hasPending) null else WorkflowStartupRecoveryMutation(
@@ -1238,6 +1241,7 @@ class WorkflowAttemptStore private constructor(
                 val receiptUsage = receipt.getValue("usage").asObject().also {
                     it.keysExactly("inputTokens", "outputTokens", "cachedInputTokens", "toolCalls", "wallClockMs")
                 }
+                val receiptBinding = receipt["binding"]?.let { WorkflowRepairBinding.decode(it.asObject()) }
                 WorkflowRepairPublicationReceipt(
                     WorkflowCandidate(receiptCandidate.string("revisionId"), receiptCandidate.string("sourceSha256")),
                     WorkflowRunState.entries.single { it.wireName == receipt.string("state") },
@@ -1246,8 +1250,11 @@ class WorkflowAttemptStore private constructor(
                         receiptUsage.optionalUInt("cachedInputTokens"), receiptUsage.optionalUInt("toolCalls"),
                         receiptUsage.optionalUInt("wallClockMs")),
                     Instant.parse(receipt.string("preparedAt")),
-                    receipt["binding"]?.let { WorkflowRepairBinding.decode(it.asObject()) },
-                    if ("graphRunId" in receipt) receipt.string("graphRunId") else null,
+                    receiptBinding,
+                    // Receipts prepared before the run identity had its own field name the run only inside
+                    // their binding. An explicit field is kept as written, so validation still rejects a
+                    // receipt whose two identities disagree.
+                    if ("graphRunId" in receipt) receipt.string("graphRunId") else receiptBinding?.graphRunId,
                 )
             }
             return WorkflowAttempt(a.string("runId"), a.string("jobId"), WorkflowKind.entries.single { it.wireName == a.string("workflow") }, WorkflowRunState.entries.single { it.wireName == a.string("state") }, a.string("version"),
@@ -1369,6 +1376,25 @@ internal class WorkflowStartupRecoveryBudget(
             checkpoint()
             refuse(if (failure is decompengine.repair.RepairBudgetExceededException) "STORE_LIMIT" else "STARTUP_RECOVERY_INCOMPLETE",
                 "Startup evidence capture did not finish; preserve storage and reconcile before retrying.", failure)
+        }
+        chargeRead(bytes.size.toLong())
+        return bytes
+    }
+
+    /**
+     * A recovery read whose absence or invalidity the caller classifies itself. It is charged like [read] and
+     * checks cancellation between bounded reads, but only the aggregate allowance or cancellation latches:
+     * a file that does not fit the remaining allowance refuses startup instead of reading past the budget.
+     */
+    fun readEvidence(root: Path, relative: String, maximum: Int): ByteArray {
+        val allowance = readAllowance(maximum)
+        val bytes = try {
+            decompengine.repair.readStableRegularFile(root, relative, allowance, cancellationCheck = ::checkpoint).bytes
+        } catch (failure: Exception) {
+            checkpoint()
+            if (failure is decompengine.repair.RepairBudgetExceededException && allowance < maximum) refuse("STORE_LIMIT",
+                "Startup recovery evidence exceeds the remaining aggregate metadata-read allowance.", failure)
+            throw failure
         }
         chargeRead(bytes.size.toLong())
         return bytes

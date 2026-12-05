@@ -632,9 +632,16 @@ class WebJobService(
         // The one admitted scan's run inventory. Later startup phases use it instead of reading every job's
         // records again, which could exhaust the metadata allowance of a clean library by rereads alone.
         val inventory = LinkedHashMap<String, decompengine.jobs.WorkflowStartupJobInventory>()
+        // Every job record still passes the store's full decoder, on the bytes the scan already captured. A
+        // refusal is raised where startup used to read the record again, so the outcome is unchanged.
+        val invalidJobRecords = LinkedHashMap<String, Exception>()
         try {
             val admittedIds = acquired.recoverForStartup(limits = startupRecoveryLimits, budget = budget,
-                inventory = { inventory[it.jobId] = it },
+                inventory = { scanned, jobJson ->
+                    inventory[scanned.jobId] = scanned
+                    try { store.decodeJobRecord(scanned.jobId, OracleJson.parse(jobJson).jsonObject) }
+                    catch (failure: Exception) { invalidJobRecords[scanned.jobId] = failure }
+                },
                 observe = { jobId, inspected, jobJson, mutationPlanned ->
                     if (seedEligible) {
                         if (mutationPlanned) { seedEligible = false; seedRows.clear() }
@@ -684,7 +691,7 @@ class WebJobService(
                 decompengine.jobs.UploadStagingRecovery.recover(store.storageRoot, check)
             })
             recoveryCompleted = true
-            val rereadJobs = recoverPendingOutputPublications(acquired, admittedIds, inventory, budget)
+            val rereadJobs = recoverPendingOutputPublications(acquired, admittedIds, inventory, invalidJobRecords, budget)
             if (seedEligible && seedBefore != null) try {
                 val after = dashboardStorageStamp(freshSince, ::seedCheckpoint)
                 val idsDigest = MessageDigest.getInstance("SHA-256").also { hash -> seedRows.map { it.jobId }.sorted().forEach { hash.update(it.toByteArray(StandardCharsets.UTF_8)); hash.update(0.toByte()) } }
@@ -735,12 +742,16 @@ class WebJobService(
         owner: WorkflowAttemptStore,
         admittedIds: List<String>,
         inventory: Map<String, decompengine.jobs.WorkflowStartupJobInventory>,
+        invalidJobRecords: Map<String, Exception>,
         budget: decompengine.jobs.WorkflowStartupRecoveryBudget,
     ): Set<String> {
         val residuePrefixes = listOf(".reconstruction-stage-", ".reconstruction-previous-", ".publication-")
         val changed = LinkedHashSet<String>()
+        // A committed tree's build contract is recovery evidence too: charge it and keep it cancellable.
+        val readContract: WebContractReader = { tree, relative, maximum -> budget.readEvidence(tree, relative, maximum) }
         for (jobId in admittedIds) {
             budget.checkpoint()
+            invalidJobRecords[jobId]?.let { throw it }
             val runs = inventory[jobId]?.runs.orEmpty()
             // Legacy reconstructions publish in reports/; durable attempts publish in their
             // isolated reports/runs/<runId>/ roots. Both need journal recovery before the
@@ -788,13 +799,16 @@ class WebJobService(
                     val reconcileCommitted = {
                         when (publicationAttempt?.workflow) {
                             decompengine.jobs.WorkflowKind.RECONSTRUCT -> {
-                                val candidate = reconstructionCandidate(reports.resolve("source-tree"))
+                                val contractCandidate = reconstructionCandidate(reports.resolve("source-tree"), readContract)
+                                // Candidate derivation reports a refused read as absence; surface the latch first.
+                                budget.checkpoint()
+                                val candidate = contractCandidate
                                     ?: throw WorkflowStoreException("COMMITTED_RECONSTRUCTION_CANDIDATE_UNAVAILABLE",
                                         "The committed reconstruction has no verifiable candidate receipt.")
                                 owner.reconcileCommittedReconstruction(jobId, publicationAttempt.runId, candidate, budget)
                             }
                             decompengine.jobs.WorkflowKind.REPAIR -> reconcileCommittedRepairAtStartup(
-                                owner, jobId, publicationAttempt, reports.resolve("source-tree"), budget)
+                                owner, jobId, publicationAttempt, reports.resolve("source-tree"), budget, readContract)
                             else -> Unit
                         }
                         Unit
@@ -826,12 +840,13 @@ class WebJobService(
         attempt: WorkflowAttempt,
         project: Path,
         budget: decompengine.jobs.WorkflowStartupRecoveryBudget,
+        readContract: WebContractReader,
     ) {
         val receipt = attempt.repairPublicationReceipt
         val binding = attempt.repairBinding ?: receipt?.binding
         val graphRunId = binding?.graphRunId ?: receipt?.graphRunId ?: attempt.repairGraphRunId
         val committed = captureRepairPublication(project, graphRunId, binding, allowTestOnly = true,
-            reserveCapture = budget::reserveEvidence, cancel = budget::checkpoint)
+            reserveCapture = budget::reserveEvidence, cancel = budget::checkpoint, readContract = readContract)
         budget.checkpoint()
         // A tree without a repair graph is identified by its build contract; only the durable receipt (or the
         // already acknowledged attempt) can then supply the terminal classification.
