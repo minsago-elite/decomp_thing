@@ -110,7 +110,7 @@ jobs:
           node --test scripts/generate-web-api.test.mjs scripts/legacy-session.test.mjs \
             | tee "$RUNNER_TEMP/frontend-ci/api-drift-tests.txt"
       - name: Verify generated large web fixtures
-        run: node --test scripts/web-scale-fixtures.test.mjs | tee "$RUNNER_TEMP/frontend-ci/scale-fixtures-tests.txt"
+        run: node --test scripts/web-scale-fixtures.test.mjs scripts/packaged-browser-scale.test.mjs | tee "$RUNNER_TEMP/frontend-ci/scale-fixtures-tests.txt"
       - name: Verify packaged Git API scale controls
         timeout-minutes: 1
         run: |
@@ -160,7 +160,8 @@ jobs:
       NPM_CONFIG_CACHE: ${{ github.workspace }}/build/npm-download-cache
     name: Packaged web contracts and browser
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    # Build, both dashboard scale profiles, and the remaining journeys share one runner.
+    timeout-minutes: 35
     permissions:
       contents: read
     defaults:
@@ -301,6 +302,13 @@ jobs:
             --archive "$WEB_TEST_ARCHIVE" \
             --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
             --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode scale --no-sandbox
+      - name: Verify constrained-profile dashboard budgets with ten thousand persisted jobs
+        run: |
+          node scripts/check-packaged-web-browser.mjs \
+            --archive "$WEB_TEST_ARCHIVE" \
+            --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
+            --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" \
+            --mode scale --profile constrained --no-sandbox
       - name: Verify bounded Git history and diff API with ten thousand commits
         run: |
           node scripts/check-packaged-web-browser.mjs \
@@ -488,8 +496,9 @@ jobs:
           --session "${{ github.run_id }}-${{ github.run_attempt }}-kotlin-${{ matrix.shard }}"
           --root "$GITHUB_WORKSPACE"
           --root "$GITHUB_WORKSPACE/build"
+      # The first Gradle build in this job, so no earlier build can leak into /tmp unobserved (#2008).
       - name: Prepare root-owned oracle JVM and system libraries
-        run: bash scripts/ci-prepare-oracle-runtime.sh
+        run: python3 -B scripts/check-system-temp-isolation.py --label prepare-oracle-runtime -- bash scripts/ci-prepare-oracle-runtime.sh
       - name: Prepare required live ACP sandbox host
         run: scripts/ci-prepare-acp-sandbox.sh
       - name: Prepare finite ACP quota fixture
@@ -502,8 +511,10 @@ jobs:
         run: bash scripts/ci-prepare-oracle-ext4-scratch.sh --bundled-ghidra-resume
       - name: Prepare separate bundled resume fresh-control scratch
         run: bash scripts/ci-prepare-oracle-ext4-scratch.sh --bundled-ghidra-resume-control
+      - name: Prepare separate bundled later-owner recovery scratch
+        run: bash scripts/ci-prepare-oracle-ext4-scratch.sh --bundled-ghidra-recovery
       - name: Prepare executable root-owned application-bundled Ghidra
-        run: bash scripts/ci-prepare-bundled-ghidra-runtime.sh
+        run: python3 -B scripts/check-system-temp-isolation.py --label prepare-bundled-ghidra -- bash scripts/ci-prepare-bundled-ghidra-runtime.sh
       - name: Cache verified pinned Goose archive
         uses: actions/cache@v6
         if: matrix.shard == 'live'
@@ -548,12 +559,36 @@ jobs:
             build/angr-qualification
             build/test-results/realAngrQualification
             build/reports/tests/realAngrQualification
+      - name: Check build-tool temporary directory controls
+        if: matrix.shard == 'core'
+        run: python3 -B scripts/test-gradle-temp-isolation.py
       - name: Run JVM and Kotlin checks
         env:
           DECOMP_REQUIRE_ORACLE_EXT4_SCRATCH: "true"
           DECOMP_REQUIRE_BUNDLED_GHIDRA_EXECUTION: "true"
+          DECOMP_REQUIRE_EXPORT_SUPERVISOR_NAMESPACES: "true"
           DECOMP_CI_TEST_SHARD: ${{ matrix.test-shard }}
-        run: scripts/ci.sh
+        # The core-main and core-oracle shards together are -PciTestShard=core; their process
+        # trees must not write to /tmp (#2008).
+        run: |
+          case "$DECOMP_CI_TEST_SHARD" in
+            core-main|core-oracle)
+              bash scripts/ci-prepare-make.sh
+              export PATH="$PWD/.gradle/ci-make/bin:$PATH"
+              python3 -B scripts/check-system-temp-isolation.py --label "kotlin-$DECOMP_CI_TEST_SHARD" -- scripts/ci.sh ;;
+            *) scripts/ci.sh ;;
+          esac
+      - name: Retain system temporary directory observations
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: system-temp-isolation-${{ matrix.shard }}
+          retention-days: 14
+          if-no-files-found: ignore
+          # Reports only; observed-tmp holds whatever a failing build leaked.
+          path: |
+            .ci-observations/system-temp-isolation/*/summary.json
+            .ci-observations/system-temp-isolation/*/*.txt
       - name: Require every source-declared recovery scenario in core reports
         if: always() && matrix.shard == 'core'
         run: >-
@@ -589,6 +624,9 @@ jobs:
       - name: Release bundled resume fresh-control scratch
         if: always()
         run: bash scripts/ci-release-oracle-ext4-scratch.sh --bundled-ghidra-resume-control
+      - name: Release bundled later-owner recovery scratch
+        if: always()
+        run: bash scripts/ci-release-oracle-ext4-scratch.sh --bundled-ghidra-recovery
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -785,6 +823,8 @@ jobs:
         run: ./gradlew --no-daemon --offline verifyGhidraDistributionArchives
       - name: Verify atomic bundle publication and refusal controls
         run: ./gradlew --no-daemon --offline verifyAtomicGhidraBundlePublication
+      - name: Verify the installed export supervisor authenticates and supervises a worker
+        run: ./gradlew --no-daemon --offline verifyExportSupervisorInstalled
       - name: Verify installed Ghidra publication overlap coordinator controls
         run: python3 scripts/qualify-ghidra-install-overlap.py --self-test
       - name: Qualify real installed reconstruction during same-bundle publication
