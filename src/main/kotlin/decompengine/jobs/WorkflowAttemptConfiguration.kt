@@ -107,8 +107,12 @@ data class WorkflowAttemptConfiguration(
     val limitsAdjustable: Boolean,
     val harness: WorkflowAttemptHarness?,
     val reconstruction: WorkflowAttemptReconstruction? = null,
+    private val legacyProfileId: String? = null,
 ) {
+    val profileId: String? get() = reconstruction?.profileId ?: legacyProfileId
+
     init {
+        require(legacyProfileId == null || (PROFILE.matches(legacyProfileId) && reconstruction == null))
         require(OPTION.matches(optionId)) { "invalid recorded option identity" }
         require(mode in MODES && contactsAgent == (mode == "agent")) { "invalid recorded launch mode" }
         require((harness != null) == contactsAgent) { "recorded harness provenance must match agent contact" }
@@ -121,7 +125,8 @@ data class WorkflowAttemptConfiguration(
         put("optionId", optionId); put("mode", mode); put("executesBinary", executesBinary); put("contactsAgent", contactsAgent)
         put("requiredTools", JsonArray(requiredTools.map(::JsonPrimitive))); put("input", input)
         put("limitsAdjustable", limitsAdjustable); put("harness", harness?.encode() ?: JsonNull)
-        put("reconstruction", reconstruction?.encode() ?: JsonNull)
+        if (legacyProfileId != null) put("profileId", legacyProfileId)
+        else put("reconstruction", reconstruction?.encode() ?: JsonNull)
     }
 
     internal companion object {
@@ -133,18 +138,18 @@ data class WorkflowAttemptConfiguration(
             "limitsAdjustable", "harness")
 
         /**
-         * Accepts the current record and the earlier one with a `profileId` field, which no admission ever set to
-         * a value; that earlier record carries no reconstruction profile digest, so it decodes as unrecorded.
+         * Preserve earlier profile identity without inventing a reconstruction digest or context budget.
          */
         fun decode(value: JsonObject): WorkflowAttemptConfiguration {
             val current = value.keys == BASE_FIELDS + "reconstruction"
-            val earlier = value.keys == BASE_FIELDS + "profileId" && value.getValue("profileId") == JsonNull
+            val earlier = value.keys == BASE_FIELDS + "profileId"
             require(current || earlier) { "invalid recorded configuration fields" }
             val tools = (value.getValue("requiredTools") as? JsonArray ?: error("tool list required")).map { it.textValue() }
             return WorkflowAttemptConfiguration(value.text("optionId"), value.text("mode"), value.flag("executesBinary"),
                 value.flag("contactsAgent"), tools, value.text("input"), value.flag("limitsAdjustable"),
                 value.objectOrNull("harness")?.let(WorkflowAttemptHarness::decode),
-                if (current) value.objectOrNull("reconstruction")?.let(WorkflowAttemptReconstruction::decode) else null)
+                if (current) value.objectOrNull("reconstruction")?.let(WorkflowAttemptReconstruction::decode) else null,
+                if (earlier) value.optionalText("profileId") else null)
         }
     }
 }

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { decodeContract, decodeResponse, encodeRequest } from '../src/api/decode';
+import '../src/structure/contract';
 import { ApiClientError } from '../src/api/errors';
 import type { Schema } from '../src/api/schema-types';
 import { validateSchema } from '../src/api/validate';
@@ -57,7 +58,7 @@ describe('generated v1 contract pipeline', () => {
       expect(document.data.configuration?.reconstruction).toBeUndefined();
       // A historical placeholder can never claim profile authority or replace a malformed current record.
       for (const configuration of [
-        { ...document.data.configuration, profileId: 'generated-c-make-v1' },
+        { ...document.data.configuration, profileId: 'invalid profile!' },
         { ...document.data.configuration, reconstruction: { profileId: 'generated-c-make-v1' } },
       ]) {
         expect(() => decodeContract(JSON.stringify({ ...document, data: { ...document.data, configuration } }), { mode }))
@@ -92,6 +93,54 @@ describe('generated v1 contract pipeline', () => {
         expect(decodeContract(text, { mode })).toEqual(JSON.parse(text));
       }
       expect(() => decodeContract(fixture('invalid-run-legacy-protocol'), { mode })).toThrow(ApiClientError);
+    }
+  });
+  it('decodes absent null and populated run launch selections and rejects malformed ones', () => {
+    const queued = JSON.parse(fixture('run-queued')) as ResponseOf<'run'>;
+    const decode = (selection: unknown, omit = false) => {
+      const data: Record<string, unknown> = { ...queued.data, launchSelection: selection };
+      if (omit) delete data.launchSelection;
+      return () => decodeResponse(JSON.stringify({ ...queued, data }), 'run');
+    };
+    expect(decode(undefined, true)().data.launchSelection).toBeUndefined();
+    expect(decode(null)().data.launchSelection).toBeNull();
+    expect(decode({ capabilityId: 'workflow-reconstruct-agent', mode: 'agent' })().data.launchSelection)
+      .toEqual({ capabilityId: 'workflow-reconstruct-agent', mode: 'agent' });
+    // Responses project additive fields away; requests and producer fixtures stay closed.
+    expect(decode({ capabilityId: 'workflow-reconstruct-agent', mode: 'agent', fallback: true })().data.launchSelection)
+      .toEqual({ capabilityId: 'workflow-reconstruct-agent', mode: 'agent' });
+    expect(() => decodeContract(fixture('invalid-workflow-launch-selection'), { mode: 'producer' })).toThrow(ApiClientError);
+    for (const malformed of [{ capabilityId: 'workflow-reconstruct-agent', mode: 'fallback' }, { mode: 'agent' }, { capabilityId: '', mode: 'tools' },
+      'workflow-reconstruct-agent', []]) {
+      expect(decode(malformed), JSON.stringify(malformed)).toThrow(ApiClientError);
+    }
+    const start = JSON.parse(fixture('request-workflow-start')) as { data: Record<string, unknown> };
+    expect(JSON.parse(encodeRequest('workflowStartRequest', start.data as never)) as unknown).toMatchObject({
+      launchSelection: { capabilityId: 'workflow-reconstruct-agent', mode: 'agent' } });
+    expect(() => encodeRequest('workflowStartRequest', { ...start.data, launchSelection: null } as never)).toThrow();
+  });
+
+  it('rejects a launch option whose mode contradicts its reported agent contact', () => {
+    const document = JSON.parse(fixture('bootstrap-workflow-launch')) as ResponseOf<'bootstrap'>;
+    expect(() => decodeResponse(JSON.stringify(document), 'bootstrap', undefined, document.data.basePath)).not.toThrow();
+    for (const [mode, contactsAgent] of [['tools', true], ['evidence-only', true], ['agent', false]] as const) {
+      const changed = structuredClone(document);
+      const option = changed.data.capabilities.find(item => item.launch?.mode === (contactsAgent ? 'agent' : 'tools'))!;
+      option.launch = { ...option.launch!, mode, contactsAgent };
+      if (!contactsAgent) option.agentContractVersion = null;
+      expect(() => decodeResponse(JSON.stringify(changed), 'bootstrap', undefined, changed.data.basePath)).toThrow(ApiClientError);
+    }
+  });
+
+  it('retains unchanged legacy source fixtures and refuses unknown-size legacy inputs', () => {
+    for (const name of ['revision-sources', 'revision-directory-root', 'revision-file-root']) {
+      const text = fixture(`${name}-legacy`);
+      const legacy = JSON.parse(text) as { data: { items?: Array<{ kind?: string; sizeBytes?: string | null }>; item?: { sizeBytes?: string | null } } };
+      for (const mode of ['producer', 'response'] as const) expect(decodeContract(text, { mode })).toEqual(legacy);
+      // Omission means source-input, never a nullable-size manifest entry.
+      const item = legacy.data.item ?? legacy.data.items!.find(value => value.kind !== 'directory')!;
+      item.sizeBytes = null;
+      for (const mode of ['producer', 'response'] as const) expect(() => decodeContract(JSON.stringify(legacy), { mode })).toThrow(ApiClientError);
     }
   });
   it('accepts only coherent preflight status identity and fixed reason combinations', () => {
@@ -319,6 +368,27 @@ describe('generated v1 contract pipeline', () => {
       expect(decodeContract(JSON.stringify(partial), { mode })).toEqual(partial);
       expect(() => decodeContract(JSON.stringify({ ...partial, data: { ...partial.data, producerSchemaVersion: 3 } }), { mode }))
         .toThrow(expect.objectContaining({ code: 'unsupported_contract' }));
+    }
+  });
+  it('accepts completed and summary-free partial version-two exploration reports through the API decoder', () => {
+    const original = JSON.parse(fixture('report-exploration')) as ResponseOf<'report'>;
+    const versioned = { ...original, data: { ...original.data, producerSchemaVersion: 2 } };
+    for (const mode of ['producer', 'response'] as const) {
+      expect(decodeContract(JSON.stringify(versioned), { mode })).toEqual(versioned);
+      // A version-two report without its `state` is partial and carries no summary.
+      const partial = { ...versioned, data: { ...versioned.data, state: 'partial' as const, summary: null } };
+      expect(decodeContract(JSON.stringify(partial), { mode })).toEqual(partial);
+      const invalid = [
+        { ...versioned.data, state: 'partial' },
+        { ...versioned.data, summary: null },
+        { ...partial.data, authority: 'derived-presentation' },
+        { ...partial.data, acceptance: 'accepted' },
+        { ...versioned.data, authority: 'derived-presentation' },
+        { ...versioned.data, acceptance: 'accepted' },
+      ];
+      for (const data of invalid) {
+        expect(() => decodeContract(JSON.stringify({ ...versioned, data }), { mode })).toThrow(ApiClientError);
+      }
     }
   });
   it('keeps reported module validation optional and excludes private compiler fields', () => {

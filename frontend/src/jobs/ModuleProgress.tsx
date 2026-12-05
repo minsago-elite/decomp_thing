@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { isDeletedJob } from '../shared/retainMetadata';
 import type { ModuleProgress as Progress, ModuleStage } from '../api/generated';
 import { withApiFailureReference } from '../api/errors';
 import { moduleProgressCopy as copy } from '../copy/attempt';
@@ -27,7 +28,8 @@ function Stage({ item }: { item: ModuleStage }) {
  * Stage-separated progress of one reconstruction attempt, read explicitly from its own retained reports.
  * The recovery section explains whether the retained plan could be reused; it never starts work.
  */
-export function ModuleProgress({ jobId, runId, basePath }: { jobId: string; runId: string; basePath: string }) {
+export function ModuleProgress({ jobId, runId, basePath, onDeleted }: { jobId: string; runId: string; basePath: string; onDeleted?: (failure: unknown) => void }) {
+  const deletedHandler = useRef(onDeleted); deletedHandler.current = onDeleted;
   const { client } = usePrivateTransport(basePath);
   const [request, setRequest] = useState(0);
   const [progress, setProgress] = useState<Progress | null>(null);
@@ -41,7 +43,9 @@ export function ModuleProgress({ jobId, runId, basePath }: { jobId: string; runI
       if (response.data.binding.jobId !== jobId || response.data.binding.runId !== runId) { setProgress(null); setError(copy.mismatch); return; }
       setProgress(response.data);
     }).catch((failure: unknown) => {
-      if (!controller.signal.aborted) { setProgress(null); setError(withApiFailureReference(copy.failed, failure)); }
+      if (controller.signal.aborted) return;
+      if (isDeletedJob(failure) && deletedHandler.current) { deletedHandler.current(failure); return; }
+      setProgress(null); setError(withApiFailureReference(copy.failed, failure));
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => { controller.abort(); };
   }, [client, jobId, runId, request]);

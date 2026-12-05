@@ -15,6 +15,8 @@ class RepairRuntimeConfiguration(
     historyPath: Path,
     val resourceBudget: RepairResourceBudget = RepairResourceBudget(),
     harnessOverride: String? = null,
+    /** Optional immutable admission commitment; the gate verifies it before constructing a harness. */
+    val expectedHarnessDescriptor: String? = null,
 ) {
     val profileId: String = profileId.also {
         require(it.matches(Regex("[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}"))) { "invalid repair profile ID" }

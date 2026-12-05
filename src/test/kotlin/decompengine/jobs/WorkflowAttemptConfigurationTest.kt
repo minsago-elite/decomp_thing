@@ -36,10 +36,12 @@ class WorkflowAttemptConfigurationTest {
                 val attempt = inspected.snapshot.attempts.single { it.runId == created.runId }
                 assertEquals(configuration, attempt.configuration); assertNull(attempt.configuration?.reconstruction)
             }
-            // An earlier record that claims a profile without its digest is not silently reinterpreted.
+            // A historical profile ID is retained, but cannot supply a digest or scope.
             state.writeText(earlier.replace("\"profileId\":null", "\"profileId\":\"generated-c-make-v1\""))
             WorkflowAttemptStore.open(root, Clock.systemUTC()).use { owner ->
-                assertIs<WorkflowJobInspection.Unavailable>(owner.inspect(job.id))
+                val attempt = assertIs<WorkflowJobInspection.Available>(owner.inspect(job.id)).snapshot.attempts.single()
+                assertEquals("generated-c-make-v1", attempt.configuration?.profileId)
+                assertNull(attempt.configuration?.reconstruction)
             }
         } finally { root.toFile().deleteRecursively() }
         assertFailsWith<IllegalArgumentException> {

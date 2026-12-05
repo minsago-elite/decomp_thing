@@ -24,6 +24,15 @@ internal fun DurableWebWorkflowInput.wireName(): String = when (this) {
  */
 internal fun webWorkflowCapabilityId(adapter: DurableWebWorkflowAdapter): String = optionId(adapter.workflow, checkNotNull(adapter.launch))
 
+/** The pre-harness-option v1 ID remains valid only after the exact workflow/harness registration
+ * has been selected. This preserves existing launch receipts without selecting another harness. */
+internal fun matchesWebWorkflowSelection(adapter: DurableWebWorkflowAdapter, selection: decompengine.jobs.WorkflowLaunchSelection): Boolean {
+    val launch = adapter.launch ?: return false
+    return selection.mode == launch.mode.wireName &&
+        (selection.capabilityId == webWorkflowCapabilityId(adapter) ||
+            selection.capabilityId == "workflow-${adapter.workflow.wireName}-${launch.mode.wireName}")
+}
+
 private fun optionId(workflow: WorkflowKind, launch: DurableWebWorkflowLaunch): String =
     "workflow-${workflow.wireName}-${launch.mode.wireName}" + (launch.harness?.let { "-${it.wireName}" } ?: "")
 

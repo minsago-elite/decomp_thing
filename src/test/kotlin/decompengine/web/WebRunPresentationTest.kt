@@ -6,7 +6,7 @@ import java.time.Instant
 import kotlin.test.*
 
 class WebRunPresentationTest {
-    @Test fun `configured responses retain the always-null v1 profile placeholder alongside additive reconstruction facts`() {
+    @Test fun `configured responses retain the v1 profile identity alongside additive reconstruction facts`() {
         val reconstruction = WorkflowAttemptReconstruction("generated-c-make-v1", "c".repeat(64), 60_000uL)
         val configuration = WorkflowAttemptConfiguration("workflow-reconstruct-agent-acp", "agent", false, true,
             listOf("ghidra", "agent-harness", "c-toolchain"), "none", true,
@@ -17,7 +17,7 @@ class WebRunPresentationTest {
             WorkflowExecutionLimits(60000u, 15000u, 1048576u, 16u), null, null, null, null,
             configuration = configuration)
         val dto = webRun(run).getValue("configuration").jsonObject
-        assertEquals(JsonNull, dto.getValue("profileId"), "older v1 clients require this field, but it conveys no profile authority")
+        assertEquals("generated-c-make-v1", dto.getValue("profileId").jsonPrimitive.content)
         assertEquals("generated-c-make-v1", dto.getValue("reconstruction").jsonObject.getValue("profileId").jsonPrimitive.content)
         assertEquals("60000", dto.getValue("reconstruction").jsonObject.getValue("maxContextCharacters").jsonPrimitive.content)
         val unrecordedProfile = webRunConfiguration(configuration.copy(reconstruction = null))

@@ -87,6 +87,9 @@ class AcpHarnessSelection internal constructor(
     fun createHarness(): AgentHarness = harnessProvider()
 }
 
+/** The previously admitted configuration could not be resolved or no longer matches. */
+class AcpHarnessConfigurationChanged : IllegalStateException("the agent harness configuration changed after admission")
+
 /**
  * Application-owned harness resolver.
  *
@@ -95,6 +98,21 @@ class AcpHarnessSelection internal constructor(
  * through the explicit `ACP_HARNESS=legacy-openai` compatibility selection.
  */
 object AcpHarnessFactory {
+    /** Resolve once through the same strict factory, checking an admission commitment before any
+     * harness construction. Historical callers without a commitment retain their original diagnostics. */
+    fun fromEnvironment(environment: Map<String, String>, expectedDescriptor: String?): AcpHarnessSelection {
+        val selection = try {
+            fromEnvironment(environment)
+        } catch (failure: IllegalArgumentException) {
+            if (expectedDescriptor != null) throw AcpHarnessConfigurationChanged()
+            throw failure
+        }
+        if (expectedDescriptor != null && selection.provenance.stableDescriptor != expectedDescriptor) {
+            throw AcpHarnessConfigurationChanged()
+        }
+        return selection
+    }
+
     fun fromEnvironment(environment: Map<String, String> = System.getenv()): AcpHarnessSelection {
         val selected = environment[ACP_HARNESS_ENVIRONMENT] ?: ACP_HARNESS_NAME
         require(selected.isNotBlank()) { "$ACP_HARNESS_ENVIRONMENT must not be blank" }

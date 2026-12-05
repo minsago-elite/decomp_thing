@@ -69,6 +69,25 @@ class AcpHarnessFactoryTest {
     }
 
     @Test
+    fun `admitted ACP resolution refuses removed or invalid provisioning before creating a harness`() {
+        val config = writeConfig(validConfig())
+        try {
+            val environment = mapOf("ACP_CONFIG_FILE" to config.toString(), "TEST_ACP_SECRET" to "fixture-secret")
+            val descriptor = AcpHarnessFactory.fromEnvironment(environment).provenance.stableDescriptor
+            assertEquals(descriptor, AcpHarnessFactory.fromEnvironment(environment, descriptor).provenance.stableDescriptor)
+            Files.delete(config)
+            assertFailsWith<AcpHarnessConfigurationChanged> { AcpHarnessFactory.fromEnvironment(environment, descriptor) }
+            // Historical unresolved attempts retain the ordinary factory diagnostic.
+            assertFailsWith<IllegalArgumentException> { AcpHarnessFactory.fromEnvironment(environment, null) }
+            config.writeText("{}")
+            makePrivate(config)
+            assertFailsWith<AcpHarnessConfigurationChanged> { AcpHarnessFactory.fromEnvironment(environment, descriptor) }
+        } finally {
+            Files.deleteIfExists(config)
+        }
+    }
+
+    @Test
     fun `secret resolution is explicit and excluded from stable configuration provenance`() {
         val config = writeConfig(validConfig())
         val first = AcpHarnessFactory.fromEnvironment(
