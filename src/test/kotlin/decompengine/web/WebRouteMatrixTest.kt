@@ -384,13 +384,15 @@ class WebRouteMatrixTest {
         val manifest = Json.parseToJsonElement(Files.readString(Path.of("contracts/web/v1/fixtures.json"))).jsonObject
         val exercisedKinds = mutableSetOf<String>()
         var exercised = 0
-        val before = storageDigest(server)
+        var before = storageDigest(server)
 
-        fun probe(route: RequestRoute, label: String, text: String? = null, body: ByteArray? = null): HttpResponse<ByteArray> {
+        fun probe(route: RequestRoute, label: String, text: String? = null, body: ByteArray? = null,
+                  chunked: Boolean = false): HttpResponse<ByteArray> {
             val credentials = if (route.path == "/w/api/v1/session") origin(server, true) else session.all(server)
-            val response = call(server, route.method, route.path, credentials + route.headers, text, body)
+            val response = call(server, route.method, route.path, credentials + route.headers, text, body, chunked)
             // Agent preflight only changes its in-memory snapshot; the inert inspector cannot launch work.
-            assertStorageUnchanged(server, before, "$label must not change stored job bytes")
+            // Advance the prefix after each probe, so even audit entries appended by this test are protected.
+            before = assertStorageUnchanged(server, before, "$label must not change stored job bytes")
             return response
         }
 
@@ -437,13 +439,19 @@ class WebRouteMatrixTest {
             for (body in misshapen) {
                 expectError(probe(route, "$label wrong shape", body), route.wrongShapeStatus, "VALIDATION_FAILED", "$label body '$body'")
             }
-            expectError(probe(route, "$label invalid UTF-8", body = byteArrayOf(0x7b, 0x22, 0xff.toByte(), 0x22, 0x7d)),
+            // Replacement decoding would produce a syntactically valid JSON string, not malformed JSON.
+            expectError(probe(route, "$label invalid UTF-8", body = byteArrayOf(0x22, 0xff.toByte(), 0x22)),
                 400, "MALFORMED_JSON", "$label invalid UTF-8")
             // ASCII JSON plus whitespace is exactly the declared byte limit, without exercising a
             // parser string-length bound. One more byte must change the refusal to BODY_TOO_LARGE.
             val boundary = "{}".padEnd(route.bodyLimit, ' ')
             expectError(probe(route, "$label at limit", boundary), route.wrongShapeStatus, "VALIDATION_FAILED", "$label at limit")
             expectError(probe(route, "$label oversized", "$boundary "), 413, "BODY_TOO_LARGE", "$label one byte over limit")
+            // Unknown length exercises the body reader independently of Content-Length checks.
+            expectError(probe(route, "$label chunked at limit", boundary, chunked = true),
+                route.wrongShapeStatus, "VALIDATION_FAILED", "$label chunked at limit")
+            expectError(probe(route, "$label chunked oversized", "$boundary ", chunked = true),
+                413, "BODY_TOO_LARGE", "$label chunked one byte over limit")
         }
 
         val archive = routes.getValue("archiveVerificationRequest")
@@ -524,8 +532,11 @@ class WebRouteMatrixTest {
         if (mutation) mapOf("Origin" to server.base, "Content-Type" to contentType) else emptyMap()
 
     private fun call(server: Server, method: String, path: String, headers: Map<String, String> = emptyMap(),
-                     text: String? = null, body: ByteArray? = null): HttpResponse<ByteArray> {
-        val publisher = body?.let(HttpRequest.BodyPublishers::ofByteArray) ?: text?.let(HttpRequest.BodyPublishers::ofString)
+                     text: String? = null, body: ByteArray? = null, chunked: Boolean = false): HttpResponse<ByteArray> {
+        val publisher = if (chunked) {
+            val bytes = checkNotNull(body ?: text?.toByteArray())
+            HttpRequest.BodyPublishers.ofInputStream { bytes.inputStream() }.also { assertEquals(-1L, it.contentLength()) }
+        } else body?.let(HttpRequest.BodyPublishers::ofByteArray) ?: text?.let(HttpRequest.BodyPublishers::ofString)
             ?: HttpRequest.BodyPublishers.noBody()
         val builder = HttpRequest.newBuilder(URI(server.base + path)).timeout(Duration.ofSeconds(30)).method(method, publisher)
         if ("Accept" !in headers) builder.header("Accept", JSON)
@@ -591,12 +602,13 @@ class WebRouteMatrixTest {
      * Refused and accepted sensitive requests are durably audited (#521), so the audit segment may only gain
      * appended entries. Every other stored byte, including the audit loss marker, must be unchanged.
      */
-    private fun assertStorageUnchanged(server: Server, before: Map<String, String>, message: String) {
+    private fun assertStorageUnchanged(server: Server, before: Map<String, String>, message: String): Map<String, String> {
         val after = storageDigest(server)
         assertEquals(before - AUDIT_SEGMENT, after - AUDIT_SEGMENT, message)
         before[AUDIT_SEGMENT]?.let { prior ->
             assertTrue(after[AUDIT_SEGMENT]?.startsWith(prior) == true, "$message: audit history was rewritten")
         }
+        return after
     }
 
     companion object {
