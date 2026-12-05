@@ -1,5 +1,7 @@
 package decompengine.web
 
+import decompengine.jobs.localMeasurementJson
+import decompengine.jobs.WorkflowKind
 import decompengine.jobs.WorkflowAttempt
 import kotlinx.serialization.json.*
 
@@ -29,6 +31,11 @@ internal fun webRun(run: WorkflowAttempt): JsonObject = buildJsonObject {
     put("usage", run.usage?.let { usage -> buildJsonObject {
         fun count(name: String, value: ULong?) { put(name, value?.let { JsonPrimitive(it.toString()) } ?: JsonNull) }
         count("inputTokens", usage.inputTokens); count("outputTokens", usage.outputTokens)
-        count("cachedInputTokens", usage.cachedInputTokens); count("toolCalls", usage.toolCalls); count("wallClockMs", usage.wallClockMs)
+        val measurement = usage.localMeasurement
+        val evidenceOnly = run.workflow == WorkflowKind.RECONSTRUCT &&
+            (run.launchSelection?.mode?.let { it == "evidence-only" } ?: (run.harnessCapabilityId == EVIDENCE_ONLY_CAPABILITY))
+        val unobservedZero = evidenceOnly && usage.toolCalls == 0uL && measurement?.fields?.contains("toolCalls") != true
+        measurement?.takeIf { it.hasWireTimestamp }?.let { put("localMeasurement", localMeasurementJson(it)) }
+        count("cachedInputTokens", usage.cachedInputTokens); count("toolCalls", if (unobservedZero) null else usage.toolCalls); count("wallClockMs", usage.wallClockMs)
     } } ?: JsonNull)
 }

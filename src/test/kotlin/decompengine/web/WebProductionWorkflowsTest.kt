@@ -428,6 +428,8 @@ class WebProductionWorkflowsTest {
         assertFalse(checkNotNull(evidence.launch).contactsAgent); assertTrue(checkNotNull(agent.launch).contactsAgent)
         engines.reconstructBody = { reports, mode, _ -> modes += mode; Files.createDirectories(reports) }
         val missing = assertIs<DurableWebWorkflowOutcome.Completed>(evidence.execute(context(root, root.resolve("evidence"), WebWorkflowDefaults.RECONSTRUCT_EVIDENCE)))
+        assertNull(missing.usage!!.toolCalls)
+        assertEquals(listOf("wallClockMs"), missing.usage!!.localMeasurement!!.fields)
         assertNull(missing.candidate, "no build contract, no candidate identity")
         assertEquals(listOf(WebReconstructionMode.AGENT, WebReconstructionMode.AGENT, WebReconstructionMode.EVIDENCE_ONLY), modes)
     }

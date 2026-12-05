@@ -457,8 +457,11 @@ runtime there, so the selected revision's evidence is never modified.
 Every adapter runs its body on an owned child thread and enforces the attempt's
 recorded limits: wall-clock time, idle time (no new output or agent progress),
 the byte total of the attempt's own report directory and, where metered, agent
-tool calls (identities are distinct within each agent invocation and summed across
-invocations; a returned receipt reporting more calls raises the count). Limits are
+tool calls. The meter sums distinct tool IDs across invocations. A returned
+receipt reporting more calls raises the count for its invocation. Each invocation
+tracks up to 100,000 distinct IDs. If another ID arrives, the attempt reports
+tool usage as unknown. Subsequent events for untracked IDs count toward the
+enforced limit, and updates for tracked IDs still count only once. Limits are
 checked again when a body finishes between samples. A breach or cancellation
 interrupts the child, and the adapter does not return while that child thread is
 alive. Exploration's angr and strings helpers still have an ownership gap: a
@@ -1391,10 +1394,22 @@ could not produce any outcome, and `PROCESS_INTERRUPTED` a service stop or resta
 report `FAILED`, `REFUSED`, `LIMIT_EXHAUSTED` or `TIMED_OUT`; only the service records
 cancellation, infrastructure failure and interruption.
 
-Reported attempt usage comes from the terminal receipt. The view gives its units, its source and
-the receipt time (`endedAt`); the provider's own measurement time is not reported and stays
-"Not reported", as does every missing counter. Limits name the configuration persisted at
-`createdAt`. Live context-usage observations are coalesced for display only (one pending snapshot
+The terminal receipt supplies attempt usage and its recording time (`endedAt`).
+When the local execution meter takes its final sample, `usage.localMeasurement` identifies
+the source (`workflow-execution-meter`), the UTC sample time (`sampledAt`), and the
+`fields` measured at that time. The meter samples `wallClockMs` for every execution and includes `toolCalls`
+when agent tool events or an explicit receipt count are available. The observed count sums the calls available
+for each invocation, reconciling streamed events with its receipt count. Invocations without either source contribute no observation. An explicit zero
+is retained. On legacy evidence-only reconstruction attempts, an undesignated zero tool count
+projects as unknown. Other undesignated counts retain their recorded values and legacy labels.
+The store preserves the original receipt.
+
+Each token counter sums just the receipts reporting that field. A total through the unsigned
+64-bit maximum is exact. A larger sum is unavailable. Provider measurement time is unknown.
+Missing counters display as "Not reported". New samples use four-digit UTC years. Older receipts
+can omit the sample or contain an expanded year. The latter retains its counters and stored
+sample, while the public usage omits the unrepresentable measurement. Limits name the
+configuration persisted at `createdAt`. Live context-usage observations are coalesced for display only (one pending snapshot
 per 100 ms window) and never change the acknowledged cursor or persisted evidence.
 
 ### Attempt build log ranges
