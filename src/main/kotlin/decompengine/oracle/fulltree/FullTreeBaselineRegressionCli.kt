@@ -60,11 +60,18 @@ object FullTreeBaselineRegressionCli {
             compare(document, manifest.parent, scratch)
         } catch (failure: Exception) {
             BaselineGateReport(listOf(BaselineGateResult("manifest", BaselineGateStatus.FAILED,
-                failure.message ?: failure.javaClass.simpleName)))
+                failureDetail(failure))))
         }
         print(OracleJson.canonicalBytes(report.toJson()).toString(Charsets.UTF_8))
         if (!report.passed) exitProcess(1)
     }
+
+    private fun failureDetail(failure: Exception): String =
+        generateSequence<Throwable>(failure) { it.cause }
+            .take(4)
+            .map { (it.message ?: it.javaClass.simpleName).take(512) }
+            .distinct()
+            .joinToString(": ")
 
     internal fun compare(document: JsonObject, base: Path, scratch: Path): BaselineGateReport {
         require(document.keys == setOf("schemaVersion", "function", "data", "call"))
@@ -104,7 +111,7 @@ object FullTreeBaselineRegressionCli {
                 }
                 BaselineGateResult(subsystem, BaselineGateStatus.PASSED, "no unexplained regression")
             } catch (failure: Exception) {
-                BaselineGateResult(subsystem, BaselineGateStatus.FAILED, failure.message ?: failure.javaClass.simpleName)
+                BaselineGateResult(subsystem, BaselineGateStatus.FAILED, failureDetail(failure))
             }
         })
     }
