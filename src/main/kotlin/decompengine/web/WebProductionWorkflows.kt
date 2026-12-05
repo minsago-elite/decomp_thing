@@ -181,9 +181,9 @@ internal class ReconstructWorkflowAdapter(
 ) : DurableWebWorkflowAdapter {
     private val agent = mode == WebReconstructionMode.AGENT
     override val workflow = WorkflowKind.RECONSTRUCT
-    // No production checkpoint policy yet (no agent-session journal reconciliation), so POST R/recover
-    // reports resume as RESUME_UNSUPPORTED; an explicit retry always starts a fresh linked attempt.
-    override val checkpoints: DurableWebWorkflowCheckpointPolicy? = null
+    // Agent attempts reconcile their journals read-only (#2018). No continuation is registered, so POST R/recover
+    // still reports resume as RESUME_UNSUPPORTED (live resume is #2020); an explicit retry starts a fresh attempt.
+    override val checkpoints: DurableWebWorkflowCheckpointPolicy? = if (agent) AgentSessionCheckpointPolicy() else null
     override val limits = if (agent) WebWorkflowDefaults.RECONSTRUCT_AGENT else WebWorkflowDefaults.RECONSTRUCT_EVIDENCE
     override val limitsAdjustable = true
     override val requirements = if (agent) setOf(WebWorkflowRequirement.GHIDRA, WebWorkflowRequirement.AGENT_HARNESS) +
