@@ -1,5 +1,6 @@
 package decompengine.acp
 
+import org.junit.jupiter.api.extension.ExtendWith
 import com.agentclientprotocol.model.EnvVariable
 import com.agentclientprotocol.model.SessionUpdate
 import com.agentclientprotocol.model.ToolCallContent
@@ -34,6 +35,7 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 
+@ExtendWith(AcpHostMountChurnRestartReport::class)
 class AcpTerminalBrokerTest {
     @Test
     fun `capability is the immutable intersection of workflow policy and verified boundary`() {
@@ -324,12 +326,12 @@ class AcpTerminalBrokerTest {
                     maximumProducedBytes = 1024,
                 )) to AcpTerminalAuditReason.OUTPUT_LIMIT,
             )
-            cases.forEach { (fixture, expectedTerminationReason) ->
+            cases.forEachIndexed { caseIndex, (fixture, expectedTerminationReason) ->
                 val audit = AcpTerminalAuditRecorder()
-                val completion = try {
-                    broker(fixture, audit).use { broker ->
-                        broker.bindSession(SESSION)
-                        val terminalId = broker.create(
+                val completion = broker(fixture, audit).use { broker ->
+                    broker.bindSession(SESSION)
+                    val terminalId = try {
+                        broker.create(
                             SESSION,
                             fixture.command,
                             fixture.args,
@@ -337,21 +339,20 @@ class AcpTerminalBrokerTest {
                             emptyList(),
                             null,
                         ).terminalId
-                        broker.observeToolCall(SESSION, terminalUpdate("tool-1", terminalId))
-                        val exited = broker.waitForExit(SESSION, terminalId)
-                        broker.release(SESSION, terminalId)
-                        exited
+                    } catch (failure: Throwable) {
+                        // Fixed case ordinal plus the existing bounded, redacted audit projection.
+                        // Diagnostic failure must not replace the original refusal or skip cleanup.
+                        try {
+                            failure.addSuppressed(AssertionError(
+                                "terminal-create case-index=$caseIndex ${audit.launchFailureContext()}",
+                            ))
+                        } catch (_: Throwable) { }
+                        throw failure
                     }
-                } catch (failure: Throwable) {
-                    // Keep the precise fixture and the broker's bounded, sanitized launch
-                    // diagnostic attached to the original refusal. CI previously retained
-                    // only the generic AcpExpectedError and could not identify the refused case.
-                    runCatching {
-                        failure.addSuppressed(TerminalFixtureAuditFailure(
-                            "fixture=${fixture.args.single()};${audit.launchFailureContext()}",
-                        ))
-                    }
-                    throw failure
+                    broker.observeToolCall(SESSION, terminalUpdate("tool-1", terminalId))
+                    val exited = broker.waitForExit(SESSION, terminalId)
+                    broker.release(SESSION, terminalId)
+                    exited
                 }
                 // Remove before close so this fixture owner never repeats an already-attempted close.
                 unclosedBoundaries.remove(fixture.boundary)

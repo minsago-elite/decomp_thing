@@ -1,9 +1,12 @@
 package decompengine.jobs
 
+import decompengine.testing.ChildJvm
 import decompengine.testing.RecoveryMatrixEvidence
 import decompengine.testing.recoveryMatrixTempDirectory as createTempDirectory
 import org.junit.jupiter.api.extension.ExtendWith
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
@@ -25,8 +28,10 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertSame
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -76,6 +81,165 @@ class WorkflowAttemptStoreTest {
                     Files.readAllBytes(root.resolve(relative))
                 }) { it })
             }
+        }
+    }
+
+    @Test fun `optimistic listing survives real recent and protected retention no-ops`() = withRoot { root ->
+        val job = upload(root)
+        WorkflowAttemptStore.open(root, CLOCK).use { owner ->
+            val queued = owner.create(job, owner.available(job).snapshot.version,
+                NewWorkflowAttempt(WorkflowKind.EXPLORE, LIMITS)).attempt
+            val running = owner.transition(job, queued.runId, queued.version, WorkflowTransition.Start).attempt
+            val finished = owner.transition(job, running.runId, running.version,
+                WorkflowTransition.Finish(WorkflowRunState.COMPLETED, WorkflowTerminalReason.NO_CHANGES)).attempt
+            for ((protect, pin, label) in listOf(
+                Triple(false, false, "recent unpinned"),
+                Triple(true, false, "protected"),
+                Triple(false, true, "pinned"),
+            )) {
+                if (pin) owner.setProgressRetentionPinned(job, finished.runId, finished.version, true)
+                val snapshotBefore = owner.available(job).snapshot
+                assertEquals(pin, snapshotBefore.attempts.single { it.runId == finished.runId }.progressRetentionPinned, label)
+                val metadataBefore = listOf(jobJson(root, job).readBytes(), stateJson(root, job).readBytes())
+                var reads = 0
+                var captured: WorkflowJobInspection.Available? = null
+                var refusal: WorkflowStoreException? = null
+                try {
+                    owner.inspectForListing(job, { relative, maximum ->
+                        Files.readAllBytes(root.resolve(relative)).also { bytes ->
+                            reads++
+                            assertTrue(bytes.size <= maximum)
+                        }
+                    }) { listing ->
+                        assertEquals(ProgressRetentionResult.RETAINED,
+                            owner.expireProgressJournal(job, finished.runId, protect))
+                        listing.also { captured = it }
+                    }
+                } catch (failure: WorkflowStoreException) { refusal = failure }
+                assertEquals(snapshotBefore, captured?.snapshot, label)
+                assertEquals(2, reads, "$label listing must not retry either metadata read")
+                assertEquals(metadataBefore[0].toList(), jobJson(root, job).readBytes().toList(), label)
+                assertEquals(metadataBefore[1].toList(), stateJson(root, job).readBytes().toList(), label)
+                assertEquals(null, refusal, "$label no-op retention must preserve the listing epoch")
+            }
+        }
+    }
+
+    @Test fun `retention guard failures preserve their errors and invalidate listing captures`() = withRoot { root ->
+        val job = upload(root)
+        WorkflowAttemptStore.open(root, CLOCK).use { owner ->
+            val queued = owner.create(job, owner.available(job).snapshot.version,
+                NewWorkflowAttempt(WorkflowKind.EXPLORE, LIMITS)).attempt
+            val running = owner.transition(job, queued.runId, queued.version, WorkflowTransition.Start).attempt
+            val finished = owner.transition(job, running.runId, running.version,
+                WorkflowTransition.Finish(WorkflowRunState.COMPLETED, WorkflowTerminalReason.NO_CHANGES)).attempt
+            for ((runId, retention, code) in listOf(
+                Triple(finished.runId, java.time.Duration.ZERO, "PROGRESS_RETENTION_FAILED"),
+                Triple(finished.runId, java.time.Duration.ofSeconds(-1), "PROGRESS_RETENTION_FAILED"),
+                Triple("run_missing", AgentProgressJournalRetention.DEFAULT_TERMINAL_RETENTION, "RUN_NOT_FOUND"),
+            )) {
+                val before = owner.available(job).snapshot
+                val metadata = listOf(jobJson(root, job).readBytes(), stateJson(root, job).readBytes())
+                var reads = 0
+                assertCode("JOB_RECORD_UNAVAILABLE") {
+                    owner.inspectForListing(job, { relative, maximum ->
+                        Files.readAllBytes(root.resolve(relative)).also { reads++; assertTrue(it.size <= maximum) }
+                    }) { captured ->
+                        val failure = assertFailsWith<WorkflowStoreException> {
+                            owner.expireProgressJournal(job, runId, false, retention)
+                        }
+                        assertEquals(code, failure.code)
+                        assertEquals(code == "PROGRESS_RETENTION_FAILED", failure.outcomeUnknown)
+                        if (code == "PROGRESS_RETENTION_FAILED") assertTrue(failure.cause is IllegalArgumentException)
+                        captured
+                    }
+                }
+                assertEquals(2, reads, "guard refusal must not retry metadata")
+                assertEquals(before, owner.available(job).snapshot)
+                assertContentEquals(metadata[0], jobJson(root, job).readBytes())
+                assertContentEquals(metadata[1], stateJson(root, job).readBytes())
+            }
+        }
+    }
+
+    @Test fun `pre-filesystem clock errors and cancellation invalidate listing captures`() {
+        for (injected in listOf(AssertionError("synthetic clock error"),
+            java.util.concurrent.CancellationException("synthetic clock cancellation"))) withRoot { root ->
+            val job = upload(root)
+            val original = WorkflowAttemptStore.open(root, CLOCK)
+            val queued = original.create(job, original.available(job).snapshot.version,
+                NewWorkflowAttempt(WorkflowKind.EXPLORE, LIMITS)).attempt
+            val running = original.transition(job, queued.runId, queued.version, WorkflowTransition.Start).attempt
+            val finished = original.transition(job, running.runId, running.version,
+                WorkflowTransition.Finish(WorkflowRunState.COMPLETED, WorkflowTerminalReason.NO_CHANGES)).attempt
+            original.close()
+            val clock = object : Clock() {
+                override fun instant(): Instant = throw injected
+                override fun getZone() = ZoneOffset.UTC
+                override fun withZone(zone: java.time.ZoneId): Clock = this
+            }
+            WorkflowAttemptStore.open(root, clock).use { owner ->
+                val failure = assertFailsWith<WorkflowStoreException> {
+                    owner.inspectForListing(job, { relative, maximum ->
+                        Files.readAllBytes(root.resolve(relative)).also { assertTrue(it.size <= maximum) }
+                    }) { captured ->
+                        val retentionFailure = assertFailsWith<Throwable> {
+                            owner.expireProgressJournal(job, finished.runId, false)
+                        }
+                        if (injected is java.util.concurrent.CancellationException) {
+                            val wrapped = assertIs<WorkflowStoreException>(retentionFailure)
+                            assertEquals("PROGRESS_RETENTION_FAILED", wrapped.code)
+                            assertSame(injected, wrapped.cause)
+                        } else assertSame(injected, retentionFailure)
+                        captured
+                    }
+                }
+                assertEquals("JOB_RECORD_UNAVAILABLE", failure.code)
+                val nextCapture = owner.inspectForListing(job, { relative, maximum ->
+                    Files.readAllBytes(root.resolve(relative)).also { assertTrue(it.size <= maximum) }
+                }) { it }
+                assertIs<WorkflowJobInspection.Available>(nextCapture)
+            }
+        }
+    }
+
+    @Test fun `successful early retention does not restore epoch after nested same-stripe mutation`() = withRoot { root ->
+        val job = upload(root)
+        val start = Instant.parse("2026-09-05T00:00:00Z")
+        var now = start
+        var onInstant: (() -> Unit)? = null
+        val clock = object : Clock() {
+            override fun instant(): Instant {
+                onInstant?.let { callback -> onInstant = null; callback() }
+                return now
+            }
+            override fun getZone() = ZoneOffset.UTC
+            override fun withZone(zone: java.time.ZoneId): Clock = this
+        }
+        WorkflowAttemptStore.open(root, clock).use { owner ->
+            val queued = owner.create(job, owner.available(job).snapshot.version,
+                NewWorkflowAttempt(WorkflowKind.EXPLORE, LIMITS)).attempt
+            val running = owner.transition(job, queued.runId, queued.version, WorkflowTransition.Start).attempt
+            val finished = owner.transition(job, running.runId, running.version,
+                WorkflowTransition.Finish(WorkflowRunState.COMPLETED, WorkflowTerminalReason.NO_CHANGES)).attempt
+            onInstant = {
+                owner.setProgressRetentionPinned(job, finished.runId, finished.version, true)
+            }
+            val refused = assertFailsWith<WorkflowStoreException> {
+                owner.inspectForListing(job, { relative, maximum ->
+                    Files.readAllBytes(root.resolve(relative)).also { assertTrue(it.size <= maximum) }
+                }) { captured ->
+                    assertEquals(ProgressRetentionResult.RETAINED, owner.expireProgressJournal(
+                        job, finished.runId, false, java.time.Duration.ofDays(365)))
+                    captured
+                }
+            }
+            assertEquals("JOB_RECORD_UNAVAILABLE", refused.code)
+            assertTrue(owner.withAttemptSnapshot(job, finished.runId) { it.progressRetentionPinned })
+            val fresh = owner.inspectForListing(job, { relative, maximum ->
+                Files.readAllBytes(root.resolve(relative)).also { assertTrue(it.size <= maximum) }
+            }) { it }
+            assertIs<WorkflowJobInspection.Available>(fresh)
         }
     }
 
@@ -516,7 +680,7 @@ class WorkflowAttemptStoreTest {
         val owner = WorkflowAttemptStore.open(root, CLOCK)
         assertCode("OWNERSHIP_CONFLICT") { WorkflowAttemptStore.open(root, CLOCK) }
         val process = ProcessBuilder(
-            Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-cp", System.getProperty("java.class.path"),
+            *ChildJvm.command().toTypedArray(), "-cp", System.getProperty("java.class.path"),
             WorkflowAttemptStoreLockProbe::class.java.name, root.toString(),
         ).redirectErrorStream(true).start()
         try {
@@ -767,6 +931,62 @@ class WorkflowAttemptStoreTest {
         WorkflowAttemptStore.open(root, CLOCK).use { store ->
             val recovered = store.recoverAfterRestart(job) as WorkflowJobInspection.Available
             assertTrue(recovered.snapshot.attempts.single().progressRetentionPinned)
+        }
+    }
+
+    @Test fun `repair publication keeps older completed repairs without a nonce or binding unpublished`() = withRoot { root ->
+        val job = upload(root)
+        val metadata = stateJson(root, job)
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val created = store.create(job, store.available(job).snapshot.version, NewWorkflowAttempt(WorkflowKind.REPAIR, LIMITS)).attempt
+            val running = store.transition(job, created.runId, created.version, WorkflowTransition.Start).attempt
+            store.transition(job, running.runId, running.version, WorkflowTransition.Finish(WorkflowRunState.COMPLETED,
+                WorkflowTerminalReason.COMPLETED, WorkflowCandidate("source_$SHA", SHA)))
+        }
+        val document = Json.parseToJsonElement(metadata.readText()).jsonObject
+        val oldAttempt = JsonObject(document.getValue("attempts").jsonArray.single().jsonObject - "repairPublicationNonce")
+        val legacy = JsonObject(document + ("attempts" to JsonArray(listOf(oldAttempt)))).toString()
+        metadata.writeText(legacy)
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val recovered = (store.recoverAfterRestart(job) as WorkflowJobInspection.Available).snapshot.attempts.single()
+            assertEquals(WorkflowRecoveryDisposition.COMPLETED_UNPUBLISHED, recovered.recoveryDisposition)
+            assertNull(recovered.repairPublicationNonce)
+            assertNull(recovered.repairBinding)
+        }
+        assertEquals(legacy, metadata.readText())
+    }
+
+    @Test fun `repair publication commits its binding with completion at every crash boundary`() {
+        for (boundary in WorkflowStoreFaultPoint.entries) withRoot { root ->
+            val job = upload(root)
+            var armed = false
+            lateinit var binding: WorkflowRepairBinding
+            WorkflowAttemptStore.open(root, CLOCK, WorkflowStoreFaultInjector {
+                if (armed && it == boundary) throw SimulatedCrash()
+            }).use { store ->
+                val queued = store.create(job, store.available(job).snapshot.version, NewWorkflowAttempt(WorkflowKind.REPAIR, LIMITS)).attempt
+                val run = store.transition(job, queued.runId, queued.version, WorkflowTransition.Start).attempt
+                val owner = decompengine.repair.RepairPublicationOwner(job, run.runId, assertNotNull(run.repairPublicationNonce))
+                val invocation = decompengine.repair.RepairValidationInvocation("validation_" + "a".repeat(32),
+                    "run_00000001", "root_" + "b".repeat(24), SHA, SHA, SHA, SHA)
+                binding = assertNotNull(WorkflowRepairBinding.from(run,
+                    decompengine.repair.RepairPublicationCommitment(owner, SHA, invocation, SHA)))
+                val finish = WorkflowTransition.Finish(WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                    WorkflowCandidate("source_$SHA", SHA), repairBinding = binding)
+                assertFailsWith<IllegalArgumentException> {
+                    store.transition(job, run.runId, run.version, finish.copy(candidate = WorkflowCandidate("different", SHA)))
+                }
+                armed = true
+                assertFailsWith<SimulatedCrash> { store.transition(job, run.runId, run.version, finish) }
+            }
+            WorkflowAttemptStore.open(root, CLOCK).use { reopened ->
+                val inspection = reopened.recoverAfterRestart(job) as WorkflowJobInspection.Available
+                val attempt = inspection.snapshot.attempts.single()
+                val committed = boundary in setOf(WorkflowStoreFaultPoint.AFTER_RENAME, WorkflowStoreFaultPoint.AFTER_DIRECTORY_FSYNC)
+                assertEquals(if (committed) WorkflowRunState.COMPLETED else WorkflowRunState.INTERRUPTED, attempt.state)
+                assertEquals(binding.takeIf { committed }, attempt.repairBinding)
+                assertNull(attempt.acceptedRevision)
+            }
         }
     }
 

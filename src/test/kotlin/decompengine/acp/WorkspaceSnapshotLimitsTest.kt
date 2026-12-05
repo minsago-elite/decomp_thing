@@ -1,5 +1,6 @@
 package decompengine.acp
 
+import decompengine.testing.ShortSocketDirectory
 import decompengine.agent.*
 import java.nio.file.Files
 import java.nio.file.Path
@@ -7,8 +8,11 @@ import java.time.Duration
 import kotlin.collections.associateBy
 import kotlin.collections.single
 import kotlin.io.path.createTempDirectory
+import kotlin.io.path.ExperimentalPathApi
+import kotlin.io.path.deleteRecursively
 import kotlin.io.path.writeText
 import kotlin.io.path.writeBytes
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -487,15 +491,21 @@ class WorkspaceSnapshotLimitsTest {
 
     @Test
     fun `special socket entries are rejected without opening their content`() {
-        val root = workspace()
+        val root = ShortSocketDirectory.create().also { Files.createDirectory(it.resolve("src")) }
         val socket = root.resolve("src/socket")
-        java.nio.channels.ServerSocketChannel.open(java.net.StandardProtocolFamily.UNIX).use { server ->
-            server.bind(java.net.UnixDomainSocketAddress.of(socket))
-            assertEquals("special-file", assertFailsWith<WorkspaceSnapshotInvalidEntry> {
-                capture(request(root), WorkspaceSnapshotLimits())
-            }.reason)
+        try {
+            java.nio.channels.ServerSocketChannel.open(java.net.StandardProtocolFamily.UNIX).use { server ->
+                server.bind(java.net.UnixDomainSocketAddress.of(socket))
+                assertEquals("special-file", assertFailsWith<WorkspaceSnapshotInvalidEntry> {
+                    capture(request(root), WorkspaceSnapshotLimits())
+                }.reason)
+            }
+            assertTrue(Files.exists(socket))
+        } finally {
+            Files.deleteIfExists(socket)
+            Files.deleteIfExists(root.resolve("src"))
+            Files.deleteIfExists(root)
         }
-        assertTrue(Files.exists(socket))
     }
 
     @Test
@@ -696,7 +706,20 @@ class WorkspaceSnapshotLimitsTest {
         }.dimension)
     }
 
-    private fun workspace(): Path = createTempDirectory("ws-").also {
+    private val workspaces = mutableListOf<Path>()
+
+    @OptIn(ExperimentalPathApi::class)
+    @AfterTest
+    fun deleteWorkspaces() {
+        workspaces.forEach { it.deleteRecursively() }
+        workspaces.clear()
+    }
+
+    /** Repository-local fixture root: tests must not create files outside the repository. */
+    private fun workspace(): Path = createTempDirectory(
+        Files.createDirectories(Path.of("build", "test-tmp", "workspace-snapshot-limits").toAbsolutePath()), "ws-",
+    ).also {
+        workspaces.add(it)
         Files.createDirectory(it.resolve("src"))
     }
 

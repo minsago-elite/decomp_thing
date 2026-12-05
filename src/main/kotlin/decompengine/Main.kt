@@ -10,6 +10,7 @@ import decompengine.doctor.DoctorReport
 import decompengine.doctor.DoctorToolKind
 import decompengine.doctor.parseDoctorInvocation
 import decompengine.doctor.requireDoctorActive
+import decompengine.mvp.MvpVulnerabilityCase
 import decompengine.mvp.MvpPatchOptions
 import decompengine.mvp.MvpPatchWorkflow
 import decompengine.mvp.MvpArtifactRedactor
@@ -178,7 +179,8 @@ private fun runGccEngineCommand(args: List<String>, fullRecoveryExport: Boolean,
             fullRecoveryExport -> "gcc-engine-full-export"
             else -> "gcc-engine-plan"
         }
-        val resumeOption = if (fullRecoveryExport || nativeCallObservations) "" else " [--resume-after-checkpoint <multiple-of-512>]"
+        val resumeOption = if (fullRecoveryExport || nativeCallObservations) "" else
+            " [--resume-after-checkpoint <multiple-of-512> [--recover-operation <operation-id>]]"
         val engines = decompengine.oracle.gcc.GccBundledCliOptions.engineUsage(fullRecoveryExport = fullRecoveryExport,
             runtimeDiagnostics = runtimeDiagnostics, nativeCallObservations = nativeCallObservations)
         System.err.println("usage: llm_bin_patch $command $engines <stripped-binary> " +
@@ -586,7 +588,7 @@ internal enum class WorkflowCliCommand(val usage: String, val failurePrefix: Str
         "reconstruction failed",
     ),
     PATCH(
-        "usage: llm_bin_patch patch <input-elf> --output <directory> [--yes] [--profile generated-c-make-v1|generated-c-ninja-v1] [--harness acp|legacy-openai]",
+        "usage: llm_bin_patch patch <input-elf> --output <directory> [--yes] [--case 01..10] [--profile generated-c-make-v1|generated-c-ninja-v1] [--harness acp|legacy-openai]",
         "patch failed",
     ),
     REPAIR(
@@ -726,6 +728,8 @@ private fun runPatch(args: List<String>) {
     var input: Path? = null
     var output: Path? = null
     var assumeYes = false
+    var vulnerabilityCase = MvpVulnerabilityCase.OUT_OF_BOUNDS_WRITE
+    var caseSelected = false
     var harnessOverride: String? = null
     var profile = ReconstructionProfiles.default
     var profileSelected = false
@@ -737,6 +741,13 @@ private fun runPatch(args: List<String>) {
                 output = Path.of(args[index + 1]); index += 2
             }
             "--yes" -> { assumeYes = true; index++ }
+            "--case" -> {
+                if (caseSelected || index + 1 >= args.size) patchUsageError("--case requires one built-in case identifier")
+                vulnerabilityCase = try { MvpVulnerabilityCase.named(args[index + 1]) }
+                    catch (failure: IllegalArgumentException) { patchUsageError(failure.message ?: "unsupported vulnerability case") }
+                caseSelected = true
+                index += 2
+            }
             "--harness" -> {
                 if (index + 1 >= args.size) patchUsageError("--harness requires acp or legacy-openai")
                 harnessOverride = args[index + 1]; index += 2
@@ -770,7 +781,7 @@ private fun runPatch(args: List<String>) {
             harness = strategy.harness,
             environment = environment,
             harnessProvenance = strategy.harnessProvenance,
-        ).run(MvpPatchOptions(input, output, assumeYes), profile)
+        ).run(MvpPatchOptions(input, output, assumeYes, vulnerabilityCase), profile)
     }
     if (exitCode != 0) kotlin.system.exitProcess(exitCode)
 }
@@ -1025,7 +1036,7 @@ private fun printHelp() {
         Usage:
           llm_bin_patch doctor --tools-only [--output <directory>] [--profile <id>] [--auth-methods]
           llm_bin_patch doctor [--output <directory>] [--profile <id>] [--harness acp|legacy-openai] [--workflow all|patch|reconstruct|repair|web] [--auth-methods]
-          llm_bin_patch patch <input-elf> --output <directory> [--yes] [--profile generated-c-make-v1|generated-c-ninja-v1] [--harness acp|legacy-openai]
+          llm_bin_patch patch <input-elf> --output <directory> [--yes] [--case 01..10] [--profile generated-c-make-v1|generated-c-ninja-v1] [--harness acp|legacy-openai]
           llm_bin_patch runner [--control-dir <directory>] [--root <directory>]...
           llm_bin_patch repair <original-binary> <project-dir> [--reports <directory>] [--max-iterations <count>] [--explore] [--harness acp|legacy-openai]
           llm_bin_patch repair-history <project-dir> [--page N] [--case-page N] [--graph SHA256]
@@ -1051,6 +1062,8 @@ private fun printHelp() {
           gcc-engine-full-export runs a fresh contained full-recovery export and emits an authenticated structural profile binding; it does not score or certify structural truth.
           gcc-engine-native-calls retains native call observations alongside an unchanged full model; results remain unscored and release-ineligible.
           --resume-after-checkpoint <multiple-of-512> interrupts and resumes within this process; it is not cold recovery.
+          --recover-operation <operation-id> repeats that exact interrupted argv in a later process: it resumes the stopped
+          checkpoint only after the earlier owner's journal and scratch locks are free and every retained record matches.
           Scratch defaults: 8 GiB available / 64 GiB maximum filesystem, 32768 available / 1000000 maximum inodes.
           Override with --scratch-min-bytes, --scratch-max-bytes, --scratch-min-inodes, --scratch-max-inodes.
           llvm-native-runtime-measurement retains raw read-only evidence with all authority flags false.

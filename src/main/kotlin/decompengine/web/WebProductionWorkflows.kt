@@ -12,6 +12,7 @@ import decompengine.jobs.BestEffortProgressJournal
 import decompengine.jobs.WorkflowAcceptanceReference
 import decompengine.jobs.WorkflowCandidate
 import decompengine.jobs.WorkflowExecutionLimits
+import decompengine.jobs.WorkflowRepairBinding
 import decompengine.jobs.WorkflowKind
 import decompengine.jobs.WorkflowTerminalReason
 import decompengine.jobs.WorkflowUsage
@@ -21,6 +22,8 @@ import decompengine.project.ArchivalReconstructionService
 import decompengine.project.GhidraHeadlessProgramModelAnalyzer
 import decompengine.project.ReconstructionOutputWorkspace
 import decompengine.repair.ModuleRevisionStatus
+import decompengine.repair.RepairPublicationCommitment
+import decompengine.repair.RepairPublicationOwner
 import decompengine.repair.RepairPublicationMode
 import decompengine.repair.RepairValidationAssurance
 import decompengine.repair.RepairHistoryReadStatus
@@ -60,7 +63,7 @@ internal interface WebWorkflowEngines {
         publicationAdmission: () -> Unit,
         onCommittedPublication: () -> Unit,
     )
-    fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: String): RepairRunOutcome
+    fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: String, owner: RepairPublicationOwner?): RepairRunOutcome
 
     companion object {
         fun production(environment: Map<String, String>, sensitiveValues: Collection<String>): WebWorkflowEngines = object : WebWorkflowEngines {
@@ -89,11 +92,15 @@ internal interface WebWorkflowEngines {
                 )
             }
 
-            override fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: String): RepairRunOutcome {
+            override fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: String,
+                owner: RepairPublicationOwner?): RepairRunOutcome {
                 val configuration = RepairRuntimeConfiguration("generated-c-make-v1", reportsDirectory.resolve("repair_history.json"),
                     harnessOverride = harness)
                 return SecureRepairRuntime.open(configuration).use { runtime ->
-                    runtime.runRepair(project, binary, listOf(ProcessInput("default")), reportsDirectory, REPAIR_ITERATIONS)
+                    val inputs = listOf(ProcessInput("default"))
+                    val result = if (owner == null) runtime.runRepair(project, binary, inputs, reportsDirectory, REPAIR_ITERATIONS)
+                        else runtime.runOwnedRepair(project, binary, inputs, reportsDirectory, REPAIR_ITERATIONS, owner)
+                    result
                 }
             }
         }
@@ -196,9 +203,9 @@ internal class ReconstructWorkflowAdapter(
 ) : DurableWebWorkflowAdapter {
     private val agent = mode == WebReconstructionMode.AGENT
     override val workflow = WorkflowKind.RECONSTRUCT
-    // No production checkpoint policy yet (no agent-session journal reconciliation), so POST R/recover
-    // reports resume as RESUME_UNSUPPORTED; an explicit retry always starts a fresh linked attempt.
-    override val checkpoints: DurableWebWorkflowCheckpointPolicy? = null
+    // Agent attempts reconcile their journals read-only (#2018). No continuation is registered, so POST R/recover
+    // still reports resume as RESUME_UNSUPPORTED (live resume is #2020); an explicit retry starts a fresh attempt.
+    override val checkpoints: DurableWebWorkflowCheckpointPolicy? = if (agent) AgentSessionCheckpointPolicy() else null
     override val limits = if (agent) WebWorkflowDefaults.RECONSTRUCT_AGENT else WebWorkflowDefaults.RECONSTRUCT_EVIDENCE
     override val limitsAdjustable = true
     override val requirements = if (agent) setOf(WebWorkflowRequirement.GHIDRA, WebWorkflowRequirement.AGENT_HARNESS) +
@@ -306,6 +313,7 @@ internal class RepairWorkflowAdapter(
         var preparedCandidate: WorkflowCandidate? = null
         var preparedState: Pair<decompengine.jobs.WorkflowRunState, WorkflowTerminalReason>? = null
         var preparedUsage: WorkflowUsage? = null
+        var preparedBinding: WorkflowRepairBinding? = null
         val (result, usage) = executor.run(context.attempt.limits, meter) {
             ReconstructionOutputWorkspace.open(context.reportsDirectory, context.job.binaryPath).use { workspace ->
                 var repairOutcome: RepairRunOutcome? = null
@@ -315,7 +323,8 @@ internal class RepairWorkflowAdapter(
                     ReconstructionOutputWorkspace.withReadLeaseIfManaged(input.parent, failFast = false) {
                         copyWebSourceTree(input, project)
                     }
-                    val outcome = engines.repair(project, context.job.binaryPath, context.reportsDirectory, harness)
+                    val owner = context.attempt.repairPublicationNonce?.let { RepairPublicationOwner(context.job.id, context.attempt.runId, it) }
+                    val outcome = engines.repair(project, context.job.binaryPath, context.reportsDirectory, harness, owner)
                     repairOutcome = outcome
                     check(outcome.recoveryComplete && outcome.runState.terminal &&
                         outcome.runState.rollbackFailureAttemptId == null && outcome.runState.rollbackResolution == null) {
@@ -330,7 +339,7 @@ internal class RepairWorkflowAdapter(
                 }, {
                     val outcome = checkNotNull(repairOutcome) { "repair did not return before publication" }
                     val candidate = checkNotNull(repairCandidate(context.reportsDirectory.resolve("source-tree"),
-                        context.attempt.startedAt?.toEpochMilli(), allowTestOnly = true)) {
+                        context.attempt.startedAt?.toEpochMilli(), allowTestOnly = acceptTestOnlyPublication)) {
                         "committed repair has no verifiable candidate identity"
                     }
                     val (state, reason) = repairWorkflowTerminal(outcome.runState.status)
@@ -340,17 +349,24 @@ internal class RepairWorkflowAdapter(
                     check(candidate == expectedCandidate && expectedState == (state to reason)) {
                         "committed repair differs from its durable pre-decision receipt"
                     }
-                    context.onRepairPublicationCommitted?.invoke(candidate, state, reason, expectedUsage)
+                    preparedBinding?.let { check(matchesCommittedRepairBinding(context.reportsDirectory.resolve("source-tree"), it)) }
+                    context.onRepairPublicationCommitted?.invoke(candidate, state, reason, expectedUsage, preparedBinding)
                     publishedCandidate = candidate
                 }, beforeDecision = { stage ->
                     val outcome = checkNotNull(repairOutcome) { "repair did not return before publication" }
                     val candidate = checkNotNull(repairCandidate(stage.resolve("source-tree"),
-                        context.attempt.startedAt?.toEpochMilli(), allowTestOnly = true)) {
+                        context.attempt.startedAt?.toEpochMilli(), allowTestOnly = acceptTestOnlyPublication)) {
                         "staged repair has no verifiable candidate identity"
                     }
                     val terminal = repairWorkflowTerminal(outcome.runState.status)
                     val usage = meter.usageSoFar()
-                    context.onRepairPublicationPrepared?.invoke(candidate, terminal.first, terminal.second, usage)
+                    val binding = outcome.publication?.let { WorkflowRepairBinding.from(context.attempt, it) }
+                    if (binding != null) {
+                        check(terminal.first == decompengine.jobs.WorkflowRunState.COMPLETED && terminal.second == WorkflowTerminalReason.COMPLETED)
+                        check(binding.sourceSha256 == candidate.sourceSha256 && matchesCommittedRepairBinding(stage.resolve("source-tree"), binding))
+                    }
+                    preparedBinding = binding
+                    context.onRepairPublicationPrepared?.invoke(candidate, terminal.first, terminal.second, usage, binding)
                     preparedCandidate = candidate
                     preparedState = terminal
                     preparedUsage = usage
@@ -377,7 +393,7 @@ internal class RepairWorkflowAdapter(
             is BoundedWorkflowResult.Threw -> DurableWebWorkflowOutcome.Failed(candidate = null, usage = usage)
             is BoundedWorkflowResult.Returned -> when (completedResult.value.runState.status) {
                 RepairRunStatus.FULLY_ACCEPTED, RepairRunStatus.COMPILE_VALID ->
-                    if (publishable) DurableWebWorkflowOutcome.Completed(candidate, usage)
+                    if (publishable) DurableWebWorkflowOutcome.Completed(candidate, usage, binding = preparedBinding)
                     else DurableWebWorkflowOutcome.Failed(candidate = null, usage = usage)
                 RepairRunStatus.NO_CHANGES -> DurableWebWorkflowOutcome.Completed(candidate, usage, WorkflowTerminalReason.NO_CHANGES)
                 RepairRunStatus.ITERATION_EXHAUSTED, RepairRunStatus.RESOURCE_EXHAUSTED ->
@@ -430,6 +446,14 @@ private fun repairCandidate(project: Path, attemptStartedMillis: Long?, allowTes
     val sha = snapshot?.let { acceptedHead(it, attemptStartedMillis, allowTestOnly)?.second ?: nodeSource(it, it.publishedHead) }
         ?: return reconstructionCandidate(project)
     return WorkflowCandidate(webSourceRevisionId(sha), sha)
+}
+
+internal fun matchesCommittedRepairBinding(project: Path, binding: WorkflowRepairBinding): Boolean {
+    val snapshot = recordedHistory(project) ?: return false
+    return snapshot.graphSha256 == binding.graphSha256 &&
+        snapshot.fullyAcceptedHead?.value == binding.graphNodeId &&
+        nodeSource(snapshot, snapshot.fullyAcceptedHead) == binding.sourceSha256 &&
+        snapshot.runs.any { it.identity.value == binding.graphRunId && it.status == RepairRunStatus.FULLY_ACCEPTED }
 }
 
 internal data class CommittedRepairPublication(

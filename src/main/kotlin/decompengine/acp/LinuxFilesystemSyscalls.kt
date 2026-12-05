@@ -460,6 +460,75 @@ internal object LinuxFilesystemSyscalls {
         "open workspace root",
     )
 
+    /** One-call pathname metadata query for bounded inventory stamps; storage belongs to the probe. */
+    internal fun pathMetadataProbe(): PathMetadataProbe = PathMetadataProbe()
+
+    internal class PathMetadataProbe : AutoCloseable {
+        private val statistics = Memory(STATX_BYTES)
+        private val decoded = ByteArray(STATX_BYTES.toInt())
+        private val view = ByteBuffer.wrap(decoded).order(ByteOrder.nativeOrder())
+        private var closed = false
+
+        /** Returns null only for ENOENT. An unsupported statx implementation selects caller fallback. */
+        fun stat(path: Path): LinuxPathEntryMetadata? {
+            check(!closed) { "path metadata probe is closed" }
+            val encoded = path.toString().toByteArray(Charsets.UTF_8)
+            val operand = encoded.copyOf(encoded.size + 1) // final NUL remains explicit
+            val result = try {
+                var successfulResult = -1
+                while (true) {
+                    statistics.clear()
+                    val observed = if (ownedStatxDirectReady) LinuxOwnedStatxDirect.statx(
+                        AT_FDCWD, operand, AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS, statistics,
+                    ) else libc.statx(AT_FDCWD, operand, AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS, statistics)
+                    if (observed >= 0) {
+                        successfulResult = observed
+                        break
+                    }
+                    // Missing optional listing sidecars are normal. Avoid constructing and
+                    // capturing a stack trace for every absent state/pending file on large stores.
+                    when (val error = Native.getLastError()) {
+                        EINTR -> continue
+                        ENOENT -> return null
+                        ENOSYS, EOPNOTSUPP -> throw UnsupportedOperationException(
+                            "statx path metadata is unavailable",
+                            LinuxSyscallException("inspect collection entry metadata", error),
+                        )
+                        else -> throw LinuxSyscallException("inspect collection entry metadata", error)
+                    }
+                }
+                successfulResult
+            } catch (failure: UnsatisfiedLinkError) {
+                throw UnsupportedOperationException("statx path metadata is unavailable", failure)
+            }
+            if (result != 0) throw IOException("statx returned an invalid success result")
+            statistics.read(0, decoded, 0, decoded.size)
+            val mask = view.getInt(0)
+            val major = view.getInt(0x88).toLong() and 0xffffffffL
+            val minor = view.getInt(0x8c).toLong() and 0xffffffffL
+            val device = ((major and 0xfffL) shl 8) or ((major and 0xfffff000L) shl 32) or
+                (minor and 0xffL) or ((minor and 0xffffff00L) shl 12)
+            return LinuxPathEntryMetadata(
+                device = device,
+                inode = view.getLong(0x20),
+                mode = view.getShort(0x1c).toInt() and 0xffff,
+                linkCount = view.getInt(0x10),
+                size = view.getLong(0x28),
+                modifiedSeconds = view.getLong(0x70),
+                modifiedNanoseconds = view.getInt(0x78),
+                changedSeconds = view.getLong(0x60),
+                changedNanoseconds = view.getInt(0x68),
+                complete = mask and STATX_BASIC_STATS == STATX_BASIC_STATS,
+            )
+        }
+
+        override fun close() {
+            if (closed) return
+            closed = true
+            statistics.close()
+        }
+    }
+
     /** Null means unsupported ABI/kernel only; pathname and permission failures never select fallback. */
     internal fun openConstrainedPathAt(parent: LinuxDescriptor, relative: String): LinuxDescriptor? {
         if (!supportsConstrainedPathAbi(System.getProperty("os.name", ""),
@@ -598,6 +667,15 @@ internal object LinuxFilesystemSyscalls {
         if (failure.errno == ENOENT) null else throw failure
     }
 
+    /** Pins this process's own working directory with O_PATH: only search permission is needed, never read. */
+    fun openCurrentWorkingDirectoryPath(): LinuxDescriptor = openDescriptor(
+        AT_FDCWD,
+        ".",
+        O_PATH or O_DIRECTORY or O_CLOEXEC,
+        0,
+        "pin process working directory",
+    )
+
     /** Follows only the kernel-owned `/proc/<pid>/exe` magic link for process attestation. */
     fun openProcessExecutable(pid: Long): LinuxDescriptor {
         require(pid in 1..Int.MAX_VALUE.toLong()) { "process id is invalid" }
@@ -677,13 +755,26 @@ internal object LinuxFilesystemSyscalls {
     )
 
     /** Creates an unnamed inode, so every failure before [linkTemporaryAt] is residue-free. */
-    fun createTemporaryAt(parentFd: Int): LinuxDescriptor = openDescriptor(
-        parentFd,
-        ".",
-        O_WRONLY or O_TMPFILE or O_CLOEXEC,
-        OWNER_READ_WRITE,
-        "create secure unnamed temporary file",
-    )
+    fun createTemporaryAt(parentFd: Int): LinuxDescriptor = try {
+        openDescriptor(
+            parentFd,
+            ".",
+            O_WRONLY or O_TMPFILE or O_CLOEXEC,
+            OWNER_READ_WRITE,
+            "create secure unnamed temporary file",
+        )
+    } catch (failure: LinuxSyscallException) {
+        throw unnamedTemporaryFailure(failure)
+    }
+
+    /** Without O_TMPFILE support (EOPNOTSUPP, or EISDIR from kernels that predate it) the failure names the requirement. */
+    internal fun unnamedTemporaryFailure(failure: LinuxSyscallException): LinuxSyscallException =
+        if (failure.errno != EOPNOTSUPP && failure.errno != EISDIR) failure
+        else LinuxSyscallException(
+            "create secure unnamed temporary file: the directory's filesystem must support O_TMPFILE " +
+                "(for example ext4, xfs, btrfs or tmpfs; overlayfs needs Linux 6.10 or later)",
+            failure.errno,
+        )
 
     /** Creates one named regular file below an already-pinned private directory. */
     fun createRegularFile(parentFd: Int, name: String, mode: Int): LinuxDescriptor {
@@ -698,9 +789,62 @@ internal object LinuxFilesystemSyscalls {
         return authenticateNamedRegularFile(parentFd, name, opened, "created private regular file")
     }
 
-    fun linkTemporaryAt(temporary: LinuxDescriptor, parentFd: Int, name: String) {
-        call("materialize secure temporary file") {
-            libc.linkat(temporary.fd, "", parentFd, name, AT_EMPTY_PATH)
+    /** Kernel duplicate of one pinned open file description; no path lookup or filesystem I/O. */
+    fun duplicate(descriptor: LinuxDescriptor): LinuxDescriptor = descriptor.whileOpen { fd ->
+        val duplicate = retryOnInterrupted("duplicate pinned descriptor") {
+            libc.fcntl(fd, F_DUPFD_CLOEXEC, 0).toLong()
+        }.toInt()
+        LinuxDescriptor(duplicate, descriptor.identity)
+    }
+
+    fun linkTemporaryAt(temporary: LinuxDescriptor, parentFd: Int, name: String) =
+        linkTemporaryAt(temporary, parentFd, name, attemptEmptyPath = true)
+
+    /**
+     * Names the pinned unnamed inode without replacement. Before Linux 6.10 an unprivileged
+     * AT_EMPTY_PATH link fails with ENOENT (or EPERM) without CAP_DAC_READ_SEARCH, so the link
+     * then follows the descriptor's own /proc/self/fd magic link, which denotes the same open
+     * inode while the descriptor is held. [beforeAttempt] runs before every syscall attempt,
+     * including EINTR retries and the fallback, and throws to stop further attempts.
+     * [attemptEmptyPath] false forces the fallback, and a non-null [emptyPathOverride] errno
+     * replaces one AT_EMPTY_PATH attempt's result; both exist for controls only.
+     */
+    internal fun linkTemporaryAt(
+        temporary: LinuxDescriptor,
+        parentFd: Int,
+        name: String,
+        attemptEmptyPath: Boolean,
+        beforeAttempt: () -> Unit = {},
+        emptyPathOverride: (() -> Int?)? = null,
+    ) {
+        temporary.whileOpen { fd ->
+            var firstFailure: Int? = null
+            if (attemptEmptyPath) {
+                while (true) {
+                    beforeAttempt()
+                    val error = emptyPathOverride?.invoke()
+                        ?: if (libc.linkat(fd, "", parentFd, name, AT_EMPTY_PATH) == 0) 0 else Native.getLastError()
+                    if (error == 0) return@whileOpen
+                    if (error == EINTR) continue
+                    if (error != ENOENT && error != EPERM) throw LinuxSyscallException("materialize secure temporary file", error)
+                    firstFailure = error
+                    break
+                }
+            }
+            while (true) {
+                beforeAttempt()
+                if (libc.linkat(AT_FDCWD, "/proc/self/fd/$fd", parentFd, name, AT_SYMLINK_FOLLOW) == 0) return@whileOpen
+                val error = Native.getLastError()
+                if (error == EINTR) continue
+                throw LinuxSyscallException(
+                    "materialize secure temporary file through its /proc/self/fd magic link " +
+                        "(requires procfs mounted at /proc" +
+                        (firstFailure?.let { "; the AT_EMPTY_PATH link first failed with errno $it" } ?: "") + ")",
+                    error,
+                ).also { failure ->
+                    firstFailure?.let { failure.addSuppressed(LinuxSyscallException("materialize secure temporary file", it)) }
+                }
+            }
         }
     }
 
@@ -1686,6 +1830,7 @@ internal object LinuxFilesystemSyscalls {
         fun syscall(number: NativeLong, directoryFd: NativeLong, path: String, how: Pointer, size: NativeLong): NativeLong
         fun openat(directoryFd: Int, path: String, flags: Int, mode: Int): Int
         fun close(fd: Int): Int
+        fun fcntl(fd: Int, command: Int, argument: Int): Int
         fun read(fd: Int, buffer: Pointer, count: NativeLong): NativeLong
         fun syscall(number: NativeLong, vararg arguments: Any): NativeLong
         fun write(fd: Int, buffer: Pointer, count: NativeLong): NativeLong
@@ -1741,6 +1886,7 @@ internal object LinuxFilesystemSyscalls {
     }
 
     private const val AT_FDCWD = -100
+    private const val AT_SYMLINK_FOLLOW = 0x400
     private const val O_RDONLY = 0
     private const val O_WRONLY = 1
     private const val O_RDWR = 2
@@ -1769,11 +1915,13 @@ internal object LinuxFilesystemSyscalls {
     private const val STATX_DIRECTORY_METADATA_MASK = STATX_FILE_STATE_MASK
     private const val AT_REMOVEDIR = 0x200
     private const val RENAME_NOREPLACE = 1
+    private const val F_DUPFD_CLOEXEC = 1030
     private const val RENAME_EXCHANGE = 2
     private const val EINTR = 4
     private const val EPERM = 1
     private const val ENOSYS = 38
     private const val EOPNOTSUPP = 95
+    private const val EISDIR = 21
     private const val EWOULDBLOCK = 11
     private const val LOCK_EX = 2
     private const val LOCK_NB = 4
@@ -1805,6 +1953,19 @@ internal object LinuxFilesystemSyscalls {
 }
 
 internal data class LinuxFileKey(val device: Long, val inode: Long)
+
+internal data class LinuxPathEntryMetadata(
+    val device: Long,
+    val inode: Long,
+    val mode: Int,
+    val linkCount: Int,
+    val size: Long,
+    val modifiedSeconds: Long,
+    val modifiedNanoseconds: Int,
+    val changedSeconds: Long,
+    val changedNanoseconds: Int,
+    val complete: Boolean,
+)
 
 internal data class LinuxFilesystemCapacity(
     val fragmentBytes: Long,

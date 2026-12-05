@@ -359,18 +359,13 @@ class JobStore internal constructor(
         relativePath: String,
         maximumBytes: Long,
         failFast: Boolean = false,
+        distinguishInitialAbsence: Boolean = false,
     ): StableRegularFile {
         jobDirectory(jobId)
         requireCanonicalReportPath(relativePath)
-        val parts = relativePath.split('/')
-        val publicationRoot = when {
-            "source-tree" in parts -> parts.take(parts.indexOf("source-tree")).joinToString("/")
-            ".decomp-agent-sessions" in parts -> parts.take(parts.indexOf(".decomp-agent-sessions")).joinToString("/")
-            parts.last() in setOf("source-tree.zip", "reconstruction.json") -> parts.dropLast(1).joinToString("/")
-            else -> null
-        }
+        val publicationRoot = publicationRoot(relativePath)
         val read = {
-            contained("artifact") {
+            contained("artifact", preserveInitialAbsence = distinguishInitialAbsence) {
                 readStableRegularFile(root, "$jobId/$relativePath", maximumBytes).requireSingleName("artifact")
             }
         }
@@ -381,6 +376,17 @@ class JobStore internal constructor(
         } else read()
     }
 
+    private fun publicationRoot(relativePath: String): String? {
+        val parts = relativePath.split('/')
+        return when {
+            "source-tree" in parts -> parts.take(parts.indexOf("source-tree")).joinToString("/")
+            ".decomp-agent-sessions" in parts -> parts.take(parts.indexOf(".decomp-agent-sessions")).joinToString("/")
+            parts.last() in setOf("source-tree.zip", "reconstruction.json") -> parts.dropLast(1).joinToString("/")
+            else -> null
+        }
+
+    }
+
     /**
      * The one containment boundary for job storage reads: every report, input, source and archive
      * adapter opens files through the descriptor-pinned primitives below and receives exactly one of
@@ -389,8 +395,11 @@ class JobStore internal constructor(
      * [ArtifactChangedException] when the file or any path binding changed during the read. Every
      * descriptor is closed before the outcome is returned, including on refusal.
      */
-    private inline fun <T> contained(subject: String, read: () -> T): T = try {
+    private inline fun <T> contained(subject: String, preserveInitialAbsence: Boolean = false, read: () -> T): T = try {
         read()
+    } catch (missing: decompengine.repair.StableRegularFileAbsentException) {
+        if (preserveInitialAbsence) throw missing
+        throw JobStoreException("$subject is unavailable or its path changed")
     } catch (_: decompengine.repair.StableFileChangedException) {
         throw ArtifactChangedException("$subject changed while it was read")
     } catch (_: decompengine.repair.StableFileUnavailableException) {
@@ -488,6 +497,70 @@ class JobStore internal constructor(
             segment == ".reconstruction-input-switch.json" || segment == ".reconstruction-publication.json" ||
             segment.startsWith(".reconstruction-stage-") || segment.startsWith(".reconstruction-previous-") ||
             segment.startsWith(".publication-")
+
+    /**
+     * Hash or stream one canonical report artifact through pinned descriptors without retaining its body.
+     * [consume] sees bytes before the final identity/metadata revalidation; only a normal return confirms them.
+     */
+    internal fun streamArtifact(
+        jobId: String,
+        relativePath: String,
+        declaredSize: (Long) -> Unit,
+        consume: (ByteArray, Int) -> Unit,
+        cancellationCheck: () -> Unit,
+    ): decompengine.repair.StableFileDigest {
+        jobDirectory(jobId)
+        requireCanonicalReportPath(relativePath)
+        val read = { streamContainedFile(jobId, relativePath, declaredSize, consume, cancellationCheck) }
+        val publicationRoot = publicationRoot(relativePath)
+        return if (publicationRoot != null) {
+            decompengine.project.ReconstructionOutputWorkspace.withReadLeaseIfManaged(
+                jobDirectory(jobId).resolve(publicationRoot), failFast = true, action = read,
+            )
+        } else read()
+    }
+
+    /** Inventory input reads retain the store's private upload ceiling, with the same admission accounting. */
+    internal fun readArtifactInventoryInput(jobId: String, reserveBytes: (Long) -> Unit,
+        cancellationCheck: () -> Unit): StableRegularFile =
+        readArtifactInventoryFile(jobId, "input.elf", MAX_INPUT_BYTES.toLong(), reserveBytes, cancellationCheck)
+
+    /** Catalog inventory reads use the same pinned streaming boundary, including input and failed-read accounting. */
+    internal fun readArtifactInventoryFile(jobId: String, relativePath: String, maximumBytes: Long,
+        reserveBytes: (Long) -> Unit, cancellationCheck: () -> Unit): StableRegularFile {
+        require(maximumBytes in 1 until Int.MAX_VALUE.toLong())
+        val bytes = java.io.ByteArrayOutputStream()
+        val authorize: (Long) -> Unit = { size ->
+            if (size > maximumBytes) throw decompengine.repair.RepairBudgetExceededException("artifact inventory file exceeds its byte limit")
+            reserveBytes(size)
+        }
+        val consume: (ByteArray, Int) -> Unit = { chunk, count -> bytes.write(chunk, 0, count) }
+        val digest = if (relativePath == "input.elf") {
+            jobDirectory(jobId)
+            streamContainedFile(jobId, relativePath, authorize, consume, cancellationCheck)
+        } else streamArtifact(jobId, relativePath, authorize, consume, cancellationCheck)
+        return StableRegularFile(bytes.toByteArray(), digest.sha256, digest.identity)
+    }
+
+    private fun streamContainedFile(jobId: String, relativePath: String, declaredSize: (Long) -> Unit,
+        consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit): decompengine.repair.StableFileDigest {
+        var authorized = -1L
+        return try {
+            // Refuse growth before a chunk past the initially authorized size is hashed or consumed, so byte ceilings
+            // and page budgets cannot be exceeded while waiting for the final size revalidation.
+            decompengine.repair.hashStableRegularFile(root, "$jobId/$relativePath", { size -> authorized = size; declaredSize(size) },
+                { _, total -> require(total <= authorized) { "artifact grew while it was read" } },
+                cancellationCheck,
+                // Descriptor pinning contains the path, not the inode: refuse a second name (hard link to bytes
+                // owned elsewhere) before any byte is declared or consumed, as the bounded readers do.
+                validateMetadata = { descriptor ->
+                    if (descriptor.identity.linkCount != 1) throw JobStoreException("artifact has more than one filesystem name")
+                },
+                consumeBytes = consume)
+        } catch (_: IOException) {
+            throw JobStoreException("artifact is unavailable or its path changed")
+        }
+    }
 
     internal fun readInput(jobId: String): StableRegularFile {
         jobDirectory(jobId)
@@ -692,7 +765,7 @@ class JobStore internal constructor(
         }
     }
 
-    private companion object {
+    internal companion object {
         const val MAX_STATUS_MESSAGE_CHARACTERS = 500
         const val MAX_INPUT_BYTES = 32 * 1024 * 1024
         const val MAX_METADATA_BYTES = 256 * 1024

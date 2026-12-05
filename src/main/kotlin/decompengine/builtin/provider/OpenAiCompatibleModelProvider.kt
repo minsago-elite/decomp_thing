@@ -8,6 +8,7 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
+import java.security.MessageDigest
 import java.time.Duration
 import java.time.Instant
 import java.time.ZonedDateTime
@@ -41,6 +42,8 @@ class OpenAiCompatibleConfiguration(
 
 /** Streaming Chat Completions is confined to this adapter; the harness sees ModelProvider v1. */
 class OpenAiCompatibleModelProvider(private val configuration: OpenAiCompatibleConfiguration) : ModelProvider {
+    override val identity = ModelProviderIdentity("openai-compatible/${sha256(configuration.endpoint.toASCIIString())}", configuration.model)
+
     override fun generate(request: ModelRequest, onEvent: (ModelEvent) -> Unit): ModelResponse {
         val limits = request.limits
         val deadline = System.nanoTime() + limits.overallTimeout.toNanos()
@@ -82,7 +85,7 @@ class OpenAiCompatibleModelProvider(private val configuration: OpenAiCompatibleC
                                 throw ModelProviderException(kind, transient, status)
                             }
                             val guidance = response.headers().firstValue("Retry-After").orElse(null)
-                            val delay = retryDelay(guidance, attempt, limits)
+                            val delay = retryDelay(guidance, attempt, limits, kind, status)
                             if (delay >= remaining(deadline)) throw ModelProviderException(kind, true, status)
                             onEvent(ModelEvent.Retrying(attempt, kind, delay))
                             pause(delay, request, deadline)
@@ -100,6 +103,9 @@ class OpenAiCompatibleModelProvider(private val configuration: OpenAiCompatibleC
             }
         error("Unreachable provider retry state")
     }
+
+    private fun sha256(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        .joinToString("") { byte -> "%02x".format(byte) }
 
     private fun encode(request: ModelRequest): ByteArray = boundedProviderJson(request.limits.maxRequestBytes) { json ->
         json.writeStartObject()
@@ -292,14 +298,26 @@ private fun pause(delay: Duration, request: ModelRequest, deadline: Long) {
     }
 }
 
-private fun retryDelay(header: String?, attempt: Int, limits: ModelCallLimits): Duration {
-    val guidance = header?.let {
-        it.toLongOrNull()?.takeIf { seconds -> seconds >= 0 && seconds <= 86400 }?.let(Duration::ofSeconds)
-            ?: runCatching { Duration.between(Instant.now(), ZonedDateTime.parse(it, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant()) }
-                .getOrNull()?.takeIf { duration -> !duration.isNegative }
+private fun retryDelay(
+    header: String?,
+    attempt: Int,
+    limits: ModelCallLimits,
+    kind: ModelFailureKind,
+    status: Int,
+): Duration {
+    val guidance = header?.let { value ->
+        if (value.isNotEmpty() && value.all { it in '0'..'9' }) {
+            val seconds = value.toLongOrNull()
+                ?: throw ModelProviderException(kind, true, status)
+            Duration.ofSeconds(seconds)
+        } else {
+            runCatching {
+                Duration.between(Instant.now(), ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant())
+            }.getOrNull()?.takeIf { duration -> !duration.isNegative }
+        }
     }
     // Never retry earlier than provider guidance; an excessive delay stops this call instead.
-    if (guidance != null && guidance > limits.maxRetryDelay) throw ModelProviderException(ModelFailureKind.RATE_LIMIT, true)
+    if (guidance != null && guidance > limits.maxRetryDelay) throw ModelProviderException(kind, true, status)
     val ceiling = minOf(limits.maxRetryDelay.toNanos(), limits.retryBaseDelay.toNanos() * (1L shl (attempt - 1)))
     return maxOf(guidance ?: Duration.ZERO, Duration.ofNanos(Random.nextLong(ceiling / 2, ceiling + 1)))
 }
