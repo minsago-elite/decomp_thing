@@ -93,11 +93,11 @@ tasks.named<CreateStartScripts>("startScripts") {
     doLast {
         val script = unixScript
         // The leading newline anchors the marker to a complete assignment line, never a commented-out copy.
-        val defaults = "\nDEFAULT_JVM_OPTS=\"\"\n"
+        val defaults = "\nDEFAULT_JVM_OPTS='\"-Xms64m\"'\n"
         val text = script.readText()
-        check(text.split(defaults).size == 2) { "generated start script no longer has one empty DEFAULT_JVM_OPTS line" }
+        check(text.split(defaults).size == 2) { "generated start script no longer has one expected DEFAULT_JVM_OPTS line" }
         script.writeText(text.replace(defaults, defaults + """
-            |[ -r . ] || DEFAULT_JVM_OPTS='"-XX:-UsePerfData"'
+            |[ -r . ] || DEFAULT_JVM_OPTS="${'$'}DEFAULT_JVM_OPTS \"-XX:-UsePerfData\""
             |LLM_BIN_PATCH_LAUNCH_DIRECTORY=${'$'}( pwd -P && printf x ) || die "cannot determine the physical launch working directory"
             |LLM_BIN_PATCH_LAUNCH_DIRECTORY=${'$'}{LLM_BIN_PATCH_LAUNCH_DIRECTORY%x}
             |LLM_BIN_PATCH_LAUNCH_DIRECTORY=${'$'}{LLM_BIN_PATCH_LAUNCH_DIRECTORY%?}

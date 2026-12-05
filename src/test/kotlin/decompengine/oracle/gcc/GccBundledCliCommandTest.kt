@@ -373,6 +373,7 @@ class GccBundledCliCommandTest {
         // An ordinary launch keeps perf data, so jps, jcmd and jstat still see the JVM.
         val ordinary = launch(link)
         assertFalse(ordinary.contains("arg=-XX:-UsePerfData"), ordinary.toString())
+        assertEquals(1, ordinary.count { it == "arg=-Xms64m" }, ordinary.toString())
         assertEquals("launch=${readable.toRealPath()}", ordinary.first())
         assertTrue(ordinary.contains("arg=decompengine.MainKt"), ordinary.toString())
         // Command substitution strips trailing newlines; the sentinel keeps a name that ends in one exact.
@@ -385,6 +386,7 @@ class GccBundledCliCommandTest {
         try {
             val searchableOnly = launch(unreadable)
             assertTrue(searchableOnly.contains("arg=-XX:-UsePerfData"), searchableOnly.toString())
+            assertEquals(1, searchableOnly.count { it == "arg=-Xms64m" }, searchableOnly.toString())
             assertEquals("launch=$unreadable", searchableOnly.first())
         } finally {
             Files.setPosixFilePermissions(unreadable, PosixFilePermissions.fromString("rwx------"))
