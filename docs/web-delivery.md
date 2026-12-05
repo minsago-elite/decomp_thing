@@ -320,8 +320,9 @@ renewal dwell before the final heap sample. The soak inherits the D0 browser-hea
 initial browsing, 192 MiB at the end, and at most 16 MiB growth between adjacent post-GC
 checkpoints) and the D0 web-workload RSS limit (256 MiB above warmed idle). The proposed #626
 descriptor limits are a separate candidate policy, not an existing delivery-contract commitment:
-peak JVM process-tree descriptors may grow by at most 64 above the warmed baseline, and the
-post-logout quiescent sample may retain at most eight above baseline. The 35-second stream-drain
+peak JVM process-tree descriptors (including the four checkpoint counts, final pre-logout count,
+and post-logout count) may grow by at most 64 above the warmed baseline, and the post-logout
+quiescent sample may retain at most eight above baseline. The 35-second stream-drain
 allowance is likewise proposed. Changing these values requires agreement in #626 and evidence under
 the original values; they must not be silently loosened to obtain a pass.
 

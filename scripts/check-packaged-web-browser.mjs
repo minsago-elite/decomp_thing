@@ -6,6 +6,7 @@ import { join, basename, dirname, isAbsolute, relative, resolve } from 'node:pat
 import { createServer as createHttpServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { setTimeout as waitTimer } from 'node:timers/promises';
 import { qualifyUpload, qualifyUploadFailures, qualifyMeasuredUpload } from './packaged-browser-upload.mjs';
 import { seedScale, qualifyScale, dashboardFiltersWithSnapshot, evaluateBudgetGate, evaluateApiRequestBudgetGate } from './packaged-browser-scale.mjs';
 import { seedStructure, qualifyStructure, structureFailureEvidence } from './packaged-browser-structure.mjs';
@@ -22,7 +23,7 @@ import { assertAuthenticatedMutations, qualifyGitScale, seedGitScale } from './p
 import { TargetLifecycle } from './packaged-browser-target-lifecycle.mjs';
 import { PackagedBrowserCdpDiagnostics } from './packaged-browser-cdp-diagnostics.mjs';
 import { seedSoak, qualifySoak } from './packaged-browser-soak.mjs';
-import { evaluate as evaluateSoak } from './soak626/evaluate.mjs';
+import { evaluate as evaluateSoak, descriptorPeak } from './soak626/evaluate.mjs';
 import { sampleProcessTree } from './soak626/resources.mjs';
 import { closeCompanionTargets } from './soak626/target-cleanup.mjs';
 import { createServerPhaseCollector, serverPhaseReport } from './packaged-browser-log-server-phases.mjs';
@@ -168,7 +169,7 @@ const safeEvidence = (value) => {
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, safeEvidence(item)]));
   return typeof value === 'string' ? safeDiagnostic(value) : value;
 };
-const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const delay = (ms, signal) => waitTimer(ms, undefined, { signal });
 async function fileHash(path) {
   const digest = createHash('sha256');
   for await (const chunk of createReadStream(path)) digest.update(chunk);
@@ -207,15 +208,17 @@ function startOwned(command, args, options) {
   return child;
 }
 
-async function waitFor(check, label, timeout = 20000) {
+async function waitFor(check, label, timeout = 20000, signal) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
+    signal?.throwIfAborted();
     for (const child of [application, browser, vite]) {
       if (child && launchErrors.has(child)) throw launchErrors.get(child);
     }
     const value = await check();
+    signal?.throwIfAborted();
     if (value) return value;
-    await delay(75);
+    await delay(75, signal);
   }
   throw new Error(`Timed out waiting for ${label}`);
 }
@@ -499,14 +502,14 @@ async function evaluate(target, expression) {
   return result.result.value;
 }
 
-async function ready(target, expression, label) {
+async function ready(target, expression, label, _timeout, signal) {
   return waitFor(async () => {
     try { return await evaluate(target, `document.body !== null && (${expression})`); }
     catch (error) {
       if (/context|navigat|Cannot find/i.test(error.message)) return false;
       throw error;
     }
-  }, label);
+  }, label, 20000, signal);
 }
 
 // Loads the pinned axe-core from the exact-source frontend install; fails closed when absent.
@@ -1137,7 +1140,7 @@ try {
       throw new Error(`Persistent job library diagnostic: ${JSON.stringify({ visible, requests, responses })}`, { cause: failure });
     }
     if (soakFixture) {
-      report.soak = await qualifySoak({ fixture: soakFixture, tab: authenticated, cdp, evaluate, ready,
+      report.soak = await qualifySoak({ fixture: soakFixture, tab: authenticated, cdp, evaluate, ready, makeTarget,
         origin: browserOrigin, applicationPid: application.pid, delay, durationMs: soakDurationMs,
         onProgress: (progress) => { console.log(`Packaged long-session slot ${progress.slot}/${progress.slots} (${progress.minute} active minutes)`); },
         onPartial: (partial) => {
@@ -1477,6 +1480,7 @@ try {
         fdCount: quiescent.fdCount, processCount: quiescent.processCount,
         rootPid: quiescent.rootPid, rootStartTime: quiescent.rootStartTime };
       report.soak.fdQuiescent = quiescent.fdCount - report.soak.baseline.fdCount;
+      report.soak.fdPeak = descriptorPeak(report.soak);
       assert.deepEqual(authenticated.requests.filter(({ method }) => !['GET', 'HEAD'].includes(method))
         .map(({ method, url }) => ({ method, url })), [
         { method: 'POST', url: browserOrigin + '/nested/api/v1/session' },
