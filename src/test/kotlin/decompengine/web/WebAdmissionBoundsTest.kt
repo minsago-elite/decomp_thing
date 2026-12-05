@@ -16,6 +16,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.test.fail
 
 /**
  * Admission is bounded (16 workers, 64 queued requests, 2 responders) and overload is answered, not dropped:
@@ -98,8 +99,8 @@ class WebAdmissionBoundsTest {
         socket.getOutputStream().flush()
     }
 
-    private fun assertRefusalClosed(socket: Socket, status: Int, code: String) {
-        socket.soTimeout = 5_000
+    private fun assertRefusalClosed(socket: Socket, status: Int, code: String, timeoutMs: Int = 5_000) {
+        socket.soTimeout = timeoutMs
         // readBytes must reach EOF without closing the client, not merely receive the response headers.
         val response = socket.getInputStream().readBytes().decodeToString()
         assertEquals(status.toString(), response.substringBefore("\r\n").split(' ')[1], response)
@@ -114,8 +115,8 @@ class WebAdmissionBoundsTest {
 
     private fun awaitDescriptors(baseline: Long?, retainedPeers: Int) {
         if (baseline != null) await("server descriptors recovered while client peers remain open") {
-            // The client ends intentionally remain open; allow two unrelated JVM housekeeping descriptors.
-            descriptorCount()!! <= baseline + retainedPeers + 2
+            // The client ends intentionally remain open; allow unrelated JVM housekeeping descriptors.
+            descriptorCount()!! <= baseline + retainedPeers + DESCRIPTOR_ALLOWANCE
         }
     }
 
@@ -394,7 +395,8 @@ class WebAdmissionBoundsTest {
 
     @Test
     fun `authorization refusals abort stalled fixed and chunked bodies at the request deadline`() {
-        val server = server(WebAdmissionLimits(workerThreads = 1, queueCapacity = 1, requestDeadlineMs = 1_000))
+        val limits = WebAdmissionLimits(workerThreads = 1, queueCapacity = 1, requestDeadlineMs = 1_000)
+        val server = server(limits)
         try {
             val port = server.serverPort
             assertEquals(401, get(port).status)
@@ -403,19 +405,35 @@ class WebAdmissionBoundsTest {
             // A well-formed mutation without a session passes the header limits, so the header watchdog is
             // retired. The JDK response close then drains the unfinished body under the request deadline alone.
             val unauthenticated = "Origin: http://127.0.0.1:$port\r\nContent-Type: application/json\r\n"
-            for (chunked in listOf(false, true)) {
+            // Each framing holds more peers open than the descriptor allowance, so one leak per refusal is caught.
+            val peersPerFraming = DESCRIPTOR_ALLOWANCE + 2
+            for (chunked in listOf(false, true)) repeat(peersPerFraming) { peer ->
+                val framing = if (chunked) "chunked" else "fixed-length"
+                // One cutoff per refusal, taken before the request is sent: the deadline is armed later still.
+                val cutoff = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(limits.requestDeadlineMs + SCHEDULING_TOLERANCE_MS)
+                fun remainingMs() = TimeUnit.NANOSECONDS.toMillis(cutoff - System.nanoTime()).toInt().coerceAtLeast(1)
                 val socket = stalledBody(port, chunked, unauthenticated, path = "/w/api/v1/agent/preflight")
-                assertRefusalClosed(socket, 401, "SESSION_REQUIRED")
-                // The sole worker serves again as soon as the server has closed the stalled peer.
-                assertEquals(401, get(port).status)
+                try { assertRefusalClosed(socket, 401, "SESSION_REQUIRED", remainingMs()) } catch (_: java.net.SocketTimeoutException) {
+                    fail("$framing peer $peer: the server had not closed the stalled peer by the request deadline cutoff")
+                }
+                assertTrue(System.nanoTime() < cutoff, "$framing peer $peer: the server closed after the request deadline cutoff")
+                // The sole worker must already serve again; its interrupt flag must not leak into this request.
+                val reuse = get(port, remainingMs())
+                assertEquals(401, reuse.status, "$framing peer $peer: worker reuse (${reuse.failure})")
+                assertTrue(System.nanoTime() < cutoff, "$framing peer $peer: the worker was reused after the request deadline cutoff")
                 await("refused body to release its worker") { server.admissionSample().activeWorkers == 0 }
                 awaitDescriptors(baseline, pinned.size)
             }
-            assertEquals(2L, server.capacity.requestDeadlineClosures.get())
+            assertEquals(2L * peersPerFraming, server.capacity.requestDeadlineClosures.get())
             assertEquals(0L, server.capacity.headerDeadlineClosures.get(), "an admitted request retires the header watchdog")
             assertEquals(0L, server.capacity.headerLimitRejections.get())
             assertEquals(0, openDescriptorsUnder(directory.resolve("jobs")))
-        } finally { closePinned(); server.stop() }
+        } catch (failure: Throwable) {
+            // A request still stalled past its cutoff also fails stop(); report the assertion, not that.
+            closePinned(); runCatching { server.stop() }
+            throw failure
+        }
+        closePinned(); server.stop()
     }
 
     @Test
@@ -502,6 +520,16 @@ class WebAdmissionBoundsTest {
 
     private fun reasons(data: JsonObject): Map<String, Long> = data.getValue("failureReasons").jsonArray.associate {
         it.jsonObject.getValue("code").jsonPrimitive.content to it.jsonObject.getValue("count").jsonPrimitive.content.toLong()
+    }
+
+    private companion object {
+        /** JVM housekeeping descriptors unrelated to the connections under test. */
+        const val DESCRIPTOR_ALLOWANCE = 2
+        /**
+         * Allowance past the configured request deadline for arming it after header parsing, timer and
+         * interrupt delivery, the socket close reaching the peer, and one request through the freed worker.
+         */
+        const val SCHEDULING_TOLERANCE_MS = 500L
     }
 
     internal fun openDescriptorsUnder(root: Path): Int {
