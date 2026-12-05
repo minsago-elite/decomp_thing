@@ -145,7 +145,9 @@ function clean(captures = cleanCaptures) {
     profile: auditProfileEvidence('reference'),
     layout: matrix.map(identity => ({ ...identity, pageOverflowPx: 0, overflow: [], overflowCount: 0, clippedActions: [], smallTargets: [],
       headingWithinWidth: true, navigation: { narrow: true, toggleShown: true, linksShown: false }, animations: 0,
-      scrollRegions: [{ fits: true, scrolls: true, focusable: true, named: true }], structureRegions: modeledStructureRegions(identity.page) })),
+      scrollRegions: identity.page === 'attempt logs'
+        ? [{ kind: 'log', horizontalOverflow: 600, fits: true, scrolls: true, focusable: true, named: true }]
+        : [{ fits: true, scrolls: true, focusable: true, named: true }], structureRegions: modeledStructureRegions(identity.page) })),
     contrast: matrix.filter(entry => ['desktop 1440x900', 'reflow 320'].includes(entry.viewport)).map(identity => ({ ...identity,
       measured: 40, minimum: 4.8, failures: [], failureCount: 0, unsupported: [], tokens: Object.fromEntries(auditTokenKinds.map(kind => [kind, 1])) })),
     focus: fixtures.pages.flatMap(({ name: page }) => ['light', 'dark'].map(scheme => ({ page, scheme,
@@ -1275,7 +1277,7 @@ test('evidence fixtures preserve attempt identity, validation owner commitments 
 
 function geometryModel({ exempt = false, overflow = 'auto', outsideChild = false, visible = true,
   filePicker = false, filePickerOutside = false } = {}) {
-  const selectors = '.source-rows, .retained-case-table, .log-viewport';
+  const selectors = '.source-rows, .retained-case-table';
   const node = (name, right = 300, left = 0) => ({
     tagName: name.toUpperCase(), id: '', classList: [], textContent: name, tabIndex: 0,
     clientWidth: 300, scrollWidth: 300,
@@ -1336,21 +1338,21 @@ test('measurement and verdict reject bounded non-exempt scrolling and clipping w
 
 // A clipped action is outside its own table viewport even though the page itself fits.
 // Model actual scrollLeft movement separately from the CSS overflow declaration.
-function structureTableGeometry({ overflowX = 'auto', moves = true } = {}) {
-  const selector = '.structure-table, .structure-preview';
+function structureTableGeometry({ overflowX = 'auto', moves = true, log = false } = {}) {
+  const selector = log ? '.log-viewport' : '.structure-table, .structure-preview';
   const rect = (left, right) => ({ left, right, width: right - left, height: 32 });
   const node = (tag, text) => ({ tagName: tag.toUpperCase(), id: '', classList: [], textContent: text,
     tabIndex: 0, clientWidth: 300, scrollWidth: 300, clientHeight: 32, scrollHeight: 32, clientLeft: 0,
     closest: () => null, matches: () => false, checkVisibility: () => true,
     getBoundingClientRect: () => rect(0, 300), getAttribute: () => 'Functions' });
   const table = node('div', 'Functions');
-  table.scrollWidth = 900; table.classList = ['structure-table'];
+  table.scrollWidth = 900; table.classList = [log ? 'log-viewport' : 'structure-table'];
   let scroll = 0;
   Object.defineProperty(table, 'scrollLeft', { get: () => scroll,
     set: value => { if (moves) scroll = Math.min(600, Math.max(0, value)); } });
   table.matches = query => query === '.structure-table';
   table.closest = query => query === selector ? table : null;
-  const link = node('a', 'far function'); link.clientWidth = 50; link.scrollWidth = 50;
+  const link = node(log ? 'span' : 'a', log ? 'long log row' : 'far function'); link.clientWidth = 50; link.scrollWidth = 50;
   link.getBoundingClientRect = () => rect(500 - scroll, 550 - scroll);
   link.closest = table.closest;
   const heading = node('h1', 'Structure'); const toggle = node('button', 'Navigation');
@@ -1359,7 +1361,7 @@ function structureTableGeometry({ overflowX = 'auto', moves = true } = {}) {
     body: { querySelectorAll: () => [table, link, heading] },
     querySelectorAll(query) {
       if (query === selector) return [table];
-      if (query.startsWith('button, a[href]')) return [link];
+      if (query.startsWith('button, a[href]')) return log ? [] : [link];
       return [];
     },
     querySelector(query) {
@@ -1398,6 +1400,30 @@ test('Structure table exemption requires real horizontal scrolling and reachable
     assert.match(rejected, /actions outside the viewport:.*far function/);
     assert.match(rejected, /Structure scroll region/);
   }
+});
+
+test('log reflow exemption requires real horizontal scroll movement and rejects clipped logs', () => {
+  const apply = measured => {
+    const audit = clean();
+    Object.assign(audit.layout.find(record => record.page === 'attempt logs' && record.viewport === 'reflow 320'), measured);
+    return verdict(audit);
+  };
+  const positive = structureTableGeometry({ log: true });
+  assert.equal(positive.pageOverflowPx, 0);
+  assert.equal(positive.overflowCount, 0);
+  assert.equal(positive.scrollRegions[0].horizontalOverflow, 600);
+  assert.equal(positive.scrollRegions[0].scrolls, true);
+  assert.deepEqual(apply(positive), []);
+  for (const options of [{ overflowX: 'clip', moves: false }, { overflowX: 'hidden' }, { moves: false }]) {
+    const negative = structureTableGeometry({ log: true, ...options });
+    assert.equal(negative.pageOverflowPx, 0);
+    assert.equal(negative.scrollRegions[0].horizontalOverflow, 600);
+    assert.equal(negative.scrollRegions[0].scrolls, false);
+    assert.ok(negative.overflowCount > 0);
+    assert.match(apply(negative).join('\n'), /non-exempt horizontal overflow/);
+    assert.match(apply(negative).join('\n'), /scroll region .*"kind":"log"/);
+  }
+  assert.match(apply({ ...positive, scrollRegions: [] }).join('\n'), /missing or unexpected log scroll-region evidence/);
 });
 
 test('Structure evidence rejects extra fitting stops, missing overflowing stops and missing regions', () => {

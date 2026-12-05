@@ -744,7 +744,8 @@ export function chartCaptureFailures(capture, set) {
 // Runs in the page. Regions that require two-dimensional reading may scroll; nothing else may
 // push the page wider than its viewport or hide an action off-screen.
 export const measurePage = `(() => {
-  const scrollRegions = '.source-rows, .retained-case-table, .log-viewport';
+  const scrollRegions = '.source-rows, .retained-case-table';
+  const logSelector = '.log-viewport';
   const structureSelector = '.structure-table, .structure-preview';
   const root = document.scrollingElement;
   const width = root.clientWidth;
@@ -773,6 +774,14 @@ export const measurePage = `(() => {
       return region[position] !== original;
     } finally { region[position] = original; }
   };
+  // Log rows may extend beyond the viewport only when the named log actually scrolls.
+  const logMeasurements = new Map([...document.querySelectorAll(logSelector)].filter(shown).map(region => {
+    const horizontalOverflow = Math.max(0, region.scrollWidth - region.clientWidth);
+    return [region, { kind: 'log', horizontalOverflow,
+      fits: region.getBoundingClientRect().left >= -1 && region.getBoundingClientRect().right <= width + 1,
+      scrolls: canScroll(region, 'X', horizontalOverflow),
+      focusable: region.tabIndex === 0, named: !!region.getAttribute('aria-label') }];
+  }));
   const structureMeasurements = new Map(structureRegions.map(region => {
     const x = Math.max(0, region.scrollWidth - region.clientWidth);
     const y = Math.max(0, region.scrollHeight - region.clientHeight);
@@ -788,7 +797,11 @@ export const measurePage = `(() => {
     const region = element.closest(structureSelector);
     return structureMeasurements.get(region)?.horizontalScrollable ? region : null;
   };
-  const regionFor = element => element.closest(scrollRegions) ?? structureRegionFor(element);
+  const logRegionFor = element => {
+    const region = element.closest(logSelector);
+    return logMeasurements.get(region)?.scrolls ? region : null;
+  };
+  const regionFor = element => element.closest(scrollRegions) ?? logRegionFor(element) ?? structureRegionFor(element);
   const overflow = [];
   for (const element of document.body.querySelectorAll('*')) {
     const region = regionFor(element);
@@ -805,7 +818,7 @@ export const measurePage = `(() => {
   }
   const actions = [...document.querySelectorAll('button, a[href], input, select, textarea, summary')].filter(shown);
   const clipped = actions.filter(element => {
-    if (element.closest(scrollRegions)) return false;
+    if (element.closest(scrollRegions) || logRegionFor(element)) return false;
     const region = element.closest(structureSelector);
     const measured = structureMeasurements.get(region);
     if (measured && region !== element) {
@@ -856,9 +869,9 @@ export const measurePage = `(() => {
     headingWithinWidth: !!headingBox && headingBox.left >= -1 && headingBox.right <= width + 1,
     animations: document.getAnimations().length,
     structureRegions: [...structureMeasurements.values()],
-    scrollRegions: [...document.querySelectorAll(scrollRegions)].filter(shown).map(region => ({
+    scrollRegions: [...[...document.querySelectorAll(scrollRegions)].filter(shown).map(region => ({
       fits: region.getBoundingClientRect().right <= width + 1, scrolls: region.scrollWidth > region.clientWidth,
-      focusable: region.tabIndex === 0, named: !!region.getAttribute('aria-label') })),
+      focusable: region.tabIndex === 0, named: !!region.getAttribute('aria-label') })), ...logMeasurements.values()],
   };
 })()`;
 
@@ -1763,8 +1776,12 @@ export function assertAudit(audit, manifest, responses, origin, budgets = {}, {
     if (entry.navigation.narrow !== entry.navigation.toggleShown || (entry.navigation.narrow && entry.navigation.linksShown))
       failures.push(`${where}: navigation disclosure state ${JSON.stringify(entry.navigation)}`);
     if (entry.animations !== 0) failures.push(`${where}: ${entry.animations} animations under reduced motion`);
-    for (const region of entry.scrollRegions) if (!region.fits || !region.focusable || !region.named)
+    for (const region of entry.scrollRegions) if (!region.fits || !region.focusable || !region.named
+      || (region.kind === 'log' && (!Number.isFinite(region.horizontalOverflow) || region.horizontalOverflow < 0
+        || region.scrolls !== (region.horizontalOverflow > 0))))
       failures.push(`${where}: scroll region ${JSON.stringify(region)}`);
+    if (entry.scrollRegions.filter(region => region.kind === 'log').length !== (entry.page === 'attempt logs' ? 1 : 0))
+      failures.push(`${where}: missing or unexpected log scroll-region evidence`);
     const expectedKinds = expectedStructureRegions[entry.page] ?? [];
     const actual = entry.structureRegions;
     if (!Array.isArray(actual) || JSON.stringify(actual.map(region => region?.kind)) !== JSON.stringify(expectedKinds)) {
