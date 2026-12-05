@@ -166,13 +166,6 @@
   ],
   "allowances": [
     {
-      "path": "src/main/kotlin/decompengine/web/WebArtifactCatalog.kt",
-      "rule": "generic-layout",
-      "fragment": "private const val INCLUDE_QUERY_KEY = \"include\"",
-      "count": 1,
-      "reason": "HTTP query key for catalog representation negotiation across reconstruction profiles."
-    },
-    {
       "path": "src/main/kotlin/decompengine/Main.kt",
       "rule": "generic-adapter-reference",
       "fragment": "import decompengine.project.GeneratedCMakeReconstructionProfile",
