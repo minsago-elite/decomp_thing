@@ -856,6 +856,26 @@ class GitWorkspaceMutationsTest {
             release.countDown()
         }
         assertTrue(service.awaitIdle(60_000))
+        // Repeated process-death snapshots before journal rename must never accumulate
+        // UUID staging files or change any previously acknowledged operation record.
+        val journal = operations.resolve(".admission-journal.json")
+        val journalStaging = ".admission-staging.tmp"
+        repeat(3) {
+            f.hook = { if (it == GitOperationCrashPoint.BEFORE_WORKSPACE_ADMISSION_JOURNAL_RENAME) throw SimulatedGitCrash() }
+            assertFailsWith<SimulatedGitCrash> {
+                service.requestWorkspace(jobId, repositoryId, request, "quota_crash_before_rename_01")
+            }
+            assertTrue(Files.notExists(journal))
+            val intermediate = recordBytes()
+            assertEquals(setOf(journalStaging), intermediate.keys - before.keys)
+            assertEquals(before, intermediate - journalStaging)
+            assertTrue(Files.isRegularFile(operations.resolve(journalStaging)))
+            service.close()
+            f.hook = {}
+            service = f.open()
+            service.recover(listOf(jobId))
+            assertEquals(before, recordBytes(), "restart removes the one unpublished staging name")
+        }
         // Crash at both sides of replacement publication. Until acknowledgement, recovery
         // restores the exact old bounded record set and preserves the retired replay key.
         for (point in listOf(GitOperationCrashPoint.AFTER_WORKSPACE_RETIREMENT, GitOperationCrashPoint.AFTER_WORKSPACE_ADMISSION_REPLACEMENT)) {
@@ -863,7 +883,6 @@ class GitWorkspaceMutationsTest {
             assertFailsWith<SimulatedGitCrash> {
                 service.requestWorkspace(jobId, repositoryId, request, "quota_crash_recovery_01")
             }
-            val journal = operations.resolve(".admission-journal.json")
             assertTrue(Files.isRegularFile(journal))
             val intermediate = recordBytes()
             val missing = before.keys - intermediate.keys

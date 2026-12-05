@@ -169,7 +169,8 @@ data class GitRetentionReason(val code: String, val message: String) {
 
 /** Crash points for recovery tests; a crash leaves records and staging exactly as a process death would. */
 enum class GitOperationCrashPoint { AFTER_RUNNING, AFTER_STAGING, BEFORE_PUBLISH, AFTER_PUBLISH, AFTER_SNAPSHOT_CAPTURE,
-    AFTER_WORKSPACE_VALIDATION, AFTER_WORKSPACE_CAPTURE, AFTER_WORKSPACE_RETIREMENT, AFTER_WORKSPACE_ADMISSION_REPLACEMENT }
+    AFTER_WORKSPACE_VALIDATION, AFTER_WORKSPACE_CAPTURE, BEFORE_WORKSPACE_ADMISSION_JOURNAL_RENAME,
+    AFTER_WORKSPACE_RETIREMENT, AFTER_WORKSPACE_ADMISSION_REPLACEMENT }
 internal class SimulatedGitCrash : Error("simulated process death")
 
 /**
@@ -1163,6 +1164,7 @@ class ManagedGitRepositories(
         require(retirements.size <= MAX_ADMISSION_RETIREMENTS)
         val operations = GitStorage.directories(directory, "operations")
         val journal = operations.resolve(ADMISSION_JOURNAL)
+        val staging = operations.resolve(ADMISSION_STAGING)
         val replacement = encode(operation).toByteArray()
         require(replacement.size <= MAX_RECORD_BYTES)
         fun entry(id: String, bytes: ByteArray) = buildJsonObject {
@@ -1181,13 +1183,15 @@ class ManagedGitRepositories(
         // Disallow reads/admission if either the write or rollback fails. Explicit audited
         // recovery must finish the transaction before the job becomes readable again.
         reconciled.remove(operation.jobId)
-        check(Files.notExists(journal, NOFOLLOW_LINKS))
+        check(Files.notExists(journal, NOFOLLOW_LINKS) && Files.notExists(staging, NOFOLLOW_LINKS))
         try {
-            GitStorage.replaceAtomically(journal, journalBytes)
+            GitStorage.replaceAtomicallyFromStaging(journal, staging, journalBytes) {
+                crash(GitOperationCrashPoint.BEFORE_WORKSPACE_ADMISSION_JOURNAL_RENAME)
+            }
             for (record in retirements) Files.delete(operations.resolve("${record.operationId}.json"))
             GitStorage.forceDirectory(operations)
             crash(GitOperationCrashPoint.AFTER_WORKSPACE_RETIREMENT)
-            persist(directory, operation)
+            GitStorage.replaceAtomicallyFromStaging(operations.resolve("${operation.operationId}.json"), staging, replacement)
             crash(GitOperationCrashPoint.AFTER_WORKSPACE_ADMISSION_REPLACEMENT)
             Files.delete(journal)
             GitStorage.forceDirectory(operations)
@@ -1208,9 +1212,18 @@ class ManagedGitRepositories(
     /** Undo an unacknowledged admission, including a crash after replacement but before commit. */
     private fun recoverWorkspaceAdmission(jobId: String, operations: Path) {
         val journal = operations.resolve(ADMISSION_JOURNAL)
-        if (Files.notExists(journal, NOFOLLOW_LINKS)) return
+        val staging = operations.resolve(ADMISSION_STAGING)
+        if (Files.notExists(operations, NOFOLLOW_LINKS)) return
         try {
             require(Files.isDirectory(operations, NOFOLLOW_LINKS))
+            // The admission lock serializes this single reserved name. A pre-rename file
+            // is never authoritative, even when the durable journal has not yet appeared.
+            if (!Files.notExists(staging, NOFOLLOW_LINKS)) {
+                require(Files.isRegularFile(staging, NOFOLLOW_LINKS))
+                Files.delete(staging)
+                GitStorage.forceDirectory(operations)
+            }
+            if (Files.notExists(journal, NOFOLLOW_LINKS)) return
             val value = Json.parseToJsonElement(GitStorage.read(journal, MAX_ADMISSION_JOURNAL_BYTES).toString(Charsets.UTF_8)).jsonObject
             require(value.keys == setOf("schemaVersion", "replacement", "retired") && value.int("schemaVersion") == 1)
             fun entry(value: JsonElement): Pair<GitOperationRecord, ByteArray> {
@@ -1252,7 +1265,9 @@ class ManagedGitRepositories(
             Files.deleteIfExists(file(replacement))
             GitStorage.forceDirectory(operations)
             for ((record, bytes) in retired) {
-                if (Files.notExists(file(record), NOFOLLOW_LINKS)) GitStorage.replaceAtomically(file(record), bytes)
+                if (Files.notExists(file(record), NOFOLLOW_LINKS)) {
+                    GitStorage.replaceAtomicallyFromStaging(file(record), staging, bytes)
+                }
             }
             Files.delete(journal)
             GitStorage.forceDirectory(operations)
@@ -1395,6 +1410,7 @@ class ManagedGitRepositories(
         const val MAX_QUEUED = 8
         const val MAX_RECORD_BYTES = 16 * 1024
         private const val ADMISSION_JOURNAL = ".admission-journal.json"
+        private const val ADMISSION_STAGING = ".admission-staging.tmp"
         // A valid admission owns at most MAX_OPERATIONS records; at most one retires.
         private const val MAX_ADMISSION_RETIREMENTS = 1
         private const val MAX_ADMISSION_JOURNAL_BYTES = (MAX_ADMISSION_RETIREMENTS + 1) * (MAX_RECORD_BYTES * 2 + 256)
