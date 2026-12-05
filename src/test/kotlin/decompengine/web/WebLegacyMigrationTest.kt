@@ -189,7 +189,7 @@ class WebLegacyMigrationTest {
 
     private class Server(val server: UploadServer, val executions: AtomicInteger) : AutoCloseable {
         val origin get() = "http://127.0.0.1:${server.serverPort}"
-        override fun close() = server.stopWhenIdle()
+        override fun close() { server.stop() }
     }
 
     private fun start(mode: WebUiMode, data: Path = root): Server {
@@ -271,8 +271,9 @@ class WebLegacyMigrationTest {
             start(mode).use { server ->
                 val upgraded = storageDigest()
                 sweep(server, mode, fixture)
-                server.server.awaitRequestsIdle() // An in-flight session audit append holds the loss marker at "1".
-                assertStorageKept(upgraded, storageDigest(), "opening legacy links changed stored bytes in $mode")
+                // Snapshot under the audit-append barrier: an in-flight session audit append holds the loss marker at "1".
+                assertStorageKept(upgraded, server.server.withAuditAppendsQuiesced { storageDigest() },
+                    "opening legacy links changed stored bytes in $mode")
             }
         }
     }
