@@ -86,7 +86,7 @@ SCRATCH = re.compile(r"/var/lib/decomp-oracle-ext4-reset-ci/public/g-[0-9a-f]{16
 LEASE_FIELDS = ("device", "evidenceSha256", "filesystemDevice", "filesystemType", "fragmentBytes", "initialAvailableBytes", "initialAvailableInodes", "leaseRecordSha256", "leaseRootDevice", "leaseRootInode", "maximumFilesystemBytes", "maximumFilesystemInodes", "mode", "mountFlags", "mountId", "mountPathSha256", "operationId", "ownerUid", "provider", "requestSha256", "requiredAvailableBytes", "requiredAvailableInodes", "rootInode", "schemaVersion", "scopeSha256", "shardId", "totalBytes", "totalInodes")
 PHASES = {"REGISTERED", "INTENT", "FENCED", "UNMOUNTED", "FORMAT_STARTED", "FORMATTED", "MOUNT_INTENT", "READY_PRIVATE", "EXPOSURE_INTENT", "PUBLISHED"}
 BARRIERS = {"INTENT_FSYNC", "GATE_CLOSED", "MOUNT_MOVED", "UNMOUNTED_BEFORE_COMMIT", "FORMAT_STARTED", "FORMAT_FLUSHED", "READY_RENAMED_BEFORE_FSYNC", "CANDIDATE_MOUNTED", "EXPOSURE_INTENT", "GATE_OPENED", "FORMAT_RUNNING", "SERVICE_RUNNING", "ACTION_TIMEOUT"}
-EVENT_OPERATIONS = {"broker-request", "broker-resume", "broker-finalize", "broker-status", "mount", "umount", "loop-allocate", "namespace-holder", "file-holder", "fault-arm", "barrier-observe", "signal", "property-read", "fixture-restore", "fixture-teardown", "trace-read", "state-read"}
+EVENT_OPERATIONS = {"broker-request", "broker-resume", "broker-finalize", "broker-status", "mount", "umount", "loop-allocate", "namespace-holder", "file-holder", "fault-arm", "barrier-observe", "signal", "property-read", "fixture-restore", "fixture-teardown", "trace-read", "state-read", "retire-work", "format-attempt"}
 CANARY_LABELS = {"file-holder", "namespace-holder", "mount-replacement", "alias", "nested-mount", "image-replacement", "anchor-replacement", "state-anchor", "teardown-replacement", "candidate-lease"}
 REQUIRED_DEATHS = {
     "K11": ("controller", "SERVICE_RUNNING"), "K12": ("custodian", "SERVICE_RUNNING"),
@@ -495,6 +495,34 @@ def verify_events(raw, case_id):
         _integer(event["endMonotonicNs"], event["startMonotonicNs"], 2**63 - 1, "event end")
         _integer(event["exitCode"], -128, 255, "event exit")
         details = event["details"]
+        if event["operation"] == "retire-work":
+            _keys(details, ("schemaVersion", "intentId", "invocationId", "oldMountId", "rootOpens",
+                            "oldTreeEntriesVisited", "oldContentBytesRead", "directoryScans", "contentReadCalls"),
+                  "custodian old-tree work evidence")
+            _require(event["exitCode"] == 0, "retirement observation did not succeed")
+            _integer(details["schemaVersion"], 1, 1, "work schema")
+            _hash(details["intentId"], "work intent")
+            _invocation(details["invocationId"])
+            _require(details["invocationId"] is not None, "work lacks custodian invocation")
+            _integer(details["oldMountId"], 1, 2**64 - 1, "retired mount")
+            _integer(details["rootOpens"], 1 if case_id in ("K03", "K04") else 0, 64, "observed old root opens")
+            for counter in ("oldTreeEntriesVisited", "oldContentBytesRead", "directoryScans", "contentReadCalls"):
+                _integer(details[counter], 0, 0, counter)
+            continue
+        if event["operation"] == "format-attempt":
+            _keys(details, ("schemaVersion", "intentId", "launchAttempts", "invocationId",
+                            "argvSha256", "previousHash", "selfHash"), "custodian formatter attempt")
+            _require(event["exitCode"] == 0, "formatter attempt observation did not succeed")
+            _integer(details["schemaVersion"], 1, 1, "attempt schema")
+            for name in ("intentId", "argvSha256", "previousHash", "selfHash"):
+                _hash(details[name], "attempt " + name)
+            _invocation(details["invocationId"])
+            _require(details["invocationId"] is not None, "attempt lacks custodian invocation")
+            _integer(details["launchAttempts"], 1, 1 if case_id in ("K03", "K04") else 64, "formatter launch attempts")
+            unsigned = dict(details)
+            del unsigned["selfHash"]
+            _require(_digest(canonical(unsigned, newline=False)) == details["selfHash"], "formatter attempt checksum differs")
+            continue
         _require(type(details) is dict and set(details) <= keys, "unknown measured event details")
         for name, item in details.items():
             if name in {"phaseBefore", "phaseAfter"}:
@@ -627,6 +655,25 @@ def verify_observations(receipt, artifacts):
     if case_id == "K25":
         _require(facts.get("stateAnchorReplacementRefused") is True and facts.get("stateAnchorRestored") is True, "state-anchor replacement was not refused and exactly restored")
     events = verify_events(artifacts["events.json"], case_id)
+    retirements = [event["details"] for event in events if event["operation"] == "retire-work"]
+    formatter_attempts = [event["details"] for event in events if event["operation"] == "format-attempt"]
+    if receipt["outcome"] == "reset":
+        _require(len(retirements) == len(formatter_attempts) == 1, "reset lacks exact executed work observations")
+        work, formatted = retirements[0], formatter_attempts[0]
+        _require(work["oldMountId"] == receipt["before"]["mountId"], "old-tree work is for another mount")
+        _require(work["intentId"] == formatted["intentId"], "work and formatter attempts belong to different resets")
+        _require(all(facts[key] == work[key] for key in ("oldTreeEntriesVisited", "oldContentBytesRead"))
+                 and facts["mutatorCount"] == formatted["launchAttempts"], "reported work contradicts custodian observations")
+        _require(max(attempt["formatterCount"] for attempt in attempts) <= formatted["launchAttempts"],
+                 "formatter count exceeds actual recorded attempts")
+        for record in (work, formatted):
+            _require(any(event["operation"] == "property-read" and event["exitCode"] == 0 and
+                         event["details"].get("reason") == "terminal-empty" and
+                         event["details"].get("invocationId") == record["invocationId"] for event in events),
+                     "work observation lacks an observed terminal custodian invocation")
+    else:
+        _require(not retirements and not formatter_attempts and facts["mutatorCount"] == 0,
+                 "non-reset case claims reset work")
     for attempt in attempts:
         _require(any(event["operation"] == "broker-" + attempt["action"] and event["exitCode"] == attempt["exitCode"] and event["details"].get("phaseBefore") == attempt["phaseBefore"] and event["details"].get("phaseAfter") == attempt["phaseAfter"] for event in events), "reset attempt not bound to raw measured event")
     for death in observations["deaths"]:
@@ -969,6 +1016,11 @@ def verify(reports, evidence, source_root, expected_source_commit):
         budget = service["startBudget"]
         _require(all(stamp <= capture_end for stamp in budget["timestampsMonotonicNs"]) and budget["lastTerminalMonotonicNs"] <= capture_end, "start budget timestamp exceeds actual property capture")
         if receipt["outcome"] == "reset":
+            if case_id in ("K03", "K04"):
+                for operation in ("retire-work", "format-attempt"):
+                    observed = next(event["details"] for event in events if event["operation"] == operation)
+                    _require(observed["invocationId"] == service["completedInvocationId"],
+                             "bounded-work observation is not from the successful custodian")
             _require(any(attempt["action"] == "finalize" and attempt["exitCode"] == 0 and attempt["phaseAfter"] == "PUBLISHED" and attempt["invocationId"] == service["completedInvocationId"] for attempt in receipt["observations"]["attempts"]), "published reset does not bind the retained completed invocation")
             _require(any(event["exitCode"] == 0 and event["details"].get("reason") == "terminal-empty" and event["details"].get("invocationId") == service["completedInvocationId"] and event["startMonotonicNs"] <= budget["lastTerminalMonotonicNs"] <= event["endMonotonicNs"] for event in captures), "terminal timestamp lacks the matching empty-cgroup completed-invocation observation")
         budgets[case_id] = service["startBudget"]

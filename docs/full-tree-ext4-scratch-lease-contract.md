@@ -142,8 +142,20 @@ The fixed formatter arguments and config
 require its exclusive block open before any discard, zero, or write; a hidden
 namespace mount must cause an actual `EBUSY` refusal. No recursive walk of old
 filesystem contents is used, so sparse logical size and directory depth do not
-set cleanup work. A fresh UUID and generation path prevent stale evidence from
-being admitted as the replacement filesystem.
+set cleanup work. In the qualification controller the retiring custodian
+observes actual Python filesystem calls, classified by the old mounted device
+and authenticated root identity: root metadata opens are counted, a directory
+enumeration or descendant access refuses, and any old-content read is counted
+and refuses. The monitor is scoped to the broker's old-generation admission
+and the custodian's retirement; it is not a kernel-wide syscall trace.
+The custodian durably records the retirement observation under the authority
+lock before publishing UNMOUNTED. The hosted report joins the observation to
+the retired mount, reset intent and terminal custodian, and joins the durable
+formatter launch-attempt count to the same intent and the raw formatter exec
+trace. K03 and K04 must each show a nonzero actual root-open observation from the
+successful custodian, zero old-tree entries, bytes, scans and content read
+calls, and exactly one formatter launch attempt. A fresh UUID and generation
+path prevent stale evidence from being admitted as the replacement filesystem.
 
 Durable `MOUNT_INTENT` records the protected candidate location before mounting.
 Recovery reconciles only the recorded block/UUID and owned location. The

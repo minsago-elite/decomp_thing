@@ -174,6 +174,51 @@ class FixtureTests(unittest.TestCase):
                 'before':{'scratch':'/owned/scratch'},'after':{},'outcome':'prepared'}
         return FIXTURE.Case({'active':active},number)
 
+    def test_bounded_work_observation_uses_completed_retirement_and_durable_attempt_count(self):
+        spec = importlib.util.spec_from_file_location('work_core', ROOT / 'scripts/oracle-ext4-reset.py')
+        core = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(core)
+        invocation = '1' * 32
+        intent = 'a' * 64
+        value = {'phase': 'PUBLISHED', 'previousGeneration': 2, 'intentId': intent,
+                 'old': {'mount': {'id': 42}}, 'custodian': {'invocation': invocation},
+                 'formatter': {'argvSha256': 'b' * 64}}
+        work = {'schemaVersion': 1, 'intentId': intent, 'invocationId': invocation,
+                'oldMountId': 42, 'rootOpens': 2, 'oldTreeEntriesVisited': 0,
+                'oldContentBytesRead': 0, 'directoryScans': 0, 'contentReadCalls': 0}
+        formatter = {'schemaVersion': 1, 'intentId': intent, 'invocationId': invocation,
+                     'argvSha256': 'b' * 64, 'previousHash': '0' * 64, 'launchAttempts': 1}
+
+        for fault in (None, 'entry', 'missing-root', 'wrong-mount', 'attempts'):
+            with self.subTest(fault=fault):
+                case = self.case('K04')
+                case.active['before'].update(generation='2', mountId=42)
+                # The old save-trace counter must not be the evidence source.
+                case.active['formatterCount'] = 5
+                observed, attempt = dict(work), dict(formatter)
+                if fault == 'entry':
+                    observed['oldTreeEntriesVisited'] = 1
+                elif fault == 'missing-root':
+                    observed['rootOpens'] = 0
+                elif fault == 'wrong-mount':
+                    observed['oldMountId'] = 43
+                elif fault == 'attempts':
+                    attempt['launchAttempts'] = 2
+                attempt['selfHash'] = core.sha256(core.canonical(attempt))
+                data = {'retire-work.json': core.canonical(observed), 'diagnostic.json': core.canonical(attempt)}
+                with mock.patch.object(FIXTURE, 'core', return_value=core), \
+                     mock.patch.object(FIXTURE, 'state', return_value=value), \
+                     mock.patch.object(FIXTURE, 'read_regular', side_effect=lambda path, bound: data[path.name]):
+                    if fault is None:
+                        case.observe_reset_work()
+                        self.assertEqual({'oldTreeEntriesVisited': 0, 'oldContentBytesRead': 0, 'mutatorCount': 1},
+                                         case.observations['facts'])
+                        self.assertEqual([observed, attempt], [event['details'] for event in case.events])
+                    else:
+                        with self.assertRaises(FIXTURE.QualificationError):
+                            case.observe_reset_work()
+                        self.assertEqual([], case.events)
+
     def test_both_alias_restorations_are_required_and_reported(self):
         case=self.case('K23')
         calls=[]

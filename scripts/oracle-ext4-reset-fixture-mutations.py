@@ -156,6 +156,13 @@ class Mutations:
         require(same_object(self._id(path), self.record['root']), 'original filesystem root differs')
         return row
 
+    def _authenticate_published_gate(self, actual):
+        expected = self.record['gate']
+        require(same_object(actual, expected) and
+                (actual['uid'], actual['gid']) == (expected['uid'], expected['gid']) == (0, 0) and
+                actual['mode'] == 0o711 and actual['kind'] == 'directory',
+                'original published generation gate differs')
+
     def _teardown_inventory(self, mounts, row):
         rows = self.core.current_inventory(self.state, mounts)
         require([item for item in rows if item['device'] == row['device']] == [row],
@@ -612,7 +619,7 @@ class Mutations:
         saved = PRIVATE / 'fixture-old-gate'
         self._absent(saved)
         original = self._id(self.gate)
-        require(original == self.record['gate'], 'original generation gate differs')
+        self._authenticate_published_gate(original)
         rename_noreplace(self.gate, saved)
         moved = self._original_mount(saved / 'scratch')
         replacement = self._mkdir(self.gate)
@@ -655,12 +662,12 @@ class Mutations:
         require(self.core.loop_identity(self.state['loop']['path'], self.state['owner']) == self.state['loop'],
                 'original loop changed before final fencing')
         self._expect(PRIVATE / 'image', self.state['image'])
-        self._expect(self.gate, self.record['gate'])
+        self._authenticate_published_gate(self._id(self.gate))
         row = self._original_mount(self.scratch)
         self.core.current_inventory(self.state, {str(self.scratch): row['id']})
         descriptor = os.open(self.gate, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
-            require(self.core.fd_identity(descriptor) == self.record['gate'], 'gate changed before final fence')
+            self._authenticate_published_gate(self.core.fd_identity(descriptor))
             os.fchmod(descriptor, 0); os.fsync(descriptor)
             fenced = self.core.fd_identity(descriptor)
         finally:

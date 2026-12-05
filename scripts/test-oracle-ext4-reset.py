@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -511,6 +512,89 @@ class StatePublicationTests(unittest.TestCase):
         self.assertEqual(result["old"]["generation"], 1)
         self.assertEqual(previous["old"]["generation"], 0)
 
+    def test_real_candidate_publication_authenticates_k25_and_k30_gate(self):
+        # Use finalize's real chmod and Store.publish's durable transitions.
+        # Ordinary directories replace the mounted kernel fixture in this test.
+        spec = importlib.util.spec_from_file_location("gate_mutations", ROOT / "scripts/oracle-ext4-reset-fixture-mutations.py")
+        mutations = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mutations)
+        gate = self.directory / "gate"
+        gate.mkdir()
+        scratch = gate / "scratch"
+        scratch.mkdir()
+        os.chmod(gate, 0)
+        gate_fd = self.store.open_dir(gate) if os.geteuid() == 0 else None
+        if gate_fd is None:
+            # An unprivileged test must acquire the FD before the initial fence.
+            os.chmod(gate, 0o700)
+            gate_fd = self.store.open_dir(gate)
+            os.fchmod(gate_fd, 0)
+        identity = dict(reset.fd_identity(gate_fd), uid=0, gid=0)
+        prior = copy.deepcopy(synthetic_record("READY_PRIVATE"))
+        prior["candidate"]["gate"] = identity
+        prior = self.seed(reset.seal_state(prior))
+        self.store.qualification = False
+        with patch.object(reset, "inactive_snapshot"), \
+             patch.object(reset, "verify_base", return_value=(10, 11)), \
+             patch.object(reset, "gate_closed"), \
+             patch.object(reset, "verify_live_generation", return_value=(gate_fd, 12, None)), \
+             patch.object(reset, "superblock", return_value=UUID):
+            published = reset.finalize(self.store, prior, INTENT)
+        self.assertEqual("PUBLISHED", published["phase"])
+        self.assertEqual(identity, published["candidate"]["gate"])
+        self.assertEqual(0, identity["mode"])
+        self.assertEqual(0o711, reset.fd_identity(gate_fd)["mode"])
+
+        subject = object.__new__(mutations.Mutations)
+        subject.before_cleanup = lambda: None
+        subject.state = published
+        subject.record = published["candidate"]
+        subject.gate, subject.scratch = gate, scratch
+        # Emulate only root ownership in the ordinary filesystem fixture;
+        # device, inode, mount ID, mode and renamed names remain real.
+        subject.core = types.SimpleNamespace(
+            file_identity=lambda path: dict(reset.file_identity(path), uid=0, gid=0),
+            fd_identity=lambda fd: dict(reset.fd_identity(fd), uid=0, gid=0),
+            loop_identity=lambda *args: published["loop"],
+            current_inventory=lambda *args: [],
+            mount_table=lambda: [])
+        row = published["candidate"]["mount"]
+        subject._original_mount = lambda path: row
+        subject._row = lambda *args: row
+        # The fixture's mode-000 directory is accessible to a real root helper;
+        # in this unprivileged control expose only the replacement for I/O.
+        def mkdir(path):
+            path.mkdir(mode=0o700)
+            return subject._id(path)
+        subject._mkdir = mkdir
+        with patch.object(mutations, "PRIVATE", self.directory):
+            with subject.gate_directory_replacement() as facts:
+                self.assertNotEqual(identity["inode"], subject._id(gate)["inode"])
+            self.assertTrue(facts["cleanup"])
+            self.assertEqual(identity["inode"], subject._id(gate)["inode"])
+            self.assertEqual(0o711, subject._id(gate)["mode"])
+            # Final fencing must reach alien mount validation before chmod.
+            subject._expect = lambda *args: None
+            subject._original_mount = Mock(side_effect=mutations.MutationError("original filesystem mount differs"))
+            with self.assertRaisesRegex(mutations.MutationError, "original filesystem mount differs"):
+                subject._fence_and_unmount(99)
+            self.assertEqual(0o711, reset.fd_identity(gate_fd)["mode"])
+            subject._original_mount = lambda path: row
+            subject._unmount_empty = Mock()
+            actual_descriptor_identity = subject.core.fd_identity
+            for changed in ({"inode": identity["inode"] + 1}, {"uid": 1000}, {"mode": 0}):
+                with self.subTest(changed=changed), patch.object(subject.core, "fd_identity",
+                        side_effect=lambda fd: dict(actual_descriptor_identity(fd), **changed)):
+                    with self.assertRaisesRegex(mutations.MutationError, "published generation gate differs"):
+                        subject._fence_and_unmount(99)
+                    self.assertEqual(0o711, reset.fd_identity(gate_fd)["mode"])
+                    subject._unmount_empty.assert_not_called()
+            subject._fence_and_unmount(99)
+            subject._unmount_empty.assert_called_once()
+            self.assertEqual(0, reset.fd_identity(gate_fd)["mode"])
+            # Preserve teardown test directory cleanup for an unprivileged runner.
+            os.fchmod(gate_fd, 0o700)
+
     def test_immutable_update_still_refuses_before_staging(self):
         previous = self.seed(synthetic_record("REGISTERED"))
         with self.assertRaisesRegex(reset.ResetError, "immutable state field changed"):
@@ -536,6 +620,68 @@ class StatePublicationTests(unittest.TestCase):
         self.assertEqual(self.read("state.json", reset.MAX_RECORD), reset.canonical(previous))
         self.assertFalse((self.directory / "state.next").exists())
 
+
+class OldTreeWorkTests(unittest.TestCase):
+    def test_extra_old_tree_visit_aborts_real_retirement_before_formatter(self):
+        (ROOT / "build").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / "build", prefix="old-tree-work-") as directory:
+            path = Path(directory)
+            (path / "one-entry").write_bytes(b"not read by a normal reset")
+            descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                old = dict(synthetic_record()["old"], root=reset.fd_identity(descriptor))
+                old["mount"] = dict(old["mount"], id=old["root"]["mountId"])
+                record = dict(synthetic_record(), old=old)
+                store = types.SimpleNamespace(qualification=True, publish=Mock(), command=Mock())
+                observed = None
+                def injected(*args, **kwargs):
+                    nonlocal observed
+                    observed = reset._ACTIVE_OLD_TREE
+                    # Inject one real directory visit into the executed retirement.
+                    reset._entries(descriptor)
+                    self.fail("old-tree instrumentation allowed the traversal")
+                with patch.object(reset, "old_location", return_value=reset.generation_path(0) / "scratch"), \
+                     patch.object(reset, "verify_live_generation", side_effect=injected), \
+                     patch.object(reset, "write_diagnostic") as diagnostic:
+                    with self.assertRaisesRegex(reset.ResetError, "old-tree directory enumerated"):
+                        reset.retire_old(store, record)
+                self.assertEqual(1, observed.entries)
+                self.assertEqual(1, observed.scans)
+                self.assertEqual(0, observed.bytes_read)
+                store.publish.assert_not_called()
+                store.command.assert_not_called()
+                diagnostic.assert_not_called()
+                self.assertIsNone(reset._ACTIVE_OLD_TREE)
+            finally:
+                os.close(descriptor)
+
+    def test_observation_counts_actual_root_open_and_rejects_old_content_read(self):
+        (ROOT / "build").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=ROOT / "build", prefix="old-tree-bytes-") as directory:
+            path = Path(directory)
+            (path / "content").write_bytes(b"known-test-bytes")
+            descriptor = os.open(path / "content", os.O_RDONLY)
+            root = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                old = dict(synthetic_record()["old"], root=reset.fd_identity(root))
+                old["mount"] = dict(old["mount"], id=old["root"]["mountId"])
+                with self.assertRaisesRegex(reset.ResetError, "exceeded old-tree work bound"):
+                    with reset.observe_old_tree(old) as observed:
+                        authenticated = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+                        os.close(authenticated)
+                        try:
+                            os.pread(descriptor, 99, 0)
+                        except reset.ResetError as error:
+                            refusal = str(error)
+                self.assertEqual("old-tree content read during reset", refusal)
+                self.assertEqual(1, observed.root_opens)
+                self.assertEqual(1, observed.reads)
+                self.assertEqual(1, observed.bytes_read)
+                with self.assertRaisesRegex(reset.ResetError, "exceeded old-tree work bound"):
+                    observed.evidence({})
+            finally:
+                os.close(root)
+                os.close(descriptor)
 
 class QualificationHookTests(unittest.TestCase):
     def test_normal_profile_never_reads_or_signals_a_qualification_hook(self):

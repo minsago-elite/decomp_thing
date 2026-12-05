@@ -1,5 +1,6 @@
 package decompengine.oracle.fulltree
 
+import decompengine.testing.ChildJvm
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
@@ -282,14 +283,13 @@ class FullTreeDiskScratchResetMountedTest {
             Files.setPosixFilePermissions(temp, PosixFilePermissions.fromString("rwxrwxrwx"))
             val output = Files.createTempFile(evidence, "$caseId-$mode-", ".stdout")
             val error = Files.createTempFile(evidence, "$caseId-$mode-", ".stderr")
-            val command = droppedPrincipalCommand() + listOf(
-                Path.of(System.getProperty("java.home"), "bin", "java").toString(),
-                "-Xmx128m", "-XX:-UsePerfData", "-XX:ErrorFile=$temp/hs_err_pid%p.log",
+            val probeCommand = droppedPrincipalCommand() + ChildJvm.command(
+                "-Xmx128m", "-XX:ErrorFile=$temp/hs_err_pid%p.log",
                 "-Duser.home=$temp", "-Djava.io.tmpdir=$temp", "-Djna.tmpdir=$temp",
                 "-classpath", materializedClasspath(evidence), FullTreeDiskScratchResetProbe::class.java.name,
                 caseId, sessionToken, mode, scratch, loopNode,
             ) + extraArguments
-            val builder = ProcessBuilder(command).directory(evidence.toFile())
+            val builder = ProcessBuilder(probeCommand).directory(evidence.toFile())
                 .redirectOutput(output.toFile()).redirectError(error.toFile())
             builder.environment().clear()
             builder.environment().putAll(mapOf("PATH" to "/usr/bin:/bin", "LANG" to "C", "LC_ALL" to "C", "TMPDIR" to temp.toString()))

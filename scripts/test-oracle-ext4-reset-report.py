@@ -306,7 +306,7 @@ class ReportGateTests(unittest.TestCase):
                 holders = [{"kind": {"K07": "file", "K08": "namespace", "K12": "utility"}[case_id], "pid": 2000, "startTicks": 101, "reaped": True, "refusalExitCode": 1}]
             trace_raw = self.synthetic_trace(refused=case_id == "K08", filesystem_uuid=after["filesystemUuid"]) if outcome == "reset" else b""
             trace = {"artifact": f"raw/{case_id}/formatter.trace", "sha256": GATE._digest(trace_raw), "exclusiveOpenFlags": ["O_RDONLY", "O_EXCL"] if case_id == "K08" else ["O_RDWR", "O_EXCL"] if outcome == "reset" else [], "exclusiveOpenErrno": "EBUSY" if case_id == "K08" else None, "deviceMutationCount": 0 if case_id == "K08" or outcome != "reset" else 5, "mutationsBeforeExclusiveOpen": 0, "truncated": False}
-            facts = {"oldTreeEntriesVisited": 0, "oldContentBytesRead": 0, "mutatorCount": 6 if outcome == "reset" else 0}
+            facts = {"oldTreeEntriesVisited": 0, "oldContentBytesRead": 0, "mutatorCount": 1 if outcome == "reset" else 0}
             if case_id in {"K22", "K23", "K24", "K25", "K30", "K32"}:
                 facts["restored"] = True
             if case_id == "K10":
@@ -348,6 +348,19 @@ class ReportGateTests(unittest.TestCase):
             events.append({"operation": "property-read", "startMonotonicNs": clock, "endMonotonicNs": clock + 2, "exitCode": 0, "details": {"reason": "terminal-empty" if outcome == "reset" else "final-empty", "invocationId": invocation or None}})
             clock += 10
             service = {"schemaVersion": 1, "unit": "decomp-oracle-ext4-reset-ci.service", "properties": {"ActiveState": "inactive", "SubState": "dead", "ControlGroup": "", "MainPID": "0", "InvocationID": invocation, "Result": "success", "Job": "", "ExecMainPID": "0" if case_id == "K01" else "1234", "ExecMainCode": "0" if case_id == "K01" else "1", "ExecMainStatus": "0", "StartLimitIntervalUSec": "10s", "StartLimitBurst": "5", "StartLimitAction": "none"}, "completedInvocationId": invocation, "startBudget": {"bootId": "11111111-1111-4111-8111-111111111111", "sessionId": "b" * 64, "timestampsMonotonicNs": list(budget_timestamps), "lastTerminalMonotonicNs": last_terminal}, "cgroup": {"path": "/system.slice/decomp-oracle-ext4-reset-ci.service", "exists": False, "pids": [], "children": [], "identity": None}, "bootId": "11111111-1111-4111-8111-111111111111", "retentionTarget": {"LoadState": "loaded", "ActiveState": "active", "SubState": "active", "FragmentPath": "/etc/systemd/system/decomp-oracle-ext4-reset-retain.target", "DropInPaths": "", "DefaultDependencies": "no", "After": "decomp-oracle-ext4-reset-ci.service", "Wants": "", "Requires": "", "Job": ""}}
+            if outcome == "reset":
+                intent = GATE._digest(("intent-" + case_id).encode())
+                work = {"schemaVersion": 1, "intentId": intent, "invocationId": invocation,
+                        "oldMountId": before["mountId"], "rootOpens": 2,
+                        "oldTreeEntriesVisited": 0, "oldContentBytesRead": 0,
+                        "directoryScans": 0, "contentReadCalls": 0}
+                attempt = {"schemaVersion": 1, "intentId": intent, "invocationId": invocation,
+                           "launchAttempts": 1, "argvSha256": "1" * 64, "previousHash": "0" * 64}
+                attempt["selfHash"] = GATE._digest(GATE.canonical(attempt, newline=False))
+                for operation, evidence in (("retire-work", work), ("format-attempt", attempt)):
+                    events.append({"operation": operation, "startMonotonicNs": clock,
+                                   "endMonotonicNs": clock + 1, "exitCode": 0, "details": evidence})
+                    clock += 10
             raw_artifacts = {"formatter.trace": trace_raw, "events.json": GATE.canonical({"schemaVersion": 1, "caseId": case_id, "events": events}, newline=False), "manifest.json": manifest_raw, "service.properties": GATE.canonical(service, newline=False)}
             raw_directory = self.evidence / "raw" / case_id
             raw_directory.mkdir(parents=True)
@@ -693,6 +706,35 @@ class ReportGateTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.check_bundle()
                 self.rewrite_artifact(case_id, "events.json", original)
+
+    def test_actual_work_evidence_cannot_be_replaced_by_constant_zero_facts(self):
+        self.synthetic_bundle()
+        path = self.evidence / "raw/K04/events.json"
+        original = path.read_bytes()
+        def work(value):
+            return next(event for event in value["events"] if event["operation"] == "retire-work")["details"]
+        def mutate_attempts(value):
+            attempt = next(event for event in value["events"] if event["operation"] == "format-attempt")["details"]
+            attempt["launchAttempts"] = 2
+            attempt.pop("selfHash")
+            attempt["selfHash"] = GATE._digest(GATE.canonical(attempt, newline=False))
+        for mutation in (
+                lambda v: work(v).update(oldTreeEntriesVisited=1),
+                lambda v: work(v).update(oldContentBytesRead=1),
+                lambda v: work(v).update(directoryScans=1),
+                lambda v: work(v).update(rootOpens=0),
+                lambda v: work(v).update(oldMountId=9999),
+                lambda v: work(v).update(invocationId="2" * 32),
+                lambda v: v["events"].remove(next(e for e in v["events"] if e["operation"] == "retire-work")),
+                mutate_attempts):
+            with self.subTest(mutation=mutation.__code__.co_firstlineno):
+                value = json.loads(original)
+                mutation(value)
+                self.rewrite_artifact("K04", "events.json", value)
+                with self.assertRaises(ValueError):
+                    self.check_bundle()
+                self.rewrite_artifact("K04", "events.json", original)
+        self.check_bundle()
 
     def test_reusable_trace_api_has_its_own_input_bounds(self):
         with self.assertRaises(ValueError):

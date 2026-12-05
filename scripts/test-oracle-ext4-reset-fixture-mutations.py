@@ -472,15 +472,18 @@ class PhysicalContractTests(unittest.TestCase):
         subject.gate = Path('/fixed/gate')
         subject.scratch = subject.gate / 'scratch'
         subject.state = {'loop': {'path': '/dev/loop12'}, 'owner': {}, 'image': {'id': 'image'}}
-        subject.record = {'gate': {'mode': 0o711}, 'root': {'id': 'root'}, 'underlying': {'id': 'underlying'}}
+        gate = {'device': 7, 'inode': 12, 'mountId': 5, 'kind': 'directory', 'uid': 0, 'gid': 0, 'mode': 0}
+        published = dict(gate, mode=0o711)
+        subject.record = {'gate': gate, 'root': {'id': 'root'}, 'underlying': {'id': 'underlying'}}
         events = []
         row = {'id': 42, 'device': '7:12'}
         subject.core = types.SimpleNamespace(
             loop_identity=lambda *args: subject.state['loop'],
             current_inventory=lambda *args: None,
-            fd_identity=lambda fd: {'mode': 0} if 'fence' in events else subject.record['gate'],
+            fd_identity=lambda fd: gate if 'fence' in events else published,
             mount_table=lambda: [])
         subject._expect = lambda *args: None
+        subject._id = lambda path: published
         subject._original_mount = lambda path: row
         subject._row = lambda *args: row
         def unmount_empty(path, mount, root, mounts, *, pass_fds=()):

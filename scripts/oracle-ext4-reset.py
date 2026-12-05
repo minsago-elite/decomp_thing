@@ -61,7 +61,7 @@ STATE_KEYS = frozenset(('schemaVersion', 'profileSha256', 'manifestSha256', 'slo
 BASE_PRIVATE = frozenset(('image', 'lock', 'state.json', 'state.next', 'manifest.json',
     'profile.json', 'mke2fs.conf', 'oracle-ext4-reset.py', 'quarantine', 'diagnostic.json', 'diagnostic.next'))
 QUAL_PRIVATE = frozenset(('fixture.json', 'fixture.lock', 'case-receipts', 'fault.json',
-                         'barrier.json', 'formatter.trace', 'ci-oracle-ext4-reset.py',
+                         'barrier.json', 'formatter.trace', 'retire-work.json', 'ci-oracle-ext4-reset.py',
                          'verify-oracle-ext4-reset.py',
                          'oracle-ext4-reset-install.py','oracle-ext4-reset-fixture-mutations.py',
                          'fixture-companion-image',
@@ -1324,7 +1324,199 @@ def verify_underlying(store,state):
         store.drop(fd)
 
 
-def retire_old(store,state):
+class OldTreeObservation:
+    """Qualification-only observation at the actual Python filesystem boundary.
+
+    The old filesystem is uniquely bound to a loop by the inventory checks.
+    Metadata-only opens of its exact root are expected; any old directory
+    enumeration, descendant access, or content read fails before reset can
+    report success. Fixed mount/umount utilities don't traverse old contents.
+    Observe actual returned entries/bytes, bounded to a single entry/byte on
+    a regression, rather than infer cleanliness from the fixture's input.
+    """
+    def __init__(self, old):
+        self.device = old['root']['device']
+        self.inode = old['root']['inode']
+        self.mount_id = old['mount']['id']
+        self.root_opens = self.entries = self.bytes_read = self.scans = self.reads = 0
+        self.original = {}
+        self.internal = False
+
+    def lookup(self, path, dir_fd=None):
+        if path is None:
+            return None
+        try:
+            if isinstance(path, int):
+                return os.fstat(path)
+            return self.original['stat'](path, dir_fd=dir_fd)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+
+    def is_old(self, info):
+        return info is not None and info.st_dev == self.device
+
+    def root(self, info):
+        return info.st_ino == self.inode and stat.S_ISDIR(info.st_mode)
+
+    def descendant(self, info):
+        if self.is_old(info) and not self.root(info):
+            self.entries += 1
+            fail('old-tree entry visited during reset')
+
+    def open(self, path, flags, mode=0o777, *, dir_fd=None):
+        info = self.lookup(path, dir_fd)
+        self.descendant(info)
+        if info is None and flags & os.O_CREAT:
+            parent = os.path.dirname(os.fspath(path)) or '.'
+            if self.is_old(self.lookup(parent, dir_fd)):
+                self.entries += 1
+                fail('old-tree entry creation attempted during reset')
+        if self.is_old(info) and flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+            fail('old-tree root opened for content mutation')
+        self.internal = True
+        try:
+            fd = self.original['open'](path, flags, mode, dir_fd=dir_fd)
+        finally:
+            self.internal = False
+        info = os.fstat(fd)
+        if self.is_old(info):
+            if not self.root(info):
+                os.close(fd)
+                self.entries += 1
+                fail('old-tree entry opened during reset')
+            self.root_opens += 1
+            if self.root_opens > 64:
+                os.close(fd)
+                fail('old-root observation count exceeds bound')
+        return fd
+
+    def stat(self, path, *args, **kwargs):
+        info = self.original['stat'](path, *args, **kwargs)
+        self.descendant(info)
+        return info
+
+    def lstat(self, path, *args, **kwargs):
+        info = self.original['lstat'](path, *args, **kwargs)
+        self.descendant(info)
+        return info
+
+    def scandir(self, path=None):
+        if self.is_old(self.lookup('.' if path is None else path)):
+            self.scans += 1
+            # Deliberately stop after at most the first real entry; an empty
+            # enumeration also fails because it violated the no-walk contract.
+            self.internal = True
+            try:
+                with self.original['scandir'](path) as iterator:
+                    self.entries += int(next(iterator, None) is not None)
+            finally:
+                self.internal = False
+            fail('old-tree directory enumerated during reset')
+        return self.original['scandir'](path)
+
+    def listdir(self, path=None):
+        if self.is_old(self.lookup('.' if path is None else path)):
+            self.scandir(path)  # observe at most one actual entry, never list the tree
+        return self.original['listdir'](path)
+
+    def read(self, fd, size):
+        return self._read('read', fd, size)
+
+    def pread(self, fd, size, offset):
+        return self._read('pread', fd, size, offset)
+
+    def readv(self, fd, buffers):
+        return self._readv('readv', fd, buffers)
+
+    def preadv(self, fd, buffers, offset, flags=0):
+        return self._readv('preadv', fd, buffers, offset, flags)
+
+    def _readv(self, name, fd, buffers, *args):
+        if self.is_old(os.fstat(fd)):
+            self.reads += 1
+            self.bytes_read += self.original[name](fd, [bytearray(1)], *args)
+            fail('old-tree content read during reset')
+        return self.original[name](fd, buffers, *args)
+
+    def _read(self, name, fd, size, *args):
+        if self.is_old(os.fstat(fd)):
+            self.reads += 1
+            data = self.original[name](fd, min(size, 1), *args)
+            self.bytes_read += len(data)
+            fail('old-tree content read during reset')
+        return self.original[name](fd, size, *args)
+
+    def audit(self, event, args):
+        if self.internal:
+            return
+        # Catch high-level open (including pathlib/io), saved aliases of
+        # enumeration APIs, and mmap. os.open above retains dir_fd semantics.
+        if event == 'open':
+            info = self.lookup(args[0])
+            if self.is_old(info):
+                self.descendant(info)
+                self.reads += 1
+                fail('old-tree content open during reset')
+        if event in ('os.scandir', 'os.listdir') and self.is_old(self.lookup('.' if args[0] is None else args[0])):
+            self.scans += 1
+            fail('old-tree enumeration attempted during reset')
+        if event == 'mmap.__new__' and isinstance(args[0], int) and args[0] >= 0 and self.is_old(self.lookup(args[0])):
+            self.reads += 1
+            fail('old-tree mapping attempted during reset')
+
+    def require_bounded(self):
+        if any((self.entries, self.bytes_read, self.scans, self.reads)) or self.root_opens > 64:
+            fail('retirement exceeded old-tree work bound')
+
+    def evidence(self, state):
+        self.require_bounded()
+        return {'schemaVersion': 1, 'intentId': state['intentId'],
+                'invocationId': state['custodian']['invocation'],
+                'oldMountId': self.mount_id, 'rootOpens': self.root_opens,
+                'oldTreeEntriesVisited': self.entries, 'oldContentBytesRead': self.bytes_read,
+                'directoryScans': self.scans, 'contentReadCalls': self.reads}
+
+
+_ACTIVE_OLD_TREE = None
+_OLD_TREE_AUDIT_INSTALLED = False
+
+
+def _old_tree_audit(event, args):
+    if _ACTIVE_OLD_TREE is not None:
+        _ACTIVE_OLD_TREE.audit(event, args)
+
+
+@contextlib.contextmanager
+def observe_old_tree(old):
+    global _ACTIVE_OLD_TREE, _OLD_TREE_AUDIT_INSTALLED
+    if _ACTIVE_OLD_TREE is not None:
+        fail('nested old-tree observation')
+    observed = OldTreeObservation(old)
+    if not _OLD_TREE_AUDIT_INSTALLED:
+        sys.addaudithook(_old_tree_audit)
+        _OLD_TREE_AUDIT_INSTALLED = True
+    names = ('open', 'stat', 'lstat', 'scandir', 'listdir', 'read', 'pread', 'readv', 'preadv')
+    observed.original = {name: getattr(os, name) for name in names}
+    _ACTIVE_OLD_TREE = observed
+    for name in names:
+        setattr(os, name, getattr(observed, name))
+    try:
+        yield observed
+        observed.require_bounded()
+    finally:
+        _ACTIVE_OLD_TREE = None
+        for name, function in observed.original.items():
+            setattr(os, name, function)
+
+
+def retire_old(store,state,observed=None):
+    if observed is not None or not store.qualification:
+        return _retire_old(store,state,observed)
+    with observe_old_tree(state['old']) as observed:
+        return _retire_old(store,state,observed)
+
+
+def _retire_old(store,state,observed=None):
     old = state['old']
     owner = state['owner']
     source = generation_path(old['generation'])/'scratch'
@@ -1375,12 +1567,16 @@ def retire_old(store,state):
             store.barrier('UNMOUNTED_BEFORE_COMMIT',state)
         else:
             verify_underlying(store,state)
+        if observed is not None:
+            # Record under the same authority lock before advancing past the
+            # unmounted phase; subsequent recovery can't invent a measurement.
+            write_diagnostic(store,'retire-work.json',canonical(observed.evidence(state)))
         state = store.publish(state,phase='UNMOUNTED')
     return state
 
 
 def write_diagnostic(store,name,data):
-    if name not in ('formatter.trace','diagnostic.json') or len(data) > (MAX_TRACE if name == 'formatter.trace' else MAX_RECORD):
+    if name not in ('formatter.trace','diagnostic.json','retire-work.json') or len(data) > (MAX_TRACE if name == 'formatter.trace' else MAX_RECORD):
         fail('diagnostic exceeds bound')
     usage,entries = verify_metadata_budget(store,store.current_state)
     if usage + len(data) > store.profile['metadataBytes'] or entries + 1 > 32:
@@ -1568,18 +1764,25 @@ def mount_candidate(store,state,loop_fd):
 
 
 def service_run(store,state):
-    invocation = os.environ.get('INVOCATION_ID')
-    group = service_census(store,invocation)
-    store.service = True
-    if state['phase'] in ('REGISTERED','EXPOSURE_INTENT','PUBLISHED') or state['submission']['state'] not in ('PENDING','ACKNOWLEDGED'):
-        fail('custodian invocation has no unconsumed pending intent')
-    custodian = {'invocation':invocation,'pid':os.getpid(),'startTicks':process_start(os.getpid()),
-        'cgroup':CGROUP,'cgroupIdentity':group}
-    state = store.publish(state,custodian=custodian,submission={'state':'ENTERED','job':state['submission']['job'],'invocation':invocation})
-    if state['phase'] == 'INTENT':
-        store.barrier('INTENT_FSYNC',state)
-    image_fd, loop_fd = verify_base(store,state)
-    state = retire_old(store,state) if state['phase'] in ('INTENT','FENCED') else state
+    # Start observing before custodian admission/verification, not just when
+    # the old root is about to be moved. The guard ends before formatting or
+    # inspecting the freshly created filesystem on the same device.
+    monitor = (observe_old_tree(state['old'])
+               if getattr(store,'qualification',False) and state['phase'] in ('INTENT','FENCED')
+               else contextlib.nullcontext(None))
+    with monitor as observed:
+        invocation = os.environ.get('INVOCATION_ID')
+        group = service_census(store,invocation)
+        store.service = True
+        if state['phase'] in ('REGISTERED','EXPOSURE_INTENT','PUBLISHED') or state['submission']['state'] not in ('PENDING','ACKNOWLEDGED'):
+            fail('custodian invocation has no unconsumed pending intent')
+        custodian = {'invocation':invocation,'pid':os.getpid(),'startTicks':process_start(os.getpid()),
+            'cgroup':CGROUP,'cgroupIdentity':group}
+        state = store.publish(state,custodian=custodian,submission={'state':'ENTERED','job':state['submission']['job'],'invocation':invocation})
+        if state['phase'] == 'INTENT':
+            store.barrier('INTENT_FSYNC',state)
+        image_fd, loop_fd = verify_base(store,state)
+        state = retire_old(store,state,observed) if state['phase'] in ('INTENT','FENCED') else state
     if state['phase'] == 'UNMOUNTED':
         state = store.publish(state,phase='FORMAT_STARTED')
         store.barrier('FORMAT_STARTED',state)
@@ -1654,7 +1857,12 @@ def main(argv=None):
         with opened_store(wait=5 if action == 'service-run' else 0) as store:
             state = store.load()
             if action == 'request':
-                state = request(store,state,argument)
+                if store.qualification and state['phase'] in ('REGISTERED','PUBLISHED'):
+                    old = state['candidate'] if state['phase'] == 'PUBLISHED' else state['old']
+                    with observe_old_tree(old):
+                        state = request(store,state,argument)
+                else:
+                    state = request(store,state,argument)
             elif action == 'resume':
                 state = resume(store,state,argument)
             elif action == 'finalize':

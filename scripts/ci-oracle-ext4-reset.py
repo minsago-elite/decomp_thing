@@ -43,7 +43,7 @@ BARRIERS = {'K14': 'INTENT_FSYNC', 'K15': 'GATE_CLOSED', 'K16': 'MOUNT_MOVED',
 EVENT_OPERATIONS = frozenset(('broker-request', 'broker-resume', 'broker-finalize', 'broker-status',
     'mount', 'umount', 'loop-allocate', 'namespace-holder', 'file-holder', 'fault-arm',
     'barrier-observe', 'signal', 'property-read', 'fixture-restore', 'fixture-teardown',
-    'trace-read', 'state-read'))
+    'trace-read', 'state-read', 'retire-work', 'format-attempt'))
 _CORE_MODULE = None
 
 
@@ -358,8 +358,49 @@ class Case:
                     measured['mutationsBeforeExclusiveOpen'] == 0, 'formatter did not prove exclusive-before-write')
         write_owned(CASE_ROOT / 'current' / 'formatter.trace', raw, MAX_TRACE)
         self.observations['trace'].update(measured, sha256=digest(raw))
-        self.active['formatterCount'] += 1
+        attempt = self.format_attempt_observation(value)
+        self.active['formatterCount'] = attempt['launchAttempts']
         return measured
+
+    def format_attempt_observation(self, value):
+        raw = read_regular(PRIVATE / 'diagnostic.json', MAX_JSON)
+        attempt = core().parse_format_attempt(raw)
+        require(attempt['intentId'] == value['intentId'], 'formatter attempts belong to another reset')
+        if value['formatter'] is not None:
+            require(attempt['argvSha256'] == value['formatter']['argvSha256'],
+                    'formatter attempt arguments differ from committed result')
+        return attempt
+
+    def observe_reset_work(self):
+        """Read the completed custodian's lock-bound measurements, not estimates."""
+        started = time.monotonic_ns()
+        value = state()
+        require(value['phase'] == 'PUBLISHED' and
+                str(value['previousGeneration']) == self.active['before']['generation'],
+                'work measurement is not for the completed reset')
+        work = core().parse_canonical(read_regular(PRIVATE / 'retire-work.json', MAX_JSON))
+        required = {'schemaVersion', 'intentId', 'invocationId', 'oldMountId', 'rootOpens',
+                    'oldTreeEntriesVisited', 'oldContentBytesRead', 'directoryScans', 'contentReadCalls'}
+        require(set(work) == required and work['schemaVersion'] == 1 and
+                work['intentId'] == value['intentId'] and
+                work['oldMountId'] == self.active['before']['mountId'] == value['old']['mount']['id'],
+                'old-tree measurement is not bound to the retired generation')
+        for name in ('oldTreeEntriesVisited', 'oldContentBytesRead', 'directoryScans', 'contentReadCalls'):
+            require(type(work[name]) is int and work[name] == 0, 'old-tree work exceeded its bound')
+        require(type(work['rootOpens']) is int and 0 <= work['rootOpens'] <= 64,
+                'old-root observation count exceeds bound')
+        if self.case_id in ('K03', 'K04'):
+            require(work['rootOpens'] > 0 and work['invocationId'] == value['custodian']['invocation'],
+                    'bounded-work control lacks the actual retiring custodian')
+        attempt = self.format_attempt_observation(value)
+        require(self.case_id not in ('K03', 'K04') or attempt['launchAttempts'] == 1,
+                'bounded-work control launched more than one formatter')
+        self.active['formatterCount'] = attempt['launchAttempts']
+        self.observations['facts'].update(
+            oldTreeEntriesVisited=work['oldTreeEntriesVisited'],
+            oldContentBytesRead=work['oldContentBytesRead'], mutatorCount=attempt['launchAttempts'])
+        self.event('retire-work', started, 0, **work)
+        self.event('format-attempt', started, 0, **attempt)
 
     def reset(self, *, preserve_trace=False):
         current = state()
@@ -372,8 +413,6 @@ class Case:
             self.save_trace()
         result = self.broker('finalize', state()['intentId'])
         require(result['phase'] == 'PUBLISHED', 'reset was not published')
-        self.observations['facts'].update(oldTreeEntriesVisited=0, oldContentBytesRead=0,
-                                         mutatorCount=self.active['formatterCount'])
         return result
 
     def arm(self, barrier):
@@ -487,8 +526,6 @@ class Case:
             self.terminal(success=False)
             self.disarm()
             self.reset()
-        self.observations['facts'].update(oldTreeEntriesVisited=0, oldContentBytesRead=0,
-                                         mutatorCount=self.active['formatterCount'])
 
     def no_oracle_probe(self):
         inspected = 0
@@ -725,7 +762,7 @@ class Case:
             rows = module.current_inventory(record, {str(scratch): current['mount']['id']})
             diagnostics = {}
             for name, bound in (('diagnostic.json', MAX_JSON), ('diagnostic.next', MAX_JSON),
-                                ('formatter.trace', MAX_TRACE), ('state.next', MAX_JSON)):
+                                ('retire-work.json', MAX_JSON), ('formatter.trace', MAX_TRACE), ('state.next', MAX_JSON)):
                 diagnostic = PRIVATE / name
                 try:
                     identity = module.file_identity(diagnostic)
@@ -830,7 +867,7 @@ class Case:
         def diagnostic_snapshot():
             result = {}
             for name, bound in (('diagnostic.json', MAX_JSON), ('diagnostic.next', MAX_JSON),
-                                ('formatter.trace', MAX_TRACE), ('state.next', MAX_JSON)):
+                                ('retire-work.json', MAX_JSON), ('formatter.trace', MAX_TRACE), ('state.next', MAX_JSON)):
                 path = PRIVATE / name
                 try:
                     identity = module.file_identity(path)
@@ -1022,8 +1059,6 @@ class Case:
             self.reset()
         else:
             raise QualificationError('required physical case has no implementation')
-        self.observations['facts'].update(oldTreeEntriesVisited=0, oldContentBytesRead=0,
-                                         mutatorCount=self.active['formatterCount'])
         self.active['outcome'] = outcome
         if outcome == 'teardown':
             after = dict(self.active['before'], phase='RESERVED_UNMOUNTED', gateMode=0,
@@ -1204,7 +1239,10 @@ def finish_case(case):
     if case.case_id in ('K01', 'K30'):
         trace = b''
         case.observations['trace'] = empty_observations(case.case_id)['trace']
+        require(case.active['formatterCount'] == 0, 'non-reset case ran a formatter')
+        case.observations['facts'].update(oldTreeEntriesVisited=0, oldContentBytesRead=0, mutatorCount=0)
     else:
+        case.observe_reset_work()
         trace = read_regular(CASE_ROOT / 'current' / 'formatter.trace', MAX_TRACE)
         require(digest(trace) == case.observations['trace']['sha256'], 'captured formatter trace changed')
     payloads = {'formatter.trace': trace, 'manifest.json': manifest,
