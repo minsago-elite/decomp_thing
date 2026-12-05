@@ -1521,6 +1521,14 @@ most 200 rows and retain the separate 1,000,000-byte item ceiling. Signed contin
 bind the session, job, run, revision, page size and captured metadata version. A changed
 version expires the cursor explicitly. No page cache or source body is retained.
 
+Revision listings and directory reads share a cache of parsed metadata projections.
+The service retains at most two entries with a combined 64 MiB retention budget.
+It serves oversized projections uncached and evicts the least recently used entry
+when either limit is exceeded. A hit requires the same revision reference (including
+attempt version) and matching identity, size and SHA-256 for the uploaded input,
+manifest and build contract. Hits still verify all three current captures before
+returning the projection.
+
 `revisionSources` has non-null job/run/revision bindings and
 `authority: "source-input-commitments"`. `sourceSha256` is the persisted canonical
 commitment; `metadataVersion` identifies the observed manifest/descriptor pair.

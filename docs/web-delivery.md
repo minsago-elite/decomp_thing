@@ -151,6 +151,24 @@ is rejected unless startup seeding is disabled and can never exceed the producti
 response body and rendered refusal UI. This proves the error contract, not natural
 exhaustion of the production deadline.
 
+For function-inventory qualification (#536), each cold sample uses a new packaged
+JVM and a new Chrome process/profile. The 100,000-function fixture is seeded before
+JVM launch. The normal bootstrap handoff is exchanged before timing; the timed
+interval remains the inventory action through the first 100 rendered rows. This
+measures cold application caches and browser cache/storage, not a cold operating
+system page cache. The 20 per-profile samples retain every child report and gate the
+nearest-rank p95, raw inventory failures, browser heap and incremental JVM RSS. The
+separate full structure journey still supplies the 50 interactions and navigation
+evidence for each profile.
+
+Structure reports bind the files actually read by the qualification driver to Git
+blobs in the declared source commit. Pull-request attribution is accepted only
+when that commit is the declared head or a merge commit whose parents are the
+declared base and head; push runs bind to the checked-out commit and event. The
+browser must be the installed Chrome whose executable digest, version and
+installation lock match the reviewed browser lock. Cold-sample aggregation rejects
+missing or inconsistent source, browser, archive or application identities.
+
 | Metric | Initial acceptance budget and measurement | Fixture / owner |
 | --- | --- | --- |
 | Entry payload | ≤150 KiB gzip-9 combined HTML + initial JS/CSS; ≤500 KiB gzip-9 all UI resources excluding private maps; sum exact shipped bytes and identify lazy chunks | Asset manifest; #151 #157 #219 |
@@ -263,10 +281,10 @@ ancestor, and directory and file links must align. Deep levels must state their 
 closing rule. Forced colours must keep the chevron visible. These are DOM/CDP readiness timings on the reference
 profile only; they do not measure compositor presentation, other engines or the constrained profile.
 
-Known limitation (#2054): settled data includes the JVM's per-request metadata capture of the
-whole 24,999-file manifest, because directory pages keep no snapshot cache. The p95 ≤500 ms data
-budget is therefore server-bound and is not yet repeatable. The budget is unchanged; #2054's manifest
-cache is the planned fix, and #188's gate lands with it. Local runs on a shared 20-core host on 2026-11-29:
+Historical limitation (#2054): before the #2057 manifest cache, settled data included the JVM's
+per-request metadata capture of the whole 24,999-file manifest, making the p95 ≤500 ms data
+budget server-bound and not repeatable. The cache is now integrated; the same gate and budget
+remain required. Pre-cache local runs on a shared 20-core host on 2026-11-29:
 
 | Run (load average) | Data p95 | Server TTFB p95 | Page p95 | Feedback p95 | Longest task p95 | Heap at 457 rows | Retained growth | Gate |
 |---|---|---|---|---|---|---|---|---|

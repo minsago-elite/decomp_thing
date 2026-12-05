@@ -34,6 +34,7 @@ import { focusSurvivingNotice, restoreSettledFocus, useDepartingFocus } from '..
 import { attemptOutcomeCopy as outcomeCopy, stopOutcomeCopy } from '../copy/attemptOutcome';
 import { QueuePosition, useQueueObservation } from '../jobs/QueuePosition';
 import { jobCopy } from '../copy/job';
+import { loadStructureRoute } from './loadStructureRoute';
 
 const launchModeCopy = { tools: copy.launchModeTools, agent: copy.launchModeAgent, 'evidence-only': copy.launchModeEvidenceOnly,
 } satisfies Record<NonNullable<RunData['launchSelection']>['mode'], string>;
@@ -67,6 +68,9 @@ function Details({ jobId, runId, basePath, session, view, navigation, onDeleted,
     const from = settledFrom.current; settledFrom.current = null;
     restoreSettledFocus(from, refreshControl.current);
   });
+  useEffect(() => {
+    if (run?.resultRevisionId) void loadStructureRoute().catch(() => undefined);
+  }, [run?.resultRevisionId]);
   useEffect(() => {
     const controller = new AbortController();
     const settle = () => {

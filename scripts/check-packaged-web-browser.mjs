@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { promises as fs, readFileSync, createReadStream } from 'node:fs';
-import { join, basename, dirname, isAbsolute, relative, resolve } from 'node:path';
+import { join, basename, dirname, isAbsolute, resolve } from 'node:path';
 import { createServer as createHttpServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -10,6 +10,9 @@ import { qualifyUpload, qualifyUploadFailures, qualifyMeasuredUpload } from './p
 import { seedScale, qualifyScale, dashboardFiltersWithSnapshot, evaluateBudgetGate, evaluateApiRequestBudgetGate } from './packaged-browser-scale.mjs';
 import { seedStructure, qualifyStructure, structureFailureEvidence } from './packaged-browser-structure.mjs';
 import { seedSourceTree, qualifySourceTree } from './packaged-browser-source-tree.mjs';
+import { qualifyStructureBudgets, qualifyStructureColdSample, structureColdSampleFailure } from './packaged-browser-structure.mjs';
+import { structureProfile, verifyStructureQualificationSource, verifyStructureSourceRevision, verifyStructureBrowser } from './packaged-browser-structure-cold.mjs';
+import { insideRoot, resolveBrowserTempParent, createBrowserTemp } from './packaged-browser-temp-parent.mjs';
 import { seedLive, qualifyLive } from './packaged-browser-live.mjs';
 import { qualifyLifecycle } from './packaged-browser-lifecycle.mjs';
 import { seedHistory, qualifyHistory } from './packaged-browser-history.mjs';
@@ -34,18 +37,20 @@ const { values } = parseArgs({ options: {
   mode: { type: 'string', default: 'public' },
   profile: { type: 'string' },
   'work-parent': { type: 'string', default: join(repo, 'build') },
+  'browser-temp-parent': { type: 'string', default: repo },
   'keep-workdir': { type: 'boolean', default: false },
   chrome: { type: 'string' },
   'java-home': { type: 'string' },
   python: { type: 'string', default: '/usr/bin/python3' },
   'no-sandbox': { type: 'boolean', default: false },
+  'structure-profile': { type: 'string' },
   help: { type: 'boolean', default: false },
 } });
 if (values.help) {
-  console.log('Usage: node scripts/check-packaged-web-browser.mjs --archive /absolute/distribution.zip --chrome /absolute/chrome --java-home /absolute/jdk [--mode public|session|upload|metadata|history|restart|logs|sources|source-tree|scale|git-scale|structure|live|proxy|upgrade|legacy|audit] [--profile loopback|constrained (scale) | reference|constrained (audit)] [--previous-archive /absolute/previous.zip] [--work-parent /absolute/scratch] [--keep-workdir] [--python /absolute/python3] [--no-sandbox]');
+  console.log('Usage: node scripts/check-packaged-web-browser.mjs --archive /absolute/distribution.zip --chrome /absolute/chrome --java-home /absolute/jdk [--mode public|session|upload|metadata|history|restart|logs|sources|source-tree|scale|git-scale|structure|structure-cold|live|proxy|upgrade|legacy|audit] [--structure-profile loopback|constrained] [--profile loopback|constrained (scale) | reference|constrained (audit)] [--previous-archive /absolute/previous.zip] [--work-parent /absolute/repository-scratch] [--browser-temp-parent /absolute/short-owned-directory] [--keep-workdir] [--python /absolute/python3] [--no-sandbox]');
   console.log('profile scale: loopback (default) enforces D0 loopback budgets; constrained enforces the constrained-profile budgets.');
   console.log('restart: seeded history on one JVM, graceful SIGTERM-only restart on the same installation/data/port, fresh bootstrap and serverInstanceId, then two tabs with a progress-pin stale If-Match 412. No live worker, no restart-while-running, one Chromium only.');
-  console.log('public: packaged home/Runtime/recovery; session: public plus local session journey; upload: session plus inert upload and lost-response retry; history: session plus preseeded inert multi-page attempts; sources: session plus two preseeded retained candidates browsed, previewed, highlighted and compared by keyboard; scale: exactly D0 persisted jobs, full keyboard pagination, 20 fresh-process cold loads and enforced loopback or constrained-profile budgets; structure: session plus a 100,000-function recorded revision; proxy: real Vite HMR and session journey against packaged JVM; upgrade: previous JVM to current JVM on one origin with an old tab.');
+  console.log('public: packaged home/Runtime/recovery; session: public plus local session journey; upload: session plus inert upload and lost-response retry; history: session plus preseeded inert multi-page attempts; sources: session plus two preseeded retained candidates browsed, previewed, highlighted and compared by keyboard; scale: exactly D0 persisted jobs, full keyboard pagination, 20 fresh-process cold loads and enforced loopback or constrained-profile budgets; structure: session plus a 100,000-function recorded revision, or with --structure-profile the #536 budgeted journey; structure-cold: one fresh-JVM/browser first-inventory sample (default profile loopback); proxy: real Vite HMR and session journey against packaged JVM; upgrade: previous JVM to current JVM on one origin with an old tab.');
   console.log('source-tree: session plus a persisted 24,999-file revision; lazy tree expansions and load-more pages timed against D0 feedback/data/append-task, mounted-row and heap budgets, then a 12-level layout chain at 1280px, 320px and 400% zoom.');
   console.log('git-scale: session plus a generated 10,000-commit import, real inert upload and authenticated Git API pagination/diff bounds. It does not qualify the separate unmerged Git SPA focus surface.');
   console.log('legacy: inert legacy HTML/polling with explicit test-owned state edits; no workflow execution.');
@@ -58,7 +63,7 @@ if (values.help) {
   console.log('Reports/screenshots stay in build/. Owned extraction/profile/socket directories are removed after confirmed shutdown unless --keep-workdir is set. Proxy requires npm ci --ignore-scripts under the pinned Node beforehand.');
   process.exit(0);
 }
-assert.ok(['public', 'session', 'upload', 'metadata', 'history', 'restart', 'logs', 'sources', 'source-tree', 'scale', 'git-scale', 'structure', 'live', 'proxy', 'upgrade', 'legacy', 'audit'].includes(values.mode), '--mode must be public, session, upload, metadata, history, restart, logs, sources, source-tree, scale, git-scale, structure, live, proxy, upgrade, legacy or audit');
+assert.ok(['public', 'session', 'upload', 'metadata', 'history', 'restart', 'logs', 'sources', 'source-tree', 'scale', 'git-scale', 'structure', 'structure-cold', 'live', 'proxy', 'upgrade', 'legacy', 'audit'].includes(values.mode), '--mode must be public, session, upload, metadata, history, restart, logs, sources, source-tree, scale, git-scale, structure, structure-cold, live, proxy, upgrade, legacy or audit');
 const profileChoices = { scale: ['loopback', 'constrained'], audit: ['reference', 'constrained'] };
 if (values.mode in profileChoices) {
   values.profile ??= profileChoices[values.mode][0];
@@ -131,6 +136,12 @@ for (const option of ['archive', 'chrome', 'java-home', 'python']) {
   assert.ok(values[option] && isAbsolute(values[option]), `--${option} must name an absolute existing path; see --help`);
   await fs.access(values[option]);
 }
+// Without a profile, --mode structure runs the ordinary journey; a profile selects the #536 budgeted journey.
+assert.ok(values['structure-profile'] === undefined || ['structure', 'structure-cold'].includes(values.mode),
+  '--structure-profile is only supported with --mode structure or structure-cold');
+const structureBudgetProfile = values.mode === 'structure-cold' ? values['structure-profile'] ?? 'loopback' : values['structure-profile'];
+if (structureBudgetProfile !== undefined) structureProfile(structureBudgetProfile);
+const structureQualification = structureBudgetProfile !== undefined;
 if (values.mode === 'upgrade') {
   assert.ok(values['previous-archive'] && isAbsolute(values['previous-archive']), 'upgrade requires --previous-archive as an absolute existing ZIP path');
   await fs.access(values['previous-archive']);
@@ -140,13 +151,27 @@ const archive = values.archive;
 const javaHome = values['java-home'];
 const chromeBinary = values.chrome;
 await fs.mkdir(join(repo, 'build'), { recursive: true });
-assert.ok((await fs.stat(values['work-parent'])).isDirectory(), '--work-parent must already exist');
+const workParent = await fs.realpath(values['work-parent']);
+assert.ok(insideRoot(await fs.realpath(repo), workParent) && (await fs.stat(workParent)).isDirectory(),
+  '--work-parent must resolve to an existing directory inside the repository');
+// Resolved through symbolic links and checked against the real repository root before anything is created (R6).
+const browserTempParent = await resolveBrowserTempParent(repo, values['browser-temp-parent']);
 if (values.mode === 'proxy') await fs.access(join(repo, 'frontend/node_modules/vite/bin/vite.js'));
 const sensitiveValues = [];
 const safeDiagnostic = (value) => {
   let safe = String(value).replaceAll(/#bootstrap=[A-Za-z0-9_-]+/g, '#bootstrap=[redacted]');
   for (const sensitive of sensitiveValues) if (sensitive) safe = safe.replaceAll(sensitive, '[redacted]');
   return safe;
+};
+const structureServerTimingSummary = (output) => {
+  const timings = [];
+  let overflow = 0;
+  for (const match of output.matchAll(/web-structure-timing phase=([a-z0-9-]{1,64}) elapsedNanos=(\d{1,16})/g)) {
+    const elapsedNanos = Number(match[2]);
+    if (timings.length >= 512 || !Number.isSafeInteger(elapsedNanos)) { overflow++; continue; }
+    timings.push({ phase: match[1], elapsedNanos });
+  }
+  return { timings, limit: 512, overflow };
 };
 const safeEvidence = (value) => {
   if (Array.isArray(value)) return value.map(safeEvidence);
@@ -179,8 +204,10 @@ let applicationError = '';
 let applicationOutput = '';
 let browserError = '';
 let viteError = '';
-const report = { status: 'running', mode: values.mode, ...(values.profile ? { profile: values.profile } : {}), testDirectory: root, driverNode: nodeVersion,
-  driverCommit: qualificationSource.driverCommit,
+const driverPullRequestHeadCommit = process.env.PACKAGED_WEB_SOURCE_HEAD_SHA || null;
+const driverPullRequestBaseCommit = process.env.PACKAGED_WEB_SOURCE_BASE_SHA || null;
+const report = { status: 'running', mode: values.mode, ...(values.profile ? { profile: values.profile } : {}), testDirectory: root, browserProfileDirectory: profile, startedAt: new Date().toISOString(), driverNode: nodeVersion,
+  driverCommit: qualificationSource.driverCommit, driverPullRequestHeadCommit, driverPullRequestBaseCommit,
   sourceIdentity: qualificationSource,
   tools: { node: process.execPath, chrome: chromeBinary, javaHome, python: values.python }, requests: {} };
 const launchErrors = new WeakMap();
@@ -190,6 +217,15 @@ function startOwned(command, args, options) {
   const child = spawn(command, args, options);
   child.on('error', (error) => launchErrors.set(child, error));
   return child;
+}
+
+async function processStartTimeTicks(pid) {
+  const stat = await fs.readFile(`/proc/${pid}/stat`, 'utf8');
+  const commandEnd = stat.lastIndexOf(') ');
+  assert.ok(commandEnd >= 0, 'Linux process identity record is malformed');
+  const startTimeTicks = Number(stat.slice(commandEnd + 2).trim().split(/\s+/)[19]);
+  assert.ok(Number.isSafeInteger(startTimeTicks) && startTimeTicks > 0, 'Linux process start time is unavailable');
+  return startTimeTicks;
 }
 
 async function waitFor(check, label, timeout = 20000) {
@@ -390,6 +426,8 @@ async function setupTarget({ targetId, sessionId, step, initialization, cspProbe
       sourceFile: event.sourceFile, statusCode: event.statusCode, violatedDirective: event.violatedDirective,
     }));
   });` });
+  // Qualifiers add their own bindings/scripts after setup; keep them in CDP diagnostics without a lifecycle phase.
+  state.initialize = (method, params = {}) => cdpDiagnostics.command(initialization, method, () => cdp.call(method, params, sessionId));
   await initialize('cache-policy', 'Network.setCacheDisabled', { cacheDisabled: !cacheEnabled });
   await initialize('metrics', 'Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
   state.initializationComplete = true;
@@ -505,7 +543,7 @@ async function capture(target, name, phase, expectedSize) {
 async function prepareArchive(archivePath) {
   assert.equal(work, undefined, 'Remove the previous owned extraction before preparing another archive');
   const archiveSha256 = await fileHash(archivePath);
-  work = await fs.mkdtemp(join(values['work-parent'], 'packaged-browser-work-'));
+  work = await fs.mkdtemp(join(workParent, 'packaged-browser-work-'));
   report.workDirectory = work;
   let setup;
   try {
@@ -529,7 +567,17 @@ async function prepareArchive(archivePath) {
   }
   // Gradle uses xargs with its default external echo command while parsing JVM options.
   await fs.symlink('/usr/bin/echo', join(bins, 'echo'));
-  const environment = { PATH: bins, JAVA_HOME: javaHome, LANG: 'C.UTF-8' };
+  const runtimeHome = join(working, 'jvm-home');
+  const runtimeTmp = join(working, 'jvm-tmp');
+  await fs.mkdir(runtimeHome);
+  await fs.mkdir(runtimeTmp);
+  // HOME/TMPDIR alone do not set HotSpot's directory properties. These controlled
+  // options keep the test JVM and its native extraction inside the owned workspace.
+  assert.ok(!/["\r\n]/.test(runtimeHome + runtimeTmp), 'JVM test directory cannot be represented in launcher options');
+  const structureTimingOption = ['structure', 'structure-cold'].includes(values.mode) ? ' -Ddecompengine.web.structureTiming=true' : '';
+  const environment = { PATH: bins, JAVA_HOME: javaHome, LANG: 'C.UTF-8', HOME: runtimeHome,
+    TMPDIR: runtimeTmp, TMP: runtimeTmp, TEMP: runtimeTmp,
+    JAVA_TOOL_OPTIONS: `-XX:-UsePerfData -Duser.home="${runtimeHome}" -Djava.io.tmpdir="${runtimeTmp}" -Djna.tmpdir="${runtimeTmp}"${structureTimingOption}` };
   if (values.mode === 'scale') {
     // Use the same heap ceiling for each dashboard JVM on both measurement profiles.
     environment.JAVA_OPTS = '-Xmx512m';
@@ -652,7 +700,18 @@ async function removeOwnedWork() {
 }
 
 try {
-  report.tools.chromeSha256 = await fileHash(chromeBinary);
+  if (structureQualification) {
+    report.sourceIdentity = { ...qualificationSource, ...await verifyStructureQualificationSource(repo, report.driverCommit) };
+    report.sourceIdentity.revisionBinding = await verifyStructureSourceRevision(repo, report.driverCommit);
+    report.browserIdentity = await verifyStructureBrowser({ repoRoot: repo, chromePath: chromeBinary });
+    const browserLockSource = report.sourceIdentity.files.find(file => file.path === 'scripts/web-test-browser.json');
+    if (browserLockSource?.sha256 !== report.browserIdentity.lockSha256) {
+      throw new Error('verified browser lock changed after qualification source identity capture');
+    }
+    report.tools.chromeSha256 = report.browserIdentity.executableSha256;
+  } else {
+    report.tools.chromeSha256 = await fileHash(chromeBinary);
+  }
   let installation = await prepareArchive(values.mode === 'upgrade' ? values['previous-archive'] : archive);
   recordInstallation(installation);
   const { manifest, data } = installation;
@@ -663,7 +722,10 @@ try {
   const restartFixture = values.mode === 'restart' ? await seedHistory(data) : null;
   const scaleFixture = values.mode === 'scale' ? await seedScale(data) : null;
   const gitScaleFixture = values.mode === 'git-scale' ? await seedGitScale({ repo, root }) : null;
-  const structureFixture = values.mode === 'structure' ? await seedStructure(data) : null;
+  // #536: the seed publishes the candidate's structure projection with the packaged encoder before launch.
+  const structureFixture = values.mode === 'structure' || values.mode === 'structure-cold' ? await seedStructure(data, {
+    launcher: join(installation.app, 'bin/llm_bin_patch'), cwd: installation.working, env: installation.environment }) : null;
+  if (structureFixture) report.structureProjection = structureFixture.projection;
   const sourceTreeFixture = values.mode === 'source-tree' ? await seedSourceTree(data) : null;
   const liveFixture = values.mode === 'live' ? await seedLive(data) : null;
   const populated = !!(logFixture || historyFixture || restartFixture || sourcesFixture || scaleFixture || structureFixture || sourceTreeFixture || liveFixture);
@@ -693,15 +755,16 @@ try {
 
   // Chrome places SingletonSocket under TMPDIR. Keep it short enough even on hosted
   // runners whose checkout path is /home/runner/work/<repo>/<repo>.
-  browserTmp = await fs.mkdtemp(join(repo, '.ct-'));
-  const browserTmpForProcess = relative(repo, browserTmp);
-  assert(!isAbsolute(browserTmpForProcess) && browserTmpForProcess !== '..' && !browserTmpForProcess.startsWith(`..${process.platform === 'win32' ? '\\' : '/'}`),
-    'Browser temporary directory must remain inside the repository');
+  const ownedBrowserTemp = await createBrowserTemp(browserTempParent);
+  browserTmp = ownedBrowserTemp.directory;
+  const browserTmpForProcess = ownedBrowserTemp.forProcess;
   report.browserTempDirectory = browserTmp;
   await fs.mkdir(profile);
   browser = startOwned(chromeBinary, [...(observeNativeVisibility ? [] : ['--headless=new']), '--disable-gpu', ...(values['no-sandbox'] ? ['--no-sandbox'] : []), '--no-first-run', '--no-default-browser-check', '--disable-background-networking', '--disable-extensions', '--disable-default-apps', '--disable-sync', '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1', `--user-data-dir=${profile}`, 'about:blank'], {
     cwd: repo, env: { ...process.env, TMPDIR: browserTmpForProcess }, stdio: ['ignore', 'ignore', 'pipe'],
   });
+  report.runtimeProcesses = { applicationPid: application.pid, applicationStartTimeTicks: await processStartTimeTicks(application.pid),
+    browserPid: browser.pid, browserStartTimeTicks: await processStartTimeTicks(browser.pid) };
   browser.stderr.on('data', (chunk) => { browserError = (browserError + chunk).slice(-1048576); });
   const portFile = await waitFor(async () => {
     if (browser.exitCode !== null || browser.signalCode !== null) throw new Error(`Browser exited: ${browserError}`);
@@ -1057,7 +1120,7 @@ try {
     report.requests = {};
   }
 
-  if (values.mode === 'session' || values.mode === 'upload' || values.mode === 'metadata' || values.mode === 'history' || values.mode === 'logs' || values.mode === 'sources' || values.mode === 'source-tree' || values.mode === 'scale' || values.mode === 'git-scale' || values.mode === 'structure' || values.mode === 'live' || values.mode === 'proxy') {
+  if (values.mode === 'session' || values.mode === 'upload' || values.mode === 'metadata' || values.mode === 'history' || values.mode === 'logs' || values.mode === 'sources' || values.mode === 'source-tree' || values.mode === 'scale' || values.mode === 'git-scale' || values.mode === 'structure' || values.mode === 'structure-cold' || values.mode === 'live' || values.mode === 'proxy') {
     const bootstrapUrl = await waitFor(() => applicationOutput.split(/\s+/).find((part) => part.startsWith(browserOrigin + '/nested/#bootstrap=')), 'local bootstrap handoff');
     const token = new URL(bootstrapUrl).hash.slice('#bootstrap='.length);
     sensitiveValues.push(token);
@@ -1082,6 +1145,23 @@ try {
     }
     await cdp.call('Page.navigate', { url: bootstrapUrl }, authenticated.sessionId);
     await ready(authenticated, `document.body.innerText.includes('Local session connected.')`, 'authenticated packaged session');
+    if (values.mode === 'structure-cold') {
+      assert.equal(await evaluate(authenticated, 'location.hash'), '', 'Bootstrap fragment must be scrubbed');
+      assert.equal(await evaluate(authenticated, 'localStorage.length + sessionStorage.length'), 0, 'Fresh browser profile must not retain browser storage');
+      const bootstrapFetches = await evaluate(authenticated, 'window.__sessionTestRequests');
+      assert.equal(bootstrapFetches.filter(request => request.method === 'POST').length, 1, 'The cold profile must make one bootstrap exchange');
+      assert.ok(bootstrapFetches.every(request => request.fragmentEmpty), 'Bootstrap credential must be scrubbed before fetch');
+      const cookies = (await cdp.call('Network.getCookies', { urls: [browserOrigin + '/nested/'] }, authenticated.sessionId)).cookies;
+      const localCookie = cookies.find(cookie => cookie.path === '/nested/' && cookie.httpOnly);
+      assert.ok(localCookie, 'Cold sample must use the packaged HttpOnly session cookie');
+      assert.equal(localCookie.sameSite, 'Strict');
+      report.sessionBootstrap = { authenticatedFromFreshProfile: true, handoffFragmentScrubbed: true,
+        storageEntries: 0, cookie: { httpOnly: true, sameSite: localCookie.sameSite, path: localCookie.path },
+        timedBoundary: 'click browse-recovered-functions to first 100 rendered rows' };
+      report.structureCold = await qualifyStructureColdSample({ fixture: structureFixture, makeTarget, cdp, evaluate, ready,
+        browserOrigin, applicationPid: application.pid, profile: structureBudgetProfile });
+      if (!report.structureCold.passed) throw structureColdSampleFailure(report.structureCold);
+    } else {
     if (values.mode === 'proxy') {
       await waitFor(() => hmrConnected, 'real Vite HMR connection');
       report.hmrConnected = true;
@@ -1214,7 +1294,10 @@ try {
     report.attemptHistory = { navigation: true, directReload: true, missingExplained: true, mutationRequests: 0 };
 
     if (logFixture) report.logs = await qualifyLogs({ fixture: logFixture, makeTarget, cdp, evaluate, ready, waitFor, browserOrigin });
-    if (structureFixture) report.structure = await qualifyStructure({ fixture: structureFixture, makeTarget, cdp, evaluate, ready, browserOrigin });
+    if (values.mode === 'structure') report.structure = structureQualification
+      ? await qualifyStructureBudgets({ fixture: structureFixture, makeTarget, cdp, evaluate, ready, browserOrigin,
+        applicationPid: application.pid, profile: structureBudgetProfile })
+      : await qualifyStructure({ fixture: structureFixture, makeTarget, cdp, evaluate, ready, browserOrigin });
     if (sourceTreeFixture) report.sourceTree = await qualifySourceTree({ fixture: sourceTreeFixture, makeTarget, cdp, evaluate, ready, browserOrigin });
     if (liveFixture) {
       report.liveDashboard = await qualifyLive({ fixture: liveFixture, makeTarget, cdp, evaluate, ready, waitFor, browserOrigin });
@@ -1406,6 +1489,7 @@ try {
     assert.equal(await fs.stat(data).then(() => true, () => false), values.mode === 'upload' || values.mode === 'metadata' || values.mode === 'git-scale' || populated);
     report.session = { authenticated: true, cookie: { httpOnly: true, sameSite: 'Strict', path: '/nested/', secure: false }, fragmentRemovedBeforeFetch: true, restoredAfterReload: true, explicitLogoutRequests: 1, successfulExchangeRequests: 1, consumedLinkRequests: 1, automaticMutationRetries: 0, storageEntries: 0, installationUnchanged: true, jobDataCreated: values.mode === 'upload' || values.mode === 'metadata' || values.mode === 'git-scale' || populated };
     report.requests.authenticated = authenticated.requests;
+    }
   }
 
   if (scaleFixture) {
@@ -1494,6 +1578,16 @@ try {
   if (values.mode === 'restart' && application && forcedKill.has(application)) {
     report.status = 'failed'; report.forcedShutdown = true; process.exitCode = 1;
   }
+  // A cold sample or profiled journey whose Chrome or JVM needed SIGKILL did not stop cleanly, so its verdict fails;
+  // the cleanup outcome below is still recorded (R4).
+  if ((values.mode === 'structure-cold' || values.mode === 'structure') && structureQualification) {
+    const forcedShutdownProcesses = [['browser', browser], ['application', application]]
+      .filter(([, child]) => child && forcedKill.has(child)).map(([name]) => name);
+    if (forcedShutdownProcesses.length) {
+      report.status = 'failed'; report.forcedShutdown = true; report.forcedShutdownProcesses = forcedShutdownProcesses;
+      process.exitCode = 1;
+    }
+  }
   recordCleanupTruth(report, { cleanup, workCleanup: 'pending' });
   if (!report.shutdownConfirmed) {
     report.status = 'failed';
@@ -1516,6 +1610,7 @@ try {
       process.exitCode = 1;
     }
   }
+  if (values.mode === 'structure' || values.mode === 'structure-cold') report.structureServerTiming = structureServerTimingSummary(applicationError);
   report.cdpLateSettlements = cdp ? cdp.lateEvidence() : { settlements: [], dropped: 0 };
   // Scrubbed, bounded and lossless (#1882): report.json stays within 512 KiB, with any larger
   // evidence in digest-referenced parts; a failed publication leaves a failure record and throws.
