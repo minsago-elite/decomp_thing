@@ -71,6 +71,8 @@ class WebArtifactCatalogTest {
         val catalog = WebArtifactCatalog(store)
         val page = catalog.page("session", jobId, null, "/nested/")
         val listed = items(page)
+        assertEquals(listOf("exploration-report", "progress-journal", "source-manifest", "build-contract", "source-archive"),
+            page.getValue("catalogedFamilies").jsonArray.map { it.jsonPrimitive.content })
         // Attempts in creation order, then fixed family order; the stray path is never considered.
         assertEquals(listOf("exploration-report", "progress-journal", "source-manifest", "build-contract", "source-archive"), listed.map { field(it, "family") })
         assertEquals(listOf("run_a", "run_a", "run_b", "run_b", "run_b"), listed.map { it.getValue("binding").jsonObject.getValue("runId").jsonPrimitive.content })

@@ -186,7 +186,7 @@ internal storage optimization and must not merge identity, permissions or histor
 | `GET`, `HEAD R/revisions/{revisionId}/source-diff/file` | `200 sourceFileDiff` | One classified pair (`baseFileId` and/or `headFileId`), bounded hunk pages and explicit binary/oversize/budget states; #550 |
 | `GET`, `HEAD R/revisions/{revisionId}/source-diff/patch` | `200 application/octet-stream` | Complete unified diff of one text comparison, no Range or conditional headers; #550 |
 | `GET`, `HEAD R/revisions/{revisionId}/source-search` | `200 sourceSearch` | Explicit revision and query/byte/result/deadline bounds over canonical inputs; replaces the reserved `V/search`; #547, #548 |
-| `GET`, `HEAD J/artifacts` | `200 artifacts` | Fixed attempt families; optional `runId`, with `revisionId` only together with `runId`; #551 |
+| `GET`, `HEAD J/artifacts` | `200 artifacts` | Fixed attempt families; optional `runId`, with `revisionId` only together with `runId`; `include=validation-receipt` enables bound repair receipts; #551 |
 | `GET`, `HEAD J/artifacts/{artifactId}` | `200 artifact` | One cataloged artifact descriptor; #551 |
 | `GET`/`HEAD J/artifacts/{artifactId}/content` | `200`, `206`, `304` bytes | Digest-bound pinned stream, single byte range, strong ETag preconditions; #552 |
 | `GET`, `HEAD R/revisions/{revisionId}/source-archive` | `200 sourceArchive` | Revision, recorded build, acceptance, archive digest, verification state and Git mapping before download; #554, #556 |
@@ -1858,13 +1858,15 @@ replaced, tree-mismatched and `.git`-carrying archives never receive the verifie
 job's attempts through the private session read policy. The families are the exploration
 report (`exploration.json`), progress journal (`agent-progress.json`), source manifest
 (`source-tree/source_tree_manifest.json`), build contract (`source-tree/reports/build_contract.json`)
-and source archive (`source-tree.zip`) under each attempt's own report namespace. Other
-retained files are not cataloged. No request supplies a path: the catalog considers only
-attempts in the job's durable snapshot and only these names, and entries never contain host
-paths. `runId` restricts the catalog to one attempt; `revisionId` is accepted only together
+and source archive (`source-tree.zip`). For a completed repair with a durable repair binding,
+the catalog also serves the primary validation receipt. The server derives its path in the
+attempt's source tree from the recorded validation invocation and receipt digest.
+`runId` restricts the catalog to one attempt. `revisionId` is accepted only together
 with `runId`, must equal that attempt's persisted candidate revision, and restricts the
-catalog to the revision-bound source families. Unknown attempts and mismatched revisions
-return 404; other parameters, repeated keys and invalid limits return 422.
+catalog to the revision-bound families. A page advertises `validation-receipt` in `catalogedFamilies`
+only when the request opts in with `include=validation-receipt` and the selection includes a repair bound to its own job, run and candidate revision. Omit the parameter to receive the original v1 family set, including on receipt-bearing jobs. Continuations require the same capability selection.
+Ordinary job, run and revision selections retain their original v1 family lists. Unknown attempts and
+mismatched revisions return 404. Other parameters, repeated keys and invalid limits return 422.
 
 Each page inspects at most 200 candidates in attempt creation order and fixed family
 order, returns at most `limit` (default 50, maximum 200) entries and reserves at most 512 MiB
@@ -1880,9 +1882,12 @@ another session or filter returns `400 INVALID_CURSOR`, and a changed attempt se
 candidate revision returns `410 CURSOR_EXPIRED`.
 
 Entries reuse the `artifact` DTO with `family` and `verification`. `sizeBytes` and `sha256`
-are measured from the current bytes during the listing. No independently persisted digest
-exists for these families, so every listed digest is a server observation and the catalog
-never claims byte verification. `verification: "source-inventory-checked"` appears only for
+are measured from the current bytes during the listing. For a validation receipt the server checks
+the bytes against the completed attempt's independently persisted `receiptSha256`. A match
+yields `verification: "attempt-commitment-checked"`. Changed bytes count towards
+`unavailableFiles` and requests using the committed ID return `409 ARTIFACT_CHANGED`.
+
+`verification: "source-inventory-checked"` appears only for
 the source manifest or build contract of a revision-bound attempt when the revision source
 capture confirmed that the source inputs those files record reproduce the persisted
 candidate's source commitment. That check does not cover their other bytes (formatting or
@@ -1893,7 +1898,7 @@ the request, including negative results. If the shared read budget cannot admit 
 capture, the artifact remains `not-verified`; this does not claim corrupt source inputs.
 Inventory reads share the exchange cancellation/deadline boundary and do not hold the job
 service monitor during IO. Detail requests share their 4 GiB read budget with optional capture.
-Neither state verifies compilation, behavior, archive contents or accepted reconstruction.
+These checks establish artifact identity. Compilation, behavior and acceptance require separate evidence.
 The artifact ID is `<family>_<job/run binding>_<sha256>`, so it is stable for the same bytes
 and the existing exploration report descriptor names the same artifact. `GET`/`HEAD
 J/artifacts/{artifactId}` re-hashes the current bytes: missing artifacts return 404 and
@@ -1909,7 +1914,18 @@ the response is 409. `ETag` is the strong `"<sha256>"` of the bytes actually ser
 repeats the served representation's digest, `X-Decomp-Artifact-SHA256` the stored artifact's
 digest (the ID's commitment) and `X-Decomp-Content-Projection` is `verbatim` or `redacted`.
 
-Server-produced report families (exploration report and progress journal) are never served raw.
+For a validation receipt, `redacted` means a typed JSON summary containing the receipt schema
+version, recorded outcome, case count, match result and cleanup status. The server omits process
+inputs, outputs, commands, paths and opaque fields. Catalog, detail and content use the same
+bounded parser on digest-checked bytes. Unsupported or malformed summaries are marked
+`unavailable`. The generated-C producer caps the entire encoded receipt at the smaller of its
+configured index-evidence byte budget and 64 MiB (67,108,864 bytes). The catalog accepts stored
+receipts up to and including 64 MiB. A larger file counts toward `unavailableFiles`, and detail
+and content return `409 ARTIFACT_CHANGED` before reading its body. The ETag and byte ranges
+apply to the summary. Legacy attachments serve summaries for published primary receipts and
+return 404 for unpublished receipt files, including canonical names absent from the selected report directory’s graph and the producers’ temporary names. A primary differing from its observation’s recorded size or SHA-256 returns 409.
+
+The exploration report and progress journal use the shared redacted report projection.
 Their first pass buffers the stored bytes within the redacted-report limit (64 MiB, the legacy
 report ceiling; progress journals keep their 2 MiB journal read limit) under the shared download
 admission and request cancellation, confirms the stored digest (`409 ARTIFACT_CHANGED` otherwise,

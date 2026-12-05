@@ -59,7 +59,8 @@ request rechecks its own capacities before launch. An ordinary filesystem direct
 Build and full-corpus output share `maximumBehaviorOutputBytes`, with per-scope stdout/stderr caps.
 Behavior scopes also obey `maximumBehaviorExecutionMillis` and the remaining enclosing deadline.
 Compiler scopes use the remaining deadline and operator process/memory/CPU/file limits. Receipts
-are capped by `maximumIndexEvidenceBytes` and the strict JSON hard limit of 64 MiB. Truncation cannot
+use the smaller of `maximumIndexEvidenceBytes` and 64 MiB (67,108,864 bytes) as the
+inclusive ceiling for the entire canonical UTF-8 document, including encoded process streams. Truncation cannot
 produce an accepted full-corpus proof. The existing repair budget/recovery schema is unchanged.
 
 The current JDK process result cannot distinguish a high explicit exit code from the conventional

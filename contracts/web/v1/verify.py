@@ -454,9 +454,9 @@ def check_source_search(data: dict) -> None:
 
 
 ARTIFACT_FAMILY_CODES = {"exploration-report": "exploration", "progress-journal": "progress", "source-manifest": "manifest",
-                         "build-contract": "contract", "source-archive": "archive"}
-# Server-produced reports are served only through the shared redacted report projection.
-REDACTED_ARTIFACT_FAMILIES = {"exploration-report", "progress-journal"}
+                         "build-contract": "contract", "source-archive": "archive", "validation-receipt": "receipt"}
+# Server-produced reports and validation receipts are served only through the shared redacted report projection.
+REDACTED_ARTIFACT_FAMILIES = {"exploration-report", "progress-journal", "validation-receipt"}
 
 
 def check_artifact_href(item: dict) -> None:
@@ -485,6 +485,9 @@ def check_catalog_artifact(item: dict) -> None:
     if item["verification"] == "source-inventory-checked" and (item["family"] not in ("source-manifest", "build-contract")
                                                           or item["binding"]["revisionId"] is None):
         raise ValueError("only revision-bound source metadata can be verified against a revision commitment")
+    if (item["family"] == "validation-receipt") != (item["verification"] == "attempt-commitment-checked") or \
+            (item["family"] == "validation-receipt" and item["binding"]["revisionId"] is None):
+        raise ValueError("only a revision-bound validation receipt matches its attempt's recorded commitment")
 
 
 def check_source_archive(data: dict) -> None:
