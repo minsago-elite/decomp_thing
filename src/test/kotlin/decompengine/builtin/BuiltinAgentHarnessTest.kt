@@ -64,6 +64,10 @@ class BuiltinAgentHarnessTest {
         assertEquals(10L, usage.reportedOutputTokens)
         assertEquals(55L, receipt.requireResult().usage!!.inputTokens)
         assertEquals(17L, receipt.requireResult().usage!!.outputTokens)
+        assertEquals(20L, receipt.requireResult().usage!!.reportedInputTokens)
+        assertEquals(10L, receipt.requireResult().usage!!.reportedOutputTokens)
+        assertEquals(35L, receipt.requireResult().usage!!.estimatedInputTokens)
+        assertEquals(7L, receipt.requireResult().usage!!.estimatedOutputTokens)
     }
 
     @Test fun `failed streamed model turn adds only its estimate to earlier reported usage`() {

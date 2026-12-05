@@ -87,12 +87,15 @@ class ModelRequest(
     val limits: ModelCallLimits = ModelCallLimits(),
     val cancellation: AgentCancellation = AgentCancellation.NONE,
     secrets: Collection<String> = emptyList(),
+    /** Aggregate input allowance for this call, including retries; distinct from per-wire byte cap. */
+    val inputTokenAllowance: Long? = null,
 ) {
     val schemaVersion = MODEL_PROVIDER_CONTRACT_VERSION
     val messages: List<ModelMessage> = Collections.unmodifiableList(ArrayList(messages))
     val tools: List<ModelToolDefinition> = Collections.unmodifiableList(ArrayList(tools))
     internal val secrets: List<String> = Collections.unmodifiableList(secrets.filter { it.isNotEmpty() }.distinct())
     init {
+        require(inputTokenAllowance == null || inputTokenAllowance >= 0)
         require(this.messages.isNotEmpty()) { "Model request requires messages" }
         require(this.tools.map { it.name }.distinct().size == this.tools.size) { "Duplicate model tool" }
     }

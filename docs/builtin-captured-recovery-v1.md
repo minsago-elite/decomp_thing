@@ -22,10 +22,11 @@ A resuming `BuiltinCapturedRepairHarness` requires the `expectedAcceptedRevision
 supplied independently of the journal configuration. It must be a lowercase SHA-256 digest that
 matches both the trusted journal identity and the checkpoint; a missing or different value stops
 before checkpoint access, restoration or provider execution. This is a continuation precondition,
-not proof that a workflow accepted or published that revision. Schema-1, schema-2 and schema-3
+not proof that a workflow accepted or published that revision. Schema-1 and schema-2
 states are rejected rather than migrated, even when their journal and commitment are valid. Schema 2
 already bound the repair tool authority; schema 1 lacked that binding. Neither binds the provider
-identity, logical stage or accepted revision. Schema 3 lacks reconciled usage subtotals.
+identity, logical stage or accepted revision. Schema 3 restores reconciled usage by replaying committed response
+accounting without replaying model or tool effects.
 
 During resume, the loop first verifies the journal, state, request and tool authority as described
 in the [checkpoint contract](builtin-checkpoint-v1.md). The adapter then:

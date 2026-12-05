@@ -306,7 +306,7 @@ internal class BuiltinJournal private constructor(
 
         /** Revalidate the entire inspected file under a new exclusive lock before retaining append authority. */
         fun reopenCheckpoint(configuration: BuiltinJournalConfiguration, request: AgentExecutionRequest,
-            expected: BuiltinJournalCommitment, secrets: List<String>): Pair<BuiltinJournal, JsonObject> {
+            expected: BuiltinJournalCommitment, secrets: List<String>): Triple<BuiltinJournal, JsonObject, List<JsonObject>> {
             var lease: BuiltinJournalLeases.Lease? = null
             var channel: FileChannel? = null
             var transferred = false
@@ -332,7 +332,7 @@ internal class BuiltinJournal private constructor(
                 val journal = BuiltinJournal(configuration, lease, channel, lock, key, redactor)
                 journal.count = expected.records; journal.bytes = expected.bytes; journal.head = expected.headSha256
                 journal.tail = scanned.carry
-                val restored = journal to inspection.records.last().getValue("payload").jsonObject
+                val restored = Triple(journal, inspection.records.last().getValue("payload").jsonObject, inspection.records)
                 transferred = true
                 return restored
             } catch (refused: BuiltinSecretAdmissionException) {

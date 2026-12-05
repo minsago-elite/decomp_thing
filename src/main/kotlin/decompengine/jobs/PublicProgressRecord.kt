@@ -69,7 +69,7 @@ internal fun publicProgressRecord(record: JsonObject, allowMissingKind: Boolean 
     val privateLabels = setOf("taskId", "workflowRunId", "revisionId", "path", "text")
     val digests = setOf("taskIdSha256", "workflowRunIdSha256", "revisionIdSha256", "requestSha256", "sessionIdSha256",
         "toolCallIdSha256", "permissionIdSha256", "messageIdSha256", "acceptedRevisionSha256", "contentSha256", "afterSha256")
-    val counts = setOf("inputTokens", "outputTokens", "cachedInputTokens", "toolCalls", "contextUsedTokens", "contextWindowTokens", "chunkCharacters", "entryCount")
+    val counts = setOf("inputTokens", "outputTokens", "reportedInputTokens", "reportedOutputTokens", "estimatedInputTokens", "estimatedOutputTokens", "cachedInputTokens", "toolCalls", "contextUsedTokens", "contextWindowTokens", "chunkCharacters", "entryCount")
     val booleans = setOf("completed", "validationPending", "sourceSequenceGap", "textOmitted", "messageTrackingExhausted", "entriesTruncated")
     var omitted = 0
     fun omit() { omitted = Math.addExact(omitted, 1) }
@@ -163,7 +163,7 @@ internal fun replayProgressRecord(record: JsonObject): JsonObject {
         // JDK date parsers include their raw input in the exception message and cause.
         throw IllegalArgumentException("historical progress record contains invalid time metadata")
     }
-    val numericFields = setOf("inputTokens", "outputTokens", "cachedInputTokens", "toolCalls",
+    val numericFields = setOf("inputTokens", "outputTokens", "reportedInputTokens", "reportedOutputTokens", "estimatedInputTokens", "estimatedOutputTokens", "cachedInputTokens", "toolCalls",
         "contextUsedTokens", "contextWindowTokens", "chunkCharacters", "entryCount")
     return buildJsonObject {
         put("sequence", record.getValue("sequence"))

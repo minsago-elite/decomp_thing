@@ -16,13 +16,13 @@ EXPECTED = {
     "decompengine.builtin.BuiltinCapturedContextToolsTest": 15,
     "decompengine.builtin.BuiltinContextPackageTest": 8,
     "decompengine.builtin.BuiltinJournalTest": 16,
-    "decompengine.builtin.BuiltinCheckpointTest": 19,
+    "decompengine.builtin.BuiltinCheckpointTest": 20,
     "decompengine.builtin.BuiltinDeterminismTest": 4,
     "decompengine.builtin.BuiltinCapturedResumeTest": 9,
     "decompengine.builtin.BuiltinSourceStoreTest": 9,
     "decompengine.builtin.BuiltinInvocationArchiveTest": 15,
     "decompengine.builtin.BuiltinTerminalToolsTest": 8,
-    "decompengine.builtin.provider.OpenAiCompatibleModelProviderTest": 28,
+    "decompengine.builtin.provider.OpenAiCompatibleModelProviderTest": 30,
 }
 
 

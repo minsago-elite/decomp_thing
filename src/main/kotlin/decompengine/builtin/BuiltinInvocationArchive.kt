@@ -74,12 +74,14 @@ internal class BuiltinInvocationArchiveLimits(
     }
 }
 
+private const val BUILTIN_ARCHIVE_WRITER_VERSION = 2
+
 /** A portable immutable invocation artifact. Workflow acceptance is deliberately a different artifact. */
 internal class BuiltinInvocationArchiveDocument private constructor(raw: ByteArray, val verified: VerifiedBuiltinInvocationArchive) {
     private val raw = raw.copyOf()
     val bytes get() = raw.copyOf()
     val sha256 = checkpointHash(raw)
-    val schemaVersion = 1
+    val schemaVersion = BUILTIN_ARCHIVE_WRITER_VERSION
 
     companion object {
         /** [secrets] is the active redaction policy; export never relies on the rules a prefix was written under. */
@@ -118,7 +120,7 @@ internal class BuiltinInvocationArchiveDocument private constructor(raw: ByteArr
                 is AgentExecutionOutcome.Failed -> "failed-${value.failure.kind.name}"
             }
             val json = buildJsonObject {
-                put("schemaVersion", 2); put("kind", "builtin-invocation-archive")
+                put("schemaVersion", BUILTIN_ARCHIVE_WRITER_VERSION); put("kind", "builtin-invocation-archive")
                 put("identity", archiveIdentity); put("releaseQualified", false)
                 putJsonObject("receipt") {
                     put("outcome", outcome); put("stop", loop.stop.name); put("cleanupComplete", loop.cleanupComplete)
@@ -169,7 +171,7 @@ internal fun verifyBuiltinInvocationArchive(bytes: ByteArray, identity: BuiltinI
     check(bytes.size <= limits.maximumBytes)
     val root = parseProviderObject(bytes.decodeToString(throwOnInvalidSequence = true), limits.maximumBytes)
     check(root.keys == setOf("schemaVersion", "kind", "identity", "releaseQualified", "receipt", "commitment", "records"))
-    val reconciled = root["schemaVersion"] == JsonPrimitive(2)
+    val reconciled = root["schemaVersion"] == JsonPrimitive(BUILTIN_ARCHIVE_WRITER_VERSION)
     check((reconciled || root["schemaVersion"] == JsonPrimitive(1)) && root["kind"] == JsonPrimitive("builtin-invocation-archive"))
     check(root["identity"] == identity.json() && root["releaseQualified"] == JsonPrimitive(false))
     val committed = root.getValue("commitment").jsonObject
@@ -273,7 +275,17 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
     var failureRecorded = false
     var finish: String? = null
     var validation: String? = null
-    records.forEach { record ->
+    // A migrated schema-3 prefix remains byte-for-byte committed; later records must carry partitions.
+    val legacyThrough = records.indexOfLast { record ->
+        record["kind"] == JsonPrimitive("CHECKPOINT") &&
+            record["payload"]?.jsonObject?.get("resumeState")?.jsonObject?.get("version") == JsonPrimitive(3)
+    }
+    if (reconciled && legacyThrough >= 0) {
+        check(records.getOrNull(legacyThrough + 1)?.get("kind") == JsonPrimitive("RESUME"))
+        val aggregate = records[legacyThrough].getValue("payload").jsonObject.getValue("resumeState").jsonObject.getValue("usage").jsonObject
+        rebuildLegacyCheckpointUsage(records.subList(0, legacyThrough + 1), aggregate)
+    }
+    records.forEachIndexed { index, record ->
         val value = record.getValue("payload").jsonObject
         when (BuiltinJournalKind.valueOf(record.getValue("kind").jsonPrimitive.content)) {
             BuiltinJournalKind.MODEL_REQUEST -> {
@@ -294,7 +306,7 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
                 val output = usage.getValue("outputTokens").jsonPrimitive.long
                 check(input >= 0 && output >= 0)
                 inputTokens = Math.addExact(inputTokens, input); outputTokens = Math.addExact(outputTokens, output)
-                if (reconciled) reconciledUsage += readModelUsage(usage)
+                if (reconciled) reconciledUsage += if (index <= legacyThrough) readLegacyResponseUsage(usage) else readModelUsage(usage)
                 else check(usage.keys.intersect(BUILTIN_USAGE_SUBTOTAL_KEYS).isEmpty())
                 finish = value.getValue("finishReason").jsonPrimitive.content
             }
@@ -306,7 +318,9 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
             BuiltinJournalKind.CHECKPOINT -> {
                 if (reconciled) {
                     val checkpoint = value["resumeState"]?.jsonObject ?: value
-                    check(readModelUsage(checkpoint.getValue("usage").jsonObject) == reconciledUsage)
+                    val usage = checkpoint.getValue("usage").jsonObject
+                    if (index <= legacyThrough) checkLegacyAggregate(usage, reconciledUsage)
+                    else check(readModelUsage(usage) == reconciledUsage)
                 }
             }
             BuiltinJournalKind.POLICY -> { policy = value; policyCalls++ }

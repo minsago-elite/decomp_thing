@@ -36,7 +36,9 @@ schema vocabulary used by current built-in tools is interpreted; archive-authore
 and other executable or unsupported schema extensions are rejected. Archive schema 2 additionally
 reconciles reported and estimated input/output subtotals from MODEL_RESPONSE and MODEL_FAILURE
 records against every checkpoint and the terminal receipt, including failed invocations. Schema 1
-artifacts remain verifiable with their original aggregate-only accounting; no subtotals are inferred.
+artifacts remain verifiable with their original aggregate-only accounting. Archives of resumed
+schema-3 checkpoints preserve the original historical records, reconstruct their partitions from
+per-response flags, and validate their aggregate before checking newer records.
 
 The verifier performs no filesystem access or tool execution. The resulting immutable artifact can
 be verified after its runtime journal is removed. Edits, missing/reordered/duplicate records, altered

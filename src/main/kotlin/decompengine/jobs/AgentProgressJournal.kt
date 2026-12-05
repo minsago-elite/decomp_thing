@@ -261,6 +261,10 @@ class AgentProgressJournal private constructor(
                             outcome.result.usage?.let { usage ->
                                 usage.inputTokens?.let { put("inputTokens", it) }
                                 usage.outputTokens?.let { put("outputTokens", it) }
+                                usage.reportedInputTokens?.let { put("reportedInputTokens", it) }
+                                usage.reportedOutputTokens?.let { put("reportedOutputTokens", it) }
+                                usage.estimatedInputTokens?.let { put("estimatedInputTokens", it) }
+                                usage.estimatedOutputTokens?.let { put("estimatedOutputTokens", it) }
                                 usage.cachedInputTokens?.let { put("cachedInputTokens", it) }
                                 usage.toolCalls?.let { put("toolCalls", it) }
                                 usage.wallClock?.let { put("wallClock", it.toString()) }

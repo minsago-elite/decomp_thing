@@ -481,7 +481,8 @@ class WorkflowAttemptStoreTest {
             val running = store.transition(job, queued.attempt.runId, queued.attempt.version, WorkflowTransition.Start)
             val finished = store.transition(job, running.attempt.runId, running.attempt.version,
                 WorkflowTransition.Finish(WorkflowRunState.FAILED, WorkflowTerminalReason.LIMIT_EXHAUSTED,
-                    WorkflowCandidate("candidate_partial", SHA), WorkflowUsage(inputTokens = ULong.MAX_VALUE)))
+                    WorkflowCandidate("candidate_partial", SHA), WorkflowUsage(inputTokens = ULong.MAX_VALUE,
+                        reportedInputTokens = ULong.MAX_VALUE - 8uL, estimatedInputTokens = 8uL)))
             first = finished.attempt
             second = store.create(job, finished.snapshot.version,
                 NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, LIMITS, "revision_input", "harness_acp", first.runId)).attempt

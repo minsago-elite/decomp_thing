@@ -184,9 +184,9 @@ class BuiltinAgentHarness(
                 if (resume == null) journal = journalConfiguration?.let { BuiltinJournal.open(it, request, secrets) }
                 else {
                     val commitment = checkpointStore.read(resume)
-                    val (opened, payload) = BuiltinJournal.reopenCheckpoint(checkNotNull(journalConfiguration), request, commitment, secrets)
+                    val (opened, payload, committedRecords) = BuiltinJournal.reopenCheckpoint(checkNotNull(journalConfiguration), request, commitment, secrets)
                     journal = opened
-                    restoreCheckpoint(payload)
+                    restoreCheckpoint(payload, committedRecords)
                 }
                 stop = loop()
             } catch (abort: BuiltinAbort) {
@@ -205,6 +205,9 @@ class BuiltinAgentHarness(
                     ModelFailureKind.MODEL_UNAVAILABLE, ModelFailureKind.RATE_LIMIT -> AgentFailureKind.UNAVAILABLE
                     else -> AgentFailureKind.PROTOCOL
                 }
+            } catch (_: BuiltinCheckpointUsageMismatch) {
+                stop = BuiltinStop.INVALID_ACTION
+                failureKind = AgentFailureKind.PROTOCOL
             } catch (_: Exception) {
                 stop = BuiltinStop.TOOL_FAILED
                 failureKind = AgentFailureKind.INTERNAL
@@ -264,7 +267,9 @@ class BuiltinAgentHarness(
                 changes = changes, session = checkpoint.takeIf { stop == BuiltinStop.SUSPENDED }?.let {
                     AgentSessionReference(implementationIdentifier(), it.headSha256, "${it.records}:${it.headSha256}")
                 }, usage = AgentUsage(inputTokens, outputTokens, toolCalls = toolCalls,
-                    wallClock = Duration.ofNanos(priorWallClockNanos + maxOf(0, System.nanoTime() - started))),
+                    wallClock = Duration.ofNanos(priorWallClockNanos + maxOf(0, System.nanoTime() - started)),
+                    reportedInputTokens = reconciledUsage.reportedInputTokens, reportedOutputTokens = reconciledUsage.reportedOutputTokens,
+                    estimatedInputTokens = reconciledUsage.estimatedInputTokens, estimatedOutputTokens = reconciledUsage.estimatedOutputTokens),
             ))
             return AgentExecutionReceipt(binding, outcome, evidence)
         }
@@ -386,7 +391,7 @@ class BuiltinAgentHarness(
                 })
                 var observedUsage: ModelUsage? = null
                 val response = try {
-                    provider.generate(ModelRequest(messages, definitions, providerLimits, control.cancellation, secrets)) { event ->
+                    provider.generate(ModelRequest(messages, definitions, providerLimits, control.cancellation, secrets, inputTokenAllowance = inputRemaining)) { event ->
                         // Accounting can arrive while unwinding a consumer cancellation; capture before checking control.
                         if (event is ModelEvent.Usage) observedUsage = event.usage
                         control.checkpoint()
@@ -550,7 +555,7 @@ class BuiltinAgentHarness(
             return checkpointConfiguration!!.decide(modelCalls, toolCalls) == BuiltinCheckpointAction.SUSPEND
         }
 
-        fun restoreCheckpoint(payload: JsonObject) {
+        fun restoreCheckpoint(payload: JsonObject, committedRecords: List<JsonObject>) {
             check(payload.keys == setOf("resumeState", "stateSha256"))
             val value = payload.getValue("resumeState").jsonObject
             // A redacted checkpoint is evidence only. Never feed replacement text back as original context/source.
@@ -558,7 +563,9 @@ class BuiltinAgentHarness(
             val required = setOf("version", "state", "provider", "model", "stageSha256", "acceptedRevisionSha256", "loopLimitsSha256", "context", "contextSha256", "sourceSha256", "toolAuthoritySha256", "usage",
                 "eventSequence", "remainingWallClockNanos", "deadlineEpochMillis", "elapsedWallClockNanos", "usedCallIds", "repeated", "records", "contextEntries")
             check(value.keys == required || value.keys == required + "toolAudit")
-            check(value["version"] == JsonPrimitive(BUILTIN_CHECKPOINT_STATE_VERSION) && value["state"] == JsonPrimitive("READY_FOR_MODEL"))
+            val legacyUsage = value["version"] == JsonPrimitive(3)
+            check((legacyUsage || value["version"] == JsonPrimitive(BUILTIN_CHECKPOINT_STATE_VERSION)) &&
+                value["state"] == JsonPrimitive("READY_FOR_MODEL"))
             val identity = journalConfiguration!!.identity
             val providerIdentity = checkNotNull(configuredProviderIdentity)
             check(value["provider"] == JsonPrimitive(providerIdentity.provider) && providerIdentity.provider == identity.provider)
@@ -579,7 +586,7 @@ class BuiltinAgentHarness(
             val usage = value.getValue("usage").jsonObject
             modelCalls = usage.getValue("modelCalls").jsonPrimitive.int
             toolCalls = usage.getValue("toolCalls").jsonPrimitive.int
-            reconciledUsage = readModelUsage(usage)
+            reconciledUsage = if (legacyUsage) rebuildLegacyCheckpointUsage(committedRecords, usage) else readModelUsage(usage)
             outputBytes = usage.getValue("outputBytes").jsonPrimitive.long
             check(modelCalls in 0..request.limits.maxTurns && toolCalls in 0..request.limits.maxToolCalls)
             check(inputTokens in 0..minOf(limits.maxInputTokens, request.limits.maxInputTokens ?: Long.MAX_VALUE))

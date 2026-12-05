@@ -121,6 +121,7 @@ class BuiltinInvocationArchiveTest {
             val root = root(document)
             val receipt = root.getValue("receipt").jsonObject
             assertEquals(JsonPrimitive(2), root["schemaVersion"])
+            assertEquals(JsonPrimitive(document.schemaVersion), root["schemaVersion"])
             assertEquals(expected, readModelUsage(receipt))
             val records = root.getValue("records").jsonArray.map { it.jsonObject }
             val terminal = records.last().getValue("payload").jsonObject.getValue("usage").jsonObject

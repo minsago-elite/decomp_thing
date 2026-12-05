@@ -37,6 +37,10 @@ internal class WorkflowExecutionMeter(
     private val inputTokens = AtomicLong(-1)
     private val outputTokens = AtomicLong(-1)
     private val cachedInputTokens = AtomicLong(-1)
+    private val reportedInputTokens = AtomicLong(-1)
+    private val reportedOutputTokens = AtomicLong(-1)
+    private val estimatedInputTokens = AtomicLong(-1)
+    private val estimatedOutputTokens = AtomicLong(-1)
     private val lastActivity = AtomicLong(nanoTime())
 
     fun activity() { lastActivity.set(nanoTime()) }
@@ -69,6 +73,10 @@ internal class WorkflowExecutionMeter(
                 target.updateAndGet { current -> val base = maxOf(current, 0); if (Long.MAX_VALUE - base < value) Long.MAX_VALUE else base + value }
             }
             add(inputTokens, usage.inputTokens); add(outputTokens, usage.outputTokens); add(cachedInputTokens, usage.cachedInputTokens)
+            add(reportedInputTokens, usage.reportedInputTokens)
+            add(reportedOutputTokens, usage.reportedOutputTokens)
+            add(estimatedInputTokens, usage.estimatedInputTokens)
+            add(estimatedOutputTokens, usage.estimatedOutputTokens)
         }
 
         private fun count(calls: Long) {
@@ -118,6 +126,10 @@ internal class WorkflowExecutionMeter(
         cachedInputTokens = cachedInputTokens.get().takeIf { it >= 0 }?.toULong(),
         toolCalls = if (toolCallsMetered) toolCalls.get().toULong() else null,
         wallClockMs = wallClockMillis.coerceAtLeast(0).toULong(),
+        reportedInputTokens = reportedInputTokens.get().takeIf { it >= 0 }?.toULong(),
+        reportedOutputTokens = reportedOutputTokens.get().takeIf { it >= 0 }?.toULong(),
+        estimatedInputTokens = estimatedInputTokens.get().takeIf { it >= 0 }?.toULong(),
+        estimatedOutputTokens = estimatedOutputTokens.get().takeIf { it >= 0 }?.toULong(),
     )
 
     private class WalkLimit : RuntimeException(null, null, false, false)

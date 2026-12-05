@@ -26,8 +26,10 @@ committed prefix that does not satisfy the active redaction policy, so a journal
 rules cannot be extended. A resumed run reuses the validated restored context-entry digests for
 evidence retrieval. Remaining turns/tools/tokens/output bytes are derived from the bound
 request/loop limits and restored usage; they do not reset. Reported and estimated input/output
-subtotals must reconcile exactly to the restored totals. Prior checkpoint schemas are refused,
-since a mixed aggregate alone cannot identify the reported and estimated contributions.
+subtotals must reconcile exactly to the restored totals. Schema 3 is resumable: each committed
+response's usage flag partitions its counts, and every historical checkpoint aggregate must
+match the rebuilt totals. The committed prefix, deadline and remaining budgets are unchanged.
+Schemas 1 and 2 remain refused.
 
 After forcing a checkpoint record, the loop publishes an immutable commitment in a separate private
 workflow directory outside tool authority. The commitment contains only version, record count,
@@ -93,5 +95,5 @@ candidate bytes through the shared bounded callbacks while preserving the origin
 Checkpoint state schema 4 binds the trusted tool session's additional authority digest, including
 captured repair quotas and effective sink paths. Schema-1 and schema-2 checkpoint states are rejected;
 they do not bind the provider instance identity and independent accepted-revision precondition.
-Schema-3 states are also rejected because they lack explicit usage subtotals.
+Schema-3 states reconstruct usage subtotals from their committed response history.
 Durable archived source retrieval and workflow acceptance remain separate requirements.

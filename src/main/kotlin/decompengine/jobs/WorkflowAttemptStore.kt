@@ -73,7 +73,15 @@ data class WorkflowLaunchSelection(val capabilityId: String, val mode: String) {
 data class WorkflowExecutionLimits(val wallClockMs: ULong, val idleMs: ULong, val maxOutputBytes: ULong, val maxToolCalls: ULong) {
     init { require(wallClockMs > 0uL && idleMs > 0uL && idleMs <= wallClockMs && maxOutputBytes > 0uL) { "invalid workflow execution limits" } }
 }
-data class WorkflowUsage(val inputTokens: ULong? = null, val outputTokens: ULong? = null, val cachedInputTokens: ULong? = null, val toolCalls: ULong? = null, val wallClockMs: ULong? = null)
+data class WorkflowUsage(
+    val inputTokens: ULong? = null, val outputTokens: ULong? = null, val cachedInputTokens: ULong? = null,
+    val toolCalls: ULong? = null, val wallClockMs: ULong? = null,
+    // Known subtotals; other invocations may contribute tokens of unknown provenance.
+    val reportedInputTokens: ULong? = null,
+    val reportedOutputTokens: ULong? = null,
+    val estimatedInputTokens: ULong? = null,
+    val estimatedOutputTokens: ULong? = null,
+)
 data class WorkflowCandidate(val revisionId: String, val sourceSha256: String) {
     init { requireId(revisionId); requireSha(sourceSha256) }
 }
@@ -918,7 +926,15 @@ class WorkflowAttemptStore private constructor(
             put("previousRunId", a.previousRunId); put("inputRevisionId", a.inputRevisionId); put("harnessCapabilityId", a.harnessCapabilityId)
             put("limits", buildJsonObject { put("wallClockMs", a.limits.wallClockMs.toString()); put("idleMs", a.limits.idleMs.toString()); put("maxOutputBytes", a.limits.maxOutputBytes.toString()); put("maxToolCalls", a.limits.maxToolCalls.toString()) })
             put("terminalReason", a.terminalReason?.name)
-            put("usage", a.usage?.let { u -> buildJsonObject { put("inputTokens", u.inputTokens?.toString()); put("outputTokens", u.outputTokens?.toString()); put("cachedInputTokens", u.cachedInputTokens?.toString()); put("toolCalls", u.toolCalls?.toString()); put("wallClockMs", u.wallClockMs?.toString()) } } ?: JsonNull)
+            put("usage", a.usage?.let { u -> buildJsonObject {
+                put("inputTokens", u.inputTokens?.toString()); put("outputTokens", u.outputTokens?.toString())
+                put("cachedInputTokens", u.cachedInputTokens?.toString()); put("toolCalls", u.toolCalls?.toString())
+                put("wallClockMs", u.wallClockMs?.toString())
+                u.reportedInputTokens?.let { put("reportedInputTokens", it.toString()) }
+                u.reportedOutputTokens?.let { put("reportedOutputTokens", it.toString()) }
+                u.estimatedInputTokens?.let { put("estimatedInputTokens", it.toString()) }
+                u.estimatedOutputTokens?.let { put("estimatedOutputTokens", it.toString()) }
+            } } ?: JsonNull)
             put("candidate", a.candidate?.let { c -> buildJsonObject { put("revisionId", c.revisionId); put("sourceSha256", c.sourceSha256) } } ?: JsonNull)
             put("acceptedRevision", a.acceptedRevision?.let(::encodeAcceptance) ?: JsonNull)
             if (a.progressRetentionPinned) put("progressRetentionPinned", true)
@@ -935,12 +951,13 @@ class WorkflowAttemptStore private constructor(
         private fun parseAttempt(value: JsonElement): WorkflowAttempt {
             val a = value.asObject().also { JsonObject(it - "progressRetentionPinned" - "startReceipt" - "recovery" - "repairPublicationNonce" - "repairBinding" - "launchSelection").keysExactly("runId", "jobId", "workflow", "state", "version", "createdAt", "startedAt", "endedAt", "previousRunId", "inputRevisionId", "harnessCapabilityId", "limits", "terminalReason", "usage", "candidate", "acceptedRevision") }
             val limits = a.getValue("limits").asObject().also { it.keysExactly("wallClockMs", "idleMs", "maxOutputBytes", "maxToolCalls") }
-            val usage = a.optional("usage")?.asObject()?.also { it.keysExactly("inputTokens", "outputTokens", "cachedInputTokens", "toolCalls", "wallClockMs") }
+            val usage = a.optional("usage")?.asObject()?.also { JsonObject(it - setOf("reportedInputTokens", "reportedOutputTokens", "estimatedInputTokens", "estimatedOutputTokens")).keysExactly("inputTokens", "outputTokens", "cachedInputTokens", "toolCalls", "wallClockMs") }
             val candidate = a.optional("candidate")?.asObject()?.also { it.keysExactly("revisionId", "sourceSha256") }
             return WorkflowAttempt(a.string("runId"), a.string("jobId"), WorkflowKind.entries.single { it.wireName == a.string("workflow") }, WorkflowRunState.entries.single { it.wireName == a.string("state") }, a.string("version"),
                 Instant.parse(a.string("createdAt")), a.optionalString("startedAt")?.let(Instant::parse), a.optionalString("endedAt")?.let(Instant::parse), a.optionalString("previousRunId"), a.optionalString("inputRevisionId"), a.optionalString("harnessCapabilityId"),
                 WorkflowExecutionLimits(limits.uint("wallClockMs"), limits.uint("idleMs"), limits.uint("maxOutputBytes"), limits.uint("maxToolCalls")), a.optionalString("terminalReason")?.let(WorkflowTerminalReason::valueOf),
-                usage?.let { WorkflowUsage(it.optionalUInt("inputTokens"), it.optionalUInt("outputTokens"), it.optionalUInt("cachedInputTokens"), it.optionalUInt("toolCalls"), it.optionalUInt("wallClockMs")) },
+                usage?.let { WorkflowUsage(it.optionalUInt("inputTokens"), it.optionalUInt("outputTokens"), it.optionalUInt("cachedInputTokens"), it.optionalUInt("toolCalls"), it.optionalUInt("wallClockMs"),
+                    it.optionalUsageSubtotal("reportedInputTokens"), it.optionalUsageSubtotal("reportedOutputTokens"), it.optionalUsageSubtotal("estimatedInputTokens"), it.optionalUsageSubtotal("estimatedOutputTokens")) },
                 candidate?.let { WorkflowCandidate(it.string("revisionId"), it.string("sourceSha256")) }, a.optional("acceptedRevision")?.let(::parseAcceptance),
                 if ("progressRetentionPinned" in a) a.boolean("progressRetentionPinned") else false,
                 if ("startReceipt" in a) WorkflowStartReceipt.decode(a.getValue("startReceipt").asObject()) else null,
@@ -1116,4 +1133,6 @@ private fun JsonObject.optional(key: String): JsonElement? = getValue(key).takeU
 private fun JsonObject.optionalString(key: String): String? = optional(key)?.stringValue()
 private fun JsonObject.uint(key: String): ULong = string(key).let { value -> require(value.matches(Regex("0|[1-9][0-9]{0,19}"))); value.toULong() }
 private fun JsonObject.optionalUInt(key: String): ULong? = if (optional(key) == null) null else uint(key)
+// Additive provenance fields are absent in historical attempt records. Keep required nullable fields strict.
+private fun JsonObject.optionalUsageSubtotal(key: String): ULong? = if (key in this) optionalUInt(key) else null
 private fun JsonObject.keysExactly(vararg names: String) { require(keys == names.toSet()) { "missing or unknown persisted fields" } }

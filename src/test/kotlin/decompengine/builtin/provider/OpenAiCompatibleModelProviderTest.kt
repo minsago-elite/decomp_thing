@@ -146,6 +146,27 @@ class OpenAiCompatibleModelProviderTest {
         }
     }
 
+    @Test fun `retry cannot dispatch after the first request consumed the input allowance`() {
+        val bytes = AtomicInteger()
+        val limits = ModelCallLimits(maxRetries = 1, retryBaseDelay = Duration.ofMillis(1))
+        server({ exchange, _ ->
+            bytes.set(exchange.requestBody.readAllBytes().size)
+            exchange.sse(success())
+        }) { provider, _ -> provider.generate(request(limits)) {} }
+        server({ exchange, _ ->
+            assertEquals(bytes.get(), exchange.requestBody.readAllBytes().size)
+            exchange.reply(429, key)
+        }) { provider, count ->
+            val events = mutableListOf<ModelEvent>()
+            val req = ModelRequest(request(limits).messages, limits = limits, inputTokenAllowance = bytes.get().toLong())
+            val failure = assertFailsWith<ModelProviderException> { provider.generate(req) { events += it } }
+            assertEquals(ModelFailureKind.RESOURCE_EXHAUSTED, failure.kind)
+            assertEquals(ModelUsage(bytes.get().toLong(), 0, true), failure.usage)
+            assertEquals(1, count.get())
+            assertTrue(events.none { it is ModelEvent.Retrying })
+        }
+    }
+
     @Test fun `retry exhaustion fails after its bounded final request`() {
         val inputBytes = AtomicInteger()
         server({ exchange, _ ->
@@ -239,6 +260,15 @@ class OpenAiCompatibleModelProviderTest {
                 assertEquals(1, count.get())
             }
         }
+    }
+
+    @Test fun `missing DONE after valid finish and final usage retains reported accounting`() = server({ exchange, _ ->
+        exchange.sse(events(text("partial"), chunk(finish = "stop"), usage(41, 7)))
+    }) { provider, count ->
+        val failure = assertFailsWith<ModelProviderException> { provider.generate(request()) {} }
+        assertEquals(ModelFailureKind.MALFORMED_RESPONSE, failure.kind)
+        assertEquals(ModelUsage(41, 7, false), failure.usage)
+        assertEquals(1, count.get())
     }
 
     @Test fun `partial streams charge UTF-8 bytes even if an uncompleted response reported usage`() {

@@ -55,12 +55,23 @@ class OpenAiCompatibleModelProvider(private val configuration: OpenAiCompatibleC
         var settled = ModelUsage.ZERO
         var activeAttempt: AttemptUsage? = null
         var usageDelivered = false
-        fun accumulated() = activeAttempt?.let { settled + it.estimate() } ?: settled
+        fun accumulated() = try { activeAttempt?.let { settled + it.knownUsage() } ?: settled }
+            catch (_: ArithmeticException) {
+                // The full total is unrepresentable. Preserve settled accounting and fail closed,
+                // rather than mislabeling reported counts as estimated or escaping untyped.
+                throw ModelProviderException(ModelFailureKind.RESOURCE_EXHAUSTED, usage = settled)
+            }
+        fun checkInputAllowance() {
+            request.inputTokenAllowance?.let { allowance ->
+                if (body.size.toLong() > allowance - settled.inputTokens) fail(ModelFailureKind.RESOURCE_EXHAUSTED)
+            }
+        }
         try {
             HttpClient.newBuilder().connectTimeout(limits.connectTimeout).followRedirects(HttpClient.Redirect.NEVER)
                 .build().use { client ->
                     for (attempt in 1..limits.maxRetries + 1) {
                         checkActive(request, deadline)
+                        checkInputAllowance()
                         val attemptDeadline = minOf(deadline, System.nanoTime() + limits.requestTimeout.toNanos())
                         val wire = HttpRequest.newBuilder(configuration.endpoint)
                             .header("Authorization", "Bearer ${configuration.apiKey}")
@@ -96,6 +107,7 @@ class OpenAiCompatibleModelProvider(private val configuration: OpenAiCompatibleC
                                 if (delay >= remaining(deadline)) throw ModelProviderException(kind, true, status)
                                 settled += accounting.estimate()
                                 activeAttempt = null
+                                checkInputAllowance()
                                 onEvent(ModelEvent.Retrying(attempt, kind, delay))
                                 pause(delay, request, deadline)
                                 continue
@@ -119,7 +131,7 @@ class OpenAiCompatibleModelProvider(private val configuration: OpenAiCompatibleC
                 }
             error("Unreachable provider retry state")
         } catch (failure: ModelProviderException) {
-            // Invalid/incomplete responses cannot supply trusted reported usage.
+            // Valid final usage remains accounting evidence even if the operation fails.
             throw ModelProviderException(failure.kind, failure.retryable, failure.httpStatus, accumulated())
         } catch (failure: Exception) {
             // A consumer may stop streaming (e.g. cancellation or a receipt byte limit).
@@ -133,6 +145,8 @@ class OpenAiCompatibleModelProvider(private val configuration: OpenAiCompatibleC
 
     private class AttemptUsage(private val inputBytes: Long) {
         var outputBytes = 0L
+        var finalUsage: ModelUsage? = null
+        fun knownUsage() = finalUsage ?: estimate()
         fun estimate() = ModelUsage(inputBytes, outputBytes, true)
     }
 
@@ -254,6 +268,8 @@ class OpenAiCompatibleModelProvider(private val configuration: OpenAiCompatibleC
                         }
                     }
                 }
+                // A valid finish plus final usage is authoritative for accounting, even without DONE.
+                if (finish != null && usage != null) accounting.finalUsage = usage
             } catch (failure: ModelProviderException) { throw failure }
             catch (_: Exception) { fail(ModelFailureKind.MALFORMED_RESPONSE) }
                 // Consumer cancellation/budget exceptions are not malformed provider JSON.

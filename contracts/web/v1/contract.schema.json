@@ -647,6 +647,46 @@
               "type": "null"
             }
           ]
+        },
+        "reportedInputTokens": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/uint64"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reportedOutputTokens": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/uint64"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "estimatedInputTokens": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/uint64"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "estimatedOutputTokens": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/uint64"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -2999,6 +3039,18 @@
             },
             "messageTrackingExhausted": {
               "type": "boolean"
+            },
+            "reportedInputTokens": {
+              "$ref": "#/definitions/uint64"
+            },
+            "reportedOutputTokens": {
+              "$ref": "#/definitions/uint64"
+            },
+            "estimatedInputTokens": {
+              "$ref": "#/definitions/uint64"
+            },
+            "estimatedOutputTokens": {
+              "$ref": "#/definitions/uint64"
             }
           },
           "additionalProperties": false
