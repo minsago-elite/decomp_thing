@@ -90,10 +90,10 @@ class WebAdmissionBoundsTest {
     } catch (_: java.net.SocketTimeoutException) { false } catch (_: java.io.IOException) { true }
 
     /** Keep the peer open even after reading the refusal, so only server-side cleanup can release it. */
-    private fun stalledBody(port: Int, chunked: Boolean, headers: String = ""): Socket = Socket("127.0.0.1", port).also { socket ->
+    private fun stalledBody(port: Int, chunked: Boolean, headers: String = "", path: String = "/w/api/v1/session"): Socket = Socket("127.0.0.1", port).also { socket ->
         pinned += socket
         val framing = if (chunked) "Transfer-Encoding: chunked\r\n\r\n100000\r\nx" else "Content-Length: 1048576\r\n\r\nx"
-        socket.getOutputStream().write(("POST /w/api/v1/session HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n" +
+        socket.getOutputStream().write(("POST $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n" +
             "Accept: application/json\r\n" + headers + framing).toByteArray())
         socket.getOutputStream().flush()
     }
@@ -388,6 +388,32 @@ class WebAdmissionBoundsTest {
             assertEquals(4L, server.capacity.headerLimitRejections.get())
             assertEquals(4L, server.capacity.headerDeadlineClosures.get())
             assertEquals(0L, server.capacity.requestDeadlineClosures.get(), "refusals use the header watchdog")
+            assertEquals(0, openDescriptorsUnder(directory.resolve("jobs")))
+        } finally { closePinned(); server.stop() }
+    }
+
+    @Test
+    fun `authorization refusals abort stalled fixed and chunked bodies at the request deadline`() {
+        val server = server(WebAdmissionLimits(workerThreads = 1, queueCapacity = 1, requestDeadlineMs = 1_000))
+        try {
+            val port = server.serverPort
+            assertEquals(401, get(port).status)
+            await("idle worker before descriptor baseline") { server.admissionSample().activeWorkers == 0 }
+            val baseline = descriptorCount()
+            // A well-formed mutation without a session passes the header limits, so the header watchdog is
+            // retired. The JDK response close then drains the unfinished body under the request deadline alone.
+            val unauthenticated = "Origin: http://127.0.0.1:$port\r\nContent-Type: application/json\r\n"
+            for (chunked in listOf(false, true)) {
+                val socket = stalledBody(port, chunked, unauthenticated, path = "/w/api/v1/agent/preflight")
+                assertRefusalClosed(socket, 401, "SESSION_REQUIRED")
+                // The sole worker serves again as soon as the server has closed the stalled peer.
+                assertEquals(401, get(port).status)
+                await("refused body to release its worker") { server.admissionSample().activeWorkers == 0 }
+                awaitDescriptors(baseline, pinned.size)
+            }
+            assertEquals(2L, server.capacity.requestDeadlineClosures.get())
+            assertEquals(0L, server.capacity.headerDeadlineClosures.get(), "an admitted request retires the header watchdog")
+            assertEquals(0L, server.capacity.headerLimitRejections.get())
             assertEquals(0, openDescriptorsUnder(directory.resolve("jobs")))
         } finally { closePinned(); server.stop() }
     }
