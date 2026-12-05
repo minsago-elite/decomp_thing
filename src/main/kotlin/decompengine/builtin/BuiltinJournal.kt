@@ -107,7 +107,7 @@ internal class BuiltinJournal private constructor(
     private val channel: FileChannel,
     private val lock: FileLock,
     private val fileKey: Any,
-    private val secrets: List<String>,
+    private val redactor: BuiltinRedactor,
 ) : AutoCloseable {
     private var count = 0
     private var bytes = 0L
@@ -115,6 +115,8 @@ internal class BuiltinJournal private constructor(
     private var pending: BuiltinJournalKind? = null
     private var terminal = false
     private var broken = false
+    /** Last committed characters that a following frame could complete into a declared spelling. */
+    private var tail = ""
     val evidence get() = BuiltinJournalEvidence(BuiltinJournalCommitment(count, bytes, head), terminal && !broken, pending != null)
 
     @Synchronized
@@ -123,53 +125,34 @@ internal class BuiltinJournal private constructor(
         verifyFile(configuration.path, fileKey)
         check(channel.size() == bytes && channel.position() == bytes)
         val nextPending = transition(pending, kind, count)
-        // Bound the original representation as well as the redacted one, before persistence.
-        encode(payload, configuration.maximumRecordBytes)
-        val redacted = redact(payload).jsonObject
+        // Records are schema-owned and never rewritten here: content fields arrive already redacted
+        // through [content]. Any declared spelling left anywhere, envelope included, fails closed.
         val body = buildJsonObject {
             put("version", 1); put("sequence", count); put("previous", head)
-            put("kind", kind.name); put("payload", redacted)
+            put("kind", kind.name); put("payload", payload)
         }
         val checksum = hash(encode(body, configuration.maximumRecordBytes))
-        val frame = encode(JsonObject(body + ("sha256" to JsonPrimitive(checksum))), configuration.maximumRecordBytes) + byteArrayOf(10)
+        val record = JsonObject(body + ("sha256" to JsonPrimitive(checksum)))
+        check(redactor.compliant(record))
+        val frame = encode(record, configuration.maximumRecordBytes) + byteArrayOf(10)
+        // Serialization escapes (for example a tab written as \t) can spell a secret the tree never
+        // contained, so the exact bytes, joined to the previous frame, are scanned before writing.
+        val text = tail + frame.decodeToString(throwOnInvalidSequence = true)
+        check(!redactor.matches(text))
         check(frame.size <= configuration.maximumBytes - bytes)
         val buffer = ByteBuffer.wrap(frame)
         while (buffer.hasRemaining()) check(channel.write(buffer) > 0)
         channel.force(true)
         verifyFile(configuration.path, fileKey)
-        count++; bytes += frame.size; head = checksum; pending = nextPending
+        count++; bytes += frame.size; head = checksum; pending = nextPending; tail = text.takeLast(redactor.carry)
         terminal = kind == BuiltinJournalKind.TERMINAL
     }
 
-    private fun redact(value: JsonElement): JsonElement = when (value) {
-        is JsonObject -> {
-            val pairs = value.entries.map { redactString(it.key) to redact(it.value) }
-            check(pairs.map { it.first }.distinct().size == pairs.size)
-            JsonObject(pairs.toMap())
-        }
-        is JsonArray -> JsonArray(value.map(::redact))
-        is JsonPrimitive -> if (value.isString) JsonPrimitive(redactString(value.content)) else value
-    }
+    /** Match-only predicate on an original value: does any declared spelling occur in it? */
+    fun declares(value: String): Boolean = guarded { redactor.matches(value) }
 
-    private fun redactString(value: String): String {
-        // Match against the original string. Replacing iteratively can expose overlapping secrets.
-        val result = StringBuilder()
-        var index = 0
-        while (index < value.length) {
-            val secret = secrets.firstOrNull { value.startsWith(it, index) }
-            if (secret == null) result.append(value[index++])
-            else {
-                var end = index + secret.length
-                var scan = index + 1
-                while (scan < end) {
-                    secrets.forEach { if (value.startsWith(it, scan)) end = maxOf(end, scan + it.length) }
-                    scan++
-                }
-                result.append("[REDACTED]"); index = end
-            }
-        }
-        return result.toString()
-    }
+    /** Harness-designated content (provider, tool and caller values) only; schema-owned fields never pass here. */
+    fun content(value: JsonElement): JsonElement = guarded { redactor.redactContent(value) }
 
     private inline fun <T> guarded(block: () -> T): T = try { block() } catch (_: Exception) {
         broken = true
@@ -187,6 +170,50 @@ internal class BuiltinJournal private constructor(
     }
 
     companion object {
+        /** A committed prefix written under older or weaker rules is never exported or extended (envelopes included). */
+        internal fun compliantRecords(records: List<JsonObject>, redactor: BuiltinRedactor) = records.all(redactor::compliant)
+
+        /** The exact committed bytes, frame separators included, must not spell a declared secret. */
+        internal fun compliantBytes(bytes: ByteArray, redactor: BuiltinRedactor) =
+            !redactor.matches(bytes.decodeToString(throwOnInvalidSequence = true))
+
+        internal class CommittedScan(val sha256: String, val bytes: Long, val clean: Boolean, val carry: String)
+
+        /**
+         * Stream committed bytes once from the channel's current position: a digest plus a match-only scan
+         * over the same reads, holding only a bounded carry rather than the prefix.
+         */
+        internal fun scanCommitted(channel: FileChannel, limit: Long, redactor: BuiltinRedactor): CommittedScan {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val scan = BuiltinStreamingScan(redactor)
+            val buffer = ByteBuffer.allocate(8192)
+            var read = 0L
+            while (true) {
+                buffer.clear()
+                val size = channel.read(buffer)
+                if (size < 0) break
+                check(size > 0 && size <= limit - read)
+                read += size; digest.update(buffer.array(), 0, size); scan.update(buffer.array(), 0, size)
+            }
+            val clean = scan.finish()
+            return CommittedScan(digest.digest().joinToString("") { "%02x".format(it) }, read, clean, scan.carry)
+        }
+
+        /** Re-read the inspected journal without following links and stream-scan its exact committed bytes. */
+        internal fun compliantCommittedBytes(configuration: BuiltinJournalConfiguration, inspection: BuiltinJournalInspection,
+            expected: BuiltinJournalCommitment, redactor: BuiltinRedactor): Boolean {
+            check(expected.bytes in 1..configuration.maximumBytes)
+            // Hold the JVM-wide lease for as long as this channel is open (see BuiltinJournalLeases).
+            val scanned = BuiltinJournalLeases.acquire(configuration.path).use { _ ->
+                FileChannel.open(configuration.path, READ, NOFOLLOW_LINKS).use { channel ->
+                    check(channel.size() == expected.bytes)
+                    scanCommitted(channel, expected.bytes, redactor)
+                }
+            }
+            check(scanned.bytes == expected.bytes && scanned.sha256 == inspection.contentSha256)
+            return scanned.clean
+        }
+
         fun open(configuration: BuiltinJournalConfiguration, request: AgentExecutionRequest, secrets: List<String>): BuiltinJournal {
             var lease: BuiltinJournalLeases.Lease? = null
             var channel: FileChannel? = null
@@ -195,6 +222,8 @@ internal class BuiltinJournal private constructor(
             try {
                 verifyParent(configuration.path)
                 lease = BuiltinJournalLeases.acquire(configuration.path)
+                // Refuse inadmissible secrets before creating any file; the lease is released on every failure.
+                val redactor = BuiltinRedactor(secrets)
                 val parent = configuration.path.parent
                 request.workspaceRoots.forEach {
                     val root = it.path.toAbsolutePath().normalize()
@@ -206,17 +235,16 @@ internal class BuiltinJournal private constructor(
                 val lock = channel.tryLock() ?: error("Locked")
                 val key = Files.readAttributes(configuration.path, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey()
                     ?: error("File identity unavailable")
-                val redactionPatterns = secrets.filter { it.isNotEmpty() }.flatMap {
-                    listOf(it, JsonPrimitive(it).toString().drop(1).dropLast(1))
-                }.distinct().sortedByDescending { it.length }
-                val journal = BuiltinJournal(configuration, lease, channel, lock, key, redactionPatterns)
+                val journal = BuiltinJournal(configuration, lease, channel, lock, key, redactor)
                 val identity = identity(configuration.identity, AgentExecutionRequestBinding.capture(request))
                 // Identities must remain usable for exact trusted comparison; do not persist secret-bearing configuration.
-                check(journal.redact(identity) == identity)
+                check(redactor.compliant(identity))
                 journal.append(BuiltinJournalKind.START, identity)
                 FileChannel.open(parent, READ).use { it.force(true) }
                 transferred = true
                 return journal
+            } catch (refused: BuiltinSecretAdmissionException) {
+                primary = refused; throw refused // Keep the sanitized configuration reason.
             } catch (_: Exception) {
                 throw BuiltinJournalException().also { primary = it }
             } catch (failure: Throwable) {
@@ -289,29 +317,26 @@ internal class BuiltinJournal private constructor(
                 lease = BuiltinJournalLeases.acquire(configuration.path)
                 channel = FileChannel.open(configuration.path, READ, WRITE, NOFOLLOW_LINKS)
                 val lock = channel.tryLock() ?: error("Active writer")
+                // Sanitized admission, then continuation only when every committed record satisfies the active policy.
+                val redactor = BuiltinRedactor(secrets)
+                check(compliantRecords(inspection.records, redactor))
                 val key = Files.readAttributes(configuration.path, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey() ?: error("No identity")
                 verifyParent(configuration.path); verifyFile(configuration.path, key)
                 check(channel.size() == expected.bytes)
-                val digest = MessageDigest.getInstance("SHA-256")
-                val buffer = ByteBuffer.allocate(8192)
-                var read = 0L
-                while (true) {
-                    buffer.clear()
-                    val size = channel.read(buffer)
-                    if (size < 0) break
-                    check(size > 0 && size <= expected.bytes - read)
-                    read += size; digest.update(buffer.array(), 0, size)
-                }
-                check(read == expected.bytes && digest.digest().joinToString("") { "%02x".format(it) } == inspection.contentSha256)
+                // The tree check above cannot see serialization escapes; digest and scan the exact bytes in one
+                // streamed pass under this lock, keeping only a bounded carry.
+                val scanned = scanCommitted(channel, expected.bytes, redactor)
+                check(scanned.bytes == expected.bytes && scanned.sha256 == inspection.contentSha256)
+                check(scanned.clean)
                 verifyFile(configuration.path, key)
-                val patterns = secrets.filter { it.isNotEmpty() }.flatMap {
-                    listOf(it, JsonPrimitive(it).toString().drop(1).dropLast(1))
-                }.distinct().sortedByDescending { it.length }
-                val journal = BuiltinJournal(configuration, lease, channel, lock, key, patterns)
+                val journal = BuiltinJournal(configuration, lease, channel, lock, key, redactor)
                 journal.count = expected.records; journal.bytes = expected.bytes; journal.head = expected.headSha256
+                journal.tail = scanned.carry
                 val restored = journal to inspection.records.last().getValue("payload").jsonObject
                 transferred = true
                 return restored
+            } catch (refused: BuiltinSecretAdmissionException) {
+                primary = refused; throw refused // Keep the sanitized configuration reason.
             } catch (_: Exception) {
                 throw BuiltinJournalException().also { primary = it }
             } catch (failure: Throwable) {
