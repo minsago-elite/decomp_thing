@@ -264,7 +264,26 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
     var definitions = emptyMap<String, JsonObject>()
     var definitionVersions = emptyMap<String, JsonElement?>()
     var resultSchemas = emptyMap<String, JsonObject>()
-    var versionedToolsSeen = false
+    // Checkpoints establish the format for their segment, even before its first model request.
+    // Older non-resumable checkpoints omit a version; their nonempty tool inventory establishes it.
+    var segmentVersioned: Boolean? = null
+    var mayUpgradeAtResume = false
+    fun observeToolFormat(context: JsonObject, checkpointVersion: Boolean? = null): List<JsonObject> {
+        val tools = context.getValue("tools").jsonArray.map { it.jsonObject }
+        check(tools.all { ("schemaVersion" in it) == ("resultSchema" in it) })
+        val versioned = tools.any { "schemaVersion" in it }
+        check(tools.all { ("schemaVersion" in it) == versioned })
+        if (checkpointVersion != null && tools.isNotEmpty()) check(versioned == checkpointVersion)
+        // An empty inventory is format-neutral unless a checkpoint explicitly specifies its version.
+        val observed = checkpointVersion ?: versioned.takeIf { tools.isNotEmpty() }
+        if (observed != null) {
+            check(segmentVersioned == null || segmentVersioned == observed ||
+                (segmentVersioned == false && observed && mayUpgradeAtResume))
+            segmentVersioned = observed
+        }
+        mayUpgradeAtResume = false
+        return tools
+    }
     var proposals = emptyList<JsonObject>()
     var policy: JsonObject? = null
     var activeTool: JsonObject? = null
@@ -294,14 +313,10 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
             BuiltinJournalKind.MODEL_REQUEST -> {
                 check(!failureRecorded)
                 modelCalls++; attempts = 1
-                val tools = value.getValue("context").jsonObject.getValue("tools").jsonArray.map { it.jsonObject }
+                val tools = observeToolFormat(value.getValue("context").jsonObject)
                 check(tools.map { it.getValue("name").jsonPrimitive.content }.distinct().size == tools.size)
                 definitions = tools.associate { it.getValue("name").jsonPrimitive.content to it.getValue("parameters").jsonObject }
                 definitionVersions = tools.associate { it.getValue("name").jsonPrimitive.content to it["schemaVersion"] }
-                val versioned = tools.any { "schemaVersion" in it }
-                check(tools.all { ("schemaVersion" in it) == versioned })
-                check(!versionedToolsSeen || versioned || tools.isEmpty())
-                versionedToolsSeen = versionedToolsSeen || versioned
                 resultSchemas = tools.mapNotNull { tool ->
                     val version = tool["schemaVersion"]
                     check((version == null) == (tool["resultSchema"] == null))
@@ -340,12 +355,32 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
                 reconciledUsage += readModelUsage(value.getValue("usage").jsonObject)
             }
             BuiltinJournalKind.CHECKPOINT -> {
+                val resumeState = value["resumeState"]?.jsonObject
+                val checkpoint = resumeState ?: value
+                val format = resumeState?.let {
+                    when (it.getValue("version")) {
+                        JsonPrimitive(1), JsonPrimitive(2), JsonPrimitive(3), JsonPrimitive(4) -> false
+                        JsonPrimitive(BUILTIN_CHECKPOINT_STATE_VERSION) -> true
+                        else -> error("Unsupported archived checkpoint version")
+                    }
+                }
+                observeToolFormat(checkpoint.getValue("context").jsonObject, format)
                 if (reconciled) {
-                    val checkpoint = value["resumeState"]?.jsonObject ?: value
                     val usage = checkpoint.getValue("usage").jsonObject
                     if (index <= legacyThrough) checkLegacyAggregate(usage, reconciledUsage)
                     else check(readModelUsage(usage) == reconciledUsage)
                 }
+            }
+            BuiltinJournalKind.RESUME -> {
+                // A transition is legal only at the start of a genuinely resumed segment,
+                // linked to the immediately preceding resumable checkpoint.
+                val previous = checkNotNull(records.getOrNull(index - 1))
+                check(previous["kind"] == JsonPrimitive("CHECKPOINT") &&
+                    previous.getValue("payload").jsonObject["resumeState"] is JsonObject &&
+                    previous.getValue("payload").jsonObject["resumable"] != JsonPrimitive(false))
+                check(value["checkpointHeadSha256"] == previous["sha256"] && value["checkpointRecords"] == JsonPrimitive(index))
+                check(!mayUpgradeAtResume)
+                mayUpgradeAtResume = segmentVersioned == false
             }
             BuiltinJournalKind.POLICY -> { policy = value; policyCalls++ }
             BuiltinJournalKind.TOOL_REQUEST -> {

@@ -21,7 +21,7 @@ class BuiltinInvocationArchiveTest {
     private data class Invocation(val configuration: BuiltinJournalConfiguration, val request: AgentExecutionRequest,
         val receipt: AgentExecutionReceipt, val identity: BuiltinInvocationArchiveIdentity, val secrets: List<String>)
     private fun invocation(name: String = "invocation", ending: String = "done", declaredSecrets: List<String> = listOf("private-secret"),
-        echoedProviderState: String = "", firstCalls: List<ModelToolCall> = listOf(write())): Invocation {
+        echoedProviderState: String = "", firstCalls: List<ModelToolCall> = listOf(write()), checkpointed: Boolean = false): Invocation {
         val root = Files.createDirectory(directory.resolve(name))
         Files.setPosixFilePermissions(root, PosixFilePermissions.fromString("rwx------"))
         val source = BuiltinWorkspaceSnapshot.capture(base.mapKeys { AgentWorkspacePath("project", it.key) })
@@ -36,9 +36,18 @@ class BuiltinInvocationArchiveTest {
                 else -> response(text = echoedProviderState, usage = ModelUsage(50, 5, true))
             }
         }
+        val checkpoint = if (checkpointed) {
+            val path = Files.createDirectory(directory.resolve("$name-checkpoints"))
+            Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rwx------"))
+            BuiltinCheckpointConfiguration(path)
+        } else null
+        val configured = if (checkpointed) object : ModelProvider {
+            override val identity = ModelProviderIdentity("fixture", "scripted-v1")
+            override fun generate(request: ModelRequest, onEvent: (ModelEvent) -> Unit) = provider.generate(request, onEvent)
+        } else provider
         lateinit var request: AgentExecutionRequest
-        val execution = CapturedRepairStagingAuthority.executeReceipt(BuiltinCapturedRepairHarness(provider,
-            journalConfiguration = configuration, secrets = declaredSecrets), base, setOf("source.c"), RepairResourceBudget(),
+        val execution = CapturedRepairStagingAuthority.executeReceipt(BuiltinCapturedRepairHarness(configured,
+            journalConfiguration = configuration, checkpointConfiguration = checkpoint, secrets = declaredSecrets), base, setOf("source.c"), RepairResourceBudget(),
             { root -> request(root, declaredSecrets.joinToString(" ")).also { request = it } }) {}
         val identity = BuiltinInvocationArchiveIdentity("repair", "attempt-1", "d".repeat(64), AgentExecutionRequestBinding.capture(request), configuration.identity)
         return Invocation(configuration, request, execution.receipt, identity, declaredSecrets)
@@ -315,6 +324,70 @@ class BuiltinInvocationArchiveTest {
                 assertTrue(verifyBuiltinInvocationArchive(encode(changed), invocation.identity, expected).candidateEvidenceComplete)
             } else {
                 assertFailsWith<BuiltinJournalException>(damage) { verifyBuiltinInvocationArchive(encode(changed), invocation.identity, expected) }
+            }
+        }
+    }
+
+    @Test fun `rehashed checkpoint segments cannot change tool format without a resume`() {
+        val search = ModelToolCall("search1", "search_text", buildJsonObject {
+            put("root", "project"); put("path", "source.c"); put("query", "candidate")
+        })
+        val invocation = invocation("checkpoint-format", declaredSecrets = emptyList(),
+            firstCalls = listOf(write(), search), checkpointed = true)
+        val document = capture(invocation)
+        val original = root(document)
+        assertTrue(document.verified.candidateEvidenceComplete)
+        val records = original.getValue("records").jsonArray
+        val firstCheckpoint = records.first { it.jsonObject["kind"] == JsonPrimitive("CHECKPOINT") }.jsonObject
+        val state = firstCheckpoint.getValue("payload").jsonObject.getValue("resumeState").jsonObject
+        assertEquals(JsonPrimitive(5), state["version"])
+        assertTrue(state.getValue("context").jsonObject.getValue("tools").jsonArray.all {
+            it.jsonObject["schemaVersion"] == JsonPrimitive(1)
+        })
+        fun stripContext(context: JsonObject) = JsonObject(context + mapOf(
+            "messages" to JsonArray(context.getValue("messages").jsonArray.map { JsonObject(it.jsonObject - "toolResult") }),
+            "tools" to JsonArray(context.getValue("tools").jsonArray.map { JsonObject(it.jsonObject - setOf("schemaVersion", "resultSchema")) })))
+        fun sorted(value: JsonElement): JsonElement = when (value) {
+            is JsonObject -> JsonObject(value.toSortedMap().mapValues { sorted(it.value) })
+            is JsonArray -> JsonArray(value.map(::sorted))
+            else -> value
+        }
+        for (damage in listOf("v5-downgrade", "legacy-upgrade-without-resume")) {
+            var previous = "0".repeat(64)
+            var totalBytes = 0L
+            val rebuilt = records.map { item ->
+                var record = JsonObject(item.jsonObject - "sha256" + ("previous" to JsonPrimitive(previous)))
+                val payload = record.getValue("payload").jsonObject
+                val kind = record.getValue("kind").jsonPrimitive.content
+                val changed = when {
+                    damage == "v5-downgrade" && kind == "MODEL_REQUEST" ->
+                        JsonObject(payload + ("context" to stripContext(payload.getValue("context").jsonObject)))
+                    damage == "v5-downgrade" && kind == "TOOL_RESULT" -> {
+                        val opaque = JsonObject(payload - setOf("schemaVersion", "name"))
+                        if (payload["callId"] == JsonPrimitive("search1"))
+                            JsonObject(opaque + ("content" to JsonPrimitive("not structured JSON"))) else opaque
+                    }
+                    damage == "legacy-upgrade-without-resume" && kind == "CHECKPOINT" -> {
+                        val current = payload.getValue("resumeState").jsonObject
+                        val legacy = JsonObject(current + mapOf("version" to JsonPrimitive(4),
+                            "context" to stripContext(current.getValue("context").jsonObject)))
+                        JsonObject(payload + mapOf("resumeState" to legacy,
+                            "stateSha256" to JsonPrimitive(checkpointStateHash(legacy, 8 * 1024 * 1024))))
+                    }
+                    else -> payload
+                }
+                record = JsonObject(record + ("payload" to changed))
+                previous = checkpointHash(encode(sorted(record).jsonObject))
+                val signed = JsonObject(record + ("sha256" to JsonPrimitive(previous)))
+                totalBytes += encode(sorted(signed).jsonObject).size + 1
+                signed
+            }
+            val expected = BuiltinJournalCommitment(rebuilt.size, totalBytes, previous)
+            val changed = JsonObject(original + mapOf("records" to JsonArray(rebuilt), "commitment" to buildJsonObject {
+                put("records", expected.records); put("bytes", expected.bytes); put("headSha256", expected.headSha256)
+            }))
+            assertFailsWith<BuiltinJournalException>(damage) {
+                verifyBuiltinInvocationArchive(encode(changed), invocation.identity, expected)
             }
         }
     }
