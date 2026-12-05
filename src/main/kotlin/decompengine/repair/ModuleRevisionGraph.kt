@@ -42,6 +42,7 @@ import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.BasicFileAttributes
 import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
@@ -5291,6 +5292,103 @@ internal fun recordedRepairHistoryCapture(
     throw RepairHistorySnapshotRefusal()
 }
 
+/**
+ * Canonical facts about one fully accepted graph run, decoded from bytes the caller has already
+ * captured and authenticated. These are inputs to an attestation, never acceptance by themselves.
+ */
+internal class RepairRecordedAcceptanceFacts internal constructor(
+    val graphSha256: String,
+    val profileId: String,
+    val profileSha256: String,
+    val indexSha256: String,
+    val run: RepairRunState,
+    val head: ModuleRevisionNode,
+    val acceptedProof: RepairValidationProof,
+    /** The run's observation for [head], when one was recorded. */
+    val observation: RepairValidationObservation?,
+    /** [observation] exactly as the recorded-history reader projects it, for the shared receipt checker. */
+    val recordedObservation: RepairRecordedValidationObservation?,
+    sources: Collection<IndexedSource>,
+    sourceBlobs: Collection<RepairRecordedSourceBlob>,
+) {
+    /** Every indexed source installed at [head], sorted by path. */
+    val sources: List<IndexedSource> = Collections.unmodifiableList(sources.sortedBy { it.path })
+    /** The retained content-addressed copy of each source in [sources], in the same order. */
+    val sourceBlobs: List<RepairRecordedSourceBlob> = Collections.unmodifiableList(sourceBlobs.sortedBy { it.path })
+    val sourceRevisionSha256: String get() = revisionSha256(sources)
+}
+
+/** The graph's retained blob for one accepted source: `reports/repair-revisions/blobs/<blobSha256>`. */
+internal data class RepairRecordedSourceBlob(val path: String, val blobSha256: String, val bytes: Long) {
+    val relativePath: String get() = "reports/repair-revisions/blobs/$blobSha256"
+}
+
+/** The graph's own canonical source-revision digest, computed over independently observed sources. */
+internal fun installedRepairSourceRevisionSha256(sources: Collection<IndexedSource>): String = revisionSha256(sources)
+
+/**
+ * Pure decode for read-only acceptance attestation. It applies the same canonical admission as
+ * [recordedRepairHistoryCapture] but never opens a graph, takes its lock, recovers a pending attempt
+ * or touches the filesystem. A graph that would need a declared legacy origin, has a pending attempt
+ * or whose latest run did not fully accept its current head is refused.
+ */
+internal fun recordedRepairAcceptanceFacts(
+    graphPayload: ByteArray,
+    recoveryBindingPayload: ByteArray,
+): RepairRecordedAcceptanceFacts = try {
+    val budget = recordedRepairHistoryReadBudget(graphPayload)
+    require(graphPayload.size.toLong() <= revisionGraphReadLimit(budget))
+    require(recoveryBindingPayload.isNotEmpty() && recoveryBindingPayload.size.toLong() <= budget.maximumGraphBytes)
+    val graphBytes = graphPayload.copyOf()
+    val canonical = parseCanonicalGraph(graphBytes, "attested repair graph")
+    val state = canonical.state
+    require(state.budget == budget)
+    requireRevisionGraphAdmission(state, graphBytes.size.toLong(), canonical.nullNodeWire,
+        purpose = DeclaredOriginPurpose.LOCAL_RECORDED) { _ -> error("attestation reads no declared legacy origin") }
+    val binding = parseCanonicalRecoveryBinding(recoveryBindingPayload.copyOf())
+    validateRepairRunContract(state)
+    val rootPaths = validateRecordedGraphHeader(state, binding)
+    validateRecordedGraphBody(state, rootPaths)
+    validateRecordedAgentAssociations(state)
+    // The same terminal predicate the writer uses before it issues a publication commitment.
+    require(state.pending == null)
+    val run = state.runs.last()
+    require(run.status == RepairRunStatus.FULLY_ACCEPTED && run.acceptedHeadId != null &&
+        run.acceptedHeadId == state.fullyAcceptedHeadId && state.headId == run.acceptedHeadId)
+    val head = state.nodes.single { it.id == run.acceptedHeadId }
+    val observation = run.validationObservations.entries.singleOrNull {
+        it.invocation.runId == run.id && it.invocation.candidateRevisionId == head.id
+    }
+    val sources = revisionSourcesAt(state.nodes, head.id).values
+    require(revisionSha256(sources) == head.sourceRevisionSha256)
+    // The last delta of each path in the head's lineage names the blob that retains its bytes.
+    val byId = state.nodes.associateBy { it.id }
+    val lastDeltas = TreeMap<String, RevisionFileDelta>()
+    generateSequence(head) { node -> node.parentId?.let { byId.getValue(it) } }.take(state.nodes.size).toList()
+        .asReversed().forEach { node -> node.changes.forEach { lastDeltas[it.path] = it } }
+    val blobs = sources.map { source ->
+        val delta = lastDeltas.getValue(source.path)
+        require(delta.afterSha256 == source.sha256 && delta.afterBytes == source.bytes &&
+            delta.afterBlobSha256.matches(REPAIR_BLOB_DIGEST))
+        RepairRecordedSourceBlob(source.path, delta.afterBlobSha256, delta.afterBytes)
+    }
+    // Same projection as recordedHistoryCapture: profile and budget context plus the run's reference digest.
+    val identities = RepairHistoryIdentityReferences(state.regressionCorpusSha256)
+    fun recordedArtifact(value: RepairValidationObservedArtifact) =
+        RepairRecordedValidationObservedArtifact(identities.artifact(value.path), value.sha256, value.bytes)
+    val recorded = observation?.let { value ->
+        RepairRecordedValidationObservation(value.invocation.commitmentSha256(),
+            identities.revision(value.invocation.candidateRevisionId), value.proof, value.outcome,
+            recordedArtifact(value.primary), value.diff?.let(::recordedArtifact),
+            RepairRecordedValidationContext(state.profileId, state.budget), run.expectedObservationsSha256)
+    }
+    RepairRecordedAcceptanceFacts(sha256(graphBytes), state.profileId, state.profileSha256, state.indexSha256, run, head,
+        requireNotNull(state.acceptedProof), observation, recorded, sources, blobs)
+} catch (_: Exception) {
+    // Never retain a private parser message, source path, cause or suppressed exception.
+    throw RepairHistorySnapshotRefusal()
+}
+
 /** Compare only to these already semantically validated G1 bytes; not a standalone graph validator.
  * The reader must still complete all final declared/G2/B2 checks before publishing this diagnostic.
  */
@@ -7256,6 +7354,13 @@ private fun parseDelta(element: JsonElement): RevisionFileDelta {
     )
 }
 
+/** Rediscover the repair engine's canonical inputs and hash their installed bytes before launch. */
+internal fun installedRepairSourceRevisionSha256(root: Path, profile: RepairIndexProfile): String {
+    val budget = RepairResourceBudget()
+    val layout = profile.resolve(root, budget)
+    return revisionSha256(captureSourceSnapshot(root, layout.sourcePaths, budget, profile))
+}
+
 private fun captureSourceSnapshot(
     root: Path,
     paths: Collection<String>,
@@ -7300,10 +7405,13 @@ internal fun openRepairRootDirectory(path: Path): LinuxDescriptor {
     }
 }
 
+internal data class StableFileTimes(val modified: FileTime, val changed: FileTime)
+
 internal data class StableRegularFile(
     val bytes: ByteArray,
     val sha256: String,
     val identity: LinuxFileIdentity,
+    val times: StableFileTimes? = null,
 )
 
 internal data class StableFileDigest(val sha256: String, val size: Long, val identity: LinuxFileIdentity, val validUtf8: Boolean)
@@ -7579,7 +7687,10 @@ private fun readStableRegularFileInternal(
             allowFinalDirectoryLinkCountChange,
         )
         cancellationCheck()
-        return StableRegularFile(bytes, sha256(bytes), authorized.identity)
+        // Budgeted callers compare second-pass metadata after this descriptor has closed.
+        val times = if (admittedRead == null) null else StableFileTimes(after.lastModifiedTime(),
+            Files.getAttribute(descriptorPath, "unix:ctime") as FileTime)
+        return StableRegularFile(bytes, sha256(bytes), authorized.identity, times)
     } finally {
         readable?.close()
         authorized?.close()
