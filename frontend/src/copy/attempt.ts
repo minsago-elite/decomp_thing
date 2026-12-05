@@ -336,7 +336,7 @@ export const runCopy = {
   "wallClockUsage": "{value} milliseconds",
   "loadingAttempt": "Loading attempt…",
   "refreshingAttempt": "Refreshing attempt… Previously loaded metadata may be outdated.",
-  "previousAttemptMetadataMayBeOutdated": "Previously loaded attempt metadata may be outdated. Refresh the attempt to read current details; independent evidence panels retain their own read state.",
+  "previousAttemptMetadataMayBeOutdated": "Previously loaded attempt metadata may be outdated. Use Refresh attempt to read current details; independent evidence panels retain their own read state.",
   "reconnectToReadThisAttempt": "The local session expired or is unavailable. Reconnect the session to read this attempt.",
   "attemptAccessDenied": "Access to this attempt was denied. Check the local session and server permissions.",
   "incompatibleAttemptResponse": "This interface cannot read the server's response format. Refresh the page before trying to read this attempt again.",

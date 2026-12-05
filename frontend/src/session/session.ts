@@ -4,6 +4,7 @@ import { normalizeBasePath } from '../app/paths';
 import { createInvalidationChannel } from './invalidationChannel';
 import { captureReceiptTime } from '../shared/receiptTime';
 import type { ReceiptTime } from '../shared/receiptTime';
+import { canRetainMetadata } from '../shared/retainMetadata';
 import type { BootstrapFragment } from './fragment';
 
 export type SessionGateway = {
@@ -15,10 +16,10 @@ export type SessionGateway = {
 export type RuntimeSnapshot = Pick<Bootstrap, 'applicationBuildId' | 'uiBuildId' | 'serverInstanceId' | 'readiness' | 'capabilities' | 'limits' | 'runtime'>;
 
 export type SessionState =
-  | { status: 'public' | 'checking' | 'signing-out' }
+  | { status: 'public' | 'checking' | 'signing-out'; runtime?: RuntimeSnapshot; runtimeReceipt?: ReceiptTime }
   | { status: 'authenticated'; expiresAt: string; generation: number; runtime: RuntimeSnapshot; runtimeReceipt?: ReceiptTime; serverChanged?: true }
   | { status: 'required'; reason: 'missing' | 'expired' | 'bootstrap-required' | 'bootstrap-expired' | 'invalid-link' | 'signed-out' | 'session-changed'; referenceId?: string }
-  | { status: 'unavailable'; reason: 'connection' | 'configuration' | 'incompatible' | 'logout-unconfirmed' | 'removal-failed'; referenceId?: string };
+  | { status: 'unavailable'; reason: 'connection' | 'configuration' | 'incompatible' | 'logout-unconfirmed' | 'removal-failed'; referenceId?: string; runtime?: RuntimeSnapshot; runtimeReceipt?: ReceiptTime };
 
 /** Session/CSRF material stays in this page's closure and never enters UI snapshots. */
 export function createBrowserSession(gateway: SessionGateway, basePath: string) {
@@ -38,6 +39,10 @@ export function createBrowserSession(gateway: SessionGateway, basePath: string) 
   let previousInstanceId: string | null | undefined;
   let controller: AbortController | null = null;
   let expiry: ReturnType<typeof setTimeout> | null = null;
+  // Runtime facts retained through a failed check stay bound to the session that read them (#527): `forget()` cancels the
+  // session timer, so this separate deadline drops them once that session would have expired.
+  let retainedDeadline: number | null = null;
+  let retainedExpiry: ReturnType<typeof setTimeout> | null = null;
   const listeners = new Set<(state: SessionState) => void>();
   const invalidatedListeners = new Set<(remote: boolean) => void>();
 
@@ -51,6 +56,10 @@ export function createBrowserSession(gateway: SessionGateway, basePath: string) 
       // Expiry/connection loss can retain form context for an explicit reconnect. A peer
       // logout must still erase it, without changing authorization or starting any request.
       notifyInvalidated(true);
+      if (state.status === 'unavailable' && state.reason === 'connection' && state.runtime) {
+        publish({ status: 'unavailable', reason: 'connection',
+          ...('referenceId' in state && state.referenceId ? { referenceId: state.referenceId } : {}) });
+      }
       return;
     }
     invalidatePending(); forget();
@@ -58,9 +67,30 @@ export function createBrowserSession(gateway: SessionGateway, basePath: string) 
     publish({ status: 'required', reason: 'session-changed' });
   });
 
+  function withoutRetainedRuntime(next: SessionState): SessionState {
+    if (next.status === 'authenticated' || next.status === 'required' || !next.runtime) return next;
+    const stripped = { ...next };
+    delete stripped.runtime;
+    delete stripped.runtimeReceipt;
+    return stripped;
+  }
+  function syncRetainedExpiry() {
+    const retains = state.status !== 'authenticated' && state.status !== 'required' && Boolean(state.runtime);
+    if (!retains || retainedDeadline === null) {
+      if (retainedExpiry !== null) clearTimeout(retainedExpiry);
+      retainedExpiry = null;
+      return;
+    }
+    if (retainedExpiry !== null) return;
+    retainedExpiry = setTimeout(() => {
+      retainedExpiry = null;
+      publish(state);
+    }, Math.min(Math.max(0, retainedDeadline - Date.now()), 2_147_483_647));
+  }
   function publish(next: SessionState) {
     if (disposed) return;
-    state = next;
+    state = retainedDeadline !== null && Date.now() >= retainedDeadline ? withoutRetainedRuntime(next) : next;
+    syncRetainedExpiry();
     for (const listener of listeners) listener(state);
   }
   function forget() {
@@ -81,7 +111,14 @@ export function createBrowserSession(gateway: SessionGateway, basePath: string) 
     else if (!logout && error instanceof ApiClientError && error.code === 'unsupported_contract') {
       notifyInvalidated(false);
       publish({ status: 'unavailable', reason: 'incompatible', ...reference });
-    } else publish({ status: 'unavailable', reason: logout ? 'logout-unconfirmed' : 'connection', ...reference });
+    } else if (!logout) {
+      const retained = state.status === 'checking' || state.status === 'authenticated'
+        || (state.status === 'unavailable' && state.reason === 'connection') ? state : null;
+      publish({ status: 'unavailable', reason: 'connection', ...reference,
+        ...(retained?.runtime && retained.runtimeReceipt && canRetainMetadata(error)
+          ? { runtime: retained.runtime, runtimeReceipt: retained.runtimeReceipt } : {}) });
+    }
+    else publish({ status: 'unavailable', reason: 'logout-unconfirmed', ...reference });
   }
   function authenticated(bootstrap: Bootstrap, preserveViewGeneration = false) {
     if (disposed) return;
@@ -112,8 +149,10 @@ export function createBrowserSession(gateway: SessionGateway, basePath: string) 
         readiness: bootstrap.readiness, capabilities: structuredClone(bootstrap.capabilities),
         limits: { ...bootstrap.limits }, runtime: { ...bootstrap.runtime },
       };
+      const runtimeReceipt = captureReceiptTime();
+      retainedDeadline = Date.parse(bootstrap.sessionExpiresAt);
       // A new bootstrap generation replaces private views even when intermediate renders coalesce.
-      publish({ status: 'authenticated', expiresAt: bootstrap.sessionExpiresAt, generation: viewGeneration, runtime, runtimeReceipt: captureReceiptTime(),
+      publish({ status: 'authenticated', expiresAt: bootstrap.sessionExpiresAt, generation: viewGeneration, runtime, runtimeReceipt,
         ...(serverChanged ? { serverChanged: true as const } : {}) });
       expiry = setTimeout(() => {
         forget();
@@ -152,8 +191,11 @@ export function createBrowserSession(gateway: SessionGateway, basePath: string) 
   function refresh(): Promise<void> {
     if (fragmentBlocked) return Promise.resolve();
     if (pending || disposed) return pending ?? Promise.resolve();
+    const retained = state.status === 'authenticated' || (state.status === 'unavailable' && state.reason === 'connection')
+      ? state : null;
     forget();
-    publish({ status: 'checking' });
+    publish({ status: 'checking', ...(retained?.runtime && retained.runtimeReceipt
+      ? { runtime: retained.runtime, runtimeReceipt: retained.runtimeReceipt } : {}) });
     return run(async (signal) => {
       const bootstrap = await gateway.bootstrap(signal);
       if (!signal.aborted) authenticated(bootstrap);
@@ -279,6 +321,8 @@ export function createBrowserSession(gateway: SessionGateway, basePath: string) 
       disposed = true;
       invalidation.close();
       forget();
+      if (retainedExpiry !== null) clearTimeout(retainedExpiry);
+      retainedExpiry = null;
       invalidatePending();
       listeners.clear();
       invalidatedListeners.clear();
