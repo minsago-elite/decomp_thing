@@ -45,6 +45,17 @@ describe('proposal review fixture model', () => {
     expect(proposalReviewBinding(review.identity)).not.toBe(proposalReviewBinding(changed.identity));
   });
 
+  it.each([
+    ['job ID', (review: ProposalReviewDocument) => { review.identity.jobId = '1'.repeat(32); }],
+    ['run ID', (review: ProposalReviewDocument) => { review.identity.runId = 'run_002'; }],
+    ['base metadata version', (review: ProposalReviewDocument) => { review.identity.base.metadataVersion = '1'.repeat(64); }],
+    ['candidate metadata version', (review: ProposalReviewDocument) => { review.identity.candidate.metadataVersion = '2'.repeat(64); }],
+  ] as const)('rejects validation after changing only the %s', (_label, mutate) => {
+    const review = fixture();
+    mutate(review);
+    expect(() => decodeProposalReview(review)).toThrow(ProposalReviewDecodeError);
+  });
+
   it('allows current-base drift while keeping the proposal base link unchanged', () => {
     const value = clone();
     const identity = value.identity as Record<string, unknown>;
@@ -54,6 +65,7 @@ describe('proposal review fixture model', () => {
       metadataVersion: '9999999999999999999999999999999999999999999999999999999999999999',
     };
     const review = decodeProposalReview(value);
+    expect(proposalReviewBinding(review.identity)).toBe(proposalReviewBinding(fixture().identity));
     expect(review.identity.base.revisionId).toBe('revision_base_001');
     expect(review.identity.currentBase?.revisionId).toBe('revision_base_002');
     expect(proposalSnapshotHref('/nested', review.identity, 'base', 'base_module_source')).toContain('/revision_base_001/');

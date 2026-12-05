@@ -12,4 +12,4 @@ async function loadFixture(signal: AbortSignal): Promise<unknown> {
 
 const root = document.getElementById('proposal-review-preview');
 if (!root) throw new Error('Proposal review preview root is missing.');
-render(<ProposalReview basePath="/nested" loadReview={loadFixture} />, root);
+render(<ProposalReview basePath={import.meta.env.BASE_URL} loadReview={loadFixture} />, root);

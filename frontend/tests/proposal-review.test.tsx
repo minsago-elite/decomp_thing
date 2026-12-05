@@ -19,6 +19,7 @@ function changedCandidate(): ProposalReviewDocument {
   value.validation!.binding.proposalId = value.identity.proposalId;
   value.validation!.binding.candidateRevisionId = value.identity.candidate.revisionId;
   value.validation!.binding.candidateSourceSha256 = value.identity.candidate.sourceSha256;
+  value.validation!.binding.candidateMetadataVersion = value.identity.candidate.metadataVersion;
   return value;
 }
 
@@ -76,7 +77,39 @@ describe('fixture-backed proposed-change review', () => {
     if (['Rejected', 'Superseded', 'Accepted'].includes(label)) expect(screen.getByRole('heading', { name: 'Recorded proposal history' })).toBeTruthy();
     if (label === 'Superseded') expect(screen.getByText('Superseded by proposal proposal_002.')).toBeTruthy();
     if (label === 'Not validated') expect(screen.getByText('No validation result is recorded in this fixture.')).toBeTruthy();
+    const validationStatus = screen.getByText('Validation status').nextElementSibling;
+    expect(validationStatus?.textContent).toBe(
+      review.validation?.outcome === 'passed' ? 'Validation passed' : review.validation?.outcome === 'failed' ? 'Validation failed' : 'Not validated',
+    );
     expectNoDecisionActions();
+  });
+
+  it.each([
+    ['rejected', 'passed'], ['rejected', 'failed'], ['superseded', 'passed'], ['superseded', 'failed'],
+  ] as const)('keeps %s disposition distinct from the %s recorded outcome', async (state, outcome) => {
+    const review = readFixture();
+    review.state = state;
+    review.supersededBy = state === 'superseded' ? 'proposal_002' : null;
+    review.validation!.outcome = outcome;
+    render(<ProposalReview basePath="/nested" loadReview={() => Promise.resolve(review)} />);
+    await screen.findByRole('heading', { name: state === 'rejected' ? 'Rejected' : 'Superseded' });
+    expect(screen.getByText('Validation status').nextElementSibling?.textContent).toBe(`Validation ${outcome}`);
+  });
+
+  it('reports current-base drift immediately on refresh without rebinding either snapshot', async () => {
+    const original = readFixture();
+    const updated = structuredClone(original);
+    updated.identity.currentBase = { revisionId: 'revision_base_002', sourceSha256: 'f'.repeat(64), metadataVersion: '9'.repeat(64) };
+    const loader = vi.fn().mockResolvedValueOnce(original).mockResolvedValueOnce(updated);
+    render(<ProposalReview basePath="/nested" loadReview={loader} />);
+    await screen.findByText('revision_candidate_001');
+    const snapshotLinks = () => screen.getAllByRole('link', { name: /Open exact (base|candidate) snapshot/ }).map(link => link.getAttribute('href'));
+    const originalLinks = snapshotLinks();
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh fixture preview' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Refresh fixture preview' })).toHaveProperty('disabled', false));
+    expect(screen.queryByRole('button', { name: 'Review new candidate' })).toBeNull();
+    expect(screen.getByText(/current base differs/)).toBeTruthy();
+    expect(snapshotLinks()).toEqual(originalLinks);
   });
 
   it('keeps review links pinned to the proposal base and flags a changed current base', async () => {

@@ -35,10 +35,14 @@ export interface ProposalReviewIdentity {
 export interface ValidationBinding {
   proposalId: string;
   taskId: string;
+  jobId: string;
+  runId: string;
   baseRevisionId: string;
   candidateRevisionId: string;
   baseSourceSha256: string;
   candidateSourceSha256: string;
+  baseMetadataVersion: string;
+  candidateMetadataVersion: string;
 }
 
 export interface ValidationFinding {
@@ -173,8 +177,10 @@ function isCandidatePin(value: unknown): value is RevisionPin & { parentRevision
 
 function sameValidationBinding(value: ValidationBinding, identity: ProposalReviewIdentity): boolean {
   return value.proposalId === identity.proposalId && value.taskId === identity.taskId &&
+    value.jobId === identity.jobId && value.runId === identity.runId &&
     value.baseRevisionId === identity.base.revisionId && value.candidateRevisionId === identity.candidate.revisionId &&
-    value.baseSourceSha256 === identity.base.sourceSha256 && value.candidateSourceSha256 === identity.candidate.sourceSha256;
+    value.baseSourceSha256 === identity.base.sourceSha256 && value.candidateSourceSha256 === identity.candidate.sourceSha256 &&
+    value.baseMetadataVersion === identity.base.metadataVersion && value.candidateMetadataVersion === identity.candidate.metadataVersion;
 }
 
 function decodeIdentity(value: unknown): ProposalReviewIdentity | null {
@@ -187,8 +193,8 @@ function decodeIdentity(value: unknown): ProposalReviewIdentity | null {
 function decodeValidation(value: unknown, identity: ProposalReviewIdentity): ValidationEvidence | null | undefined {
   if (value === null) return null;
   if (!record(value) || value.source !== 'fixture-record' || !record(value.binding) || !id(value.binding.proposalId) ||
-    !id(value.binding.taskId) || !id(value.binding.baseRevisionId) || !id(value.binding.candidateRevisionId) ||
-    !hash(value.binding.baseSourceSha256) || !hash(value.binding.candidateSourceSha256) ||
+    !id(value.binding.taskId) || !id(value.binding.jobId) || !id(value.binding.runId) || !id(value.binding.baseRevisionId) || !id(value.binding.candidateRevisionId) ||
+    !hash(value.binding.baseSourceSha256) || !hash(value.binding.candidateSourceSha256) || !hash(value.binding.baseMetadataVersion) || !hash(value.binding.candidateMetadataVersion) ||
     !id(value.validatorId) || !hash(value.checkpointSha256) || (value.outcome !== 'passed' && value.outcome !== 'failed') ||
     !timestamp(value.recordedAt) || !Array.isArray(value.findings) || value.findings.length > PROPOSAL_REVIEW_LIMITS.findings) return undefined;
   const findings: ValidationFinding[] = [];
@@ -260,7 +266,6 @@ export function proposalReviewBinding(identity: ProposalReviewIdentity): string 
     identity.base.revisionId, identity.base.sourceSha256, identity.base.metadataVersion,
     identity.candidate.revisionId, identity.candidate.sourceSha256, identity.candidate.metadataVersion,
     identity.candidate.parentRevisionId,
-    identity.currentBase?.revisionId ?? null, identity.currentBase?.sourceSha256 ?? null, identity.currentBase?.metadataVersion ?? null,
   ]);
 }
 

@@ -25,7 +25,7 @@ def source(name: str) -> dict:
     return json.loads((CONTRACT / "fixtures" / f"{name}.json").read_text())
 
 
-def generate(base_path: str, schema_path: Path) -> dict:
+def generate(base_path: str, schema_path: Path, session_expires_at: str | None = None) -> dict:
     if not re.fullmatch(r"/(?:[A-Za-z0-9_-]+/)*", base_path):
         raise ValueError("Development base path must be normalized ASCII path segments")
     schema_bytes = schema_path.read_bytes()
@@ -45,6 +45,8 @@ def generate(base_path: str, schema_path: Path) -> dict:
     bootstrap["data"]["applicationBuildId"] = "SIMULATED_DEVELOPMENT_DATA"
     bootstrap["data"]["uiBuildId"] = "SIMULATED_DEVELOPMENT_DATA"
     bootstrap["data"]["serverInstanceId"] = "SIMULATED_DEVELOPMENT_INSTANCE"
+    if session_expires_at is not None:
+        bootstrap["data"]["sessionExpiresAt"] = session_expires_at
     record(api + "/bootstrap", bootstrap)
     for name, state, description in [
         ("running", "running", "Simulated active attempt; no native process is running."),
@@ -103,6 +105,49 @@ def generate(base_path: str, schema_path: Path) -> dict:
         scenarios.append({"name": name, "description": description, "jobPath": job_path,
                           "runPath": run_path, "reportPath": report_path})
 
+    # Exact read-only source snapshots for the separate proposal-review preview.
+    review = json.loads((Path(__file__).resolve().parents[1] / "tests/fixtures/proposal-review/valid.json").read_text())
+    identity = review["identity"]
+    for side in ("base", "candidate"):
+        pin = identity[side]
+        binding = dict(jobId=identity["jobId"], runId=identity["runId"], revisionId=pin["revisionId"])
+        revision_path = api + "/jobs/" + binding["jobId"] + "/runs/" + binding["runId"] + "/revisions/" + binding["revisionId"]
+        for change in review["files"]:
+            file_id = change[side + "FileId"]
+            if file_id is None:
+                continue
+            binary = change["kind"] == "binary"
+            if binary:
+                body = bytes([int(side == "candidate")]) * change["sizeBytes"]
+            else:
+                # Supply the displayed synthetic hunk with common surrounding lines.
+                hunk = change["hunks"][0]
+                start = 3 if change["path"] == "src/shared.c" else 12
+                lines = [line["text"] for line in hunk["lines"]
+                         if line["kind"] != ("deletion" if side == "candidate" else "addition")]
+                if change["path"] == "src/shared.c" and side == "base":
+                    lines = ["int shared_value = 0;"]
+                text = "/* SIMULATED fixture */\n" + "\n" * (start - 2) + "\n".join(lines) + "\n"
+                # Fill the remaining declared candidate size with a common comment.
+                extra = 4 if change["path"] == "src/module.c" and side == "base" else 0
+                padding = change["sizeBytes"] - len(text.encode()) - extra
+                body = (text + "/*" + " " * (padding - 5) + "*/\n").encode()
+            digest = hashlib.sha256(body).hexdigest()
+            size = str(len(body))
+            file_path = revision_path + "/source-files/" + file_id
+            metadata = source("revision-file-unicode")
+            metadata["data"].update(binding=binding, sourceSha256=pin["sourceSha256"], metadataVersion=pin["metadataVersion"],
+                                    parentDirectoryId="fixture_dir_" + change["path"].split("/")[0], implementationDeclaration="not-classified")
+            metadata["data"]["item"].update(fileId=file_id, displayName=change["path"], sizeBytes=size, sha256=digest,
+                                            declaredUtf8Text=not binary, declaredViewable=not binary, declaredArchivable=False)
+            record(file_path, metadata)
+            if not binary:
+                chunk = source("source-chunk-complete-BOM-CRLF")
+                chunk["data"].update(binding=binding, fileId=file_id, sourceSha256=pin["sourceSha256"],
+                                     metadataVersion=pin["metadataVersion"], sha256=digest, sizeBytes=size, lengthBytes=size,
+                                     text=body.decode(), downloadAvailable=False)
+                record(file_path + "/chunk?offset=0&maxBytes=65536&metadataVersion=" + pin["metadataVersion"], chunk)
+
     page = source("jobs-page")
     page["data"]["items"] = jobs
     record(api + "/jobs", page)
@@ -137,5 +182,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-path", default="/")
     parser.add_argument("--schema", type=Path, default=CONTRACT / "contract.schema.json")
+    parser.add_argument("--session-expires-at")
     args = parser.parse_args()
-    print(json.dumps(generate(args.base_path, args.schema), sort_keys=True, separators=(",", ":")))
+    print(json.dumps(generate(args.base_path, args.schema, args.session_expires_at), sort_keys=True, separators=(",", ":")))

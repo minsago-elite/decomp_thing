@@ -30,10 +30,14 @@
     "binding": {
       "proposalId": "proposal_001",
       "taskId": "task_001",
+      "jobId": "0123456789abcdef0123456789abcdef",
+      "runId": "run_001",
       "baseRevisionId": "revision_base_001",
       "candidateRevisionId": "revision_candidate_001",
       "baseSourceSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      "candidateSourceSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      "candidateSourceSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "baseMetadataVersion": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "candidateMetadataVersion": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
     },
     "validatorId": "fixture-validator-v1",
     "checkpointSha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",

@@ -121,7 +121,8 @@ export function ProposalReview({ basePath, loadReview }: {
           <div><dt>{copy.baseHash}</dt><dd><code class="proposal-review__hash">{review.identity.base.sourceSha256}</code></dd></div>
           <div><dt>{copy.candidateRevision}</dt><dd><code>{review.identity.candidate.revisionId}</code></dd></div>
           <div><dt>{copy.candidateHash}</dt><dd><code class="proposal-review__hash">{review.identity.candidate.sourceSha256}</code></dd></div>
-          <div><dt>{copy.validation}</dt><dd>{stateLabel(review.state)}</dd></div>
+          <div><dt>{copy.validation}</dt><dd>{stateLabel(review.validation ? (review.validation.outcome === 'passed' ? 'validated-pass' : 'validated-fail')
+            : review.state === 'validating' ? 'validating' : 'unvalidated')}</dd></div>
         </dl>
       </section>
       {review.supersededBy && <p class="proposal-review__history-note">{copy.supersededBy.replace('{proposal}', review.supersededBy)}</p>}

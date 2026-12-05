@@ -76,7 +76,8 @@ export function allowedDevelopmentRequest(request: Pick<IncomingMessage, 'header
 
 function fixtureData(settings: DevelopmentSettings): FixtureSet {
   const output = execFileSync('python3', [fileURLToPath(new URL('./generate-fixtures.py', import.meta.url)),
-    '--base-path', settings.basePath], { encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 });
+    '--base-path', settings.basePath, '--session-expires-at',
+    new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString()], { encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 });
   // The subprocess validates every wire document with the shared schema + invariants.
   return JSON.parse(output) as FixtureSet;
 }
@@ -89,8 +90,9 @@ function serveFixture(request: IncomingMessage, response: ServerResponse, url: U
     json(response, 405, fixtures.errors.METHOD_NOT_ALLOWED);
     return;
   }
-  const document = fixtures.routes[url.pathname];
-  if (url.search && !(document?.kind === 'events' && url.search === '?transport=poll')) {
+  const queryDocument = url.search ? fixtures.routes[url.pathname + url.search] : undefined;
+  const document = queryDocument ?? fixtures.routes[url.pathname];
+  if (url.search && !queryDocument && !(document?.kind === 'events' && url.search === '?transport=poll')) {
     json(response, 400, fixtures.errors.VALIDATION_FAILED, head);
   } else if (url.pathname === fixtures.download.path) {
     response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8',
