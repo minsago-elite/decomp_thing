@@ -362,11 +362,11 @@ the predecessor, its version, the mode and the expected input, so a keyed replay
 returns the same new attempt with `Idempotency-Replayed: true` before any
 eligibility, capacity or capability check, and never schedules again. Without
 registered workflows or retained keyed receipts the route answers 503
-`CAPABILITY_UNAVAILABLE` without reading the body. Production adapters remain
-unregistered, so packaged builds report retry and resume unavailable. The agent
-reconstruction option declares the read-only `AgentSessionJournal` checkpoint
-policy (#2018) but registers no continuation, so its resume is still
-`RESUME_UNSUPPORTED`; live agent-session resume is pending B2 in
+`CAPABILITY_UNAVAILABLE` without reading the body. Production evidence-only
+reconstruction supports project-evidence resume. Exploration, agent reconstruction
+and repair have no continuation and report `RESUME_UNSUPPORTED` for resume.
+The agent reconstruction option declares the read-only `AgentSessionJournal`
+checkpoint policy (#2018); live agent-session resume is pending B2 in
 [#2020](https://github.com/minsago-elite/decomp_thing/issues/2020) (#68).
 
 `GET R/controls` returns `attemptControls`: the run version and state, the
@@ -487,9 +487,16 @@ integration with inert graphs; it is not production acceptance evidence. The
 service publication infrastructure rechecks the persisted candidate, versions and
 that the attempt is still the latest before recording any trusted reference.
 
-No production option registers a checkpoint continuation, so `POST R/recover` and
-`GET R/controls` report resume as `RESUME_UNSUPPORTED`. Only agent reconstruction
-declares a checkpoint policy: `AgentSessionCheckpointPolicy` reconciles each module
+For evidence-only reconstruction, `GET R/controls` and `POST R/recover` verify the recorded
+job, run, upload SHA-256, reconstruction profile SHA-256, and the exact length and SHA-256
+of `analysis/reports/program_model.json` (at most 1 MiB). At dispatch, the successor captures
+the verified model and rebuilds in a private workspace without launching Ghidra. The successor’s
+reports become visible together after its writers stop. A successor records a checkpoint only after
+the verified model and its destination directories have been synchronized.
+
+Agent reconstruction registers no continuation, so `POST R/recover` and
+`GET R/controls` report its resume as `RESUME_UNSUPPORTED`. Its read-only checkpoint
+policy, `AgentSessionCheckpointPolicy`, reconciles each module
 journal under the predecessor's `.decomp-agent-sessions` through
 `AgentSessionJournal.inspect`. Inspection is bounded and read-only: it never locks,
 quarantines or records a decision. A quarantined or failed-load session maps to
@@ -510,10 +517,10 @@ rewrite anything there; for example, renaming the lock inode over `session.json`
 between the alias check and the read could release the owner's lock, and the owner
 protocol never does that. A verified result authorizes nothing by itself: any future
 live resume ([#2020](https://github.com/minsago-elite/decomp_thing/issues/2020), B2)
-must revalidate the journal under the owner's own lock before acting on it. Agent execution also stays fenced by module-compilation
-containment. Live agent-session resume is pending B2 in
-[#2020](https://github.com/minsago-elite/decomp_thing/issues/2020). An explicit retry starts a
-fresh linked attempt with the predecessor's own option and recorded (possibly
+must revalidate the journal under the owner's own lock before acting on it. Agent
+execution also stays fenced by module-compilation containment.
+
+An explicit retry starts a fresh linked attempt with the predecessor's own option and recorded (possibly
 lowered) limits; recovery never raises them. A new recovery command passes the same
 runtime-prerequisite admission as a fresh start, including the bounded sandbox check
 at submission, while a keyed replay stays read-only. A repair retry
@@ -531,6 +538,22 @@ test controls) share the recovery operation's admitted inventory, aggregate read
 and retention allowances, and cancellation checkpoints, including final mutation
 rechecks. A limit or cancellation after recovery changes began retains outcome
 uncertainty; an earlier durable acceptance is not rolled back or repeated.
+Evidence-only continuation runs each native compiler and Make invocation under the packaged Linux
+child subreaper. Before launching a worker, the supervisor locks the private stage and flushes a
+build marker. Losing the service JVM closes the control pipe and triggers termination and reaping
+of the build tree. Only after reaping the worker and all descendants does the supervisor remove
+the marker. Publication and cleanup both require the stage lock and an absent marker.
+
+Under the exclusive store lease, startup matches each private stage to a started continuation and
+its predecessor’s recorded model digest. An interrupted, cancelled, or infrastructure-failed
+continuation can be reclaimed even after a subsequent retry. Before deleting any entries, recovery
+reacquires the stage lock, checks every directory entry count and every admitted name and identity,
+and holds the lock through removal. Recovery defers a busy stage or a changed inventory until a
+later startup. A marker left by loss of the supervisor itself requires independent reconciliation.
+Stages from earlier versions lack this ownership evidence and are retained. Recovery inventories
+at most 4,096 entries per eligible job directory and 200,000 entries across initial staging scans, to a
+maximum tree depth of 64. Each retained entry consumes the startup plan-byte allowance. Published
+successor reports remain available.
 Reconciliation never executes a binary, model or adapter body.
 
 ### Admission and overload

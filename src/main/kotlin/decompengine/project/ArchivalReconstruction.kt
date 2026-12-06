@@ -1136,25 +1136,41 @@ class ArchivalReconstructionService(
     private val hostSafetyLimits: ReconstructionHostSafetyLimits = ReconstructionHostSafetyLimits.DEFAULT,
     private val progress: AgentWorkflowProgress = AgentWorkflowProgress.NONE,
 ) {
+    private val generation = ArchivalModelGeneration(reconstructor, profile, hostSafetyLimits, progress)
+
+    fun reconstruct(binaryPath: Path, outputDir: Path): ArchivalReconstructionResult =
+        generation.reconstruct(outputDir) {
+            val selectedAnalyzer = (analyzer as? ExportBudgetedProgramModelAnalyzer)
+                ?.withExportBudgets(profile.budgets)
+                ?: analyzer
+            progress.phase(AgentWorkflowPhase.ANALYZING)
+            selectedAnalyzer.analyze(binaryPath, outputDir.resolve("analysis"))
+        }
+}
+
+/** The generation and archive stages can consume an already verified model without opening an analyzer. */
+internal class ArchivalModelGeneration(
+    private val reconstructor: ModuleReconstructor?,
+    private val profile: ReconstructionProfile,
+    private val hostSafetyLimits: ReconstructionHostSafetyLimits = ReconstructionHostSafetyLimits.DEFAULT,
+    private val progress: AgentWorkflowProgress = AgentWorkflowProgress.NONE,
+    private val buildStage: ContinuationBuildStage? = null,
+) {
     init {
         hostSafetyLimits.requireAllows(profile.budgets)
     }
 
     private val adapter = ReconstructionAdapters.resolve(profile)
 
-    fun reconstruct(binaryPath: Path, outputDir: Path): ArchivalReconstructionResult {
+    fun reconstruct(outputDir: Path, recoverModel: () -> RecoveredProgramModel): ArchivalReconstructionResult {
         if (Thread.interrupted()) throw InterruptedException("archival reconstruction cancelled")
         adapter.admitGeneration(outputDir.resolve("source-tree"), profile, reconstructor ?: adapter.defaultReconstructor())
         outputDir.createDirectories()
         val observedBehavior = ReconstructionExplorationInput.read(
             outputDir, profile.budgets.reconstructionMaximumContextCharacters,
         )
-        val selectedAnalyzer = (analyzer as? ExportBudgetedProgramModelAnalyzer)
-            ?.withExportBudgets(profile.budgets)
-            ?: analyzer
         adapter.diagnostics.prepare(profile)
-        progress.phase(AgentWorkflowPhase.ANALYZING)
-        val model = selectedAnalyzer.analyze(binaryPath, outputDir.resolve("analysis"))
+        val model = recoverModel()
         progress.runContext(model.inputSha256, profile.sha256)
         val project = outputDir.resolve("source-tree")
         val compilerFeedback = ModuleCompilerFeedbackStore(outputDir, model.inputSha256, profile.sha256)
@@ -1170,6 +1186,7 @@ class ArchivalReconstructionService(
             observedBehavior = observedBehavior,
             profile = profile,
             progress = progress,
+            buildStage = buildStage,
             compilerFeedback = { moduleId -> runCatching { compilerFeedback.read(moduleId) }.getOrNull() },
             onCompilerFeedback = { feedback -> runCatching { compilerFeedback.write(feedback) } },
         ) { completed, total, module ->
@@ -1177,7 +1194,7 @@ class ArchivalReconstructionService(
             progressPath.writeText("{\"phase\":\"modules\",\"completed\":$completed,\"total\":$total,\"module\":\"$module\"}\n")
         }
         progress.phase(AgentWorkflowPhase.BUILD_VALIDATING)
-        val build = adapter.build(project, profile, hostSafetyLimits)
+        val build = adapter.build(project, profile, hostSafetyLimits, buildStage)
         val bundle = ArchivalPackager.create(
             project,
             outputDir.resolve("source-tree.zip"),
@@ -1233,10 +1250,11 @@ private fun startExportProcess(command: List<String>, workDir: Path, termination
 }
 
 /** Launches a pinned supervisor command; the supervisor starts no worker before its launch permit. */
-internal fun startSupervisedExportProcess(supervisorCommand: List<String>, workDir: Path): Process {
+internal fun startSupervisedExportProcess(supervisorCommand: List<String>, workDir: Path,
+    configure: ProcessBuilder.() -> Unit = {}): Process {
     AnalysisNativeIoHelper.beforeLaunch(supervisorCommand)
     val started = try {
-        ProcessBuilder(supervisorCommand).directory(workDir.toFile()).start()
+        ProcessBuilder(supervisorCommand).directory(workDir.toFile()).apply(configure).start()
     } catch (failure: Throwable) {
         AnalysisNativeIoHelper.launchUnknown(supervisorCommand)
         throw failure

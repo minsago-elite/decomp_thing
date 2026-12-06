@@ -37,8 +37,7 @@ interface DurableWebWorkflowAdapter {
 
 /**
  * Only detached bytes from the admitted checkpoint may reach the execution adapter. [MAX_BYTES] is checked
- * after the adapter has read the payload, so it does not bound that read: the first production
- * continuation must capture through a shared bounded reader, tested at exactly [MAX_BYTES] and one byte over.
+ * after the adapter has read the payload. The adapter must enforce this bound during capture.
  */
 class VerifiedWebCheckpoint(bytes: ByteArray, val restores: WorkflowResumeRestoration) {
     init { require(bytes.size <= MAX_BYTES) }
@@ -52,6 +51,8 @@ class VerifiedWebCheckpoint(bytes: ByteArray, val restores: WorkflowResumeRestor
 }
 
 interface DurableWebWorkflowContinuation {
+    /** The continuation exclusively installs the successor directory after its private writers stop. */
+    val publishesReportsDirectory: Boolean get() = false
     /** Read only the workflow's fixed, bounded checkpoint files and return a detached capture. */
     fun capture(request: DurableWebWorkflowCheckpointRequest): VerifiedWebCheckpoint?
     /**

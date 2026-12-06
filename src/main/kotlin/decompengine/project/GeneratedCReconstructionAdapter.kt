@@ -46,6 +46,7 @@ internal object GeneratedCReconstructionAdapter : ReconstructionAdapter {
         projectDir: Path,
         profile: ReconstructionProfile,
         hostSafetyLimits: ReconstructionHostSafetyLimits,
+        buildStage: ContinuationBuildStage?,
     ): BuildReport {
         hostSafetyLimits.requireAllows(profile.budgets)
         val configuration = ProjectBuildConfiguration(
@@ -57,7 +58,7 @@ internal object GeneratedCReconstructionAdapter : ReconstructionAdapter {
             buildDefinition = profile.layout.declaration("build-definition").materialize(),
         )
         requireMakeDefinitionBindsConfiguration(projectDir, profile, configuration)
-        return MakeProjectBuilder.build(projectDir, configuration, profile, hostSafetyLimits)
+        return GeneratedCProjectBuilder.build(projectDir, configuration, profile, hostSafetyLimits = hostSafetyLimits, buildStage = buildStage)
     }
 
     private fun requireMakeDefinitionBindsConfiguration(

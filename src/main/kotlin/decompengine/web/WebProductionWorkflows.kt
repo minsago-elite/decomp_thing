@@ -21,6 +21,9 @@ import decompengine.jobs.WorkflowKind
 import decompengine.jobs.WorkflowTerminalReason
 import decompengine.oracle.core.OracleJson
 import decompengine.oracle.core.StrictJsonLimits
+import decompengine.project.ArchivalModelGeneration
+import decompengine.project.publishVerifiedModel
+import decompengine.project.ProgramModelJson
 import decompengine.project.ArchivalReconstructionService
 import decompengine.project.ProgramModelAnalyzer
 import decompengine.project.GhidraHeadlessProgramModelAnalyzer
@@ -201,12 +204,42 @@ internal class ReconstructWorkflowAdapter(
     private val sensitiveValues: Collection<String>,
     // Inert integration controls only. Production registration never opts into uncontained compilation.
     private val allowTestOnlyExecution: Boolean = false,
+    private val openJournal: (Path) -> BestEffortProgressJournal = {
+        BestEffortProgressJournal(it, "reconstruction", sensitiveValues)
+    },
 ) : DurableWebWorkflowAdapter {
     private val agent = mode == WebReconstructionMode.AGENT
     override val workflow = WorkflowKind.RECONSTRUCT
-    // Agent attempts reconcile their journals read-only (#2018). No continuation is registered, so POST R/recover
-    // still reports resume as RESUME_UNSUPPORTED (live resume is #2020); an explicit retry starts a fresh attempt.
-    override val checkpoints: DurableWebWorkflowCheckpointPolicy? = if (agent) AgentSessionCheckpointPolicy() else null
+    private val evidenceStrategy = if (agent) null else selectWebReconstructionStrategy(
+        mapOf(WEB_RECONSTRUCTION_MODE_KEY to WebReconstructionMode.EVIDENCE_ONLY.configurationValue))
+    private val evidenceCheckpoint = evidenceStrategy?.let { WebEvidenceModelCheckpoint(it.profile.sha256) }
+    // Agent attempts reconcile their journals read-only (#2018); live agent resume is #2020.
+    override val checkpoints: DurableWebWorkflowCheckpointPolicy? =
+        if (agent) AgentSessionCheckpointPolicy() else evidenceCheckpoint
+    override val continuation = evidenceStrategy?.let { strategy ->
+        object : DurableWebWorkflowContinuation {
+            override val publishesReportsDirectory = true
+            override fun capture(request: DurableWebWorkflowCheckpointRequest) = checkNotNull(evidenceCheckpoint).capture(request)
+
+            override fun continueFrom(context: DurableWebWorkflowContext, checkpoint: VerifiedWebCheckpoint,
+                fence: DurableWebWorkflowContinuationFence): DurableWebWorkflowOutcome = fence.launch({ Unit }) {
+                publishEvidenceContinuation(context) { directory, buildStage ->
+                    runReconstruction(context.copy(reportsDirectory = directory), joinProgressWriter = true) { progress, published ->
+                        val bytes = checkpoint.bytes()
+                        val model = ProgramModelJson.readCanonical(bytes, ::checkEvidenceContinuation)
+                        val path = directory.resolve(WebEvidenceModelCheckpoint.MODEL_PATH)
+                        Files.createDirectories(path.parent)
+                        publishVerifiedModel(bytes, path, directory.resolve("analysis"), ::checkEvidenceContinuation)
+                        published(WorkflowEvidenceModel(context.job.id, context.attempt.runId, model.inputSha256,
+                            checkpoint.sha256, bytes.size, strategy.profile.sha256))
+                        Files.writeString(directory.resolve("reconstruction_harness_selection.json"), renderWebReconstructionHarnessSelection(strategy))
+                        ArchivalModelGeneration(strategy.reconstructor, strategy.profile, progress = progress,
+                            buildStage = buildStage).reconstruct(directory) { model }
+                    }
+                }
+            }
+        }
+    }
     override val limits = if (agent) WebWorkflowDefaults.RECONSTRUCT_AGENT else WebWorkflowDefaults.RECONSTRUCT_EVIDENCE
     override val limitsAdjustable = true
     override val requirements = if (agent) setOf(WebWorkflowRequirement.GHIDRA, WebWorkflowRequirement.AGENT_HARNESS) +
@@ -222,26 +255,39 @@ internal class ReconstructWorkflowAdapter(
 
     override fun execute(context: DurableWebWorkflowContext): DurableWebWorkflowOutcome {
         if (agent && !allowTestOnlyExecution) return DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.REFUSED)
+        return runReconstruction(context) { progress, commit ->
+            // Only the evidence-only importer can commit a model bound to an owner-private snapshot.
+            val snapshot = if (agent || launch.executesBinary || launch.contactsAgent) null
+                else WebInputSnapshot.create(context.job, context.reportsDirectory)
+            try {
+                engines.reconstruct(snapshot?.path ?: context.job.binaryPath, context.reportsDirectory, mode, progress) { published ->
+                    commit(evidenceModelCommitment(context.job.id, context.attempt.runId, snapshot, published))
+                }
+            } finally {
+                snapshot?.close()
+            }
+        }
+    }
+
+    private fun runReconstruction(context: DurableWebWorkflowContext, joinProgressWriter: Boolean = false,
+        work: (AgentWorkflowProgress, (WorkflowEvidenceModel?) -> Unit) -> Unit): DurableWebWorkflowOutcome {
         val meter = WorkflowExecutionMeter(context.reportsDirectory, toolCallsMetered = true)
         var evidenceModel: WorkflowEvidenceModel? = null
         val (result, usage) = executor.run(context.attempt.limits, meter) {
-            BestEffortProgressJournal(context.reportsDirectory, "reconstruction", sensitiveValues).use { journal ->
-                val progress = MeteredWorkflowProgress(journal, meter)
-                // Only a route that executes nothing from the upload and contacts no agent commits a model, so no
-                // untrusted execution shares this attempt. It imports an owner-private snapshot, never the live upload.
-                // When no snapshot can be made, the attempt still imports the live upload but can never commit a model.
-                val snapshot = if (agent || launch.executesBinary || launch.contactsAgent) null
-                    else WebInputSnapshot.create(context.job, context.reportsDirectory)
-                try {
-                    engines.reconstruct(snapshot?.path ?: context.job.binaryPath, context.reportsDirectory, mode, progress) { published ->
-                        evidenceModel = evidenceModelCommitment(context.job.id, context.attempt.runId, snapshot, published)
+            val journal = openJournal(context.reportsDirectory)
+            try {
+                journal.use {
+                    val progress = MeteredWorkflowProgress(journal, meter)
+                    try {
+                        work(progress) { evidenceModel = it }
+                    } catch (failure: Exception) {
+                        progress.phase(AgentWorkflowPhase.FAILED)
+                        throw failure
                     }
-                } catch (failure: Exception) {
-                    progress.phase(AgentWorkflowPhase.FAILED)
-                    throw failure
-                } finally {
-                    snapshot?.close()
                 }
+            } finally {
+                // close() can time out or be interrupted. The journal still owns its private path.
+                if (joinProgressWriter) journal.awaitWriterTermination()
             }
         }
         // Candidate output is recorded whenever a canonical source revision exists; it is never acceptance.

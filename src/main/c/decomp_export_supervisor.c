@@ -41,6 +41,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -261,9 +264,29 @@ static void await_permit(int events) {
     if (permit[0] != '1' || permit[1] != '\n') fail_before_worker(EXIT_NO_PERMIT, "invalid launch permit");
 }
 
+/* Continuation workers run in stage/output/source-tree. The JVM supplies the pinned stage's
+ * device/inode. An exclusive flock serializes launch with publication and recovery. The marker
+ * survives even SIGKILL of this subreaper, when its adopted descendants cannot be accounted for. */
+#define BUILD_ACTIVE ".build-active"
+
+static int claim_build_stage(const char *expected) {
+    int stage = open("../..", O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    struct stat st;
+    char actual[64];
+    if (stage < 0 || flock(stage, LOCK_EX | LOCK_NB) != 0 || fstat(stage, &st) != 0 ||
+        st.st_nlink == 0 || st.st_uid != geteuid() || (st.st_mode & 07777) != 0700)
+        fail_before_worker(EXIT_SUPERVISOR_FAILURE, "cannot claim private build stage");
+    snprintf(actual, sizeof actual, "%" PRIuMAX ":%" PRIuMAX, (uintmax_t)st.st_dev, (uintmax_t)st.st_ino);
+    if (strcmp(actual, expected) != 0 || mkdirat(stage, BUILD_ACTIVE, 0700) != 0 || fsync(stage) != 0)
+        fail_before_worker(EXIT_SUPERVISOR_FAILURE, "cannot record build ownership");
+    return stage;
+}
+
 int main(int argc, char **argv) {
     long leftover_grace = argc < 3 ? -1 : parse_grace(argv[1]);
-    if (leftover_grace < 0 || argv[2][0] != '/') {
+    int build = argc >= 5 && strcmp(argv[2], "--continuation-build") == 0;
+    char **command = argv + (build ? 4 : 2);
+    if (leftover_grace < 0 || (!build && argv[2][0] != '/')) {
         fail_before_worker(EXIT_SUPERVISOR_FAILURE,
             "usage: decomp-export-supervisor <leftover-grace-millis> /absolute/worker [arguments...]");
     }
@@ -302,8 +325,12 @@ int main(int argc, char **argv) {
 
     int permit_pipe[2];
     if (pipe2(permit_pipe, O_CLOEXEC) != 0) fail_before_worker(EXIT_SUPERVISOR_FAILURE, "cannot create the worker permit pipe");
+    int stage = build ? claim_build_stage(argv[3]) : -1;
     pid_t worker = fork();
-    if (worker < 0) fail_before_worker(EXIT_SUPERVISOR_FAILURE, "cannot start the worker");
+    if (worker < 0) {
+        if (build && unlinkat(stage, BUILD_ACTIVE, AT_REMOVEDIR) == 0) fsync(stage);
+        fail_before_worker(EXIT_SUPERVISOR_FAILURE, "cannot start the worker");
+    }
     if (worker == 0) {
         /* If the supervisor is killed, the worker must not run on unsupervised. */
         if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) != 0 || getppid() != self_pid) _exit(127);
@@ -312,13 +339,14 @@ int main(int argc, char **argv) {
         restore.sa_handler = SIG_DFL;
         if (dup2(permit_pipe[0], STDIN_FILENO) < 0 || sigaction(SIGPIPE, &restore, NULL) != 0 ||
             sigprocmask(SIG_SETMASK, &original, NULL) != 0) _exit(127);
-        execv(argv[2], argv + 2);
+        if (build) execvp(command[0], command);
+        else execv(command[0], command);
         _exit(127);
     }
     /* The unreaped worker cannot have been recycled, so this descriptor names it until it is reaped. */
     int worker_pidfd = open_pidfd(worker);
     close(permit_pipe[0]);
-    write_permit(permit_pipe[1]);
+    if (!build) write_permit(permit_pipe[1]);
     close(permit_pipe[1]);
 
     int worker_status = 0;
@@ -352,6 +380,8 @@ int main(int argc, char **argv) {
         if (reaped < 0 && errno == ECHILD) {
             /* No children: the whole tree is absent. Without the worker's own report, prove nothing. */
             if (!worker_reaped) _exit(EXIT_WORKER_UNOBSERVED);
+            if (build && (unlinkat(stage, BUILD_ACTIVE, AT_REMOVEDIR) != 0 || fsync(stage) != 0))
+                _exit(EXIT_SUPERVISOR_FAILURE);
             _exit(failed ? EXIT_SUPERVISOR_FAILURE : encode_worker_status(worker_status));
         }
         if (reaped < 0) {

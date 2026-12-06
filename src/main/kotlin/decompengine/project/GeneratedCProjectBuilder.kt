@@ -83,6 +83,7 @@ internal object GeneratedCProjectBuilder {
         profile: ReconstructionProfile = GeneratedCMakeReconstructionProfile.descriptor,
         invocation: GeneratedCBuildInvocation = GeneratedCBuildInvocation.make(configuration),
         hostSafetyLimits: ReconstructionHostSafetyLimits = ReconstructionHostSafetyLimits.DEFAULT,
+        buildStage: ContinuationBuildStage? = null,
     ): BuildReport {
         if (Thread.interrupted()) throw InterruptedException("generated project build cancelled")
         hostSafetyLimits.requireAllows(profile.budgets)
@@ -120,7 +121,7 @@ internal object GeneratedCProjectBuilder {
             .redirectErrorStream(true)
         sanitizeBuildEnvironment(processBuilder.environment())
         processBuilder.environment()["PWD"] = projectRoot.toString()
-        val (returnCode, output) = executeBuild(processBuilder, configuration)
+        val (returnCode, output) = executeBuild(processBuilder, configuration, buildStage)
         val sourceRevisionAfterBuild = captureBuildSourceRevision(projectRoot, profile)
         val sourceStableDuringBuild = sourceRevisionBeforeBuild == sourceRevisionAfterBuild
         val artifact = projectRoot.resolve("build/reconstructed").takeIf {
@@ -178,16 +179,17 @@ internal object GeneratedCProjectBuilder {
     private fun executeBuild(
         builder: ProcessBuilder,
         configuration: ProjectBuildConfiguration,
+        buildStage: ContinuationBuildStage?,
     ): Pair<Int, String> {
         if (Thread.interrupted()) throw InterruptedException("generated project build cancelled")
         val started = System.nanoTime()
         val budget = TimeUnit.MILLISECONDS.toNanos(configuration.wallClockTimeoutMillis)
         fun remaining(): Long = maxOf(0L, budget - (System.nanoTime() - started))
-        val process = builder.start()
+        val process = buildStage?.start(builder) ?: builder.start()
         var reader: CompletableFuture<String>? = null
         var primaryFailure: Throwable? = null
         try {
-            process.outputStream.close()
+            if (buildStage == null) process.outputStream.close()
             val outputFuture = CompletableFuture.supplyAsync {
                 val output = java.io.ByteArrayOutputStream()
                 val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
@@ -237,6 +239,15 @@ internal object GeneratedCProjectBuilder {
     }
 
     internal fun terminateBuildProcess(process: Process, graceMillis: Long) {
+        if (process is SupervisedExportProcess) {
+            try {
+                val cleanup = ExportProcessTree(process, java.time.Duration.ofMillis(graceMillis)).terminate()
+                if (!cleanup.confirmedAbsent) throw BuildException("build tree cleanup unconfirmed: ${cleanup.diagnostic}")
+            } finally {
+                process.outputStream.close()
+            }
+            return
+        }
         val handles = (process.toHandle().descendants().toList().asReversed() + process.toHandle()).distinct()
         handles.forEach { if (it.isAlive) it.destroy() }
         val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(graceMillis)

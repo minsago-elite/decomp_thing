@@ -332,7 +332,9 @@ class AgentSessionCheckpointPolicyTest {
         // Without a continuation the service refuses resume as RESUME_UNSUPPORTED before inspecting (#2020).
         assertNull(agent.continuation)
         assertTrue(WebWorkflowRequirement.MODULE_COMPILATION_CONTAINMENT in agent.requirements)
-        reconstruct.filter { it !== agent }.forEach { assertNull(it.checkpoints); assertNull(it.continuation) }
+        val evidence = reconstruct.single { it.launch?.mode == DurableWebWorkflowMode.EVIDENCE_ONLY }
+        assertIs<WebEvidenceModelCheckpoint>(evidence.checkpoints)
+        assertNotNull(evidence.continuation)
         adapters.filter { it.workflow != WorkflowKind.RECONSTRUCT }.forEach { assertNull(it.checkpoints) }
 
         Files.createDirectories(reports)

@@ -54,6 +54,22 @@ import kotlin.test.*
 @ExtendWith(RecoveryMatrixEvidence::class)
 class WebProductionWorkflowsTest {
     @Test
+    fun `production reconstruction registers mode-specific checkpoint policies and only evidence can resume`() {
+        val options = productionDurableWebWorkflows(environment = emptyMap(), engines = FakeEngines())
+        assertEquals(4, options.size)
+        for (adapter in options) {
+            val supported = adapter.workflow == WorkflowKind.RECONSTRUCT && adapter.launch?.mode == DurableWebWorkflowMode.EVIDENCE_ONLY
+            when {
+                supported -> assertIs<WebEvidenceModelCheckpoint>(adapter.checkpoints)
+                adapter.workflow == WorkflowKind.RECONSTRUCT && adapter.launch?.mode == DurableWebWorkflowMode.AGENT ->
+                    assertIs<AgentSessionCheckpointPolicy>(adapter.checkpoints)
+                else -> assertNull(adapter.checkpoints)
+            }
+            assertEquals(supported, adapter.continuation != null)
+        }
+    }
+
+    @Test
     fun `repair publication binds identical projects to the live dispatch and refuses a copied graph`() = withRoot { root ->
         val source = root.resolve("template")
         writeSourceTree(source, "identical")
