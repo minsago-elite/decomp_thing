@@ -1353,7 +1353,7 @@ class AcpAgentHarnessTest {
                 }
             }
         }
-        assertEquals(108, acpTestMethods.size, acpTestMethods.joinToString { it.name })
+        assertEquals(109, acpTestMethods.size, acpTestMethods.joinToString { it.name })
         assertTrue(
             acpTestMethods.all { it.returnType == Void.TYPE },
             acpTestMethods.filter { it.returnType != Void.TYPE }.joinToString {
@@ -2551,7 +2551,7 @@ class AcpAgentHarnessTest {
         assertTrue(
             prefix.startsWith(
                 "supported=true,first=unobserved,kind=unobserved," +
-                    "elapsedNs=-1,remainingNs=-1,lastEntered=LAUNCH,lastReturned=LAUNCH",
+                    "elapsedNs=-1,remainingNs=-1,lastEntered=BOUNDARY_CLOSE,lastReturned=BOUNDARY_CLOSE",
             ),
             prefix,
         )
