@@ -111,7 +111,7 @@ test('adapter rejects each missing content selector, unused/stale read and faile
 test('retained inspection rejects a 129th visible stdin byte and unexpected requests in the engine runner', async () => {
   const page = fixtures().pages.find(page => page.name === 'retained exploration cases');
   const inspect = page.preparation.find(step => step.noRequests);
-  const hex = inspect.content.find(check => check.exact);
+  const hex = inspect.content.find(check => check.selector === '.retained-case-detail > section:first-of-type > dl > dd:first-of-type');
   assert.equal(hex.text.split(' ').length, 128);
   const overflow = modeledPage(page, { onAction(step, { nodes }) {
     if (step === inspect) nodes.get(hex.selector).textContent += ' aa';

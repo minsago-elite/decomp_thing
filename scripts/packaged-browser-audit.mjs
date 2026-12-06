@@ -442,7 +442,7 @@ export function auditFixtures(repo, buildId) {
   ];
   const evidence = [
     { action: 'Read exploration evidence', reads: [`${api}/reports/exploration`], content: [
-      { selector: '#exploration-report-binding', text: exploration.data.reportId },
+      { selector: '#exploration-report-binding > dd:first-of-type', text: exploration.data.reportId, exact: true },
       { selector: '.output-signature-chart [role="img"]', text: '' },
       { selector: '[aria-labelledby="output-signature-breadth-title"] .retained-case-table tbody', text: 'New distinct exit/output signatures' },
     ] },
@@ -453,19 +453,19 @@ export function auditFixtures(repo, buildId) {
   ];
   const retainedEvidence = [
     { action: 'Read exploration evidence', reads: [`${retainedApi}/reports/exploration`], content: [
-      { selector: '#exploration-report-binding', text: retainedReport.data.reportId },
+      { selector: '#exploration-report-binding > dd:first-of-type', text: retainedReport.data.reportId, exact: true },
       { selector: '#exploration-report-binding dd:last-child', text: 'Not recorded', exact: true },
     ] },
     { action: 'Read retained case details', reads: [retainedPath], content: [
-      { selector: '[aria-label="Retained candidate records"] tbody', text: 'seed_default' },
+      { selector: '[aria-label="Retained candidate records"] tbody tr:first-child > th[scope="row"]', text: '"seed_default"', exact: true },
     ] },
     { action: 'Inspect case "seed_default"', reads: [], noRequests: true, content: [
-      { selector: '#retained-case-title ~ p', text: 'Observed exit code: 0' },
-      { selector: '.retained-case-detail ol li:nth-child(32):last-child', text: 'arg-31' },
-      { selector: '.retained-case-detail ol + p', text: 'Showing the first 32 of 33 arguments.' },
-      { selector: '.retained-case-detail > section:first-of-type > p', text: '129 recorded bytes. Preview is limited to the first 128 bytes.' },
+      { selector: '#retained-case-title ~ p', text: 'Observed exit code: 0', exact: true },
+      { selector: '.retained-case-detail ol li:nth-child(32):last-child', text: '"arg-31"', exact: true },
+      { selector: '.retained-case-detail ol + p', text: 'Showing the first 32 of 33 arguments. Download the artifact for the complete vector.', exact: true },
+      { selector: '.retained-case-detail > section:first-of-type > p', text: '129 recorded bytes. Preview is limited to the first 128 bytes.', exact: true },
       { selector: '.retained-case-detail > section:first-of-type > dl > dd:first-of-type', text: 'aa '.repeat(127) + 'aa', exact: true },
-      { selector: `.retained-case-detail a[href="/nested/api/v1${retainedPath}"]`, text: 'Download the observed artifact containing this case' },
+      { selector: `.retained-case-detail a[href="/nested/api/v1${retainedPath}"]`, text: 'Download the observed artifact containing this case', exact: true },
     ] },
   ];
   const inventoryRange = `Showing 1–${functions.data.items.length} of ${functions.data.matchedFunctions} matching functions (${functions.data.totalFunctions} recorded).`;

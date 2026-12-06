@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import { engineContentReady, enginePageReady } from './packaged-browser-engine-adapter.mjs';
 import { assertAudit, connectedSessionText, connectionAxSummary, connectionNoticeFailures, connectionNoticeNames, connectionNoticeShots, measureConnectionState, qualifyConnectionNotice, auditContentReady, auditFixtures, auditPageNames, auditPageReady, auditTokenKinds, auditViewports, compactJobFilterAuditEvidence, compactTimedAuditEvidence, focusTrajectoryFrames, focusTrajectoryMs, fileOpenChunkQuery, fileOpenContract, fileOpenEvidenceContract, fileOpenFailures, fileOpenMetadataPhase, fileOpenPin, fileOpenPreviewPhase, renderedPreviewDigest, sourceResponseIdentity, timedPhaseScript, filterElementVisible, focusFilterSubmitForTiming, jobFilterContract, measureContrast, measureFocus, measurePage, prepareAuditPage, qualifyAudit, applyAuditProfile, auditProfileEvidence, chromiumSupplementalInteractionContexts, engineSupplementalInteractionContexts, preparedFocusInteractionContexts,
   captureOutputSignatureChart, chartCaptureFailures, chartCaptureSets, measureChartCaptureTile, measureOutputSignatureChart, pngDimensions, prepareChartCaptureTile } from './packaged-browser-audit.mjs';
 
@@ -234,16 +235,19 @@ test('requires the rendered chart identity, exact table and geometry at every vi
   missingRevision.chart[0].binding = missingRevision.chart[0].binding.replace(fileOpenContract.revisionId, 'Not recorded');
   missingRevision.chart[0].chartDescription[0] = missingRevision.chart[0].binding;
   assert.match(verdict(missingRevision).join('\n'), /chart is not bound to the expected report, job, attempt and revision/);
-  // Prefix collision: a wrong revision must fail independently in the visible binding
-  // and the accessible description, even when both display the same wrong value.
-  for (const [visible, described] of [[true, false], [false, true], [true, true]]) {
-    const collision = clean();
-    const chart = collision.chart[0];
-    if (visible) chart.binding = chart.binding.replace('revision_1', 'revision_10');
-    if (described) chart.chartDescription[0] = chart.chartDescription[0].replace('revision_1', 'revision_10');
-    const failures = verdict(collision).join('\n');
-    if (visible) assert.match(failures, /chart is not bound to the expected report, job, attempt and revision/);
-    if (described) assert.match(failures, /chart description lost its report identity/);
+  // Every identity field must fail independently in the visible binding and the
+  // accessible description, even when they both display the same prefix collision.
+  for (const field of ['reportId', 'jobId', 'runId', 'revisionId']) {
+    for (const [visible, described] of [[true, false], [false, true], [true, true]]) {
+      const collision = clean();
+      const chart = collision.chart[0];
+      const expected = collision.chartExpected[field];
+      if (visible) chart.binding = chart.binding.replace(expected, expected + '0');
+      if (described) chart.chartDescription[0] = chart.chartDescription[0].replace(expected, expected + '0');
+      const failures = verdict(collision).join('\n');
+      if (visible) assert.match(failures, /chart is not bound to the expected report, job, attempt and revision/);
+      if (described) assert.match(failures, /chart description lost its report identity/);
+    }
   }
   const emptyBars = clean();
   for (const series of emptyBars.chart[0].chartSeries) series.barWidth = '0';
@@ -1127,10 +1131,64 @@ test('preparation refuses missing rendered content or unused read fixtures', asy
   }
 });
 
+test('changed fixture values require exact fields in both browsers, including every retained-case collision', async () => {
+  const page = preparedPages.find(page => page.name === 'retained exploration cases');
+  const checks = page.preparation.flatMap(step => step.content);
+  // Independent expectations for field selectors and complete rendered values, including
+  // the JSON quotes produced by the candidate and argument previews.
+  const collisions = [
+    ['#exploration-report-binding > dd:first-of-type', 'report_retained_cases', 'report_retained_cases_old'],
+    ['#exploration-report-binding dd:last-child', 'Not recorded', 'Not recorded elsewhere'],
+    ['[aria-label="Retained candidate records"] tbody tr:first-child > th[scope="row"]', '"seed_default"', '"seed_default_old"'],
+    ['#retained-case-title ~ p', 'Observed exit code: 0', 'Observed exit code: 0.5'],
+    ['.retained-case-detail ol li:nth-child(32):last-child', '"arg-31"', '"arg-310"'],
+    ['.retained-case-detail ol + p', 'Showing the first 32 of 33 arguments. Download the artifact for the complete vector.',
+      'Showing the first 32 of 33 arguments. Download the artifact for the complete vector. Extra arguments displayed.'],
+    ['.retained-case-detail > section:first-of-type > p', '129 recorded bytes. Preview is limited to the first 128 bytes.',
+      '1129 recorded bytes. Preview is limited to the first 128 bytes.'],
+    ['.retained-case-detail > section:first-of-type > dl > dd:first-of-type', 'aa '.repeat(127) + 'aa', 'aa '.repeat(128) + 'aa'],
+  ];
+  const link = checks.find(check => check.selector.startsWith('.retained-case-detail a[href='));
+  assert.ok(link);
+  collisions.push([link.selector, 'Download the observed artifact containing this case', 'Download the observed artifact containing this case (different artifact)']);
+  assert.equal(checks.length, collisions.length, 'every retained text assertion has a collision control');
+  const verify = async (modelPage, cases) => {
+    const model = contentModel(modelPage);
+    await prepareAuditPage({ tab: null, page: modelPage, ...model });
+    const allChecks = modelPage.preparation.flatMap(step => step.content);
+    const engine = (predicate, arg) => runInNewContext(`(${predicate.toString()})(arg)`, { document: model.document, arg });
+    assert.equal(engine(engineContentReady, allChecks), true);
+    assert.equal(engine(enginePageReady, { rendered: modelPage.rendered, checks: allChecks }), true);
+    for (const [selector, exactText, wrongText] of cases) {
+      const check = allChecks.find(item => item.selector === selector);
+      assert.deepEqual(check, { selector, text: exactText, exact: true });
+      const node = model.nodes.get(selector);
+      node.textContent = wrongText;
+      // The table's inspect button and report container still contain the old expected
+      // identity; neither may stand in for an incorrect row heading or report value.
+      model.nodes.set('[aria-label="Retained candidate records"] tbody', {
+        textContent: '"seed_default_old" Inspect case "seed_default"', getClientRects: () => [{}],
+      });
+      model.nodes.set('#exploration-report-binding', {
+        textContent: wrongText + ' ' + exactText, getClientRects: () => [{}],
+      });
+      assert.equal(await model.evaluate(null, auditContentReady([check])), false, selector);
+      assert.equal(await model.evaluate(null, auditPageReady(modelPage, true)), false, selector);
+      assert.equal(engine(engineContentReady, [check]), false, selector);
+      assert.equal(engine(enginePageReady, { rendered: modelPage.rendered, checks: allChecks }), false, selector);
+      node.textContent = exactText;
+    }
+  };
+  await verify(page, collisions);
+  // The original revision-bound chart journey's preparation must also target its exact report ID.
+  const chartPage = preparedPages.find(page => page.name === 'attempt evidence');
+  await verify(chartPage, [['#exploration-report-binding > dd:first-of-type', 'report_example_1', 'report_example_10']]);
+});
+
 test('retained inspection rejects a 129th visible stdin byte and any extra request', async () => {
   const page = preparedPages.find(page => page.name === 'retained exploration cases');
   const inspect = page.preparation.find(step => step.noRequests);
-  const hex = inspect.content.find(check => check.exact);
+  const hex = inspect.content.find(check => check.selector === '.retained-case-detail > section:first-of-type > dl > dd:first-of-type');
   assert.equal(hex.text.split(' ').length, 128);
   const overflow = contentModel(page, { onAction(step, { nodes }) {
     if (step === inspect) nodes.get(hex.selector).textContent += ' aa';
