@@ -1003,6 +1003,42 @@ export const measureFocus = `(async () => {
   return result;
 })()`;
 
+// Reverse navigation cannot depend on wrapping through browser chrome: Firefox may leave the
+// document at its first Tab stop. Start after all application content with a temporary, empty
+// programmatic-only focus anchor (not a sequential Tab stop). Keep it in place for the walk.
+const backwardFocusAnchorId = '__decompAuditBackwardFocusAnchor';
+const startBackwardFocus = `(() => {
+  const anchor = document.createElement('div');
+  anchor.id = '${backwardFocusAnchorId}';
+  anchor.tabIndex = -1;
+  document.body.append(anchor);
+  anchor.focus({ preventScroll: true });
+  return document.activeElement === anchor;
+})()`;
+const endBackwardFocus = `document.getElementById('${backwardFocusAnchorId}')?.remove()`;
+
+/** Both drivers record actual keyboard stops, with identical directional coverage. */
+export async function collectAuditFocusStops({ evaluate, pressTab }) {
+  const stops = [];
+  for (const backward of [false, true]) {
+    try {
+      if (backward) assert.equal(await evaluate(startBackwardFocus), true, 'Could not focus the end-of-document audit anchor');
+      else await evaluate(`document.querySelector('main h1').focus()`);
+      const seen = new Set();
+      for (let index = 0; index < 80; index += 1) {
+        await pressTab(backward);
+        const stop = await evaluate(measureFocus);
+        if (stop === null || seen.has(stop.key) || stop.heading) break;
+        seen.add(stop.key);
+        stops.push({ ...stop, direction: backward ? 'backward' : 'forward' });
+      }
+    } finally {
+      if (backward) await evaluate(endBackwardFocus);
+    }
+  }
+  return stops;
+}
+
 function percentile(values, fraction) {
   const sorted = [...values].sort((a, b) => a - b);
   return sorted[Math.min(sorted.length - 1, Math.ceil(fraction * sorted.length) - 1)];
@@ -1291,22 +1327,12 @@ export async function qualifyAudit({ origin, repo, manifest, evidenceDirectory, 
       await cdp.call('Page.navigate', { url: origin + page.path }, tab.sessionId);
       await ready(tab, populated(page), `${page.name} for focus`);
       await prepare(tab, page, `focus ${scheme}`);
-      // Route focus lands on the page heading. Walk forward to the end of the page, then back from
-      // the heading to the skip link, so every stop is reached by real keyboard input.
-      const stops = [];
-      for (const shift of [false, true]) {
-        await evaluate(tab, `document.querySelector('main h1').focus()`);
-        const seen = new Set();
-        for (let index = 0; index < 80; index += 1) {
-          const key = { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, modifiers: shift ? 8 : 0 };
+      const stops = await collectAuditFocusStops({ evaluate: expression => evaluate(tab, expression),
+        pressTab: async backward => {
+          const key = { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, modifiers: backward ? 8 : 0 };
           await cdp.call('Input.dispatchKeyEvent', { type: 'keyDown', ...key }, tab.sessionId);
           await cdp.call('Input.dispatchKeyEvent', { type: 'keyUp', ...key }, tab.sessionId);
-          const stop = await evaluate(tab, measureFocus);
-          if (stop === null || seen.has(stop.key) || stop.heading) break;
-          seen.add(stop.key);
-          stops.push({ ...stop, direction: shift ? 'backward' : 'forward' });
-        }
-      }
+        } });
       focus.push({ page: page.name, scheme, stops });
     }
   }

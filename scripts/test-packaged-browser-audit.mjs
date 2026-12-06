@@ -4,7 +4,7 @@ import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
-import { assertAudit, connectedSessionText, connectionAxSummary, connectionNoticeFailures, connectionNoticeNames, connectionNoticeShots, measureConnectionState, qualifyConnectionNotice, auditContentReady, auditFixtures, auditPageNames, auditPageReady, auditTokenKinds, auditViewports, compactJobFilterAuditEvidence, compactTimedAuditEvidence, focusTrajectoryFrames, focusTrajectoryMs, fileOpenChunkQuery, fileOpenContract, fileOpenEvidenceContract, fileOpenFailures, fileOpenMetadataPhase, fileOpenPin, fileOpenPreviewPhase, renderedPreviewDigest, sourceResponseIdentity, timedPhaseScript, filterElementVisible, focusFilterSubmitForTiming, jobFilterContract, measureContrast, measureFocus, measurePage, prepareAuditPage, qualifyAudit, applyAuditProfile, auditProfileEvidence, chromiumSupplementalInteractionContexts, engineSupplementalInteractionContexts, preparedFocusInteractionContexts,
+import { assertAudit, connectedSessionText, connectionAxSummary, connectionNoticeFailures, connectionNoticeNames, connectionNoticeShots, measureConnectionState, qualifyConnectionNotice, auditContentReady, auditFixtures, auditPageNames, auditPageReady, auditTokenKinds, auditViewports, compactJobFilterAuditEvidence, compactTimedAuditEvidence, collectAuditFocusStops, focusTrajectoryFrames, focusTrajectoryMs, fileOpenChunkQuery, fileOpenContract, fileOpenEvidenceContract, fileOpenFailures, fileOpenMetadataPhase, fileOpenPin, fileOpenPreviewPhase, renderedPreviewDigest, sourceResponseIdentity, timedPhaseScript, filterElementVisible, focusFilterSubmitForTiming, jobFilterContract, measureContrast, measureFocus, measurePage, prepareAuditPage, qualifyAudit, applyAuditProfile, auditProfileEvidence, chromiumSupplementalInteractionContexts, engineSupplementalInteractionContexts, preparedFocusInteractionContexts,
   captureOutputSignatureChart, chartCaptureFailures, chartCaptureSets, measureChartCaptureTile, measureOutputSignatureChart, pngDimensions, prepareChartCaptureTile } from './packaged-browser-audit.mjs';
 
 // Controls for the packaged audit's own verdict: each injected defect must be reported, so a
@@ -1095,14 +1095,94 @@ test('expanded pages expose bound populated fixtures, including a virtualized lo
   assert.equal(read('/bootstrap').document.data.capabilities.find(capability => capability.id === 'git').state, 'supported');
 });
 
+// Model sequential focus without wrapping through browser chrome (as in Firefox). The
+// anchor/focus setup executes the actual driver expressions; only browser input and rendering
+// are modeled, and the resulting measured stops go through the real shared verdict.
+function focusWalkModel({ prototypeFocusable = false, bodyFocusable = true } = {}) {
+  const elements = [];
+  const document = {
+    activeElement: null,
+    body: { append(element) { elements.push(element); } },
+    createElement(tagName) {
+      return {
+        tagName, tabIndex: -1,
+        focus() { document.activeElement = this; },
+        remove() { elements.splice(elements.indexOf(this), 1); },
+      };
+    },
+    getElementById(id) { return elements.find(element => element.id === id); },
+    querySelector(selector) { assert.equal(selector, 'main h1'); return heading; },
+  };
+  const add = (target, tabIndex = 0) => {
+    const node = document.createElement('div');
+    Object.assign(node, { tabIndex, sample: { ...stop, key: elements.length + 1, target } });
+    document.body.append(node);
+    return node;
+  };
+  add('a "Skip to content"');
+  const heading = add('h1 "Structure entity"', -1);
+  add('a "Back to functions"');
+  add('pre "Recorded prototype"', prototypeFocusable ? 0 : -1);
+  add('pre "Recorded decompiler output"', bodyFocusable ? 0 : -1);
+  add('button "Download"');
+  const original = [...elements];
+  return {
+    async evaluate(expression) {
+      if (expression === measureFocus) return document.activeElement?.sample ?? null;
+      return runInNewContext(expression, { document });
+    },
+    async pressTab(backward) {
+      const index = elements.indexOf(document.activeElement);
+      assert.ok(index >= 0, 'walk must start on a focused document element');
+      if (backward && !document.activeElement.sample) {
+        assert.equal(elements.at(-1), document.activeElement, 'reverse anchor must follow all page content');
+        assert.equal(document.activeElement.tabIndex, -1, 'anchor is not a real Tab stop');
+      }
+      const candidates = backward ? elements.slice(0, index).reverse() : elements.slice(index + 1);
+      document.activeElement = candidates.find(element => element.tabIndex === 0) ?? document.body;
+    },
+    assertClean() { assert.deepEqual(elements, original, 'temporary reverse anchor must be removed'); },
+  };
+}
+
+test('non-wrapping keyboard focus walk reaches the overflowing preview in both directions and themes', async () => {
+  const page = 'structure entity detail';
+  for (const scheme of ['light', 'dark']) {
+    for (const options of [{}, { prototypeFocusable: true }, { bodyFocusable: false }]) {
+      const model = focusWalkModel(options);
+      const stops = await collectAuditFocusStops(model);
+      model.assertClean();
+      const audit = clean();
+      audit.focus.find(record => record.page === page && record.scheme === scheme).stops = stops;
+      const failures = verdict(audit);
+      if (options.prototypeFocusable) {
+        for (const direction of ['forward', 'backward'])
+          assert.ok(failures.some(failure => failure.includes(`(${scheme}): expected 0 ${direction} Tab stops for pre "Recorded prototype"`)));
+      } else if (options.bodyFocusable === false) {
+        for (const direction of ['forward', 'backward'])
+          assert.ok(failures.some(failure => failure.includes(`(${scheme}): expected 1 ${direction} Tab stops for pre "Recorded decompiler output"`)));
+      } else {
+        assert.deepEqual(failures, []);
+        assert.deepEqual(stops.filter(entry => entry.direction === 'forward').map(entry => entry.target),
+          ['a "Back to functions"', 'pre "Recorded decompiler output"', 'button "Download"']);
+        assert.deepEqual(stops.filter(entry => entry.direction === 'backward').map(entry => entry.target),
+          ['button "Download"', 'pre "Recorded decompiler output"', 'a "Back to functions"', 'a "Skip to content"']);
+      }
+    }
+  }
+});
+
 // Dependency-free DOM models test the actual measurement/predicate strings. These controls
 // are not browser rendering evidence; the packaged CI run supplies that qualification.
 function contentModel(page, { omitRead = null, omitContent = null, onRead = () => {} } = {}) {
   const nodes = new Map((page.initialContent ?? []).map(check => [check.selector,
     { textContent: check.text, getClientRects: () => [{}] }]));
   const fulfilled = []; const actions = [];
+  let anchor;
   const document = {
-    body: { innerText: page.rendered },
+    body: { innerText: page.rendered, append(element) { anchor = element; } },
+    createElement() { return { focus() { document.activeElement = this; }, remove() { anchor = undefined; } }; },
+    getElementById(id) { return anchor?.id === id ? anchor : null; },
     querySelector: selector => selector === 'main h1' ? { focus() {} } : null,
     querySelectorAll(selector) {
       if (selector === 'main button') return (page.preparation ?? []).map(step => ({
