@@ -92,7 +92,7 @@ export const panelBoundaryCopy = {
   names: {
     upload: 'Upload', dashboard: 'Uploaded jobs', workflowAvailability: 'Workflow availability',
     attemptControls: 'Attempt actions', progressPin: 'Progress pin', activity: 'Activity',
-    exploration: 'Exploration evidence', validation: 'Validation evidence',
+    exploration: 'Exploration evidence', validation: 'Validation evidence', moduleProgress: 'Module progress',
     sourcePreview: 'Source preview', digestCheck: 'Download digest check',
     logs: 'Run logs', artifacts: 'Artifact catalog',
   },

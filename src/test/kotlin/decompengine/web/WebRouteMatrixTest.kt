@@ -99,6 +99,7 @@ class WebRouteMatrixTest {
         "$R/events" to Live(setOf("GET"), Outcome(200, "events"), Query.PAGED),
         "$R/events?transport=poll" to Live(setOf("GET"), Outcome(200, "events"), Query.PAGED),
         "$R/reports/{reportId}" to Live(setOf("GET"), Outcome(200, "report")),
+        "$R/reports/module-progress" to Live(setOf("GET"), Outcome(200, "moduleProgress")),
         "$R/logs/build" to Live(setOf("GET"), Outcome(200, "logRange"), Query.ROUTE_SPECIFIC),
         "$R/logs/build/content" to Live(setOf("GET"), Outcome(404, "NOT_FOUND"), media = TEXT),
         "$R/source-catalog" to Live(setOf("GET"), Outcome(503, "SOURCE_CATALOG_UNAVAILABLE"), Query.PAGED),

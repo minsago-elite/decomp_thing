@@ -92,7 +92,7 @@ internal class WebApiController(
         "(?:jobs|uploads)/[^/]+",
         "jobs/[^/]+/runs",
         "jobs/[^/]+/runs/[^/]+",
-        "jobs/[^/]+/runs/[^/]+/reports/(?:exploration|revision-validation)",
+        "jobs/[^/]+/runs/[^/]+/reports/(?:exploration|revision-validation|module-progress)",
         "jobs/[^/]+/runs/[^/]+/validation-history",
         "jobs/[^/]+/runs/[^/]+/source-catalog",
         "jobs/[^/]+/runs/[^/]+/revisions/[^/]+/sources",
@@ -439,6 +439,14 @@ internal class WebApiController(
                         revisionValidationReports.failure(parts[1], parts[3], query, jobs::readRecordedValidationFailureReport)
                     else revisionValidationReports.read(parts[1], parts[3], query)
                     sendWebApiResponse(exchange, 200, "report", report)
+                }
+                resource.matches(Regex("jobs/[^/]+/runs/[^/]+/reports/module-progress")) -> {
+                    access.authorize(exchange, WebEndpointPolicy.privateRead())
+                    requireNoWebApiQuery(exchange); requireJsonAccept(exchange)
+                    val parts = resource.split('/')
+                    val capture = jobs.readModuleProgress(parts[1], parts[3])
+                    sendWebApiResponse(exchange, 200, "moduleProgress",
+                        webModuleProgress(parts[1], capture, jobs.durableRegistrations(), readiness().prerequisites))
                 }
                 resource.matches(Regex("jobs/[^/]+/runs/[^/]+/reports/exploration")) -> {
                     access.authorize(exchange, WebEndpointPolicy.privateRead())

@@ -51,6 +51,7 @@ const responses: Record<string, () => unknown> = {
   validationHistory: () => bound('validation-history', { jobId, runId, revisionId: null }),
   recovery: () => fixture('recovery-empty'),
   progressPin: () => fixture('progress-pin'),
+  moduleProgress: () => bound('module-progress-interrupted', { jobId, runId }),
   functionInventory: () => bound('function-inventory', selected),
   moduleInventory: () => bound('module-inventory', selected),
   moduleDetail: () => bound('module-detail', selected),
@@ -130,7 +131,7 @@ for (const [name, path, rendered] of privateRoutes) {
     await screen.findByRole('heading', { level: 1 });
     await settle();
     expect(document.querySelector('main [role="alert"]')).toBeNull();
-    expect(screen.getAllByText(rendered).length).toBeGreaterThan(0);
+    await waitFor(() => expect(screen.getAllByText(rendered).length).toBeGreaterThan(0));
     expect(await violations()).toEqual([]);
   });
 }
@@ -178,6 +179,16 @@ it('has no automated WCAG A/AA violations on the workflow launch form with setti
   await settle();
   expect(screen.getByRole('region', { name: 'Configuration to submit' })).toBeTruthy();
   fireEvent.input(screen.getByLabelText('Wall-clock limit (ms)'), { target: { value: 'invalid' } });
+  await settle();
+  expect(await violations()).toEqual([]);
+});
+
+it('has no automated WCAG A/AA violations on read module progress with a retained plan', async () => {
+  const auth = await session();
+  history.replaceState(null, '', `/nested/jobs/${jobId}/runs/${runId}`);
+  render(<App basePath="/nested" session={auth} />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Read module progress' }));
+  await screen.findByRole('list', { name: 'Retained plan and recovery' });
   await settle();
   expect(await violations()).toEqual([]);
 });

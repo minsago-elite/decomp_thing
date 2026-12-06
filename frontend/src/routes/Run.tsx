@@ -19,6 +19,7 @@ import { forgetAttemptCommandForDeletedJob } from '../jobs/attemptCommandRecover
 import { ExplorationEvidence } from '../jobs/ExplorationEvidence';
 import { RecordedValidationEvidence } from '../jobs/RecordedValidationEvidence';
 import { RecordedConfiguration } from '../jobs/RecordedConfiguration';
+import { ModuleProgress } from '../jobs/ModuleProgress';
 import { ArtifactCatalog } from '../jobs/ArtifactCatalog';
 import type { ValidationNavigation } from '../jobs/validationNavigation';
 import { useSession } from '../session/useSession';
@@ -170,6 +171,9 @@ function Details({ jobId, runId, basePath, session, view, navigation, onDeleted,
         </PanelBoundary>
       </>}
       {view !== 'activity' && view !== 'logs' && <>
+        {run.workflow === 'reconstruct' && <PanelBoundary name={panelBoundaryCopy.names.moduleProgress}>
+          <ModuleProgress key={`modules/${jobId}/${runId}`} jobId={jobId} runId={runId} basePath={basePath} onDeleted={onDeleted} />
+        </PanelBoundary>}
         <PanelBoundary name={panelBoundaryCopy.names.exploration}>
           <ExplorationEvidence key={`${jobId}/${runId}`} jobId={jobId} runId={runId} basePath={basePath} onDeleted={onDeleted} />
         </PanelBoundary>

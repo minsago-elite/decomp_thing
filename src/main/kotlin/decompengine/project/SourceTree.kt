@@ -5,6 +5,8 @@ import decompengine.acp.LinuxDescriptor
 import decompengine.acp.LinuxFileIdentity
 import decompengine.acp.LinuxFilesystemSyscalls
 import decompengine.repair.readStableRegularFile
+import decompengine.jobs.AtomicJobMetadataPublisher
+import decompengine.jobs.ForcedJobStoreDirectories
 import decompengine.agent.AgentAccessPolicy
 import decompengine.agent.AgentContextInput
 import decompengine.agent.AgentExecutionRequest
@@ -562,7 +564,7 @@ object SourceTreeGenerator {
         onModuleProgress: (completed: Int, total: Int, moduleId: String) -> Unit = { _, _, _ -> },
     ): SourceTreeManifest = generateWithCompilerFeedback(
         model, projectDir, ReconstructionHostSafetyLimits.DEFAULT, planner, reconstructor, overrides,
-        observedBehavior, profile, progress, { null }, {}, onModuleProgress,
+        observedBehavior, profile, progress, onModuleProgress = onModuleProgress,
     )
 
     /** Explicit host policy can authorize a profile without changing its recorded budgets or identity. */
@@ -577,10 +579,27 @@ object SourceTreeGenerator {
         profile: ReconstructionProfile = GeneratedCMakeReconstructionProfile.descriptor,
         progress: AgentWorkflowProgress = AgentWorkflowProgress.NONE,
         onModuleProgress: (completed: Int, total: Int, moduleId: String) -> Unit = { _, _, _ -> },
-    ): SourceTreeManifest = generateWithCompilerFeedback(
-        model, projectDir, hostSafetyLimits, planner, reconstructor, overrides,
-        observedBehavior, profile, progress, { null }, {}, onModuleProgress,
-    )
+    ): SourceTreeManifest = generateWithCompilerFeedback(model, projectDir, hostSafetyLimits, planner, reconstructor, overrides,
+        observedBehavior, profile, progress, onModuleProgress = onModuleProgress)
+
+    /**
+     * [generate] that also reports generation start once, with the planned module count, before the first
+     * module is generated; the public signatures stay unchanged for existing positional callers.
+     */
+    internal fun generateObserved(
+        model: RecoveredProgramModel,
+        projectDir: Path,
+        hostSafetyLimits: ReconstructionHostSafetyLimits,
+        planner: DeterministicModulePlanner?,
+        reconstructor: ModuleReconstructor?,
+        overrides: Map<String, String>,
+        observedBehavior: String?,
+        profile: ReconstructionProfile,
+        progress: AgentWorkflowProgress,
+        onGenerationStart: (total: Int) -> Unit,
+        onModuleProgress: (completed: Int, total: Int, moduleId: String) -> Unit,
+    ): SourceTreeManifest = generateWithCompilerFeedback(model, projectDir, hostSafetyLimits, planner, reconstructor, overrides,
+        observedBehavior, profile, progress, onGenerationStart = onGenerationStart, onModuleProgress = onModuleProgress)
 
     internal fun generateWithCompilerFeedback(
         model: RecoveredProgramModel,
@@ -594,6 +613,7 @@ object SourceTreeGenerator {
         progress: AgentWorkflowProgress = AgentWorkflowProgress.NONE,
         compilerFeedback: (moduleId: String) -> ModuleCompilerFeedback? = { null },
         onCompilerFeedback: (ModuleCompilerFeedback) -> Unit = {},
+        onGenerationStart: (Int) -> Unit = {},
         onModuleProgress: (completed: Int, total: Int, moduleId: String) -> Unit = { _, _, _ -> },
     ): SourceTreeManifest {
         hostSafetyLimits.requireAllows(profile.budgets)
@@ -671,6 +691,12 @@ object SourceTreeGenerator {
         val generationBudgetObservations = mutableListOf<ModuleGenerationBudgetObservation>()
         var generatedSourceBytes = 0L
 
+        // Publish the canonical plan before generation becomes observable: an interrupted loop
+        // can retain checkpoints even though the final manifest and confidence report do not exist.
+        val modulePlanPath = profile.layout.declaration("module-plan-evidence").materialize()
+        val modulePlanJson = plan.toJson()
+        writeDurableModulePlan(projectDir.resolve(modulePlanPath), modulePlanJson)
+        onGenerationStart(plan.modules.size)
         moduleDependencyOrder(dependenciesByModule).map(moduleById::getValue).forEachIndexed { index, module ->
             val dependencies = dependenciesByModule.getValue(module.id)
             val dependencyHeaders = dependencies.associate { dependency -> moduleById.getValue(dependency).headerPath to headers.getValue(dependency) }
@@ -1044,14 +1070,12 @@ object SourceTreeGenerator {
         generated += evidence(profile, makefilePath, makefile, "planner", emptyList())
 
         val programModelPath = profile.layout.declaration("program-model-evidence").materialize()
-        val modulePlanPath = profile.layout.declaration("module-plan-evidence").materialize()
         val confidencePath = profile.layout.declaration("confidence-evidence").materialize()
         val toolchainPath = profile.layout.declaration("toolchain-evidence").materialize()
         val unresolvedPath = profile.layout.declaration("unresolved-evidence").materialize()
         projectDir.resolve(programModelPath).also { it.parent.createDirectories() }.writeText(model.toJson())
-        projectDir.resolve(modulePlanPath).also { it.parent.createDirectories() }.writeText(plan.toJson())
         generated += evidence(profile, programModelPath, model.toJson(), "analysis", model.functions.map { it.id } + model.globals.map { it.id })
-        generated += evidence(profile, modulePlanPath, plan.toJson(), "planner", model.functions.map { it.id } + model.globals.map { it.id })
+        generated += evidence(profile, modulePlanPath, modulePlanJson, "planner", model.functions.map { it.id } + model.globals.map { it.id })
         val confidence = renderConfidence(
             model,
             plan,
@@ -1655,6 +1679,26 @@ object SourceTreeGenerator {
         }
         issues += adapter.assess(module, model, reconstructed.generator, source, profile)
         return issues.distinctBy { Triple(it.code, it.message, it.entityIds.sorted()) }
+    }
+
+    /** The plan is durable before generation is announced; ordinary-move fallback is forbidden. */
+    private fun writeDurableModulePlan(path: Path, content: String) {
+        val parent = requireNotNull(path.parent)
+        // Confirm every containing directory, including entries created by header writes or an
+        // earlier interrupted attempt; the directory helper repeats confirmation on retries.
+        ForcedJobStoreDirectories.prepare(parent)
+        require(!Files.isSymbolicLink(path)) { "module plan target must not be a symbolic link" }
+        val temporary = Files.createTempFile(parent, ".${path.fileName}.", ".tmp")
+        try {
+            // Reuse the durable job metadata publication primitives while retaining the existing
+            // private, unique temporary file. Both the file force and the strict atomic replacement
+            // must succeed, followed by a directory force, before any generation callback runs.
+            AtomicJobMetadataPublisher.writeAndForce(temporary, content.toByteArray(Charsets.UTF_8))
+            AtomicJobMetadataPublisher.replace(temporary, path)
+            AtomicJobMetadataPublisher.confirmDirectory(parent)
+        } finally {
+            Files.deleteIfExists(temporary)
+        }
     }
 
     private fun writeAtomically(path: Path, content: String) {

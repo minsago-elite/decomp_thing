@@ -1093,6 +1093,7 @@ class ArchivalReconstructionService(
             progress = progress,
             compilerFeedback = { moduleId -> runCatching { compilerFeedback.read(moduleId) }.getOrNull() },
             onCompilerFeedback = { feedback -> runCatching { compilerFeedback.write(feedback) } },
+            onGenerationStart = { total -> progressPath.writeText("{\"phase\":\"modules\",\"completed\":0,\"total\":$total}\n") },
         ) { completed, total, module ->
             moduleTotal = total
             progressPath.writeText("{\"phase\":\"modules\",\"completed\":$completed,\"total\":$total,\"module\":\"$module\"}\n")
