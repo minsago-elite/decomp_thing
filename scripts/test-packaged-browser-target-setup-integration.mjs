@@ -8,6 +8,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import cp from 'node:child_process';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { setTimeout as waitTimer } from 'node:timers/promises';
 const refuse = (name) => () => { throw new Error(`guard: ${name} refused`); };
 net.Server.prototype.listen = refuse('listen'); net.connect = net.createConnection = refuse('net.connect');
 http.request = http.get = refuse('http'); http.createServer = refuse('http.createServer');
@@ -57,6 +58,36 @@ function harness({ fail } = {}) {
   return { sent, timers, lifecycle, diag, env, cdp, deliver: (m) => handlers.message({ data: JSON.stringify(m) }), ...factory(assert, cdp, lifecycle, diag, env) };
 }
 const results = {};
+{ // Soak visibility peers must use the exact lifecycle-recorded factory above.
+  const soak = readFileSync(new URL('./packaged-browser-soak.mjs', import.meta.url), 'utf8');
+  assert.match(source, /qualifySoak\(\{ fixture: soakFixture, tab: authenticated, cdp, evaluate, ready, makeTarget,/);
+  assert.match(soak, /if \(slot % 12 === 11\) \{\s*const peer = await makeTarget\(\{ stage: 'peer' \}\);/);
+  assert.doesNotMatch(soak, /cdp\.call\('Target\.(createTarget|attachToTarget)'/);
+  results.soakVisibilityPeersUseLifecycle = 'pass';
+}
+
+{ // Assert the actual driver's readiness polling unwinds on a sampler failure.
+  const waitFor = source.slice(source.indexOf('async function waitFor('), source.indexOf('async function snapshot('));
+  const ready = source.slice(source.indexOf('async function ready('), source.indexOf('// Loads the pinned axe-core'));
+  const delay = source.match(/^const delay = .*;$/m)[0];
+  const failure = new Error('injected sampler failure during readiness poll');
+  const controller = new AbortController();
+  let reads = 0;
+  const actualReady = new Function('waitTimer', 'evaluate',
+    `const application = undefined, browser = undefined, vite = undefined, launchErrors = new Map();
+     ${delay}
+     ${waitFor}
+     ${ready}
+     return ready;`)(waitTimer, async () => {
+    reads++;
+    setImmediate(() => controller.abort(failure));
+    return false;
+  });
+  await assert.rejects(actualReady({}, 'false', 'sampler cancellation', undefined, controller.signal),
+    error => error === failure || error.cause === failure);
+  assert.equal(reads, 1, 'aborted readiness must not issue further browser reads');
+  results.soakReadinessCancellation = 'pass';
+}
 { // success, restart's newWindow
   const h = harness();
   const state = await h.makeTarget({ newWindow: true });

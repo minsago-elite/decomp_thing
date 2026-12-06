@@ -363,6 +363,95 @@ jobs:
             build/test-results/test
             build/reports/junit-signatures
 
+  web-packaged-soak:
+    needs: frontend
+    env:
+      NPM_CONFIG_CACHE: ${{ github.workspace }}/build/npm-download-cache
+    name: Packaged long-session soak
+    runs-on: ubuntu-24.04
+    # Keep the existing 35-minute packaged-browser job deadline; isolate the 20-minute soak.
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: ./.github/actions/setup-gradle-compiler-cache
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/master' }}
+      - name: Cache locked frontend package downloads
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/build/npm-download-cache/_cacache
+          key: frontend-npm-downloads-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('frontend/package-lock.json', 'frontend/package.json', 'frontend/.npmrc', '.node-version', 'scripts/install-frontend-node.sh', 'scripts/frontend-node-sha256.txt') }}
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements/oracle-generation.txt
+      - name: Cache reviewed frontend Node downloads
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/build/frontend-node-downloads
+          key: frontend-node-archives-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-frontend-node.sh', 'scripts/frontend-node-sha256.txt', '.node-version', 'frontend/package.json') }}
+      - name: Install pinned build and browser tools
+        env:
+          DECOMP_FRONTEND_NODE_DOWNLOAD_CACHE: '1'
+        run: |
+          bash scripts/install-frontend-node.sh "$RUNNER_TEMP/frontend-node"
+          echo "$RUNNER_TEMP/frontend-node/bin" >> "$GITHUB_PATH"
+          python3 scripts/install-web-test-browser.py "$RUNNER_TEMP/web-test-browser"
+          sudo apt-get update
+          mapfile -t web_browser_dependencies < "$RUNNER_TEMP/web-test-browser/deb.deps"
+          sudo apt-get satisfy -y --no-install-recommends "${web_browser_dependencies[@]}"
+          sudo apt-get install -y --no-install-recommends xvfb
+          python3 -m pip install --requirement requirements/oracle-generation.txt
+      - name: Record browser pin and check soak driver
+        run: |
+          mkdir -p build/packaged-web-soak-ci
+          cp scripts/web-test-browser.json build/packaged-web-soak-ci/browser-lock.json
+          "$RUNNER_TEMP/web-test-browser/chrome" --version | tee build/packaged-web-soak-ci/browser-version.txt
+          node --check scripts/check-packaged-web-browser.mjs
+          node --check scripts/packaged-browser-soak.mjs
+          node --check scripts/soak626/resources.mjs
+          node --test scripts/soak626/*.test.mjs
+      - name: Build exact packaged archive
+        run: |
+          ./gradlew --no-daemon \
+            -Dorg.gradle.internal.repository.max.tentatives=5 \
+            -Dorg.gradle.internal.repository.initial.backoff=2000 \
+            -Dorg.gradle.internal.http.connectionTimeout=30000 \
+            -Dorg.gradle.internal.http.socketTimeout=60000 \
+            distZip verifyPackagedWeb
+          web_distribution=("$GITHUB_WORKSPACE"/build/distributions/*.zip)
+          test "${#web_distribution[@]}" -eq 1
+          test -f "${web_distribution[0]}"
+          echo "WEB_TEST_ARCHIVE=${web_distribution[0]}" >> "$GITHUB_ENV"
+      - name: Qualify the authenticated 20-minute job, source, and activity soak
+        run: |
+          xvfb-run -a node scripts/check-packaged-web-browser.mjs \
+            --archive "$WEB_TEST_ARCHIVE" \
+            --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
+            --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode soak --no-sandbox
+      - name: Retain sanitized soak evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: packaged-web-soak-verification
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            build/packaged-web-soak-ci
+            build/packaged-browser-*/report.json
+            build/packaged-browser-*/report.full.part-*
+            build/packaged-browser-*/*.png
+
   kotlin-suite:
     needs: frontend
     env:

@@ -6,6 +6,7 @@ import { join, basename, dirname, isAbsolute, relative, resolve } from 'node:pat
 import { createServer as createHttpServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { setTimeout as waitTimer } from 'node:timers/promises';
 import { qualifyUpload, qualifyUploadFailures, qualifyMeasuredUpload } from './packaged-browser-upload.mjs';
 import { seedScale, qualifyScale, dashboardFiltersWithSnapshot, evaluateBudgetGate, evaluateApiRequestBudgetGate } from './packaged-browser-scale.mjs';
 import { seedStructure, qualifyStructure, structureFailureEvidence } from './packaged-browser-structure.mjs';
@@ -21,6 +22,10 @@ import { qualifyAudit, assertAudit, auditFixtures, chromiumSupplementalInteracti
 import { assertAuthenticatedMutations, qualifyGitScale, seedGitScale } from './packaged-browser-git-scale.mjs';
 import { TargetLifecycle } from './packaged-browser-target-lifecycle.mjs';
 import { PackagedBrowserCdpDiagnostics } from './packaged-browser-cdp-diagnostics.mjs';
+import { seedSoak, qualifySoak } from './packaged-browser-soak.mjs';
+import { evaluate as evaluateSoak, descriptorPeak } from './soak626/evaluate.mjs';
+import { sampleProcessTree } from './soak626/resources.mjs';
+import { closeCompanionTargets } from './soak626/target-cleanup.mjs';
 import { createServerPhaseCollector, serverPhaseReport } from './packaged-browser-log-server-phases.mjs';
 import { CdpProtocol, createCapture, assertCaptureLedger, recordPrimaryError, captureFailureDiagnostic, recordCleanupTruth } from './packaged-browser-capture.mjs';
 import { sessionSemanticsGate, statusRecorderSource, assertStatusObservations } from './packaged-browser-session-semantics.mjs';
@@ -38,15 +43,19 @@ const { values } = parseArgs({ options: {
   'java-home': { type: 'string' },
   python: { type: 'string', default: '/usr/bin/python3' },
   'no-sandbox': { type: 'boolean', default: false },
+  'soak-duration-ms': { type: 'string' },
+  'experiment-jvm-profile': { type: 'string', default: 'default' },
   help: { type: 'boolean', default: false },
 } });
 if (values.help) {
-  console.log('Usage: node scripts/check-packaged-web-browser.mjs --archive /absolute/distribution.zip --chrome /absolute/chrome --java-home /absolute/jdk [--mode public|session|upload|metadata|history|restart|logs|sources|scale|git-scale|structure|live|proxy|upgrade|legacy|audit] [--profile loopback|constrained (scale) | reference|constrained (audit)] [--previous-archive /absolute/previous.zip] [--work-parent /absolute/scratch] [--keep-workdir] [--python /absolute/python3] [--no-sandbox]');
+  console.log('Usage: node scripts/check-packaged-web-browser.mjs --archive /absolute/distribution.zip --chrome /absolute/chrome --java-home /absolute/jdk [--mode public|session|upload|metadata|history|restart|logs|sources|scale|git-scale|structure|live|soak|proxy|upgrade|legacy|audit] [--profile loopback|constrained (scale) | reference|constrained (audit)] [--previous-archive /absolute/previous.zip] [--work-parent /absolute/scratch] [--keep-workdir] [--python /absolute/python3] [--no-sandbox]');
   console.log('profile scale: loopback (default) enforces D0 loopback budgets; constrained enforces the constrained-profile budgets.');
   console.log('restart: seeded history on one JVM, graceful SIGTERM-only restart on the same installation/data/port, fresh bootstrap and serverInstanceId, then two tabs with a progress-pin stale If-Match 412. No live worker, no restart-while-running, one Chromium only.');
   console.log('public: packaged home/Runtime/recovery; session: public plus local session journey; upload: session plus inert upload and lost-response retry; history: session plus preseeded inert multi-page attempts; sources: session plus two preseeded retained candidates browsed, previewed, highlighted and compared by keyboard; scale: exactly D0 persisted jobs, full keyboard pagination, 20 fresh-process cold loads and enforced loopback or constrained-profile budgets; structure: session plus a 100,000-function recorded revision; proxy: real Vite HMR and session journey against packaged JVM; upgrade: previous JVM to current JVM on one origin with an old tab.');
   console.log('git-scale: session plus a generated 10,000-commit import, real inert upload and authenticated Git API pagination/diff bounds. It does not qualify the separate unmerged Git SPA focus surface.');
   console.log('legacy: inert legacy HTML/polling with explicit test-owned state edits; no workflow execution.');
+  console.log('soak accepts --soak-duration-ms for short diagnostic runs only; the evaluator still requires the full twenty-minute profile.');
+  console.log('soak accepts --experiment-jvm-profile default|xms64|xms64-xmx384 for diagnostics; only the default packaged JVM profile can qualify.');
   console.log('audit: every route at 1440x900, 390x844, 320px and 200%/400% zoom in light/dark themes with contract-fixture API reads fulfilled in DevTools; measures reflow, text/focus contrast, target size, reduced motion, every packaged asset under CSP, navigation timing budgets, 50 job-filter submissions, and 50 alternating source-file metadata/preview actions (100ms local feedback / 500ms first data).');
   console.log('profile reference preserves browser defaults and enforces the documented navigation budgets; profile constrained applies 4x CPU throttling, 10 Mbit/s download, 2 Mbit/s upload and 100 ms latency to audit targets, records timings without applying those budgets, and does not establish a new threshold.');
   console.log('metadata: session plus one inert header upload/retry, real packaged job metadata, maximum uint64 address, and simulated malformed-response recovery; no workflow execution or upload quota/scale measurement.');
@@ -56,7 +65,7 @@ if (values.help) {
   console.log('Reports/screenshots stay in build/. Owned extraction/profile/socket directories are removed after confirmed shutdown unless --keep-workdir is set. Proxy requires npm ci --ignore-scripts under the pinned Node beforehand.');
   process.exit(0);
 }
-assert.ok(['public', 'session', 'upload', 'metadata', 'history', 'restart', 'logs', 'sources', 'scale', 'git-scale', 'structure', 'live', 'proxy', 'upgrade', 'legacy', 'audit'].includes(values.mode), '--mode must be public, session, upload, metadata, history, restart, logs, sources, scale, git-scale, structure, live, proxy, upgrade, legacy or audit');
+assert.ok(['public', 'session', 'upload', 'metadata', 'history', 'restart', 'logs', 'sources', 'scale', 'git-scale', 'structure', 'live', 'soak', 'proxy', 'upgrade', 'legacy', 'audit'].includes(values.mode), '--mode must be public, session, upload, metadata, history, restart, logs, sources, scale, git-scale, structure, live, soak, proxy, upgrade, legacy or audit');
 const profileChoices = { scale: ['loopback', 'constrained'], audit: ['reference', 'constrained'] };
 if (values.mode in profileChoices) {
   values.profile ??= profileChoices[values.mode][0];
@@ -129,6 +138,15 @@ for (const option of ['archive', 'chrome', 'java-home', 'python']) {
   assert.ok(values[option] && isAbsolute(values[option]), `--${option} must name an absolute existing path; see --help`);
   await fs.access(values[option]);
 }
+assert.ok(values['soak-duration-ms'] === undefined || values.mode === 'soak', '--soak-duration-ms is only supported with --mode soak');
+const soakDurationMs = values['soak-duration-ms'] === undefined ? 20 * 60_000 : Number(values['soak-duration-ms']);
+assert.ok(Number.isSafeInteger(soakDurationMs) && soakDurationMs > 0 && soakDurationMs <= 20 * 60_000,
+  '--soak-duration-ms must be a positive integer no greater than twenty minutes');
+assert.ok(values['experiment-jvm-profile'] === 'default' || values['experiment-jvm-profile'] === 'xms64' ||
+  values['experiment-jvm-profile'] === 'xms64-xmx384', '--experiment-jvm-profile must be default, xms64 or xms64-xmx384');
+assert.ok(values['experiment-jvm-profile'] === 'default' || values.mode === 'soak', '--experiment-jvm-profile is only supported with --mode soak');
+const experimentJvmOptions = values['experiment-jvm-profile'] === 'xms64' ? ['-Xms64m']
+  : values['experiment-jvm-profile'] === 'xms64-xmx384' ? ['-Xms64m', '-Xmx384m'] : [];
 if (values.mode === 'upgrade') {
   assert.ok(values['previous-archive'] && isAbsolute(values['previous-archive']), 'upgrade requires --previous-archive as an absolute existing ZIP path');
   await fs.access(values['previous-archive']);
@@ -151,7 +169,7 @@ const safeEvidence = (value) => {
   if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, safeEvidence(item)]));
   return typeof value === 'string' ? safeDiagnostic(value) : value;
 };
-const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const delay = (ms, signal) => waitTimer(ms, undefined, { signal });
 async function fileHash(path) {
   const digest = createHash('sha256');
   for await (const chunk of createReadStream(path)) digest.update(chunk);
@@ -190,15 +208,17 @@ function startOwned(command, args, options) {
   return child;
 }
 
-async function waitFor(check, label, timeout = 20000) {
+async function waitFor(check, label, timeout = 20000, signal) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
+    signal?.throwIfAborted();
     for (const child of [application, browser, vite]) {
       if (child && launchErrors.has(child)) throw launchErrors.get(child);
     }
     const value = await check();
+    signal?.throwIfAborted();
     if (value) return value;
-    await delay(75);
+    await delay(75, signal);
   }
   throw new Error(`Timed out waiting for ${label}`);
 }
@@ -282,6 +302,15 @@ function correlateDocumentResponse(state, requestId, response, source) {
   state.pendingDocumentRequests.delete(requestId);
 }
 
+const MAX_BROWSER_OBSERVATIONS = 20_000;
+function recordBrowserObservation(state, destination, value) {
+  if (values.mode === 'soak' && destination.length >= MAX_BROWSER_OBSERVATIONS) {
+    state.instrumentationTruncated = true;
+    return;
+  }
+  destination.push(value);
+}
+
 async function makeTarget({ cspProbe = false, cacheEnabled = false, newWindow = false, stage = cspProbe ? 'csp-probe' : 'mode' } = {}) {
   assert.equal(typeof cacheEnabled, 'boolean', 'Browser cache policy must be explicit');
   // Same begin/enter/bind/watch/fail sequence as openLifecycleTarget, inlined because its fixed
@@ -312,6 +341,7 @@ async function makeTarget({ cspProbe = false, cacheEnabled = false, newWindow = 
 
 async function setupTarget({ targetId, sessionId, step, initialization, cspProbe, cacheEnabled }) {
   const state = { targetId, sessionId, cspProbe, cacheEnabled, requests: [], responses: [], exceptions: [], requestUrls: new Map(),
+    instrumentationTruncated: false,
     initializationComplete: false,
     cacheRequests: [], cacheResponses: [], cacheRequestIds: new Set(),
     documentRequests: [], pendingDocumentRequests: new Map(), orphanDocumentResponses: [],
@@ -325,14 +355,15 @@ async function setupTarget({ targetId, sessionId, step, initialization, cspProbe
     }
     const type = event.type ?? (priorDocument ? 'Document' : undefined);
     const url = event.request.url.split('#')[0].split('?')[0];
-    state.requestUrls.set(event.requestId, url);
-    state.requests.push({ requestId: event.requestId, method: event.request.method, url, type });
-    if (cacheEnabled) state.cacheRequests.push({ requestId: event.requestId, method: event.request.method, url, type });
+    if (values.mode !== 'soak' || state.requestUrls.size < MAX_BROWSER_OBSERVATIONS) state.requestUrls.set(event.requestId, url);
+    else state.instrumentationTruncated = true;
+    recordBrowserObservation(state, state.requests, { requestId: event.requestId, method: event.request.method, url, type });
+    if (cacheEnabled) recordBrowserObservation(state, state.cacheRequests, { requestId: event.requestId, method: event.request.method, url, type });
     if (type === 'Document') {
       const request = { requestId: event.requestId, sequence: state.documentRequests.length,
         route: urlPath(url), method: event.request.method, status: null,
         contentSecurityPolicy: null, source: null, failure: null };
-      state.documentRequests.push(request);
+      recordBrowserObservation(state, state.documentRequests, request);
       state.pendingDocumentRequests.set(event.requestId, request);
     }
   }, sessionId);
@@ -341,36 +372,36 @@ async function setupTarget({ targetId, sessionId, step, initialization, cspProbe
   }, sessionId);
   cdp.on('Network.responseReceived', (event) => {
     const response = { requestId: event.requestId, url: event.response.url.split('#')[0].split('?')[0], status: event.response.status, type: event.type };
-    if (cacheEnabled) state.cacheResponses.push({ requestId: event.requestId, ...response,
+    if (cacheEnabled) recordBrowserObservation(state, state.cacheResponses, { requestId: event.requestId, ...response,
       fromDiskCache: event.response.fromDiskCache ?? null, fromServiceWorker: event.response.fromServiceWorker ?? null });
     if (event.type === 'Document' || state.pendingDocumentRequests.has(event.requestId)) {
       response.contentSecurityPolicy = responseHeader(event.response, 'content-security-policy');
       correlateDocumentResponse(state, event.requestId, event.response, 'responseReceived');
     }
-    state.responses.push(response);
+    recordBrowserObservation(state, state.responses, response);
   }, sessionId);
   cdp.on('Network.loadingFailed', (event) => {
     if (event.type === 'Document') {
       const request = state.pendingDocumentRequests.get(event.requestId);
       if (request) request.failure = { errorText: event.errorText, blockedReason: event.blockedReason ?? null };
     }
-    if (event.blockedReason === 'csp') state.cspBlockedRequests.push({ requestId: event.requestId,
+    if (event.blockedReason === 'csp') recordBrowserObservation(state, state.cspBlockedRequests, { requestId: event.requestId,
       url: state.requestUrls.get(event.requestId) ?? null, errorText: event.errorText,
       blockedReason: event.blockedReason, type: event.type });
   }, sessionId);
-  cdp.on('Runtime.exceptionThrown', (event) => state.exceptions.push(event.exceptionDetails.text), sessionId);
+  cdp.on('Runtime.exceptionThrown', (event) => recordBrowserObservation(state, state.exceptions, event.exceptionDetails.text), sessionId);
   cdp.on('Runtime.bindingCalled', (event) => {
     if (event.name !== '__decompRecordCspViolation') return;
-    try { state.cspViolations.push(JSON.parse(event.payload)); }
-    catch { state.cspViolations.push({ malformedPayload: String(event.payload) }); }
+    try { recordBrowserObservation(state, state.cspViolations, JSON.parse(event.payload)); }
+    catch { recordBrowserObservation(state, state.cspViolations, { malformedPayload: String(event.payload) }); }
   }, sessionId);
   cdp.on('Log.entryAdded', ({ entry }) => {
     if (/content[- ]security[- ]policy|refused to (?:load|execute|apply|connect|frame)|blocked by[^.]*\bcsp\b/i.test(entry.text)) {
-      state.cspLogEntries.push({ source: entry.source, level: entry.level, text: entry.text, url: entry.url ?? null, lineNumber: entry.lineNumber ?? null });
+      recordBrowserObservation(state, state.cspLogEntries, { source: entry.source, level: entry.level, text: entry.text, url: entry.url ?? null, lineNumber: entry.lineNumber ?? null });
     }
   }, sessionId);
   cdp.on('Audits.issueAdded', ({ issue }) => {
-    if (issue.code === 'ContentSecurityPolicyIssue') state.cspIssues.push(issue.details?.contentSecurityPolicyIssueDetails ?? issue);
+    if (issue.code === 'ContentSecurityPolicyIssue') recordBrowserObservation(state, state.cspIssues, issue.details?.contentSecurityPolicyIssueDetails ?? issue);
   }, sessionId);
   const initialize = (phase, method, params = {}) => step(phase, () => cdpDiagnostics.command(initialization, method,
     () => cdp.call(method, params, sessionId)));
@@ -461,6 +492,7 @@ async function qualifyCspDetector() {
 }
 
 async function evaluate(target, expression) {
+  if (values.mode === 'soak') lastTarget = target;
   const result = await cdp.call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, target.sessionId);
   if (result.exceptionDetails) {
     const exception = result.exceptionDetails.exception;
@@ -470,14 +502,14 @@ async function evaluate(target, expression) {
   return result.result.value;
 }
 
-async function ready(target, expression, label) {
+async function ready(target, expression, label, _timeout, signal) {
   return waitFor(async () => {
     try { return await evaluate(target, `document.body !== null && (${expression})`); }
     catch (error) {
       if (/context|navigat|Cannot find/i.test(error.message)) return false;
       throw error;
     }
-  }, label);
+  }, label, 20000, signal);
 }
 
 // Loads the pinned axe-core from the exact-source frontend install; fails closed when absent.
@@ -527,7 +559,7 @@ async function prepareArchive(archivePath) {
   }
   // Gradle uses xargs with its default external echo command while parsing JVM options.
   await fs.symlink('/usr/bin/echo', join(bins, 'echo'));
-  const environment = { PATH: bins, JAVA_HOME: javaHome, LANG: 'C.UTF-8' };
+  const environment = { PATH: bins, JAVA_HOME: javaHome, LANG: 'C.UTF-8', ...(experimentJvmOptions.length ? { LLM_BIN_PATCH_OPTS: experimentJvmOptions.join(' ') } : {}) };
   if (values.mode === 'scale') {
     // Use the same heap ceiling for each dashboard JVM on both measurement profiles.
     environment.JAVA_OPTS = '-Xmx512m';
@@ -546,8 +578,14 @@ function installationIdentity(installation) {
 }
 
 function recordInstallation(installation) {
+  const launcher = readFileSync(join(installation.app, 'bin/llm_bin_patch'), 'utf8');
+  const defaultOptionsLine = launcher.match(/^DEFAULT_JVM_OPTS=(.*)$/m)?.[1] ?? '';
+  const packagedJvmDefaultOptions = [...defaultOptionsLine.matchAll(/\"([^\"]+)\"/g)].map(match => match[1]);
   Object.assign(report, installationIdentity(installation), {
     workDirectory: installation.work, unrelatedWorkingDirectory: installation.working,
+    applicationJvmProfile: values.mode === 'soak' ? values['experiment-jvm-profile'] : 'default',
+    applicationJvmOptions: values.mode === 'soak' ? experimentJvmOptions : [],
+    packagedJvmDefaultOptions,
     basePath: values.mode === 'legacy' ? '/' : '/nested/', nodeOnApplicationPath: false, npmOnApplicationPath: false, readOnlyInstallation: true,
   });
 }
@@ -663,10 +701,11 @@ try {
   const gitScaleFixture = values.mode === 'git-scale' ? await seedGitScale({ repo, root }) : null;
   const structureFixture = values.mode === 'structure' ? await seedStructure(data) : null;
   const liveFixture = values.mode === 'live' ? await seedLive(data) : null;
-  const populated = !!(logFixture || historyFixture || restartFixture || sourcesFixture || scaleFixture || structureFixture || liveFixture);
+  const soakFixture = values.mode === 'soak' ? await seedSoak(data) : null;
+  const populated = !!(logFixture || historyFixture || restartFixture || sourcesFixture || scaleFixture || structureFixture || liveFixture || soakFixture);
   const libraryText = (logFixture || historyFixture || restartFixture) ? 'synthetic-history.elf' : sourcesFixture ? 'synthetic-sources.elf' : scaleFixture ? 'synthetic-project-09999.elf'
     : structureFixture ? 'synthetic-structure.elf'
-    : liveFixture ? 'live-dashboard-2.elf' : 'No uploaded jobs yet.';
+    : liveFixture ? 'live-dashboard-2.elf' : soakFixture ? 'synthetic-soak-4.elf' : 'No uploaded jobs yet.';
   let developmentPort;
   let browserOrigin;
   if (values.mode === 'proxy') {
@@ -682,9 +721,9 @@ try {
   const origin = await launchApplication(installation, '0', values.mode === 'proxy' ? browserOrigin : undefined, gitScaleFixture?.importRoot);
   report.origin = origin;
   browserOrigin ??= origin;
-  const observeNativeVisibility = values.mode === 'restart';
+  const observeNativeVisibility = values.mode === 'restart' || values.mode === 'soak';
   if (observeNativeVisibility && !process.env.DISPLAY) {
-    throw new Error('restart mode requires a real X display; run it under xvfb-run rather than emulating visibility');
+    throw new Error('restart and soak modes require a real X display; run it under xvfb-run rather than emulating visibility');
   }
   report.browserDisplayMode = observeNativeVisibility ? 'headful-x11' : 'headless';
 
@@ -1054,7 +1093,7 @@ try {
     report.requests = {};
   }
 
-  if (values.mode === 'session' || values.mode === 'upload' || values.mode === 'metadata' || values.mode === 'history' || values.mode === 'logs' || values.mode === 'sources' || values.mode === 'scale' || values.mode === 'git-scale' || values.mode === 'structure' || values.mode === 'live' || values.mode === 'proxy') {
+  if (values.mode === 'session' || values.mode === 'upload' || values.mode === 'metadata' || values.mode === 'history' || values.mode === 'logs' || values.mode === 'sources' || values.mode === 'scale' || values.mode === 'git-scale' || values.mode === 'structure' || values.mode === 'live' || values.mode === 'soak' || values.mode === 'proxy') {
     const bootstrapUrl = await waitFor(() => applicationOutput.split(/\s+/).find((part) => part.startsWith(browserOrigin + '/nested/#bootstrap=')), 'local bootstrap handoff');
     const token = new URL(bootstrapUrl).hash.slice('#bootstrap='.length);
     sensitiveValues.push(token);
@@ -1100,6 +1139,29 @@ try {
       const responses = authenticated.responses.slice(-12).map(({ url, status }) => ({ route: urlPath(url), status }));
       throw new Error(`Persistent job library diagnostic: ${JSON.stringify({ visible, requests, responses })}`, { cause: failure });
     }
+    if (soakFixture) {
+      report.soak = await qualifySoak({ fixture: soakFixture, tab: authenticated, cdp, evaluate, ready, makeTarget,
+        origin: browserOrigin, applicationPid: application.pid, delay, durationMs: soakDurationMs,
+        onProgress: (progress) => { console.log(`Packaged long-session slot ${progress.slot}/${progress.slots} (${progress.minute} active minutes)`); },
+        onPartial: (partial) => {
+          report.soak = partial;
+          report.soak.requestSummary = authenticated.requests.slice(-32).map(request => ({ method: request.method,
+            path: new URL(request.url).pathname, type: request.type }));
+          report.soak.responseSummary = authenticated.responses.slice(-32).map(response => ({
+            path: new URL(response.url).pathname, status: response.status, type: response.type }));
+        } });
+      report.soak.applicationJvmProfile = report.applicationJvmProfile;
+      report.soak.applicationJvmOptions = report.applicationJvmOptions;
+      report.soak.packagedJvmDefaultOptions = report.packagedJvmDefaultOptions;
+      report.jobDataCreated = true;
+      await evaluate(authenticated, `[...document.querySelectorAll('button')].find(button => button.textContent === 'Sign out').click()`);
+      await ready(authenticated, `document.body.innerText.includes('You signed out of this browser.')`, 'soak explicit logout');
+      assert.equal(await evaluate(authenticated, 'localStorage.length + sessionStorage.length'), 0);
+      assert.deepEqual(authenticated.exceptions, []);
+      report.session = { authenticated: true, explicitLogoutRequests: 1, storageEntries: 0,
+        jobDataCreated: true, soakOnlyFlow: true };
+      report.requests.authenticated = authenticated.requests;
+    } else {
     await evaluate(authenticated, `(() => {
       const field = [...document.querySelectorAll('label')].find(label => label.textContent.startsWith('Filename or label search')).querySelector('input');
       field.value = 'absent fixture'; field.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1402,6 +1464,33 @@ try {
     assert.equal(await fs.stat(data).then(() => true, () => false), values.mode === 'upload' || values.mode === 'metadata' || values.mode === 'git-scale' || populated);
     report.session = { authenticated: true, cookie: { httpOnly: true, sameSite: 'Strict', path: '/nested/', secure: false }, fragmentRemovedBeforeFetch: true, restoredAfterReload: true, explicitLogoutRequests: 1, successfulExchangeRequests: 1, consumedLinkRequests: 1, automaticMutationRetries: 0, storageEntries: 0, installationUnchanged: true, jobDataCreated: values.mode === 'upload' || values.mode === 'metadata' || values.mode === 'git-scale' || populated };
     report.requests.authenticated = authenticated.requests;
+    }
+    if (soakFixture) {
+      const targetCleanup = await closeCompanionTargets({
+        primaryTargetId: authenticated.targetId,
+        deadlineMs: Date.now() + 10_000,
+        getTargets: () => cdp.call('Target.getTargets'),
+        closeTarget: targetId => cdp.call('Target.closeTarget', { targetId }),
+        delay,
+      });
+      assert.ok(targetCleanup.closed, `Companion browser targets remain after soak cleanup (${targetCleanup.remainingCount})`);
+      report.soak.targetCleanup = targetCleanup;
+      const quiescent = await sampleProcessTree(application.pid);
+      report.soak.postLogoutQuiescent = { jvmTreeRssMiB: quiescent.jvmTreeRssBytes / (1024 * 1024),
+        fdCount: quiescent.fdCount, processCount: quiescent.processCount,
+        rootPid: quiescent.rootPid, rootStartTime: quiescent.rootStartTime };
+      report.soak.fdQuiescent = quiescent.fdCount - report.soak.baseline.fdCount;
+      report.soak.fdPeak = descriptorPeak(report.soak);
+      assert.deepEqual(authenticated.requests.filter(({ method }) => !['GET', 'HEAD'].includes(method))
+        .map(({ method, url }) => ({ method, url })), [
+        { method: 'POST', url: browserOrigin + '/nested/api/v1/session' },
+        { method: 'DELETE', url: browserOrigin + '/nested/api/v1/session' },
+      ], 'Soak must not issue non-session mutations or repeat the session exchange');
+      assert.equal(await evaluate(authenticated, 'location.hash'), '');
+      assert.ok(authenticated.requests.every(request => request.url.startsWith(browserOrigin + '/')));
+      assert.ok(!targets.some(target => target.instrumentationTruncated), 'Browser observation budget exhausted');
+      report.soakVerdict = evaluateSoak(report.soak, report.soak.baseline);
+    }
   }
 
   if (scaleFixture) {
@@ -1419,6 +1508,7 @@ try {
   // Let the final DevTools events drain before taking the evidence snapshot.
   await delay(100);
   report.contentSecurityPolicy = cspEvidence();
+  if (values.mode === 'soak') assert.ok(!targets.some(target => target.instrumentationTruncated), 'Browser observation budget exhausted');
   assert.equal(report.contentSecurityPolicy.violationCount, 0,
     `Browser observed CSP violations: ${JSON.stringify(report.contentSecurityPolicy.inspectedTargets)}`);
   assert.ok(report.contentSecurityPolicy.documentRequestCount > 0, 'No packaged Document request was inspected for CSP');
