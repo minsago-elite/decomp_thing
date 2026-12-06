@@ -26,6 +26,7 @@ import { seedSoak, qualifySoak } from './packaged-browser-soak.mjs';
 import { evaluate as evaluateSoak, descriptorPeak } from './soak626/evaluate.mjs';
 import { sampleProcessTree } from './soak626/resources.mjs';
 import { closeCompanionTargets } from './soak626/target-cleanup.mjs';
+import { listenerRetentionProbeSource } from './soak626/listener-retention.mjs';
 import { createServerPhaseCollector, serverPhaseReport } from './packaged-browser-log-server-phases.mjs';
 import { CdpProtocol, createCapture, assertCaptureLedger, recordPrimaryError, captureFailureDiagnostic, recordCleanupTruth } from './packaged-browser-capture.mjs';
 import { sessionSemanticsGate, statusRecorderSource, assertStatusObservations } from './packaged-browser-session-semantics.mjs';
@@ -311,8 +312,9 @@ function recordBrowserObservation(state, destination, value) {
   destination.push(value);
 }
 
-async function makeTarget({ cspProbe = false, cacheEnabled = false, newWindow = false, stage = cspProbe ? 'csp-probe' : 'mode' } = {}) {
+async function makeTarget({ cspProbe = false, cacheEnabled = false, newWindow = false, listenerRetentionProbe = false, stage = cspProbe ? 'csp-probe' : 'mode' } = {}) {
   assert.equal(typeof cacheEnabled, 'boolean', 'Browser cache policy must be explicit');
+  assert.equal(typeof listenerRetentionProbe, 'boolean', 'Listener-retention instrumentation policy must be explicit');
   // Same begin/enter/bind/watch/fail sequence as openLifecycleTarget, inlined because its fixed
   // Target.createTarget cannot carry restart's newWindow or the CDP setup diagnostics. No retry/recreate/close.
   const record = targetLifecycle.begin(stage);
@@ -330,7 +332,7 @@ async function makeTarget({ cspProbe = false, cacheEnabled = false, newWindow = 
     targetLifecycle.bind(record, { sessionId });
     cdp.watchSession(sessionId);
     const step = async (phase, action) => { targetLifecycle.enter(record, phase); return action(); };
-    const state = await setupTarget({ targetId, sessionId, step, initialization, cspProbe, cacheEnabled });
+    const state = await setupTarget({ targetId, sessionId, step, initialization, cspProbe, cacheEnabled, listenerRetentionProbe });
     targetLifecycle.enter(record, 'ready');
     return state;
   } catch (error) {
@@ -339,8 +341,8 @@ async function makeTarget({ cspProbe = false, cacheEnabled = false, newWindow = 
   }
 }
 
-async function setupTarget({ targetId, sessionId, step, initialization, cspProbe, cacheEnabled }) {
-  const state = { targetId, sessionId, cspProbe, cacheEnabled, requests: [], responses: [], exceptions: [], requestUrls: new Map(),
+async function setupTarget({ targetId, sessionId, step, initialization, cspProbe, cacheEnabled, listenerRetentionProbe }) {
+  const state = { targetId, sessionId, cspProbe, cacheEnabled, listenerRetentionProbe, requests: [], responses: [], exceptions: [], requestUrls: new Map(),
     instrumentationTruncated: false,
     initializationComplete: false,
     cacheRequests: [], cacheResponses: [], cacheRequestIds: new Set(),
@@ -411,7 +413,8 @@ async function setupTarget({ targetId, sessionId, step, initialization, cspProbe
   await initialize('log-enable', 'Log.enable');
   await initialize('audits-enable', 'Audits.enable');
   await initialize('binding', 'Runtime.addBinding', { name: '__decompRecordCspViolation' });
-  await initialize('init-script', 'Page.addScriptToEvaluateOnNewDocument', { source: `addEventListener('securitypolicyviolation', event => {
+  // Keep both document-start observers within the single diagnosed initialization phase.
+  await initialize('init-script', 'Page.addScriptToEvaluateOnNewDocument', { source: `${listenerRetentionProbe ? listenerRetentionProbeSource : ''}\naddEventListener('securitypolicyviolation', event => {
     globalThis.__decompRecordCspViolation(JSON.stringify({
       blockedURI: event.blockedURI, columnNumber: event.columnNumber, disposition: event.disposition,
       documentURI: event.documentURI, effectiveDirective: event.effectiveDirective,
@@ -1097,7 +1100,7 @@ try {
     const bootstrapUrl = await waitFor(() => applicationOutput.split(/\s+/).find((part) => part.startsWith(browserOrigin + '/nested/#bootstrap=')), 'local bootstrap handoff');
     const token = new URL(bootstrapUrl).hash.slice('#bootstrap='.length);
     sensitiveValues.push(token);
-    const authenticated = await makeTarget({ stage: 'authenticated' });
+    const authenticated = await makeTarget({ stage: 'authenticated', listenerRetentionProbe: values.mode === 'soak' });
     let hmrConnected = false;
     cdp.on('Network.webSocketFrameReceived', (event) => {
       if (event.response.payloadData.includes('"type":"connected"')) hmrConnected = true;
@@ -1561,6 +1564,18 @@ try {
   report.applicationError = safeDiagnostic(applicationError);
   report.browserError = safeDiagnostic(browserError);
   report.viteError = safeDiagnostic(viteError);
+  if (lastTarget) {
+    const responsesByRequest = new Map(lastTarget.responses.map(response => [response.requestId, response]));
+    report.failedBrowserRequests = lastTarget.requests.slice(-32).map(({ requestId, method, url, type }) => {
+      let route = null;
+      try {
+        route = new URL(url).pathname.replace(/\/[0-9a-f]{32}(?=\/|$)/gi, '/[job]')
+          .replace(/\/run_fixture_[^/]+(?=\/|$)/g, '/[run]')
+          .replace(/\/source_[0-9a-f]{64}(?=\/|$)/gi, '/[revision]');
+      } catch {}
+      return { method, route, type, status: responsesByRequest.get(requestId)?.status ?? null };
+    });
+  }
   console.error(safeDiagnostic(error.stack));
   process.exitCode = 1;
   if (lastTarget && cdp && lastTarget.initializationComplete) {

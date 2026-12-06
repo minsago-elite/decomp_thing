@@ -41,7 +41,11 @@ for (const failurePoint of ['process', 'CDP']) {
       // In the CDP case allow the first sample, then trigger another only while
       // the workload is in a cancellable readiness wait.
       delay: (ms, signal) => signal ? waitTimer(ms, undefined, { signal }) : readinessStarted,
-      evaluate: async () => { evaluations++; return '/nested/'; },
+      evaluate: async (_tab, expression) => {
+        if (expression === 'window.__workbenchListenerRetention?.version ?? null') return 1;
+        evaluations++;
+        return '/nested/';
+      },
       ready: async (_tab, _expression, label, _timeout, signal) => {
         if (label !== 'dashboard before slot 0') {
           assert.equal(signal, undefined, 'workload must not advance beyond the interrupted slot');
@@ -65,5 +69,6 @@ for (const failurePoint of ['process', 'CDP']) {
     assert.equal(partial.samples.length, failurePoint === 'CDP' ? 1 : 0);
     assert.equal(partial.coverage.slots, 0);
     assert.equal(partial.fdPeak, 5);
+    assert.deepEqual(partial.retention, { version: 1, sampleEverySlots: 5, samples: [], complete: false });
   });
 }

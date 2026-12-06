@@ -5,7 +5,9 @@ import { join } from 'node:path';
 import { sampleProcessTree } from './soak626/resources.mjs';
 import { waitForSuccessfulStreamOpen } from './soak626/stream-renewal.mjs';
 import { routeFeedbackExpression } from './soak626/route-feedback.mjs';
-import { descriptorPeak } from './soak626/evaluate.mjs';
+import { LIMITS, descriptorPeak } from './soak626/evaluate.mjs';
+import { sampleRetention } from './soak626/listener-retention.mjs';
+import { createDashboardReadTracker } from './soak626/dashboard-reads.mjs';
 
 const RUN_PREFIX = 'run_fixture_soak_';
 const JOB_PREFIX = 'c';
@@ -139,8 +141,12 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, makeTarg
   let stage = 'startup';
   const samples = [];
   const checkpoints = [];
+  const retentionSamples = [];
+  let retentionNavigations = 0;
   const openStreams = new Set();
   const pendingEventStreams = new Set();
+  const dashboardReadTracker = createDashboardReadTracker({ cdp, sessionId: tab.sessionId, origin, delay: ms => delay(ms) });
+  let streamRequestsStarted = 0;
   let streamLimitResponses = 0;
   let successfulStreamOpens = 0;
   const leaseRenewals = [];
@@ -149,6 +155,7 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, makeTarg
     const path = new URL(event.request.url).pathname;
     const accept = event.request.headers.Accept ?? event.request.headers.accept ?? '';
     if (path.endsWith('/events') && accept === 'text/event-stream') {
+      if (!pendingEventStreams.has(event.requestId)) streamRequestsStarted++;
       pendingEventStreams.add(event.requestId);
     }
   }, tab.sessionId);
@@ -171,6 +178,8 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, makeTarg
   await cdp.call('Page.navigate', { url: `${origin}/nested/` }, tab.sessionId);
   await ready(tab, `document.querySelector('h1')?.textContent === 'Your work, with its evidence'`, 'soak dashboard');
   await ready(tab, `!!document.querySelector('ul[aria-label="Uploaded jobs"] a[href="/nested/jobs/${fixture.jobs[0].jobId}"]')`, 'seeded jobs visible on dashboard');
+  const listenerProbeVersion = await evaluate(tab, 'window.__workbenchListenerRetention?.version ?? null');
+  assert.equal(listenerProbeVersion, 1, 'Listener-retention instrumentation must run before the packaged frontend');
   const initialDocumentCount = tab.documentRequests.length;
   await cdp.call('HeapProfiler.enable', {}, tab.sessionId);
   await cdp.call('HeapProfiler.collectGarbage', {}, tab.sessionId);
@@ -190,10 +199,13 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, makeTarg
     activityPageLatencyMs: activityPageSamples, firstDataLatencyMs: firstDataSamples.length ? Math.max(...firstDataSamples) : null,
     jobSwitches: Math.max(0, selectedJobs.length - 1), sameDocument: true, identityViolation, sourceReads,
     initialBrowserHeapMiB, finalBrowserHeapMiB: null, baseline, samples, checkpoints, leaseRenewals,
+    retention: { version: 1, sampleEverySlots: 5, samples: retentionSamples, complete: false },
     fdPeak: descriptorPeak({ baseline, samples, checkpoints }), fdQuiescent: null, drainSeconds,
     coverage: { activityRows: activityRowsDelivered, fourJobs: delivered.size === 4, slots: selectedJobs.length,
       reconnects, reconnectDeliveries, visibilityTransitions, naturalLeaseRenewals: leaseRenewals.length,
-      retentionGapRecovered, sourceReads, streamLimitResponses, successfulStreamOpens, finalCleanup: openStreams.size === 0 } });
+      retentionGapRecovered, sourceReads, streamLimitResponses, successfulStreamOpens,
+      listenerRetentionSamples: retentionSamples.length, retentionNavigations,
+      finalCleanup: pendingEventStreams.size === 0 && openStreams.size === 0 } });
   let activeScheduleMs = 0;
   const samplerFailure = new AbortController();
   const signal = samplerFailure.signal;
@@ -248,10 +260,10 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, makeTarg
     await clickHref(tab, evaluate, '/nested/runtime');
     await ready(tab, `location.pathname === '/nested/runtime' && document.querySelector('#server-runtime-title')`, `Runtime checkpoint ${label}`);
     const start = Date.now();
-    while (openStreams.size > 0 && Date.now() - start < 35_000) await delay(100);
+    while (pendingEventStreams.size > 0 && Date.now() - start < LIMITS.drainSeconds * 1000) await delay(100);
     const elapsed = (Date.now() - start) / 1000;
     drainSeconds = Math.max(drainSeconds, elapsed);
-    assert.equal(openStreams.size, 0, `Activity stream did not drain within the 35-second budget at ${label}`);
+    assert.equal(pendingEventStreams.size, 0, `Activity stream did not drain within the 35-second budget at ${label}`);
   };
   try { for (let slot = 0; slot < slots; slot++) {
     stage = `slot-${slot}-dashboard`;
@@ -430,6 +442,45 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, makeTarg
     if (remaining < 0) throw new Error(`Soak slot ${slot} exceeded its ten-second schedule by ${-remaining}ms`);
     if (remaining > 0) await delay(remaining);
     activeScheduleMs += slotMs;
+    if ((slot + 1) % 5 === 0) {
+      stage = `retention-sample-${slot + 1}-dashboard`;
+      const dashboardNavigationStartedAt = Date.now();
+      const dashboardReadObservation = dashboardReadTracker.begin();
+      await clickHref(tab, evaluate, '/nested/');
+      await ready(tab, `location.pathname === '/nested/'`, `dashboard for retention sample ${slot + 1}`);
+      retentionNavigations++;
+      const dashboardNavigationMs = Date.now() - dashboardNavigationStartedAt;
+      publishPartial();
+      await ready(tab, `document.querySelector('#workspace-title')?.textContent === 'Your work, with its evidence' && !!document.querySelector('ul[aria-label="Uploaded jobs"] a[href="/nested/jobs/${fixture.jobs[0].jobId}"]')`,
+        `dashboard fixture job visible for retention sample ${slot + 1}`);
+      const { jobs: dashboardListing, recovery: dashboardRecovery } = await dashboardReadTracker.waitForCompletion(dashboardReadObservation);
+      // UI readiness is essential: network completion alone does not prove that the
+      // API client and bounded body reader have finished their cleanup. Both components
+      // commit their results only after those finally blocks. Keep the existing single wait.
+      await ready(tab, `(() => {
+        const button = [...document.querySelectorAll('button')].find(item => item.textContent === 'Refresh jobs');
+        return !!button && !button.disabled && !document.querySelector('[aria-labelledby="recovery-summary-title"] [role="status"]');
+      })()`, `dashboard reads settled before retention sample ${slot + 1}`);
+      const drainStarted = Date.now();
+      while (pendingEventStreams.size > 0 && Date.now() - drainStarted < LIMITS.drainSeconds * 1000) await delay(100);
+      const streamDrainMs = Date.now() - drainStarted;
+      assert.equal(pendingEventStreams.size, 0, `Activity stream request did not close within ${LIMITS.drainSeconds} seconds before retention sample ${slot + 1}`);
+      dashboardReadTracker.assertUnchanged(dashboardReadObservation);
+      const streamRequestsBeforeSample = streamRequestsStarted;
+      const retention = await sampleRetention({ cdp, tab, evaluate, index: slot + 1, settledRoute: '/nested/' });
+      retention.openStreamCount = openStreams.size;
+      retention.pendingStreamCount = pendingEventStreams.size;
+      assert.equal(retention.pendingStreamCount, 0, 'Activity request became outstanding during retention sampling');
+      assert.equal(streamRequestsStarted, streamRequestsBeforeSample, 'Activity request began during retention sampling');
+      dashboardReadTracker.finish(dashboardReadObservation);
+      retention.dashboardNavigationMs = dashboardNavigationMs;
+      retention.dashboardListing = dashboardListing;
+      retention.dashboardRecovery = dashboardRecovery;
+      retention.streamDrainMs = streamDrainMs;
+      retentionSamples.push(retention);
+      assert.ok(retentionSamples.length <= Math.ceil(slots / 5), 'Listener-retention observations exceeded the bounded sample envelope');
+      publishPartial();
+    }
     if ((slot + 1) % 30 === 0) {
       const minute = (slot + 1) / 6;
       await drainAtCheckpoint(minute);
@@ -540,9 +591,11 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, makeTarg
     finalProcessFdCount: finalProcess.fdCount,
     fdPeak: descriptorPeak({ baseline, samples, checkpoints, finalProcessFdCount: finalProcess.fdCount }),
     fdQuiescent: finalProcess.fdCount - baseline.fdCount, drainSeconds,
+    retention: { version: 1, sampleEverySlots: 5, samples: retentionSamples, complete: true },
     coverage: { activityRows: activityRowsDelivered, fourJobs: delivered.size === 4, slots, reconnects, visibilityTransitions,
       reconnectDeliveries, naturalLeaseRenewals: leaseRenewals.length, retentionGapRecovered, sourceReads,
-      streamLimitResponses, successfulStreamOpens,
-      finalCleanup: openStreams.size === 0 },
-    note: 'Each slot reads the bounded 200-row activity page. The initial slot and every reconnect slot continue to the tail; other rapid job switches avoid creating unnecessary leased streams. Source complexity is one inert Makefile per job.' };
+      streamLimitResponses, successfulStreamOpens, listenerRetentionSamples: retentionSamples.length,
+      retentionNavigations,
+      finalCleanup: pendingEventStreams.size === 0 && openStreams.size === 0 },
+    note: 'Each slot reads the bounded 200-row activity page. The initial slot and every reconnect slot continue to the tail; other rapid job switches avoid creating unnecessary leased streams. Every fifth slot adds one in-app dashboard navigation and waits for authenticated jobs and recovery reads to settle and every outstanding Activity stream request to terminate before its post-GC retention sample; this instrumented workload is distinct from earlier soak measurements. Source complexity is one inert Makefile per job.' };
 }

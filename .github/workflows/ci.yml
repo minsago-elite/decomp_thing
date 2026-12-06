@@ -420,6 +420,7 @@ jobs:
           node --check scripts/check-packaged-web-browser.mjs
           node --check scripts/packaged-browser-soak.mjs
           node --check scripts/soak626/resources.mjs
+          node --check scripts/soak626/listener-retention.mjs
           node --test scripts/soak626/*.test.mjs
       - name: Build exact packaged archive
         run: |
