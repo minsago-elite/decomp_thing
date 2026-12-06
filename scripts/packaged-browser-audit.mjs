@@ -1633,6 +1633,11 @@ export function assertAudit(audit, manifest, responses, origin, budgets = {}, {
     viewport.width === 1440 || viewport.width === 320 && viewport.deviceScaleFactor === 1)));
   const focus = coverage('focus', expected([null]));
   const chartExpected = audit.chartExpected;
+  // The measured binding is normalized text from the visible definition list. Compare the
+  // whole field sequence, and require that exact string as an aria-describedby member.
+  // Substring checks accept identities such as revision_10 in place of revision_1.
+  const expectedBinding = chartExpected && `Report identity ${chartExpected.reportId} Report job ${chartExpected.jobId} `
+    + `Report attempt ${chartExpected.runId} Recorded report revision ${chartExpected.revisionId}`;
   const same = (actual, expected) => JSON.stringify(actual) === JSON.stringify(expected);
   const captures = Array.isArray(audit.chartCaptures) ? audit.chartCaptures : [];
   if (captures.length !== chartCaptureSets.length) failures.push('chart: missing desktop or 400% packaged screenshot evidence');
@@ -1649,13 +1654,12 @@ export function assertAudit(audit, manifest, responses, origin, budgets = {}, {
     if (!validRect(entry.chartBounds) || entry.chartBounds.x < -1 || entry.chartBounds.right > entry.viewportWidth + 1)
       failures.push(`${where}: signature chart has invalid or off-viewport bounds`);
     const expectedCounts = `Expanded distinct exit/output signatures: ${chartExpected?.counts.expanded}. New distinct exit/output signatures: ${chartExpected?.counts.added}.`;
-    if (!chartExpected || !entry.chartDescription?.includes(entry.binding)
+    if (!chartExpected || !Array.isArray(entry.chartDescription) || !entry.chartDescription.includes(expectedBinding)
       || !entry.chartDescription.includes(expectedCounts)
       || !entry.chartDescription.includes(chartExpected.tableName)
       || !entry.chartDescription.includes(chartExpected.approximation))
       failures.push(`${where}: chart description lost its report identity, exact counters, table or approximation note`);
-    if (!chartExpected || !entry.binding.includes(chartExpected.reportId) || !entry.binding.includes(chartExpected.jobId)
-      || !entry.binding.includes(chartExpected.runId) || !entry.binding.includes(chartExpected.revisionId))
+    if (!chartExpected || entry.binding !== expectedBinding)
       failures.push(`${where}: chart is not bound to the expected report, job, attempt and revision`);
     if (!chartExpected || entry.region?.name !== chartExpected.tableName || entry.region?.focusable !== true || entry.region?.visible !== true
       || !validRect(entry.region?.bounds) || !Number.isFinite(entry.region?.clientWidth) || entry.region.clientWidth <= 0

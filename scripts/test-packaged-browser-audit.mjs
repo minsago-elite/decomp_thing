@@ -113,8 +113,8 @@ function clean(captures = cleanCaptures) {
     chartBounds: { x: 0, y: 0, width: 300, height: 100, right: 300, bottom: 100 },
     chartSeries: fixtures.chartExpected.labels.map((label, index) => ({ label, bounds: { x: 0, y: 0, width: 300, height: 30, right: 300, bottom: 30 },
       svgBounds: { x: 0, y: 0, width: 300, height: 14, right: 300, bottom: 14 }, barWidth: index === 0 ? '100' : '50' })),
-    binding: `${fixtures.chartExpected.reportId} ${fixtures.chartExpected.jobId} ${fixtures.chartExpected.runId} ${fixtures.chartExpected.revisionId}`,
-    chartDescription: [`${fixtures.chartExpected.reportId} ${fixtures.chartExpected.jobId} ${fixtures.chartExpected.runId} ${fixtures.chartExpected.revisionId}`,
+    binding: `Report identity ${fixtures.chartExpected.reportId} Report job ${fixtures.chartExpected.jobId} Report attempt ${fixtures.chartExpected.runId} Recorded report revision ${fixtures.chartExpected.revisionId}`,
+    chartDescription: [`Report identity ${fixtures.chartExpected.reportId} Report job ${fixtures.chartExpected.jobId} Report attempt ${fixtures.chartExpected.runId} Recorded report revision ${fixtures.chartExpected.revisionId}`,
       `Expanded distinct exit/output signatures: ${fixtures.chartExpected.counts.expanded}. New distinct exit/output signatures: ${fixtures.chartExpected.counts.added}.`,
       fixtures.chartExpected.tableName, fixtures.chartExpected.approximation],
     region: { name: fixtures.chartExpected.tableName, focusable: true, visible: true, bounds: { x: 0, y: 0, width: 300, height: 100, right: 300, bottom: 100 }, clientWidth: 300, scrollWidth: 300 },
@@ -234,6 +234,17 @@ test('requires the rendered chart identity, exact table and geometry at every vi
   missingRevision.chart[0].binding = missingRevision.chart[0].binding.replace(fileOpenContract.revisionId, 'Not recorded');
   missingRevision.chart[0].chartDescription[0] = missingRevision.chart[0].binding;
   assert.match(verdict(missingRevision).join('\n'), /chart is not bound to the expected report, job, attempt and revision/);
+  // Prefix collision: a wrong revision must fail independently in the visible binding
+  // and the accessible description, even when both display the same wrong value.
+  for (const [visible, described] of [[true, false], [false, true], [true, true]]) {
+    const collision = clean();
+    const chart = collision.chart[0];
+    if (visible) chart.binding = chart.binding.replace('revision_1', 'revision_10');
+    if (described) chart.chartDescription[0] = chart.chartDescription[0].replace('revision_1', 'revision_10');
+    const failures = verdict(collision).join('\n');
+    if (visible) assert.match(failures, /chart is not bound to the expected report, job, attempt and revision/);
+    if (described) assert.match(failures, /chart description lost its report identity/);
+  }
   const emptyBars = clean();
   for (const series of emptyBars.chart[0].chartSeries) series.barWidth = '0';
   assert.match(verdict(emptyBars).join('\n'), /visual bar widths do not represent the reported counts/);
