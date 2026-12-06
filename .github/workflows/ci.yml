@@ -340,6 +340,31 @@ jobs:
             --archive "$WEB_TEST_ARCHIVE" \
             --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
             --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode audit --no-sandbox
+      - name: Exercise the single-operator nginx TLS fixture against the packaged JVM
+        run: |
+          # Check the fixture owner's actual namespace permissions before building nginx.
+          test "$(id -u)" != 0
+          if ! unshare --user --map-root-user --net ip link set lo up; then
+            echo "::error::The runner must permit the unprivileged fixture owner to create its user/network namespaces and bring up private loopback."
+            sysctl user.max_user_namespaces user.max_net_namespaces kernel.apparmor_restrict_unprivileged_userns || true
+            exit 1
+          fi
+          proxy_build="$GITHUB_WORKSPACE/build/nginx-fixture"
+          mkdir -p "$proxy_build"
+          (
+            cd "$proxy_build"
+            curl --fail --silent --show-error --location --retry 3 -o nginx.tar.gz https://nginx.org/download/nginx-1.30.8.tar.gz
+            echo 'f867314ada32e717b949930859656c48a72dc6657aec598db58af2f98a40e1c1  nginx.tar.gz' | sha256sum -c -
+            tar -xzf nginx.tar.gz
+            cd nginx-1.30.8
+            ./configure --prefix="$proxy_build/install" --with-http_ssl_module
+            make -j2
+            make install
+          )
+          node scripts/check-packaged-web-browser.mjs \
+            --archive "$WEB_TEST_ARCHIVE" --nginx "$proxy_build/install/sbin/nginx" \
+            --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
+            --work-parent "$GITHUB_WORKSPACE/build" --mode trusted-proxy --no-sandbox
       - name: Exercise explicit Vite proxy against the same packaged JVM
         run: |
           node scripts/check-packaged-web-browser.mjs \
