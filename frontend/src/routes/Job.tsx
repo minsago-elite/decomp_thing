@@ -17,7 +17,8 @@ import { AcceptedWork } from '../jobs/AcceptedWork';
 import { receive } from '../shared/receiptTime';
 import type { ReceiptTime } from '../shared/receiptTime';
 import type { Received } from '../shared/receiptTime';
-import { MetadataReceipt } from '../shared/MetadataReceipt';
+import { MetadataReceipt, StaleMetadataNotice } from '../shared/MetadataReceipt';
+import { useFocusedPositionAnchor } from '../shared/focusAnchor';
 import { canRetainMetadata, isDeletedJob, metadataFailureKind } from '../shared/retainMetadata';
 import { JobDeletion, JobOrganization } from '../jobs/JobLifecycle';
 import { pendingDeletion } from '../jobs/deletionAcknowledgement';
@@ -35,6 +36,8 @@ function JobDetails({ jobId, basePath, runtime, runtimeReceipt, session, generat
   const [stored, setStored] = useState<{ binding: typeof binding; data: Received<JobData> | null; observed: number; error: string; loading: boolean }>(
     { binding, data: null, observed: 0, error: '', loading: true });
   const { data: observation, observed, error, loading } = stored.binding === binding ? stored : { data: null, observed: 0, error: '', loading: true };
+  // Read and stale-data notices above the reader's focus must not move it (#527).
+  useFocusedPositionAnchor(`${loading}/${error}`);
   const job = observation?.value;
   const [refresh, setRefresh] = useState(0);
   /**
@@ -213,8 +216,8 @@ function JobDetails({ jobId, basePath, runtime, runtimeReceipt, session, generat
     <a href={appPath(basePath, '/')}>{copy.returnToJobs}</a></div>;
   return <>
     {loading && <p role="status">{job ? copy.refreshingJob : copy.loadingJob}</p>}
-    {error && <p role="alert" ref={readNotice} tabIndex={-1}>{error}</p>}
-    {error && job && <p>{copy.previousJobMetadataMayBeOutdated}</p>}
+    {error ? <p role="alert" ref={readNotice} tabIndex={-1}>{error}</p> : null}
+    {error && job ? <StaleMetadataNotice kind="job" message={copy.previousJobMetadataMayBeOutdated} /> : null}
     <button type="button" disabled={loading} onClick={() => setRefresh(value => value + 1)}>{copy.refreshJob}</button>
     {job && <>
       <MetadataReceipt kind="job" receipt={observation?.receipt} />

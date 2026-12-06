@@ -430,6 +430,29 @@ it('keeps the same live node in each placement across every transition, with tex
   expect(await axeViolations(document.body)).toEqual([]);
 });
 
+it('keeps both live paragraphs mounted when session transitions happen before the first paint', async () => {
+  // Hold the live-region readiness frame so a connection and instance change must use
+  // the visible fallback paragraph without repurposing the original live node.
+  vi.stubGlobal('requestAnimationFrame', vi.fn(() => 1));
+  vi.stubGlobal('cancelAnimationFrame', vi.fn());
+  const { session, gateway, data, region } = shell();
+  const header = region('header');
+  const page = region('page');
+  expect(header).not.toBeNull();
+  expect(page).not.toBeNull();
+  await act(async () => { await session.initialize({ kind: 'absent' }); });
+  gateway.bootstrap.mockResolvedValueOnce({ ...data, serverInstanceId: `${data.serverInstanceId ?? 'instance'}-changed` });
+  await act(async () => { await session.refresh(); });
+  expect(screen.getByText(/^Application instance changed\./)).toBeTruthy();
+  expect(region('header')).toBe(header);
+  expect(header?.textContent).toBe('');
+  await act(async () => { await session.logout(); });
+  expect(screen.getByText(/^You signed out of this browser/)).toBeTruthy();
+  expect(region('header')).toBe(header);
+  expect(region('page')).toBe(page);
+  expect(page?.textContent).toBe('');
+});
+
 it('moves focus from an activated Sign out button to the page notice', async () => {
   const { session, gateway } = shell();
   await act(async () => { await session.initialize({ kind: 'absent' }); });
@@ -553,4 +576,31 @@ it('does not move focus for a programmatic or peer-triggered check', async () =>
   const { duringChecking, after } = await checkFrom('connected', 'programmatic');
   expect(duringChecking).toBe(document.body);
   expect(after).toBe(document.body);
+});
+
+it('keeps focused page content in place when the page session notice expands above it', async () => {
+  const data = { ...structuredClone(sample.data), sessionExpiresAt: new Date(Date.now() + 60_000).toISOString() };
+  const gateway = { exchange: vi.fn(), logout: vi.fn(),
+    bootstrap: vi.fn().mockResolvedValueOnce(data).mockRejectedValueOnce(new ApiClientError('network_error')) };
+  const session = createBrowserSession(gateway, '/');
+  sessions.push(session);
+  await session.initialize({ kind: 'absent' });
+  render(<><SessionStatus session={session} placement="page" /><main><button type="button">Page control</button></main></>);
+  const control = screen.getByRole('button', { name: 'Page control' });
+  const scroller = document.scrollingElement ?? document.documentElement;
+  scroller.scrollTop = 150;
+  // G-J1: the page notice leaves its out-of-flow sr-only wrapper and pushes <main> down.
+  const rect = vi.spyOn(control, 'getBoundingClientRect').mockImplementation(() => {
+    const top = 500 + (document.querySelector('aside.session-notice') ? 120 : 0) - scroller.scrollTop;
+    return { x: 0, y: top, top, right: 200, bottom: top + 30, left: 0, width: 200, height: 30, toJSON: () => ({}) };
+  });
+  control.focus();
+  const top = control.getBoundingClientRect().top;
+  await act(async () => { await session.refresh(); });
+  expect(document.querySelector('aside.session-notice')).toBeTruthy();
+  expect(document.activeElement).toBe(control);
+  expect(control.getBoundingClientRect().top).toBe(top);
+  expect(scroller.scrollTop).toBe(270);
+  rect.mockRestore();
+  scroller.scrollTop = 0;
 });

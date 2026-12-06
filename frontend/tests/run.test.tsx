@@ -9,6 +9,8 @@ import { stopOutcomeCopy } from '../src/copy/attemptOutcome';
 import { ApiClientError } from '../src/api/errors';
 import { App } from '../src/app/App';
 import { createBrowserSession } from '../src/session/session';
+import { notifyLibraryChanged } from '../src/jobs/libraryNotify';
+import { blurBeforeRemoval } from './blur-before-removal';
 
 const transport = vi.hoisted(() => ({ get: vi.fn<(kind: string, path: string, options: { signal: AbortSignal }) => Promise<unknown>>() }));
 vi.mock('../src/api/client', async load => ({ ...await load<typeof ClientModule>(), createApiClient: () => transport }));
@@ -292,6 +294,8 @@ it('retains attempt panels and filter focus through a transient metadata refresh
     fireEvent.click(screen.getByRole('button', { name: 'Refresh attempt' }));
     await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(2));
     filter.focus();
+    filter.setSelectionRange(2, 5);
+    document.documentElement.scrollTop = 246;
     expect(screen.getByText('Refreshing attempt… Previously loaded metadata may be outdated.')).toBeTruthy();
     expect(screen.getByLabelText('Task digest contains')).toBe(filter);
     expect(filter.value).toBe('abc123');
@@ -299,10 +303,14 @@ it('retains attempt panels and filter focus through a transient metadata refresh
     await act(async () => { rejectRefresh(new ApiClientError('http_error', { status: 503, serverCode: 'PRIVATE_DIAGNOSTIC', requestId })); await Promise.resolve(); });
     expect((await screen.findByRole('alert')).textContent).toContain(`Reference ID: ${requestId}.`);
     expect(document.body.textContent).not.toContain('PRIVATE_DIAGNOSTIC');
-    expect(screen.getByText(/Previously loaded attempt metadata may be outdated/)).toBeTruthy();
+    expect(screen.getByText('Previously loaded attempt metadata may be outdated. Use Refresh attempt to read current details; independent evidence panels retain their own read state.')).toBeTruthy();
     expect(screen.getByText('9007199254740993')).toBeTruthy();
     expect(filter.value).toBe('abc123');
     expect(document.activeElement).toBe(filter);
+    expect(filter.selectionStart).toBe(2);
+    expect(filter.selectionEnd).toBe(5);
+    expect(document.documentElement.scrollTop).toBe(246);
+    expect(screen.getByRole('button', { name: 'Read exploration evidence' })).toBe(evidence);
     expect(transport.get).toHaveBeenCalledTimes(2);
     fireEvent.click(screen.getByRole('button', { name: 'Refresh attempt' }));
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
@@ -373,7 +381,7 @@ it('retains only the verified history page through a transient refresh and expli
   const requestId = '123e4567-e89b-42d3-a456-426614174000';
   transport.get.mockResolvedValueOnce(historyPage('run_latest', null))
     .mockImplementationOnce(() => new Promise((_, reject) => { rejectRefresh = reject; }))
-    .mockResolvedValueOnce(historyPage('run_recovered', null));
+    .mockResolvedValueOnce(historyPage('run_latest', null));
   history.replaceState(null, '', `/nested/jobs/${sample.jobId}/runs`);
   try {
     render(<App basePath="/nested" session={auth} />);
@@ -381,6 +389,9 @@ it('retains only the verified history page through a transient refresh and expli
     fireEvent.click(screen.getByRole('button', { name: 'Refresh history' }));
     await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(2));
     link.focus();
+    const range = document.createRange(); range.selectNodeContents(link);
+    window.getSelection()?.removeAllRanges(); window.getSelection()?.addRange(range);
+    document.documentElement.scrollTop = 314;
     expect(screen.getByText('Refreshing attempt history… Previously loaded attempts may be outdated.')).toBeTruthy();
     expect(screen.getByRole('link', { name: 'reconstruct: run_latest' })).toBe(link);
     await act(async () => {
@@ -388,17 +399,208 @@ it('retains only the verified history page through a transient refresh and expli
       await Promise.resolve();
     });
     expect((await screen.findByRole('alert')).textContent).toContain(`Reference ID: ${requestId}.`);
-    expect(screen.getByText(/Previously loaded attempts may be outdated/)).toBeTruthy();
+    expect(screen.getByText('Previously loaded attempts may be outdated. Use Refresh history to read current details.')).toBeTruthy();
     expect(document.activeElement).toBe(link);
+    expect(window.getSelection()?.toString()).toContain('run_latest');
+    expect(document.documentElement.scrollTop).toBe(314);
     expect(document.body.textContent).not.toContain('PRIVATE_HISTORY_FAILURE');
     expect(transport.get).toHaveBeenCalledTimes(2);
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(transport.get).toHaveBeenCalledTimes(2);
+    link.focus(); link.setAttribute('data-preserved-node', 'true'); document.documentElement.scrollTop = 314;
     fireEvent.click(screen.getByRole('button', { name: 'Retry this page' }));
-    expect(await screen.findByRole('link', { name: 'reconstruct: run_recovered' })).toBeTruthy();
+    expect(await screen.findByRole('link', { name: 'reconstruct: run_latest' })).toBe(link);
     expect(screen.queryByRole('alert')).toBeNull();
-    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Recorded attempts' }));
+    expect(document.activeElement).toBe(link);
+    expect(screen.getByRole('link', { name: 'reconstruct: run_latest' })).toBe(link);
+    expect(document.documentElement.scrollTop).toBe(314);
     expect(transport.get.mock.calls.map(call => [call[0], call[1]])).toEqual(
       Array.from({ length: 3 }, () => ['runs', `/jobs/${sample.jobId}/runs?limit=50`]));
   } finally { auth.dispose(); }
+});
+
+it('moves focus from a disappearing history retry control to the stable heading', async () => {
+  const auth = await session();
+  let rejectRefresh: (failure: unknown) => void = () => undefined;
+  let finishRetry: (response: unknown) => void = () => undefined;
+  transport.get.mockResolvedValueOnce(historyPage('run_latest', null))
+    .mockImplementationOnce(() => new Promise((_, reject) => { rejectRefresh = reject; }))
+    .mockImplementationOnce(() => new Promise(resolve => { finishRetry = resolve; }));
+  history.replaceState(null, '', `/nested/jobs/${sample.jobId}/runs`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByRole('link', { name: 'reconstruct: run_latest' });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh history' }));
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      rejectRefresh(new ApiClientError('network_error'));
+      await Promise.resolve();
+    });
+    const retry = await screen.findByRole('button', { name: 'Retry this page' });
+    retry.focus();
+    expect(document.activeElement).toBe(retry);
+    fireEvent.click(retry);
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(3));
+    // The held retry stays in place, disabled, so a deletion can still hand focus to its notice (#1978).
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Retry this page' }).disabled).toBe(true);
+    await act(async () => { finishRetry(historyPage('run_latest', null)); await Promise.resolve(); });
+    expect(await screen.findByRole('link', { name: 'reconstruct: run_latest' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Retry this page' })).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Recorded attempts' }));
+  } finally { auth.dispose(); }
+});
+
+it('keeps focus on an attempt the reader moved to while a delayed history retry was pending', async () => {
+  const auth = await session();
+  let rejectRefresh: (failure: unknown) => void = () => undefined;
+  let finishRetry: (response: unknown) => void = () => undefined;
+  transport.get.mockResolvedValueOnce(historyPage('run_latest', null))
+    .mockImplementationOnce(() => new Promise((_, reject) => { rejectRefresh = reject; }))
+    .mockImplementationOnce(() => new Promise(resolve => { finishRetry = resolve; }));
+  history.replaceState(null, '', `/nested/jobs/${sample.jobId}/runs`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const link = await screen.findByRole('link', { name: 'reconstruct: run_latest' });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh history' }));
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(2));
+    await act(async () => { rejectRefresh(new ApiClientError('network_error')); await Promise.resolve(); });
+    const retry = await screen.findByRole('button', { name: 'Retry this page' });
+    retry.focus();
+    fireEvent.click(retry);
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(3));
+    // A-J1: the reader moves to a retained attempt while the retry is still outstanding.
+    link.focus();
+    await act(async () => { finishRetry(historyPage('run_latest', null)); await Promise.resolve(); });
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Retry this page' })).toBeNull());
+    expect(screen.getByRole('link', { name: 'reconstruct: run_latest' })).toBe(link);
+    expect(document.activeElement).toBe(link);
+  } finally { auth.dispose(); }
+});
+
+it.each([
+  ['Retry this page', 'run_latest', true], ['Retry this page', 'run_other', false],
+  ['Refresh history', 'run_latest', true], ['Refresh history', 'run_other', false],
+] as const)('settles a delayed %s after its page commits (returned %s; focused attempt survives: %s)', async (control, returned, survives) => {
+  // R3-J1: Chromium blurs a focused node while removing it, before it disconnects.
+  const restoreRemoval = blurBeforeRemoval();
+  const auth = await session();
+  let finish: (response: unknown) => void = () => undefined;
+  transport.get.mockResolvedValueOnce(historyPage('run_latest', null));
+  if (control === 'Retry this page') transport.get.mockRejectedValueOnce(new ApiClientError('network_error'));
+  transport.get.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  history.replaceState(null, '', `/nested/jobs/${sample.jobId}/runs`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const link = await screen.findByRole('link', { name: 'reconstruct: run_latest' });
+    if (control === 'Retry this page') {
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh history' }));
+      await screen.findByRole('button', { name: 'Retry this page' });
+    }
+    const reads = transport.get.mock.calls.length;
+    const button = screen.getByRole('button', { name: control });
+    button.focus();
+    fireEvent.click(button);
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(reads + 1));
+    // A2-J1: the reader moves to an attempt while the read is outstanding.
+    link.focus();
+    await act(async () => { finish(historyPage(returned, null)); await Promise.resolve(); });
+    await screen.findByRole('link', { name: `reconstruct: ${returned}` });
+    expect(link.isConnected).toBe(survives);
+    expect(document.activeElement).toBe(survives ? link : screen.getByRole('heading', { name: 'Recorded attempts' }));
+  } finally { restoreRemoval(); auth.dispose(); }
+});
+
+it.each([
+  ['an expired cursor', new ApiClientError('http_error', { status: 410, serverCode: 'CURSOR_EXPIRED' })],
+  ['denied access', new ApiClientError('http_error', { status: 403 })],
+])('hands focus to the heading when a refresh failure with %s removes the focused attempt', async (_label, failure) => {
+  // R3-J1: Chromium blurs a focused node while removing it, before it disconnects.
+  const restoreRemoval = blurBeforeRemoval();
+  const auth = await session();
+  let fail: (reason: unknown) => void = () => undefined;
+  transport.get.mockResolvedValueOnce(historyPage('run_latest', null)).mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+  history.replaceState(null, '', `/nested/jobs/${sample.jobId}/runs`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const link = await screen.findByRole('link', { name: 'reconstruct: run_latest' });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh history' }));
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(2));
+    link.focus();
+    // Gemini round 2: a failure that discards the retained page displaces the reader's attempt.
+    await act(async () => { fail(failure); await Promise.resolve(); });
+    await screen.findByRole('alert');
+    expect(link.isConnected).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Recorded attempts' }));
+  } finally { restoreRemoval(); auth.dispose(); }
+});
+
+it('keeps the focused history heading node through a failed refresh that retains the page', async () => {
+  const auth = await session();
+  let fail: (reason: unknown) => void = () => undefined;
+  transport.get.mockResolvedValueOnce(historyPage('run_latest', null)).mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+  history.replaceState(null, '', `/nested/jobs/${sample.jobId}/runs`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByRole('link', { name: 'reconstruct: run_latest' });
+    const heading = screen.getByRole('heading', { name: 'Recorded attempts' });
+    heading.focus();
+    screen.getByRole<HTMLButtonElement>('button', { name: 'Refresh history' }).click();
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(2));
+    // G2-J2: the alert and stale notice must not make Preact remount the heading below them.
+    await act(async () => { fail(new ApiClientError('network_error')); await Promise.resolve(); });
+    expect(await screen.findByText('Previously loaded attempts may be outdated. Use Refresh history to read current details.')).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Recorded attempts' })).toBe(heading);
+    expect(document.activeElement).toBe(heading);
+  } finally { auth.dispose(); }
+});
+
+it('hands focus to the heading when another tab\'s change removes the focused attempt', async () => {
+  // R3-J1: Chromium blurs a focused node while removing it, before it disconnects.
+  const restoreRemoval = blurBeforeRemoval();
+  const auth = await session();
+  transport.get.mockResolvedValueOnce(historyPage('run_latest', null)).mockResolvedValueOnce(historyPage('run_other', null));
+  history.replaceState(null, '', `/nested/jobs/${sample.jobId}/runs`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const link = await screen.findByRole('link', { name: 'reconstruct: run_latest' });
+    link.focus();
+    await act(async () => { notifyLibraryChanged('/nested/'); await Promise.resolve(); });
+    await screen.findByRole('link', { name: 'reconstruct: run_other' });
+    expect(link.isConnected).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Recorded attempts' }));
+  } finally { restoreRemoval(); auth.dispose(); }
+});
+
+it.each(['Retry this page', 'Refresh history'] as const)('leaves focus on the document when the reader clicked away before a delayed %s removed their attempt', async control => {
+  const restoreRemoval = blurBeforeRemoval();
+  const auth = await session();
+  let finish: (response: unknown) => void = () => undefined;
+  transport.get.mockResolvedValueOnce(historyPage('run_latest', null));
+  if (control === 'Retry this page') transport.get.mockRejectedValueOnce(new ApiClientError('network_error'));
+  transport.get.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  history.replaceState(null, '', `/nested/jobs/${sample.jobId}/runs`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const link = await screen.findByRole('link', { name: 'reconstruct: run_latest' });
+    if (control === 'Retry this page') {
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh history' }));
+      await screen.findByRole('button', { name: 'Retry this page' });
+    }
+    const reads = transport.get.mock.calls.length;
+    const button = screen.getByRole('button', { name: control });
+    button.focus();
+    fireEvent.click(button);
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(reads + 1));
+    link.focus();
+    // R4-J1: the reader clicks somewhere that takes no focus; the attempt is still connected afterwards.
+    link.blur();
+    await act(async () => { await Promise.resolve(); });
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { finish(historyPage('run_other', null)); await Promise.resolve(); });
+    await screen.findByRole('link', { name: 'reconstruct: run_other' });
+    expect(link.isConnected).toBe(false);
+    expect(document.activeElement).toBe(document.body);
+  } finally { restoreRemoval(); auth.dispose(); }
 });
 
 it('retries a failed history continuation without resetting its cursor or showing another page', async () => {

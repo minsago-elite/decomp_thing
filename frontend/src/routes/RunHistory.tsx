@@ -13,7 +13,9 @@ import type { BrowserSession } from '../session/session';
 import { useSession } from '../session/useSession';
 import { receive } from '../shared/receiptTime';
 import type { Received } from '../shared/receiptTime';
-import { MetadataReceipt } from '../shared/MetadataReceipt';
+import { MetadataReceipt, StaleMetadataNotice } from '../shared/MetadataReceipt';
+import { useFocusedPositionAnchor } from '../shared/focusAnchor';
+import { useFocusHandoff } from '../shared/focusHandoff';
 import { canRetainMetadata, isDeletedJob, metadataFailureKind } from '../shared/retainMetadata';
 import { onLibraryChange } from '../jobs/libraryChannel';
 import { forgetAttemptCommandForDeletedJob } from '../jobs/attemptCommandRecovery';
@@ -38,13 +40,15 @@ function History({ jobId, basePath, session, onDeleted }: { jobId: string; baseP
     { binding, data: null, loading: true, error: '', retryable: false });
   const { data: observation, loading, error, retryable } = stored.binding === binding ? stored
     : { data: null, loading: true, error: '', retryable: false };
+  // Read and stale-data notices above the reader's focus must not move it (#527).
+  useFocusedPositionAnchor(`${loading}/${error}`);
   const data = observation?.value;
   const [refresh, setRefresh] = useState(0);
   const heading = useRef<HTMLHeadingElement>(null);
-  const moveFocus = useRef(false);
+  const focusHandoff = useFocusHandoff();
   const path = `${jobPath(basePath, jobId)}/runs`;
   // A deletion in another tab must clear this history instead of leaving its attempts on screen.
-  useEffect(() => onLibraryChange(basePath, () => setRefresh(value => value + 1)), [basePath]);
+  useEffect(() => onLibraryChange(basePath, () => { focusHandoff.beginBackground(); setRefresh(value => value + 1); }), [basePath, focusHandoff]);
   useEffect(() => {
     const controller = new AbortController();
     const current = () => !controller.signal.aborted && window.location.pathname === binding.pathname && window.location.search === binding.search;
@@ -62,11 +66,10 @@ function History({ jobId, basePath, session, onDeleted }: { jobId: string; baseP
         throw new ApiClientError('invalid_response');
       }
       setStored({ binding, data: receive(response.data), loading: false, error: '', retryable: false });
-      if (moveFocus.current) { moveFocus.current = false; heading.current?.focus(); }
     }).catch((failure: unknown) => {
       if (!current()) return;
       // A confirmed deletion tombstone ends this routed history; the route shows only recovery (#512).
-      if (isDeletedJob(failure)) { deletedHandler.current(failure); return; }
+      if (isDeletedJob(failure)) { focusHandoff.cancel(); deletedHandler.current(failure); return; }
       const expired = failure instanceof ApiClientError && ['CURSOR_EXPIRED', 'INVALID_CURSOR'].includes(failure.serverCode ?? '');
       const kind = metadataFailureKind(failure);
       const message = expired ? copy.attemptHistoryChangedOrThisPageExpiredRefreshHistoryTo : {
@@ -82,14 +85,24 @@ function History({ jobId, basePath, session, onDeleted }: { jobId: string; baseP
     });
     return () => { controller.abort(); };
   }, [binding, client, jobId, cursor, validQuery, refresh]);
-  function first() { moveFocus.current = true; location.route(path); setRefresh(value => value + 1); }
+  // Settle after the read's page or failure has committed, so a row it removed counts as displaced (#527). A failure
+  // hands focus to the heading only when it removed the reader's element; a control it merely disabled keeps focus
+  // where the browser left it (#1978).
+  useLayoutEffect(() => {
+    if (stored.binding !== binding || stored.loading || !focusHandoff.isPending()) return;
+    focusHandoff.settle(heading.current, { onlyDisplaced: Boolean(stored.error) });
+  }, [stored, binding, focusHandoff]);
+  function first(trigger: Element) { focusHandoff.begin(trigger); location.route(path); setRefresh(value => value + 1); }
   return <>
     <p>{copy.newestRecordedAttemptsFirstThisListIsNotACount}</p>
-    <button type="button" disabled={loading} onClick={first}>{copy.refreshHistory}</button>
-    {error && <p role="alert">{error}</p>}
-    {error && data && <p>{copy.previouslyLoadedAttemptsMayBeOutdated}</p>}
-    {retryable && <button type="button" disabled={loading} onClick={() => {
-      moveFocus.current = true; setRefresh(value => value + 1);
+    <button type="button" disabled={loading} onClick={event => { first(event.currentTarget); }}>{copy.refreshHistory}</button>
+    {/* Absent notices render null, not '', so Preact keeps the heading below (and its focus) in place. */}
+    {error ? <p role="alert">{error}</p> : null}
+    {error && data ? <StaleMetadataNotice kind="history" message={copy.previouslyLoadedAttemptsMayBeOutdated} /> : null}
+    {retryable && <button type="button" disabled={loading} onClick={event => {
+      // Focus left on this control, or lost when the read disabled it, moves to the heading once the retry succeeds;
+      // a row the reader focused meanwhile stays focused.
+      focusHandoff.begin(event.currentTarget); setRefresh(value => value + 1);
     }}>{copy.retryHistoryPage}</button>}
     <h2 ref={heading} tabIndex={-1}>{copy.recordedAttempts}</h2>
     <p role="status">{loading ? data ? copy.refreshingAttemptHistory : copy.loadingAttemptHistory : data ? displayMessage(copy.pageCount, { count: data.items.length }) : ''}</p>
@@ -108,9 +121,9 @@ function History({ jobId, basePath, session, onDeleted }: { jobId: string; baseP
       </p>
     </li>)}</ul>}
     <nav aria-label={copy.attemptHistoryPages}>
-      <button type="button" disabled={loading || !cursor} onClick={first}>{copy.firstPage}</button>
-      <button type="button" disabled={loading || !!error || !data?.page.nextCursor} onClick={() => {
-        if (data?.page.nextCursor) { moveFocus.current = true; location.route(`${path}?cursor=${encodeURIComponent(data.page.nextCursor)}`); }
+      <button type="button" disabled={loading || !cursor} onClick={event => { first(event.currentTarget); }}>{copy.firstPage}</button>
+      <button type="button" disabled={loading || !!error || !data?.page.nextCursor} onClick={event => {
+        if (data?.page.nextCursor) { focusHandoff.begin(event.currentTarget); location.route(`${path}?cursor=${encodeURIComponent(data.page.nextCursor)}`); }
       }}>{copy.nextAttempts}</button>
     </nav>
   </>;

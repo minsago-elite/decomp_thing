@@ -25,7 +25,7 @@ export const runHistoryCopy = {
   "attemptHistoryIsUnavailableCheckTheJobAndLocalSession": "Attempt history is unavailable. Check the job and local session.",
   "attemptHistoryChangedOrThisPageExpiredRefreshHistoryTo": "Attempt history changed or this page expired. Refresh history to begin again.",
   "attemptHistoryCouldNotBeLoadedRetryThisRead": "Attempt history could not be loaded. Retry this read.",
-  "previouslyLoadedAttemptsMayBeOutdated": " Previously loaded attempts may be outdated.",
+  "previouslyLoadedAttemptsMayBeOutdated": "Previously loaded attempts may be outdated. Use Refresh history to read current details.",
   "loadingAttemptHistory": "Loading attempt history…",
   "attemptHistoryPages": "Attempt history pages",
   "retryHistoryPage": "Retry this page",

@@ -44,6 +44,7 @@ export const dashboardCopy = {
   "thePreviousFilteredResultHadNoMatchesCurrentResultsAre": " The previous filtered result had no matches; current results are unknown until refresh succeeds.",
   "thePreviousLibrarySnapshotWasEmptyCurrentResultsAreUnknown": " The previous library snapshot was empty; current results are unknown until refresh succeeds.",
   "previouslyLoadedRowsAreShownBelowTheirStateMayBe": " Previously loaded rows are shown below; their state may be outdated.",
+  "previouslyLoadedJobsMayBeOutdated": "Previously loaded jobs may be outdated. Use Refresh jobs to read current details.",
   "loadingJobsThePreviousEmptyResultMayBeOutdated": "Loading jobs… The previous empty result may be outdated.",
   "loadingJobsPreviouslyLoadedRowsRemainBelow": "Loading jobs… Previously loaded rows remain below.",
   "loadingJobs": "Loading jobs…",

@@ -8,7 +8,9 @@ import { ApiClientError } from '../src/api/errors';
 import { App } from '../src/app/App';
 import { createBrowserSession } from '../src/session/session';
 import { Dashboard } from '../src/jobs/Dashboard';
+import { notifyLibraryChanged } from '../src/jobs/libraryNotify';
 import { DEFAULT_FILTERS, jobFilters, filterSearch } from '../src/jobs/query';
+import { blurBeforeRemoval } from './blur-before-removal';
 
 const transport = vi.hoisted(() => ({ get: vi.fn<(kind: string, path: string, settings: { signal: AbortSignal }) => Promise<unknown>>() }));
 vi.mock('../src/api/client', async importOriginal => ({ ...await importOriginal<typeof ClientModule>(), createApiClient: () => transport }));
@@ -72,6 +74,10 @@ it.each([
   const alert = await screen.findByRole('alert');
   expect(alert.textContent).toContain(message);
   expect(alert.textContent).toContain('Previously loaded rows are shown below; their state may be outdated.');
+  // #527: the shared stale notice references the library receipt's generated id.
+  const receiptId = screen.getByLabelText('Displayed job library').id;
+  expect(receiptId).not.toBe('');
+  expect(screen.getByText('Previously loaded jobs may be outdated. Use Refresh jobs to read current details.').getAttribute('aria-describedby')).toBe(receiptId);
   expect(screen.getByText('Page 1')).toBeTruthy();
   expect(screen.queryByText('Page 2')).toBeNull();
   expect(screen.getByText('program-1.elf')).toBeTruthy();
@@ -85,6 +91,156 @@ it.each([
   expect(screen.getByText('Page 1')).toBeTruthy();
   await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Job results' })));
   expect(transport.get).toHaveBeenCalledTimes(3);
+});
+
+it.each(['Refresh jobs', 'another tab'] as const)('moves focus to the results heading when a refresh started from %s removes the focused row', async source => {
+  // R3-J1: Chromium blurs a focused node while removing it, before it disconnects.
+  const restoreRemoval = blurBeforeRemoval();
+  try {
+    transport.get.mockResolvedValueOnce(page([job(1)])).mockResolvedValueOnce(page([job(2)]));
+    render(<Dashboard basePath="" />);
+    const row = await screen.findByRole('link', { name: 'program-1.elf' });
+    row.focus();
+    // O-J1: a reload must not leave focus on <body> after the reader's row disappears from the new snapshot.
+    if (source === 'Refresh jobs') fireEvent.click(screen.getByRole('button', { name: 'Refresh jobs' }));
+    else await act(async () => { notifyLibraryChanged(''); await Promise.resolve(); });
+    expect(await screen.findByText('program-2.elf')).toBeTruthy();
+    expect(row.isConnected).toBe(false);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Job results' })));
+    // The persistent status region announces the newly loaded page.
+    expect(screen.getAllByRole('status').some(status => status.textContent === '1 jobs on this page. No total count is available.')).toBe(true);
+  } finally { restoreRemoval(); }
+});
+
+it('hands focus to the heading when a peer reload removes a row the reader focused only while it was pending', async () => {
+  // R3-J1: Chromium blurs a focused node while removing it, before it disconnects.
+  const restoreRemoval = blurBeforeRemoval();
+  try {
+    let finish: (response: unknown) => void = () => undefined;
+    transport.get.mockResolvedValueOnce(page([job(1)])).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    render(<Dashboard basePath="" />);
+    const row = await screen.findByRole('link', { name: 'program-1.elf' });
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { notifyLibraryChanged(''); await Promise.resolve(); });
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(2));
+    // A2-J2 case 1: the reload began with focus on the document; the reader then tabs to a job the new page drops.
+    row.focus();
+    await act(async () => { finish(page([job(2)])); await Promise.resolve(); });
+    expect(await screen.findByText('program-2.elf')).toBeTruthy();
+    expect(row.isConnected).toBe(false);
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Job results' })));
+  } finally { restoreRemoval(); }
+});
+
+it('leaves focus on the document when the reader clicked away during a peer reload whose rows all survive', async () => {
+  let finish: (response: unknown) => void = () => undefined;
+  transport.get.mockResolvedValueOnce(page([job(1)])).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  render(<Dashboard basePath="" />);
+  const row = await screen.findByRole('link', { name: 'program-1.elf' });
+  row.focus();
+  await act(async () => { notifyLibraryChanged(''); await Promise.resolve(); });
+  await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(2));
+  // A2-J2 case 2: the reader deliberately moves focus to blank space while the reload is outstanding.
+  row.blur();
+  expect(document.activeElement).toBe(document.body);
+  await act(async () => { finish(page([job(1)])); await Promise.resolve(); });
+  await act(async () => { await Promise.resolve(); });
+  expect(screen.getByRole('link', { name: 'program-1.elf' })).toBeTruthy();
+  expect(document.activeElement).toBe(document.body);
+});
+
+it('keeps a pending Refresh jobs handoff when another tab\'s change arrives after Chromium blurred the control', async () => {
+  let finish: (response: unknown) => void = () => undefined;
+  transport.get.mockResolvedValueOnce(page([job(1)])).mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  render(<Dashboard basePath="" />);
+  await screen.findByText('program-1.elf');
+  const refresh = screen.getByRole<HTMLButtonElement>('button', { name: 'Refresh jobs' });
+  refresh.focus();
+  fireEvent.click(refresh);
+  await waitFor(() => expect(refresh.disabled).toBe(true));
+  const actual = Object.getOwnPropertyDescriptor(Document.prototype, 'activeElement')!;
+  // Chromium blurs the disabled control; jsdom does not, so reproduce that state.
+  Object.defineProperty(document, 'activeElement', { configurable: true,
+    get(this: Document) { const focused = actual.get!.call(this) as Element | null; return focused === refresh ? this.body : focused; } });
+  try {
+    refresh.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+    // Gemini round 2: the peer reload must not downgrade the reader's pending handoff to a background one.
+    await act(async () => { notifyLibraryChanged(''); await Promise.resolve(); });
+    // The peer change restarts the outstanding read.
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(3));
+    await act(async () => { finish(page([job(2)])); await Promise.resolve(); });
+    expect(await screen.findByText('program-2.elf')).toBeTruthy();
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Job results' })));
+  } finally { Reflect.deleteProperty(document, 'activeElement'); }
+});
+
+it('keeps the control an earlier peer reload disabled when a second peer reload overlaps it', async () => {
+  const pending: ((response: unknown) => void)[] = [];
+  transport.get.mockResolvedValueOnce(page([job(1)])).mockImplementation(() => new Promise(resolve => { pending.push(resolve); }));
+  render(<Dashboard basePath="" />);
+  await screen.findByText('program-1.elf');
+  const pause = screen.getByRole<HTMLButtonElement>('button', { name: 'Pause live updates' });
+  pause.focus();
+  await act(async () => { notifyLibraryChanged(''); await Promise.resolve(); });
+  await waitFor(() => expect(pause.disabled).toBe(true));
+  const actual = Object.getOwnPropertyDescriptor(Document.prototype, 'activeElement')!;
+  // Chromium blurs the control the first read disabled; jsdom does not, so reproduce that state.
+  Object.defineProperty(document, 'activeElement', { configurable: true,
+    get(this: Document) { const focused = actual.get!.call(this) as Element | null; return focused === pause ? this.body : focused; } });
+  try {
+    pause.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
+    // Gemini round 3: the overlapping background reload must not replace the displaced control with the document.
+    await act(async () => { notifyLibraryChanged(''); await Promise.resolve(); });
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(3));
+    await act(async () => { pending.at(-1)!(page([job(2)])); await Promise.resolve(); });
+    expect(await screen.findByText('program-2.elf')).toBeTruthy();
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Job results' })));
+  } finally { Reflect.deleteProperty(document, 'activeElement'); }
+});
+
+it('leaves focus on the document when the reader clicked away before a peer reload removed their row', async () => {
+  const restoreRemoval = blurBeforeRemoval();
+  try {
+    let finish: (response: unknown) => void = () => undefined;
+    transport.get.mockResolvedValueOnce(page([job(1)])).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    render(<Dashboard basePath="" />);
+    const row = await screen.findByRole('link', { name: 'program-1.elf' });
+    row.focus();
+    await act(async () => { notifyLibraryChanged(''); await Promise.resolve(); });
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(2));
+    // R4-J1: a click that takes no focus leaves the row connected; the later page then drops it.
+    row.blur();
+    await act(async () => { await Promise.resolve(); });
+    await act(async () => { finish(page([job(2)])); await Promise.resolve(); });
+    expect(await screen.findByText('program-2.elf')).toBeTruthy();
+    expect(row.isConnected).toBe(false);
+    await act(async () => { await Promise.resolve(); });
+    expect(document.activeElement).toBe(document.body);
+  } finally { restoreRemoval(); }
+});
+
+it('moves focus to the alert when a keyboard-started refresh fails with retained rows', async () => {
+  transport.get.mockResolvedValueOnce(page([job(1)])).mockRejectedValueOnce(new ApiClientError('http_error', { status: 503, serverCode: 'LISTING_BUSY' }));
+  render(<Dashboard basePath="" />);
+  expect(await screen.findByText('program-1.elf')).toBeTruthy();
+  const refresh = screen.getByRole('button', { name: 'Refresh jobs' });
+  refresh.focus();
+  fireEvent.click(refresh);
+  // O-J1: the read disabled the focused control, so its failure hands focus to the alert.
+  const alert = await screen.findByRole('alert');
+  await waitFor(() => expect(document.activeElement).toBe(alert));
+  expect(screen.getByText('program-1.elf')).toBeTruthy();
+});
+
+it('shows the stale warning once for an empty retained snapshot', async () => {
+  transport.get.mockResolvedValueOnce(page([])).mockRejectedValueOnce(new ApiClientError('network_error'));
+  render(<Dashboard basePath="" />);
+  expect(await screen.findByText('No uploaded jobs yet.')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh jobs' }));
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toContain('The previous library snapshot was empty; current results are unknown until refresh succeeds.');
+  expect(document.querySelector('.metadata-stale')).toBeNull();
 });
 
 it('persists submitted filters in the URL and distinguishes no matches from an empty library', async () => {
@@ -147,6 +303,7 @@ it('retains stale rows after failed refresh and clears private rows on denied ac
   fireEvent.click(screen.getByRole('button', { name: 'Refresh jobs' }));
   expect(await screen.findByRole('alert')).toBeTruthy();
   expect(screen.getByText(/Previously loaded rows/)).toBeTruthy();
+  expect(screen.getByText('Previously loaded jobs may be outdated. Use Refresh jobs to read current details.')).toBeTruthy();
   expect(screen.getByText('program-1.elf')).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Refresh jobs' }));
   await waitFor(() => expect(screen.queryByText('program-1.elf')).toBeNull());
@@ -318,7 +475,7 @@ it.each(['unavailable', 'unsupported', 'unknown', 'missing', 'empty'] as const)(
           expect(selectedCapability?.textContent).toContain('The selected harness cannot start these workflows.');
         }
       }
-      expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual(['Display preferences', 'Sign out', 'Read storage and maintenance preview', 'Preview export']);
+      expect(screen.getAllByRole('button').map(button => button.textContent)).toEqual(['Display preferences', 'Sign out', 'Refresh runtime report', 'Read storage and maintenance preview', 'Preview export']);
       expect(gateway.bootstrap).toHaveBeenCalledOnce();
       expect(gateway.exchange).not.toHaveBeenCalled();
       expect(gateway.logout).not.toHaveBeenCalled();
@@ -404,6 +561,7 @@ it.each([
   const alert = await screen.findByRole('alert');
   expect(alert.textContent).toContain(message);
   expect(alert.textContent).toContain('Previously loaded rows are shown below; their state may be outdated.');
+  expect(screen.getByText('Previously loaded jobs may be outdated. Use Refresh jobs to read current details.')).toBeTruthy();
   expect(screen.getByText('program-1.elf')).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Next page' })).toHaveProperty('disabled', true);
   expect(transport.get).toHaveBeenCalledTimes(2);
@@ -531,7 +689,7 @@ it('retains job navigation through a transient metadata refresh and explicit rec
     expect(screen.getByRole('link', { name: 'Browse attempt history' })).toBe(historyLink);
     await act(async () => { rejectRefresh(new ApiClientError('timeout')); await Promise.resolve(); });
     expect(await screen.findByRole('alert')).toBeTruthy();
-    expect(screen.getByText('Previously loaded job metadata may be outdated. Refresh the job to read current details.')).toBeTruthy();
+    expect(screen.getByText('Previously loaded job metadata may be outdated. Use Refresh job to read current details.')).toBeTruthy();
     expect(screen.getByRole('heading', { name: selected.displayFilename })).toBeTruthy();
     expect(document.activeElement).toBe(historyLink);
     expect(transport.get).toHaveBeenCalledTimes(2);

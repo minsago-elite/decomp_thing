@@ -61,7 +61,7 @@ it('defers the whole changed snapshot while a row is focused and applies it on e
   expect(order()).toEqual(['live-3.elf', 'live-2.elf', 'live-1.elf']);
   expect(within(screen.getByRole('link', { name: 'live-2.elf' }).closest('li')!).getByText('Failed')).toBeTruthy();
   expect(screen.queryByText(/New or changed jobs are available/)).toBeNull();
-  expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Job results' }));
+  expect(document.activeElement).toBe(focused);
 });
 
 it('adds new jobs automatically when no job row is focused without stealing other focus', async () => {
@@ -229,4 +229,27 @@ it('ages a retained empty library after failure and removes its receipt after de
   await tick(120_000);
   expect(transport.get).toHaveBeenCalledTimes(3);
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it('keeps a focused row in place when the deferred-update notice appears above it', async () => {
+  transport.get.mockResolvedValueOnce(page([job(1), job(2)], 'old_cursor'))
+    .mockResolvedValueOnce(page([job(3), job(2, { status: 'failed' }), job(1)], 'new_cursor'));
+  render(<Dashboard basePath="" />); await flush();
+  const focused = screen.getByRole('link', { name: 'live-2.elf' });
+  const scroller = document.scrollingElement ?? document.documentElement;
+  scroller.scrollTop = 120;
+  // Gemini J2: the deferred-update status renders above the results list.
+  const rect = vi.spyOn(focused, 'getBoundingClientRect').mockImplementation(() => {
+    const top = 600 + (screen.queryByText(/New or changed jobs are available/) ? 40 : 0) - scroller.scrollTop;
+    return { x: 0, y: top, top, right: 300, bottom: top + 30, left: 0, width: 300, height: 30, toJSON: () => ({}) };
+  });
+  focused.focus();
+  const top = focused.getBoundingClientRect().top;
+  await tick();
+  expect(screen.getByText(/New or changed jobs are available/)).toBeTruthy();
+  expect(document.activeElement).toBe(focused);
+  expect(focused.getBoundingClientRect().top).toBe(top);
+  expect(scroller.scrollTop).toBe(160);
+  rect.mockRestore();
+  scroller.scrollTop = 0;
 });

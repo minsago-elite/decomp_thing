@@ -105,6 +105,85 @@ it('aborts the obsolete job read and never lets its late response replace the ne
   } finally { auth.dispose(); }
 });
 
+it('preserves job metadata node, selection, focus, scroll and receipt through transient failure and retry', async () => {
+  const auth = await session();
+  let rejectRead: (failure: unknown) => void = () => undefined;
+  transport.get.mockResolvedValueOnce({ data: jobA })
+    .mockImplementationOnce(() => new Promise((_, reject) => { rejectRead = reject; }))
+    .mockResolvedValueOnce({ data: jobA });
+  history.replaceState(null, '', '/nested/jobs/' + jobA.jobId);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const heading = await screen.findByRole('heading', { name: jobA.displayFilename });
+    const identity = screen.getByText(jobA.jobId);
+    const receipt = screen.getByLabelText('Job metadata').querySelector<HTMLElement>('[data-received-at]')?.getAttribute('data-received-at');
+    heading.tabIndex = -1; heading.focus();
+    const range = document.createRange(); range.selectNodeContents(heading);
+    window.getSelection()?.removeAllRanges(); window.getSelection()?.addRange(range);
+    document.documentElement.scrollTop = 432;
+    const before = transport.get.mock.calls.length;
+    // Put focus and selection back after the explicit request has been initiated.
+    screen.getByRole('button', { name: jobCopy.refreshJob }).click();
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(before + 1));
+    heading.focus(); window.getSelection()?.removeAllRanges(); window.getSelection()?.addRange(range);
+    await act(async () => { rejectRead(new ApiClientError('network_error')); await Promise.resolve(); });
+    expect(await screen.findByText(jobCopy.previousJobMetadataMayBeOutdated)).toBeTruthy();
+    expect(document.querySelector('p.metadata-stale')?.textContent).toBe(jobCopy.previousJobMetadataMayBeOutdated);
+    expect(screen.getByRole('heading', { name: jobA.displayFilename })).toBe(heading);
+    expect(screen.getByText(jobA.jobId)).toBe(identity);
+    expect(document.activeElement).toBe(heading);
+    expect(window.getSelection()?.toString()).toBe(jobA.displayFilename);
+    expect(document.documentElement.scrollTop).toBe(432);
+    expect(screen.getByLabelText('Job metadata').querySelector<HTMLElement>('[data-received-at]')?.getAttribute('data-received-at')).toBe(receipt);
+    screen.getByRole('button', { name: jobCopy.refreshJob }).click();
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(before + 2));
+    expect(await screen.findByRole('heading', { name: jobA.displayFilename })).toBe(heading);
+    expect(document.activeElement).toBe(heading);
+    expect(document.documentElement.scrollTop).toBe(432);
+  } finally { auth.dispose(); }
+});
+
+it('keeps the focused job heading in place while read and stale-data notices appear above it', async () => {
+  const auth = await session();
+  let rejectRead: (failure: unknown) => void = () => undefined;
+  let finishRead: (response: unknown) => void = () => undefined;
+  transport.get.mockResolvedValueOnce({ data: jobA })
+    .mockImplementationOnce(() => new Promise((_, reject) => { rejectRead = reject; }))
+    .mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+  history.replaceState(null, '', '/nested/jobs/' + jobA.jobId);
+  const scroller = document.scrollingElement ?? document.documentElement;
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const heading = await screen.findByRole('heading', { name: jobA.displayFilename });
+    const details = heading.closest('section')!;
+    // jsdom has no layout: each read notice rendered above the heading pushes it 50px down the page.
+    const rect = vi.spyOn(heading, 'getBoundingClientRect').mockImplementation(() => {
+      const notices = details.querySelectorAll('p[role="status"], p[role="alert"], p.metadata-stale').length;
+      const top = 900 + notices * 50 - scroller.scrollTop;
+      return { x: 0, y: top, top, right: 300, bottom: top + 30, left: 0, width: 300, height: 30, toJSON: () => ({}) };
+    });
+    heading.tabIndex = -1; heading.focus();
+    scroller.scrollTop = 600;
+    const top = heading.getBoundingClientRect().top;
+    screen.getByRole('button', { name: jobCopy.refreshJob }).click();
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(2));
+    expect(heading.getBoundingClientRect().top).toBe(top);
+    await act(async () => { rejectRead(new ApiClientError('network_error')); await Promise.resolve(); });
+    await screen.findByText(jobCopy.previousJobMetadataMayBeOutdated);
+    expect(document.activeElement).toBe(heading);
+    expect(heading.getBoundingClientRect().top).toBe(top);
+    expect(scroller.scrollTop).toBeGreaterThan(600);
+    screen.getByRole('button', { name: jobCopy.refreshJob }).click();
+    await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(3));
+    await act(async () => { finishRead({ data: jobA }); await Promise.resolve(); });
+    await waitFor(() => expect(screen.queryByText(jobCopy.previousJobMetadataMayBeOutdated)).toBeNull());
+    await waitFor(() => expect(screen.queryByText(jobCopy.refreshingJob)).toBeNull());
+    expect(document.activeElement).toBe(heading);
+    expect(heading.getBoundingClientRect().top).toBe(top);
+    rect.mockRestore();
+  } finally { scroller.scrollTop = 0; auth.dispose(); }
+});
+
 it('keeps asking for a refresh when a refused change\'s readback lands after a newer Refresh failed', async () => {
   Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
   Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });

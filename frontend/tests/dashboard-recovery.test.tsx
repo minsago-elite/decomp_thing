@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type * as ClientModule from '../src/api/client';
 import type { Job, Recovery } from '../src/api/generated';
@@ -93,6 +93,149 @@ it('clears a previous recovery snapshot when refreshed access is denied', async 
   denied = true; fireEvent.click(screen.getByRole('button', { name: 'Refresh jobs' }));
   expect(await screen.findByText(/Recovery state is unknown/)).toBeTruthy();
   expect(screen.queryByText(/Observed 1 upload stages/)).toBeNull();
+});
+
+it('keeps a focused job row and its selected text in place when a failed read adds stale notices', async () => {
+  let fail = false;
+  transport.get.mockImplementation(kind => kind === 'jobs' ? fail
+    ? Promise.reject(new ApiClientError('network_error'))
+    : Promise.resolve(jobs()) : Promise.resolve({ data: retained }));
+  render(<Dashboard basePath="" />);
+  const row = await screen.findByRole('link', { name: 'recovery-example.elf' });
+  const scroller = document.scrollingElement ?? document.documentElement;
+  scroller.scrollTop = 300;
+  const rect = vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() => {
+    const top = 1000 + (document.querySelector('.metadata-stale') ? 210 : 0) - scroller.scrollTop;
+    return { x: 0, y: top, top, right: 300, bottom: top + 30, left: 0, width: 300, height: 30, toJSON: () => ({}) };
+  });
+  row.focus();
+  const selection = window.getSelection();
+  const range = document.createRange();
+  range.selectNodeContents(row);
+  selection?.removeAllRanges();
+  selection?.addRange(range);
+  const originalTop = row.getBoundingClientRect().top;
+  const selectedText = selection?.toString();
+  expect(originalTop).toBeGreaterThanOrEqual(0);
+  expect(originalTop + 30).toBeLessThanOrEqual(window.innerHeight);
+
+  fail = true;
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh jobs' }));
+  expect(await screen.findByText(/Previously loaded jobs may be outdated/)).toBeTruthy();
+  expect(document.activeElement).toBe(row);
+  expect(selection?.toString()).toBe(selectedText);
+  expect(row.getBoundingClientRect().top).toBe(originalTop);
+  expect(row.getBoundingClientRect().bottom).toBeLessThanOrEqual(window.innerHeight);
+  expect(scroller.scrollTop).toBeGreaterThan(300);
+
+  fail = false;
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh jobs' }));
+  await waitFor(() => expect(screen.queryByText(/Previously loaded jobs may be outdated/)).toBeNull());
+  expect(document.activeElement).toBe(row);
+  expect(selection?.toString()).toBe(selectedText);
+  expect(row.getBoundingClientRect().top).toBe(originalTop);
+  expect(row.getBoundingClientRect().bottom).toBeLessThanOrEqual(window.innerHeight);
+  expect(scroller.scrollTop).toBe(300);
+  expect(calls('jobs')).toHaveLength(3);
+  rect.mockRestore();
+});
+
+it('keeps a reader\'s scroll during a slow recovery read instead of restoring the position from when it started', async () => {
+  let fail = false;
+  let finish: (response: unknown) => void = () => undefined;
+  let slow = false;
+  transport.get.mockImplementation(kind => kind !== 'jobs' ? Promise.resolve({ data: retained })
+    : fail ? Promise.reject(new ApiClientError('network_error'))
+      : slow ? new Promise(resolve => { finish = resolve; }) : Promise.resolve(jobs()));
+  render(<Dashboard basePath="" />);
+  const row = await screen.findByRole('link', { name: 'recovery-example.elf' });
+  const scroller = document.scrollingElement ?? document.documentElement;
+  scroller.scrollTop = 300;
+  const rect = vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() => {
+    const top = 1000 + (document.querySelector('.metadata-stale') ? 210 : 0) - scroller.scrollTop;
+    return { x: 0, y: top, top, right: 300, bottom: top + 30, left: 0, width: 300, height: 30, toJSON: () => ({}) };
+  });
+  row.focus();
+  fail = true;
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh jobs' }));
+  expect(await screen.findByText(/Previously loaded jobs may be outdated/)).toBeTruthy();
+  expect(scroller.scrollTop).toBe(510);
+  fail = false; slow = true;
+  fireEvent.click(screen.getByRole('button', { name: 'Refresh jobs' }));
+  await waitFor(() => expect(calls('jobs')).toHaveLength(3));
+  // A-J2: the reader scrolls while the read is outstanding; recovery compensates only the removed notice.
+  scroller.scrollTop = 610;
+  const beforeRecovery = row.getBoundingClientRect().top;
+  await act(async () => { finish(jobs()); await Promise.resolve(); });
+  await waitFor(() => expect(screen.queryByText(/Previously loaded jobs may be outdated/)).toBeNull());
+  expect(document.activeElement).toBe(row);
+  expect(row.getBoundingClientRect().top).toBe(beforeRecovery);
+  expect(scroller.scrollTop).toBe(610);
+  rect.mockRestore();
+  scroller.scrollTop = 0;
+});
+
+it('keeps focused content outside the job list in place when the failed-read notices appear above it', async () => {
+  let fail = false;
+  transport.get.mockImplementation(kind => kind !== 'jobs' ? Promise.resolve({ data: retained })
+    : fail ? Promise.reject(new ApiClientError('network_error')) : Promise.resolve(jobs()));
+  render(<Dashboard basePath="" />);
+  await screen.findByRole('link', { name: 'recovery-example.elf' });
+  const heading = screen.getByRole('heading', { name: 'Job results' });
+  const scroller = document.scrollingElement ?? document.documentElement;
+  scroller.scrollTop = 300;
+  // O-J2: the alert and the stale notice both render above the results heading.
+  const rect = vi.spyOn(heading, 'getBoundingClientRect').mockImplementation(() => {
+    const top = 800 + document.querySelectorAll('[role="alert"], .metadata-stale').length * 90 - scroller.scrollTop;
+    return { x: 0, y: top, top, right: 300, bottom: top + 30, left: 0, width: 300, height: 30, toJSON: () => ({}) };
+  });
+  heading.focus();
+  expect(document.activeElement).toBe(heading);
+  const top = heading.getBoundingClientRect().top;
+  fail = true;
+  screen.getByRole<HTMLButtonElement>('button', { name: 'Refresh jobs' }).click();
+  expect(await screen.findByText(/Previously loaded jobs may be outdated/)).toBeTruthy();
+  // The alert and notice slots render null when absent, so the heading node is not remounted.
+  expect(screen.getByRole('heading', { name: 'Job results' })).toBe(heading);
+  expect(document.activeElement).toBe(heading);
+  expect(heading.getBoundingClientRect().top).toBe(top);
+  expect(scroller.scrollTop).toBe(480);
+  rect.mockRestore();
+  scroller.scrollTop = 0;
+});
+
+it('keeps a focused job row in place when the recovery summary settles after the job list', async () => {
+  let finishRecovery: (response: unknown) => void = () => undefined;
+  let refreshed = false;
+  transport.get.mockImplementation(kind => kind === 'jobs' ? Promise.resolve(jobs())
+    : refreshed ? new Promise(resolve => { finishRecovery = resolve; }) : Promise.resolve({ data: empty }));
+  render(<Dashboard basePath="" />);
+  const row = await screen.findByRole('link', { name: 'recovery-example.elf' });
+  await flush();
+  expect(screen.queryByRole('region', { name: 'Retained recovery files' })).toBeNull();
+  const scroller = document.scrollingElement ?? document.documentElement;
+  scroller.scrollTop = 300;
+  // The pending recovery read shows its inspecting status above the list, then disappears once it reports nothing.
+  const rect = vi.spyOn(row, 'getBoundingClientRect').mockImplementation(() => {
+    const top = 1000 + (screen.queryByRole('region', { name: 'Retained recovery files' }) ? 120 : 0) - scroller.scrollTop;
+    return { x: 0, y: top, top, right: 300, bottom: top + 30, left: 0, width: 300, height: 30, toJSON: () => ({}) };
+  });
+  row.focus();
+  const top = row.getBoundingClientRect().top;
+  refreshed = true;
+  screen.getByRole<HTMLButtonElement>('button', { name: 'Refresh jobs' }).click();
+  await waitFor(() => expect(calls('recovery')).toHaveLength(2));
+  await flush();
+  expect(screen.getByRole('region', { name: 'Retained recovery files' })).toBeTruthy();
+  expect(row.getBoundingClientRect().top).toBe(top);
+  // Packaged stale-context flake: the recovery response settles on its own render, after the job list.
+  await act(async () => { finishRecovery({ data: empty }); await Promise.resolve(); });
+  expect(screen.queryByRole('region', { name: 'Retained recovery files' })).toBeNull();
+  expect(document.activeElement).toBe(row);
+  expect(row.getBoundingClientRect().top).toBe(top);
+  expect(scroller.scrollTop).toBe(300);
+  rect.mockRestore();
+  scroller.scrollTop = 0;
 });
 
 it('pauses recovery inspection during uploads and waits for explicit refresh after they settle', async () => {

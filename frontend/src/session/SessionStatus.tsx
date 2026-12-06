@@ -1,6 +1,7 @@
 import { sessionStatusCopy as copy } from '../copy/shell';
 import { message as displayMessage } from '../shared/messages';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useFocusedPositionAnchor } from '../shared/focusAnchor';
 import type { BrowserSession, SessionState } from './session';
 
 function explanation(state: SessionState): string {
@@ -91,6 +92,8 @@ export function SessionStatus({ session, placement = 'any' }: { session: Browser
   const connected = state.status === 'authenticated';
   const pageActive = state.status !== 'public' && !connected;
   const transient = state.status === 'checking' || state.status === 'signing-out';
+  // The in-flow page notice expands above <main>; focused page content must not move with it (#527).
+  useFocusedPositionAnchor(placement === 'header' ? 'header' : `${pageActive}/${state.status}/${'reason' in state ? state.reason : ''}`);
   useLayoutEffect(() => {
     // A disabled Sign out (development fixtures) cannot take focus; the named group receives it.
     if (placement !== 'page' && connected) handOff(session, signOut.current?.disabled ? group.current : signOut.current, true);
@@ -105,7 +108,7 @@ export function SessionStatus({ session, placement = 'any' }: { session: Browser
     {...(connected ? { role: 'group', 'aria-label': copy.localSession, tabIndex: -1 } : {})}>
     {connected && <p>{copy.localSessionConnected}</p>}
     {!ready && headerText && <p>{headerText}</p>}
-    <p role="status" data-session-announcement="header" class={ready && headerText ? undefined : 'sr-only'}>
+    <p key="header-live" role="status" data-session-announcement="header" class={ready && headerText ? undefined : 'sr-only'}>
       {ready ? headerText : ''}
     </p>
     {/* Dev fixture server is GET/HEAD-only; this branch compiles away from production builds. */}
@@ -127,7 +130,7 @@ export function SessionStatus({ session, placement = 'any' }: { session: Browser
   const page = <aside ref={notice} class={pageActive ? 'session-notice notice' : 'sr-only'}
     {...(pageActive ? { 'aria-label': copy.localSession, tabIndex: -1 } : { role: 'none' })}>
     {!ready && pageActive && <p>{content}</p>}
-    <p role="status" data-session-announcement="page" class={ready ? undefined : 'sr-only'}>{ready && content}</p>
+    <p key="page-live" role="status" data-session-announcement="page" class={ready ? undefined : 'sr-only'}>{ready && content}</p>
     {canCheck && <button type="button" onClick={event => {
       recordActivation(session, event.currentTarget);
       void session.refresh();
