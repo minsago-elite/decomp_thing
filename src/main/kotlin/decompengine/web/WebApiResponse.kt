@@ -1,7 +1,10 @@
 package decompengine.web
 
 import com.sun.net.httpserver.HttpExchange
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.util.UUID
@@ -34,7 +37,7 @@ internal fun sendWebApiResponse(exchange: HttpExchange, status: Int, kind: Strin
         put("kind", kind)
         put("requestId", requestId)
         put("data", public)
-    }.toString().toByteArray(Charsets.UTF_8)
+    }.compactJson().toByteArray(Charsets.UTF_8)
     check(body.size <= 1024 * 1024) { "The API response exceeds its byte ceiling" }
     webApiHeaders(exchange, requestId)
     exchange.responseHeaders.set("Content-Type", "application/json; charset=utf-8")
@@ -57,3 +60,34 @@ internal fun webApiHeaders(exchange: HttpExchange, requestId: String) {
 /** HEAD has no JSON body; retain only the two trusted session-invalidating denial codes. */
 internal fun headWebSessionErrorCode(method: String, status: Int, code: String): String? =
     code.takeIf { method == "HEAD" && status == 401 && it in setOf("SESSION_REQUIRED", "SESSION_EXPIRED") }
+
+/**
+ * Exactly [JsonElement.toString], written into one builder: the library's own form of each primitive and each
+ * quoted key, with its separators, instead of a string per nesting level copied into its parent.
+ */
+internal fun JsonElement.compactJson(): String = StringBuilder().also { appendCompactJson(it) }.toString()
+
+private fun JsonElement.appendCompactJson(output: StringBuilder) {
+    when (this) {
+        is JsonObject -> {
+            output.append('{')
+            var first = true
+            for ((key, value) in this) {
+                if (!first) output.append(',')
+                first = false
+                output.append(JsonPrimitive(key).toString()).append(':')
+                value.appendCompactJson(output)
+            }
+            output.append('}')
+        }
+        is JsonArray -> {
+            output.append('[')
+            for ((index, value) in withIndex()) {
+                if (index > 0) output.append(',')
+                value.appendCompactJson(output)
+            }
+            output.append(']')
+        }
+        else -> output.append(toString())
+    }
+}

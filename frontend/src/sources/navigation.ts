@@ -71,7 +71,10 @@ export function sourceReadMessage(failure: unknown): string {
     // categories (#628), so each failure class names its own next step.
     if (isDeletedJob(failure)) text = jobCopy.thisJobWasDeleted;
     else if (failure.code === 'invalid_request') text = copy.invalid;
+    else if (failure.status === 404 && failure.serverCode === 'REVISION_NOT_FOUND') text = copy.revisionNotFound;
+    else if (removedDirectory(failure)) text = copy.removedDirectory;
     else if (failure.status === 404) text = copy.noSnapshot;
+    else if (failure.status === 503 && failure.serverCode === 'SOURCE_REVISION_UNAVAILABLE') text = copy.snapshotUnavailable;
     else if (failure.status === 429) text = copy.busy;
     else if (failure.status === 416) text = copy.invalidRange;
     else if (failure.status === 409 || failure.status === 410 || ['CURSOR_EXPIRED', 'INVALID_CURSOR'].includes(failure.serverCode ?? '')) text = copy.expired;
@@ -81,15 +84,26 @@ export function sourceReadMessage(failure: unknown): string {
   return withApiFailureReference(text, failure);
 }
 
+/** A directory selector that this exact revision does not record: removed, renamed or from another revision. */
+export function removedDirectory(failure: unknown): boolean {
+  return failure instanceof ApiClientError && failure.status === 404 && failure.serverCode === 'SOURCE_DIRECTORY_NOT_FOUND';
+}
+
 export type PreviewNotice = 'not-viewable' | 'too-large' | 'runtime-disabled' | 'available';
+/** Why a listed or selected entry can or cannot be previewed, from its server declarations and the reported runtime only. */
+export function sourcePreviewNotice(item: { declaredViewable: boolean; sizeBytes: string | null }, maximumChunkBytes: string): PreviewNotice {
+  // A manifest-only entry has no recorded size; the server still enforces the reader ceiling on read.
+  const tooLarge = item.sizeBytes !== null && BigInt(item.sizeBytes) > SOURCE_FILE_LIMIT;
+  return !item.declaredViewable ? 'not-viewable' : tooLarge ? 'too-large'
+    : BigInt(maximumChunkBytes) < 4n ? 'runtime-disabled' : 'available';
+}
+
 export function sourceFilePolicy(item: RevisionFile['item'], maximumChunkBytes: string): {
   preview: PreviewNotice; download: boolean; downloadNotice: 'too-large' | 'not-archivable' | null;
 } {
-  // A manifest-only entry has no recorded size; the server still enforces the reader ceiling on read.
   const tooLarge = item.sizeBytes !== null && BigInt(item.sizeBytes) > SOURCE_FILE_LIMIT;
   return {
-    preview: !item.declaredViewable ? 'not-viewable' : tooLarge ? 'too-large'
-      : BigInt(maximumChunkBytes) < 4n ? 'runtime-disabled' : 'available',
+    preview: sourcePreviewNotice(item, maximumChunkBytes),
     download: item.declaredArchivable && !tooLarge,
     downloadNotice: !item.declaredArchivable ? 'not-archivable' : tooLarge ? 'too-large' : null,
   };

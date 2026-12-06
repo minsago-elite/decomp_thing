@@ -153,13 +153,36 @@ data class RepairResourceBudget(
     }
 }
 
-class RepairBudgetExceededException(message: String) : IllegalArgumentException(message)
+open class RepairBudgetExceededException(message: String) : IllegalArgumentException(message)
+
+/**
+ * A stable read admitted the target's size, then the target grew past the limit while it was read. Existing
+ * callers see the budget refusal they always saw; a fail-closed receipt tests this subtype first: it is a change.
+ */
+internal class PostAdmissionGrowthException(message: String) : RepairBudgetExceededException(message)
 
 /** A contained stable read found no admissible regular file (missing, linked, special or escaping). */
 internal class StableFileUnavailableException(message: String) : IllegalArgumentException(message)
 
 /** A contained stable read observed its file or a path binding change; nothing read may be used. */
-internal class StableFileChangedException(message: String) : IllegalArgumentException(message)
+internal open class StableFileChangedException(message: String) : IllegalArgumentException(message)
+
+/**
+ * Revalidating an already pinned path failed without evidence that its binding changed (for example descriptor
+ * exhaustion or an I/O fault). Existing callers see the change they always saw; a receipt treats it as unavailable.
+ */
+internal class StableRevalidationUnavailableException(message: String) : StableFileChangedException(message)
+
+/**
+ * Revalidating an observed absence found the pinned binding different: the target appeared or a pinned directory
+ * was replaced. It is the plain argument refusal existing callers saw; a receipt tests this subtype first.
+ */
+internal class AbsenceRevalidationChangedException(message: String) : IllegalArgumentException(message)
+
+/** Only these errno values on reopening an already pinned component prove its binding changed. */
+private fun bindingChanged(failure: java.io.IOException): Boolean =
+    failure is decompengine.acp.LinuxSyscallException && failure.errno in setOf(
+        LinuxFilesystemSyscalls.ENOENT, LinuxFilesystemSyscalls.ENOTDIR, LinuxFilesystemSyscalls.ELOOP)
 
 private inline fun requireUnchanged(condition: Boolean, message: () -> String) {
     if (!condition) throw StableFileChangedException(message())
@@ -7316,9 +7339,16 @@ internal fun hashStableRegularFile(
     readBytes: (Int, Long) -> Unit,
     cancellationCheck: () -> Unit,
     validateMetadata: (LinuxDescriptor) -> Unit = {},
+    verifyChunk: (ByteArray, Int, Long) -> Unit = { _, _, _ -> },
     // Receives each chunk before final revalidation; callers must not treat it as verified until this returns.
     consumeBytes: (ByteArray, Int) -> Unit = { _, _ -> },
+    // A digest-only receipt may skip UTF-8 classification; its result then reports validUtf8 = false.
+    classifyUtf8: Boolean = true,
+    chunkBytes: Int = 64 * 1024,
+    // Test seam only: runs inside the target's named-open authentication window.
+    namedOpenProbe: ((String) -> Unit)? = null,
 ): StableFileDigest {
+    require(chunkBytes in 4096..256 * 1024) { "stable hash chunk size is out of range" }
     cancellationCheck()
     // Snapshot paths use Linux filename semantics, independently of repair manifest grammar.
     require(relative.isNotEmpty() && !relative.startsWith('/') && '\u0000' !in relative) {
@@ -7342,7 +7372,7 @@ internal fun hashStableRegularFile(
             parent = LinuxFilesystemSyscalls.openDirectoryAt(parent.fd, segment)
             directories += parent
         }
-        authorized = LinuxFilesystemSyscalls.openRegularFileAtOrNull(parent.fd, parts.last())
+        authorized = LinuxFilesystemSyscalls.openRegularFileAtOrNull(parent.fd, parts.last(), namedOpenProbe)
             ?: throw StableFileUnavailableException("stable hash target is unavailable")
         readable = LinuxFilesystemSyscalls.openReadableFrom(authorized)
         requireUnchanged(readable.identity == authorized.identity) { "stable hash descriptor identity changed" }
@@ -7352,8 +7382,8 @@ internal fun hashStableRegularFile(
         requireUnchanged(before.isRegularFile) { "stable hash descriptor is not regular" }
         declaredSize(before.size())
         val digest = java.security.MessageDigest.getInstance("SHA-256")
-        val utf8 = StrictUtf8ByteValidator()
-        val buffer = ByteArray(64 * 1024)
+        val utf8 = if (classifyUtf8) StrictUtf8ByteValidator() else null
+        val buffer = ByteArray(chunkBytes)
         var size = 0L
         // This kernel-owned proc entry references our still-owned descriptor, not the workspace name.
         Files.newInputStream(descriptorPath).use { input ->
@@ -7363,9 +7393,10 @@ internal fun hashStableRegularFile(
                 if (count < 0) break
                 size = Math.addExact(size, count.toLong())
                 readBytes(count, size)
+                verifyChunk(buffer, count, size - count)
                 digest.update(buffer, 0, count)
                 consumeBytes(buffer, count)
-                utf8.accept(buffer, count)
+                utf8?.accept(buffer, count)
             }
         }
         cancellationCheck()
@@ -7379,12 +7410,99 @@ internal fun hashStableRegularFile(
         }
         revalidateDescriptorPath(base, parts, directories.map { it.identity }, authorized.identity)
         cancellationCheck()
-        return StableFileDigest(digest.digest().joinToString("") { "%02x".format(it) }, size, authorized.identity, utf8.finish())
+        return StableFileDigest(digest.digest().joinToString("") { "%02x".format(it) }, size, authorized.identity, utf8?.finish() ?: false)
     } finally {
         readable?.close()
         authorized?.close()
         directories.asReversed().forEach { it.close() }
     }
+}
+
+internal enum class StableComparison { SAME, DIFFERENT }
+
+/** Compare only after the current capture has passed every stability fence. */
+internal fun compareStableRegularFile(
+    root: Path, relative: String, maximumBytes: Long, expected: StableRegularFile,
+    cancellationCheck: () -> Unit = {},
+): StableComparison {
+    require(maximumBytes in 1 until Int.MAX_VALUE.toLong())
+    var sizeMatches = false
+    var contentMatches = true
+    var opened: LinuxFileIdentity? = null
+    var changeTime: java.nio.file.attribute.FileTime? = null
+    val result = try { hashStableRegularFile(root, relative,
+        declaredSize = { size ->
+            if (size > maximumBytes) throw RepairBudgetExceededException("comparison exceeds read limit")
+            sizeMatches = size == expected.bytes.size.toLong()
+        },
+        readBytes = { _, total ->
+            if (total > maximumBytes) throw RepairBudgetExceededException("comparison exceeds read limit")
+        },
+        cancellationCheck = cancellationCheck,
+        validateMetadata = { descriptor ->
+            val identity = LinuxFilesystemSyscalls.identity(descriptor.fd)
+            // The proc entry is kernel-owned and the descriptor remains owned throughout capture.
+            val ctime = Files.getAttribute(Path.of("/proc/self/fd/${descriptor.fd}"), "unix:ctime")
+                as? java.nio.file.attribute.FileTime
+                ?: throw StableFileUnavailableException("comparison change time unavailable")
+            if (opened == null) {
+                if (!identity.isRegularFile || identity.isSymbolicLink || identity.linkCount != 1)
+                    throw StableFileUnavailableException("comparison target is unavailable")
+                opened = identity
+                changeTime = ctime
+            } else {
+                requireUnchanged(identity == opened && ctime == changeTime) {
+                    "comparison metadata changed during reading"
+                }
+            }
+        },
+        verifyChunk = { bytes, count, offset ->
+            val available = (expected.bytes.size.toLong() - offset).coerceAtLeast(0).coerceAtMost(count.toLong()).toInt()
+            if (available != count) contentMatches = false
+            if (available > 0 && !java.util.Arrays.equals(bytes, 0, available,
+                    expected.bytes, offset.toInt(), offset.toInt() + available)) contentMatches = false
+        })
+    } catch (failure: java.io.IOException) {
+        if (failure is java.io.InterruptedIOException || failure is java.nio.channels.ClosedByInterruptException ||
+            Thread.currentThread().isInterrupted) throw failure
+        throw StableFileUnavailableException("comparison target or required metadata unavailable: ${failure.message}")
+    } catch (failure: UnsupportedOperationException) {
+        throw StableFileUnavailableException("comparison required metadata unsupported: ${failure.message}")
+    }
+    return if (sizeMatches && contentMatches && result.size == expected.bytes.size.toLong() &&
+        result.sha256 == expected.sha256 && opened == expected.identity && result.identity == expected.identity)
+        StableComparison.SAME else StableComparison.DIFFERENT
+}
+
+/** Verify captured bytes without allocating another whole-file array. */
+internal fun verifyStableRegularFile(
+    root: Path, relative: String, maximumBytes: Long, expected: StableRegularFile,
+    cancellationCheck: () -> Unit = {},
+) {
+    require(maximumBytes in 1 until Int.MAX_VALUE.toLong())
+    val result = hashStableRegularFile(root, relative,
+        declaredSize = { size ->
+            if (size > maximumBytes) throw RepairBudgetExceededException("verification exceeds read limit")
+            requireUnchanged(size == expected.bytes.size.toLong()) { "verification length changed" }
+        },
+        readBytes = { _, total ->
+            if (total > maximumBytes) throw RepairBudgetExceededException("verification exceeds read limit")
+            requireUnchanged(total <= expected.bytes.size) { "verification grew" }
+        },
+        cancellationCheck = cancellationCheck,
+        validateMetadata = { descriptor ->
+            val identity = LinuxFilesystemSyscalls.identity(descriptor.fd)
+            requireUnchanged(identity == expected.identity && identity.isRegularFile &&
+                !identity.isSymbolicLink && identity.linkCount == 1) { "verification identity changed" }
+        },
+        verifyChunk = { bytes, count, offset ->
+            requireUnchanged(java.util.Arrays.equals(bytes, 0, count,
+                expected.bytes, offset.toInt(), offset.toInt() + count)) {
+                "verification content changed"
+            }
+        })
+    requireUnchanged(result.identity == expected.identity && result.size == expected.bytes.size.toLong() &&
+        result.sha256 == expected.sha256) { "verification commitment changed" }
 }
 
 /** Proven ENOENT during initial traversal only; never used for failed revalidation after a read. */
@@ -7512,16 +7630,28 @@ private fun readStableRegularFileInternal(
         val opened = mutableListOf<LinuxDescriptor>()
         var target: LinuxDescriptor? = null
         try {
-            var parent = openRepairRootDirectory(base)
-            opened += parent
-            require(parent.identity == pinnedDirectories.first().identity) { "stable absent-read root binding changed" }
-            parts.take(pinnedDirectories.size - 1).forEachIndexed { index, segment ->
-                parent = LinuxFilesystemSyscalls.openDirectoryAt(parent.fd, segment)
-                opened += parent
-                require(parent.identity == pinnedDirectories[index + 1].identity) { "stable absent-read directory binding changed" }
+            // Every prefix was pinned before the absence was observed. A different or newly present binding is a
+            // change; a pinned directory that is gone or no longer a directory is a change; any other I/O failure
+            // (descriptor exhaustion, an I/O fault) is not evidence and propagates as before.
+            fun requireSame(condition: Boolean, message: () -> String) {
+                if (!condition) throw AbsenceRevalidationChangedException(message())
             }
-            target = LinuxFilesystemSyscalls.openPathAtOrNull(parent.fd, parts[pinnedDirectories.size - 1])
-            require(target == null) { "stable absent-read target appeared during revalidation" }
+            try {
+                var parent = openRepairRootDirectory(base)
+                opened += parent
+                requireSame(parent.identity == pinnedDirectories.first().identity) { "stable absent-read root binding changed" }
+                parts.take(pinnedDirectories.size - 1).forEachIndexed { index, segment ->
+                    parent = LinuxFilesystemSyscalls.openDirectoryAt(parent.fd, segment)
+                    opened += parent
+                    requireSame(parent.identity == pinnedDirectories[index + 1].identity) { "stable absent-read directory binding changed" }
+                }
+                target = LinuxFilesystemSyscalls.openPathAtOrNull(parent.fd, parts[pinnedDirectories.size - 1])
+                requireSame(target == null) { "stable absent-read target appeared during revalidation" }
+            } catch (failure: java.io.IOException) {
+                // The same syscall failure existing callers saw, as a subtype when it proves the binding changed.
+                if (bindingChanged(failure)) throw decompengine.acp.LinuxPinnedBindingChangedException(failure as decompengine.acp.LinuxSyscallException)
+                throw failure
+            }
             cancellationCheck()
             throw StableRegularFileAbsentException()
         } finally {
@@ -7560,13 +7690,29 @@ private fun readStableRegularFileInternal(
                 "stable file-read target $relative has ${before.size()} bytes; limit=$maximumBytes",
             )
         }
-        val bytes = admittedRead?.invoke(descriptorPath, before.size().toInt()) ?: try {
-            LinuxFilesystemSyscalls.read(readable, maximumBytes.toInt(), cancellationCheck)
-        } catch (_: LinuxResourceLimitException) {
-            throw RepairBudgetExceededException("stable file-read target $relative grew beyond $maximumBytes bytes")
+        val bytes = if (admittedRead != null) {
+            admittedRead.invoke(descriptorPath, before.size().toInt())
+        } else {
+            val observed = try {
+                LinuxFilesystemSyscalls.readKnownSize(
+                    readable, before.size().toInt(), maximumBytes.toInt(), cancellationCheck,
+                )
+            } catch (_: LinuxResourceLimitException) {
+                // The size was admitted above: existing callers keep their budget refusal; a receipt sees the subtype.
+                throw PostAdmissionGrowthException("stable file-read target $relative grew beyond $maximumBytes bytes")
+            }
+            requireUnchanged(observed.observedCount == before.size()) {
+                "stable file-read descriptor changed while it was read: $relative"
+            }
+            requireNotNull(observed.bytes) {
+                "stable file-read descriptor changed while it was read: $relative"
+            }
         }
         afterRead?.invoke()
         cancellationCheck()
+        requireUnchanged(bytes.size.toLong() == before.size()) {
+            "stable file-read descriptor changed while it was read: $relative"
+        }
         val after = Files.readAttributes(descriptorPath, BasicFileAttributes::class.java)
         requireUnchanged(
             after.isRegularFile && before.fileKey() == after.fileKey() &&
@@ -7614,8 +7760,10 @@ private fun revalidateDescriptorPath(
             ?: throw StableFileChangedException("stable file-read target disappeared during revalidation")
         requireUnchanged(target.identity == expectedFile) { "stable file-read target binding changed" }
     } catch (failure: java.io.IOException) {
-        // The path was admitted at open; failing to reopen it now is a concurrent change, not absence.
-        throw StableFileChangedException("stable file-read path binding changed").apply { initCause(failure) }
+        // The path was admitted at open: a component that is gone or no longer a directory is a concurrent change.
+        // Any other failure keeps the outcome existing callers saw, as a subtype a receipt treats as unavailable.
+        if (bindingChanged(failure)) throw StableFileChangedException("stable file-read path binding changed").apply { initCause(failure) }
+        throw StableRevalidationUnavailableException("stable file-read path binding changed").apply { initCause(failure) }
     } finally {
         target?.close()
         opened.asReversed().forEach { it.close() }

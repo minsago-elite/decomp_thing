@@ -7,6 +7,9 @@ import decompengine.project.*
 import decompengine.repair.StableRegularFile
 import java.security.MessageDigest
 import java.time.Instant
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.*
 import kotlin.test.*
 
@@ -105,6 +108,104 @@ class WebRevisionSourcesTest {
         assertFalse(page.toString().contains("PRIVATE")); assertFalse(page.containsKey("acceptance"))
     }
 
+    @Test fun `cold and cached revision reads fence all three files and bind replacement bytes identities and attempt`() {
+        var manifest = manifest()
+        var descriptor = captured(descriptor().toString().toByteArray(), 3)
+        var uploaded = input
+        val reads = mutableListOf<String>()
+        val source = WebSourceCatalogEvidence(listOf(profile), { reads += "input"; uploaded }, { _, path, _ ->
+            reads += path.substringAfterLast('/')
+            if (path.endsWith("source_tree_manifest.json")) manifest else descriptor
+        })
+        val expected = listOf("input", "source_tree_manifest.json", "build_contract.json",
+            "build_contract.json", "source_tree_manifest.json", "input")
+        val ref = reference()
+        val cold = source.readRevision(ref)
+        assertEquals(expected, reads)
+        reads.clear()
+        assertSame(cold, source.readRevision(ref))
+        assertEquals(expected, reads)
+        manifest = captured(manifest.bytes, 4)
+        val replaced = source.readRevision(ref)
+        assertNotSame(cold, replaced)
+        assertEquals(cold.metadataVersion, replaced.metadataVersion)
+        descriptor = captured(descriptor.bytes + 32.toByte(), 3)
+        val editedDescriptor = source.readRevision(ref)
+        assertNotEquals(replaced.metadataVersion, editedDescriptor.metadataVersion)
+        manifest = captured(manifest.bytes + 32.toByte(), 4)
+        val editedManifest = source.readRevision(ref)
+        assertNotEquals(editedDescriptor.metadataVersion, editedManifest.metadataVersion)
+        val republished = source.readRevision(ref.copy(attemptVersion = "version_2"))
+        assertNotSame(editedManifest, republished)
+        assertEquals("version_2", republished.reference.attemptVersion)
+        val valid = manifest
+        manifest = manifest.copy(bytes = ByteArray(manifest.bytes.size))
+        assertEquals("SOURCE_REVISION_CHANGED", assertFailsWith<WebAccessDenied> { source.readRevision(ref) }.code)
+        manifest = valid
+        uploaded = captured("changed".toByteArray(), 1)
+        assertFailsWith<IllegalArgumentException> { source.readRevision(ref) }
+    }
+
+    @Test fun `competing revision read obeys admission and a failed warm fence never returns a listing`() {
+        val manifest = manifest()
+        val descriptor = captured(descriptor().toString().toByteArray(), 3)
+        val verifying = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        var block = false
+        val source = WebSourceCatalogEvidence(listOf(profile), { input }, { _, path, _ ->
+            if (path.endsWith("source_tree_manifest.json")) manifest else descriptor
+        }, null, { _, path, _, _ ->
+            if (block && path.endsWith("source_tree_manifest.json")) {
+                verifying.countDown()
+                check(release.await(10, TimeUnit.SECONDS))
+                revisionSourceChanged()
+            }
+        })
+        val ref = reference()
+        val cold = source.readRevision(ref)
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            block = true
+            val reader = pool.submit<String> { assertFailsWith<WebAccessDenied> { source.readRevision(ref) }.code }
+            assertTrue(verifying.await(10, TimeUnit.SECONDS))
+            assertEquals("SOURCE_CATALOG_BUSY", assertFailsWith<WebAccessDenied> { source.readRevision(ref) }.code)
+            release.countDown()
+            assertEquals("SOURCE_REVISION_CHANGED", reader.get(10, TimeUnit.SECONDS))
+            block = false
+            assertSame(cold, source.readRevision(ref))
+        } finally {
+            release.countDown()
+            pool.shutdownNow()
+        }
+    }
+
+    @Test fun `LRU eviction respects count and retained byte bounds independently`() {
+        val snapshot = capture()
+        val ref = snapshot.reference
+        val key = WebRevisionSourceCache.Key(ref, input.sourceBinding(), manifest().sourceBinding(),
+            captured(descriptor().toString().toByteArray(), 3).sourceBinding())
+        val weight = WebRevisionSourceCache.retainedBytes(snapshot)
+        for (cache in listOf(WebRevisionSourceCache(2, 3 * weight), WebRevisionSourceCache(3, 2 * weight))) {
+            fun entry(version: String): Pair<WebRevisionSourceCache.Key, WebRevisionSourceSnapshot> {
+                val reference = ref.copy(attemptVersion = version)
+                return key.copy(reference = reference) to WebRevisionSourceSnapshot(reference, snapshot.manifestSha256,
+                    snapshot.descriptorSha256, snapshot.files)
+            }
+            val (second, secondSnapshot) = entry("version_2")
+            val (third, thirdSnapshot) = entry("version_3")
+            cache.retain(key, snapshot)
+            cache.retain(second, secondSnapshot)
+            assertSame(snapshot, cache[key])
+            cache.retain(third, thirdSnapshot)
+            assertNull(cache[second])
+            assertSame(snapshot, cache[key])
+            assertSame(thirdSnapshot, cache[third])
+        }
+        val tooSmall = WebRevisionSourceCache(2, weight - 1)
+        tooSmall.retain(key, snapshot)
+        assertNull(tooSmall[key])
+    }
+
     @Test fun `descriptor inventory size digest schema and number representation cannot override a registered source`() {
         val original = descriptor()
         val rows = original.getValue("sourceInputs").jsonArray
@@ -121,6 +222,64 @@ class WebRevisionSourcesTest {
             JsonObject(original + ("sourceInputs" to changedRow("path", JsonPrimitive("../input.elf")))),
         )
         for (document in invalid) assertFails { capture(document = document) }
+    }
+
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    @Test fun `source input size and key refusals retain exact errors and validation order`() {
+        val original = descriptor()
+        val rows = original.getValue("sourceInputs").jsonArray
+        val row = rows[0].jsonObject
+        val manifest = SourceTreeManifest(profileId = profile.id, profileSha256 = profile.sha256,
+            inputSha256 = input.sha256, files = small.map { evidence(it) }, unresolvedEntityIds = emptyList())
+        fun parse(item: JsonObject) = parseWebRevisionSourceInputs(reference(), manifest, "a".repeat(64),
+            JsonObject(original + ("sourceInputs" to JsonArray(listOf(item, rows[1])))), "b".repeat(64))
+        val invalidSizes = listOf("01", "-1", "10000000000000000000", "1.0").map { JsonUnquotedLiteral(it) } + JsonPrimitive("0")
+        for (size in invalidSizes) {
+            val failure = assertFailsWith<IllegalArgumentException> { parse(JsonObject(row + ("bytes" to size))) }
+            assertEquals(IllegalArgumentException::class, failure::class)
+            assertEquals("Failed requirement.", failure.message)
+        }
+        val wrongKeys = row.keys.map { JsonObject(row - it) } + listOf(
+            JsonObject(row + ("extra" to JsonPrimitive(0))),
+            JsonObject((row - "bytes") + ("size" to JsonPrimitive(0))),
+            JsonObject(emptyMap()),
+        )
+        for (item in wrongKeys) {
+            val failure = assertFailsWith<IllegalArgumentException> { parse(item) }
+            assertEquals(IllegalArgumentException::class, failure::class)
+            assertEquals("Failed requirement.", failure.message)
+        }
+        // Key validation precedes field reads, while path and hash identity precede size validation.
+        assertEquals("Failed requirement.", assertFailsWith<IllegalArgumentException> {
+            parse(JsonObject(row + ("path" to JsonNull) + ("extra" to JsonNull)))
+        }.message)
+        assertEquals("Source input descriptor is invalid.", assertFailsWith<IllegalStateException> {
+            parse(JsonObject(row + ("path" to JsonNull)))
+        }.message)
+        for (change in listOf("path" to JsonPrimitive("unknown"), "sha256" to JsonPrimitive("f".repeat(64)))) {
+            val failure = assertFailsWith<WebAccessDenied> {
+                parse(JsonObject(row + change + ("bytes" to JsonPrimitive("0"))))
+            }
+            assertEquals(409, failure.status)
+            assertEquals("SOURCE_REVISION_CHANGED", failure.code)
+            assertEquals("The selected revision could not be captured consistently. Refresh its source listing.", failure.message)
+        }
+    }
+
+    @Test fun `batch source file identities preserve single ids encoding order and duplicate replacement`() {
+        val paths = listOf("", "src/é.c", "src/한글.c", "src/\uD83D\uDE80.c", "src/e\u0301.c",
+            "src/\uD800.c", "src/\uDC00.c", "with\u0000separator", "src/é.c", "", "last")
+        val ref = reference()
+        for (selected in listOf(ref, ref.copy(jobId = "job-é", runId = "run-\uD83D\uDE80", revisionId = "rev-\uD800"),
+            ref.copy(sourceSha256 = "b".repeat(64)), ref.copy(attemptVersion = "new-version"))) {
+            val expected = paths.withIndex().associate { (index, path) -> path to revisionSourceFileId(selected, index, path) }
+            val actual = revisionSourceFileIds(selected, paths)
+            assertEquals(expected.entries.toList(), actual.entries.toList())
+            assertEquals(emptyMap(), revisionSourceFileIds(selected, emptyList()))
+            assertEquals(mapOf("" to revisionSourceFileId(selected, 0, "")), revisionSourceFileIds(selected, listOf("")))
+        }
+        assertEquals(revisionSourceFileIds(ref, paths), revisionSourceFileIds(ref.copy(attemptVersion = "new-version"), paths))
+        assertNotEquals(revisionSourceFileId(ref, 0, ""), revisionSourceFileId(ref, 1, ""))
     }
 
     @Test fun `changed descriptor identity or uploaded input never publishes a partial source listing`() {

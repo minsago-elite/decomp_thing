@@ -83,3 +83,29 @@ export function strictUtf8(bytes: Uint8Array): string {
   parts.push(String.fromCodePoint(...points));
   return parts.join('');
 }
+
+/**
+ * Whole read of a successful JSON body on the production transport only, where HTTP framing is fixed:
+ * an admitted Content-Length, no content coding and no transfer coding, so the browser delivers exactly
+ * the declared bytes. The caller's fetch must use [signal]. Chromium 149 can report a complete no-store
+ * response as ERR_ABORTED after a page stream reader drained it (#536, #1055); a whole read hands the
+ * body to the browser's own loader instead. Returns null when framing is not established, so the caller
+ * keeps the bounded stream reader.
+ */
+export async function framedJsonBody(response: Response, maxBytes: number, signal: AbortSignal): Promise<string | null> {
+  if (response.body === null) return '';
+  if (response.body === undefined || !response.ok) return null;
+  const declared = response.headers.get('Content-Length');
+  if (declared === null || !/^(0|[1-9][0-9]*)$/.test(declared) || BigInt(declared) > BigInt(maxBytes)) return null;
+  const coding = response.headers.get('Content-Encoding');
+  if (coding !== null && coding.trim().toLowerCase() !== 'identity') return null;
+  if (response.headers.get('Transfer-Encoding') !== null) return null;
+  if (signal.aborted) throw new ApiClientError('aborted');
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  if (signal.aborted) throw new ApiClientError('aborted');
+  if (bytes.byteLength !== Number(declared)) throw new ApiClientError('invalid_response');
+  if (typeof TextDecoder === 'function') {
+    try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { throw new ApiClientError('invalid_json'); }
+  }
+  return strictUtf8(bytes);
+}

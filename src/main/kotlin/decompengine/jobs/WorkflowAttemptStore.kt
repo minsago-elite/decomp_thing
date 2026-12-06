@@ -78,6 +78,15 @@ data class WorkflowCandidate(val revisionId: String, val sourceSha256: String) {
     init { requireId(revisionId); requireSha(sourceSha256) }
 }
 
+/**
+ * Commitment to a published structure projection sidecar of an attempt's candidate: its format version and
+ * the SHA-256 of its exact bytes. The sidecar is only an accelerator; a reader verifies it against this
+ * commitment and the current candidate evidence, and an attempt without one uses the canonical records.
+ */
+data class WorkflowStructureProjection(val formatVersion: Int, val sha256: String) {
+    init { require(formatVersion in 1..65535) { "invalid structure projection format" }; requireSha(sha256) }
+}
+
 /** A reference attested by a trusted publication adapter; this store does not validate source or infer acceptance. */
 data class WorkflowAcceptanceReference(
     val jobId: String, val runId: String, val revisionId: String, val sourceSha256: String,
@@ -166,6 +175,7 @@ data class WorkflowAttempt(
     internal val repairPublicationNonce: String? = null,
     internal val repairBinding: WorkflowRepairBinding? = null,
     val launchSelection: WorkflowLaunchSelection? = null,
+    val structureProjection: WorkflowStructureProjection? = null,
 ) {
     val publicationPending: Boolean get() = state == WorkflowRunState.COMPLETED && candidate != null && acceptedRevision == null
 }
@@ -510,6 +520,27 @@ class WorkflowAttemptStore private constructor(
             startup.retain(replacement.size.toLong())
             persistPrepared(directory, replacement, startup::checkpoint)
         }
+        WorkflowMutation(updated, attempt)
+    }
+
+    /**
+     * Commits a structure projection sidecar that a trusted publisher has already staged and atomically
+     * published for this ended attempt's candidate. The attempt must still be the same version, so a
+     * commitment cannot attach to a different or later candidate. An existing commitment is never replaced.
+     */
+    fun recordStructureProjection(jobId: String, runId: String, expectedJobVersion: String, expectedRunVersion: String,
+        projection: WorkflowStructureProjection): WorkflowMutation = withJob(jobId) { directory ->
+        val current = available(jobId, directory).snapshot
+        checkVersion(current.version, expectedJobVersion)
+        requireRecovered(current, directory)
+        val old = current.attempts.singleOrNull { it.runId == runId } ?: fail("RUN_NOT_FOUND", "The requested workflow attempt does not belong to this job.")
+        checkVersion(old.version, expectedRunVersion)
+        if (!old.state.terminal || old.candidate == null || old.structureProjection != null) {
+            fail("PROJECTION_BINDING_CONFLICT", "A structure projection binds one ended attempt's candidate once.")
+        }
+        val attempt = old.copy(version = newId("version"), structureProjection = projection)
+        val updated = replace(current, attempt)
+        persist(directory, updated)
         WorkflowMutation(updated, attempt)
     }
 
@@ -895,6 +926,7 @@ class WorkflowAttemptStore private constructor(
                 require(attempt.state != WorkflowRunState.RUNNING || attempt.startedAt != null)
                 require(attempt.state != WorkflowRunState.COMPLETED || attempt.startedAt != null)
                 require(attempt.candidate == null || attempt.startedAt != null)
+                require(attempt.structureProjection == null || (attempt.state.terminal && attempt.candidate != null))
                 attempt.acceptedRevision?.let { reference ->
                     require(attempt.state == WorkflowRunState.COMPLETED && reference.jobId == snapshot.jobId && reference.runId == attempt.runId)
                     require(attempt.candidate == WorkflowCandidate(reference.revisionId, reference.sourceSha256))
@@ -927,13 +959,14 @@ class WorkflowAttemptStore private constructor(
             a.repairPublicationNonce?.let { put("repairPublicationNonce", it) }
             a.repairBinding?.let { put("repairBinding", it.encode()) }
             a.launchSelection?.let { put("launchSelection", it.encode()) }
+            a.structureProjection?.let { p -> put("structureProjection", buildJsonObject { put("formatVersion", p.formatVersion); put("sha256", p.sha256) }) }
         }
         private fun encodeAcceptance(a: WorkflowAcceptanceReference): JsonObject = buildJsonObject {
             put("jobId", a.jobId); put("runId", a.runId); put("revisionId", a.revisionId); put("sourceSha256", a.sourceSha256)
             put("graphNodeId", a.graphNodeId); put("artifactId", a.artifactId); put("artifactSha256", a.artifactSha256)
         }
         private fun parseAttempt(value: JsonElement): WorkflowAttempt {
-            val a = value.asObject().also { JsonObject(it - "progressRetentionPinned" - "startReceipt" - "recovery" - "repairPublicationNonce" - "repairBinding" - "launchSelection").keysExactly("runId", "jobId", "workflow", "state", "version", "createdAt", "startedAt", "endedAt", "previousRunId", "inputRevisionId", "harnessCapabilityId", "limits", "terminalReason", "usage", "candidate", "acceptedRevision") }
+            val a = value.asObject().also { JsonObject(it - "progressRetentionPinned" - "startReceipt" - "recovery" - "repairPublicationNonce" - "repairBinding" - "launchSelection" - "structureProjection").keysExactly("runId", "jobId", "workflow", "state", "version", "createdAt", "startedAt", "endedAt", "previousRunId", "inputRevisionId", "harnessCapabilityId", "limits", "terminalReason", "usage", "candidate", "acceptedRevision") }
             val limits = a.getValue("limits").asObject().also { it.keysExactly("wallClockMs", "idleMs", "maxOutputBytes", "maxToolCalls") }
             val usage = a.optional("usage")?.asObject()?.also { it.keysExactly("inputTokens", "outputTokens", "cachedInputTokens", "toolCalls", "wallClockMs") }
             val candidate = a.optional("candidate")?.asObject()?.also { it.keysExactly("revisionId", "sourceSha256") }
@@ -947,7 +980,13 @@ class WorkflowAttemptStore private constructor(
                 if ("recovery" in a) WorkflowAttemptRecovery.decode(a.getValue("recovery").asObject()) else null,
                 if ("repairPublicationNonce" in a) a.string("repairPublicationNonce") else null,
                 if ("repairBinding" in a) WorkflowRepairBinding.decode(a.getValue("repairBinding").asObject()) else null,
-                if ("launchSelection" in a) WorkflowLaunchSelection.decode(a.getValue("launchSelection").asObject()) else null)
+                if ("launchSelection" in a) WorkflowLaunchSelection.decode(a.getValue("launchSelection").asObject()) else null,
+                if ("structureProjection" in a) a.getValue("structureProjection").asObject().let { p ->
+                    p.keysExactly("formatVersion", "sha256")
+                    val format = (p.getValue("formatVersion") as? JsonPrimitive)?.takeIf { !it.isString }?.content?.toIntOrNull()
+                        ?: throw IllegalArgumentException("invalid structure projection format")
+                    WorkflowStructureProjection(format, p.string("sha256"))
+                } else null)
         }
         private fun parseAcceptance(value: JsonElement): WorkflowAcceptanceReference {
             val a = value.asObject().also { it.keysExactly("jobId", "runId", "revisionId", "sourceSha256", "graphNodeId", "artifactId", "artifactSha256") }

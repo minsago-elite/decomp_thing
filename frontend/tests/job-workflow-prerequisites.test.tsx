@@ -6,6 +6,7 @@ import type * as ClientModule from '../src/api/client';
 import type { Bootstrap, Capability, Job, RevisionDirectory, Run, Runs } from '../src/api/generated';
 import { ApiClientError } from '../src/api/errors';
 import { App } from '../src/app/App';
+import { sourceCopy } from '../src/copy/sources';
 import { createBrowserSession } from '../src/session/session';
 
 const transport = vi.hoisted(() => ({ get: vi.fn<(kind: string, path: string, settings: { signal: AbortSignal }) => Promise<unknown>>() }));
@@ -141,7 +142,7 @@ it.each(['metadata', 'missing-metadata'])('leads from the required-input guidanc
     // Both source outcomes must come from the directory bound to the result revision.
     fireEvent.click(screen.getByRole('link', { name: 'Browse recorded source inputs' }));
     if (mode === 'missing-metadata') {
-      expect((await screen.findByRole('alert')).textContent).toContain('The recorded inputs could not be read.');
+      expect((await screen.findByRole('alert')).textContent).toContain(sourceCopy.snapshotUnavailable);
     } else {
       expect(await screen.findByRole('link', { name: 'Makefile' })).toBeTruthy();
     }

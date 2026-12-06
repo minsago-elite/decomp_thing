@@ -170,12 +170,25 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
   await cdp.call('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, tab.sessionId);
   const job = `/nested/jobs/${fixture.jobId}`;
   const head = `${job}/runs/run_source_b/revisions/revision_source_b`;
-  const listing = `[...document.querySelectorAll('ul[aria-label="Recorded source inputs"] > li > a')].map(link => link.textContent)`;
+  // Each tree row holds its disclosure toggle (directories) or spacer (files) beside the entry link.
+  const listing = `[...document.querySelectorAll('ul[aria-label="Recorded source inputs"] > li > .source-tree-row > a')].map(link => link.textContent)`;
   await cdp.call('Page.navigate', { url: `${browserOrigin}${head}/sources/root` }, tab.sessionId);
   await ready(tab, `(${listing}).length === 5`, 'packaged source root directory');
   assert.deepEqual(await evaluate(tab, listing), ['include', 'reports', 'src', 'Makefile', 'UNRESOLVED.md']);
   assert.ok(await evaluate(tab, `document.body.innerText.includes('Empty physical directories are not recorded in this input inventory.')`));
   assert.ok(await evaluate(tab, `document.body.innerText.includes('Manifest entry, size not recorded')`));
+  // #188: the disclosure toggle expands one directory in place by keyboard, reading only that directory's first page.
+  const directoryReads = () => tab.requests.filter((request) => /\/source-directories\/[^/?]+/.test(new URL(request.url).pathname)).length;
+  const readsBefore = directoryReads();
+  await activate(cdp, ready, tab, 'button.source-tree-toggle', 'Contents of src');
+  await ready(tab, `document.querySelector('button.source-tree-toggle[aria-label="Contents of src"]')?.getAttribute('aria-expanded') === 'true'
+    && [...document.querySelectorAll('ul[aria-label="Contents of src"] > li > .source-tree-row > a')].map(a => a.textContent).join() === 'modules'
+    && document.activeElement?.getAttribute('aria-label') === 'Contents of src'
+    && document.querySelector('[data-source-tree-status]')?.textContent === 'Loaded the only entry of src.'`, 'keyboard expansion of src');
+  assert.equal(directoryReads() - readsBefore, 1, 'Expanding one directory must read exactly its first page');
+  await activate(cdp, ready, tab, 'button.source-tree-toggle', 'Contents of src');
+  await ready(tab, `document.querySelector('button.source-tree-toggle[aria-label="Contents of src"]')?.getAttribute('aria-expanded') === 'false'
+    && !document.querySelector('ul[aria-label="Contents of src"]')`, 'keyboard collapse of src');
   // Real keyboard navigation through opaque directory links; focus lands on the new directory heading.
   await activate(cdp, ready, tab, 'ul[aria-label="Recorded source inputs"] a', 'src');
   // The shell moves focus to the page heading after route changes, so keyboard users start at the new directory.
@@ -304,7 +317,7 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
   assert.deepEqual(mutations.map((request) => [request.method, new URL(request.url).pathname]),
     [['POST', `/nested/api/v1/jobs/${fixture.jobId}/runs/run_source_b/revisions/revision_source_b/archive-verifications`]]);
   assert.deepEqual(tab.exceptions, []);
-  return { directoryKeyboardNavigation: true, opaqueLinks: true, manifestOnlyEntries: ['reports/confidence.json', 'UNRESOLVED.md'],
+  return { directoryKeyboardNavigation: true, keyboardTreeExpansion: { expandedReads: 1, collapsed: true }, opaqueLinks: true, manifestOnlyEntries: ['reports/confidence.json', 'UNRESOLVED.md'],
     emptyDirectoriesExplained: true, markupInert: true, lineLinkReload: true, hexFallback: 'invalid-utf8',
     workerAsset: workerAsset.path, workerExitedAfterAnswer: true, workerTerminatedOnLeave: true,
     diff: { statuses: 5, parentSuggested: true, patchHttpAttachment: true, patchDownload: true, nativePatchDownload: patchDownload, keyboardPatchDownload, narrowViewport: 320, historicalBase: true },

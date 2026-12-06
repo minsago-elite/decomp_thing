@@ -278,6 +278,55 @@ describe('bounded v1 fetch client', () => {
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(body.locked).toBe(false);
   });
+  it('reads a framed JSON body whole only on the production transport (#536)', async () => {
+    const framed = () => {
+      const value = response('session');
+      return new Response(value.body, { headers: { 'Content-Type': 'application/json; charset=utf-8',
+        'X-Request-ID': 'request_example_1', 'Content-Length': String(new TextEncoder().encode(fixture('session')).byteLength) } });
+    };
+    const production = framed();
+    const whole = vi.spyOn(production, 'arrayBuffer');
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(production));
+    try {
+      await expect(createApiClient({ basePath: '/' }).get('session', '/session')).resolves.toEqual(JSON.parse(fixture('session')));
+      expect(whole).toHaveBeenCalledOnce();
+      expect((vi.mocked(globalThis.fetch).mock.calls[0]?.[1] as RequestInit).signal).toBeInstanceOf(AbortSignal);
+      // Transfer or content coding leaves the declared length unproven: the bounded reader runs.
+      for (const extra of [{ 'Transfer-Encoding': 'chunked' }, { 'Content-Encoding': 'gzip' }]) {
+        const source = framed();
+        const coded = new Response(source.body, { headers: { ...Object.fromEntries(source.headers), ...extra } });
+        const codedWhole = vi.spyOn(coded, 'arrayBuffer');
+        vi.mocked(globalThis.fetch).mockResolvedValueOnce(coded);
+        await expect(createApiClient({ basePath: '/' }).get('session', '/session')).resolves.toEqual(JSON.parse(fixture('session')));
+        expect(codedWhole).not.toHaveBeenCalled();
+      }
+      const short = new Response(fixture('session'), { headers: { 'Content-Type': 'application/json',
+        'X-Request-ID': 'request_example_1', 'Content-Length': '100000' } });
+      vi.mocked(globalThis.fetch).mockResolvedValueOnce(short);
+      await expect(createApiClient({ basePath: '/' }).get('session', '/session')).rejects.toMatchObject({ code: 'invalid_response' });
+    } finally { vi.unstubAllGlobals(); }
+    // An injected transport always keeps the bounded stream reader.
+    const injected = framed();
+    const injectedWhole = vi.spyOn(injected, 'arrayBuffer');
+    await expect(createApiClient({ basePath: '/', fetch: vi.fn<typeof fetch>().mockResolvedValue(injected) }).get('session', '/session'))
+      .resolves.toEqual(JSON.parse(fixture('session')));
+    expect(injectedWhole).not.toHaveBeenCalled();
+  });
+  it('times out a framed in-flight body from a transport that ignores the fetch signal and cancels its reader', async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(new Uint8Array([0x7b])); }, cancel });
+    const value = new Response(body, { headers: { 'Content-Type': 'application/json', 'X-Request-ID': 'valid_id', 'Content-Length': '2' } });
+    const whole = vi.spyOn(value, 'arrayBuffer');
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(value); // Ignores init.signal entirely.
+    const pending = createApiClient({ basePath: '/', timeoutMs: 20, fetch: fetcher }).get('session', '/session');
+    const assertion = expect(pending).rejects.toMatchObject({ code: 'timeout', requestId: 'valid_id' });
+    await vi.advanceTimersByTimeAsync(20);
+    await assertion;
+    expect(whole).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(body.locked).toBe(false);
+  });
   it('aborts obsolete navigation without a workflow cancellation request', async () => {
     const controller = new AbortController();
     const fetcher = vi.fn<typeof fetch>().mockImplementation(() => new Promise(() => undefined));

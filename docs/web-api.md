@@ -1521,6 +1521,14 @@ most 200 rows and retain the separate 1,000,000-byte item ceiling. Signed contin
 bind the session, job, run, revision, page size and captured metadata version. A changed
 version expires the cursor explicitly. No page cache or source body is retained.
 
+Revision listings and directory reads share a cache of parsed metadata projections.
+The service retains at most two entries with a combined 64 MiB retention budget.
+It serves oversized projections uncached and evicts the least recently used entry
+when either limit is exceeded. A hit requires the same revision reference (including
+attempt version) and matching identity, size and SHA-256 for the uploaded input,
+manifest and build contract. Hits still verify all three current captures before
+returning the projection.
+
 `revisionSources` has non-null job/run/revision bindings and
 `authority: "source-input-commitments"`. `sourceSha256` is the persisted canonical
 commitment; `metadataVersion` identifies the observed manifest/descriptor pair.
@@ -1588,6 +1596,35 @@ inconsistent ancestry, counts, duplicate identities, ordering and continuation b
 Pure captured-DTO controls cover 25,000 wide directories, deep Unicode/space paths,
 stable IDs and cursor isolation. These controls do not qualify physical source reads,
 HTTP/browser navigation, empty directory support, timing, memory or the full D0 workload.
+
+The SPA renders each directory page as a disclosure list (#188). A directory's toggle
+reads only that directory's first page; each further page is one explicit request
+with its continuation. Nothing below an expanded directory is read until it is
+expanded too, and collapsing discards its loaded entries. Every expansion page must
+match the snapshot pin and the expanded row's parent, label and file count, and must
+continue the server's order. A page advertises a continuation exactly while entries
+remain, and a continuation adds at least one entry. Otherwise the branch shows a fixed
+refusal. A retry of a failed first or later page is offered only while that read still fits
+the row budget; otherwise the directory's own page is linked. One view mounts at
+most 500 rows, the D0 DOM/list budget. An expansion or page that could exceed it reads
+nothing and links to that directory's own page instead. Collapsing a directory also
+drops every over-limit mark inside it. All branch transitions update one immutable tree
+state synchronously, so a read that settles before the next render is never overwritten.
+One persistent polite status region reports each read's start and its complete or
+partial outcome, and an expansion refused by the row limit. Collapsing a pending
+branch clears its loading message. Indentation stops after six levels; deeper branches
+state their level from the revision root and end with a faint closing rule.
+Expanded state is not part of the URL, but every link names the exact job/run/revision,
+an opaque ID and the pin. File rows state why they cannot be previewed: not declared
+viewable, or over the 8 MiB reader limit. A runtime without previews is stated once.
+A directory selector from another revision (`SOURCE_DIRECTORY_NOT_FOUND`), inline or as
+the page, recovers through the unpinned revision root and a comparison. An unregistered
+revision (`REVISION_NOT_FOUND`) and an unavailable snapshot
+(`503 SOURCE_REVISION_UNAVAILABLE`) each have fixed copy.
+Vitest route controls (`frontend/tests/source-tree.test.tsx`) run a contract-decoded
+24,623-file synthetic tree and count requests and bytes per expansion. The packaged
+`--mode source-tree` browser check measures the same tree shape against the real JVM;
+[delivery](web-delivery.md) describes its budgets and evidence.
 
 ### Bounded canonical input source reads
 
