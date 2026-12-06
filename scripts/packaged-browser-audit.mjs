@@ -1849,6 +1849,18 @@ export function assertAudit(audit, manifest, responses, origin, budgets = {}, {
           failures.push(`${entry.page} (${entry.scheme}): expected ${region.focusable ? 1 : 0} ${direction} Tab stops for ${target}, found ${count}`);
       }
     }
+    if (entry.page === 'structure entity detail') {
+      // The bound fixture's owning-module link precedes the text previews, and the first
+      // source-occurrence link follows them. The overflowing preview must be between these
+      // unique controls, not merely present somewhere in each directional focus walk.
+      const forward = ['a "core"', 'pre "Recorded decompiler output"', 'a "src/modules/core.c"'];
+      for (const direction of ['forward', 'backward']) {
+        const expectedOrder = direction === 'forward' ? forward : [...forward].reverse();
+        const actualOrder = entry.stops.filter(stop => stop.direction === direction && forward.includes(stop.target)).map(stop => stop.target);
+        if (!same(actualOrder, expectedOrder))
+          failures.push(`${entry.page} (${entry.scheme}): expected ${direction} Tab order ${JSON.stringify(expectedOrder)}, found ${JSON.stringify(actualOrder)}`);
+      }
+    }
     for (const stop of entry.stops) {
       if (!stop.focusVisible || stop.outlineStyle === 'none' || stop.outlineWidth < 2 || stop.contrast === null || stop.contrast < 3 || !stop.inViewport || !stop.unobscured)
         failures.push(`${entry.page} (${entry.scheme}): focus ${JSON.stringify(stop)}`);

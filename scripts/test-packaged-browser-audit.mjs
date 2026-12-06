@@ -151,9 +151,13 @@ function clean(captures = cleanCaptures) {
     contrast: matrix.filter(entry => ['desktop 1440x900', 'reflow 320'].includes(entry.viewport)).map(identity => ({ ...identity,
       measured: 40, minimum: 4.8, failures: [], failureCount: 0, unsupported: [], tokens: Object.fromEntries(auditTokenKinds.map(kind => [kind, 1])) })),
     focus: fixtures.pages.flatMap(({ name: page }) => ['light', 'dark'].map(scheme => ({ page, scheme,
-      stops: [{ ...stop }, { ...stop, key: 2 }, { ...stop, key: 3 },
-        ...modeledStructureRegions(page).filter(region => region.focusable).flatMap(region =>
-          ['forward', 'backward'].map(direction => ({ ...stop, key: 4, direction, target: 'pre ' + JSON.stringify(region.name) }))) ] }))),
+      stops: page === 'structure entity detail'
+        ? ['forward', 'backward'].flatMap(direction => {
+          const ordered = ['a "core"', 'pre "Recorded decompiler output"', 'a "src/modules/core.c"']
+            .map((target, index) => ({ ...stop, key: index + 1, direction, target }));
+          return direction === 'forward' ? ordered : ordered.reverse();
+        })
+        : [{ ...stop }, { ...stop, key: 2 }, { ...stop, key: 3 }] }))),
     interactions,
     unmapped: [],
     fulfilled: [...filterRequests, ...opened.fulfilled],
@@ -1121,10 +1125,10 @@ function focusWalkModel({ prototypeFocusable = false, bodyFocusable = true } = {
   };
   add('a "Skip to content"');
   const heading = add('h1 "Structure entity"', -1);
-  add('a "Back to functions"');
+  add('a "core"');
   add('pre "Recorded prototype"', prototypeFocusable ? 0 : -1);
   add('pre "Recorded decompiler output"', bodyFocusable ? 0 : -1);
-  add('button "Download"');
+  add('a "src/modules/core.c"');
   const original = [...elements];
   return {
     async evaluate(expression) {
@@ -1164,9 +1168,9 @@ test('non-wrapping keyboard focus walk reaches the overflowing preview in both d
       } else {
         assert.deepEqual(failures, []);
         assert.deepEqual(stops.filter(entry => entry.direction === 'forward').map(entry => entry.target),
-          ['a "Back to functions"', 'pre "Recorded decompiler output"', 'button "Download"']);
+          ['a "core"', 'pre "Recorded decompiler output"', 'a "src/modules/core.c"']);
         assert.deepEqual(stops.filter(entry => entry.direction === 'backward').map(entry => entry.target),
-          ['button "Download"', 'pre "Recorded decompiler output"', 'a "Back to functions"', 'a "Skip to content"']);
+          ['a "src/modules/core.c"', 'pre "Recorded decompiler output"', 'a "core"', 'a "Skip to content"']);
       }
     }
   }
@@ -1520,6 +1524,26 @@ test('Structure evidence rejects extra fitting stops, missing overflowing stops 
     /expected 0 forward Tab stops for pre "Recorded prototype"/);
   assert.match(modify((_layout, focus) => { focus.stops = focus.stops.filter(entry => entry.direction !== 'backward'); }),
     /expected 1 backward Tab stops for pre "Recorded decompiler output"/);
+});
+
+test('Structure preview order rejects swapped stops with identical directional counts in both themes', () => {
+  const page = 'structure entity detail';
+  const preview = 'pre "Recorded decompiler output"';
+  for (const scheme of ['light', 'dark']) {
+    for (const direction of ['forward', 'backward']) {
+      for (const neighbor of ['a "core"', 'a "src/modules/core.c"']) {
+        const audit = clean();
+        const { stops } = audit.focus.find(record => record.page === page && record.scheme === scheme);
+        const left = stops.findIndex(entry => entry.direction === direction && entry.target === preview);
+        const right = stops.findIndex(entry => entry.direction === direction && entry.target === neighbor);
+        assert.ok(left >= 0 && right >= 0);
+        [stops[left], stops[right]] = [stops[right], stops[left]];
+        const failures = verdict(audit);
+        assert.equal(failures.length, 1, JSON.stringify(failures));
+        assert.ok(failures[0].includes(`${page} (${scheme}): expected ${direction} Tab order`), failures[0]);
+      }
+    }
+  }
 });
 
 test('Git refresh cannot substitute for binary metadata readiness on job detail', async () => {
