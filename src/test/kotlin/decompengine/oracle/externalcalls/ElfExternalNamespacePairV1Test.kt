@@ -2,12 +2,14 @@ package decompengine.oracle.externalcalls
 
 import decompengine.oracle.core.OracleArtifacts
 import decompengine.oracle.core.OracleJson
+import decompengine.oracle.core.StrictJsonException
 import decompengine.oracle.fulltree.FullTreeControlException
 import decompengine.oracle.fulltree.StableControlFile
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
@@ -60,6 +62,45 @@ class ElfExternalNamespacePairV1Test {
                 pair.requireCurrent()
             }
         }
+
+    @Test
+    fun `checked in GCC driver manifest is canonical and accepts its exact pinned digest`() {
+        val root = Path.of("oracle/gcc/16.2.0").toAbsolutePath()
+        val manifest = root.resolve("oracle-manifest.json")
+        val rich = root.resolve("artifacts/gcc-driver.full")
+        val stripped = root.resolve("artifacts/gcc-driver.stripped")
+        // The checked-in artifact-structure-contract.json pins this original release encoding.
+        val pinnedSha = "c9e21c5a6422c65572ee4c4de5578107b82ae92b6730536c4fc76490fe2ecad9"
+        val bytes = Files.readAllBytes(manifest)
+        assertEquals(pinnedSha, OracleArtifacts.sha256(bytes))
+        val document = OracleJson.parseCanonical(bytes)
+        assertContentEquals(bytes, OracleJson.canonicalBytes(document))
+        val alternateBytes = (document.toString() + "\n").toByteArray(Charsets.UTF_8)
+        val alternateSha = OracleArtifacts.sha256(alternateBytes)
+        assertNotEquals(pinnedSha, alternateSha, "a compact serialization is not the pinned release encoding")
+        StableControlFile.open(manifest, Files.size(manifest), "checked-in driver manifest").use { m ->
+            StableControlFile.open(rich, Files.size(rich), "checked-in rich driver").use { r ->
+                StableControlFile.open(stripped, Files.size(stripped), "checked-in stripped driver").use { s ->
+                    val pair = ElfExternalNamespacePairV1.prove(m, pinnedSha, r, s)
+                    assertEquals(JsonPrimitive(pinnedSha), pair.receipt["manifestSha256"])
+                    pair.requireCurrent()
+                    val failure = assertFailsWith<IllegalArgumentException> {
+                        ElfExternalNamespacePairV1.prove(m, alternateSha, r, s)
+                    }
+                    assertEquals("external namespace manifest identity differs", failure.message)
+                    withDynamicFixture { temp ->
+                        val alternate = Files.write(temp.resolve("compact-manifest.json"), alternateBytes)
+                        StableControlFile.open(alternate, Files.size(alternate), "alternate driver manifest").use { a ->
+                            val encodingFailure = assertFailsWith<StrictJsonException> {
+                                ElfExternalNamespacePairV1.prove(a, alternateSha, r, s)
+                            }
+                            assertEquals("JSON artifact is not in canonical byte form", encodingFailure.message)
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     @Test
     fun `section renumbering and relocated file storage preserve runtime table identities and distinct locators`(): Unit =

@@ -136,6 +136,8 @@ internal class ElfExternalNamespacePairV1 private constructor(
                 "external namespace manifest identity differs"
             }
             require(manifest.size in 1..limits.maximumManifestBytes.toLong()) { "external namespace manifest exceeds byte bound" }
+            // The release manifest uses OracleJson's sorted, two-space-indented canonical UTF-8 JSON.
+            // Authenticate its original bytes; no normalization or alternate encoding is accepted.
             val document = OracleJson.parseCanonical(budget.read(manifest, 0, manifest.size.toInt(), "external namespace manifest"),
                 pairJsonLimits(limits.maximumManifestBytes), budget::step) as? JsonObject ?: error("manifest is not an object")
             budget.step("manifest schema validation"); OracleSchemas.validate("oracle-manifest", document); budget.step("manifest schema validated")
