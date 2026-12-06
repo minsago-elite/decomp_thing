@@ -430,9 +430,9 @@ export const moduleProgressCopy = {
   unresolvedTruncated: { one: 'Only the first unresolved module is listed.', other: 'Only the first {shown} unresolved modules are listed.' },
   recoveryTitle: 'Retained plan and recovery',
   recoveryUnavailable: {
-    ATTEMPT_ACTIVE: 'The attempt is still active; its plan is not yet retained for recovery.',
+    ATTEMPT_ACTIVE: 'The attempt is still active. Current options are compared with it only after it ends.',
     ATTEMPT_COMPLETED: 'The attempt completed, so there is nothing to resume. Start a new attempt for different settings.',
-    CONFIGURATION_NOT_RECORDED: 'This attempt predates recorded configurations, so whether its plan could be reused cannot be determined.',
+    CONFIGURATION_NOT_RECORDED: 'This attempt predates recorded configurations, so current options cannot be compared with it.',
     PLAN_NOT_RECORDED: 'No readable module plan is recorded for this attempt; a new attempt plans from the beginning.',
   },
   retained: { one: '{modules} module finished generating before the attempt ended.', other: '{modules} modules finished generating before the attempt ended.' },
