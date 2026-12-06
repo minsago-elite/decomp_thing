@@ -172,13 +172,22 @@ class RepairFailureOwnership(
     moduleIds: List<String> = emptyList(),
     val includesSharedContext: Boolean = false,
     val evidenceOrigin: RepairEvidenceOrigin? = null,
+    /** The exact source revision named by the observed ownership document, if any. */
+    val evidenceSourceRevisionSha256: String? = null,
 ) {
     val moduleIds: List<String> = immutableList(moduleIds)
 
     init {
         require(this.moduleIds == this.moduleIds.distinct().sorted())
         this.moduleIds.forEach(::requireValidProfileModuleId)
+        require(evidenceSourceRevisionSha256 == null || evidenceSourceRevisionSha256.matches(Regex("[0-9a-f]{64}")))
     }
+
+    override fun equals(other: Any?): Boolean = other is RepairFailureOwnership &&
+        moduleIds == other.moduleIds && includesSharedContext == other.includesSharedContext &&
+        evidenceOrigin == other.evidenceOrigin && evidenceSourceRevisionSha256 == other.evidenceSourceRevisionSha256
+
+    override fun hashCode(): Int = listOf(moduleIds, includesSharedContext, evidenceOrigin, evidenceSourceRevisionSha256).hashCode()
 }
 
 /** Program-neutral ownership and dependency evidence for one repair module. */
@@ -586,6 +595,17 @@ interface RepairIndexProfile {
         budget: RepairResourceBudget,
     ): RepairFailureOwnership = RepairFailureOwnership()
 
+    /**
+     * Observe compile evidence against the working revision. A profile may also retain the
+     * older index-basis document for comparison, but its owners cannot authorize the working revision.
+     */
+    fun observeFailureOwnership(
+        projectRoot: Path,
+        workingRevisionSha256: String,
+        indexBasisSourceRevisionSha256: String,
+        budget: RepairResourceBudget,
+    ): RepairFailureOwnership = failureOwnership(projectRoot, workingRevisionSha256, budget)
+
     /** Optional compiler/tool-specific diagnostic filtering before symbol/path matching. */
     fun diagnosticEvidence(hint: String): String = hint
 }
@@ -804,7 +824,11 @@ internal class ModuleRepairIndex private constructor(
     val sourcePaths: List<String> get() = immutableList(sources.keys.sorted())
     val moduleIds: List<String> get() = immutableList(modules.keys.sorted())
 
-    fun select(failureKind: String, diagnosticHint: String? = null): RepairContextSelection {
+    fun select(
+        failureKind: String,
+        diagnosticHint: String? = null,
+        workingRevisionSha256: String = sourceRevisionSha256,
+    ): RepairContextSelection {
         require(failureKind in setOf("compile", "behavior")) { "unsupported repair failure kind: $failureKind" }
         val hint = diagnosticHint.orEmpty()
         if (hint.length > budget.maximumDiagnosticCharacters) {
@@ -820,7 +844,10 @@ internal class ModuleRepairIndex private constructor(
             )
         }
         val explicitlyMentionedPaths = mentionedPaths(indexedHint)
-        val boundOwnership = if (failureKind == "compile") boundFailureOwnership() else RepairFailureOwnership()
+        val observedOwnership = if (failureKind == "compile") boundFailureOwnership(workingRevisionSha256) else null
+        val boundOwnership = observedOwnership?.takeIf {
+            it.evidenceSourceRevisionSha256 == null || it.evidenceSourceRevisionSha256 == workingRevisionSha256
+        } ?: RepairFailureOwnership()
         val hasProfileBoundOwnership =
             boundOwnership.moduleIds.isNotEmpty() || boundOwnership.includesSharedContext
         val exactPathOwners = explicitlyMentionedPaths.mapNotNullTo(TreeSet(), ownerByPath::get)
@@ -919,13 +946,13 @@ internal class ModuleRepairIndex private constructor(
             deferredModules = deferred.distinct().sorted(),
             totalBytes = total,
             indexSha256 = indexSha256,
-            sourceRevisionSha256 = sourceRevisionSha256,
+            sourceRevisionSha256 = workingRevisionSha256,
             evidenceFacts = projectEvidenceFacts(seeds + retainedDependencyModules, deferred),
             diagnosticHintSha256 = diagnosticHintSha256,
             diagnosticEvidence = RepairDiagnosticEvidence(
                 hintSha256 = diagnosticHintSha256,
-                subjectSourceRevisionSha256 = sourceRevisionSha256,
-                ownershipEvidenceSourceRevisionSha256 = sourceRevisionSha256.takeIf {
+                subjectSourceRevisionSha256 = workingRevisionSha256,
+                ownershipEvidenceSourceRevisionSha256 = workingRevisionSha256.takeIf {
                     attributionBasis == RepairDiagnosticAttributionBasis.PROFILE_BOUND_MODULES
                 },
                 attributionBasis = attributionBasis,
@@ -933,6 +960,7 @@ internal class ModuleRepairIndex private constructor(
                 selectedModuleIds = seeds,
                 matchedSourcePaths = explicitlyMentionedPaths.filter { it in sources }.sorted(),
                 includesSharedContext = boundOwnership.includesSharedContext || sharedWritable.isNotEmpty(),
+                observedCompileOwnership = observedOwnership,
             ),
         ).deepFrozenCopy()
     }
@@ -986,7 +1014,8 @@ internal class ModuleRepairIndex private constructor(
         val projectedDeclarationIds = projectedDeclarations.asSequence().mapTo(hashSetOf()) { it.entityId }
         val uncertainty = buildList {
             addAll(evidenceFacts.uncertainties.filter {
-                it.subject in selectedModuleIds || it.subject in selectedEntityIds || it.category.startsWith("build-target")
+                it.subject in selectedModuleIds || it.subject in selectedEntityIds || it.category.startsWith("build-target") ||
+                    it.category == "semantic-index" || it.category == "ownership"
             })
             if (selectedModules.any { id -> "module:$id" !in projectedModuleFactIds }) {
                 selectedModules.filter { id -> "module:$id" !in projectedModuleFactIds }.forEach { id ->
@@ -1053,8 +1082,23 @@ internal class ModuleRepairIndex private constructor(
     }
 
     internal fun verifyFailureOwnership(evidence: RepairDiagnosticEvidence) {
-        if (evidence.attributionBasis != RepairDiagnosticAttributionBasis.PROFILE_BOUND_MODULES) return
-        val observed = boundFailureOwnership()
+        // Null means behavior selection; an empty observation means a compile selection with no owners.
+        val expected = evidence.observedCompileOwnership
+        if (expected == null) {
+            require(evidence.attributionBasis != RepairDiagnosticAttributionBasis.PROFILE_BOUND_MODULES)
+            return
+        }
+        val observed = boundFailureOwnership(evidence.subjectSourceRevisionSha256)
+        require(observed == expected) {
+            "repair compile diagnostic evidence changed after context selection"
+        }
+        val hasCurrentOwnership = (observed.evidenceSourceRevisionSha256 == null ||
+            observed.evidenceSourceRevisionSha256 == evidence.subjectSourceRevisionSha256) &&
+            (observed.moduleIds.isNotEmpty() || observed.includesSharedContext)
+        require(hasCurrentOwnership == (evidence.attributionBasis == RepairDiagnosticAttributionBasis.PROFILE_BOUND_MODULES)) {
+            "repair compile diagnostic attribution does not match current ownership"
+        }
+        if (!hasCurrentOwnership) return
         require(observed.moduleIds == evidence.selectedModuleIds &&
             observed.evidenceOrigin == evidence.ownershipEvidenceOrigin &&
             (observed.includesSharedContext || evidence.matchedSourcePaths.any { it in sharedInvalidationPaths }) ==
@@ -1179,8 +1223,12 @@ internal class ModuleRepairIndex private constructor(
         return owners.toList()
     }
 
-    private fun boundFailureOwnership(): RepairFailureOwnership {
-        val evidence = profile.failureOwnership(projectRoot, sourceRevisionSha256, budget)
+    private fun boundFailureOwnership(workingRevisionSha256: String): RepairFailureOwnership {
+        val evidence = profile.observeFailureOwnership(projectRoot, workingRevisionSha256, sourceRevisionSha256, budget)
+        require(evidence.evidenceSourceRevisionSha256 == null ||
+            evidence.evidenceSourceRevisionSha256 in setOf(workingRevisionSha256, sourceRevisionSha256)) {
+            "repair failure ownership references an unrelated source revision"
+        }
         if (evidence.moduleIds.size > budget.maximumContextModules) {
             throw RepairBudgetExceededException(
                 "repair failure ownership identifies ${evidence.moduleIds.size} modules; " +
@@ -1195,6 +1243,7 @@ internal class ModuleRepairIndex private constructor(
             moduleIds = evidence.moduleIds,
             includesSharedContext = evidence.includesSharedContext,
             evidenceOrigin = evidence.evidenceOrigin,
+            evidenceSourceRevisionSha256 = evidence.evidenceSourceRevisionSha256,
         )
     }
 
@@ -2812,19 +2861,17 @@ internal class ModuleRevisionGraph private constructor(
         require(index.sourceRevisionSha256 == observedRevision) {
             "reopen the revision graph before selecting context for a newly accepted head"
         }
-        val selected = index.select(failureKind, diagnosticHint)
+        val workingRevision = revisionSha256(sourcesAt(workingHeadId()).values)
+        val selected = index.select(failureKind, diagnosticHint, workingRevision)
         val boundSelection = if (state.provisionalHeadId == null) selected.deepFrozenCopy() else {
             val sources = sourcesAt(workingHeadId())
             val bytes = selected.readablePaths.fold(0L) { total, path -> Math.addExact(total, sources.getValue(path).bytes) }
             require(bytes <= state.budget.maximumContextBytes && bytes <= state.budget.maximumStagingBytes)
-            val workingRevision = revisionSha256(sources.values)
             selected.copy(
                 totalBytes = bytes,
                 sourceRevisionSha256 = workingRevision,
-                diagnosticEvidence = selected.diagnosticEvidence?.withSubjectSourceRevision(workingRevision),
             ).deepFrozenCopy()
         }
-        val workingRevision = revisionSha256(sourcesAt(workingHeadId()).values)
         val head = state.nodes.single { it.id == state.headId }
         val accepted = state.fullyAcceptedHeadId?.let { id -> state.nodes.single { it.id == id } }
         val uncertainties = contextEvidenceUncertainties(boundSelection, workingRevision)
@@ -2863,13 +2910,16 @@ internal class ModuleRevisionGraph private constructor(
             "repair dependency evidence changed after context selection"
         }
         index.verifyEvidenceUnchanged()
-        index.verifyFailureOwnership(requireNotNull(context.diagnosticEvidence))
         val evidence = requireNotNull(context.evidenceSnapshot) { "repair evidence snapshot is missing" }
         requireCurrentHead()
         val observedRevision = revisionSha256(sourcesAt(workingHeadId()).values)
         require(context.sourceRevisionSha256 == observedRevision) {
             "repair sources changed after context selection"
         }
+        require(context.diagnosticEvidence?.subjectSourceRevisionSha256 == observedRevision) {
+            "repair diagnostic subject revision changed after context selection"
+        }
+        index.verifyFailureOwnership(requireNotNull(context.diagnosticEvidence))
         val head = state.nodes.single { it.id == state.headId }
         val accepted = state.fullyAcceptedHeadId?.let { id -> state.nodes.single { it.id == id } }
         require(evidence.profileId == index.profileId && evidence.profileSha256 == index.profileSha256 &&
@@ -2882,7 +2932,7 @@ internal class ModuleRevisionGraph private constructor(
             evidence.diagnosticEvidence == context.diagnosticEvidence &&
             evidence.diagnosticEvidence.subjectSourceRevisionSha256 == observedRevision &&
             (evidence.diagnosticEvidence.ownershipEvidenceSourceRevisionSha256 == null ||
-                evidence.diagnosticEvidence.ownershipEvidenceSourceRevisionSha256 == index.sourceRevisionSha256) &&
+                evidence.diagnosticEvidence.ownershipEvidenceSourceRevisionSha256 == observedRevision) &&
             evidence.diagnosticEvidence.hintSha256 == context.diagnosticHintSha256 &&
             evidence.diagnosticEvidence.selectedModuleIds == context.seedModules &&
             evidence.diagnosticEvidence.matchedSourcePaths.all { it in index.sourcePaths } &&

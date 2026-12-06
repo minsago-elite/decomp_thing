@@ -170,6 +170,8 @@ class RepairDiagnosticEvidence(
     selectedModuleIds: List<String>,
     matchedSourcePaths: List<String>,
     val includesSharedContext: Boolean,
+    /** Null for behavior; even absence/empty owners is an observed compile result. */
+    val observedCompileOwnership: RepairFailureOwnership? = null,
 ) {
     val selectedModuleIds: List<String> = frozenEvidenceList(selectedModuleIds.sorted())
     val matchedSourcePaths: List<String> = frozenEvidenceList(matchedSourcePaths.sorted())
@@ -181,6 +183,8 @@ class RepairDiagnosticEvidence(
             ownershipEvidenceSourceRevisionSha256.matches(Regex("[0-9a-f]{64}")))
         require((attributionBasis == RepairDiagnosticAttributionBasis.PROFILE_BOUND_MODULES) ==
             (ownershipEvidenceSourceRevisionSha256 != null))
+        require(ownershipEvidenceSourceRevisionSha256 == null ||
+            ownershipEvidenceSourceRevisionSha256 == subjectSourceRevisionSha256)
         require(this.selectedModuleIds.none(String::isBlank) && this.selectedModuleIds.distinct().size == this.selectedModuleIds.size)
         require(this.matchedSourcePaths == this.matchedSourcePaths.distinct().sorted() &&
             this.matchedSourcePaths.all(::isPortableEvidencePath))
@@ -191,24 +195,14 @@ class RepairDiagnosticEvidence(
         ownershipEvidenceSourceRevisionSha256 == other.ownershipEvidenceSourceRevisionSha256 &&
         attributionBasis == other.attributionBasis && ownershipEvidenceOrigin == other.ownershipEvidenceOrigin &&
         selectedModuleIds == other.selectedModuleIds &&
-        matchedSourcePaths == other.matchedSourcePaths && includesSharedContext == other.includesSharedContext
+        matchedSourcePaths == other.matchedSourcePaths && includesSharedContext == other.includesSharedContext &&
+        observedCompileOwnership == other.observedCompileOwnership
 
     override fun hashCode(): Int = listOf(
         hintSha256, subjectSourceRevisionSha256, ownershipEvidenceSourceRevisionSha256, attributionBasis,
         ownershipEvidenceOrigin, selectedModuleIds,
-        matchedSourcePaths, includesSharedContext,
+        matchedSourcePaths, includesSharedContext, observedCompileOwnership,
     ).hashCode()
-
-    fun withSubjectSourceRevision(revisionSha256: String): RepairDiagnosticEvidence = RepairDiagnosticEvidence(
-        hintSha256 = hintSha256,
-        subjectSourceRevisionSha256 = revisionSha256,
-        ownershipEvidenceSourceRevisionSha256 = ownershipEvidenceSourceRevisionSha256,
-        attributionBasis = attributionBasis,
-        ownershipEvidenceOrigin = ownershipEvidenceOrigin,
-        selectedModuleIds = selectedModuleIds,
-        matchedSourcePaths = matchedSourcePaths,
-        includesSharedContext = includesSharedContext,
-    )
 }
 
 data class RepairEvidenceUncertainty(
@@ -408,7 +402,7 @@ class RepairEvidenceSnapshot(
         require(diagnosticEvidence.hintSha256 == diagnosticHintSha256 &&
             diagnosticEvidence.subjectSourceRevisionSha256 == workingRevisionSha256 &&
             (diagnosticEvidence.ownershipEvidenceSourceRevisionSha256 == null ||
-                diagnosticEvidence.ownershipEvidenceSourceRevisionSha256 == indexBasisSourceRevisionSha256))
+                diagnosticEvidence.ownershipEvidenceSourceRevisionSha256 == workingRevisionSha256))
         require(graphHeadStatus in setOf("ROOT", "PROVISIONAL", "REJECTED", "ACCEPTED", "LEGACY_UNVERIFIED"))
         require(omittedEntityCount >= 0)
         require(this.omittedRecordCounts.keys == setOf(
@@ -445,6 +439,15 @@ class RepairEvidenceSnapshot(
                 put("ownershipEvidenceOrigin", diagnosticEvidence.ownershipEvidenceOrigin?.let { origin -> buildJsonObject {
                     put("documentRole", origin.documentRole); put("contentSha256", origin.contentSha256)
                     put("schemaVersion", origin.schemaVersion?.let(::JsonPrimitive) ?: JsonNull); put("locator", origin.locator)
+                } } ?: JsonNull)
+                put("observedCompileOwnership", diagnosticEvidence.observedCompileOwnership?.let { observed -> buildJsonObject {
+                    put("sourceRevisionSha256", observed.evidenceSourceRevisionSha256?.let(::JsonPrimitive) ?: JsonNull)
+                    put("origin", observed.evidenceOrigin?.let { origin -> buildJsonObject {
+                        put("documentRole", origin.documentRole); put("contentSha256", origin.contentSha256)
+                        put("schemaVersion", origin.schemaVersion?.let(::JsonPrimitive) ?: JsonNull); put("locator", origin.locator)
+                    } } ?: JsonNull)
+                    put("moduleIds", JsonArray(observed.moduleIds.map(::JsonPrimitive)))
+                    put("includesSharedContext", observed.includesSharedContext)
                 } } ?: JsonNull)
                 put("attributionBasis", diagnosticEvidence.attributionBasis.name)
                 put("selectedModuleIds", JsonArray(diagnosticEvidence.selectedModuleIds.map(::JsonPrimitive)))

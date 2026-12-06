@@ -25,7 +25,7 @@ EXPECTED = {
     "decompengine.builtin.provider.ModelProviderAuthorityBoundaryTest": 2,
     "decompengine.builtin.provider.OpenAiCompatibleModelProviderTest": 33,
     "decompengine.repair.RepairEvidenceIndexTest": 6,
-    "decompengine.repair.ModuleRevisionGraphTest": 172,
+    "decompengine.repair.ModuleRevisionGraphTest": 174,
     "decompengine.project.ProfiledGeneratedCRepairIndexTest": 17,
 }
 
@@ -69,7 +69,7 @@ def main():
     if not source_clean:
         failures.append("Source worktree is not clean")
     verdict = {
-        "schemaVersion": 1, "corpus": "builtin-core-contract-v20",
+        "schemaVersion": 1, "corpus": "builtin-core-contract-v21",
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         "requiredHost": True, "sourceClean": source_clean, "forcedTestExecution": True, "gradleExitCode": result.returncode,
         "passed": result.returncode == 0 and not failures,

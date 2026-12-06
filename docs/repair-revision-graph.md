@@ -15,7 +15,7 @@ diagnostics. `RepairValidationStrategy` similarly keeps build commands and rebui
 outside the repair loop. GCC is one useful C benchmark, not an architectural dependency.
 
 The generated-C repair configuration fingerprint is SHA-256 over these UTF-8 bytes:
-`generated-c-repair-index-v6\n`, the canonical SHA-256 of the selected reconstruction descriptor,
+`generated-c-repair-index-v10\n`, the canonical SHA-256 of the selected reconstruction descriptor,
 a newline, the canonical repair resource-budget JSON, and a final newline. The prefix versions
 repair-policy interpretation independently of the descriptor's layout, roles, and build
 configuration. The resolved plan/model semantic facts are committed separately through the layout
@@ -72,7 +72,7 @@ exact version-1 evidence pair: when both are absent the profile may use its decl
 but a present report with a missing peer, field, array, incompatible field, or wrong type/version is
 rejected. Top-level and nested collection cardinalities and string lengths are preflighted before
 mapping, sorting, or de-duplication. Likewise, an absent generated-C build contract means that no
-profile-authenticated failure ownership is available, while a present contract must be valid version-2
+profile-authenticated failure ownership is available, while a present contract must be valid version-3
 evidence, must attest a stable exact source revision, and must satisfy module/failed-owner bounds; it is
 never treated as absent after a parse or validation failure. The profile identity, configuration
 fingerprint, complete resolved evidence, and resulting index are canonicalized into the graph binding
@@ -81,7 +81,7 @@ configuration fingerprinting. A candidate that
 changes dependency evidence is restored and rejected; dependency migrations require a separately
 reviewed graph migration.
 
-The v6 layout commitment includes a deterministic semantic evidence index. Each origin identifies a
+The v10 layout commitment includes a deterministic semantic evidence index. Each origin identifies a
 captured document role, its exact content digest, schema version, and field locator; it never stores
 the host path. Program-model functions, globals, and types remain recovered evidence. Their prototypes,
 bodies, initializers, and declarations are referenced by document fields, not reclassified as facts
@@ -120,19 +120,20 @@ declarations, definitions, build evidence, and uncertainties are counted by comp
 projection with the retained one. A caller-supplied diagnostic hint is hashed as a hint; the snapshot
 records its subject source revision, selected modules, matched in-tree paths, and
 attribution basis without retaining the text or treating it as a compiler receipt. For provisional
-work, the hint subject is the provisional working revision; profile-derived ownership separately
-retains the accepted index-basis revision that authenticated that ownership. Retained behavior
-cases identify their input and corpus, but do not claim that the case ran or passed. When
-profile-bound failure ownership uses a build contract, its exact document hash and field locator are
-included with the accepted index-basis revision. This projection is descriptive and grants no
-read/write or acceptance authority.
+work, the hint subject is the provisional working revision; profile-derived ownership can authorize
+selection only if its contract names that working revision. An older accepted index-basis contract is
+observed but never used to choose writable modules. Every compile context commits the observed
+contract's presence, exact document hash and field locator, source revision, failed owner IDs and
+shared ownership, even when the contract is absent or has no failed owners. Retained behavior
+cases identify their input and corpus, but do not claim that the case ran or passed. This projection
+is descriptive and grants no read/write or acceptance authority.
 
 The profile re-reads the admitted plan/model pair before index publication and requires the semantic
 commitment to match. A later evidence change cannot reuse an old recovery binding. Context snapshots
-are likewise rechecked against current plan/model and profile-bound build-contract evidence, as well
+are likewise rechecked against current plan/model and observed compile build-contract evidence, as well
 as the graph and corpus, before and after staging capture. The canonical JSON
 projection is subject to both the configured index/request budgets and the strict JSON layer's
-64 MiB hard byte ceiling; exceeding either fails closed without truncation.
+64 MiB hard byte ceiling and one-million-node ceiling; exceeding these limits fails closed without truncation.
 
 Immediately before `headId` is persisted, acceptance rebuilds the complete index from the current
 profile, source tree, generic resolved evidence, and profile-specific diagnostic evidence and requires

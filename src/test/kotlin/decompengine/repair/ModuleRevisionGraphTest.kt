@@ -6043,7 +6043,7 @@ class ModuleRevisionGraphTest {
     }
 
     @Test
-    fun `provisional context binds diagnostic subject to working revision and ownership to index basis`() {
+    fun `provisional compile context uses only working revision ownership and observes stale contract`() {
         val project = generatedProject()
         val path = "src/modules/alpha.c"
         val moduleId = GeneratedCRepairIndexProfile.resolve(project, RepairResourceBudget()).modules
@@ -6082,20 +6082,116 @@ class ModuleRevisionGraphTest {
             }.toByteArray()))
             graph.recordProvisional(attempt, RepairEvidence("behavior", "provisional context fixture"), proof)
 
-            val selection = graph.selectContext("compile", "$path: provisional failure")
+            val betaPath = "src/modules/beta.c"
+            val selection = graph.selectContext("compile", "$betaPath: error: provisional failure")
             val snapshot = requireNotNull(selection.evidenceSnapshot)
             assertNotEquals(snapshot.indexBasisSourceRevisionSha256, snapshot.workingRevisionSha256)
             assertEquals(snapshot.workingRevisionSha256, snapshot.diagnosticEvidence.subjectSourceRevisionSha256)
-            assertEquals(RepairDiagnosticAttributionBasis.PROFILE_BOUND_MODULES,
+            assertEquals(RepairDiagnosticAttributionBasis.CALLER_HINT_EXACT_PATHS,
                 snapshot.diagnosticEvidence.attributionBasis)
-            assertEquals(snapshot.indexBasisSourceRevisionSha256,
-                snapshot.diagnosticEvidence.ownershipEvidenceSourceRevisionSha256)
-            assertEquals("build-contract", snapshot.diagnosticEvidence.ownershipEvidenceOrigin?.documentRole)
-            assertEquals(decompengine.project.sha256(contractText.toByteArray(Charsets.UTF_8)),
-                snapshot.diagnosticEvidence.ownershipEvidenceOrigin?.contentSha256)
+            assertEquals(listOf("beta"), selection.seedModules)
+            assertTrue(betaPath in selection.writablePaths)
+            assertFalse(path in selection.writablePaths)
+            assertEquals(null, snapshot.diagnosticEvidence.ownershipEvidenceSourceRevisionSha256)
+            assertEquals(null, snapshot.diagnosticEvidence.ownershipEvidenceOrigin)
+            val observed = requireNotNull(snapshot.diagnosticEvidence.observedCompileOwnership)
+            assertEquals(listOf(moduleId), observed.moduleIds)
+            assertEquals(indexBasisRevision, observed.evidenceSourceRevisionSha256)
+            assertEquals("build-contract", observed.evidenceOrigin?.documentRole)
+            assertEquals(sha256(contractText.toByteArray(Charsets.UTF_8)), observed.evidenceOrigin?.contentSha256)
             graph.requireContextBinding(selection)
+            graph.preflightStagingContext(selection)
             project.resolve("reports/build_contract.json").writeText(contractText + " ")
             assertFailsWith<IllegalArgumentException> { graph.requireContextBinding(selection) }
+
+            // Once the contract actually names the working revision, authenticated ownership takes precedence.
+            val workingContract = contractText.replace(indexBasisRevision, snapshot.workingRevisionSha256)
+            project.resolve("reports/build_contract.json").writeText(workingContract)
+            val current = graph.selectContext("compile", "$betaPath: error: provisional failure")
+            val currentDiagnostic = requireNotNull(current.diagnosticEvidence)
+            assertEquals(RepairDiagnosticAttributionBasis.PROFILE_BOUND_MODULES, currentDiagnostic.attributionBasis)
+            assertEquals(snapshot.workingRevisionSha256, currentDiagnostic.ownershipEvidenceSourceRevisionSha256)
+            assertEquals(listOf(moduleId), current.seedModules)
+            assertTrue(path in current.writablePaths)
+            assertFalse(betaPath in current.writablePaths)
+            graph.requireContextBinding(current)
+        }
+    }
+
+    @Test
+    fun `compile hint contexts revalidate absent empty and changed build ownership before staging`() {
+        val project = generatedProject()
+        val contract = project.resolve("reports/build_contract.json")
+        val path = "src/modules/alpha.c"
+        val source = project.resolve(path).readBytes()
+        ModuleRevisionGraph.open(project, GeneratedCRepairIndexProfile).use { graph ->
+            val revision = graph.snapshot.nodes.single().sourceRevisionSha256
+            val emptyOwners =
+                "{\"schemaVersion\":3,\"sourceStableDuringBuild\":true," +
+                    "\"sourceRevisionSha256\":\"$revision\",\"modules\":[{\"id\":\"beta\"}],\"failedOwners\":[]}"
+            val withOwners = emptyOwners.replace("\"failedOwners\":[]", "\"failedOwners\":[\"beta\"]")
+            assertFalse(Files.exists(contract))
+
+            fun selectHint() = graph.selectContext("compile", "$path: error: caller hint").also {
+                assertEquals(listOf("alpha"), it.seedModules)
+                assertEquals(RepairDiagnosticAttributionBasis.CALLER_HINT_EXACT_PATHS, it.diagnosticEvidence?.attributionBasis)
+                graph.requireContextBinding(it)
+            }
+            fun refuse(selection: RepairContextSelection) {
+                val refusal = assertFailsWith<IllegalArgumentException> { graph.preflightStagingContext(selection) }
+                assertTrue(refusal.message.orEmpty().contains("compile diagnostic evidence changed"))
+                assertEquals(null, graph.snapshot.pendingAttemptId)
+                assertContentEquals(source, project.resolve(path).readBytes())
+            }
+
+            val absent = selectHint()
+            assertEquals(RepairFailureOwnership(), absent.diagnosticEvidence?.observedCompileOwnership)
+            contract.writeText(emptyOwners)
+            refuse(absent)
+            val empty = selectHint()
+            val observed = requireNotNull(empty.diagnosticEvidence?.observedCompileOwnership)
+            assertEquals(emptyList(), observed.moduleIds)
+            assertEquals(revision, observed.evidenceSourceRevisionSha256)
+            assertEquals(sha256(emptyOwners.toByteArray(Charsets.UTF_8)), observed.evidenceOrigin?.contentSha256)
+            contract.writeText(emptyOwners + " ")
+            refuse(empty)
+            contract.writeText(withOwners)
+            refuse(empty)
+            val current = graph.selectContext("compile", "$path: error: caller hint")
+            assertEquals(listOf("beta"), current.seedModules)
+            graph.requireContextBinding(current)
+            Files.delete(contract)
+            refuse(current)
+
+            contract.writeText(emptyOwners)
+            val disappearing = selectHint()
+            Files.delete(contract)
+            refuse(disappearing)
+        }
+    }
+
+    @Test
+    fun `fallback context retains both missing document uncertainties in serialized evidence`() {
+        val project = generatedProject()
+        Files.delete(project.resolve("reports/program_model.json"))
+        Files.delete(project.resolve("reports/module_plan.json"))
+        ModuleRevisionGraph.open(project, GeneratedCRepairIndexProfile).use { graph ->
+            val context = graph.selectContext("compile", "src/modules/alpha.c: error: fallback")
+            val snapshot = requireNotNull(context.evidenceSnapshot)
+            val required = setOf("program-model" to "semantic-index", "module-plan" to "ownership")
+            val documentUncertainties = snapshot.staticFacts.uncertainties.filter { it.subject to it.category in required }
+            assertEquals(required, documentUncertainties.map { it.subject to it.category }.toSet())
+            assertTrue(documentUncertainties.all { it.reason == RepairEvidenceUncertaintyReason.EVIDENCE_NOT_CAPTURED })
+            val encoded = Json.parseToJsonElement(context.toContextJson()).jsonObject
+                .getValue("evidenceSnapshot").jsonObject.getValue("uncertainties").jsonArray
+            val serialized = encoded.map { it.jsonObject }.filter {
+                it.getValue("subject").jsonPrimitive.content to it.getValue("category").jsonPrimitive.content in required
+            }
+            assertEquals(required, serialized.map {
+                it.getValue("subject").jsonPrimitive.content to it.getValue("category").jsonPrimitive.content
+            }.toSet())
+            assertTrue(serialized.all { it.getValue("reason").jsonPrimitive.content == "EVIDENCE_NOT_CAPTURED" })
+            graph.requireContextBinding(context)
         }
     }
 

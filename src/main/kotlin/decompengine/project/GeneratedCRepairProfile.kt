@@ -27,6 +27,7 @@ import decompengine.repair.RepairValidationAssurance
 import decompengine.repair.RepairCandidateValidationOutcome
 import decompengine.repair.RepairCandidateValidationRequest
 import decompengine.repair.readStableRegularFile
+import decompengine.repair.StableRegularFileAbsentException
 import decompengine.repair.openRepairRootDirectory
 import decompengine.repair.repairDescriptorPath
 import decompengine.validation.BehaviorComparisonReport
@@ -262,10 +263,20 @@ private class DescriptorGeneratedCRepairIndexProfile(private val profile: Recons
         projectRoot: Path,
         sourceRevisionSha256: String,
         budget: RepairResourceBudget,
+    ): RepairFailureOwnership = observeFailureOwnership(projectRoot, sourceRevisionSha256, sourceRevisionSha256, budget)
+
+    override fun observeFailureOwnership(
+        projectRoot: Path,
+        workingRevisionSha256: String,
+        indexBasisSourceRevisionSha256: String,
+        budget: RepairResourceBudget,
     ): RepairFailureOwnership {
         val relative = "reports/build_contract.json"
-        if (!Files.exists(projectRoot.resolve(relative), LinkOption.NOFOLLOW_LINKS)) return RepairFailureOwnership()
-        val payload = readStableRegularFile(projectRoot, relative, budget.maximumIndexEvidenceBytes).bytes
+        val payload = try {
+            readStableRegularFile(projectRoot, relative, budget.maximumIndexEvidenceBytes).bytes
+        } catch (_: StableRegularFileAbsentException) {
+            return RepairFailureOwnership()
+        }
         val contractOrigin = RepairEvidenceOrigin("build-contract", sha256(payload), BUILD_CONTRACT_SCHEMA_VERSION, "/failedOwners")
         val root = Json.parseToJsonElement(decodeGeneratedCText(payload, relative)).jsonObject
         require(root.requiredInt("schemaVersion", relative) == BUILD_CONTRACT_SCHEMA_VERSION) {
@@ -278,8 +289,8 @@ private class DescriptorGeneratedCRepairIndexProfile(private val profile: Recons
         require(contractRevision.matches(Regex("[0-9a-f]{64}"))) {
             "generated C build-contract source revision digest is malformed"
         }
-        require(contractRevision == sourceRevisionSha256) {
-            "generated C build-contract source revision does not match the indexed source revision"
+        require(contractRevision == workingRevisionSha256 || contractRevision == indexBasisSourceRevisionSha256) {
+            "generated C build-contract source revision does not match the working or indexed source revision"
         }
         val moduleElements = root.requiredArray("modules", relative)
         val failedOwnerElements = root.requiredArray("failedOwners", relative)
@@ -315,6 +326,7 @@ private class DescriptorGeneratedCRepairIndexProfile(private val profile: Recons
             moduleIds = owners.filterNot { it in SHARED_BUILD_OWNERS },
             includesSharedContext = owners.any { it in SHARED_BUILD_OWNERS },
             evidenceOrigin = contractOrigin,
+            evidenceSourceRevisionSha256 = contractRevision,
         )
     }
 
