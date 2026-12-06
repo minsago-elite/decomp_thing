@@ -12,11 +12,16 @@ export async function nativeDownloadByClick({ cdp, tab, evaluate, waitFor, direc
     const link = links[0];
     link.scrollIntoView({ block: 'center' });
     if (${activation === 'keyboard'}) link.focus();
-    const rect = link.getBoundingClientRect();
-    return { count: 1, href: link.href, focused: document.activeElement === link, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2,
+    // A wrapped link has one box per line, and the centre of their union can fall between or beside them,
+    // off the link. Aim at the centre of a line box that hit-testing resolves to this link.
+    const target = [...link.getClientRects()].filter(box => box.width > 0 && box.height > 0)
+      .map(box => ({ x: box.left + box.width / 2, y: box.top + box.height / 2 }))
+      .find(point => document.elementFromPoint(point.x, point.y)?.closest('a') === link);
+    return { count: 1, href: link.href, focused: document.activeElement === link, hit: !!target, x: target?.x ?? null, y: target?.y ?? null,
       url: location.href, history: history.length };
   })()`);
   assert.equal(before.count, 1, `Expected one download link named ${text}`);
+  if (activation === 'pointer') assert.equal(before.hit, true, `No visible point of ${text} receives the pointer`);
   const { frameTree } = await cdp.call('Page.getFrameTree', {}, tab.sessionId);
   const folder = await fs.mkdtemp(directory + '-');
   const downloads = new Map();

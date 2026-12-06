@@ -29,8 +29,6 @@ import java.nio.file.attribute.FileTime
 import java.security.MessageDigest
 import java.util.HexFormat
 import java.util.concurrent.atomic.AtomicLong
-import decompengine.project.SourceTreeManifestProbe
-import decompengine.project.SourceTreeManifestStage
 import kotlinx.serialization.json.jsonPrimitive
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -371,7 +369,8 @@ class WebJobService(
         storageWriterExclusion { decompengine.jobs.RetainedStorageUsage.measure(store.storageRoot, maximumBytes).logicalBytes }
     })
     private val sourceCatalogEvidence = WebSourceCatalogEvidence(sourceProfiles, ::readSourceCatalogInput, ::readArtifact,
-        ::verifySourceCatalogInput, ::verifySourceCatalogArtifact, ::compareSourceCatalogArtifact, ::digestSourceCatalogArtifact)
+        ::verifySourceCatalogInput, ::verifySourceCatalogArtifact, ::compareSourceCatalogArtifact,
+        digestArtifact = ::digestSourceCatalogArtifact, streamArtifact = ::streamSourceCatalogArtifact)
     private val programStructureCache = WebProgramStructureCache()
 
     /** Installs a deterministic retained-byte ceiling before tests admit any upload. */
@@ -1224,6 +1223,15 @@ class WebJobService(
     }
 
     @Synchronized
+    private fun streamSourceCatalogArtifact(jobId: String, path: String, maximumBytes: Long,
+        sha256: String, size: Long, consume: (java.io.InputStream) -> Unit) {
+        requireInitializedRead()
+        val segments = canonicalReportSegments(path)
+        if (segments[1] == "runs") getAttempt(jobId, segments[2]) else presentation(jobId)
+        sourceCatalogVerification { store.streamCommittedArtifact(jobId, path, maximumBytes, sha256, size, consume) }
+    }
+
+    @Synchronized
     private fun compareSourceCatalogArtifact(jobId: String, path: String, maximumBytes: Long,
         expected: decompengine.repair.StableRegularFile): decompengine.repair.StableComparison {
         requireInitializedRead()
@@ -1312,49 +1320,33 @@ class WebJobService(
 
     /** Recorded model/plan projection of the actual persisted candidate, rechecked after projection. */
     internal fun <T> readProgramStructure(jobId: String, runId: String, revisionId: String,
-        project: (WebProgramStructureIndex, () -> ByteArray) -> T): T {
-        val reference = revisionSourceReference(jobId, runId, revisionId)
-        val structureTiming = java.lang.Boolean.getBoolean("decompengine.web.structureTiming")
-        val timing = if (structureTiming) { phase: String, elapsedNanos: Long ->
-            System.err.println("web-structure-timing phase=$phase elapsedNanos=$elapsedNanos")
-        } else null
-        // Per-file stages repeat once per manifest file; one stderr line per segment (16,680 for the
-        // 100,000-function fixture) cost more than the work it timed. Report each stage's total once.
-        val manifestStageNanos = LongArray(SourceTreeManifestStage.entries.size)
-        val manifestStageSegments = IntArray(SourceTreeManifestStage.entries.size)
-        val manifestProbe = if (structureTiming) object : SourceTreeManifestProbe {
-            private var active: SourceTreeManifestStage? = null
-            private var startedNanos = 0L
-
-            override fun start(stage: SourceTreeManifestStage) {
-                end()
-                active = stage
-                startedNanos = System.nanoTime()
+        project: (WebProgramStructureIndex, WebStructureRecordReader) -> T): T {
+        val timing = if (java.lang.Boolean.getBoolean("decompengine.web.structureTiming")) WebStructureTiming() else null
+        var status = "failed"
+        try {
+            val reference = revisionSourceReference(jobId, runId, revisionId)
+            val result = try {
+                sourceCatalogEvidence.readStructureDiagnosed(reference, programStructureCache, timing?.phase, null, timing, project)
             }
-
-            override fun end() {
-                val stage = active ?: return
-                manifestStageNanos[stage.ordinal] += System.nanoTime() - startedNanos
-                manifestStageSegments[stage.ordinal]++
-                active = null
-            }
-        } else null
-        val result = try {
-            sourceCatalogEvidence.readStructureDiagnosed(reference, programStructureCache, timing, null, manifestProbe, project)
-        }
-            catch (changed: WebAccessDenied) { throw changed }
-            catch (failure: Exception) {
-                if (failure is java.util.concurrent.CancellationException || failure is InterruptedException || Thread.currentThread().isInterrupted) throw failure
-                throw WebAccessDenied(503, "PROGRAM_STRUCTURE_UNAVAILABLE", "The revision structure records are unavailable or exceed their limits.")
-            } finally {
-                if (manifestProbe != null) for (stage in SourceTreeManifestStage.entries) {
-                    if (manifestStageSegments[stage.ordinal] == 0) continue
-                    System.err.println("web-structure-manifest-timing stage=${stage.marker} " +
-                        "elapsedNanos=${manifestStageNanos[stage.ordinal]} segments=${manifestStageSegments[stage.ordinal]}")
+                catch (changed: WebAccessDenied) { throw changed }
+                catch (failure: Exception) {
+                    if (failure is java.util.concurrent.CancellationException || failure is InterruptedException || Thread.currentThread().isInterrupted) throw failure
+                    throw WebAccessDenied(503, "PROGRAM_STRUCTURE_UNAVAILABLE", "The revision structure records are unavailable or exceed their limits.")
                 }
+            if (revisionSourceReference(jobId, runId, revisionId) != reference) revisionSourceChanged()
+            status = "ok"
+            return result
+        } catch (failure: Throwable) {
+            status = when {
+                failure is InterruptedException || Thread.currentThread().isInterrupted -> "interrupted"
+                failure is java.util.concurrent.CancellationException -> "cancelled"
+                failure is WebAccessDenied -> "refused"
+                else -> "failed"
             }
-        if (revisionSourceReference(jobId, runId, revisionId) != reference) revisionSourceChanged()
-        return result
+            throw failure
+        } finally {
+            timing?.finish(status)
+        }
     }
 
     /** Generation declarations use the same current-candidate and bounded metadata capture boundary. */
@@ -2257,6 +2249,9 @@ class WebJobService(
         holds += hold
         return AutoCloseable { holds.remove(hold) }
     }
+
+    /** Leases currently held for [jobId]; for delivery checks. */
+    internal fun activeDownloadLeases(jobId: String): Int = synchronized(this) { downloadLeases[jobId] ?: 0 }
 
     /** Download delivery keeps a lease so deletion cannot remove bytes a response is still sending. */
     internal fun downloadLease(jobId: String): AutoCloseable = synchronized(this) {

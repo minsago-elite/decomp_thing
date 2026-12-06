@@ -254,7 +254,11 @@ internal object WebStructureProjectionCodec {
 
         val index = WebProgramStructureIndex(reference, binding.manifestSha256, binding.descriptorSha256, binding.inputSha256,
             metadataVersion, WebStructureOutcome.AVAILABLE, binding.model, schema, planOutcome, binding.plan, tables, modules,
-            revisionSourceFileIds(reference, paths), shared, unknown, retainedBytes)
+            revisionSourceFileIds(reference, paths), shared, unknown, retainedBytes,
+            // The manifest facts the graph and scorecard join: the profile from the binding, the rest from section 6.
+            profileId = binding.profileId, profileSha256 = binding.profileSha256, confidenceFile = facts.confidenceFile,
+            confidenceDeclared = facts.confidenceDeclared, manifestUnresolvedEntities = facts.unresolvedEntities,
+            manifestUnresolvedImplementations = facts.unresolvedImplementations)
         WebStructureProjectionDecoded(index, WebStructureRetention(charges), facts)
     }
 
@@ -327,7 +331,7 @@ internal object WebStructureProjectionCodec {
         // Reserve the identity map even when sorted IDs allow construction to wait for a lookup.
         budget.charge(16L + rows * 48L + 4L * Integer.highestOneBit(maxOf(1, rows * 2)) * 2)
         return WebStructureTable(kind, ids, names, addresses, hasAddress, status, offsets, owners, implementation, recovery, calls, globals,
-            stringCounts, order.takeIf { orderSize == rows }, deferSortedIdIndex = true)
+            stringCounts, presetAddressOrder = order.takeIf { orderSize == rows }, deferSortedIdIndex = true)
     }
 
     private val NO_IDENTIFIERS = emptyArray<String>()
