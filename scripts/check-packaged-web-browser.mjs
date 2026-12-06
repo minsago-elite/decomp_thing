@@ -20,6 +20,7 @@ import { qualifyUpgrade, qualifyUpgradeCache } from './packaged-browser-upgrade.
 import { qualifyAudit, assertAudit, auditFixtures, chromiumSupplementalInteractionContexts, compactJobFilterAuditEvidence, connectionNoticeNames } from './packaged-browser-audit.mjs';
 import { assertAuthenticatedMutations, qualifyGitScale, seedGitScale } from './packaged-browser-git-scale.mjs';
 import { TargetLifecycle } from './packaged-browser-target-lifecycle.mjs';
+import { qualifyGitInitIdentity } from './packaged-browser-git-init.mjs';
 import { PackagedBrowserCdpDiagnostics } from './packaged-browser-cdp-diagnostics.mjs';
 import { createServerPhaseCollector, serverPhaseReport } from './packaged-browser-log-server-phases.mjs';
 import { CdpProtocol, createCapture, assertCaptureLedger, recordPrimaryError, captureFailureDiagnostic, recordCleanupTruth } from './packaged-browser-capture.mjs';
@@ -517,13 +518,18 @@ async function prepareArchive(archivePath) {
   const working = join(work, 'unrelated working directory');
   await fs.mkdir(bins);
   await fs.mkdir(working);
-  // Git scale is the one packaged mode that exercises the server's real Git
-  // import capability. Keep it unavailable to every other mode, but expose
-  // the host executable through the same owned, Node-free launcher PATH.
+  // Git scale exercises real Git import; session exercises the client-side
+  // initialization identity with fixture responses. Keep Git unavailable in
+  // other modes and expose it only via the owned, Node-free launcher PATH.
   const launcherTools = ['uname', 'ls', 'xargs', 'sed', 'tr', ...(values.mode === 'git-scale' ? ['git'] : [])];
   for (const name of launcherTools) {
     const executable = execFileSync('/bin/sh', ['-c', `command -v ${name}`], { encoding: 'utf8' }).trim();
     await fs.symlink(executable, join(bins, name));
+  }
+  if (values.mode === 'session') {
+    const gitExecutable = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    assert.ok(isAbsolute(gitExecutable), 'Packaged Git initialization qualification requires an installed Git executable');
+    await fs.symlink(gitExecutable, join(bins, 'git'));
   }
   // Gradle uses xargs with its default external echo command while parsing JVM options.
   await fs.symlink('/usr/bin/echo', join(bins, 'echo'));
@@ -1122,6 +1128,9 @@ try {
     await ready(authenticated, `document.body.innerText.includes('${libraryText}') && ${searchField} === ''`, 'Forward restores reset dashboard filters');
     assert.equal(dashboardFiltersWithSnapshot(await evaluate(authenticated, 'location.search')), '');
     report.dashboard.filtersBackForward = true;
+    if (values.mode === 'session') {
+      report.gitInitializationIdentity = await qualifyGitInitIdentity({ repo, origin: browserOrigin, makeTarget, cdp, evaluate, ready });
+    }
     if (historyFixture) {
       const row = await evaluate(authenticated, `(() => {
         const row = document.querySelector('ul[aria-label="Uploaded jobs"] li');
