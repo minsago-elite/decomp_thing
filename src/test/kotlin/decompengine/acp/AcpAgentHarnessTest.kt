@@ -2526,6 +2526,46 @@ class AcpAgentHarnessTest {
     }
 
     @Test
+    fun `post-launch request timeout retains sanitized prefix through harness caller`() {
+        val outputLimit = 16L * 1024
+        val fixture = fixture(
+            genericContract = true,
+            maximumOutputBytes = outputLimit,
+        )
+        val harness = harness(
+            "no-session-response",
+            timeouts = timeouts(startup = 1_000, request = 180, shutdown = 600),
+        )
+
+        val failure = executeExpectingCleanFailure(
+            harness,
+            fixture.request,
+            "post-launch request timeout",
+            fixture,
+        )
+
+        assertEquals(AgentFailureKind.TIMEOUT, failure.failure.kind)
+        assertTrue(failure.failure.message.contains("session/new"), failure.failure.message)
+        val mapped = assertIs<AgentExecutionException>(failure.receipt?.failureCause)
+        val prefix = retainedPrefixFailureContext(mapped)
+        assertTrue(
+            prefix.startsWith(
+                "supported=true,first=unobserved,kind=unobserved," +
+                    "elapsedNs=-1,remainingNs=-1,lastEntered=LAUNCH,lastReturned=LAUNCH",
+            ),
+            prefix,
+        )
+        assertTrue(prefix.length <= 512 && prefix.all { it.code in 32..126 }, prefix)
+        assertFalse("PRIVATE" in prefix || fixture.workspace.toString() in prefix, prefix)
+
+        val invocation = assertIs<AcpInvocationEvidenceSnapshot>(failure.receipt?.providerEvidence)
+        val diagnostics = assertNotNull(invocation.diagnostics)
+        assertTrue(diagnostics.producedOutputBytes <= outputLimit, diagnostics.toString())
+        assertFalse(diagnostics.outputLimitExceeded, diagnostics.toString())
+        assertEquals(AcpExecutionCleanupDisposition.VERIFIED, invocation.cleanupDisposition)
+    }
+
+    @Test
     fun `a blocking event callback cannot prevent the wall deadline and process cleanup`() {
         // The callback must be reached before the wall clock expires; prelaunch containment can
         // legitimately take seconds under hosted contention and is part of the same wall budget.
