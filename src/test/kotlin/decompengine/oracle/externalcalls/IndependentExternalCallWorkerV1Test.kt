@@ -20,6 +20,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -129,6 +130,15 @@ class IndependentExternalCallWorkerV1Test {
             "bridgeSha256" to JsonPrimitive("not-a-digest"))) assertFails(key) {
             parse(JsonObject(document + ("runtime" to JsonObject(runtime + (key to value)))))
         }
+    }
+
+    @Test fun `overlapping output diagnostic names roles without exposing paths`() = fixture { root ->
+        val request = request(root)
+        val failure = assertFailsWith<IllegalArgumentException> {
+            request.copy(outputPath = request.richFile.path)
+        }
+        assertEquals("external-call output path overlaps an input or runtime path", failure.message)
+        assertFalse(requireNotNull(failure.message).contains(request.richFile.path.toString()))
     }
 
     @Test fun `changed request or any committed input fails before runtime loading or publication`() = fixture { root ->

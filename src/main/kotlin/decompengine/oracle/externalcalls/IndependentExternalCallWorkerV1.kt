@@ -30,7 +30,7 @@ internal data class IndependentExternalCallRequestV1(
         val inputs = listOf(richFile.path, sourceReport.path, sourceRequest.path)
         require(inputs.distinct().size == inputs.size && outputPath !in inputs && outputPath !in listOf(
             runtime.ghidraArchivePath, runtime.bridgeSnapshot.path, runtime.bundleManifestSnapshot.path,
-        ) && !outputPath.startsWith(runtime.bundleRoot)) { "external-call input/output paths overlap" }
+        ) && !outputPath.startsWith(runtime.bundleRoot)) { "external-call output path overlaps an input or runtime path" }
         require(limits.metadata == ElfDynamicBindingLimitsV1()) { "external-call worker supports only the pinned default metadata policy" }
     }
 
@@ -134,7 +134,7 @@ object IndependentExternalCallWorkerV1 {
             val legacy = request.legacy
             require(requestPath != legacy.outputPath && requestPath !in listOf(legacy.richFile.path, legacy.sourceReport.path, legacy.sourceRequest.path,
                 request.runtime.ghidraArchivePath, request.runtime.bridgeSnapshot.path, request.runtime.bundleManifestSnapshot.path) &&
-                !requestPath.startsWith(request.runtime.bundleRoot)) { "external-call output overlaps its request" }
+                !requestPath.startsWith(request.runtime.bundleRoot)) { "external-call request path overlaps an input, output, or runtime path" }
             val started = System.nanoTime()
             val checkpoint: (String) -> Unit = { stage ->
                 check(!Thread.currentThread().isInterrupted) { "external-call worker interrupted: $stage" }
