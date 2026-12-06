@@ -99,8 +99,10 @@ retained JavaScript heap or detached buffers. The authenticated 20-minute packag
 records 24 post-unsubscribe samples from its production bundle: the main-world `EventTarget`
 registration probe reports active listener counts after forced garbage collection, and CDP
 `Runtime.getHeapUsage` reports JavaScript backing storage. Each sample is taken on the same
-dashboard route only after every outstanding Activity stream request has reached a terminal
-loading event, including requests still waiting for response headers. Every fifth ten-second slot
+dashboard route only after the authenticated jobs listing and independent recovery read complete,
+the dashboard renders their settled results, and every outstanding Activity stream request has reached
+a terminal loading event, including requests still waiting for response headers. The probe rejects
+new dashboard read activity during sampling. Every fifth ten-second slot
 adds one in-app dashboard navigation and waits up to the existing 35-second drain allowance for
 those requests to terminate. The report records confirmed navigations separately from completed
 samples, and records the drain duration, so this

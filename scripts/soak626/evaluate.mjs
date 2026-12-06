@@ -20,6 +20,13 @@ export function descriptorPeak({ baseline, samples, checkpoints, finalProcessFdC
   return Math.max(...counts);
 }
 
+function successfulDashboardRead(read) {
+  return !!read && [read.requestCount, read.completedCount, read.durationMs].every(Number.isSafeInteger) &&
+    read.requestCount >= 1 && read.requestCount <= 16 && read.completedCount === read.requestCount &&
+    read.durationMs >= 0 && Array.isArray(read.responseStatuses) &&
+    read.responseStatuses.length === read.requestCount && read.responseStatuses.every(status => status === 200);
+}
+
 export function evaluate(report, baseline = {}) {
   if (!report || report.telemetryTruncated || !Array.isArray(report.samples) || !report.samples.length) fail('missing or truncated telemetry');
   if (report.applicationJvmProfile !== 'default' || !Array.isArray(report.applicationJvmOptions) || report.applicationJvmOptions.length !== 0) {
@@ -49,18 +56,13 @@ export function evaluate(report, baseline = {}) {
         ![sample.activeListeners, sample.activeListenerTargets, sample.registrations, sample.explicitRemovals,
           sample.automaticRemovals, sample.collectedTargets, sample.collectedListeners, sample.gcPrunedTargets,
           sample.gcPrunedListeners, sample.rendererHeapBytesAfterGc, sample.rendererBackingStorageBytesAfterGc,
-          sample.dashboardNavigationMs, sample.streamDrainMs, sample.dashboardListing?.requestCount,
-          sample.dashboardListing?.completedCount, sample.dashboardListing?.durationMs].every(Number.isSafeInteger) ||
+          sample.dashboardNavigationMs, sample.streamDrainMs].every(Number.isSafeInteger) ||
         sample.activeListeners < 0 || sample.activeListenerTargets < 0 || sample.rendererHeapBytesAfterGc < 0 ||
         sample.activeListenerTargets > sample.activeListeners || sample.rendererBackingStorageBytesAfterGc < 0 ||
         [sample.registrations, sample.explicitRemovals, sample.automaticRemovals, sample.collectedTargets,
           sample.collectedListeners, sample.gcPrunedTargets, sample.gcPrunedListeners].some(value => value < 0) ||
         sample.dashboardNavigationMs < 0 || sample.streamDrainMs < 0 || sample.streamDrainMs > LIMITS.drainSeconds * 1000 ||
-        sample.dashboardListing.requestCount < 1 || sample.dashboardListing.requestCount > 16 ||
-        sample.dashboardListing.completedCount !== sample.dashboardListing.requestCount || sample.dashboardListing.durationMs < 0 ||
-        !Array.isArray(sample.dashboardListing.responseStatuses) ||
-        sample.dashboardListing.responseStatuses.length !== sample.dashboardListing.requestCount ||
-        sample.dashboardListing.responseStatuses.some(status => status !== 200) ||
+        !successfulDashboardRead(sample.dashboardListing) || !successfulDashboardRead(sample.dashboardRecovery) ||
         sample.trackingOverflow !== false || !sample.activeListenersByType || typeof sample.activeListenersByType !== 'object' ||
         Array.isArray(sample.activeListenersByType)) {
       fail('malformed or non-quiescent listener-retention sample');

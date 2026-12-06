@@ -7,7 +7,7 @@ import { waitForSuccessfulStreamOpen } from './soak626/stream-renewal.mjs';
 import { routeFeedbackExpression } from './soak626/route-feedback.mjs';
 import { LIMITS, descriptorPeak } from './soak626/evaluate.mjs';
 import { sampleRetention } from './soak626/listener-retention.mjs';
-import { createDashboardListingTracker } from './soak626/dashboard-listing.mjs';
+import { createDashboardReadTracker } from './soak626/dashboard-reads.mjs';
 
 const RUN_PREFIX = 'run_fixture_soak_';
 const JOB_PREFIX = 'c';
@@ -145,7 +145,7 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, makeTarg
   let retentionNavigations = 0;
   const openStreams = new Set();
   const pendingEventStreams = new Set();
-  const dashboardListingTracker = createDashboardListingTracker({ cdp, sessionId: tab.sessionId, origin, delay: ms => delay(ms) });
+  const dashboardReadTracker = createDashboardReadTracker({ cdp, sessionId: tab.sessionId, origin, delay: ms => delay(ms) });
   let streamRequestsStarted = 0;
   let streamLimitResponses = 0;
   let successfulStreamOpens = 0;
@@ -445,29 +445,37 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, makeTarg
     if ((slot + 1) % 5 === 0) {
       stage = `retention-sample-${slot + 1}-dashboard`;
       const dashboardNavigationStartedAt = Date.now();
-      const dashboardListingObservation = dashboardListingTracker.begin();
+      const dashboardReadObservation = dashboardReadTracker.begin();
       await clickHref(tab, evaluate, '/nested/');
       await ready(tab, `location.pathname === '/nested/'`, `dashboard for retention sample ${slot + 1}`);
       retentionNavigations++;
       const dashboardNavigationMs = Date.now() - dashboardNavigationStartedAt;
       publishPartial();
-      await ready(tab, `!!document.querySelector('ul[aria-label="Uploaded jobs"] a[href="/nested/jobs/${fixture.jobs[0].jobId}"]')`,
+      await ready(tab, `document.querySelector('#workspace-title')?.textContent === 'Your work, with its evidence' && !!document.querySelector('ul[aria-label="Uploaded jobs"] a[href="/nested/jobs/${fixture.jobs[0].jobId}"]')`,
         `dashboard fixture job visible for retention sample ${slot + 1}`);
-      const dashboardListing = await dashboardListingTracker.waitForCompletion(dashboardListingObservation);
-      await ready(tab, `(() => { const button = [...document.querySelectorAll('button')].find(item => item.textContent === 'Refresh jobs'); return !!button && !button.disabled; })()`,
-        `dashboard listing settled before retention sample ${slot + 1}`);
+      const { jobs: dashboardListing, recovery: dashboardRecovery } = await dashboardReadTracker.waitForCompletion(dashboardReadObservation);
+      // UI readiness is essential: network completion alone does not prove that the
+      // API client and bounded body reader have finished their cleanup. Both components
+      // commit their results only after those finally blocks. Keep the existing single wait.
+      await ready(tab, `(() => {
+        const button = [...document.querySelectorAll('button')].find(item => item.textContent === 'Refresh jobs');
+        return !!button && !button.disabled && !document.querySelector('[aria-labelledby="recovery-summary-title"] [role="status"]');
+      })()`, `dashboard reads settled before retention sample ${slot + 1}`);
       const drainStarted = Date.now();
       while (pendingEventStreams.size > 0 && Date.now() - drainStarted < LIMITS.drainSeconds * 1000) await delay(100);
       const streamDrainMs = Date.now() - drainStarted;
       assert.equal(pendingEventStreams.size, 0, `Activity stream request did not close within ${LIMITS.drainSeconds} seconds before retention sample ${slot + 1}`);
+      dashboardReadTracker.assertUnchanged(dashboardReadObservation);
       const streamRequestsBeforeSample = streamRequestsStarted;
       const retention = await sampleRetention({ cdp, tab, evaluate, index: slot + 1, settledRoute: '/nested/' });
       retention.openStreamCount = openStreams.size;
       retention.pendingStreamCount = pendingEventStreams.size;
       assert.equal(retention.pendingStreamCount, 0, 'Activity request became outstanding during retention sampling');
       assert.equal(streamRequestsStarted, streamRequestsBeforeSample, 'Activity request began during retention sampling');
+      dashboardReadTracker.finish(dashboardReadObservation);
       retention.dashboardNavigationMs = dashboardNavigationMs;
       retention.dashboardListing = dashboardListing;
+      retention.dashboardRecovery = dashboardRecovery;
       retention.streamDrainMs = streamDrainMs;
       retentionSamples.push(retention);
       assert.ok(retentionSamples.length <= Math.ceil(slots / 5), 'Listener-retention observations exceeded the bounded sample envelope');
@@ -589,5 +597,5 @@ export async function qualifySoak({ fixture, tab, cdp, evaluate, ready, makeTarg
       streamLimitResponses, successfulStreamOpens, listenerRetentionSamples: retentionSamples.length,
       retentionNavigations,
       finalCleanup: pendingEventStreams.size === 0 && openStreams.size === 0 },
-    note: 'Each slot reads the bounded 200-row activity page. The initial slot and every reconnect slot continue to the tail; other rapid job switches avoid creating unnecessary leased streams. Every fifth slot adds one in-app dashboard navigation and waits for every outstanding Activity stream request to terminate before its post-GC retention sample; this instrumented workload is distinct from earlier soak measurements. Source complexity is one inert Makefile per job.' };
+    note: 'Each slot reads the bounded 200-row activity page. The initial slot and every reconnect slot continue to the tail; other rapid job switches avoid creating unnecessary leased streams. Every fifth slot adds one in-app dashboard navigation and waits for authenticated jobs and recovery reads to settle and every outstanding Activity stream request to terminate before its post-GC retention sample; this instrumented workload is distinct from earlier soak measurements. Source complexity is one inert Makefile per job.' };
 }
