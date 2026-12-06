@@ -399,6 +399,10 @@ export function hasOpenEventStream(streams) {
   return [...streams.values()].some(stream => stream.open);
 }
 
+export function eventStreamsClosed(streams, requestIds) {
+  return requestIds.length > 0 && requestIds.every(id => streams.has(id) && streams.get(id).open === false);
+}
+
 /** Only the known session exchanges and progress-pin PUTs may mutate in this fixture. */
 export function assertOnlyPinWrites(requests, pinUrl, expectedPuts, sessionUrl = null, expectedSessionPosts = 0) {
   const mutations = requests.filter(r => !['GET', 'HEAD'].includes(r.method));
@@ -418,8 +422,10 @@ export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluate, ready, waitFor, delay, readOutput, restartApplication,
   captureSafe, sensitiveValues, sessionSemantics }) {
   const basePath = '/nested';
-  const runPath = `${basePath}/jobs/${fixture.jobId}/runs/${RUN}`;
-  const pinUrl = `${origin}${basePath}/api/v1/jobs/${fixture.jobId}/runs/${RUN}/progress-pin`;
+  const runCollection = `/jobs/${fixture.jobId}/runs`;
+  const runPath = `${basePath}${runCollection}/${RUN}`;
+  const runApi = `${basePath}/api/v1${runCollection}`;
+  const pinUrl = `${origin}${runApi}/${RUN}/progress-pin`;
   const statePath = join(fixture.directory, 'workflow-state.json');
   const rows = `Array.from(document.querySelectorAll('ol[aria-label="Activity observations"] li span')).map(row => row.textContent)`;
   const button = label => `[...document.querySelectorAll('button')].find(b => b.textContent === ${JSON.stringify(label)})`;
@@ -463,6 +469,14 @@ export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluat
     await ready(tab, `[...document.querySelectorAll('button')].some(b => b.textContent === 'Read progress pin' && !b.disabled)`, label + ' controls');
     await evaluate(tab, `${button('Read progress pin')}.click()`);
     await ready(tab, `document.body.innerText.includes(${JSON.stringify(expected)})`, label);
+  };
+  const readRun = async (tab, runId) => {
+    const reply = await evaluate(tab, `fetch(${JSON.stringify(`${runApi}/${runId}`)})
+      .then(async response => ({ status: response.status, body: await response.json() }))`);
+    assert.equal(reply.status, 200, `Attempt ${runId} must be readable from the server`);
+    assert.equal(reply.body.kind, 'run');
+    assert.equal(reply.body.data.runId, runId);
+    return reply.body.data;
   };
 
   // Phase A: first JVM, one explicit bootstrap, a populated attempt page, and followed activity.
@@ -586,11 +600,9 @@ export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluat
     'hidden tab suspension (fail closed if the tab is not hidden)');
   const hiddenReads = progressReads(old);
   const peerReadsBefore = progressReads(peer);
-  await ready(old, `true`, 'hidden tab stream cancellation observation');
-  await delay(100);
+  await waitFor(() => eventStreamsClosed(old.eventStreams, streamsBeforeBackground),
+    'closure of every activity stream that was open before backgrounding');
   assert.equal(hasOpenEventStream(old.eventStreams), false, 'A hidden tab left its activity event stream open');
-  assert.ok(streamsBeforeBackground.every(id => old.eventStreams.get(id)?.open === false),
-    'Every activity stream that was open before backgrounding must close');
   await delay(3000);
   assert.equal(progressReads(old), hiddenReads, 'A hidden tab made progress requests');
   assert.equal(hasOpenEventStream(old.eventStreams), false, 'A hidden tab reopened its activity event stream');
@@ -598,10 +610,10 @@ export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluat
   evidence.backgroundTab = { hiddenRequests: 0, hiddenNoticeShown: true, foregroundReadsDuringObservation: progressReads(peer) - peerReadsBefore,
     openStreamsBeforeBackground: streamsBeforeBackground.length, allPreviousStreamsClosed: streamsBeforeBackground.every(id => old.eventStreams.get(id)?.open === false) };
 
+  const streamsBefore = old.streams;
   await cdp.call('Target.closeTarget', { targetId: peer.targetId });
   await cdp.call('Page.bringToFront', {}, old.sessionId);
   await ready(old, `document.visibilityState === 'visible' && document.body.innerText.includes('Following retained activity.')`, 'survivor resumes');
-  const streamsBefore = old.streams;
   const deadline = Date.now() + 10000;
   while (old.streams <= streamsBefore && Date.now() < deadline) await delay(50);
   assert.ok(old.streams > streamsBefore, 'Survivor did not reopen its activity stream');
@@ -626,6 +638,7 @@ export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluat
   await openRun(other, 'second window attempt');
   await readPin(old, 'first window policy');
   await readPin(other, 'second window policy');
+  const staleRun = await readRun(other, RUN);
   for (const tab of [old, other]) assert.equal(await evaluate(tab, 'document.visibilityState'), 'visible',
     'Two visible windows are required for the stale-control scenario (fail closed)');
   const putsBefore = old.requests.filter(r => r.method === 'PUT').length;
@@ -648,7 +661,48 @@ export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluat
   assertOnlyPinWrites(old.requests, pinUrl, putsBefore + 1, `${origin}${basePath}/api/v1/session`, 2);
   assert.deepEqual([...old.exceptions, ...other.exceptions], []);
   await captureSafe(other, 'restart-stale-control.png');
+
+  // A command carrying another attempt's previously read version must be refused.
+  const targetRunId = 'run_fixture_4';
+  const targetBefore = await readRun(other, targetRunId);
+  assert.notEqual(staleRun.version, targetBefore.version, 'Cross-attempt cancellation requires distinct versions');
+  const cancelUrl = `${origin}${runApi}/${targetRunId}/cancel`;
+  const expectedIfMatch = `"${staleRun.version}"`;
+  const observedIfMatch = new Map();
+  cdp.on('Network.requestWillBeSent', ({ requestId, request }) => {
+    if (request.method === 'POST' && request.url === cancelUrl) {
+      observedIfMatch.set(requestId, request.headers['If-Match'] ?? request.headers['if-match']);
+    }
+  }, other.sessionId);
+  const stateBeforeCancel = await fs.readFile(statePath);
+  const cancelStart = other.requests.length;
+  const cancel = await evaluate(other, `(async () => {
+    const bootstrap = await fetch(${JSON.stringify(`${basePath}/api/v1/bootstrap`)});
+    if (!bootstrap.ok) throw new Error('Could not read the authenticated bootstrap for the cancellation check');
+    const { data: { csrfToken } } = await bootstrap.json();
+    const response = await fetch(${JSON.stringify(cancelUrl)}, {
+      method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json',
+        'X-CSRF-Token': csrfToken, 'If-Match': ${JSON.stringify(expectedIfMatch)}, 'Idempotency-Key': crypto.randomUUID() },
+      body: JSON.stringify({ action: 'cancel' }),
+    });
+    const body = await response.json();
+    return { status: response.status, code: body.error?.code };
+  })()`);
+  assert.deepEqual(cancel, { status: 412, code: 'VERSION_CONFLICT' });
+  const cancelWrites = other.requests.slice(cancelStart).filter(request => !['GET', 'HEAD'].includes(request.method));
+  assert.equal(cancelWrites.length, 1, 'Expected exactly one cross-attempt cancellation request');
+  assert.equal(cancelWrites[0].url, cancelUrl);
+  assert.equal(cancelWrites[0].method, 'POST');
+  assert.equal(observedIfMatch.get(cancelWrites[0].requestId), expectedIfMatch);
+  assert.equal(matchingResponse(cancelWrites[0], other.responses)?.status, 412);
+  const targetAfter = await readRun(other, targetRunId);
+  assert.equal(targetAfter.version, targetBefore.version);
+  assert.equal(targetAfter.state, targetBefore.state);
+  assert.deepEqual(await fs.readFile(statePath), stateBeforeCancel, 'A refused cancellation changed the durable workflow state');
+  assert.deepEqual(other.exceptions, []);
   evidence.staleControl = { first: { puts: 1, status: 200 }, second: { puts: 1, status: 412, retries: 0, crossAttemptWrites: 0 }, mutation: 'progress-pin',
+    crossAttemptCancellation: { targetRunId, requests: cancelWrites.length, status: cancel.status,
+      ifMatchBoundToDifferentAttempt: true, workflowStateUnchanged: true, targetAttemptUnchanged: true },
     liveWorkerCancellationOrApprovalCovered: false };
   await cdp.call('Target.closeTarget', { targetId: other.targetId });
   evidence.requests = { restarted: summarizeRequests(old.requests), staleWindow: summarizeRequests(other.requests) };
