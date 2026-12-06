@@ -110,6 +110,23 @@ class StableControlFileMutationDiagnosticsTest {
     }
 
     @Test
+    fun `failed add keeps errno summary but omits sentinel from watch identity history`() {
+        withMonitor { monitor, fixture ->
+            fixture.adapter.addErrors += 13
+            val addFailure = assertFailure {
+                monitor.register(fixture.parent, fixture.selected, "item.bin", 0, 1)
+            }
+            assertTrue(addFailure.message.orEmpty().contains("errno=13"), addFailure.message.orEmpty())
+
+            val registration = monitor.register(fixture.parent, fixture.selected, "item.bin", 0, 1)
+            val history = monitor.transitionHistory()
+            assertTrue(history.any { it.contains("BOUND:PARENT@") }, history.toString())
+            assertTrue(history.none { it.contains("ADD_ERROR") || it.startsWith("-1:") }, history.toString())
+            registration.call("release")
+        }
+    }
+
+    @Test
     fun `unknown watch retains ordered retirement and refused reuse history for only its descriptor`() {
         withMonitor { monitor, fixture ->
             val original = monitor.register(fixture.parent, fixture.selected, "item.bin", 0, 1)
@@ -860,6 +877,19 @@ class StableControlFileMutationDiagnosticsTest {
             return watch in retired
         }
 
+        fun transitionHistory(): List<String> {
+            val transitions = monitorClass.getDeclaredField("transitions").apply { isAccessible = true }
+                .get(monitor) as Iterable<*>
+            return transitions.map { transition ->
+                val type = transition!!::class.java
+                val watch = type.getDeclaredField("watch").apply { isAccessible = true }.getInt(transition)
+                val name = type.getDeclaredField("transition").apply { isAccessible = true }.get(transition).toString()
+                val kind = type.getDeclaredField("kind").apply { isAccessible = true }.get(transition).toString()
+                val generation = type.getDeclaredField("generation").apply { isAccessible = true }.getLong(transition)
+                "$watch:$name:$kind@$generation"
+            }
+        }
+
         fun close() {
             val descriptorField = monitorClass.getDeclaredField("descriptor").apply { isAccessible = true }
             val descriptor = descriptorField.getInt(monitor)
@@ -890,6 +920,7 @@ class StableControlFileMutationDiagnosticsTest {
         val readResults = ArrayDeque<Long>()
         val readErrnos = ArrayDeque<Int>()
         val removeErrors = ArrayDeque<Int>()
+        val addErrors = ArrayDeque<Int>()
         val removeCalls = mutableListOf<Int>()
         val pathWatches = LinkedHashMap<String, Int>()
         var parentWatch = 101
@@ -911,6 +942,11 @@ class StableControlFileMutationDiagnosticsTest {
         override fun invoke(proxy: Any?, method: java.lang.reflect.Method, args: Array<out Any?>?): Any? = when (method.name) {
             "inotify_init1" -> 88
             "inotify_add_watch" -> {
+                val errno = addErrors.pollFirst()
+                if (errno != null) {
+                    Native.setLastError(errno)
+                    return -1
+                }
                 val path = args!![1] as String
                 val mask = args[2] as Int
                 val watch = reuseNextWatchId?.also { reuseNextWatchId = null }
