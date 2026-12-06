@@ -10,7 +10,7 @@ import { join } from 'node:path';
 // response is a schema fixture the SPA validates exactly as it would a server response.
 
 export const auditPageNames = ['workspace', 'upload', 'runtime', 'job detail', 'attempt history',
-  'attempt overview', 'attempt activity', 'attempt evidence', 'source directory', 'source search form', 'source search results', 'source file', 'structure functions'];
+  'attempt overview', 'attempt activity', 'attempt evidence', 'retained exploration cases', 'source directory', 'source search form', 'source search results', 'source file', 'structure functions'];
 export const auditTokenKinds = ['plain', 'keyword', 'string', 'comment', 'number'];
 export const focusInteractionContexts = Object.freeze(['focus light', 'focus dark']);
 export const supplementalInteractionContextNames = Object.freeze([...focusInteractionContexts,
@@ -342,9 +342,18 @@ export function auditFixtures(repo, buildId) {
   Object.assign(retried.data, { jobId, previousRunId: runId });
   const cancelling = structuredClone(run);
   Object.assign(cancelling.data, { state: 'cancelling', terminalReason: null, endedAt: null, version: 'run_version_cancelling' });
-  // The retained case reader requires attempt-bound evidence, not a reconstructed revision.
-  const explorationBinding = { jobId, runId, revisionId: null };
-  const exploration = bound('report-exploration', explorationBinding);
+  // Preserve the original revision-bound chart journey; the retained case reader instead
+  // requires an attempt-only report, so give it a distinct routed attempt and artifact.
+  const exploration = bound('report-exploration', selected);
+  exploration.data.sourceArtifact.binding = selected;
+  exploration.data.sourceArtifact.contentHref = `/nested${exploration.data.sourceArtifact.contentHref}`;
+  const retainedRunId = 'run_retained_cases';
+  const retainedRun = structuredClone(run);
+  Object.assign(retainedRun.data, { runId: retainedRunId, workflow: 'explore', resultRevisionId: null });
+  const retainedApi = `/jobs/${jobId}/runs/${retainedRunId}`;
+  const explorationBinding = { jobId, runId: retainedRunId, revisionId: null };
+  const retainedReport = bound('report-exploration', explorationBinding);
+  retainedReport.data.reportId = 'report_retained_cases';
   // Match the existing chart's four inputs, two observed signatures and one new signature.
   // Synthetic, non-sensitive values are unchanged by the redacted projection.
   const candidates = Array.from({ length: 4 }, (_, index) => ({
@@ -361,10 +370,10 @@ export function auditFixtures(repo, buildId) {
     confidence: { score: 0.25, inputCount: 4, sourceCount: 1, outputSignatureCount: 2, newOutputSignatureCount: 1,
       sandboxed: true, networkIsolated: true }, candidates, observations }), 'utf8');
   const retainedSha256 = createHash('sha256').update(retainedBytes).digest('hex');
-  const retainedArtifactBindingId = createHash('sha256').update(`${jobId}\0${runId}`).digest('hex').slice(0, 32);
+  const retainedArtifactBindingId = createHash('sha256').update(`${jobId}\0${retainedRunId}`).digest('hex').slice(0, 32);
   const retainedArtifactId = `exploration_${retainedArtifactBindingId}_${retainedSha256}`;
   const retainedPath = `/jobs/${jobId}/artifacts/${retainedArtifactId}/content`;
-  Object.assign(exploration.data.sourceArtifact, { binding: explorationBinding, artifactId: retainedArtifactId,
+  Object.assign(retainedReport.data.sourceArtifact, { binding: explorationBinding, artifactId: retainedArtifactId,
     displayName: 'exploration.json', sha256: retainedSha256, sizeBytes: String(retainedBytes.length),
     contentHref: `/nested/api/v1${retainedPath}` });
   const retainedHeaders = { 'Content-Disposition': 'attachment; filename="exploration.json"',
@@ -372,7 +381,7 @@ export function auditFixtures(repo, buildId) {
     'X-Decomp-Artifact-SHA256': retainedSha256, 'X-Decomp-Content-SHA256': retainedSha256,
     'X-Decomp-Content-Projection': 'redacted', ETag: `"${retainedSha256}"` };
   const chartExpected = {
-    reportId: exploration.data.reportId, ...explorationBinding,
+    reportId: exploration.data.reportId, jobId, runId, revisionId,
     chartName: 'Observed output signature counts', tableName: 'Output signature counts reported by the producer',
     counts: {
       expanded: exploration.data.summary.expandedOutputSignatures,
@@ -409,6 +418,8 @@ export function auditFixtures(repo, buildId) {
       ? error(406, 'STREAM_UNSUPPORTED') : ok(load('events-poll'))],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}/progress-pin$`), () => ok(load('progress-pin'))],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}/reports/exploration$`), () => ok(exploration)],
+    [new RegExp(`^${retainedApi}$`), () => ok(retainedRun)],
+    [new RegExp(`^${retainedApi}/reports/exploration$`), () => ok(retainedReport)],
     [new RegExp(`^${retainedPath}$`), () => ({ status: 200, bytes: retainedBytes, contentType: 'application/octet-stream', headers: retainedHeaders })],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}/validation-history$`), () => ok(history)],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}/reports/revision-validation$`), () => ok(validation)],
@@ -435,21 +446,27 @@ export function auditFixtures(repo, buildId) {
       { selector: '.output-signature-chart [role="img"]', text: '' },
       { selector: '[aria-labelledby="output-signature-breadth-title"] .retained-case-table tbody', text: 'New distinct exit/output signatures' },
     ] },
-    { action: 'Read retained case details', reads: [retainedPath], content: [
-      { selector: '[aria-label="Retained candidate records"] tbody', text: 'seed_default' },
-    ] },
-    { action: 'Inspect case "seed_default"', reads: [], content: [
-      { selector: '#retained-case-title ~ p', text: 'Observed exit code: 0' },
-      { selector: '.retained-case-detail ol li:nth-child(32):last-child', text: 'arg-31' },
-      { selector: '.retained-case-detail ol + p', text: 'Showing the first 32 of 33 arguments.' },
-      { selector: '.retained-case-detail section p', text: '129 recorded bytes. Preview is limited to the first 128 bytes.' },
-      { selector: '.retained-case-detail section dd code', text: 'aa '.repeat(127) + 'aa' },
-      { selector: `.retained-case-detail a[href="/nested/api/v1${retainedPath}"]`, text: 'Download the observed artifact containing this case' },
-    ] },
     { action: 'Read validation evidence', reads: [`${api}/validation-history`],
       content: [{ selector: '[aria-label="Recorded validation operations"] tbody', text: owner.ownerId }] },
     { action: `Inspect cases: ${owner.ownerKind} ${owner.ownerId}`, reads: [`${api}/reports/revision-validation`],
       content: [{ selector: '[aria-label="Recorded validation cases"] tbody', text: validation.data.validationCases.items[0].caseId }] },
+  ];
+  const retainedEvidence = [
+    { action: 'Read exploration evidence', reads: [`${retainedApi}/reports/exploration`], content: [
+      { selector: '#exploration-report-binding', text: retainedReport.data.reportId },
+      { selector: '#exploration-report-binding dd:last-child', text: 'Not recorded', exact: true },
+    ] },
+    { action: 'Read retained case details', reads: [retainedPath], content: [
+      { selector: '[aria-label="Retained candidate records"] tbody', text: 'seed_default' },
+    ] },
+    { action: 'Inspect case "seed_default"', reads: [], noRequests: true, content: [
+      { selector: '#retained-case-title ~ p', text: 'Observed exit code: 0' },
+      { selector: '.retained-case-detail ol li:nth-child(32):last-child', text: 'arg-31' },
+      { selector: '.retained-case-detail ol + p', text: 'Showing the first 32 of 33 arguments.' },
+      { selector: '.retained-case-detail > section:first-of-type > p', text: '129 recorded bytes. Preview is limited to the first 128 bytes.' },
+      { selector: '.retained-case-detail > section:first-of-type > dl > dd:first-of-type', text: 'aa '.repeat(127) + 'aa', exact: true },
+      { selector: `.retained-case-detail a[href="/nested/api/v1${retainedPath}"]`, text: 'Download the observed artifact containing this case' },
+    ] },
   ];
   const inventoryRange = `Showing 1–${functions.data.items.length} of ${functions.data.matchedFunctions} matching functions (${functions.data.totalFunctions} recorded).`;
   // Unknown paths are a server 404 document, not an SPA view, so the router's not-found view
@@ -463,6 +480,7 @@ export function auditFixtures(repo, buildId) {
     { name: 'attempt overview', path: base, rendered: 'Attempt identity', preparation: [...activity, ...evidence] },
     { name: 'attempt activity', path: `${base}/activity`, rendered: 'Attempt identity', preparation: activity },
     { name: 'attempt evidence', path: `${base}/evidence`, rendered: 'Attempt identity', preparation: evidence },
+    { name: 'retained exploration cases', path: `/nested${retainedApi}/evidence`, rendered: 'Attempt identity', preparation: retainedEvidence },
     { name: 'source directory', path: `${base}/revisions/${revisionId}/sources/root`, rendered: 'é space' },
     { name: 'source search form', path: `${base}/revisions/${revisionId}/source-search`, rendered: 'Enter text to search the recorded inputs of this revision.' },
     { name: 'source search results', path: `${base}/revisions/${revisionId}/source-search?q=needle`, rendered: 'Showing 4 matches on this page.' },
@@ -899,7 +917,19 @@ export const auditPageReady = (page, content = false) => `document.querySelector
 
 export const auditContentReady = (checks) => `(${JSON.stringify(checks)}).every(check =>
   [...document.querySelectorAll(check.selector)].some(element => element.getClientRects().length > 0
-    && element.textContent.includes(check.text)))`;
+    && (check.exact ? element.textContent === check.text : element.textContent.includes(check.text))))`;
+
+/** Validate the observed requests, not just the reads declared by the preparation contract. */
+export function auditStepRequestEvidence(page, step, observed) {
+  for (const path of step.reads) assert.ok(observed.some(entry =>
+    entry.method === 'GET' && entry.path === path && entry.status === 200), `${page.name}: ${step.action} did not read ${path}`);
+  if (step.noRequests) {
+    const observedRequests = observed.map(({ method, path, status }) => ({ method, path, status }));
+    assert.deepEqual(observedRequests, [], `${page.name}: ${step.action} made unexpected requests`);
+    return { observedRequests };
+  }
+  return {};
+}
 
 /** Runs after every fresh navigation, before any layout/contrast/focus measurement. */
 export async function prepareAuditPage({ tab, page, evaluate, ready, fulfilled }) {
@@ -915,9 +945,8 @@ export async function prepareAuditPage({ tab, page, evaluate, ready, fulfilled }
     })()`);
     assert.ok(clicked, `${page.name}: missing enabled control ${step.action}`);
     await ready(tab, auditContentReady(step.content), `${page.name}: ${step.action} content`);
-    for (const path of step.reads) assert.ok(fulfilled.slice(before).some(entry =>
-      entry.method === 'GET' && entry.path === path && entry.status === 200), `${page.name}: ${step.action} did not read ${path}`);
-    interactions.push({ page: page.name, action: step.action, stepIndex, elapsedMs: Date.now() - started, reads: step.reads });
+    const requestEvidence = auditStepRequestEvidence(page, step, fulfilled.slice(before));
+    interactions.push({ page: page.name, action: step.action, stepIndex, elapsedMs: Date.now() - started, reads: step.reads, ...requestEvidence });
   }
   await ready(tab, auditPageReady(page, true), `${page.name}: populated content`);
   return interactions;
@@ -1507,7 +1536,7 @@ export function interactionEvidenceFailures(audit, pages, extraContexts = []) {
       for (const context of contextsByPage.get(page.name) ?? []) {
         const identity = JSON.stringify([page.name, stepIndex, step.action, context]);
         if (expected.has(identity)) failures.push(`interactions: duplicate fixture contract ${identity}`);
-        else expected.set(identity, step.reads);
+        else expected.set(identity, step);
       }
     }
   }
@@ -1525,11 +1554,14 @@ export function interactionEvidenceFailures(audit, pages, extraContexts = []) {
     else if (seen.has(identity)) failures.push(`interactions: duplicate action ${identity}`);
     else {
       seen.add(identity);
-      const expectedReads = expected.get(identity);
+      const expectedStep = expected.get(identity);
+      const expectedReads = expectedStep.reads;
       if (!Array.isArray(record.reads) || record.reads.some(path => typeof path !== 'string') ||
           JSON.stringify(record.reads) !== JSON.stringify(expectedReads)) {
         failures.push(`interactions: ${record.page} / ${record.action} (${record.context}) reads do not match fixture`);
       }
+      if (expectedStep.noRequests && (!Array.isArray(record.observedRequests) || record.observedRequests.length !== 0))
+        failures.push(`interactions: ${record.page} / ${record.action} (${record.context}) missing or nonempty observed request slice`);
     }
     if (!Number.isFinite(record.elapsedMs) || record.elapsedMs < 0) {
       failures.push(`interactions: ${record.page} / ${record.action} (${record.context}) has invalid elapsed time`);
@@ -1623,7 +1655,7 @@ export function assertAudit(audit, manifest, responses, origin, budgets = {}, {
       || !entry.chartDescription.includes(chartExpected.approximation))
       failures.push(`${where}: chart description lost its report identity, exact counters, table or approximation note`);
     if (!chartExpected || !entry.binding.includes(chartExpected.reportId) || !entry.binding.includes(chartExpected.jobId)
-      || !entry.binding.includes(chartExpected.runId) || !entry.binding.endsWith(chartExpected.revisionId ?? 'Not recorded'))
+      || !entry.binding.includes(chartExpected.runId) || !entry.binding.includes(chartExpected.revisionId))
       failures.push(`${where}: chart is not bound to the expected report, job, attempt and revision`);
     if (!chartExpected || entry.region?.name !== chartExpected.tableName || entry.region?.focusable !== true || entry.region?.visible !== true
       || !validRect(entry.region?.bounds) || !Number.isFinite(entry.region?.clientWidth) || entry.region.clientWidth <= 0

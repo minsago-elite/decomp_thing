@@ -10,7 +10,7 @@ import { engineContentReady, enginePageReady, isPlaywrightScreenshotCspViolation
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const fixtures = () => auditFixtures(repo, 'b'.repeat(64));
 const origin = 'http://127.0.0.1:1';
-function modeledPage(page, { omitRead, omitContent, hidden = false, status = 200 } = {}) {
+function modeledPage(page, { omitRead, omitContent, hidden = false, status = 200, onAction = () => {} } = {}) {
   const nodes = new Map(); const fulfilled = []; const actions = [];
   const document = {
     body: { innerText: page.rendered },
@@ -34,6 +34,7 @@ function modeledPage(page, { omitRead, omitContent, hidden = false, status = 200
         for (const check of step.content) if (check.selector !== omitContent) nodes.set(check.selector, {
           textContent: check.text, getClientRects: () => hidden ? [] : [{}],
         });
+        onAction(step, { nodes, fulfilled });
       } };
     },
   };
@@ -76,7 +77,7 @@ test('every layout and fresh focus navigation populates reads and distinct visib
       }
     }
   }
-  assert.equal(navigations, 182);
+  assert.equal(navigations, 196);
 });
 
 test('attempt shells and missing/hidden highlighted tokens cannot satisfy populated predicates', () => {
@@ -105,6 +106,30 @@ test('adapter rejects each missing content selector, unused/stale read and faile
       await assert.rejects(openEngineAuditPage(model.target, { origin, page, fulfilled: model.fulfilled }), /missing populated content|did not read/);
     }
   }
+});
+
+test('retained inspection rejects a 129th visible stdin byte and unexpected requests in the engine runner', async () => {
+  const page = fixtures().pages.find(page => page.name === 'retained exploration cases');
+  const inspect = page.preparation.find(step => step.noRequests);
+  const hex = inspect.content.find(check => check.exact);
+  assert.equal(hex.text.split(' ').length, 128);
+  const overflow = modeledPage(page, { onAction(step, { nodes }) {
+    if (step === inspect) nodes.get(hex.selector).textContent += ' aa';
+  } });
+  await assert.rejects(openEngineAuditPage(overflow.target, { origin, page, fulfilled: overflow.fulfilled }), /missing populated content/);
+  assert.equal(overflow.invoke(enginePageReady, { rendered: page.rendered, checks: [hex] }), false);
+  for (const extra of [
+    { method: 'GET', path: page.preparation[1].reads[0], status: 200 },
+    { method: 'POST', path: page.path.slice('/nested'.length, -'/evidence'.length) + '/recover', status: 201 },
+  ]) {
+    const model = modeledPage(page, { onAction(step, { fulfilled }) {
+      if (step === inspect) fulfilled.push(extra);
+    } });
+    await assert.rejects(openEngineAuditPage(model.target, { origin, page, fulfilled: model.fulfilled }), /unexpected requests/);
+  }
+  const model = modeledPage(page);
+  const records = await openEngineAuditPage(model.target, { origin, page, fulfilled: model.fulfilled });
+  assert.deepEqual(records.at(-1).observedRequests, []);
 });
 
 test('metadata timing deliberately does not claim explicit interactions', async () => {
@@ -157,7 +182,8 @@ test('HTTP fixture boundary serves native attachment bytes without reaching auth
     assert.equal(head.status, 200);
     assert.equal(head.headers.get('content-length'), String(bound.sourceBytes.length));
     assert.equal((await head.arrayBuffer()).byteLength, 0);
-    const exploration = await fetch(audit.origin + source.path.split('/revisions/')[0].replace('/nested/jobs/', '/nested/api/v1/jobs/') + '/reports/exploration');
+    const retainedPage = bound.pages.find(page => page.name === 'retained exploration cases');
+    const exploration = await fetch(audit.origin + retainedPage.path.replace('/nested/jobs/', '/nested/api/v1/jobs/').replace(/\/evidence$/, '/reports/exploration'));
     assert.equal(exploration.status, 200);
     const descriptor = (await exploration.json()).data.sourceArtifact;
     const projected = await fetch(audit.origin + descriptor.contentHref);

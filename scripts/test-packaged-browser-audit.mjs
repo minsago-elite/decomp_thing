@@ -113,8 +113,8 @@ function clean(captures = cleanCaptures) {
     chartBounds: { x: 0, y: 0, width: 300, height: 100, right: 300, bottom: 100 },
     chartSeries: fixtures.chartExpected.labels.map((label, index) => ({ label, bounds: { x: 0, y: 0, width: 300, height: 30, right: 300, bottom: 30 },
       svgBounds: { x: 0, y: 0, width: 300, height: 14, right: 300, bottom: 14 }, barWidth: index === 0 ? '100' : '50' })),
-    binding: `${fixtures.chartExpected.reportId} ${fixtures.chartExpected.jobId} ${fixtures.chartExpected.runId} ${fixtures.chartExpected.revisionId ?? 'Not recorded'}`,
-    chartDescription: [`${fixtures.chartExpected.reportId} ${fixtures.chartExpected.jobId} ${fixtures.chartExpected.runId} ${fixtures.chartExpected.revisionId ?? 'Not recorded'}`,
+    binding: `${fixtures.chartExpected.reportId} ${fixtures.chartExpected.jobId} ${fixtures.chartExpected.runId} ${fixtures.chartExpected.revisionId}`,
+    chartDescription: [`${fixtures.chartExpected.reportId} ${fixtures.chartExpected.jobId} ${fixtures.chartExpected.runId} ${fixtures.chartExpected.revisionId}`,
       `Expanded distinct exit/output signatures: ${fixtures.chartExpected.counts.expanded}. New distinct exit/output signatures: ${fixtures.chartExpected.counts.added}.`,
       fixtures.chartExpected.tableName, fixtures.chartExpected.approximation],
     region: { name: fixtures.chartExpected.tableName, focusable: true, visible: true, bounds: { x: 0, y: 0, width: 300, height: 100, right: 300, bottom: 100 }, clientWidth: 300, scrollWidth: 300 },
@@ -124,7 +124,7 @@ function clean(captures = cleanCaptures) {
   })));
   const interactions = auditViewports.flatMap(viewport => fixtures.pages.flatMap(page =>
     (page.preparation ?? []).map((step, stepIndex) => ({ page: page.name, action: step.action, stepIndex,
-      elapsedMs: 20, reads: [...step.reads], context: viewport.name }))));
+      elapsedMs: 20, reads: [...step.reads], ...(step.noRequests ? { observedRequests: [] } : {}), context: viewport.name }))));
   const timing = timingEvidence();
   const filterRequests = jobFilterEvidence().samples.map(sample => ({ method: 'GET', path: '/jobs', status: 200,
     query: sample.query, responseJobIds: [sample.expectedJobId], fulfillmentSucceeded: true }));
@@ -171,7 +171,7 @@ const verdict = (audit, served = responses) => assertAudit(audit, manifest, serv
 test('a clean audit with every packaged asset and the worker has no failures', () => {
   const audit = clean();
   assert.deepEqual(auditFixtures(repo, manifest.buildId).pages.map(page => page.name), auditPageNames);
-  assert.deepEqual([audit.layout.length, audit.contrast.length, audit.focus.length, audit.chart.length], [130, 52, 26, 10]);
+  assert.deepEqual([audit.layout.length, audit.contrast.length, audit.focus.length, audit.chart.length], [140, 56, 28, 10]);
   assert.deepEqual(verdict(audit), []);
 });
 
@@ -230,10 +230,10 @@ test('requires the rendered chart identity, exact table and geometry at every vi
   assert.match(verdict(missing).join('\n'), /chart: missing 1 coverage/);
   const screenshots = clean([]);
   assert.match(verdict(screenshots).join('\n'), /missing desktop or 400% packaged screenshot evidence/);
-  const revisionBound = clean();
-  revisionBound.chart[0].binding = revisionBound.chart[0].binding.replace('Not recorded', fileOpenContract.revisionId);
-  revisionBound.chart[0].chartDescription[0] = revisionBound.chart[0].binding;
-  assert.match(verdict(revisionBound).join('\n'), /chart is not bound to the expected report, job, attempt and revision/);
+  const missingRevision = clean();
+  missingRevision.chart[0].binding = missingRevision.chart[0].binding.replace(fileOpenContract.revisionId, 'Not recorded');
+  missingRevision.chart[0].chartDescription[0] = missingRevision.chart[0].binding;
+  assert.match(verdict(missingRevision).join('\n'), /chart is not bound to the expected report, job, attempt and revision/);
   const emptyBars = clean();
   for (const series of emptyBars.chart[0].chartSeries) series.barWidth = '0';
   assert.match(verdict(emptyBars).join('\n'), /visual bar widths do not represent the reported counts/);
@@ -435,7 +435,7 @@ test('interaction records match each fixture action and are summarized without a
     const page = interactionPages.find(entry => entry.name === pageName);
     for (const [stepIndex, step] of page.preparation.entries()) {
       chromiumAudit.interactions.push({ page: page.name, action: step.action, stepIndex,
-        elapsedMs: 11, reads: [...step.reads], context });
+        elapsedMs: 11, reads: [...step.reads], ...(step.noRequests ? { observedRequests: [] } : {}), context });
       chromiumAudit.timing.raw.interactions.push(11);
     }
   }
@@ -474,6 +474,13 @@ test('interaction records match each fixture action and are summarized without a
   duplicate.interactions[1] = structuredClone(duplicate.interactions[0]);
   assert.match(verdict(duplicate).join('\n'), /duplicate action/);
 
+  for (const observedRequests of [undefined, [{ method: 'GET', path: '/artifact', status: 200 }],
+    [{ method: 'POST', path: '/recover', status: 201 }]]) {
+    const audit = clean();
+    audit.interactions.find(entry => entry.action === 'Inspect case "seed_default"').observedRequests = observedRequests;
+    assert.match(verdict(audit).join('\n'), /missing or nonempty observed request slice/);
+  }
+
   const mismatchedRaw = clean();
   mismatchedRaw.timing.raw.interactions[0] += 1;
   assert.match(verdict(mismatchedRaw).join('\n'), /raw samples do not match interaction records/);
@@ -498,7 +505,7 @@ test('interaction records match each fixture action and are summarized without a
     const page = interactionPages.find(entry => entry.name === pageName);
     for (const [stepIndex, step] of page.preparation.entries()) {
       crossEngine.interactions.push({ page: page.name, action: step.action, stepIndex,
-        elapsedMs: 7, reads: [...step.reads], context });
+        elapsedMs: 7, reads: [...step.reads], ...(step.noRequests ? { observedRequests: [] } : {}), context });
       crossEngine.timing.raw.interactions.push(7);
     }
   }
@@ -530,7 +537,7 @@ test('Firefox/WebKit focus contexts derive from every prepared fixture page (#18
   const push = (audit, pageName, context) => {
     const page = interactionPages.find(entry => entry.name === pageName);
     for (const [stepIndex, step] of page.preparation.entries()) {
-      audit.interactions.push({ page: page.name, action: step.action, stepIndex, elapsedMs: 5, reads: [...step.reads], context });
+      audit.interactions.push({ page: page.name, action: step.action, stepIndex, elapsedMs: 5, reads: [...step.reads], ...(step.noRequests ? { observedRequests: [] } : {}), context });
       audit.timing.raw.interactions.push(5);
     }
   };
@@ -548,7 +555,7 @@ test('Firefox/WebKit focus contexts derive from every prepared fixture page (#18
   { page: 'source file', context: 'worker/CSP qualification' }];
   const legacyFailures = engineVerdict(hosted, legacy).join('\n');
   assert.match(legacyFailures, /unexpected action \["structure functions",0,"Refresh from the first page","focus light"\]/);
-  assert.match(legacyFailures, /requires 119 finite/);
+  assert.match(legacyFailures, /requires 104 finite/);
 
   // Missing focus record for structure functions fails closed.
   const missing = structuredClone(hosted);
@@ -1049,7 +1056,7 @@ test('fixtures bind one job, attempt and revision with long names and a self-con
 
 // Dependency-free DOM models test the actual measurement/predicate strings. These controls
 // are not browser rendering evidence; the packaged CI run supplies that qualification.
-function contentModel(page, { omitRead = null, omitContent = null, onRead = () => {} } = {}) {
+function contentModel(page, { omitRead = null, omitContent = null, onRead = () => {}, onAction = () => {} } = {}) {
   const nodes = new Map();
   const fulfilled = []; const actions = [];
   const document = {
@@ -1066,6 +1073,7 @@ function contentModel(page, { omitRead = null, omitContent = null, onRead = () =
           for (const check of step.content) if (check.selector !== omitContent) nodes.set(check.selector, {
             textContent: check.text, getClientRects: () => [{}],
           });
+          onAction(step, { nodes, fulfilled });
         },
       }));
       return nodes.has(selector) ? [nodes.get(selector)] : [];
@@ -1106,6 +1114,29 @@ test('preparation refuses missing rendered content or unused read fixtures', asy
       await assert.rejects(prepareAuditPage({ tab: null, page, ...model }), /content/);
     }
   }
+});
+
+test('retained inspection rejects a 129th visible stdin byte and any extra request', async () => {
+  const page = preparedPages.find(page => page.name === 'retained exploration cases');
+  const inspect = page.preparation.find(step => step.noRequests);
+  const hex = inspect.content.find(check => check.exact);
+  assert.equal(hex.text.split(' ').length, 128);
+  const overflow = contentModel(page, { onAction(step, { nodes }) {
+    if (step === inspect) nodes.get(hex.selector).textContent += ' aa';
+  } });
+  await assert.rejects(prepareAuditPage({ tab: null, page, ...overflow }), /Inspect case.*content/);
+  for (const extra of [
+    { method: 'GET', path: page.preparation[1].reads[0], status: 200 },
+    { method: 'POST', path: page.path.slice('/nested'.length, -'/evidence'.length) + '/recover', status: 201 },
+  ]) {
+    const model = contentModel(page, { onAction(step, { fulfilled }) {
+      if (step === inspect) fulfilled.push(extra);
+    } });
+    await assert.rejects(prepareAuditPage({ tab: null, page, ...model }), /unexpected requests/);
+  }
+  const clean = contentModel(page);
+  const records = await prepareAuditPage({ tab: null, page, ...clean });
+  assert.deepEqual(records.at(-1).observedRequests, []);
 });
 
 test('qualifyAudit prepares every fresh layout/contrast/focus navigation before measuring', async () => {
@@ -1155,7 +1186,7 @@ test('qualifyAudit prepares every fresh layout/contrast/focus navigation before 
       return current.evaluate(tab, expression);
     },
   }), error => error === completed);
-  assert.deepEqual(counts, { layout: 130, contrast: 52, focus: 52, chart: 10, navigations: 91, chartCaptureEvaluations: 4 });
+  assert.deepEqual(counts, { layout: 140, contrast: 56, focus: 56, chart: 10, navigations: 98, chartCaptureEvaluations: 4 });
   assert.deepEqual(calls.filter(([method]) => ['Emulation.setCPUThrottlingRate', 'Network.emulateNetworkConditions'].includes(method)), [
     ['Emulation.setCPUThrottlingRate', { rate: 4 }],
     ['Network.emulateNetworkConditions', { offline: false, latency: 100,
@@ -1211,8 +1242,18 @@ test('evidence fixtures preserve attempt identity, validation owner commitments 
   const page = fixtures.pages.find(page => page.name === 'attempt evidence');
   const api = page.path.slice('/nested'.length, -'/evidence'.length);
   const read = path => fixtures.respond('GET', api + path, 'application/json').document.data;
-  const exploration = read('/reports/exploration');
-  assert.deepEqual(exploration.binding, { jobId: fileOpenContract.jobId, runId: fixtures.runId, revisionId: null });
+  const chartReport = read('/reports/exploration');
+  assert.deepEqual(chartReport.binding, { jobId: fileOpenContract.jobId, runId: fixtures.runId, revisionId: fileOpenContract.revisionId });
+  assert.deepEqual(chartReport.sourceArtifact.binding, chartReport.binding);
+  assert.equal(fixtures.chartExpected.revisionId, chartReport.binding.revisionId);
+  const retainedPage = fixtures.pages.find(page => page.name === 'retained exploration cases');
+  const retainedApi = retainedPage.path.slice('/nested'.length, -'/evidence'.length);
+  const retainedRun = fixtures.respond('GET', retainedApi, 'application/json').document.data;
+  const exploration = fixtures.respond('GET', retainedApi + '/reports/exploration', 'application/json').document.data;
+  assert.notEqual(retainedRun.runId, fixtures.runId);
+  assert.notEqual(exploration.reportId, chartReport.reportId);
+  assert.equal(retainedRun.resultRevisionId, null);
+  assert.deepEqual(exploration.binding, { jobId: fileOpenContract.jobId, runId: retainedRun.runId, revisionId: null });
   assert.equal(exploration.producerSchemaVersion, null);
   assert.deepEqual(exploration.sourceArtifact.binding, exploration.binding);
   assert.ok(exploration.sourceArtifact.contentHref.startsWith('/nested/api/v1/'));
@@ -1239,13 +1280,15 @@ test('evidence fixtures preserve attempt identity, validation owner commitments 
   assert.equal(retained.observations[0].exitCode, 0);
   assert.equal(fixtures.respond('POST', artifactPath, '').status, 404);
   for (const name of ['attempt overview', 'attempt evidence']) {
-    const steps = fixtures.pages.find(page => page.name === name).preparation;
-    const index = steps.findIndex(step => step.action === 'Read retained case details');
-    assert.deepEqual(steps[index].reads, [artifactPath]);
-    assert.equal(steps[index + 1].action, 'Inspect case "seed_default"');
-    assert.deepEqual(steps[index + 1].reads, []);
-    assert.equal(steps[index + 1].content[0].text, 'Observed exit code: 0');
+    assert.ok(!fixtures.pages.find(page => page.name === name).preparation.some(step => step.noRequests));
   }
+  const steps = retainedPage.preparation;
+  assert.deepEqual(steps[0].reads, [retainedApi + '/reports/exploration']);
+  assert.deepEqual(steps[1].reads, [artifactPath]);
+  assert.equal(steps[2].action, 'Inspect case "seed_default"');
+  assert.deepEqual(steps[2].reads, []);
+  assert.equal(steps[2].noRequests, true);
+  assert.equal(steps[2].content[0].text, 'Observed exit code: 0');
   const history = read('/validation-history'), receipt = read('/reports/revision-validation');
   const owner = history.items[0];
   assert.equal(history.binding.runId, fixtures.runId);
