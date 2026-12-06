@@ -6,6 +6,7 @@ import { useBrowserAvailability } from '../session/useBrowserAvailability';
 import { ApiClientError, withApiFailureReference } from '../api/client';
 import { apiPath } from '../app/paths';
 import { formatExactTimestamp } from './metadataFormat';
+import { isDeletedJob } from '../shared/retainMetadata';
 import { LOG_BUFFER_LINES, LOG_PAGE_LINES, lastLine, mergeLogRange, visibleWindow, type AvailableLog, type LogBuffer } from './logBuffer';
 
 /** Fixed row geometry lets the viewport render only visible rows of a large buffer. */
@@ -26,8 +27,10 @@ function Time({ value }: { value: string | null }) {
  * server, nothing is parsed as markup or terminal control. Leaving the view aborts reads, stops
  * the follow timer and drops the buffer.
  */
-export function LogViewer({ jobId, runId, basePath }: { jobId: string; runId: string; basePath: string }) {
+export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string; runId: string; basePath: string; onDeleted?: (failure: unknown) => void }) {
   const { client } = usePrivateTransport(basePath);
+  // The latest route handler, so a long-lived read callback never reports a tombstone to a superseded view (#512).
+  const deletedHandler = useRef(onDeleted); deletedHandler.current = onDeleted;
   const availability = useBrowserAvailability();
   const [buffer, setBuffer] = useState<LogBuffer | null>(null);
   const [status, setStatus] = useState<Status>({ state: 'loading' });
@@ -44,6 +47,15 @@ export function LogViewer({ jobId, runId, basePath }: { jobId: string; runId: st
   const bufferRef = useRef<LogBuffer | null>(null);
   const pendingScroll = useRef<'end' | bigint | null>(null);
   const mounted = useRef(true);
+  // Generation of the deliberate recovery read (Check again or Retry) in flight. It owns that read until it settles or
+  // another intent supersedes it; the ref ignores same-turn repeat activations before any render.
+  const recovery = useRef<number | null>(null);
+  const [recovering, setRecovering] = useState(false);
+  const focusedRecoveryGeneration = useRef<number | null>(null);
+  // Each recovery control stays mounted (aria-disabled) while its read runs, so keyboard position survives the wait.
+  const checkButton = useRef<HTMLButtonElement>(null);
+  const retryButton = useRef<HTMLButtonElement>(null);
+  const oversizedNotice = useRef<HTMLParagraphElement>(null);
   const [attemptState, setAttemptState] = useState<string | null>(null);
   // Each completed follow read schedules the next one, including consecutive missing responses.
   const [followTick, setFollowTick] = useState(0);
@@ -57,6 +69,7 @@ export function LogViewer({ jobId, runId, basePath }: { jobId: string; runId: st
     for (const controller of requests.current) controller.abort();
     requests.current.clear();
     pendingScroll.current = null;
+    if (recovery.current !== null) { recovery.current = null; setRecovering(false); }
   }, []);
   const pause = (value: Follow = 'off') => {
     cancelReads();
@@ -105,16 +118,29 @@ export function LogViewer({ jobId, runId, basePath }: { jobId: string; runId: st
       if (changedSelection) pendingScroll.current = 'end';
       else if (scroll) pendingScroll.current = scroll();
       bufferRef.current = merged.buffer; setBuffer(merged.buffer);
-      setNotice(merged.replaced ? copy.replaced : merged.released > 0 ? textMessage(copy.released, { count: merged.released }) : '');
+      // Only a different digest is a different recording; a jump also discards the window.
+      const recordingChanged = previousSource !== undefined && previousSource !== data.sourceSha256;
+      setNotice(recordingChanged ? copy.replaced : merged.released > 0 ? textMessage(copy.released, { count: merged.released }) : '');
       setStatus({ state: 'ready' });
       return data;
     } catch (failure: unknown) {
       if (!current()) return null;
+      if (isDeletedJob(failure) && deletedHandler.current) { cancelReads(); followRef.current = 'off'; setFollow('off'); deletedHandler.current(failure); return null; }
       setError(withApiFailureReference(failure instanceof ApiClientError && failure.status === 401 ? copy.session : copy.failed, failure));
       followRef.current = 'off'; setFollow('off');
       if (!bufferRef.current) setStatus({ state: 'error' });
       return null;
-    } finally { requests.current.delete(controller); }
+    } finally {
+      requests.current.delete(controller);
+      // Recovery controls stay mounted during their read. Claim focus only if the reader still has one focused just
+      // before the result replaces it. This runs before that commit, so a browser blur dispatched while removing the
+      // control cannot mislead it, and a deliberate blur or move during the wait is respected.
+      const active = document.activeElement;
+      if (current() && active !== null && (active === checkButton.current || active === retryButton.current)) {
+        focusedRecoveryGeneration.current = ownGeneration;
+      }
+      if (recovery.current === ownGeneration) { recovery.current = null; if (mounted.current) setRecovering(false); }
+    }
   }, [client, jobId, runId, cancelReads]);
 
   useEffect(() => {
@@ -162,6 +188,17 @@ export function LogViewer({ jobId, runId, basePath }: { jobId: string; runId: st
     setScrollTop(element.scrollTop);
   });
 
+  // Restore keyboard focus when the recovery read commits, including immediate settlements.
+  useLayoutEffect(() => {
+    if (focusedRecoveryGeneration.current === null || status.state === 'loading') return;
+    const ownsRead = focusedRecoveryGeneration.current === generation.current;
+    focusedRecoveryGeneration.current = null;
+    const active = document.activeElement;
+    if (!ownsRead || (active !== null && active !== document.body)) return;
+    const target = viewport.current ?? checkButton.current ?? oversizedNotice.current ?? retryButton.current;
+    target?.focus();
+  }, [status]);
+
   const onScroll = () => {
     const element = viewport.current;
     if (!element) return;
@@ -183,24 +220,40 @@ export function LogViewer({ jobId, runId, basePath }: { jobId: string; runId: st
   const search = searchObservation?.sourceSha256 === buffer?.sourceSha256 ? searchObservation?.result : null;
   const rows = visibleWindow(scrollTop, LOG_VIEWPORT_PX, LOG_ROW_PX, displayed.length);
   const meta = buffer?.meta;
-  return <section aria-labelledby="log-title" aria-busy={status.state === 'loading'}>
+  // One deliberate recovery read per activation: a repeat while it is held neither starts nor supersedes a read.
+  const recover = (before?: () => void) => {
+    if (recovery.current !== null) return;
+    before?.();
+    void read({ tail: 'true', limit: '200' }, 'end', () => 'end');
+    recovery.current = generation.current;
+    setRecovering(true);
+  };
+  return <section aria-labelledby="log-title" aria-busy={status.state === 'loading' || recovering}>
     <h2 id="log-title">{copy.title}</h2>
     <p>{displayMessage(copy.boundary, { policy: <code>{copy.redactionPolicy}</code> })}</p>
     {status.state === 'loading' && <p role="status">{copy.loading}</p>}
     {status.state === 'missing' && <>
       <p role="status">{copy.missing}</p>
       <div class="job-actions">
-        <button type="button" onClick={() => { void read({ tail: 'true', limit: '200' }, 'end', () => 'end'); }}>{copy.checkAgain}</button>
+        <button type="button" ref={checkButton} aria-disabled={recovering || undefined} onClick={() => { recover(); }}>{copy.checkAgain}</button>
         {!finished && <button type="button" onClick={() => { pause(follow === 'on' ? 'off' : 'on'); }}>{follow === 'on' ? copy.pause : copy.follow}</button>}
       </div>
+      {recovering && <p role="status">{copy.loading}</p>}
       {follow === 'on' && !finished && <p>{copy.waitingForLog}</p>}
     </>}
-    {status.state === 'oversized' && <p role="status">{displayMessage(copy.oversized, { limit: status.limit })}</p>}
+    {status.state === 'oversized' && <p role="status" tabIndex={-1} ref={oversizedNotice}>{displayMessage(copy.oversized, { limit: status.limit })}</p>}
     {error && <p role="alert">{error}</p>}
+    {(status.state === 'error' || (status.state === 'loading' && recovering)) && <div key="retry" class="job-actions">
+      {/* A failure leaves this action in place and never replays; while its read runs it stays mounted and focusable.
+          The key keeps this one element across the loading/error status siblings that appear and disappear around it. */}
+      <button type="button" ref={retryButton} aria-disabled={recovering || undefined} onClick={() => {
+        recover(() => { setError(''); setStatus({ state: 'loading' }); });
+      }}>{copy.retry}</button>
+    </div>}
     {buffer && meta && <>
       <p>{displayMessage(copy.attempt, { run: <code>{meta.runId}</code>, state: meta.attempt.state, started: <Time value={meta.attempt.startedAt} />, ended: <Time value={meta.attempt.endedAt} /> })}</p>
       <p>{displayMessage(copy.provenance, { sha: <code>{meta.sourceSha256}</code>, bytes: meta.totalBytes, lines: meta.totalLines, redacted: meta.redactedLines, read: <Time value={meta.readAt} /> })}</p>
-      <p>{displayMessage(copy.retained, { first: buffer.firstLine.toString(), last: lastLine(buffer).toString(), total: buffer.totalLines.toString(), capacity: LOG_BUFFER_LINES })}</p>
+      {buffer.totalLines === 0n ? <p>{copy.empty}</p> : <p>{displayMessage(copy.retained, { first: buffer.firstLine.toString(), last: lastLine(buffer).toString(), total: buffer.totalLines.toString(), capacity: LOG_BUFFER_LINES })}</p>}
       {buffer.firstLine > 1n && <p>{copy.earlierHidden}</p>}
       {lastLine(buffer) < buffer.totalLines && <p>{copy.laterHidden}</p>}
       {meta.range.byteLimited && <p>{copy.byteLimited}</p>}
@@ -230,7 +283,7 @@ export function LogViewer({ jobId, runId, basePath }: { jobId: string; runId: st
           pendingScroll.current = buffer.firstLine;
           setFind(event.currentTarget.value);
         }} /></label>
-        <p>{find ? displayMessage(copy.findScope, { count: displayed.length, first: buffer.firstLine.toString(), last: lastLine(buffer).toString() }) : copy.findEmpty}</p>
+        {lines.length > 0 && <p>{find ? displayMessage(copy.findScope, { count: displayed.length, first: buffer.firstLine.toString(), last: lastLine(buffer).toString() }) : copy.findEmpty}</p>}
         <form onSubmit={event => {
           event.preventDefault();
           if (!query) return;

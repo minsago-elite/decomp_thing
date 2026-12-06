@@ -15,7 +15,12 @@ function fake({ bodyReply = () => ({ body, base64Encoded: false }), continueFaul
   const listeners = []; const calls = [];
   let evicted = false;
   const cdp = {
-    on(method, listener, session) { assert.equal(session, SESSION); if (method === 'Fetch.requestPaused') listeners.push(listener); },
+    on(method, listener, session) {
+      assert.equal(session, SESSION);
+      assert.equal(method, 'Fetch.requestPaused');
+      listeners.push(listener);
+      return () => listeners.splice(listeners.indexOf(listener), 1);
+    },
     async call(method, params, session) {
       assert.equal(session, SESSION); calls.push([method, params?.requestId ?? null]);
       if (method === 'Network.getResponseBody' && evicted) throw new Error('No data found for resource with given identifier');
@@ -27,7 +32,7 @@ function fake({ bodyReply = () => ({ body, base64Encoded: false }), continueFaul
   };
   const pause = (id, overrides = {}) => { for (const l of listeners) l({ requestId: `F${id}`, networkId: id, resourceType: 'Fetch',
     request: { url: url(), method: 'GET' }, responseStatusCode: 200, ...overrides }); };
-  return { cdp, calls, pause, continued: () => calls.filter(([m]) => m === 'Fetch.continueResponse').map(([, id]) => id) };
+  return { cdp, calls, pause, listeners, continued: () => calls.filter(([m]) => m === 'Fetch.continueResponse').map(([, id]) => id) };
 }
 
 test('late eviction: Network body read after render fails, the response-stage capture still binds', async () => {
@@ -47,6 +52,7 @@ test('every paused response, including foreign ones, is continued exactly once',
   assert.deepEqual(f.continued().sort(), ['FN1', 'FX', 'FY']);
   assert.equal(f.calls.filter(([m]) => m === 'Fetch.getResponseBody').length, 1);
   assert.equal(f.calls.filter(([m]) => m === 'Fetch.disable').length, 1);
+  assert.equal(f.listeners.length, 0, 'Release removes the capture listener');
 });
 
 test('rejects a missing capture for the selected response', async () => {
@@ -94,6 +100,7 @@ test('a failed response-stage read keeps its original error and still continues'
   f.pause('N1'); await c.release();
   await assert.rejects(c.bodyFor('N1', query), (e) => e === error);
   assert.deepEqual(f.continued(), ['FN1']);
+  assert.equal(f.listeners.length, 0);
 });
 
 test('a failed continuation makes the capture ineligible', async () => {
@@ -128,4 +135,5 @@ test('reading before release, overflow and disable failure are refused without m
   f.pause('N1');
   await assert.rejects(c.release(), (e) => e === fault);
   assert.deepEqual(f.continued(), ['FN1']);
+  assert.equal(f.listeners.length, 0);
 });

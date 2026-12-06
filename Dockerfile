@@ -44,7 +44,11 @@ COPY frontend/package.json ./frontend/package.json
 RUN bash scripts/install-frontend-node.sh /opt/frontend-node
 ENV PATH="/opt/frontend-node/bin:${PATH}"
 COPY . .
-RUN --mount=type=cache,target=/root/.gradle ./gradlew --no-daemon installDist
+# Gradle's native HTTP retry is intentionally limited to transient repository
+# failures; the script documents its jittered window and bounds the one complete
+# archival build invocation.
+RUN --mount=type=cache,target=/root/.gradle \
+    sh scripts/archival-gradle-install.sh
 
 FROM toolchain AS runtime
 

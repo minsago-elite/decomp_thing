@@ -141,10 +141,10 @@ button, .button-link {
   text-align: center;
   text-decoration: none;
 }
-button:hover:not(:disabled), .button-link:hover { border-color: var(--accent); background: var(--selected); }
+button:hover:not(:disabled, [aria-disabled="true"]), .button-link:hover { border-color: var(--accent); background: var(--selected); }
 button[type="submit"], .button-primary { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
-button[type="submit"]:hover:not(:disabled), .button-primary:hover { border-color: var(--accent-hover); background: var(--accent-hover); }
-button:disabled { cursor: not-allowed; border-color: var(--line); background: var(--surface-sunken); color: var(--disabled); }
+button[type="submit"]:hover:not(:disabled, [aria-disabled="true"]), .button-primary:hover { border-color: var(--accent-hover); background: var(--accent-hover); }
+button:disabled, button[aria-disabled="true"] { cursor: not-allowed; border-color: var(--line); background: var(--surface-sunken); color: var(--disabled); }
 input:not([type="checkbox"], [type="radio"], [type="file"], [type="range"]), select, textarea {
   min-width: 0;
   min-height: 2.75rem;
@@ -256,6 +256,17 @@ main a + button, main button + button, main button + a { margin-inline-start: 0.
 .job-facts { display: grid; grid-template-columns: minmax(7rem, 12rem) minmax(0, 1fr); gap: 0.35rem 1.25rem; margin: 0.5rem 0; overflow-wrap: anywhere; }
 .job-facts dt { color: var(--muted); font-weight: 600; }
 .job-facts dd { margin: 0; }
+.workflow-launch fieldset { margin: 1rem 0; padding: 1rem; border: 1px solid var(--line); border-radius: var(--radius-panel); background: var(--surface); min-width: 0; }
+.workflow-launch legend { padding: 0 0.25rem; font-weight: 650; }
+.launch-option { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.25rem 0.6rem; align-items: start; padding: 0.6rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.launch-option input { width: 1.25rem; height: 1.25rem; margin: 0.15rem 0 0; }
+.launch-option label { font-weight: 600; }
+.launch-facts { grid-column: 2; color: var(--muted); }
+.launch-facts p, .launch-limit p { margin: 0.25rem 0; }
+.launch-limit { display: grid; gap: 0.3rem; margin: 0.75rem 0; max-width: 28rem; }
+.launch-limit input, .workflow-launch select { min-width: 0; width: 100%; min-height: 44px; padding: 0.6rem; border: 1px solid var(--control-line); border-radius: var(--radius-control); color: inherit; background: var(--surface); }
+.launch-limit input[aria-invalid="true"], .field-error { border-color: var(--danger); color: var(--danger); }
+.workflow-launch button[type="submit"] { min-height: 44px; }
 
 .upload-panel { margin-bottom: 2rem; padding: 1.25rem 1.5rem; border: 1px solid var(--line); border-radius: var(--radius-panel); background: var(--surface); overflow-wrap: anywhere; }
 .upload-panel > h2:first-child { margin-top: 0; }
@@ -290,12 +301,27 @@ main a + button, main button + button, main button + a { margin-inline-start: 0.
 .capability-reports > li + li { margin-top: 0.5rem; }
 .capability-reports .job-facts { margin: 0.35rem 0 0; font-size: 0.875rem; }
 .capability-heading { font-weight: 600; }
+/*
+ * Workflow options and their nested fact lists reflow on the space they actually get, not the
+ * viewport: beside the 13rem navigation, a 48rem viewport leaves too little width for two nested
+ * two-column grids (#503). Below these widths each grid becomes a single column.
+ */
+.availability-list { container: workflow-options / inline-size; }
+.capability-reports > li { container: capability-report / inline-size; }
+@container workflow-options (width < 40rem) {
+  .availability-list > li { grid-template-columns: minmax(0, 1fr); }
+}
+@container capability-report (width < 28rem) {
+  .capability-reports .job-facts { grid-template-columns: minmax(0, 1fr); gap: 0.1rem; }
+  .capability-reports .job-facts dd + dt { margin-top: 0.5rem; }
+}
 
 /* Activity and retained evidence */
 .activity-filters { min-width: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: 0.85rem 1rem; margin: 1.5rem 0; padding: 1rem; border: 1px solid var(--control-line); border-radius: var(--radius-panel); background: var(--surface); }
 .activity-filters label { display: grid; gap: 0.35rem; min-width: 0; }
 .activity-filters input, .activity-filters select { width: 100%; }
 .activity-filters p { grid-column: 1 / -1; margin: 0; }
+.attempt-controls-scope { overflow-wrap: anywhere; }
 .activity-row { overflow-wrap: anywhere; margin-bottom: 1.25rem; padding-bottom: 1.25rem; border-bottom: 1px solid var(--line); }
 .retained-cases { min-width: 0; margin-block: 1.5rem; overflow-wrap: anywhere; }
 .retained-cases button, .retained-cases select { max-width: 100%; }

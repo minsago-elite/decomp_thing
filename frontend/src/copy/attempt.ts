@@ -151,7 +151,16 @@ export const activityRowCopy = {
   "permissionDigest": "Permission request digest",
   "messageChunkDigest": "Message chunk SHA-256",
   "changedFileDigest": "Reported changed-file SHA-256",
-  "toolCallDigest": "Tool call digest"
+  "toolCallDigest": "Tool call digest",
+  permissionRecorded: 'Recorded permission decision',
+  permissionDecisions: {
+    allow_once: 'allowed once',
+    allow_session: 'allowed for the agent session',
+    deny: 'denied',
+    cancelled: 'cancelled',
+  },
+  permissionNotRecorded: 'not recorded',
+  permissionReadOnly: 'Operator decisions are unavailable in this view.',
 } as const;
 
 export const observedUsageCopy = {
@@ -317,7 +326,7 @@ export const explorationCasesCopy = {
 } as const;
 
 export const runCopy = {
-  thisJobWasDeleted: "This attempt’s job was deleted. Its files were removed and cannot be recovered.",
+  thisJobWasDeleted: "This attempt’s job was deleted from the library and cannot be recovered. This page has not observed whether file cleanup finished.",
   attemptViews: 'Attempt views', overviewView: 'Overview', activityView: 'Activity', evidenceView: 'Evidence', logsView: 'Build log',
   activityTitle: 'Attempt activity', evidenceTitle: 'Attempt evidence', logsTitle: 'Attempt build log',
   "wallClockLimit": "{value} milliseconds",
@@ -346,6 +355,14 @@ export const runCopy = {
   "openPreviousAttempt": "Open previous attempt",
   "recordedHarnessCapability": "Recorded harness capability",
   "harnessCapabilityNotRecorded": "Not recorded for this attempt",
+  "recordedLaunchOption": "Recorded launch option",
+  "recordedLaunchMode": "Recorded launch mode",
+  "launchSelectionNotRecorded": "Launch option was not recorded for this attempt.",
+  "launchModeTools": "local tools ({mode})",
+  "launchModeAgent": "configured agent ({mode})",
+  "launchModeEvidenceOnly": "evidence only ({mode})",
+  "recordedEvidenceOnlyLimitations": "This attempt was explicitly started in evidence-only mode. It builds sources from analysis evidence alone; functions it cannot recover remain unresolved stubs, so the result usually behaves differently from the original. Evidence-only mode is never substituted for an unavailable agent.",
+  "recordedLaunchSelectionBoundary": "The launch option and mode come from the persisted attempt configuration. Retry and resume keep them and are refused if that option has changed; they do not describe the current server configuration.",
   "recordedHarnessBoundary": "This identity comes from the persisted attempt configuration. It does not identify the current server configuration, verify authentication or establish readiness.",
   "recordedLimits": "Recorded limits",
   "wallClockLimit2": "Wall-clock limit",

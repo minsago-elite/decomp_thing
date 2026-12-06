@@ -4,6 +4,13 @@ export const archiveCopy = {
   distinction: 'This is the generated source archive of this revision: a ZIP of the reconstructed source tree for independent extraction and rebuild. It is not the application JAR that runs this workbench.',
   inspect: 'Show source archive status',
   refresh: 'Refresh source archive status',
+  // Verification refusals that establish the displayed digest, label and download no longer describe the retained
+  // archive. Each withdraws them; only an explicit Refresh reads the current state.
+  withdrawn: {
+    ARCHIVE_CHANGED: 'The archive changed. Refresh source archive status to see the current digest.',
+    ARCHIVE_NOT_FOUND: 'The source archive is no longer retained for this attempt, so its digest and download were withdrawn. Refresh source archive status to see the current state.',
+    ARCHIVE_TOO_LARGE: 'The retained archive now exceeds the 64 MiB verifier limit, so its digest and download were withdrawn. Refresh source archive status to see the current state.',
+  },
   loading: 'Reading source archive status…',
   identity: 'Source archive identity',
   revision: 'Revision', sourceCommitment: 'Source commitment',
@@ -43,6 +50,8 @@ export const archiveCopy = {
   },
   boundary: 'Verification checks that the ZIP extracts safely, that its payload equals this revision’s source tree with no repository metadata, and that the recorded build contract matches the retained executable. It does not compile or run anything and does not establish behavioral fidelity. Verification results last until the server restarts.',
   verify: 'Verify archive integrity',
+  submitting: 'Verification operation: requesting…',
+  pollingStopped: 'Automatic verification updates stopped after {count} checks. Refresh source archive status to see the latest result.',
   operation: 'Verification operation: {state}.',
   operationStates: { queued: 'queued', running: 'running', cancelling: 'cancelling', completed: 'completed', failed: 'failed', cancelled: 'cancelled', interrupted: 'interrupted', 'recovery-required': 'recovery required' },
   downloadVerified: 'Download the verified source archive (ZIP)',
