@@ -66,7 +66,12 @@ require_extension_owner() {
 if [[ "$mode" == collect ]]; then
   mkdir -p "$evidence"
   collection_errors=0
-  : > "$evidence/collection-errors.log"
+  # Refuse a pre-existing error log rather than opening a controller-owned symlink.
+  if [[ -L "$evidence/collection-errors.log" ]]; then
+    echo 'collection-errors.log is a symbolic link' >&2
+    exit 1
+  fi
+  (set -o noclobber; : > "$evidence/collection-errors.log")
   collect_item() {
     local label="$1" status
     shift
@@ -74,68 +79,79 @@ if [[ "$mode" == collect ]]; then
     collection_errors=$((collection_errors + 1))
     printf '%s failed (exit %s)\n' "$label" "$status" | tee -a "$evidence/collection-errors.log" >&2
   }
+  collect_to() {
+    local destination="$1"
+    shift
+    # Leave pre-existing links in place for the digest helper to diagnose.
+    [[ ! -L "$destination" ]] || return 1
+    "$@"
+  }
   collect_capacity() {
-    df -h "$2" && df -i "$2" && findmnt --json --target "$2"
+    local destination="$1" selected="$2"
+    [[ ! -L "$destination" ]] || return 1
+    (df -h "$selected" && df -i "$selected" && findmnt --json --target "$selected") > "$destination"
   }
   # Each source is independent. Preserve all obtainable records even if a failed capture left
   # changing files or one archive fails; a nonzero final status forbids trusted scratch reset.
   if sudo -n test -d "$private"; then
     if require_private_directory "$private"; then
-      collect_item 'private journals and controller records' sudo -n tar --one-file-system --numeric-owner --acls --xattrs \
+      collect_item 'private journals and controller records' collect_to "$evidence/private-records.tar.gz" \
+        sudo -n tar --one-file-system --numeric-owner --acls --xattrs \
         -czf "$evidence/private-records.tar.gz" -C "$private" .
-      if sudo -n test -f "$private/report/qualification.json"; then
-        collect_item 'qualification report' sudo -n install -o "$(id -u)" -g "$(id -g)" -m 0644 \
-          "$private/report/qualification.json" "$evidence/qualification.json"
-      fi
+      collect_item 'qualification report and orchestration declaration' python3 \
+        "$project_root/scripts/collect-gcc-metadata-qualification.py" "$private/report" "$evidence" \
+        "${DECOMP_GCC_METADATA_CAPTURE_OUTCOME:-}"
     else
       collection_errors=$((collection_errors + 1))
       printf '%s\n' 'private record root failed its owner/path checks' >> "$evidence/collection-errors.log"
     fi
+  elif [[ "${DECOMP_GCC_METADATA_CAPTURE_OUTCOME:-}" == success ]]; then
+    collection_errors=$((collection_errors + 1))
+    printf '%s\n' 'completed capture has no private record root' >> "$evidence/collection-errors.log"
   fi
   for selected in first replay; do
     selected_mount="$first"
     if [[ "$selected" == replay ]]; then selected_mount="$replay"; fi
     if mountpoint --quiet "$selected_mount"; then
-      collect_item "$selected scratch records" sudo -n tar --one-file-system --numeric-owner --acls --xattrs \
+      collect_item "$selected scratch records" collect_to "$evidence/$selected-scratch.tar.gz" \
+        sudo -n tar --one-file-system --numeric-owner --acls --xattrs \
         -czf "$evidence/$selected-scratch.tar.gz" -C "$selected_mount" .
-      collect_item "$selected scratch host state" collect_capacity "$selected" "$selected_mount" \
-        > "$evidence/$selected-scratch-host.txt"
+      collect_item "$selected scratch host state" collect_capacity "$evidence/$selected-scratch-host.txt" "$selected_mount"
     fi
   done
   if sudo -n test -f "$deployment"; then
-    collect_item 'trusted deployment' sudo -n install -o "$(id -u)" -g "$(id -g)" -m 0644 "$deployment" "$evidence/deployment.json"
+    collect_item 'trusted deployment' collect_to "$evidence/deployment.json" \
+      sudo -n install -o "$(id -u)" -g "$(id -g)" -m 0644 "$deployment" "$evidence/deployment.json"
   fi
   if [[ -f "$installation/lib/kotlin-boot-classpath-reference-v1.json" ]]; then
-    collect_item 'installed classpath reference' cp -- "$installation/lib/kotlin-boot-classpath-reference-v1.json" \
+    collect_item 'installed classpath reference' collect_to "$evidence/installed-classpath-reference.json" \
+      cp -- "$installation/lib/kotlin-boot-classpath-reference-v1.json" \
       "$evidence/installed-classpath-reference.json"
   fi
   # Finalize even partial archives before upload. This runs independently of earlier failures.
   for archive in "$evidence"/*.tar.gz; do
-    [[ -e "$archive" ]] || continue
+    [[ -e "$archive" && ! -L "$archive" ]] || continue
     collect_item "archive owner $archive" sudo -n chown "$(id -u):$(id -g)" -- "$archive"
     collect_item "archive permissions $archive" sudo -n chmod 0644 -- "$archive"
   done
-  write_artifact_digests() (
-    cd "$evidence" || exit 1
-    shopt -s nullglob
-    files=(*.json *.log *.tar.gz *.env *-host.txt)
-    ((${#files[@]} > 0)) || exit 1
-    sha256sum -- "${files[@]}"
-  )
-  collect_item 'evidence digest manifest' write_artifact_digests > "$evidence/artifact-sha256.txt"
+  # The digest helper records its own entry errors before hashing the error log.
+  if ! python3 "$project_root/scripts/collect-gcc-metadata-qualification.py" --digest "$evidence"; then
+    collection_errors=$((collection_errors + 1))
+  fi
   ((collection_errors == 0))
   exit
 fi
 
 if [[ "$mode" == cleanup ]]; then
   require_extension_owner
-  sudo -n test -f "$private/report/qualification.json"
   for selected_mount in "$first" "$replay"; do
     if mountpoint --quiet "$selected_mount"; then
       echo 'metadata runtime cleanup requires both dedicated scratch mounts to be released first' >&2
       exit 1
     fi
   done
+  require_private_directory "$private"
+  python3 "$project_root/scripts/collect-gcc-metadata-qualification.py" --verify "$private/report"
   # This is the fresh, run-marked extension inside the existing application installation. No
   # profile inputs, journals, scratch evidence or unrelated runner paths are removed here.
   sudo -n rm -rf --one-file-system -- "$extension"

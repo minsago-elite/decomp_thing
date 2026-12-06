@@ -660,6 +660,12 @@ try {
   const sourcesFixture = values.mode === 'sources' ? await seedSources(data) : null;
   const restartFixture = values.mode === 'restart' ? await seedHistory(data) : null;
   const scaleFixture = values.mode === 'scale' ? await seedScale(data) : null;
+  if (scaleFixture) {
+    // The persisted-library fixture must predate the server's two-second storage freshness check.
+    // Finish fixture preparation before launching any JVM or starting the cold-load measurements.
+    report.scaleFixtureSettleMs = 2_500;
+    await delay(report.scaleFixtureSettleMs);
+  }
   const gitScaleFixture = values.mode === 'git-scale' ? await seedGitScale({ repo, root }) : null;
   const structureFixture = values.mode === 'structure' ? await seedStructure(data) : null;
   const liveFixture = values.mode === 'live' ? await seedLive(data) : null;
