@@ -35,14 +35,14 @@ export async function openEngineAuditPage(target, { origin, page, fulfilled, con
   await target.waitForFunction(enginePageReady, { rendered: page.rendered }, { timeout: 30000 });
   const interactions = [];
   if (!prepare) return interactions; // Initial-route metadata timing is not explicit-read coverage.
-  for (const step of page.preparation ?? []) {
+  for (const [stepIndex, step] of (page.preparation ?? []).entries()) {
     const before = fulfilled.length;
     const started = Date.now();
     await target.getByRole('button', { name: step.action, exact: true }).click();
     await target.waitForFunction(engineContentReady, step.content, { timeout: 30000 });
     for (const path of step.reads) assert.ok(fulfilled.slice(before).some(entry =>
       entry.method === 'GET' && entry.path === path && entry.status === 200), `${page.name}: ${step.action} did not read ${path}`);
-    interactions.push({ page: page.name, action: step.action, elapsedMs: Date.now() - started, reads: step.reads, context });
+    interactions.push({ page: page.name, action: step.action, stepIndex, elapsedMs: Date.now() - started, reads: step.reads, context });
   }
   await target.waitForFunction(enginePageReady, { rendered: page.rendered,
     checks: (page.preparation ?? []).flatMap(step => step.content) }, { timeout: 30000 });
@@ -75,7 +75,8 @@ export async function serveEngineAuditFixtures(packagedOrigin, fixtures, fulfill
       const body = response.bytes ?? Buffer.from(JSON.stringify(response.document));
       outgoing.writeHead(response.status, { 'Content-Type': response.contentType ?? 'application/json; charset=utf-8',
         'Content-Length': body.length, 'X-Request-ID': response.document?.requestId ?? 'request_audit_download',
-        'Cache-Control': 'no-store', ...(response.bytes ? { 'Content-Disposition': `attachment; filename="${fixtures.sourceName}"` } : {}) });
+        'Cache-Control': 'no-store', ...(response.bytes ? { 'Content-Disposition': `attachment; filename="${fixtures.sourceName}"` } : {}),
+        ...response.headers });
       outgoing.end(incoming.method === 'HEAD' ? undefined : body);
       return;
     }

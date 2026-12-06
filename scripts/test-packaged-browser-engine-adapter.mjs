@@ -76,7 +76,7 @@ test('every layout and fresh focus navigation populates reads and distinct visib
       }
     }
   }
-  assert.equal(navigations, 168);
+  assert.equal(navigations, 182);
 });
 
 test('attempt shells and missing/hidden highlighted tokens cannot satisfy populated predicates', () => {
@@ -157,6 +157,14 @@ test('HTTP fixture boundary serves native attachment bytes without reaching auth
     assert.equal(head.status, 200);
     assert.equal(head.headers.get('content-length'), String(bound.sourceBytes.length));
     assert.equal((await head.arrayBuffer()).byteLength, 0);
+    const exploration = await fetch(audit.origin + source.path.split('/revisions/')[0].replace('/nested/jobs/', '/nested/api/v1/jobs/') + '/reports/exploration');
+    assert.equal(exploration.status, 200);
+    const descriptor = (await exploration.json()).data.sourceArtifact;
+    const projected = await fetch(audit.origin + descriptor.contentHref);
+    assert.equal(projected.status, 200);
+    const retained = bound.respond('GET', descriptor.contentHref.slice('/nested/api/v1'.length), 'application/octet-stream');
+    for (const [name, value] of Object.entries(retained.headers)) assert.equal(projected.headers.get(name), value, name);
+    assert.ok(Buffer.from(await projected.arrayBuffer()).equals(retained.bytes));
     const unknown = await fetch(audit.origin + '/nested/api/v1/unknown');
     assert.equal(unknown.status, 404);
     assert.deepEqual(unmapped, ['GET /unknown']);
