@@ -6,7 +6,7 @@ default; this component does not yet select or implement a built-in workflow har
 
 `ModelRequest` snapshots messages, registered tool definitions, call limits and cancellation.
 It carries no provider URL, model configuration or authorization header. Messages can contain
-assistant tool requests and correlated tool results. Tool parameters and arguments are JSON
+assistant tool requests and correlated tool results. Each tool definition includes its explicit schema version and successful-result schema. Results retain the raw text or JSON object encoding and the call ID; neutral result identities bind the registered name and version. Tool parameters and arguments are JSON
 objects; provider-specific function envelopes are confined to the adapter. A proposed tool call
 does not grant filesystem or process authority and a model finish reason does not accept a revision.
 
@@ -35,7 +35,7 @@ refused before dispatch if its serialized request cannot fit the remaining allow
 is checked for nonnegative counts and the configured output-token ceiling.
 
 The combined input/output totals retain separate reported and estimated subtotals in shared
-`AgentUsage`, built-in receipt evidence, journal responses/failures, checkpoint state (version 4)
+`AgentUsage`, built-in receipt evidence, journal responses/failures, checkpoint state (version 5)
 and invocation archives (schema version 2). Workflow metering and presentation expose the known
 subtotals alongside the combined totals, including known accounting on failed receipts.
 Unknown counts are not synthesized and counts with unknown provenance are not relabeled. The legacy estimated flag means at least one estimated attempt contributed;

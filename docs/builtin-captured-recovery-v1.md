@@ -12,7 +12,7 @@ baseline. This distinction preserves exact before/after hashes and lets a later 
 an earlier patch instead of treating that patch as accepted source.
 
 The tool session hashes a detached snapshot of the actual captured filesystem while callbacks are
-open. As earlier schemas did, checkpoint state schema 4 binds the repair resource budget and the bounded
+open. As earlier schemas did, checkpoint state schema 5 binds the repair resource budget and the bounded
 sink's effective replacement allowlist. Changing either prevents restoration/provider execution
 even if the request's path rules and model-visible tool schemas remain unchanged. The current schema also
 binds the provider and model identity exposed by the actual provider instance, the logical stage

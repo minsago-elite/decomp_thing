@@ -73,7 +73,7 @@ internal class BuiltinFilesystemDispatcher(
     }
 
     internal companion object {
-        private fun definition(name: String, description: String, extra: Map<String, JsonObject>) = ModelToolDefinition(name, description,
+        private fun definition(name: String, description: String, extra: Map<String, JsonObject>) = BuiltinToolSchemas.definition(name, description,
             buildJsonObject {
                 put("type", "object"); put("additionalProperties", false)
                 putJsonObject("properties") { put("root", stringSchema()); put("path", stringSchema()); extra.forEach { (key, value) -> put(key, value) } }

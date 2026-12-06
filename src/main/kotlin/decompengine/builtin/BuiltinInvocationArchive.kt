@@ -253,15 +253,38 @@ internal fun verifyBuiltinInvocationArchive(bytes: ByteArray, identity: BuiltinI
     else check(usage.keys.intersect(BUILTIN_USAGE_SUBTOTAL_KEYS).isEmpty())
     if (outcome.startsWith("failed-")) check(resultDigest == agentFileChangeSetSha256(emptyList()))
     val candidateComplete = inspection.complete && !inspection.indeterminate && cleanup && expectedStop == AgentStopReason.COMPLETED
-    verifyBuiltinArchiveActions(inspection.records, receipt, candidateComplete, reconciled)
+    verifyBuiltinArchiveActions(inspection.records, receipt, candidateComplete, reconciled, limits.maximumRecordBytes)
     VerifiedBuiltinInvocationArchive(identity.binding.requestSha256, identity.promptSha256, resultDigest, outcome,
         candidateComplete,
         inspection.indeterminate, changes, commitment)
 }
 
 /** Rebuild action correlation and successful-invocation accounting without trusting receipt claims. */
-private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: JsonObject, candidateComplete: Boolean, reconciled: Boolean) {
+private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: JsonObject, candidateComplete: Boolean,
+    reconciled: Boolean, maximumRecordBytes: Int) {
     var definitions = emptyMap<String, JsonObject>()
+    var definitionVersions = emptyMap<String, JsonElement?>()
+    var resultSchemas = emptyMap<String, JsonObject>()
+    // Checkpoints establish the format for their segment, even before its first model request.
+    // Older non-resumable checkpoints omit a version; their nonempty tool inventory establishes it.
+    var segmentVersioned: Boolean? = null
+    var mayUpgradeAtResume = false
+    fun observeToolFormat(context: JsonObject, checkpointVersion: Boolean? = null): List<JsonObject> {
+        val tools = context.getValue("tools").jsonArray.map { it.jsonObject }
+        check(tools.all { ("schemaVersion" in it) == ("resultSchema" in it) })
+        val versioned = tools.any { "schemaVersion" in it }
+        check(tools.all { ("schemaVersion" in it) == versioned })
+        if (checkpointVersion != null && tools.isNotEmpty()) check(versioned == checkpointVersion)
+        // An empty inventory is format-neutral unless a checkpoint explicitly specifies its version.
+        val observed = checkpointVersion ?: versioned.takeIf { tools.isNotEmpty() }
+        if (observed != null) {
+            check(segmentVersioned == null || segmentVersioned == observed ||
+                (segmentVersioned == false && observed && mayUpgradeAtResume))
+            segmentVersioned = observed
+        }
+        mayUpgradeAtResume = false
+        return tools
+    }
     var proposals = emptyList<JsonObject>()
     var policy: JsonObject? = null
     var activeTool: JsonObject? = null
@@ -291,9 +314,26 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
             BuiltinJournalKind.MODEL_REQUEST -> {
                 check(!failureRecorded)
                 modelCalls++; attempts = 1
-                val tools = value.getValue("context").jsonObject.getValue("tools").jsonArray.map { it.jsonObject }
+                val tools = observeToolFormat(value.getValue("context").jsonObject)
                 check(tools.map { it.getValue("name").jsonPrimitive.content }.distinct().size == tools.size)
                 definitions = tools.associate { it.getValue("name").jsonPrimitive.content to it.getValue("parameters").jsonObject }
+                definitionVersions = tools.associate { it.getValue("name").jsonPrimitive.content to it["schemaVersion"] }
+                resultSchemas = tools.mapNotNull { tool ->
+                    val version = tool["schemaVersion"]
+                    check((version == null) == (tool["resultSchema"] == null))
+                    val name = tool.getValue("name").jsonPrimitive.content
+                    if (version == null) null else {
+                        val number = version.jsonPrimitive.int
+                        check(number > 0 && version == JsonPrimitive(number))
+                        val schema = tool.getValue("resultSchema").jsonObject
+                        check(schema["type"] in setOf(JsonPrimitive("string"), JsonPrimitive("object")))
+                        validateArchivedResultSchema(schema)
+                        BuiltinToolSchemas.registeredResult(name)?.let {
+                            check(number == 1 && schema == it)
+                        }
+                        name to schema
+                    }
+                }.toMap()
                 proposals = emptyList(); policy = null
             }
             BuiltinJournalKind.MODEL_RETRY -> { check(!failureRecorded); modelCalls++; attempts++ }
@@ -316,12 +356,33 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
                 reconciledUsage += readModelUsage(value.getValue("usage").jsonObject)
             }
             BuiltinJournalKind.CHECKPOINT -> {
+                val resumeState = value["resumeState"]?.jsonObject
+                val checkpoint = resumeState ?: value
+                val format = resumeState?.let {
+                    when (it.getValue("version")) {
+                        JsonPrimitive(1), JsonPrimitive(2), JsonPrimitive(3), JsonPrimitive(4) -> false
+                        JsonPrimitive(BUILTIN_CHECKPOINT_STATE_VERSION) -> true
+                        else -> error("Unsupported archived checkpoint version")
+                    }
+                }
+                observeToolFormat(checkpoint.getValue("context").jsonObject, format)
                 if (reconciled) {
-                    val checkpoint = value["resumeState"]?.jsonObject ?: value
                     val usage = checkpoint.getValue("usage").jsonObject
                     if (index <= legacyThrough) checkLegacyAggregate(usage, reconciledUsage)
                     else check(readModelUsage(usage) == reconciledUsage)
                 }
+            }
+            BuiltinJournalKind.RESUME -> {
+                // A transition is legal only at the start of a genuinely resumed segment,
+                // linked to the immediately preceding resumable checkpoint.
+                val previous = checkNotNull(records.getOrNull(index - 1))
+                check(previous["kind"] == JsonPrimitive("CHECKPOINT"))
+                check(value["checkpointHeadSha256"] == previous["sha256"] && value["checkpointRecords"] == JsonPrimitive(index))
+                // The journal link alone cannot establish a resumable state. Use the exact same
+                // envelope and state-digest gate as live restoration before authorizing migration.
+                verifyResumeCheckpointPayload(previous.getValue("payload").jsonObject, maximumRecordBytes)
+                check(!mayUpgradeAtResume)
+                mayUpgradeAtResume = segmentVersioned == false
             }
             BuiltinJournalKind.POLICY -> { policy = value; policyCalls++ }
             BuiltinJournalKind.TOOL_REQUEST -> {
@@ -335,7 +396,26 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
                 activeTool = value; policy = null
             }
             BuiltinJournalKind.TOOL_RESULT -> {
-                check(value["callId"] == checkNotNull(activeTool)["id"])
+                val call = checkNotNull(activeTool)
+                check(value["callId"] == call["id"])
+                val version = definitionVersions.getValue(call.getValue("name").jsonPrimitive.content)
+                check(value["schemaVersion"] == version)
+                val body = value.getValue("content").jsonPrimitive
+                check(body.isString)
+                check(value["failed"] in setOf(JsonPrimitive(false), JsonPrimitive(true)))
+                if (version != null) {
+                    check(value["name"] == call["name"])
+                    if (value["failed"] == JsonPrimitive(false)) {
+                        val schema = resultSchemas.getValue(call.getValue("name").jsonPrimitive.content)
+                        val decoded = if (schema["type"] == JsonPrimitive("string")) body
+                            else parseProviderObject(body.content, body.content.toByteArray().size.coerceAtLeast(1))
+                        validateArchivedResultBody(schema, decoded)
+                    }
+                } else {
+                    // Legacy records committed only a bounded opaque string, not a result contract.
+                    // Never infer a version or execute an archive-supplied schema.
+                    check(value["name"] == null)
+                }
                 if (candidateComplete) check(value["failed"] == JsonPrimitive(false))
                 activeTool = null
             }
@@ -349,6 +429,62 @@ private fun verifyBuiltinArchiveActions(records: List<JsonObject>, receipt: Json
         check(receipt["inputTokens"] == JsonPrimitive(inputTokens) && receipt["outputTokens"] == JsonPrimitive(outputTokens))
         check(finish == "STOP" && activeTool == null)
         check(validation == if (receipt["stop"] == JsonPrimitive(BuiltinStop.VALIDATION_REQUIRED.name)) "REQUIRED" else "VALIDATED")
+    }
+}
+
+/**
+ * Strict finite result-schema vocabulary. Walk even unused nested fields before accepting a
+ * definition; archived schemas are data, never handed to a general schema evaluator.
+ */
+private fun validateArchivedResultSchema(schema: JsonObject, depth: Int = 0) {
+    check(depth <= 16)
+    when (val type = schema.getValue("type")) {
+        JsonPrimitive("object") -> {
+            check(schema.keys == setOf("type", "properties", "required", "additionalProperties"))
+            check(schema["additionalProperties"] == JsonPrimitive(false))
+            val properties = schema.getValue("properties").jsonObject
+            val required = schema.getValue("required").jsonArray
+            check(properties.size <= 1024 && required.all { it is JsonPrimitive && it.isString })
+            val names = required.map { it.jsonPrimitive.content }
+            check(names.size == names.distinct().size && names.toSet() == properties.keys)
+            properties.values.forEach { validateArchivedResultSchema(it.jsonObject, depth + 1) }
+        }
+        JsonPrimitive("array") -> {
+            check(schema.keys == setOf("type", "items"))
+            validateArchivedResultSchema(schema.getValue("items").jsonObject, depth + 1)
+        }
+        JsonPrimitive("string"), JsonPrimitive("integer"), JsonPrimitive("boolean") ->
+            check(schema.keys == setOf("type"))
+        else -> {
+            check(schema.keys == setOf("type"))
+            check(type == JsonArray(listOf(JsonPrimitive("string"), JsonPrimitive("null"))) ||
+                type == JsonArray(listOf(JsonPrimitive("integer"), JsonPrimitive("null"))))
+        }
+    }
+}
+
+private fun validateArchivedResultBody(schema: JsonObject, value: JsonElement, depth: Int = 0) {
+    check(depth <= 16)
+    when (val type = schema.getValue("type")) {
+        JsonPrimitive("object") -> {
+            val properties = schema.getValue("properties").jsonObject
+            val fields = value.jsonObject
+            check(fields.keys == properties.keys)
+            fields.forEach { (key, child) -> validateArchivedResultBody(properties.getValue(key).jsonObject, child, depth + 1) }
+        }
+        JsonPrimitive("array") -> value.jsonArray.forEach {
+            validateArchivedResultBody(schema.getValue("items").jsonObject, it, depth + 1)
+        }
+        JsonPrimitive("string") -> check(value is JsonPrimitive && value.isString)
+        JsonPrimitive("integer") -> {
+            // Declared secret redaction may replace a scalar integer with exactly this marker.
+            // It never excuses a missing field, malformed JSON, or invalid object/array shape.
+            if (value != JsonPrimitive(BUILTIN_REDACTION_MARKER))
+                check(value is JsonPrimitive && !value.isString && value.longOrNull != null)
+        }
+        JsonPrimitive("boolean") -> check(value == JsonPrimitive(true) || value == JsonPrimitive(false))
+        else -> if (value != JsonNull)
+            validateArchivedResultBody(JsonObject(mapOf("type" to type.jsonArray.first())), value, depth + 1)
     }
 }
 

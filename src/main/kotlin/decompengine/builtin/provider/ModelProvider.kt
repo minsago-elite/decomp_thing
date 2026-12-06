@@ -3,6 +3,7 @@ package decompengine.builtin.provider
 import decompengine.agent.AgentCancellation
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.time.Duration
 import java.util.Collections
 
@@ -25,9 +26,24 @@ class ModelProviderException(
     val usage: ModelUsage? = null,
 ) : RuntimeException("Model provider: ${kind.name.lowercase()}" + (httpStatus?.let { " (HTTP $it)" } ?: ""))
 
-class ModelToolDefinition(val name: String, val description: String, parameters: JsonObject) {
+/**
+ * Version identifies the argument and successful-result contract for this tool name, independently
+ * of the enclosing provider protocol. String results travel as raw text; object results as JSON.
+ */
+class ModelToolDefinition(
+    val name: String,
+    val description: String,
+    parameters: JsonObject,
+    val schemaVersion: Int = 1,
+    resultSchema: JsonObject = JsonObject(mapOf("type" to JsonPrimitive("string"))),
+) {
+    val resultSchema = Json.parseToJsonElement(resultSchema.toString()) as JsonObject
     val parameters = Json.parseToJsonElement(parameters.toString()) as JsonObject
     init {
+        require(schemaVersion > 0) { "Invalid tool schema version" }
+        require(this.resultSchema["type"] in setOf(JsonPrimitive("string"), JsonPrimitive("object"))) {
+            "Tool results must be text or an object schema"
+        }
         require(name.matches(Regex("[A-Za-z_][A-Za-z0-9_-]{0,63}"))) { "Invalid tool name" }
         require(this.parameters["type"]?.toString() == "\"object\"") { "Tool parameters must be an object schema" }
     }
@@ -43,15 +59,25 @@ class ModelToolCall(val id: String, val name: String, arguments: JsonObject) {
     override fun toString() = "ModelToolCall(redacted)"
 }
 
+/** Correlation and version of a successful dispatcher observation, never chosen by a model. */
+data class ModelToolResultIdentity(val name: String, val schemaVersion: Int) {
+    init {
+        require(name.matches(Regex("[A-Za-z_][A-Za-z0-9_-]{0,63}")))
+        require(schemaVersion > 0)
+    }
+}
+
 class ModelMessage(
     val role: ModelRole,
     val content: String,
     toolCalls: List<ModelToolCall> = emptyList(),
     val toolCallId: String? = null,
+    val toolResult: ModelToolResultIdentity? = null,
 ) {
     val toolCalls: List<ModelToolCall> = Collections.unmodifiableList(ArrayList(toolCalls))
     init {
         require((role == ModelRole.TOOL) == (toolCallId != null)) { "Tool results require a call id" }
+        require(toolResult == null || role == ModelRole.TOOL) { "Only tool messages carry result identity" }
         require(this.toolCalls.isEmpty() || role == ModelRole.ASSISTANT) { "Only assistant messages carry calls" }
     }
     override fun toString() = "ModelMessage(role=$role, content=redacted)"

@@ -21,7 +21,7 @@ class BuiltinInvocationArchiveTest {
     private data class Invocation(val configuration: BuiltinJournalConfiguration, val request: AgentExecutionRequest,
         val receipt: AgentExecutionReceipt, val identity: BuiltinInvocationArchiveIdentity, val secrets: List<String>)
     private fun invocation(name: String = "invocation", ending: String = "done", declaredSecrets: List<String> = listOf("private-secret"),
-        echoedProviderState: String = ""): Invocation {
+        echoedProviderState: String = "", firstCalls: List<ModelToolCall> = listOf(write()), checkpointed: Boolean = false): Invocation {
         val root = Files.createDirectory(directory.resolve(name))
         Files.setPosixFilePermissions(root, PosixFilePermissions.fromString("rwx------"))
         val source = BuiltinWorkspaceSnapshot.capture(base.mapKeys { AgentWorkspacePath("project", it.key) })
@@ -29,16 +29,25 @@ class BuiltinInvocationArchiveTest {
             "b".repeat(64), "c".repeat(64)))
         var turns = 0
         val provider = ModelProvider { _, _ ->
-            if (turns++ == 0) response(listOf(write()), text = echoedProviderState)
+            if (turns++ == 0) response(firstCalls, text = echoedProviderState)
             else when (ending) {
                 "failed" -> throw ModelProviderException(ModelFailureKind.TRANSPORT, usage = ModelUsage(80, 7, true))
                 "refused" -> response(finish = ModelFinishReason.REFUSED, text = echoedProviderState)
                 else -> response(text = echoedProviderState, usage = ModelUsage(50, 5, true))
             }
         }
+        val checkpoint = if (checkpointed) {
+            val path = Files.createDirectory(directory.resolve("$name-checkpoints"))
+            Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rwx------"))
+            BuiltinCheckpointConfiguration(path)
+        } else null
+        val configured = if (checkpointed) object : ModelProvider {
+            override val identity = ModelProviderIdentity("fixture", "scripted-v1")
+            override fun generate(request: ModelRequest, onEvent: (ModelEvent) -> Unit) = provider.generate(request, onEvent)
+        } else provider
         lateinit var request: AgentExecutionRequest
-        val execution = CapturedRepairStagingAuthority.executeReceipt(BuiltinCapturedRepairHarness(provider,
-            journalConfiguration = configuration, secrets = declaredSecrets), base, setOf("source.c"), RepairResourceBudget(),
+        val execution = CapturedRepairStagingAuthority.executeReceipt(BuiltinCapturedRepairHarness(configured,
+            journalConfiguration = configuration, checkpointConfiguration = checkpoint, secrets = declaredSecrets), base, setOf("source.c"), RepairResourceBudget(),
             { root -> request(root, declaredSecrets.joinToString(" ")).also { request = it } }) {}
         val identity = BuiltinInvocationArchiveIdentity("repair", "attempt-1", "d".repeat(64), AgentExecutionRequestBinding.capture(request), configuration.identity)
         return Invocation(configuration, request, execution.receipt, identity, declaredSecrets)
@@ -222,9 +231,13 @@ class BuiltinInvocationArchiveTest {
     }
 
     @Test fun `rehashed journals reject invalid tool correlation schemas and usage but retain legacy archive verification`() {
-        val invocation = invocation()
+        val search = ModelToolCall("search1", "search_text", buildJsonObject {
+            put("root", "project"); put("path", "source.c"); put("query", "candidate")
+        })
+        val invocation = invocation(firstCalls = listOf(write(), search))
         val original = root(capture(invocation))
-        for (damage in listOf("result", "schema", "usage", "legacy")) {
+        for (damage in listOf("result", "schema", "result-version", "result-tool", "result-schema",
+            "result-schema-weakened", "result-body", "result-redacted-shape", "usage", "legacy", "legacy-tools")) {
             var previous = "0".repeat(64)
             var totalBytes = 0L
             fun sorted(value: JsonElement): JsonElement = when (value) {
@@ -236,16 +249,49 @@ class BuiltinInvocationArchiveTest {
                 var record = JsonObject(item.jsonObject - "sha256" + ("previous" to JsonPrimitive(previous)))
                 if (damage == "result" && record["kind"] == JsonPrimitive("TOOL_RESULT")) record = JsonObject(record +
                     ("payload" to JsonObject(record.getValue("payload").jsonObject + ("callId" to JsonPrimitive("other-call")))))
-                if (damage == "schema" && record["kind"] == JsonPrimitive("MODEL_REQUEST")) {
+                if (damage in setOf("result-version", "result-tool") && record["kind"] == JsonPrimitive("TOOL_RESULT")) {
+                    val changed = if (damage == "result-version") "schemaVersion" to JsonPrimitive(2) else "name" to JsonPrimitive("other")
+                    record = JsonObject(record + ("payload" to JsonObject(record.getValue("payload").jsonObject + changed)))
+                }
+                if (damage in setOf("result-body", "result-redacted-shape") && record["kind"] == JsonPrimitive("TOOL_RESULT") &&
+                    record.getValue("payload").jsonObject["callId"] == JsonPrimitive("search1")) {
+                    val content = if (damage == "result-body") """{"truncated":false,"matches":[{"line":"not an integer","text":"candidate"}]}"""
+                        else """{"truncated":false,"matches":"[REDACTED]"}"""
+                    record = JsonObject(record + ("payload" to JsonObject(record.getValue("payload").jsonObject + ("content" to JsonPrimitive(content)))))
+                }
+                if (damage in setOf("schema", "result-schema", "result-schema-weakened", "legacy-tools") &&
+                    record["kind"] == JsonPrimitive("MODEL_REQUEST")) {
                     val payload = record.getValue("payload").jsonObject
                     val context = payload.getValue("context").jsonObject
                     val tools = context.getValue("tools").jsonArray.map { tool ->
                         val definition = tool.jsonObject
-                        if (definition["name"] == JsonPrimitive("write_text")) JsonObject(definition +
-                            ("parameters" to JsonObject(definition.getValue("parameters").jsonObject +
-                                ("\$ref" to JsonPrimitive("https://invalid.example/schema"))))) else definition
+                        when {
+                            damage == "legacy-tools" -> JsonObject(definition - setOf("schemaVersion", "resultSchema"))
+                            damage == "schema" && definition["name"] == JsonPrimitive("write_text") -> JsonObject(definition +
+                                ("parameters" to JsonObject(definition.getValue("parameters").jsonObject +
+                                    ("\$ref" to JsonPrimitive("https://invalid.example/schema")))))
+                            damage == "result-schema" && definition["name"] == JsonPrimitive("search_text") -> JsonObject(definition +
+                                ("resultSchema" to JsonObject(definition.getValue("resultSchema").jsonObject +
+                                    ("\$ref" to JsonPrimitive("https://invalid.example/schema")))))
+                            damage == "result-schema-weakened" && definition["name"] == JsonPrimitive("search_text") ->
+                                JsonObject(definition + ("resultSchema" to buildJsonObject { put("type", "string") }))
+                            else -> definition
+                        }
                     }
                     record = JsonObject(record + ("payload" to JsonObject(payload + ("context" to JsonObject(context + ("tools" to JsonArray(tools)))))))
+                }
+                if (damage == "legacy-tools") {
+                    val value = record.getValue("payload").jsonObject
+                    if (record["kind"] == JsonPrimitive("TOOL_RESULT"))
+                        record = JsonObject(record + ("payload" to JsonObject(value - setOf("schemaVersion", "name"))))
+                    // Old contexts carry no result identities, and definitions lack result schemas.
+                    if ("context" in value) {
+                        val ctx = value.getValue("context").jsonObject
+                        val stripped = JsonObject(ctx + mapOf(
+                            "messages" to JsonArray(ctx.getValue("messages").jsonArray.map { JsonObject(it.jsonObject - "toolResult") }),
+                            "tools" to JsonArray(ctx.getValue("tools").jsonArray.map { JsonObject(it.jsonObject - setOf("schemaVersion", "resultSchema")) })))
+                        record = JsonObject(record + ("payload" to JsonObject(value + ("context" to stripped))))
+                    }
                 }
                 val payload = record.getValue("payload").jsonObject
                 if (damage == "usage" && record["kind"] == JsonPrimitive("MODEL_RESPONSE")) {
@@ -274,8 +320,163 @@ class BuiltinInvocationArchiveTest {
                 val legacy = JsonObject(changed + mapOf("schemaVersion" to JsonPrimitive(1),
                     "receipt" to JsonObject(changed.getValue("receipt").jsonObject - BUILTIN_USAGE_SUBTOTAL_KEYS)))
                 assertTrue(verifyBuiltinInvocationArchive(encode(legacy), invocation.identity, expected).candidateEvidenceComplete)
+            } else if (damage == "legacy-tools") {
+                assertTrue(verifyBuiltinInvocationArchive(encode(changed), invocation.identity, expected).candidateEvidenceComplete)
             } else {
-                assertFailsWith<BuiltinJournalException> { verifyBuiltinInvocationArchive(encode(changed), invocation.identity, expected) }
+                assertFailsWith<BuiltinJournalException>(damage) { verifyBuiltinInvocationArchive(encode(changed), invocation.identity, expected) }
+            }
+        }
+    }
+
+    @Test fun `rehashed checkpoint segments cannot change tool format without a resume`() {
+        val search = ModelToolCall("search1", "search_text", buildJsonObject {
+            put("root", "project"); put("path", "source.c"); put("query", "candidate")
+        })
+        val invocation = invocation("checkpoint-format", declaredSecrets = emptyList(),
+            firstCalls = listOf(write(), search), checkpointed = true)
+        val document = capture(invocation)
+        val original = root(document)
+        assertTrue(document.verified.candidateEvidenceComplete)
+        val records = original.getValue("records").jsonArray
+        val firstCheckpoint = records.first { it.jsonObject["kind"] == JsonPrimitive("CHECKPOINT") }.jsonObject
+        val state = firstCheckpoint.getValue("payload").jsonObject.getValue("resumeState").jsonObject
+        assertEquals(JsonPrimitive(5), state["version"])
+        assertTrue(state.getValue("context").jsonObject.getValue("tools").jsonArray.all {
+            it.jsonObject["schemaVersion"] == JsonPrimitive(1)
+        })
+        fun stripContext(context: JsonObject) = JsonObject(context + mapOf(
+            "messages" to JsonArray(context.getValue("messages").jsonArray.map { JsonObject(it.jsonObject - "toolResult") }),
+            "tools" to JsonArray(context.getValue("tools").jsonArray.map { JsonObject(it.jsonObject - setOf("schemaVersion", "resultSchema")) })))
+        fun sorted(value: JsonElement): JsonElement = when (value) {
+            is JsonObject -> JsonObject(value.toSortedMap().mapValues { sorted(it.value) })
+            is JsonArray -> JsonArray(value.map(::sorted))
+            else -> value
+        }
+        for (damage in listOf("v5-downgrade", "legacy-upgrade-without-resume")) {
+            var previous = "0".repeat(64)
+            var totalBytes = 0L
+            val rebuilt = records.map { item ->
+                var record = JsonObject(item.jsonObject - "sha256" + ("previous" to JsonPrimitive(previous)))
+                val payload = record.getValue("payload").jsonObject
+                val kind = record.getValue("kind").jsonPrimitive.content
+                val changed = when {
+                    damage == "v5-downgrade" && kind == "MODEL_REQUEST" ->
+                        JsonObject(payload + ("context" to stripContext(payload.getValue("context").jsonObject)))
+                    damage == "v5-downgrade" && kind == "TOOL_RESULT" -> {
+                        val opaque = JsonObject(payload - setOf("schemaVersion", "name"))
+                        if (payload["callId"] == JsonPrimitive("search1"))
+                            JsonObject(opaque + ("content" to JsonPrimitive("not structured JSON"))) else opaque
+                    }
+                    damage == "legacy-upgrade-without-resume" && kind == "CHECKPOINT" -> {
+                        val current = payload.getValue("resumeState").jsonObject
+                        val legacy = JsonObject(current + mapOf("version" to JsonPrimitive(4),
+                            "context" to stripContext(current.getValue("context").jsonObject)))
+                        JsonObject(payload + mapOf("resumeState" to legacy,
+                            "stateSha256" to JsonPrimitive(checkpointStateHash(legacy, 8 * 1024 * 1024))))
+                    }
+                    else -> payload
+                }
+                record = JsonObject(record + ("payload" to changed))
+                previous = checkpointHash(encode(sorted(record).jsonObject))
+                val signed = JsonObject(record + ("sha256" to JsonPrimitive(previous)))
+                totalBytes += encode(sorted(signed).jsonObject).size + 1
+                signed
+            }
+            val expected = BuiltinJournalCommitment(rebuilt.size, totalBytes, previous)
+            val changed = JsonObject(original + mapOf("records" to JsonArray(rebuilt), "commitment" to buildJsonObject {
+                put("records", expected.records); put("bytes", expected.bytes); put("headSha256", expected.headSha256)
+            }))
+            assertFailsWith<BuiltinJournalException>(damage) {
+                verifyBuiltinInvocationArchive(encode(changed), invocation.identity, expected)
+            }
+        }
+    }
+
+    @Test fun `linked legacy resume requires the original checkpoint state digest`() {
+        val invocation = invocation("resume-state-digest", declaredSecrets = emptyList(), checkpointed = true)
+        val document = capture(invocation)
+        assertTrue(document.verified.candidateEvidenceComplete)
+        val original = root(document)
+        val records = original.getValue("records").jsonArray
+        val initialCheckpoint = records.indexOfFirst { it.jsonObject["kind"] == JsonPrimitive("CHECKPOINT") }
+        assertTrue(initialCheckpoint > 0)
+        val state = records[initialCheckpoint].jsonObject.getValue("payload").jsonObject.getValue("resumeState").jsonObject
+        assertEquals(JsonPrimitive(5), state["version"])
+
+        // Project the initial v5 checkpoint into the genuine v4 pre-model encoding. No calls
+        // have run yet, so its historical context has no tool observations or call strings.
+        val context = state.getValue("context").jsonObject
+        val legacyContext = JsonObject(context + ("tools" to JsonArray(context.getValue("tools").jsonArray.map {
+            JsonObject(it.jsonObject - setOf("schemaVersion", "resultSchema"))
+        })))
+        val legacyContextHash = checkpointHash(boundedProviderJson(2 * 1024 * 1024) { out ->
+            out.writeStartArray()
+            legacyContext.getValue("messages").jsonArray.forEach { element ->
+                val message = element.jsonObject
+                assertTrue(message.getValue("toolCalls").jsonArray.isEmpty())
+                assertEquals(JsonNull, message["toolCallId"])
+                out.writeStartObject(); out.writeStringField("role", message.getValue("role").jsonPrimitive.content)
+                out.writeStringField("content", message.getValue("content").jsonPrimitive.content)
+                out.writeArrayFieldStart("calls"); out.writeEndArray(); out.writeEndObject()
+            }
+            legacyContext.getValue("tools").jsonArray.forEach { element ->
+                val tool = element.jsonObject
+                out.writeStartObject(); out.writeStringField("tool", tool.getValue("name").jsonPrimitive.content)
+                out.writeStringField("description", tool.getValue("description").jsonPrimitive.content)
+                out.writeFieldName("parameters"); out.writeProviderValue(tool.getValue("parameters")); out.writeEndObject()
+            }
+            out.writeEndArray()
+        })
+        val legacyState = JsonObject(state + mapOf("version" to JsonPrimitive(4),
+            "context" to legacyContext, "contextSha256" to JsonPrimitive(legacyContextHash)))
+        val digest = checkpointStateHash(legacyState, 8 * 1024 * 1024)
+        fun sorted(value: JsonElement): JsonElement = when (value) {
+            is JsonObject -> JsonObject(value.toSortedMap().mapValues { sorted(it.value) })
+            is JsonArray -> JsonArray(value.map(::sorted))
+            else -> value
+        }
+        for (damage in listOf("valid", "missing-state-digest", "mismatched-state-digest")) {
+            var previous = "0".repeat(64)
+            var totalBytes = 0L
+            val rebuilt = mutableListOf<JsonObject>()
+            fun append(kind: String, payload: JsonObject) {
+                val record = buildJsonObject {
+                    put("version", 1); put("sequence", rebuilt.size); put("previous", previous)
+                    put("kind", kind); put("payload", payload)
+                }
+                previous = checkpointHash(encode(sorted(record).jsonObject))
+                val signed = JsonObject(record + ("sha256" to JsonPrimitive(previous)))
+                totalBytes += encode(sorted(signed).jsonObject).size + 1
+                rebuilt += signed
+            }
+            records.forEachIndexed { index, item ->
+                val record = item.jsonObject
+                if (index == initialCheckpoint) {
+                    append("CHECKPOINT", buildJsonObject {
+                        put("resumeState", legacyState)
+                        if (damage != "missing-state-digest")
+                            put("stateSha256", if (damage == "mismatched-state-digest") "0".repeat(64) else digest)
+                    })
+                    // Link to the actual just-rehashed checkpoint, including its mutated payload.
+                    // The outer journal commitment is correct in all three variants.
+                    append("RESUME", buildJsonObject {
+                        put("checkpointHeadSha256", previous); put("checkpointRecords", rebuilt.size)
+                    })
+                } else append(record.getValue("kind").jsonPrimitive.content, record.getValue("payload").jsonObject)
+            }
+            val expected = BuiltinJournalCommitment(rebuilt.size, totalBytes, previous)
+            val changed = JsonObject(original + mapOf("records" to JsonArray(rebuilt), "commitment" to buildJsonObject {
+                put("records", expected.records); put("bytes", expected.bytes); put("headSha256", expected.headSha256)
+            }))
+            // Verify the entire outer journal independently before testing the resume-state gate.
+            val bound = BuiltinJournal.inspectRecords(JsonArray(rebuilt), invocation.identity.journal.let {
+                BuiltinJournal.identity(it, invocation.identity.binding)
+            }, expected, 8 * 1024 * 1024, 64L * 1024 * 1024, 10_000)
+            assertTrue(bound.complete && !bound.indeterminate, damage)
+            if (damage == "valid") {
+                assertTrue(verifyBuiltinInvocationArchive(encode(changed), invocation.identity, expected).candidateEvidenceComplete)
+            } else assertFailsWith<BuiltinJournalException>(damage) {
+                verifyBuiltinInvocationArchive(encode(changed), invocation.identity, expected)
             }
         }
     }
@@ -321,9 +522,13 @@ class BuiltinInvocationArchiveTest {
                 put("type", "object"); put("additionalProperties", false)
                 putJsonObject("properties") { putJsonObject("position") { put("type", "integer") } }
                 putJsonArray("required") { add("position") }
+            }, resultSchema = buildJsonObject {
+                put("type", "object"); put("additionalProperties", false)
+                putJsonObject("properties") { putJsonObject("position") { put("type", "integer") } }
+                putJsonArray("required") { add("position") }
             }))
             override fun authorize(call: ModelToolCall, control: BuiltinExecutionControl) = true
-            override fun execute(call: ModelToolCall, control: BuiltinExecutionControl) = BuiltinToolResult("sought")
+            override fun execute(call: ModelToolCall, control: BuiltinExecutionControl) = BuiltinToolResult("""{"position":-9182736455}""")
             override fun changes(control: BuiltinExecutionControl) = emptyList<AgentFileChange>()
             override fun close() = Unit
         }
@@ -343,6 +548,9 @@ class BuiltinInvocationArchiveTest {
         val requested = Json.parseToJsonElement(serialized).jsonObject.getValue("records").jsonArray
             .single { it.jsonObject["kind"] == JsonPrimitive("TOOL_REQUEST") }.jsonObject.getValue("payload").jsonObject
         assertEquals(JsonPrimitive("[REDACTED]"), requested.getValue("arguments").jsonObject["position"])
+        val result = root(document).getValue("records").jsonArray
+            .single { it.jsonObject["kind"] == JsonPrimitive("TOOL_RESULT") }.jsonObject.getValue("payload").jsonObject
+        assertEquals(JsonPrimitive("[REDACTED]"), Json.parseToJsonElement(result.getValue("content").jsonPrimitive.content).jsonObject["position"])
         val commitment = assertIs<BuiltinLoopEvidence>(receipt.providerEvidence).journal!!.commitment
         Files.delete(configuration.path)
         assertTrue(verifyBuiltinInvocationArchive(document.bytes, identity, commitment).candidateEvidenceComplete)
