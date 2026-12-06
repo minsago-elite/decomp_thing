@@ -50,6 +50,7 @@ internal class WebSourceCatalogEvidence(
         this(profiles, readInput, readArtifact, null, null)
 
     private val profiles = profiles.associateBy { it.id to it.sha256 }
+    private val revisionCache = WebRevisionSourceCache()
     private val capturing = AtomicBoolean(false)
     private val searching = AtomicBoolean(false)
 
@@ -59,8 +60,18 @@ internal class WebSourceCatalogEvidence(
         WebSourceCatalogSnapshot(captured.sha256, manifest.files)
     }
 
-    fun readRevision(reference: WebRevisionSourceReference): WebRevisionSourceSnapshot = capture(reference.jobId, reference.runId) { manifest, captured ->
-        revision(reference, manifest, captured) { it }
+    fun readRevision(reference: WebRevisionSourceReference): WebRevisionSourceSnapshot = admittedCapture {
+        val (key, snapshot) = captured(reference.jobId, reference.runId) { input, manifest ->
+            withDescriptor(reference) { descriptor ->
+                // Bind the parse to the bytes even for adapters supplying their own receipts.
+                if (WebExplorationArtifact.sha256(manifest.bytes) != manifest.sha256 ||
+                    WebExplorationArtifact.sha256(descriptor.bytes) != descriptor.sha256) revisionSourceChanged()
+                val key = WebRevisionSourceCache.Key(reference, input.sourceBinding(), manifest.sourceBinding(), descriptor.sourceBinding())
+                key to (revisionCache[key] ?: parseRevision(reference, parseManifest(input, manifest), manifest, descriptor))
+            }
+        }
+        revisionCache.retain(key, snapshot)
+        snapshot
     }
 
     /** Selected metadata only; the source body, private checkpoints and execution receipts are never read. */
@@ -412,33 +423,52 @@ internal class WebSourceCatalogEvidence(
 
     private fun <T> revision(reference: WebRevisionSourceReference, manifest: decompengine.project.SourceTreeManifest,
         captured: StableRegularFile, project: (WebRevisionSourceSnapshot) -> T): T {
+        return withDescriptor(reference) { project(parseRevision(reference, manifest, captured, it)) }
+    }
+
+    private fun <T> withDescriptor(reference: WebRevisionSourceReference, project: (StableRegularFile) -> T): T {
         val path = "reports/runs/${reference.runId}/source-tree/reports/build_contract.json"
         val descriptor = readArtifact(reference.jobId, path, MAXIMUM_MANIFEST_BYTES)
         require(descriptor.bytes.size.toLong() <= MAXIMUM_MANIFEST_BYTES)
-        val document = OracleJson.parse(descriptor.bytes, JSON_LIMITS) as? JsonObject
-            ?: throw IllegalArgumentException("Source input descriptor is invalid.")
-        val snapshot = parseWebRevisionSourceInputs(reference, manifest, captured.sha256, document, descriptor.sha256)
-        val result = project(snapshot)
+        val result = project(descriptor)
         verifyCapturedArtifact(reference.jobId, path, descriptor)
         return result
     }
 
+    private fun parseRevision(reference: WebRevisionSourceReference, manifest: decompengine.project.SourceTreeManifest,
+        captured: StableRegularFile, descriptor: StableRegularFile): WebRevisionSourceSnapshot {
+        val document = OracleJson.parse(descriptor.bytes, JSON_LIMITS) as? JsonObject
+            ?: throw IllegalArgumentException("Source input descriptor is invalid.")
+        return parseWebRevisionSourceInputs(reference, manifest, captured.sha256, document, descriptor.sha256)
+    }
+
     private fun <T> capture(jobId: String, runId: String,
-        project: (decompengine.project.SourceTreeManifest, StableRegularFile) -> T): T {
+        project: (decompengine.project.SourceTreeManifest, StableRegularFile) -> T): T = admittedCapture {
+        captured(jobId, runId) { input, manifest -> project(parseManifest(input, manifest), manifest) }
+    }
+
+    private inline fun <T> admittedCapture(action: () -> T): T {
         if (!capturing.compareAndSet(false, true)) {
             throw WebAccessDenied(429, "SOURCE_CATALOG_BUSY", "Another source metadata capture is in progress. Try this read again later.")
         }
-        return try { captured(jobId, runId, project) } finally { capturing.set(false) }
+        return try { action() } finally { capturing.set(false) }
     }
 
     private fun <T> captured(jobId: String, runId: String,
-        project: (decompengine.project.SourceTreeManifest, StableRegularFile) -> T): T {
+        project: (StableRegularFile, StableRegularFile) -> T): T {
         val path = "reports/runs/$runId/source-tree/source_tree_manifest.json"
         canonicalReportSegments(path)
         val input = readInput(jobId)
         val captured = readArtifact(jobId, path, MAXIMUM_MANIFEST_BYTES)
         // Check the callback contract too; test adapters cannot silently bypass the production ceiling.
         require(captured.bytes.size.toLong() <= MAXIMUM_MANIFEST_BYTES)
+        val result = project(input, captured)
+        verifyCapturedArtifact(jobId, path, captured)
+        verifyCapturedInput(jobId, input)
+        return result
+    }
+
+    private fun parseManifest(input: StableRegularFile, captured: StableRegularFile): decompengine.project.SourceTreeManifest {
         val document = OracleJson.parse(captured.bytes, JSON_LIMITS) as? JsonObject
             ?: throw IllegalArgumentException("Source catalog manifest is invalid.")
         val profileId = (document["profileId"] as? JsonPrimitive)?.takeIf { it.isString }?.content
@@ -450,10 +480,7 @@ internal class WebSourceCatalogEvidence(
         require(declaredFiles.size <= WebSourceCatalogSnapshot.MAXIMUM_FILES)
         val manifest = SourceTreeManifestReader.parse(document.toString(), profile)
         require(manifest.inputSha256 == input.sha256)
-        val result = project(manifest, captured)
-        verifyCapturedArtifact(jobId, path, captured)
-        verifyCapturedInput(jobId, input)
-        return result
+        return manifest
     }
 
     private fun compareCapturedArtifact(jobId: String, path: String, expected: StableRegularFile): StableComparison {
