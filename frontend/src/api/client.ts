@@ -1,4 +1,4 @@
-import { boundedBody } from './body';
+import { boundedBody, framedJsonBody } from './body';
 import { apiPath, normalizeBasePath, validateResourceHref } from '../app/paths';
 import { decodeContract, encodeRequest } from './decode';
 import { ApiClientError } from './errors';
@@ -32,6 +32,9 @@ export function createApiClient(options: ClientOptions) {
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120_000
     || !Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_JSON_BYTES) throw new ApiClientError('invalid_request');
   const fetcher = options.fetch ?? globalThis.fetch.bind(globalThis);
+  // Only the browser's own transport establishes HTTP framing and honors the request signal; an
+  // injected transport always uses the bounded, cancellable stream reader.
+  const productionTransport = options.fetch === undefined;
 
   async function request<K extends ResponseKind>(kind: K | null, path: string, method: 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', body: string | FormData | undefined, settings: MutationOptions, session = false, upload = false, artifact?: Artifact, sourceHead?: SourceDigestExpectation): Promise<ResponseOf<K> | SourceDigestObservation | string | undefined> {
     let url: string;
@@ -126,7 +129,9 @@ export function createApiClient(options: ClientOptions) {
         return text;
       }
       if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(response.headers.get('Content-Type') ?? '')) throw new ApiClientError('invalid_headers');
-      const document = decodeContract(await boundedBody(response, maxBytes, controller.signal), { maxBytes, basePath });
+      const text = (productionTransport ? await framedJsonBody(response, maxBytes, controller.signal) : null)
+        ?? await boundedBody(response, maxBytes, controller.signal);
+      const document = decodeContract(text, { maxBytes, basePath });
       if (!('requestId' in document) || document.requestId !== requestId) throw new ApiClientError('invalid_headers');
       if (document.kind === 'error') throw new ApiClientError('http_error', { serverCode: document.error.code });
       if (!response.ok || (upload && response.status !== 201) || document.kind !== kind) throw new ApiClientError('unexpected_response');

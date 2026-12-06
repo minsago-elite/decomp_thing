@@ -58,9 +58,24 @@ internal class WebStructureTable(
     val calls: Array<Array<String>>,
     val referencedGlobals: Array<Array<String>>,
     val stringCounts: IntArray,
-    val index: Map<String, Int>,
+    /** A stored default order, adopted only when it is exactly this table's address order. */
+    private val presetAddressOrder: IntArray? = null,
+    deferSortedIdIndex: Boolean = false,
+    /** The canonical reader checks duplicates as rows are admitted; reuse its completed map. */
+    admittedIdIndex: Map<String, Int>? = null,
 ) {
     val size: Int get() = ids.size
+    private fun buildIdIndex(): Map<String, Int> = HashMap<String, Int>(ids.size * 2).also { map ->
+        ids.forEachIndexed { i, id -> check(map.put(id, i) == null) { "Recorded entity ID is duplicated." } }
+    }
+    // Strict order of the decoded strings proves uniqueness even if the wire string table repeats a value.
+    private val idIndex = when {
+        admittedIdIndex != null -> lazyOf(admittedIdIndex)
+        deferSortedIdIndex && (1 until size).all { ids[it - 1] < ids[it] } -> lazy(::buildIdIndex)
+        else -> lazyOf(buildIdIndex())
+    }
+    val index: Map<String, Int> by idIndex
+    internal val idIndexInitialized: Boolean get() = idIndex.isInitialized()
     // Unsigned 64-bit order; entities without a recorded address (types only) follow all addresses.
     private fun compareAddress(a: Int, b: Int): Int {
         val recorded = hasAddress[b].compareTo(hasAddress[a])
@@ -72,7 +87,19 @@ internal class WebStructureTable(
     private val addressOrder = Comparator<Int> { a, b -> compareAddress(a, b) }
     // Total orders with an identity tie-break, built on first use; canonical models are already address-ordered.
     val byAddress: IntArray by lazy {
-        if ((1 until ids.size).all { compareAddress(it - 1, it) < 0 }) IntArray(ids.size) { it } else order(addressOrder)
+        presetAddressOrder?.takeIf(::isAddressOrder)
+            ?: if ((1 until ids.size).all { compareAddress(it - 1, it) < 0 }) IntArray(ids.size) { it } else order(addressOrder)
+    }
+    private fun isAddressOrder(order: IntArray): Boolean {
+        if (order.size != ids.size) return false
+        val seen = BooleanArray(ids.size)
+        for (position in order.indices) {
+            val row = order[position]
+            if (row !in ids.indices || seen[row]) return false
+            seen[row] = true
+            if (position > 0 && compareAddress(order[position - 1], row) >= 0) return false
+        }
+        return true
     }
     val byName: IntArray by lazy {
         order(Comparator { a, b ->
@@ -300,9 +327,7 @@ internal object WebProgramStructureBuilder {
         }
         val ref = snapshot.reference
         // Identity order, not display order: the same IDs the listings, readers, search and diffs resolve.
-        val fileIds = measured("index-source-files") {
-            snapshot.files.associate { file -> file.evidence.path to snapshot.fileId(file) }
-        }
+        val fileIds = measured("index-source-files") { snapshot.fileIds() }
         val shared = declaredPath(profile, "shared-interface")?.takeIf { it in fileIds }
         val sourceBytes = fileIds.entries.sumOf { 128L + 2L * (it.key.length + it.value.length) }
         val initialCharges = LongArray(WebStructureCharge.entries.size).also {
@@ -683,7 +708,7 @@ internal object WebProgramStructureBuilder {
             return WebStructureTable(kind, ids.toTypedArray(), names.toTypedArray(), addresses.toArray(),
                 hasAddress.toArray(), status.toTypedArray(), offsets.toArray(), IntArray(size) { OWNER_UNOWNED },
                 BooleanArray(size) { ids[it] in implementationUnresolved }, BooleanArray(size) { ids[it] in recoveryUnresolved },
-                calls.toTypedArray(), globals.toTypedArray(), strings.toArray(), index)
+                calls.toTypedArray(), globals.toTypedArray(), strings.toArray(), admittedIdIndex = index)
         }
 
         private class LongColumn(initialCapacity: Int = 16) {
