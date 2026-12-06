@@ -12,12 +12,12 @@ export type DevelopmentSettings = {
   backendOrigin: string | null;
 };
 
-type FixtureDocument = { kind: string; data?: { items?: unknown[]; nextCursor?: unknown } };
+type FixtureDocument = { kind: string; data?: { items?: unknown[]; nextCursor?: unknown; page?: { limit?: unknown } } };
 type FixtureSet = {
   label: string;
   schemaSha256: string;
   routes: Record<string, FixtureDocument>;
-  scenarios: { name: string; description: string; jobPath: string; runPath: string; reportPath: string }[];
+  scenarios: { name: string; description: string; jobId: string; jobPath: string; runPath: string; reportPath: string }[];
   errors: Record<string, unknown>;
   download: { path: string; body: string; sha256: string };
 };
@@ -76,8 +76,7 @@ export function allowedDevelopmentRequest(request: Pick<IncomingMessage, 'header
 
 function fixtureData(settings: DevelopmentSettings): FixtureSet {
   const output = execFileSync('python3', [fileURLToPath(new URL('./generate-fixtures.py', import.meta.url)),
-    '--base-path', settings.basePath, '--session-expires-at',
-    new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString()], { encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 });
+    '--base-path', settings.basePath], { encoding: 'utf8', maxBuffer: 2 * 1024 * 1024 });
   // The subprocess validates every wire document with the shared schema + invariants.
   return JSON.parse(output) as FixtureSet;
 }
@@ -92,7 +91,9 @@ function serveFixture(request: IncomingMessage, response: ServerResponse, url: U
   }
   const queryDocument = url.search ? fixtures.routes[url.pathname + url.search] : undefined;
   const document = queryDocument ?? fixtures.routes[url.pathname];
-  if (url.search && !queryDocument && !(document?.kind === 'events' && url.search === '?transport=poll')) {
+  // The generated job listing is one complete page recorded at the default limit, so only that exact query matches it.
+  const defaultListing = document?.kind === 'jobs' && url.search === `?limit=${String(document.data?.page?.limit)}`;
+  if (url.search && !queryDocument && !defaultListing && !(document?.kind === 'events' && url.search === '?transport=poll')) {
     json(response, 400, fixtures.errors.VALIDATION_FAILED, head);
   } else if (url.pathname === fixtures.download.path) {
     response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8',
@@ -165,6 +166,7 @@ export function developmentConfiguration(settings: DevelopmentSettings): { plugi
         `<meta name="decomp-base-path" content="${settings.basePath}" />`);
       return { html: replaced, tags: fixtures ? [{ tag: 'aside', attrs: { id: 'decomp-development-notice', role: 'note' },
         children: [{ tag: 'strong', children: 'SIMULATED DEVELOPMENT DATA. ' },
+          { tag: 'span', children: 'Read-only fixture server: upload and sign-out are unavailable. ' },
           { tag: 'a', attrs: { href: cataloguePath }, children: 'Open fixture catalogue' }], injectTo: 'body-prepend' }] : [] };
     },
   };
