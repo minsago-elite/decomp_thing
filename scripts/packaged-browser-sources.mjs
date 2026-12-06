@@ -493,7 +493,7 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
   assert.equal(result.api.items.length, 3);
   assert.equal(result.shown.state, 'complete');
   assert.equal(result.shown.complete, false, 'An unreadable file must keep the status visibly incomplete');
-  assert.ok(result.shown.text.includes('Showing 3 matches on this page.') && result.shown.text.includes('Coverage is incomplete: 1 files in scope were not searched.'), result.shown.text);
+  assert.ok(result.shown.text.includes('Showing 3 matches on this page.') && result.shown.text.includes('Coverage is incomplete because 1 file in scope was not searched.'), result.shown.text);
   // Exact case and a path filter narrow to one exact spelling with full coverage.
   await bareSearch('unicode-exact');
   result = await runSearch({ q: 'café', path: 'core' }, 'unicode-exact-path');
@@ -519,7 +519,7 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
   await bareSearch('symbol-prefix-covered');
   result = await runSearch({ q: 'DECOMP', match: 'symbol', path: 'core.c' }, 'symbol-prefix-covered');
   assert.deepEqual([result.api.items.length, result.shown.state, result.shown.complete], [0, 'no-matches', true]);
-  assert.ok(result.shown.text.includes('No matches in the 1 searchable files in scope.'), result.shown.text);
+  assert.ok(result.shown.text.includes('No matches in the one searchable file in scope.'), result.shown.text);
   await bareSearch('text-prefix');
   result = await runSearch({ q: 'DECOMP', path: 'core.c' }, 'text-prefix');
   assert.equal(result.api.items.length, 1);
@@ -531,7 +531,7 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
   assert.deepEqual([first.stopReason, first.items.length, first.limits.maxResults, first.page.limit], ['result-limit', 50, 50, 50]);
   assert.equal(searchUrls.get(result.requestId).searchParams.get('cursor'), null, 'The first page carries no cursor');
   assert.equal(result.shown.state, 'partial');
-  assert.ok(result.shown.text.includes('It reached the result limit for this page.') && result.shown.text.includes('more matches may exist'), result.shown.text);
+  assert.ok(result.shown.text.includes('It reached the result limit for this page.') && result.shown.text.includes('More matches may exist.'), result.shown.text);
   assert.deepEqual(result.shown.buttons, { 'Start search over': true, 'Continue search': false });
   const beforeContinue = tab.responses.length;
   const continueCapture = await submitCaptured(async () => {
@@ -556,7 +556,7 @@ export async function qualifySources({ fixture, makeTarget, cdp, evaluate, ready
   assert.equal(new Set(pages.map((item) => `${item.fileId}/${item.offsetBytes}`)).size, 51, 'No match repeats across pages');
   const pageShown = await shownSearch();
   assert.equal(pageShown.state, 'complete');
-  assert.ok(pageShown.status.includes('Showing 1 matches on this page.') && pageShown.text.includes('This is a continued search page.'), pageShown.text);
+  assert.ok(pageShown.status.includes('Showing 1 match on this page.') && pageShown.text.includes('This is a continued search page.'), pageShown.text);
   assert.deepEqual(pageShown.marks, [PAGE_MARKER]);
   assert.deepEqual(pageShown.links.map(([name]) => name), ['Open src/modules/core.c at line 12']);
   assert.deepEqual(pageShown.buttons, { 'Start search over': false, 'Continue search': true });
