@@ -164,6 +164,7 @@ export function expectedSearch(files, { q, match = 'text', caseSensitive = true,
   const fold = (value) => [...value].map((c) => c.toUpperCase().length === 1 ? c.toUpperCase().toLowerCase() : c).join('');
   const word = (c) => c !== undefined && /[A-Za-z0-9_]/u.test(c);
   const needle = [...(caseSensitive ? q : fold(q))];
+  if (needle.length === 0) throw new Error('fixture search needs a non-empty query');
   const results = []; let unsearchable = 0; let searchable = 0;
   for (const name of Object.keys(files).sort()) {
     if (!ROLES[role(name)].includes('build-input')) continue;
