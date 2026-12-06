@@ -70,7 +70,13 @@ class AgentExecutionReceipt(
     val outcome: AgentExecutionOutcome,
     val providerEvidence: AgentExecutionProviderEvidence? = null,
     internal val failureCause: Throwable? = null,
+    /** Known accounting on a failed invocation, if supplied. Missing counts remain unknown. */
+    val failedUsage: AgentUsage? = null,
 ) {
+    val usage: AgentUsage? get() = when (val terminal = outcome) {
+        is AgentExecutionOutcome.Returned -> terminal.result.usage
+        is AgentExecutionOutcome.Failed -> failedUsage
+    }
     init {
         providerEvidence?.let { evidence ->
             require(evidence.providerId.matches(Regex("[a-z][a-z0-9.-]{0,63}"))) {
@@ -80,6 +86,9 @@ class AgentExecutionReceipt(
         }
         require(outcome is AgentExecutionOutcome.Failed || failureCause == null) {
             "a returned execution receipt cannot retain a failure cause"
+        }
+        require(outcome is AgentExecutionOutcome.Failed || failedUsage == null) {
+            "a returned execution receipt carries usage in its result"
         }
     }
 

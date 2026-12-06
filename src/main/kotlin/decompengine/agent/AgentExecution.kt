@@ -429,11 +429,22 @@ data class AgentUsage(
     val cachedInputTokens: Long? = null,
     val toolCalls: Int? = null,
     val wallClock: Duration? = null,
+    // Null means provenance was not supplied; zero is a measured subtotal.
+    val reportedInputTokens: Long? = null,
+    val reportedOutputTokens: Long? = null,
+    val estimatedInputTokens: Long? = null,
+    val estimatedOutputTokens: Long? = null,
 ) {
     init {
-        require(listOfNotNull(inputTokens, outputTokens, cachedInputTokens).all { it >= 0 }) {
+        require(listOfNotNull(inputTokens, outputTokens, cachedInputTokens, reportedInputTokens, reportedOutputTokens,
+            estimatedInputTokens, estimatedOutputTokens).all { it >= 0 }) {
             "token usage must not be negative"
         }
+        fun reconciles(total: Long?, reported: Long?, estimated: Long?): Boolean =
+            if (reported == null && estimated == null) true
+            else total != null && reported != null && estimated != null && reported <= total && estimated == total - reported
+        require(reconciles(inputTokens, reportedInputTokens, estimatedInputTokens) &&
+            reconciles(outputTokens, reportedOutputTokens, estimatedOutputTokens)) { "token usage provenance must reconcile" }
         require(toolCalls == null || toolCalls >= 0) { "tool-call usage must not be negative" }
         require(wallClock == null || !wallClock.isNegative) { "wall-clock usage must not be negative" }
     }

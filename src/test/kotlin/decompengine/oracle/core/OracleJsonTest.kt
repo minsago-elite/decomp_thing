@@ -81,6 +81,8 @@ class OracleJsonTest {
 
     @Test
     fun `parser enforces every configured resource bound`() {
+        StrictJsonLimits(maximumNodes = 1_000_000)
+        assertFailsWith<IllegalArgumentException> { StrictJsonLimits(maximumNodes = 1_000_001) }
         assertFailsWith<StrictJsonException> {
             OracleJson.parse("null".toByteArray(), StrictJsonLimits(maximumInputBytes = 3))
         }

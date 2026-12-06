@@ -23,7 +23,7 @@ internal object BuiltinTranscriptSchema {
      */
     private val toolSchemas: List<JsonObject> by lazy {
         (BuiltinFilesystemDispatcher.DEFINITIONS + BuiltinCapturedContextTools.DEFINITIONS +
-            BuiltinTerminalDispatcher.definitionsFor(emptyList())).map { it.parameters }
+            BuiltinTerminalDispatcher.definitionsFor(emptyList())).flatMap { listOf(it.parameters, it.resultSchema) }
     }
     private class Vocabulary(val keys: MutableSet<String> = mutableSetOf(), val strings: MutableMap<String, MutableSet<String>> = mutableMapOf(),
         val literals: MutableMap<String, MutableSet<String>> = mutableMapOf())
@@ -58,7 +58,7 @@ internal object BuiltinTranscriptSchema {
         "contextEntries", "id", "mediaType", "bytes", "description", "included",
         // Context, messages, calls and tool definitions.
         "context", "contextSha256", "messages", "tools", "role", "content", "toolCallId", "toolCalls", "name", "arguments",
-        "parameters",
+        "parameters", "resultSchema", "toolResult",
         // Usage, remaining limits and provider limits.
         "usage", "modelCalls", "toolCalls", "inputTokens", "outputTokens", "outputBytes", "estimated", "remaining", "turns",
         "wallClockNanos", "modelCall", "providerLimits", "maxRequestBytes", "maxResponseBytes", "maxEventBytes", "maxToolCalls",
@@ -72,7 +72,7 @@ internal object BuiltinTranscriptSchema {
         "callIdSha256", "methodSha256", "requestedPathSha256", "policyPath", "rootSha256", "pathSha256", "outcome", "reason",
         "toolSha256", "resultSha256", "schemaVersion", "identity", "releaseQualified", "receipt", "commitment", "headSha256",
         "journalComplete", "indeterminate",
-    )
+    ) + BUILTIN_USAGE_SUBTOTAL_KEYS
 
     /** Fixed string values carried by a schema key, generated from enum constants and the built-in tool schemas. */
     val values: Map<String, Set<String>> get() = (schemaValues.keys + tools.strings.keys).associateWith {
@@ -101,7 +101,7 @@ internal object BuiltinTranscriptSchema {
         fixedNumbers[it].orEmpty() + tools.literals[it].orEmpty()
     }
     private val fixedNumbers: Map<String, Set<String>> = mapOf(
-        "version" to setOf("1", BUILTIN_CHECKPOINT_STATE_VERSION.toString()), "schemaVersion" to setOf("1"),
+        "version" to setOf("1", "3", "4", BUILTIN_CHECKPOINT_STATE_VERSION.toString()), "schemaVersion" to setOf("1", "2"),
         "contractVersion" to setOf(AGENT_EXECUTION_CONTRACT_VERSION.toString()),
     )
 
@@ -112,7 +112,7 @@ internal object BuiltinTranscriptSchema {
         "modelCall", "maxRequestBytes", "maxResponseBytes", "maxEventBytes", "maxToolCalls", "maxOutputTokens", "maxRetries",
         "connectTimeoutNanos", "requestTimeoutNanos", "streamIdleTimeoutNanos", "overallTimeoutNanos", "retryBaseDelayNanos",
         "maxRetryDelayNanos", "attempt", "delayNanos", "attempts",
-    )
+    ) + BUILTIN_USAGE_SUBTOTAL_KEYS
 
     /**
      * Serialized fixed syntax with JSON punctuation: each key as `"key":` and with every literal it can

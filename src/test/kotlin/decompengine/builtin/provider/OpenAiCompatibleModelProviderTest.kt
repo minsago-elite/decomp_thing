@@ -2,7 +2,16 @@ package decompengine.builtin.provider
 
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
-import decompengine.agent.AgentCancellationSource
+import decompengine.agent.*
+import decompengine.builtin.*
+import decompengine.repair.CapturedRepairStagingAuthority
+import decompengine.repair.RepairResourceBudget
+import decompengine.jobs.AgentProgressJournal
+import decompengine.web.MeteredWorkflowProgress
+import decompengine.web.WorkflowExecutionMeter
+import org.junit.jupiter.api.io.TempDir
+import java.nio.file.Files
+import java.nio.file.Path
 import kotlinx.serialization.json.*
 import java.net.InetSocketAddress
 import java.time.Duration
@@ -54,15 +63,59 @@ class OpenAiCompatibleModelProviderTest {
         val response = provider.generate(request()) { seen += it }
         assertEquals("안녕", response.text)
         assertEquals(ModelUsage(5, 2, false), response.usage)
+        assertEquals(5L, response.usage.reportedInputTokens)
+        assertEquals(2L, response.usage.reportedOutputTokens)
+        assertEquals(0L, response.usage.estimatedInputTokens)
+        assertEquals(0L, response.usage.estimatedOutputTokens)
         assertEquals(ModelFinishReason.STOP, response.finishReason)
         assertIs<ModelEvent.TextDelta>(seen.first())
         assertIs<ModelEvent.Finished>(seen.last())
         assertEquals(1, response.attempts)
     }
 
+    @Test fun `real provider transport advertises versioned schemas and only reaches captured tool authority`() =
+        server({ exchange, ordinal ->
+            val body = Json.parseToJsonElement(exchange.requestBody.readAllBytes().decodeToString()).jsonObject
+            val definitions = body.getValue("tools").jsonArray.map { it.jsonObject.getValue("function").jsonObject }
+            assertEquals(setOf("read_text", "write_text", "search_text", "list_directory", "list_evidence", "read_evidence"),
+                definitions.map { it.getValue("name").jsonPrimitive.content }.toSet())
+            definitions.forEach {
+                assertContains(it.getValue("description").jsonPrimitive.content, "Tool schema version 1; successful result schema:")
+            }
+            if (ordinal == 1) {
+                exchange.sse(events(call(id = "approved_read", name = "read_text", args = """{"root":"project","path":"source.c"}"""),
+                    chunk(finish = "tool_calls"), usage(), "[DONE]"))
+            } else {
+                val observation = body.getValue("messages").jsonArray.last().jsonObject
+                assertEquals(JsonPrimitive("approved_read"), observation["tool_call_id"])
+                assertEquals(JsonPrimitive("original"), observation["content"])
+                exchange.sse(events(call(id = "denied_write", name = "write_text",
+                    args = """{"root":"project","path":"oracle.txt","content":"changed"}"""),
+                    chunk(finish = "tool_calls"), usage(), "[DONE]"))
+            }
+        }) { provider, count ->
+            val original = mapOf("source.c" to "original".encodeToByteArray(), "oracle.txt" to "immutable".encodeToByteArray())
+            val execution = CapturedRepairStagingAuthority.executeReceipt(BuiltinCapturedRepairHarness(provider), original,
+                setOf("source.c"), RepairResourceBudget(), { root ->
+                    AgentExecutionRequest("Inspect source", listOf(root), accessPolicy = AgentAccessPolicy(listOf(
+                        AgentPathRule(AgentWorkspacePath(root.id, "source.c"), setOf(AgentOperation.READ_FILE, AgentOperation.WRITE_FILE)),
+                        AgentPathRule(AgentWorkspacePath(root.id, "oracle.txt"), setOf(AgentOperation.READ_FILE)),
+                    )))
+                }) {}
+            assertEquals(2, count.get())
+            val proof = assertIs<BuiltinCapturedExecutionEvidence>(execution.receipt.providerEvidence)
+            assertEquals(BuiltinStop.TOOL_FAILED, proof.loop.stop)
+            assertEquals(listOf("approved_read", "denied_write"), proof.filesystemAudit.map { it.sessionId })
+            assertEquals(listOf(decompengine.acp.AcpFilesystemAuditReason.COMPLETED,
+                decompengine.acp.AcpFilesystemAuditReason.POLICY_DENIED), proof.filesystemAudit.map { it.reason })
+            for ((path, bytes) in original) assertContentEquals(bytes, execution.files.getValue(path))
+        }
+
     @Test fun `text callback occurs while server is still generating`() {
         val observed = CountDownLatch(1)
+        val inputBytes = AtomicInteger()
         server({ exchange, _ ->
+            inputBytes.set(exchange.requestBody.readAllBytes().size)
             exchange.beginSse()
             exchange.responseBody.write(events(text("first")).toByteArray()); exchange.responseBody.flush()
             assertTrue(observed.await(3, TimeUnit.SECONDS))
@@ -72,6 +125,9 @@ class OpenAiCompatibleModelProviderTest {
             assertEquals("firstsecond", response.text)
             assertTrue(response.usage.estimated)
             assertEquals(11, response.usage.outputTokens)
+            assertEquals(ModelUsage(inputBytes.get().toLong(), 11, true), response.usage)
+            assertEquals(0L, response.usage.reportedInputTokens)
+            assertEquals(0L, response.usage.reportedOutputTokens)
         }
     }
 
@@ -114,23 +170,60 @@ class OpenAiCompatibleModelProviderTest {
         }
     }
 
-    @Test fun `bounded transient retries honor retry guidance`() = server({ exchange, count ->
-        if (count < 3) { exchange.responseHeaders.set("Retry-After", "0"); exchange.reply(429, key) }
-        else exchange.sse(success())
-    }) { provider, count ->
-        val seen = mutableListOf<ModelEvent>()
-        val limits = ModelCallLimits(retryBaseDelay = Duration.ofMillis(2), maxRetryDelay = Duration.ofMillis(10))
-        val response = provider.generate(request(limits)) { seen += it }
-        assertEquals(3, response.attempts)
-        assertEquals(3, count.get())
-        assertEquals(listOf(1, 2), seen.filterIsInstance<ModelEvent.Retrying>().map { it.attempt })
+    @Test fun `bounded transient retries honor retry guidance`() {
+        val estimatedInput = AtomicInteger()
+        server({ exchange, count ->
+            val size = exchange.requestBody.readAllBytes().size
+            if (count < 3) {
+                estimatedInput.addAndGet(size)
+                exchange.responseHeaders.set("Retry-After", "0"); exchange.reply(429, key)
+            } else exchange.sse(success())
+        }) { provider, count ->
+            val seen = mutableListOf<ModelEvent>()
+            val limits = ModelCallLimits(retryBaseDelay = Duration.ofMillis(2), maxRetryDelay = Duration.ofMillis(10))
+            val response = provider.generate(request(limits)) { seen += it }
+            assertEquals(3, response.attempts)
+            assertEquals(3, count.get())
+            assertEquals(listOf(1, 2), seen.filterIsInstance<ModelEvent.Retrying>().map { it.attempt })
+            assertTrue(response.usage.estimated)
+            assertEquals(ModelUsage(estimatedInput.get().toLong() + 5, 2, true, estimatedInput.get().toLong(), 0), response.usage)
+            assertEquals(response.usage, seen.filterIsInstance<ModelEvent.Usage>().single().usage)
+            assertEquals(5L, response.usage.reportedInputTokens)
+            assertEquals(2L, response.usage.reportedOutputTokens)
+        }
+    }
+
+    @Test fun `retry cannot dispatch after the first request consumed the input allowance`() {
+        val bytes = AtomicInteger()
+        val limits = ModelCallLimits(maxRetries = 1, retryBaseDelay = Duration.ofMillis(1))
+        server({ exchange, _ ->
+            bytes.set(exchange.requestBody.readAllBytes().size)
+            exchange.sse(success())
+        }) { provider, _ -> provider.generate(request(limits)) {} }
+        server({ exchange, _ ->
+            assertEquals(bytes.get(), exchange.requestBody.readAllBytes().size)
+            exchange.reply(429, key)
+        }) { provider, count ->
+            val events = mutableListOf<ModelEvent>()
+            val req = ModelRequest(request(limits).messages, limits = limits, inputTokenAllowance = bytes.get().toLong())
+            val failure = assertFailsWith<ModelProviderException> { provider.generate(req) { events += it } }
+            assertEquals(ModelFailureKind.RESOURCE_EXHAUSTED, failure.kind)
+            assertEquals(ModelUsage(bytes.get().toLong(), 0, true), failure.usage)
+            assertEquals(1, count.get())
+            assertTrue(events.none { it is ModelEvent.Retrying })
+        }
     }
 
     @Test fun `retry exhaustion fails after its bounded final request`() {
-        server({ exchange, _ -> exchange.reply(503, key) }) { provider, count ->
+        val inputBytes = AtomicInteger()
+        server({ exchange, _ ->
+            inputBytes.addAndGet(exchange.requestBody.readAllBytes().size)
+            exchange.reply(503, key)
+        }) { provider, count ->
             val limits = ModelCallLimits(maxRetries = 1, retryBaseDelay = Duration.ofMillis(1))
             val failure = assertFailsWith<ModelProviderException> { provider.generate(request(limits)) {} }
             assertTrue(failure.retryable); assertEquals(2, count.get())
+            assertEquals(ModelUsage(inputBytes.get().toLong(), 0, true), failure.usage)
         }
     }
 
@@ -213,6 +306,152 @@ class OpenAiCompatibleModelProviderTest {
                 assertFailsWith<ModelProviderException> { provider.generate(request()) {} }
                 assertEquals(1, count.get())
             }
+        }
+    }
+
+    @Test fun `missing DONE after valid finish and final usage retains reported accounting`() {
+        val finishChunk = Json.parseToJsonElement(chunk(finish = "stop")).jsonObject
+        val usageChunk = Json.parseToJsonElement(usage(41, 7)).jsonObject
+        val sameChunk = JsonObject(finishChunk + ("usage" to usageChunk.getValue("usage"))).toString()
+        for (tail in listOf(listOf(chunk(finish = "stop"), usage(41, 7)), listOf(sameChunk))) {
+            server({ exchange, _ ->
+                exchange.sse(events(*(listOf(text("partial")) + tail).toTypedArray()))
+            }) { provider, count ->
+                val failure = assertFailsWith<ModelProviderException> { provider.generate(request()) {} }
+                assertEquals(ModelFailureKind.MALFORMED_RESPONSE, failure.kind)
+                assertEquals(ModelUsage(41, 7, false), failure.usage)
+                assertEquals(1, count.get())
+            }
+        }
+    }
+
+    @Test fun `usage before further output and finish is not final with or without DONE`() {
+        val inputBytes = AtomicInteger()
+        val before = "partial"
+        val after = " more 안녕"
+        for (done in listOf(false, true)) {
+            val chunks = listOf(text(before), usage(41, 7), text(after), chunk(finish = "stop")) +
+                if (done) listOf("[DONE]") else emptyList()
+            server({ exchange, _ ->
+                inputBytes.set(exchange.requestBody.readAllBytes().size)
+                exchange.sse(events(*chunks.toTypedArray()))
+            }) { provider, count ->
+                val charged = if (done) provider.generate(request()) {}.usage else {
+                    val failure = assertFailsWith<ModelProviderException> { provider.generate(request()) {} }
+                    assertEquals(ModelFailureKind.MALFORMED_RESPONSE, failure.kind)
+                    assertNotNull(failure.usage)
+                }
+                assertEquals(ModelUsage(inputBytes.get().toLong(), (before + after).toByteArray(Charsets.UTF_8).size.toLong(), true), charged)
+                assertEquals(1, count.get())
+            }
+        }
+    }
+
+    @Test fun `EOF reported usage reaches failed receipt workflow meter and progress journal`(@TempDir root: Path) {
+        val workspace = Files.createDirectory(root.resolve("workspace"))
+        val reports = Files.createDirectory(root.resolve("reports"))
+        val request = AgentExecutionRequest("measure a failed fixture", listOf(AgentWorkspaceRoot("project", workspace)),
+            accessPolicy = AgentAccessPolicy(emptyList()))
+        val meter = WorkflowExecutionMeter(reports, toolCallsMetered = true)
+        server({ exchange, _ ->
+            exchange.sse(events(text("partial"), chunk(finish = "stop"), usage(41, 7)))
+        }) { provider, count ->
+            AgentProgressJournal(reports, "repair").use { journal ->
+                val progress = MeteredWorkflowProgress(journal, meter)
+                val task = progress.beginTask("truncated", request)
+                val harness = BuiltinAgentHarness(provider, { _, _ -> object : BuiltinToolSession {
+                    override val definitions = emptyList<ModelToolDefinition>()
+                    override fun authorize(call: ModelToolCall, control: BuiltinExecutionControl) = false
+                    override fun execute(call: ModelToolCall, control: BuiltinExecutionControl): BuiltinToolResult = error("unexpected tool call")
+                    override fun changes(control: BuiltinExecutionControl) = emptyList<AgentFileChange>()
+                    override fun close() {}
+                } })
+                val receipt = harness.executeReceipt(request, task::event)
+                assertEquals(AgentFailureKind.PROTOCOL, assertIs<AgentExecutionOutcome.Failed>(receipt.outcome).failure.kind)
+                assertEquals(BuiltinStop.PROVIDER_FAILED, assertIs<BuiltinLoopEvidence>(receipt.providerEvidence).stop)
+                val charged = assertNotNull(receipt.usage)
+                assertEquals(41L, charged.inputTokens)
+                assertEquals(7L, charged.outputTokens)
+                assertEquals(41L, charged.reportedInputTokens)
+                assertEquals(7L, charged.reportedOutputTokens)
+                assertEquals(0L, charged.estimatedInputTokens)
+                assertEquals(0L, charged.estimatedOutputTokens)
+                task.complete(receipt)
+                val failure = AgentExecutionOutcome.Failed(AgentFailure(AgentFailureKind.PROTOCOL, "fixture failure"))
+                progress.beginTask("estimated", request).complete(AgentExecutionReceipt(receipt.requestBinding, failure,
+                    failedUsage = AgentUsage(3, 2, reportedInputTokens = 0, reportedOutputTokens = 0,
+                        estimatedInputTokens = 3, estimatedOutputTokens = 2)))
+                progress.beginTask("unknown-provenance", request).complete(AgentExecutionReceipt(
+                    receipt.requestBinding, failure, failedUsage = AgentUsage(2, 1)))
+                progress.beginTask("unknown-usage", request).complete(AgentExecutionReceipt(receipt.requestBinding, failure))
+            }
+            assertEquals(1, count.get())
+        }
+        val measured = meter.usage(100)
+        assertEquals(46uL, measured.inputTokens)
+        assertEquals(10uL, measured.outputTokens)
+        assertEquals(41uL, measured.reportedInputTokens)
+        assertEquals(7uL, measured.reportedOutputTokens)
+        assertEquals(3uL, measured.estimatedInputTokens)
+        assertEquals(2uL, measured.estimatedOutputTokens)
+        val finished = assertNotNull(AgentProgressJournal.read(reports)).getValue("events").jsonArray
+            .map { it.jsonObject }.filter { it["kind"] == JsonPrimitive("agent_finished") }
+        assertEquals(4, finished.size)
+        assertEquals(JsonPrimitive("protocol"), finished[0]["failureKind"])
+        assertEquals(JsonPrimitive(41), finished[0]["inputTokens"])
+        assertEquals(JsonPrimitive(7), finished[0]["outputTokens"])
+        assertEquals(JsonPrimitive(41), finished[0]["reportedInputTokens"])
+        assertEquals(JsonPrimitive(7), finished[0]["reportedOutputTokens"])
+        assertEquals(JsonPrimitive(0), finished[0]["estimatedInputTokens"])
+        assertEquals(JsonPrimitive(0), finished[0]["estimatedOutputTokens"])
+        assertEquals(JsonPrimitive(3), finished[1]["estimatedInputTokens"])
+        assertEquals(JsonPrimitive(2), finished[1]["estimatedOutputTokens"])
+        assertEquals(JsonPrimitive(0), finished[1]["reportedInputTokens"])
+        assertEquals(JsonPrimitive(2), finished[2]["inputTokens"])
+        assertEquals(JsonPrimitive(1), finished[2]["outputTokens"])
+        val partition = listOf("reportedInputTokens", "reportedOutputTokens", "estimatedInputTokens", "estimatedOutputTokens")
+        assertTrue(partition.none { it in finished[2] })
+        assertTrue((partition + listOf("inputTokens", "outputTokens")).none { it in finished[3] })
+    }
+
+    @Test fun `partial streams charge UTF-8 bytes even if an uncompleted response reported usage`() {
+        val inputBytes = AtomicInteger()
+        val partialText = "안녕"
+        val partialArguments = "{\"path\":\"é"
+        server({ exchange, _ ->
+            inputBytes.set(exchange.requestBody.readAllBytes().size)
+            exchange.sse(events(text(partialText), call(args = partialArguments), usage(999, 888)))
+        }) { provider, count ->
+            val failure = assertFailsWith<ModelProviderException> {
+                provider.generate(request(tools = listOf(tool()))) {}
+            }
+            assertEquals(ModelFailureKind.MALFORMED_RESPONSE, failure.kind)
+            assertEquals(1, count.get())
+            val expectedOutput = (partialText.toByteArray(Charsets.UTF_8).size +
+                partialArguments.toByteArray(Charsets.UTF_8).size).toLong()
+            assertEquals(ModelUsage(inputBytes.get().toLong(), expectedOutput, true), failure.usage)
+        }
+    }
+
+    @Test fun `consumer abort preserves its exception and receives accounted streamed bytes`() {
+        val inputBytes = AtomicInteger()
+        server({ exchange, _ ->
+            inputBytes.set(exchange.requestBody.readAllBytes().size)
+            exchange.sse(success("안녕"))
+        }) { provider, _ ->
+            val original = IllegalStateException("consumer stopped")
+            var charged: ModelUsage? = null
+            val failure = assertFailsWith<IllegalStateException> {
+                provider.generate(request()) { event ->
+                    when (event) {
+                        is ModelEvent.TextDelta -> throw original
+                        is ModelEvent.Usage -> charged = event.usage
+                        else -> Unit
+                    }
+                }
+            }
+            assertSame(original, failure)
+            assertEquals(ModelUsage(inputBytes.get().toLong(), 6, true), charged)
         }
     }
 

@@ -250,12 +250,12 @@ internal class BuiltinCapturedContextTools(
         private fun offsetSchema() = buildJsonObject { put("type", "integer"); put("minimum", 0); put("maximum", Int.MAX_VALUE) }
         /** Stateless definitions; also the source of the transcript schema's tool vocabulary. */
         val DEFINITIONS = listOf(
-            ModelToolDefinition("list_directory", "List readable captured directory entries; empty path means the virtual root", schema(mapOf(
+            BuiltinToolSchemas.definition("list_directory", "List readable captured directory entries; empty path means the virtual root", schema(mapOf(
                 "path" to buildJsonObject { put("type", "string") },
                 "offset" to offsetSchema(),
             ))),
-            ModelToolDefinition("list_evidence", "List immutable request evidence IDs and hashes, with bounded pagination", schema(mapOf("offset" to offsetSchema()))),
-            ModelToolDefinition("read_evidence", "Read immutable evidence text; use nextOffset for the next Unicode-safe page", schema(mapOf(
+            BuiltinToolSchemas.definition("list_evidence", "List immutable request evidence IDs and hashes, with bounded pagination", schema(mapOf("offset" to offsetSchema()))),
+            BuiltinToolSchemas.definition("read_evidence", "Read immutable evidence text; use nextOffset for the next Unicode-safe page", schema(mapOf(
                 "id" to buildJsonObject { put("type", "string") }, "offset" to offsetSchema(),
             ))),
         )

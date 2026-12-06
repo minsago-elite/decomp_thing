@@ -22,7 +22,7 @@ internal fun legacyProgressPresentation(snapshot: JsonObject): JsonObject = buil
                 public.occurredAt?.let { put("time", it) }
                 put("kind", public.observationKind)
                 public.agentSequence?.let { put("agentSequence", record.getValue("agentSequence")) }
-                val numericFields = setOf("inputTokens", "outputTokens", "cachedInputTokens", "toolCalls",
+                val numericFields = setOf("inputTokens", "outputTokens", "reportedInputTokens", "reportedOutputTokens", "estimatedInputTokens", "estimatedOutputTokens", "cachedInputTokens", "toolCalls",
                     "contextUsedTokens", "contextWindowTokens", "chunkCharacters", "entryCount")
                 public.fields.forEach { (key, value) -> put(key, if (key in numericFields) record.getValue(key) else value) }
                 if (public.omittedFieldCount > 0) put("presentationOmittedFields", public.omittedFieldCount)

@@ -10,19 +10,23 @@ import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parent.parent
 EXPECTED = {
-    "decompengine.agent.AgentExecutionContractTest": 10,
-    "decompengine.builtin.BuiltinAgentHarnessTest": 16,
+    "decompengine.agent.AgentExecutionContractTest": 11,
+    "decompengine.builtin.BuiltinAgentHarnessTest": 20,
     "decompengine.builtin.BuiltinFilesystemToolsTest": 7,
-    "decompengine.builtin.BuiltinCapturedContextToolsTest": 15,
+    "decompengine.builtin.BuiltinCapturedContextToolsTest": 16,
     "decompengine.builtin.BuiltinContextPackageTest": 8,
     "decompengine.builtin.BuiltinJournalTest": 16,
-    "decompengine.builtin.BuiltinCheckpointTest": 19,
+    "decompengine.builtin.BuiltinCheckpointTest": 20,
     "decompengine.builtin.BuiltinDeterminismTest": 4,
     "decompengine.builtin.BuiltinCapturedResumeTest": 9,
     "decompengine.builtin.BuiltinSourceStoreTest": 9,
-    "decompengine.builtin.BuiltinInvocationArchiveTest": 14,
+    "decompengine.builtin.BuiltinInvocationArchiveTest": 17,
     "decompengine.builtin.BuiltinTerminalToolsTest": 8,
-    "decompengine.builtin.provider.OpenAiCompatibleModelProviderTest": 26,
+    "decompengine.builtin.provider.ModelProviderAuthorityBoundaryTest": 2,
+    "decompengine.builtin.provider.OpenAiCompatibleModelProviderTest": 33,
+    "decompengine.repair.RepairEvidenceIndexTest": 6,
+    "decompengine.repair.ModuleRevisionGraphTest": 174,
+    "decompengine.project.ProfiledGeneratedCRepairIndexTest": 17,
 }
 
 
@@ -37,7 +41,9 @@ def main():
         [str(ROOT / "gradlew"), "--no-daemon",
          "-Dorg.gradle.internal.repository.max.tentatives=5", "-Dorg.gradle.internal.repository.initial.backoff=2000",
          "--rerun-tasks", "test", "--tests", "decompengine.builtin.*",
-         "--tests", "decompengine.agent.*", "--console=plain"], cwd=ROOT, env=environment,
+         "--tests", "decompengine.agent.*", "--tests", "decompengine.repair.RepairEvidenceIndexTest",
+         "--tests", "decompengine.repair.ModuleRevisionGraphTest",
+         "--tests", "decompengine.project.ProfiledGeneratedCRepairIndexTest", "--console=plain"], cwd=ROOT, env=environment,
     )
     suites, failures = [], []
     for name, expected in EXPECTED.items():
@@ -63,7 +69,7 @@ def main():
     if not source_clean:
         failures.append("Source worktree is not clean")
     verdict = {
-        "schemaVersion": 1, "corpus": "builtin-core-contract-v16",
+        "schemaVersion": 1, "corpus": "builtin-core-contract-v21",
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         "requiredHost": True, "sourceClean": source_clean, "forcedTestExecution": True, "gradleExitCode": result.returncode,
         "passed": result.returncode == 0 and not failures,
