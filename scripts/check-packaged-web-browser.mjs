@@ -12,6 +12,7 @@ import { seedStructure, qualifyStructure, structureFailureEvidence } from './pac
 import { seedLive, qualifyLive } from './packaged-browser-live.mjs';
 import { qualifyLifecycle } from './packaged-browser-lifecycle.mjs';
 import { seedHistory, qualifyHistory } from './packaged-browser-history.mjs';
+import { artifactHeapBytes, seedArtifacts, qualifyArtifacts } from './packaged-browser-large-download.mjs';
 import { seedSources, qualifySources } from './packaged-browser-sources.mjs';
 import { seedLogs, qualifyLogs, logsFailureEvidence } from './packaged-browser-logs.mjs';
 import { seedLegacy, qualifyLegacy } from './packaged-browser-legacy.mjs';
@@ -48,8 +49,9 @@ const { values } = parseArgs({ options: {
   help: { type: 'boolean', default: false },
 } });
 if (values.help) {
-  console.log('Usage: node scripts/check-packaged-web-browser.mjs --archive /absolute/distribution.zip --chrome /absolute/chrome --java-home /absolute/jdk [--mode public|session|upload|metadata|history|restart|logs|sources|scale|git-scale|structure|live|proxy|upgrade|legacy|audit|workflow|failure] [--fixture-jar /absolute/fixture.jar] [--budget-baseline /absolute/report.json] [--profile loopback|constrained (scale) | reference|constrained (audit)] [--previous-archive /absolute/previous.zip] [--work-parent /absolute/scratch] [--keep-workdir] [--python /absolute/python3] [--no-sandbox]');
+  console.log('Usage: node scripts/check-packaged-web-browser.mjs --archive /absolute/distribution.zip --chrome /absolute/chrome --java-home /absolute/jdk [--mode public|session|upload|metadata|history|artifacts|restart|logs|sources|scale|git-scale|structure|live|proxy|upgrade|legacy|audit|workflow|failure] [--fixture-jar /absolute/fixture.jar] [--budget-baseline /absolute/report.json] [--profile loopback|constrained (scale) | reference|constrained (audit)] [--previous-archive /absolute/previous.zip] [--work-parent /absolute/scratch] [--keep-workdir] [--python /absolute/python3] [--no-sandbox]');
   console.log('profile scale: loopback (default) enforces D0 loopback budgets; constrained enforces the constrained-profile budgets.');
+  console.log('artifacts: abort two authenticated streams and compare a native Chrome download of a 128 MiB stored ZIP on a 64 MiB JVM.');
   console.log('restart: seeded history on one JVM, graceful SIGTERM-only restart on the same installation/data/port, fresh bootstrap and serverInstanceId, then two tabs with a progress-pin stale If-Match 412. No live worker, no restart-while-running, one Chromium only.');
   console.log('public: packaged home/Runtime/recovery; session: public plus local session journey; upload: session plus inert upload and lost-response retry; history: session plus preseeded inert multi-page attempts; sources: session plus two preseeded retained candidates browsed, previewed, highlighted and compared by keyboard; scale: exactly D0 persisted jobs, full keyboard pagination, 20 fresh-process cold loads and enforced loopback or constrained-profile budgets; structure: session plus a 100,000-function recorded revision; proxy: real Vite HMR and session journey against packaged JVM; upgrade: previous JVM to current JVM on one origin with an old tab.');
   console.log('git-scale: session plus a generated 10,000-commit import, real inert upload and authenticated Git API pagination/diff bounds. It does not qualify the separate unmerged Git SPA focus surface.');
@@ -65,7 +67,7 @@ if (values.help) {
   console.log('Reports/screenshots stay in build/. Owned extraction/profile/socket directories are removed after confirmed shutdown unless --keep-workdir is set. Proxy requires npm ci --ignore-scripts under the pinned Node beforehand.');
   process.exit(0);
 }
-assert.ok(['public', 'session', 'upload', 'metadata', 'history', 'restart', 'logs', 'sources', 'scale', 'git-scale', 'structure', 'live', 'proxy', 'upgrade', 'legacy', 'audit', 'workflow', 'failure'].includes(values.mode), '--mode must be public, session, upload, metadata, history, restart, logs, sources, scale, git-scale, structure, live, proxy, upgrade, legacy, audit, workflow or failure');
+assert.ok(['public', 'session', 'upload', 'metadata', 'history', 'artifacts', 'restart', 'logs', 'sources', 'scale', 'git-scale', 'structure', 'live', 'proxy', 'upgrade', 'legacy', 'audit', 'workflow', 'failure'].includes(values.mode), '--mode must be public, session, upload, metadata, history, artifacts, restart, logs, sources, scale, git-scale, structure, live, proxy, upgrade, legacy, audit, workflow or failure');
 const profileChoices = { scale: ['loopback', 'constrained'], audit: ['reference', 'constrained'] };
 if (values.mode in profileChoices) {
   values.profile ??= profileChoices[values.mode][0];
@@ -927,14 +929,16 @@ try {
   const legacyFixture = values.mode === 'legacy' ? await seedLegacy(data) : null;
   const logFixture = values.mode === 'logs' ? await seedLogs(data) : null;
   const historyFixture = values.mode === 'history' ? await seedHistory(data, { includeAccepted: true, includeNavigation: true }) : null;
+  const artifactFixture = values.mode === 'artifacts' ? await seedArtifacts(data, values.python, fileHash) : null;
+  if (artifactFixture) installation.environment.JAVA_OPTS = `-Xmx${artifactHeapBytes} -XX:+PrintCommandLineFlags`;
   const sourcesFixture = values.mode === 'sources' ? await seedSources(data) : null;
   const restartFixture = values.mode === 'restart' ? await seedHistory(data) : null;
   const scaleFixture = values.mode === 'scale' ? await seedScale(data) : null;
   const gitScaleFixture = values.mode === 'git-scale' ? await seedGitScale({ repo, root: installation.work }) : null;
   const structureFixture = values.mode === 'structure' ? await seedStructure(data) : null;
   const liveFixture = values.mode === 'live' ? await seedLive(data) : null;
-  const populated = !!(logFixture || historyFixture || restartFixture || sourcesFixture || scaleFixture || structureFixture || liveFixture);
-  const libraryText = (logFixture || historyFixture || restartFixture) ? 'synthetic-history.elf' : sourcesFixture ? 'synthetic-sources.elf' : scaleFixture ? 'synthetic-project-09999.elf'
+  const populated = !!(artifactFixture || logFixture || historyFixture || restartFixture || sourcesFixture || scaleFixture || structureFixture || liveFixture);
+  const libraryText = (logFixture || historyFixture || restartFixture) ? 'synthetic-history.elf' : (sourcesFixture || artifactFixture) ? 'synthetic-sources.elf' : scaleFixture ? 'synthetic-project-09999.elf'
     : structureFixture ? 'synthetic-structure.elf'
     : liveFixture ? 'live-dashboard-2.elf' : 'No uploaded jobs yet.';
   let developmentPort;
@@ -1369,7 +1373,7 @@ try {
     report.requests = {};
   }
 
-  if (values.mode === 'session' || values.mode === 'upload' || values.mode === 'metadata' || values.mode === 'history' || values.mode === 'logs' || values.mode === 'sources' || values.mode === 'scale' || values.mode === 'git-scale' || values.mode === 'structure' || values.mode === 'live' || values.mode === 'proxy') {
+  if (values.mode === 'session' || values.mode === 'upload' || values.mode === 'metadata' || values.mode === 'history' || values.mode === 'logs' || values.mode === 'sources' || values.mode === 'scale' || values.mode === 'artifacts' || values.mode === 'git-scale' || values.mode === 'structure' || values.mode === 'live' || values.mode === 'proxy') {
     const bootstrapUrl = await waitFor(() => applicationOutput.split(/\s+/).find((part) => part.startsWith(browserOrigin + '/nested/#bootstrap=')), 'local bootstrap handoff');
     const token = new URL(bootstrapUrl).hash.slice('#bootstrap='.length);
     sensitiveValues.push(token);
@@ -1532,6 +1536,12 @@ try {
     }
     if (historyFixture) {
       report.populatedHistory = await qualifyHistory({ fixture: historyFixture, makeTarget, cdp, evaluate, ready, waitFor, browserOrigin });
+      report.jobDataCreated = true;
+    }
+    if (artifactFixture) {
+      report.largeDownload = await qualifyArtifacts({ fixture: artifactFixture, pid: application.pid,
+        heapBytes: Number(applicationOutput.match(/-XX:MaxHeapSize=(\d+)/)?.[1]), origin, tab: await makeTarget(),
+        cdp, evaluate, ready, waitFor, directory: root, cookie: `${localCookie.name}=${localCookie.value}` });
       report.jobDataCreated = true;
     }
     if (sourcesFixture) {
