@@ -1398,10 +1398,11 @@ The terminal receipt supplies attempt usage and its recording time (`endedAt`).
 When the local execution meter takes its final sample, `usage.localMeasurement` identifies
 the source (`workflow-execution-meter`), the UTC sample time (`sampledAt`), and the
 `fields` measured at that time. The meter samples `wallClockMs` for every execution and includes `toolCalls`
-when agent tool events or an explicit receipt count are available. The observed count sums the calls available
-for each invocation, reconciling streamed events with its receipt count. Invocations without either source contribute no observation. An explicit zero
+when agent tool events or an explicit receipt count are available. For each invocation, the meter enforces the greater of its largest receipt count and
+its event count. It counts each retained tool ID once. After retaining 100,000 IDs, it counts each
+event for an untracked ID toward the limit and withholds the public total as inexact. Invocations without either source contribute no observation. An explicit zero
 is retained. On legacy reconstruction attempts in either mode, an undesignated zero tool count
-projects as unknown. Other undesignated counts retain their recorded values and legacy labels.
+projects as unknown. Other undesignated counts retain their recorded values. The overview labels them as receipt values because the response does not establish their age.
 The store preserves the original receipt.
 
 Each token counter sums just the receipts reporting that field. A total through the unsigned
