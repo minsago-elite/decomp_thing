@@ -73,8 +73,8 @@ import org.junit.jupiter.api.extension.ExtendWith
  */
 internal object ReleaseAcceptanceFixture {
     // The receipt checker resolves the graph's profile as a built-in reconstruction profile.
-    private fun profile(paths: List<String>) = DeclarativeRepairIndexProfile(AuthoredValidationReceiptMetadata.profileId,
-        RepairIndexLayout(paths, listOf("code.c"), modules = listOf(RepairModuleEvidence("fixture-module", paths))))
+    private fun profile(paths: List<String>, editablePath: String = "code.c") = DeclarativeRepairIndexProfile(AuthoredValidationReceiptMetadata.profileId,
+        RepairIndexLayout(paths, listOf(editablePath), modules = listOf(RepairModuleEvidence("fixture-module", paths))))
     val PROFILE = profile(listOf("code.c"))
     val INPUTS = listOf(ProcessInput("fixture-case"))
     val REPAIRED: ByteArray = "repaired release".toByteArray()
@@ -134,9 +134,10 @@ internal object ReleaseAcceptanceFixture {
     fun commit(project: Path, owner: RepairPublicationOwner?, mode: RepairPublicationMode = RepairPublicationMode.ACP_RELEASE,
         editReceipt: (Map<String, JsonElement>) -> Map<String, JsonElement> = { it },
         expectedObservations: String = expectedObservations(INPUTS),
-        acceptedSources: Map<String, ByteArray> = mapOf("code.c" to REPAIRED)): Committed =
-        ModuleRevisionGraph.open(project, profile(acceptedSources.keys.sorted())).use { graph ->
-            val original = project.resolve("code.c").readBytes()
+        acceptedSources: Map<String, ByteArray> = mapOf("code.c" to REPAIRED), editablePath: String = "code.c"): Committed =
+        ModuleRevisionGraph.open(project, profile(acceptedSources.keys.sorted(), editablePath)).use { graph ->
+            val original = project.resolve(editablePath).readBytes()
+            val repaired = acceptedSources.getValue(editablePath)
             graph.enableRunContract()
             graph.retainRegressionInputs(INPUTS)
             val run = graph.beginRun(2, 60_000, owner)
@@ -144,12 +145,12 @@ internal object ReleaseAcceptanceFixture {
             graph.bindExpectedObservations(expectedObservations)
             val corpus = graph.retainedRegressionCorpus()
             val release = mode == RepairPublicationMode.ACP_RELEASE
-            val attempt = graph.beginAttempt(listOf("code.c"), RevisionRepairMetadata(1, "compile",
+            val attempt = graph.beginAttempt(listOf(editablePath), RevisionRepairMetadata(1, "compile",
                 if (release) "bounded failure" else "inert prompt", null, corpus.inputs.map { it.id },
                 RepairEvidence("compile", "inert diagnostic"), corpus.sha256, publicationMode = mode))
-            graph.installCandidate(attempt, mapOf("code.c" to REPAIRED))
+            graph.installCandidate(attempt, mapOf(editablePath to repaired))
             if (release) graph.persistAndBindAgentInvocation(attempt,
-                ModuleRevisionGraphTest().completeAcpReceiptDocument(project, attempt, "code.c", original, REPAIRED))
+                ModuleRevisionGraphTest().completeAcpReceiptDocument(project, attempt, editablePath, original, repaired))
             val invocation = graph.validationInvocation(attempt)
             assertEquals(repairCandidateSourceSha256(acceptedSources), invocation.sourceRevisionSha256)
             val receipt = receipt(invocation, corpus.inputs, acceptedSources, editReceipt)

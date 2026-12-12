@@ -899,7 +899,7 @@ sanitized derivatives have separate identity, digest and provenance.
 | `report.acceptance`, validation status | Existing canonical graph/validation strategy and receipt authority, exposed by #165. No inference from `Job.status == complete`, source-tree existence or a confidence threshold |
 | Source file provenance/digest/module acceptance | `SourceTree.kt: GeneratedFileEvidence`/module checkpoints, project `source_tree_manifest.json` and exact registered source snapshot; #165 obtains byte sizes from that snapshot. Manifest is a compatibility projection after canonical repair publication, see [revision authority](repair-revision-graph.md) |
 | `sourceCatalog.*` | Fixed selected-run manifest/input capture; host-profile-validated `GeneratedFileEvidence` metadata only. Manifest SHA-256 is an observation version; file IDs are scoped HMAC identities, labels are display text, flags/digests are unverified declarations, and revision binding is null |
-| `revisionSources.*` | Actual selected `WorkflowAttempt.candidate` plus schema-3 build-contract source inputs, cross-checked against the host-profile-validated manifest and canonical build/repair digest preimage. Sizes are exact descriptor commitments; source bodies and acceptance are not verified by this listing |
+| `revisionSources.*` | Actual selected `WorkflowAttempt.candidate` plus source inputs from the schema-3 build contract or the bound accepted repair graph, cross-checked against the host-profile-validated manifest and canonical build/repair digest preimage. Sizes are exact descriptor commitments; source bodies and acceptance are not verified by this listing |
 | `revisionDirectory.*` | Immediate-child grouping of those same canonical input commitments. Counts describe recorded input files; empty physical directories are not recorded, and directory IDs are opaque selectors within the selected candidate |
 | `revisionFile.*` | One exact committed input declaration and server-derived parent selector. `contentVerification: "not-performed"` explicitly excludes selected-file body verification by this metadata read |
 | `sourceChunk.*` | Captured input bytes match the selected candidate's canonical path/size/digest commitment and configured host declaration. Range and line fields describe those exact bytes; compiler results, graph acceptance and release authority remain separate |
@@ -1535,11 +1535,17 @@ never creates a revision ID from a manifest digest. Conflicting reuse of a revis
 ID with a different source digest in another retained attempt returns a conflict.
 Other attempts containing the same revision/digest retain their explicit run namespace.
 
-The common metadata capture reads the fixed manifest, uploaded input and
-`source-tree/reports/build_contract.json` through the retained-descriptor boundary.
-Only build-contract schema 3 is supported. Its unique, sorted `sourceInputs`
-must exactly match the manifest's host-declared `BUILD_INPUT` paths and file digests,
-include a build definition, and reproduce the persisted candidate's source digest
+The common metadata capture reads the fixed manifest, uploaded input and selected
+source descriptor through the retained-descriptor boundary. Reconstruction uses the
+schema-3 `source-tree/reports/build_contract.json`. A repair with durable acceptance
+bound to its graph uses the canonical source inventory from that graph and its
+recovery binding. The response commits to both repair records in `descriptorSha256`.
+The copied reconstruction contract remains historical evidence. It cannot support
+a recorded-build or verified-archive claim for the repaired revision.
+
+The selected descriptor's unique, sorted inputs must exactly match the manifest's
+host-declared `BUILD_INPUT` paths and file digests, include a build definition, and
+reproduce the persisted candidate's source digest
 using the existing `path.length:path:byteLength:fileSha256` plus newline preimage.
 The build and repair producers use UTF-16 path length and exact decimal byte counts;
 wire `sizeBytes` values remain decimal strings. The reader does not use the legacy

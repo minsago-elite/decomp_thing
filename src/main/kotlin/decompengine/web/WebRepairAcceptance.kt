@@ -189,7 +189,7 @@ private fun everyCaseMatched(bytes: ByteArray, facts: RepairRecordedAcceptanceFa
 }
 
 /** Only an accepted release-mode node of this run, validated under strict containment, is eligible. */
-private fun acceptedRelease(facts: RepairRecordedAcceptanceFacts, binding: WorkflowRepairBinding): Boolean {
+internal fun acceptedRelease(facts: RepairRecordedAcceptanceFacts, binding: WorkflowRepairBinding): Boolean {
     val run = facts.run
     val head = facts.head
     val proof = facts.acceptedProof
@@ -244,8 +244,8 @@ private fun releaseReceiptMatches(bytes: ByteArray, binding: WorkflowRepairBindi
         recordedNormalValidationCorpusSha256(inputs) == binding.corpusSha256
 }
 
-private const val ATTESTED_GRAPH = "reports/repair-revisions/graph.json"
-private const val ATTESTED_RECOVERY_BINDING = "reports/repair-revisions/recovery-binding.json"
+internal const val ATTESTED_GRAPH = "reports/repair-revisions/graph.json"
+internal const val ATTESTED_RECOVERY_BINDING = "reports/repair-revisions/recovery-binding.json"
 private const val ATTESTED_PROVIDER = "generated-c-linux-bubblewrap-cgroup-v1"
 /** Matches the graph reader's canonical capture ceiling and the retained receipt bound. */
 private const val MAXIMUM_ATTESTED_EVIDENCE_BYTES = 64L * 1024 * 1024
