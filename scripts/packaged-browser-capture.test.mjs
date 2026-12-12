@@ -56,6 +56,25 @@ test('brings the capture target to front immediately before each screenshot', as
   assert.equal(ledger[0].width, 1280); assert.equal(ledger[0].height, 900);
 });
 
+test('ledgers an unsafe page without requesting or writing its screenshot', async (t) => {
+  const directory = await scratch(); t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const socket = fakeSocket(okReply());
+  const ledger = [];
+  const target = { sessionId: 'unsafe' };
+  const capture = createCapture({ cdp: new CdpProtocol(socket), directory, ledger, guard: (candidate, checkpoint) => {
+    assert.equal(candidate, target);
+    assert.deepEqual(checkpoint, { name: 'home.png', phase: 'home' });
+    assert.equal(ledger[0].outcome, 'pending');
+    assert.deepEqual(socket.sent.map(({ method }) => method), ['Page.bringToFront']);
+    return false;
+  } });
+  await assert.rejects(capture(target, 'home.png', 'home'), /Screenshot excluded/);
+  assert.deepEqual(socket.sent.map(({ method }) => method), ['Page.bringToFront']);
+  assert.equal(ledger[0].method, 'guard');
+  assert.equal(ledger[0].outcome, 'failed');
+  assert.deepEqual(await fs.readdir(directory), []);
+});
+
 test('a stalled screenshot deadline names the label and phase, ledgers failure and writes nothing; late reply is inert', async (t) => {
   const directory = await scratch(); t.after(() => fs.rm(directory, { recursive: true, force: true }));
   mock.timers.enable({ apis: ['setTimeout', 'Date'] });

@@ -171,16 +171,124 @@ class BuiltinCheckpointTest {
         }
     }
 
-    @Test fun `redacted checkpoint cannot silently replace original model context`() {
+    @Test fun `a checkpoint changed by redaction publishes no resume reference and the run continues`() {
+        for ((name, secret, call) in listOf(Triple("text", "private-secret", edit(text = "private-secret")),
+            Triple("alias", "private-one", edit(id = "private-one")))) {
+            val fixture = fixture(name)
+            var turn = 0
+            val receipt = harness(fixture, ModelProvider { _, _ -> if (turn++ == 0) answer(listOf(call)) else answer() },
+                secrets = listOf(secret)).executeReceipt(request()) {}
+            val evidence = assertIs<BuiltinLoopEvidence>(receipt.providerEvidence)
+            // The suspend point after the tool call is skipped: the run continues to its own outcome.
+            assertEquals(BuiltinStop.VALIDATION_REQUIRED, evidence.stop, name)
+            assertEquals(2, evidence.modelCalls, name)
+            assertNull(evidence.checkpoint, name); assertNull(receipt.requireResult().session, name)
+            val checkpoints = BuiltinJournal.inspect(fixture.journal, AgentExecutionRequestBinding.capture(request()), evidence.journal!!.commitment)
+                .records.filter { it["kind"] == JsonPrimitive("CHECKPOINT") }.map { it.getValue("payload").jsonObject }
+            assertEquals(listOf(null, JsonPrimitive(false)), checkpoints.map { it["resumable"] }, name)
+            assertFalse(Files.readString(fixture.journal.path).contains(secret), name)
+            if (name == "alias") assertTrue(Files.readString(fixture.journal.path).contains("[REDACTED-call-1]"))
+        }
+    }
+
+    private fun commitment(fixture: Fixture, reference: BuiltinCheckpointReference) =
+        BuiltinJournalCommitment(reference.records, Files.size(fixture.journal.path), reference.headSha256)
+
+    @Test fun `inadmissible secrets are refused before a checkpoint can be resumed`() {
         val fixture = fixture()
-        val receipt = harness(fixture, ModelProvider { _, _ -> answer(listOf(edit(text = "private-secret"))) }, secrets = listOf("private-secret"))
-            .executeReceipt(request()) {}
-        val reference = assertNotNull(assertIs<BuiltinLoopEvidence>(receipt.providerEvidence).checkpoint)
+        val reference = suspended(fixture)
+        val before = Files.readAllBytes(fixture.journal.path)
+        listOf("true", "false", "null", "12345678", "short-1", "prefix[REDACTED]", "********").forEach { refused ->
+            assertFailsWith<IllegalArgumentException> { harness(fixture, ModelProvider { _, _ -> error("unused") }, secrets = listOf(refused)) }
+            assertFailsWith<IllegalArgumentException> {
+                BuiltinJournal.reopenCheckpoint(fixture.journal, request(), commitment(fixture, reference), listOf(refused))
+            }
+        }
+        assertContentEquals(before, Files.readAllBytes(fixture.journal.path))
+        val resumed = harness(fixture, ModelProvider { _, _ -> answer() }, secrets = listOf("private-secret"))
+            .resumeReceipt(request(), reference, acceptedRevision) {}
+        assertEquals(BuiltinStop.VALIDATION_REQUIRED, assertIs<BuiltinLoopEvidence>(resumed.providerEvidence).stop)
+    }
+
+    @Test fun `typed tool argument collisions persist as markers in a checkpoint never offered for resume`() {
+        val fixture = fixture("typed")
+        val secret = "-91827364"
+        val seek = ModelToolCall("seek1", "seek", buildJsonObject { put("position", -9182736455L) })
+        var turn = 0
+        val receipt = harness(fixture, ModelProvider { _, _ -> if (turn++ == 0) answer(listOf(seek)) else answer() },
+            Session(fixture.source, seek = true), secrets = listOf(secret)).executeReceipt(request()) {}
+        val evidence = assertIs<BuiltinLoopEvidence>(receipt.providerEvidence)
+        assertEquals(BuiltinStop.VALIDATION_REQUIRED, evidence.stop); assertNull(evidence.checkpoint)
+        assertFalse(Files.readString(fixture.journal.path).contains("91827364"))
+        val checkpoint = BuiltinJournal.inspect(fixture.journal, AgentExecutionRequestBinding.capture(request()), evidence.journal!!.commitment)
+            .records.last { it["kind"] == JsonPrimitive("CHECKPOINT") }.getValue("payload").jsonObject
+        assertEquals(JsonPrimitive(false), checkpoint["resumable"])
+        val arguments = checkpoint.getValue("resumeState").jsonObject.getValue("context").jsonObject.getValue("messages").jsonArray
+            .flatMap { it.jsonObject.getValue("toolCalls").jsonArray }.single().jsonObject.getValue("arguments").jsonObject
+        assertEquals(JsonPrimitive("[REDACTED]"), arguments["position"])
+    }
+
+    @Test fun `fixed-syntax secrets are refused before resume and spanning syntax fails closed leaving the checkpoint resumable`() {
+        val fixture = fixture("schema")
+        val reference = suspended(fixture)
+        val before = Files.readAllBytes(fixture.journal.path)
+        for (secret in listOf("inputTokens", "CHECKPOINT", "\"kind\":\"TERMINAL\"", "\"schemaVersion\":1")) {
+            assertFailsWith<IllegalArgumentException> { harness(fixture, ModelProvider { _, _ -> error("unused") }, secrets = listOf(secret)) }
+            assertFailsWith<IllegalArgumentException> {
+                BuiltinJournal.reopenCheckpoint(fixture.journal, request(), commitment(fixture, reference), listOf(secret))
+            }
+        }
+        // Syntax spanning two fields is not enumerated at admission; the byte scan refuses the prefix instead.
+        val spanning = "\"STATE\",\"payload\":{"
         var calls = 0
-        val rejected = harness(fixture, ModelProvider { _, _ -> calls++; answer() }, secrets = listOf("private-secret"))
+        val rejected = harness(fixture, ModelProvider { _, _ -> calls++; answer() }, secrets = listOf(spanning))
             .resumeReceipt(request(), reference, acceptedRevision) {}
         assertIs<AgentExecutionOutcome.Failed>(rejected.outcome); assertEquals(0, calls)
-        assertFalse(Files.readString(fixture.journal.path).contains("private-secret"))
+        assertContentEquals(before, Files.readAllBytes(fixture.journal.path))
+        val resumed = harness(fixture, ModelProvider { _, _ -> answer() }).resumeReceipt(request(), reference, acceptedRevision) {}
+        assertEquals(BuiltinStop.VALIDATION_REQUIRED, assertIs<BuiltinLoopEvidence>(resumed.providerEvidence).stop)
+        // A fresh invocation under the spanning secret fails closed without a rewritten or verbatim record.
+        val fresh = fixture("schema-fresh")
+        val failed = harness(fresh, ModelProvider { _, _ -> answer(listOf(edit())) }, secrets = listOf(spanning)).executeReceipt(request()) {}
+        assertIs<AgentExecutionOutcome.Failed>(failed.outcome)
+        val written = Files.readString(fresh.journal.path)
+        assertFalse(written.contains(spanning)); assertFalse(written.contains("[REDACTED]"))
+        val committed = assertIs<BuiltinLoopEvidence>(failed.providerEvidence).journal!!.commitment
+        BuiltinJournal.inspect(fresh.journal, AgentExecutionRequestBinding.capture(request()), committed)
+    }
+
+    @Test fun `continuation scans the exact committed bytes of the prefix`() {
+        val fixture = fixture("bytes")
+        val escaped = "ED]\\tTAIL"
+        // The record tree holds a real tab; only its serialized bytes spell the secret.
+        val reference = assertNotNull(assertIs<BuiltinLoopEvidence>(harness(fixture,
+            ModelProvider { _, _ -> answer(listOf(edit(text = "candidate [REDACTED]\tTAIL"))) }).executeReceipt(request()) {}.providerEvidence).checkpoint)
+        val before = Files.readAllBytes(fixture.journal.path)
+        assertTrue(before.decodeToString().contains(escaped))
+        var calls = 0
+        val rejected = harness(fixture, ModelProvider { _, _ -> calls++; answer() }, secrets = listOf(escaped))
+            .resumeReceipt(request(), reference, acceptedRevision) {}
+        assertIs<AgentExecutionOutcome.Failed>(rejected.outcome); assertEquals(0, calls)
+        assertContentEquals(before, Files.readAllBytes(fixture.journal.path))
+        val resumed = harness(fixture, ModelProvider { _, _ -> answer() }).resumeReceipt(request(), reference, acceptedRevision) {}
+        assertEquals(BuiltinStop.VALIDATION_REQUIRED, assertIs<BuiltinLoopEvidence>(resumed.providerEvidence).stop)
+    }
+
+    @Test fun `continuation refuses a committed prefix written under weaker redaction rules`() {
+        val fixture = fixture("weaker")
+        val secret = "q\"uoted-token"
+        // The previous matcher redacted raw and one-layer spellings only, so this prefix is what it would have kept.
+        val twoLayers = JsonPrimitive(JsonPrimitive(secret).toString()).toString().drop(1).dropLast(1)
+        val reference = assertNotNull(assertIs<BuiltinLoopEvidence>(harness(fixture,
+            ModelProvider { _, _ -> answer(listOf(edit(text = "candidate $twoLayers"))) }).executeReceipt(request()) {}.providerEvidence).checkpoint)
+        val before = Files.readAllBytes(fixture.journal.path)
+        var calls = 0
+        val rejected = harness(fixture, ModelProvider { _, _ -> calls++; answer() }, secrets = listOf(secret))
+            .resumeReceipt(request(), reference, acceptedRevision) {}
+        assertIs<AgentExecutionOutcome.Failed>(rejected.outcome); assertEquals(0, calls)
+        assertContentEquals(before, Files.readAllBytes(fixture.journal.path))
+        val resumed = harness(fixture, ModelProvider { _, _ -> answer() }).resumeReceipt(request(), reference, acceptedRevision) {}
+        assertEquals(BuiltinStop.VALIDATION_REQUIRED, assertIs<BuiltinLoopEvidence>(resumed.providerEvidence).stop)
     }
 
     @Test fun `torn journal appended intent and modified commitment prevent continuation`() {
@@ -370,23 +478,30 @@ class BuiltinCheckpointTest {
         val reopened = harness(reopen, ModelProvider { _, _ -> answer() }).resumeReceipt(request(), reference, acceptedRevision) {}
         assertEquals(BuiltinStop.VALIDATION_REQUIRED, assertIs<BuiltinLoopEvidence>(reopened.providerEvidence).stop)
 
+        // Secret admission runs after the lease and before the journal file exists, so the Error leaves no file.
         val open = fixture("open-error")
         assertFailsWith<AssertionError> { BuiltinJournal.open(open.journal, request(), poisoned) }
-        assertReleased(open, "open")
+        assertFalse(Files.exists(open.journal.path), "a refused open must not create a journal")
+        assertTrue(runCatching { BuiltinJournalLeases.acquire(open.journal.path).close() }.isSuccess, "journal lease leaked: open")
     }
 
     private inner class Session(val source: Path, val description: String = "edit fixture",
-        val closeFailure: Throwable? = null) : BuiltinToolSession {
+        val closeFailure: Throwable? = null, val seek: Boolean = false) : BuiltinToolSession {
         var executions = 0
         var closed = false
         override val definitions = listOf(ModelToolDefinition("edit", description, buildJsonObject {
             put("type", "object"); put("additionalProperties", false)
             putJsonObject("properties") { putJsonObject("text") { put("type", "string") } }
             putJsonArray("required") { add("text") }
+        })) + if (!seek) emptyList() else listOf(ModelToolDefinition("seek", "seek a signed position", buildJsonObject {
+            put("type", "object"); put("additionalProperties", false)
+            putJsonObject("properties") { putJsonObject("position") { put("type", "integer") } }
+            putJsonArray("required") { add("position") }
         }))
         override fun authorize(call: ModelToolCall, control: BuiltinExecutionControl) = true
         override fun execute(call: ModelToolCall, control: BuiltinExecutionControl): BuiltinToolResult {
             control.checkpoint(); executions++
+            if (call.name == "seek") return BuiltinToolResult("sought")
             Files.writeString(source, call.arguments.getValue("text").jsonPrimitive.content)
             return BuiltinToolResult("edited")
         }
