@@ -58,11 +58,12 @@ function checksFor(capabilities: Capability[], selected: Job): StartControlsView
   });
   return { state: 'ready', controls: { jobId: selected.jobId, jobVersion: selected.version, readinessObserved: true, options }, refreshing: false, retry: vi.fn() };
 }
-function mount(options: { capabilities?: Capability[]; selected?: Job; onDeleted?: (failure: unknown) => void } = {}) {
+function mount(options: { capabilities?: Capability[]; selected?: Job; onDeleted?: (failure: unknown) => void;
+  startControls?: StartControlsView } = {}) {
   const onStarted = vi.fn<(path: string) => void>(); const onRefresh = vi.fn();
   const element = (selected: Job) => <WorkflowLaunch key={selected.jobId} job={selected} runtime={runtime(options.capabilities)} basePath="/nested/"
     session={session} onRefresh={onRefresh} onStarted={onStarted} {...(options.onDeleted ? { onDeleted: options.onDeleted } : {})}
-    startControls={checksFor(options.capabilities ?? launchBootstrap.capabilities, selected)} />;
+    startControls={options.startControls ?? checksFor(options.capabilities ?? launchBootstrap.capabilities, selected)} />;
   const view = render(element(options.selected ?? job));
   return { view, onStarted, onRefresh, observe: (next: Job) => { view.rerender(element(next)); } };
 }
@@ -282,6 +283,24 @@ it.each([
   await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
   const [first, second] = transport.post.mock.calls.map(call => call[4].idempotencyKey);
   expect(first === second).toBe(!renewed);
+});
+
+it('explains a definite prerequisite refusal and rereads checks without repeating the start', async () => {
+  const requestId = '8fcfd44d-7eea-4d5b-8c8c-f2a936bb83cd';
+  transport.post.mockRejectedValueOnce(new ApiClientError('http_error', {
+    status: 503, serverCode: 'CAPABILITY_UNAVAILABLE', startPrerequisite: 'SANDBOX_HELPER_MISSING', requestId,
+  }));
+  const startControls = checksFor(launchBootstrap.capabilities, job);
+  const { onRefresh, onStarted } = mount({ startControls });
+  fireEvent.click(screen.getByLabelText('Exploration: local tools'));
+  fireEvent.click(start());
+  const notice = await screen.findByRole('alert');
+  expect(notice.textContent).toContain('The sandbox helpers this option needs are unavailable on the server.');
+  expect(notice.textContent).toContain(requestId);
+  expect(startControls.retry).toHaveBeenCalledOnce();
+  expect(onRefresh).not.toHaveBeenCalled();
+  expect(onStarted).not.toHaveBeenCalled();
+  expect(transport.post).toHaveBeenCalledOnce();
 });
 
 it('changing the configuration after an uncertain answer sends a fresh key', async () => {

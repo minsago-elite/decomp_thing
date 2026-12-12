@@ -240,6 +240,8 @@ export const prerequisiteCopy: Readonly<Record<string, string>> = {
   HARNESS_UNSUPPORTED: "The configured agent harness is not supported by this server. An operator must select a supported harness, then reload this page.",
   AGENT_PREFLIGHT_FAILED: "The last operator inspection could not start the configured agent. An operator must check the agent configuration and run the agent inspection again, then reload this page.",
   SANDBOX_HELPER_MISSING: "The sandbox helpers this option needs are unavailable on the server. An operator must check that they are installed, executable and supported by this host, then reload this page.",
+  PROBE_FAILED: "The server could not complete the prerequisite check. An operator can check server readiness before you try again.",
+  PROBE_TIMEOUT: "The prerequisite check timed out. An operator can check server readiness before you try again.",
   SANDBOX_HELPER_UNCHECKED: "The sandbox helpers have not been checked yet. The server checks them when you start this option, once its other prerequisites hold.",
   GHIDRA_MISSING: "The bundled Ghidra distribution is missing from this server. Reinstall the complete application, then reload this page.",
 };

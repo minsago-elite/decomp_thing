@@ -4,7 +4,7 @@ import { ApiClientError, withApiFailureReference } from '../api/client';
 import type { Capability, ExecutionLimits, Job, Run, Workflow, WorkflowLaunch as Launch, WorkflowStart } from '../api/generated';
 import { runPath } from '../app/paths';
 import { launchCopy as copy } from '../copy/launch';
-import { jobCopy, startEligibilityCopy } from '../copy/job';
+import { jobCopy, prerequisiteCopy, startEligibilityCopy } from '../copy/job';
 import { usePrivateTransport } from '../session/PrivateTransport';
 import type { BrowserSession, RuntimeSnapshot } from '../session/session';
 import { holdFocusThroughTransition, restoreSettledFocus, useDepartingFocus } from '../shared/departingFocus';
@@ -52,7 +52,7 @@ function limitProblem(key: LimitKey, value: string, ceiling: string, values: Rec
   return null;
 }
 
-function failureMessage(failure: unknown): { text: string; refresh: boolean; renew: boolean } {
+function failureMessage(failure: unknown): { text: string; refresh: boolean; renew: boolean; recheck?: boolean } {
   const status = failure instanceof ApiClientError ? failure.status : undefined;
   const code = failure instanceof ApiClientError ? failure.serverCode : undefined;
   const result = (text: string, refresh = false, renew = false) => ({ text: withApiFailureReference(text, failure), refresh, renew });
@@ -65,7 +65,12 @@ function failureMessage(failure: unknown): { text: string; refresh: boolean; ren
   if (status === 404 || status === 405 || status === 410) return result(copy.jobUnavailable, true, true);
   if (status === 422 && (code === 'INPUT_REVISION_UNAVAILABLE' || code === 'INPUT_REVISION_REQUIRED')) return result(copy.revisionUnavailable, true, true);
   if (status === 422 || status === 400) return result(copy.invalidConfiguration, true, true);
-  if (status === 503 && code === 'CAPABILITY_UNAVAILABLE') return result(copy.capabilityUnavailable, true, true);
+  if (status === 503 && code === 'CAPABILITY_UNAVAILABLE') {
+    const prerequisite = failure instanceof ApiClientError ? failure.startPrerequisite : undefined;
+    return prerequisite
+      ? { ...result(prerequisiteCopy[prerequisite] ?? copy.capabilityUnavailable, true, true), recheck: true }
+      : result(copy.capabilityUnavailable, true, true);
+  }
   // A lost or unknown answer may have been recorded; the unchanged intent resends its original key.
   return result(copy.uncertain);
 }
@@ -324,6 +329,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
       if (result.renew) setIntent(null);
       settle('notice');
       setNotice({ text: result.text, refresh: result.refresh, alert: true });
+      if (result.recheck) startControls?.retry();
     } finally {
       if (active.current === controller) { active.current = null; setPending(false); }
     }
