@@ -590,6 +590,7 @@ async function runDriverFinalizer({ report, root, sensitiveValues, values = { mo
   const emit = serverCanary.stream();
   const stop = async child => { if (shutdownLeak && child === 'application') emit(token); calls.push(`stop ${child}`); if (rejectStop && child === 'application') throw new Error(`stuck ${sensitiveValues[0]}`); };
   const context = vm.createContext({ report, root, sensitiveValues, values, process, join, publishReport, boundReport, scrubTokens, recordCleanupTruth, recordPrimaryError, serverCanary,
+    browserStopped: new AbortController(),
     cdp: { call: async method => { calls.push(`cdp ${method}`); }, lateEvidence: () => ({ settlements: [], dropped: 0 }) },
     stop, stopApplication: stop,
     browser: 'browser', application: 'application', vite: null, forcedKill: new Set(), profile: '/fake/profile', browserTmp: null,

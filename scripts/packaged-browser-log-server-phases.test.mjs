@@ -424,7 +424,7 @@ test('launchApplication slice: a failed next launch cannot retain the previous c
   assert.deepEqual(serverPhaseReport(context.applicationPhases), UNAVAILABLE_NO_RECORD);
 });
 
-async function runFinalizer(body, { mode = 'logs', collector = null, rejectApplication = false, recordDuringStop = null } = {}) {
+async function runFinalizer(body, { mode = 'logs', collector = null, rejectApplication = false, rejectBrowser = false, recordDuringStop = null } = {}) {
   const log = [];
   const published = [];
   const report = { status: 'failed', mode, applicationError: 'pre-stop ring copy', requests: {} };
@@ -434,10 +434,11 @@ async function runFinalizer(body, { mode = 'logs', collector = null, rejectAppli
       log.push(`stop:${child?.name}`);
       if (child === application && recordDuringStop) collector.push(Buffer.from(recordDuringStop));
       if (child === application && rejectApplication) throw new Error('stop failed');
+      if (child?.name === 'browser' && rejectBrowser) throw new Error('browser stop failed');
     };
   const context = vm.createContext({
     cdp: { call: async (method) => { log.push(`cdp:${method}`); }, lateEvidence: () => ({ settlements: [], dropped: 0 }) },
-    recordCleanupTruth,
+    recordCleanupTruth, browserStopped: new AbortController(),
     stop, stopApplication: stop,
     browser: { name: 'browser' }, application, vite: undefined, values: { mode, 'keep-workdir': false }, forcedKill: new Set(), report,
     safeDiagnostic: (value) => String(value), process: processFake,
@@ -459,8 +460,18 @@ async function runFinalizer(body, { mode = 'logs', collector = null, rejectAppli
   try { await vm.runInContext(`(async () => {${body}\n})()`, context); }
   finally { done = true; await counter; }
   assert.ok(ticks < 10000, 'fake finalizer must settle within its bounded microtask control');
-  return { log, published, report, exitCode: processFake.exitCode, ticks };
+  return { log, published, report, exitCode: processFake.exitCode, ticks, browserStopped: context.browserStopped.signal.aborted };
 }
+
+test('foreground trace retirement follows the browser stop outcome when shutdown is incomplete', async () => {
+  const body = finalizerBody();
+  const stuckBrowser = await runFinalizer(body, { mode: 'history', rejectBrowser: true });
+  assert.equal(stuckBrowser.report.shutdownConfirmed, false);
+  assert.equal(stuckBrowser.browserStopped, false);
+  const stuckApplication = await runFinalizer(body, { mode: 'history', rejectApplication: true });
+  assert.equal(stuckApplication.report.shutdownConfirmed, false);
+  assert.equal(stuckApplication.browserStopped, true);
+});
 
 test('finalizer slice: field frozen after allSettled; status/cleanup/publish/await sequence unchanged', async () => {
   const wired = finalizerBody();
