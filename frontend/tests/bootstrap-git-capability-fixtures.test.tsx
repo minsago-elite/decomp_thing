@@ -31,9 +31,9 @@ const workflowOnlyFixtures = [
 ];
 const workflowCapabilityIds = [
   'workflow-explore-tools',
-  'workflow-reconstruct-agent',
+  'workflow-reconstruct-agent-acp',
   'workflow-reconstruct-evidence-only',
-  'workflow-repair-agent',
+  'workflow-repair-agent-acp',
   'workflow-build',
 ];
 const jobId = '0123456789abcdef0123456789abcdef';

@@ -122,16 +122,25 @@ internal data class WebReconstructionStrategy(
     val profile: ReconstructionProfile,
 )
 
+/** The selected reconstruction profile is pure metadata, shared between admission and execution. */
+internal fun webReconstructionProfile(mode: WebReconstructionMode,
+    profile: ReconstructionProfile = ReconstructionProfiles.default): ReconstructionProfile =
+    when (mode) {
+        WebReconstructionMode.AGENT -> profile
+        WebReconstructionMode.EVIDENCE_ONLY -> ReconstructionAdapters.resolve(profile).evidenceOnlyProfile(profile)
+    }
+
 /** Resolves exactly one web reconstruction mode without credential-based fallbacks. */
 internal fun selectWebReconstructionStrategy(
     environment: Map<String, String>,
     progress: AgentWorkflowProgress = AgentWorkflowProgress.NONE,
     profile: ReconstructionProfile = ReconstructionProfiles.default,
+    expectedHarnessDescriptor: String? = null,
 ): WebReconstructionStrategy {
     val configuredMode = environment[WEB_RECONSTRUCTION_MODE_ENVIRONMENT] ?: WebReconstructionMode.AGENT.configurationValue
     return when (configuredMode) {
         WebReconstructionMode.AGENT.configurationValue -> {
-            val selection = AcpHarnessFactory.fromEnvironment(environment)
+            val selection = AcpHarnessFactory.fromEnvironment(environment, expectedHarnessDescriptor)
             WebReconstructionStrategy(
                 WebReconstructionMode.AGENT,
                 BoundedLlmModuleReconstructor(
@@ -140,11 +149,11 @@ internal fun selectWebReconstructionStrategy(
                     progress = progress,
                 ),
                 selection.provenance,
-                profile,
+                webReconstructionProfile(WebReconstructionMode.AGENT, profile),
             )
         }
         WebReconstructionMode.EVIDENCE_ONLY.configurationValue -> {
-            val selectedProfile = ReconstructionAdapters.resolve(profile).evidenceOnlyProfile(profile)
+            val selectedProfile = webReconstructionProfile(WebReconstructionMode.EVIDENCE_ONLY, profile)
             WebReconstructionStrategy(
                 WebReconstructionMode.EVIDENCE_ONLY,
                 ReconstructionAdapters.resolve(selectedProfile).evidenceOnlyReconstructor(selectedProfile),

@@ -1678,9 +1678,7 @@ class WebJobService(
         val registration = registrations[request.workflow to request.harnessCapabilityId]
             ?: throw WebJobServiceException("HARNESS_UNAVAILABLE", "The requested harness capability is unavailable.")
         request.launchSelection?.let { selected ->
-            val launch = registration.adapter.launch
-            if (launch == null || selected.capabilityId != webWorkflowCapabilityId(registration.adapter) ||
-                selected.mode != launch.mode.wireName) {
+            if (!matchesWebWorkflowSelection(registration.adapter, selected)) {
                 throw WebJobServiceException("LAUNCH_SELECTION_UNAVAILABLE", "The selected workflow capability is unavailable.")
             }
         }
@@ -1699,7 +1697,8 @@ class WebJobService(
         val inputSourceTree = selectInput(jobId, view.snapshot, registration.adapter.input, request.inputRevisionId)
         val job = store.get(jobId)
         val admitted = publishStart(jobId) {
-            owner.createIdempotent(jobId, view.snapshot.version, request, requestKey, expectedJobVersion)
+            owner.createIdempotent(jobId, view.snapshot.version,
+                request.copy(configuration = webAttemptConfiguration(registration.adapter, prerequisites)), requestKey, expectedJobVersion)
         }
         if (admitted.replayed) return DurableWebWorkflowStartResult(admitted.attempt, replayed = true)
         return dispatchAdmitted(DurableTask(job, admitted.attempt, registration.adapter, inputSourceTree = inputSourceTree))
@@ -1926,10 +1925,7 @@ class WebJobService(
         val sole = registrationFor(predecessor.workflow, null)
         val registration = if (predecessor.launchSelection != null) {
             registrations[predecessor.workflow to predecessor.harnessCapabilityId]
-                ?.takeIf { registered -> registered.adapter.launch?.let { launch ->
-                    webWorkflowCapabilityId(registered.adapter) == predecessor.launchSelection.capabilityId &&
-                        launch.mode.wireName == predecessor.launchSelection.mode
-                } == true }
+                ?.takeIf { registered -> matchesWebWorkflowSelection(registered.adapter, predecessor.launchSelection) }
                 ?: return refuse("HARNESS_CHANGED")
         } else registrations[predecessor.workflow to predecessor.harnessCapabilityId]
             ?: sole?.takeIf { mode == WorkflowRecoveryMode.RESUME || it.adapter.launch?.contactsAgent != true }
@@ -2013,7 +2009,8 @@ class WebJobService(
             throw WebJobServiceException("WORKFLOW_LIMITS_UNAVAILABLE", "The attempt's recorded limits are no longer server-approved.")
         }
         val request = NewWorkflowAttempt(predecessor.workflow, predecessor.limits, predecessor.inputRevisionId,
-            decision.registration.harnessCapabilityId, predecessor.runId, decision.recovery, predecessor.launchSelection)
+            decision.registration.harnessCapabilityId, predecessor.runId, recovery = decision.recovery, launchSelection = predecessor.launchSelection,
+            configuration = webAttemptConfiguration(decision.registration.adapter, prerequisites))
         val job = store.get(jobId)
         val admitted = publishStart(jobId) {
             owner.createIdempotent(jobId, view.snapshot.version, request, requestKey, expectedRunVersion)
@@ -2027,7 +2024,7 @@ class WebJobService(
     private fun requirePrerequisites(adapter: DurableWebWorkflowAdapter, prerequisites: WebWorkflowPrerequisites?) {
         val requirements = adapter.requirements
         val unmet = if (requirements.isEmpty()) null
-            else prerequisites?.unmet(requirements) ?: if (prerequisites == null)
+            else prerequisites?.unmet(requirements, adapter.launch?.harness) ?: if (prerequisites == null)
                 WebPrerequisite(false, "PREREQUISITES_UNKNOWN", "Runtime prerequisites could not be determined. Refresh runtime readiness before retrying.") else null
         if (unmet != null) throw WebJobServiceException("WORKFLOW_PREREQUISITE_UNAVAILABLE", unmet.message)
     }

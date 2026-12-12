@@ -69,6 +69,25 @@ class AcpHarnessFactoryTest {
     }
 
     @Test
+    fun `admitted ACP resolution refuses removed or invalid provisioning before creating a harness`() {
+        val config = writeConfig(validConfig())
+        try {
+            val environment = mapOf("ACP_CONFIG_FILE" to config.toString(), "TEST_ACP_SECRET" to "fixture-secret")
+            val descriptor = AcpHarnessFactory.fromEnvironment(environment).provenance.stableDescriptor
+            assertEquals(descriptor, AcpHarnessFactory.fromEnvironment(environment, descriptor).provenance.stableDescriptor)
+            Files.delete(config)
+            assertFailsWith<AcpHarnessConfigurationChanged> { AcpHarnessFactory.fromEnvironment(environment, descriptor) }
+            // Historical unresolved attempts retain the ordinary factory diagnostic.
+            assertFailsWith<IllegalArgumentException> { AcpHarnessFactory.fromEnvironment(environment, null) }
+            config.writeText("{}")
+            makePrivate(config)
+            assertFailsWith<AcpHarnessConfigurationChanged> { AcpHarnessFactory.fromEnvironment(environment, descriptor) }
+        } finally {
+            Files.deleteIfExists(config)
+        }
+    }
+
+    @Test
     fun `secret resolution is explicit and excluded from stable configuration provenance`() {
         val config = writeConfig(validConfig())
         val first = AcpHarnessFactory.fromEnvironment(
@@ -126,6 +145,43 @@ class AcpHarnessFactoryTest {
 
         val selection = AcpHarnessFactory.fromEnvironment(nonEnumerableEnvironment)
         assertIs<RepairClientAgentHarness>(selection.createHarness())
+    }
+
+    @Test
+    fun `legacy provenance binds effective public settings but never credential values`() {
+        val environment = mutableMapOf("ACP_HARNESS" to "legacy-openai", "BASE_URL" to "https://example.invalid/v1",
+            "API_KEY" to "low-entropy-secret", "MODEL" to "fixture-model", "REASONING_EFFORT" to "medium")
+        fun provenance(overrides: Map<String, String> = emptyMap()) = AcpHarnessFactory.fromEnvironment(environment + overrides).provenance
+        val first = provenance()
+        assertEquals("84384301589671ac7776cb61e00a78a06ea74557ba4b16400e8a0463fe650ca3", first.configurationSha256)
+        assertEquals(first, provenance(mapOf("API_KEY" to "different-secret")), "credentials must not enter a public digest")
+        assertEquals(first, provenance(mapOf("BASE_URL" to "https://example.invalid/v1///", "REASONING_EFFORT" to " medium ")))
+        listOf(mapOf("BASE_URL" to "https://other.invalid/v1"), mapOf("BASE_URL" to "https://example.invalid/v2"),
+            mapOf("MODEL" to "another-model"), mapOf("REASONING_EFFORT" to "high")).forEach {
+            assertNotEquals(first.stableDescriptor, provenance(it).stableDescriptor)
+        }
+        val selection = AcpHarnessFactory.fromEnvironment(environment)
+        environment["MODEL"] = "changed-after-resolution"
+        assertEquals(first, selection.provenance, "resolution must be immutable")
+        assertEquals(first, AcpHarnessFactory.fromEnvironment(environment + ("MODEL" to "fixture-model")).provenance,
+            "a fresh factory resolution must reproduce the same non-secret identity")
+        assertFalse(first.toString().contains("low-entropy-secret") || first.toString().contains("example.invalid"))
+        assertNull(first.copy(configurationSha256 = null).configurationSha256, "historical legacy provenance must stay readable")
+        assertNull(first.acpProtocolVersion); assertNull(first.acpSdkVersion)
+    }
+
+    @Test
+    fun `legacy URL credentials are refused with a fixed diagnostic before digesting`() {
+        val environment = mapOf("ACP_HARNESS" to "legacy-openai", "BASE_URL" to "https://example.invalid/v1",
+            "API_KEY" to "credential-canary", "MODEL" to "fixture-model")
+        listOf("https://user:secret-canary@example.invalid/v1", "https://example.invalid/v1?token=secret-canary",
+            "https://example.invalid/v1#secret-canary").forEach { url ->
+            val failure = assertFailsWith<IllegalArgumentException> {
+                AcpHarnessFactory.fromEnvironment(environment + ("BASE_URL" to url))
+            }
+            assertEquals("legacy BASE_URL must not contain user-info, query or fragment; supply credentials only through API_KEY", failure.message)
+            assertFalse(failure.message.orEmpty().contains("secret-canary"))
+        }
     }
 
     @Test

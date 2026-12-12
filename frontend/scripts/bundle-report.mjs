@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile, readdir, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { posix, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
+import ts from 'typescript';
 
 function assetPath(name) {
   assert.ok(typeof name === 'string' && name.length <= 240 && /^[a-zA-Z0-9_./-]+$/.test(name) &&
@@ -149,8 +150,9 @@ const remoteLoads = [
 ];
 // Scripts can also build URLs for DOM elements, fetch or JSX props, so every absolute or
 // protocol-relative URL literal must name a reviewed inert host: XML namespaces, the
-// non-resolvable .invalid parsing base (RFC 6761) and one documentation link inside a
-// bundled router error message. Anything else fails, whatever code would use it.
+// non-resolvable .invalid parsing base (RFC 6761), or the router documentation.
+// Real prerequisite URLs are NOT inert; only their direct anchor href occurrences below
+// receive a navigation exception. Reusing the same literal in any other sink is refused.
 const urlLiteral = /(?:https?:)?\/\/[^\s"'`)<>\\]+/gi;
 const inertUrls = [
   url => url.hostname === 'www.w3.org',
@@ -165,11 +167,78 @@ function inertUrl(literal) {
   return url.username === '' && url.password === '' && url.port === '' && inertUrls.some(inert => inert(url));
 }
 
+const prerequisiteNavigationUrls = new Set([76, 77, 79].map(number =>
+  `https://github.com/minsago-elite/decomp_thing/issues/${number}`));
+
+/** Compare the raw import spelling against the committed asset, never normalize an imported URL.
+ * Only a canonical descendant of the importing asset's directory is eligible. */
+function isCanonicalRendererImport(specifier, importingAsset, rendererAsset) {
+  if (!ts.isStringLiteral(specifier)) return false;
+  assetPath(importingAsset);
+  assetPath(rendererAsset);
+  const directory = posix.dirname(importingAsset);
+  const prefix = directory === '.' ? '' : directory + '/';
+  if (!rendererAsset.startsWith(prefix)) return false;
+  const expected = './' + rendererAsset.slice(prefix.length);
+  const raw = specifier.getText();
+  return specifier.text === expected && (raw === '"' + expected + '"' || raw === "'" + expected + "'");
+}
+
+/** Positions of literal hrefs in emitted Preact anchor calls; no regex context or URL dataflow exemptions. */
+function prerequisiteNavigation(source, name, renderer) {
+  if (!renderer || !name.endsWith('.js')) return new Set();
+  const file = ts.createSourceFile('asset.js', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const positions = new Set();
+  if (file.parseDiagnostics.length) return positions; // Ambiguous syntax cannot earn an exception.
+  // A lexical symbol must resolve to the named import from the verified renderer asset.
+  // Checking a spelling alone would admit a shadowed or unrelated function.
+  const options = { allowJs: true, noLib: true, noResolve: true };
+  const host = ts.createCompilerHost(options);
+  host.getSourceFile = path => path === file.fileName ? file : undefined;
+  const checker = ts.createProgram([file.fileName], options, host).getTypeChecker();
+  function importedRenderer(identifier) {
+    const declarations = checker.getSymbolAtLocation(identifier)?.declarations;
+    if (declarations?.length !== 1 || !ts.isImportSpecifier(declarations[0])) return false;
+    const specifier = declarations[0];
+    const declaration = specifier.parent.parent.parent;
+    return ts.isImportDeclaration(declaration) && isCanonicalRendererImport(declaration.moduleSpecifier, name, renderer.chunk)
+      && renderer.exports.includes((specifier.propertyName ?? specifier.name).text);
+  }
+  function visit(node) {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.arguments.length === 2
+        && importedRenderer(node.expression)) {
+      const [tag, props] = node.arguments;
+      if (ts.isStringLiteralLike(tag) && tag.text === 'a' && ts.isObjectLiteralExpression(props)) {
+        const attributes = new Map();
+        for (const property of props.properties) {
+          // No spreads, accessors, computed names, duplicate/extra props or event/resource attributes.
+          if (!ts.isPropertyAssignment(property) || !(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))
+            || !['href', 'rel', 'children'].includes(property.name.text) || attributes.has(property.name.text)) return;
+          attributes.set(property.name.text, property.initializer);
+        }
+        const href = attributes.get('href');
+        const rel = attributes.get('rel');
+        if (href && ts.isStringLiteralLike(href) && prerequisiteNavigationUrls.has(href.text)
+          && rel && ts.isStringLiteralLike(rel) && rel.text === 'noreferrer') {
+          positions.add(href.getStart(file) + 1);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(file);
+  return positions;
+}
+
 /** Shipped HTML, scripts and styles never fetch from a CDN or any other remote origin. */
-export function assertNoRemoteLoads(source, name) {
+export function assertNoRemoteLoads(source, name, renderer) {
   for (const pattern of remoteLoads) assert.ok(!pattern.test(source), `Production asset loads a remote resource: ${name}`);
-  for (const [literal] of source.matchAll(urlLiteral)) {
-    assert.ok(inertUrl(literal), `Production asset loads a remote resource: ${name} names unreviewed URL ${literal.slice(0, 80)}`);
+  let navigation;
+  for (const match of source.matchAll(urlLiteral)) {
+    const [literal] = match;
+    if (inertUrl(literal)) continue;
+    if (prerequisiteNavigationUrls.has(literal)) navigation ??= prerequisiteNavigation(source, name, renderer);
+    assert.ok(navigation?.has(match.index), `Production asset loads a remote resource: ${name} names unreviewed URL ${literal.slice(0, 80)}`);
   }
 }
 
@@ -179,6 +248,48 @@ export async function buildBundleReport(output = new URL('../../build/frontend/'
   const manifestBytes = await readFile(new URL('.vite/manifest.json', dist));
   const manifest = JSON.parse(manifestBytes.toString('utf8'));
   const composition = JSON.parse(await readFile(new URL('bundle-composition.json', output), 'utf8'));
+  const renderers = composition.filter(module => module.jsxRenderer !== undefined);
+  assert.ok(renderers.length <= 1, 'Multiple JSX renderer commitments');
+  let renderer;
+  const rendererCommitments = new Map();
+  if (renderers.length === 1) {
+    const { chunk, owner, jsxRenderer } = renderers[0];
+    assert.equal(owner, 'preact', 'JSX renderer must be Preact-owned');
+    assert.ok(composition.filter(module => module.chunk === chunk).every(module => module.owner === 'preact'),
+      'JSX renderer contains unverified modules');
+    assert.ok(chunk.endsWith('.js'));
+    const { facade } = jsxRenderer;
+    assert.ok(Object.values(manifest).some(entry => entry.file === facade.chunk && entry.isEntry === true && entry.name === 'jsx-renderer'),
+      'JSX renderer facade is not the explicit bundle entry');
+    const readCommitted = async (file, sha256) => {
+      const bytes = await readFile(new URL(assetPath(file), dist));
+      assert.equal(createHash('sha256').update(bytes).digest('hex'), sha256, 'JSX renderer bytes changed');
+      rendererCommitments.set(file, sha256);
+      return bytes;
+    };
+    await readCommitted(chunk, jsxRenderer.sha256);
+    const facadeSource = (await readCommitted(facade.chunk, facade.sha256)).toString('utf8');
+    // The facade must only import and re-export. Recover the actual minified renderer export
+    // names from the preserved public jsx/jsxs exports; no spelling or call-shape inference.
+    const file = ts.createSourceFile('jsx-facade.js', facadeSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+    assert.ok(!file.parseDiagnostics.length && file.statements.length === 2, 'Invalid JSX facade');
+    const [imported, exported] = file.statements;
+    assert.ok(ts.isImportDeclaration(imported) && isCanonicalRendererImport(imported.moduleSpecifier, facade.chunk, chunk) &&
+      imported.importClause && !imported.importClause.name &&
+      imported.importClause.namedBindings && ts.isNamedImports(imported.importClause.namedBindings), 'Invalid JSX facade import');
+    assert.ok(ts.isExportDeclaration(exported) && !exported.moduleSpecifier &&
+      exported.exportClause && ts.isNamedExports(exported.exportClause), 'Invalid JSX facade export');
+    const imports = new Map(imported.importClause.namedBindings.elements.map(specifier =>
+      [specifier.name.text, (specifier.propertyName ?? specifier.name).text]));
+    const exports = ['jsx', 'jsxs'].map(name => {
+      const matches = exported.exportClause.elements.filter(specifier => specifier.name.text === name);
+      assert.equal(matches.length, 1, 'Missing or ambiguous JSX facade export');
+      const local = (matches[0].propertyName ?? matches[0].name).text;
+      assert.ok(imports.has(local), 'JSX facade export is not imported from Preact');
+      return imports.get(local);
+    });
+    renderer = { chunk, exports };
+  }
   const files = [];
   let html;
   async function inspect(relative = '') {
@@ -188,6 +299,8 @@ export async function buildBundleReport(output = new URL('../../build/frontend/'
       if (entry.isDirectory()) { await inspect(`${name}/`); continue; }
       assert.ok(entry.isFile(), `Bundle resource is not a regular file: ${name}`);
       const bytes = await readFile(new URL(name, dist));
+      if (rendererCommitments.has(name)) assert.equal(createHash('sha256').update(bytes).digest('hex'),
+        rendererCommitments.get(name), 'JSX renderer bytes changed while reporting');
       assert.ok(!name.endsWith('.map'), 'Production source maps are prohibited');
       if (name === '.vite/manifest.json') assert.deepEqual(bytes, manifestBytes, 'Vite manifest changed while reporting');
       if (name === 'index.html') html = bytes.toString('utf8');
@@ -198,7 +311,7 @@ export async function buildBundleReport(output = new URL('../../build/frontend/'
           'DECOMP_DEV_BACKEND_ORIGIN', 'DECOMP_DEV_ONLY_ENDPOINT_SENTINEL', 'synthetic_non_secret_']) {
           assert.ok(!source.includes(marker), `Production asset contains ${marker}: ${name}`);
         }
-        assertNoRemoteLoads(source, name);
+        assertNoRemoteLoads(source, name, renderer);
       }
       files.push({ file: name, rawBytes: bytes.length, gzipBytes: gzipSync(bytes, { level: 9 }).length,
         sha256: createHash('sha256').update(bytes).digest('hex') });

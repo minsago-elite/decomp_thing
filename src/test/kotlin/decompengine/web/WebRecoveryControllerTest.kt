@@ -149,7 +149,7 @@ class WebRecoveryControllerTest {
 
     @Test
     fun `retry publishes one new linked selected attempt and keyed replay returns it without rescheduling`() = Fixture(
-        launch = DurableWebWorkflowLaunch(DurableWebWorkflowMode.AGENT, true, true, listOf("agent-harness")),
+        launch = DurableWebWorkflowLaunch(DurableWebWorkflowMode.AGENT, true, true, listOf("agent-harness"), WebAgentHarness.ACP),
     ).use { f ->
         val failed = f.start()
         assertEquals(WorkflowRunState.FAILED, f.attempt(failed).state)
@@ -196,7 +196,7 @@ class WebRecoveryControllerTest {
         }
         val inspected = CopyOnWriteArrayList<DurableWebWorkflowCheckpointRequest>()
         Fixture(checkpoints = { request -> inspected += request; decision() },
-            launch = DurableWebWorkflowLaunch(DurableWebWorkflowMode.AGENT, true, true, listOf("agent-harness"))).use { f ->
+            launch = DurableWebWorkflowLaunch(DurableWebWorkflowMode.AGENT, true, true, listOf("agent-harness"), WebAgentHarness.ACP)).use { f ->
             val failed = f.start()
             assertEquals(control(false, "WORKSPACE_UNVERIFIED"), f.controls(failed).second.getValue("resume"))
             assertEquals(control(true, null), f.controls(failed).second.getValue("retry"))
@@ -229,7 +229,7 @@ class WebRecoveryControllerTest {
         var failedRunId = ""
         try {
             Fixture(root = root, deleteRoot = false,
-                launch = DurableWebWorkflowLaunch(DurableWebWorkflowMode.AGENT, true, true, listOf("agent-harness"))).use { f ->
+                launch = DurableWebWorkflowLaunch(DurableWebWorkflowMode.AGENT, true, true, listOf("agent-harness"), WebAgentHarness.ACP)).use { f ->
                 jobId = f.job.id
                 failedRunId = f.start()
                 assertEquals(WorkflowLaunchSelection("workflow-reconstruct-agent", "agent"), f.attempt(failedRunId).launchSelection)
@@ -255,7 +255,7 @@ class WebRecoveryControllerTest {
         var retryRunId = ""
         try {
             Fixture(root = root, deleteRoot = false, deferred = false,
-                launch = DurableWebWorkflowLaunch(DurableWebWorkflowMode.AGENT, true, true, listOf("agent-harness"))).use { f ->
+                launch = DurableWebWorkflowLaunch(DurableWebWorkflowMode.AGENT, true, true, listOf("agent-harness"), WebAgentHarness.ACP)).use { f ->
                 jobId = f.job.id
                 failedRunId = f.start()
                 failedVersion = f.attempt(failedRunId).version
@@ -670,7 +670,7 @@ class WebRecoveryControllerTest {
             WorkflowKind.REPAIR to WorkflowLaunchSelection("workflow-repair-agent", "agent"),
         )
         for ((workflow, selection) in cases) Fixture(
-            launch = DurableWebWorkflowLaunch(DurableWebWorkflowMode.AGENT, true, true, listOf("agent-harness")),
+            launch = DurableWebWorkflowLaunch(DurableWebWorkflowMode.AGENT, true, true, listOf("agent-harness"), WebAgentHarness.ACP),
             seed = { store, job ->
                 val version = (store.inspect(job) as WorkflowJobInspection.Available).snapshot.version
                 val created = store.create(job, version,
@@ -686,7 +686,7 @@ class WebRecoveryControllerTest {
             assertTrue(f.contexts.isEmpty())
         }
 
-        Fixture(launch = DurableWebWorkflowLaunch(DurableWebWorkflowMode.AGENT, true, true, listOf("agent-harness")), seed = { store, job ->
+        Fixture(launch = DurableWebWorkflowLaunch(DurableWebWorkflowMode.AGENT, true, true, listOf("agent-harness"), WebAgentHarness.ACP), seed = { store, job ->
             val version = (store.inspect(job) as WorkflowJobInspection.Available).snapshot.version
             val created = store.create(job, version, NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, LIMITS,
                 harnessCapabilityId = "older_harness", launchSelection = WorkflowLaunchSelection("workflow-reconstruct-agent", "agent"))).attempt
@@ -860,7 +860,7 @@ class WebRecoveryControllerTest {
         override fun getPrincipal(): HttpPrincipal? = null
     }
     private companion object {
-        const val CAPABILITY = "authored_harness"
+        const val CAPABILITY = "agent-acp"
         const val KEY = "http_recovery_request_key_1"
         val CONTINUATION_BYTES = "verified inert checkpoint".toByteArray()
         val SHA = java.security.MessageDigest.getInstance("SHA-256").digest(CONTINUATION_BYTES).joinToString("") { "%02x".format(it) }

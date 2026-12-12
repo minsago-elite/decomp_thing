@@ -223,7 +223,7 @@ class WebWorkflowStartControllerTest {
     @Test
     fun `launch selection is strict registration-bound and part of read-only idempotent replay`() = Fixture(
         launch = DurableWebWorkflowLaunch(DurableWebWorkflowMode.AGENT, executesBinary = true, contactsAgent = true,
-            requiredTools = listOf("agent-harness")),
+            requiredTools = listOf("agent-harness"), harness = WebAgentHarness.ACP),
     ).use { f ->
         val initial = f.version()
         val submitted = f.body()
@@ -358,7 +358,7 @@ class WebWorkflowStartControllerTest {
         override fun getPrincipal(): HttpPrincipal? = null
     }
     private companion object {
-        const val CAPABILITY = "authored_harness"
+        const val CAPABILITY = "agent-acp"
         const val KEY = "http_start_request_key_1234"
         val LIMITS = WorkflowExecutionLimits(60_000uL, 15_000uL, 1_048_576uL, 16uL)
     }
