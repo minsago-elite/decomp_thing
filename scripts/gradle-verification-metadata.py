@@ -35,7 +35,11 @@ validate-repository METADATA SIGNATURES REPOSITORY
 import hashlib
 import json
 import re
+import shutil
 import sys
+import subprocess
+import tempfile
+from contextlib import contextmanager
 import xml.etree.ElementTree as ET
 from xml.parsers import expat
 from pathlib import Path
@@ -206,6 +210,8 @@ def pins(root, path):
             if len(values) != 1 or not SHA256.fullmatch(values[0] or ""):
                 fail(f"{path}: {':'.join(coordinate)} {artifact.attrib.get('name')} needs exactly one SHA-256")
             key = (*coordinate, artifact.attrib["name"])
+            if not all(SAFE_NAME.fullmatch(part) for part in (*coordinate[0].split("."), *key[1:])):
+                fail(f"{path}: unsafe Maven path {key}")
             if key in result:
                 fail(f"{path}: duplicate artifact {key}")
             result[key] = values[0]
@@ -403,17 +409,74 @@ def finalize(metadata, supplement_path, files, signatures_path):
     if lost:
         fail(f"{len(lost)} committed signature requirement(s) would be dropped, for example {lost[:3]}; "
              f"restore the key or signature, or remove the entry from {signatures_path} deliberately")
-    Path(metadata).write_text(render(configuration, ignored, trust, components), encoding="utf-8")
-    Path(signatures_path).write_text(SIGNATURES_HEADER + "".join(
-        f"{g}:{n}:{v}\t{f}\t{d}\n" for (g, n, v, f), d in sorted(signed.items())), encoding="utf-8")
+    xml = render(configuration, ignored, trust, components)
+    detached = SIGNATURES_HEADER + "".join(
+        f"{g}:{n}:{v}\t{f}\t{d}\n" for (g, n, v, f), d in sorted(signed.items()))
+    # Validate the proposed files against the pre-existing keyring and reviewed
+    # exceptions before either file replaces the previous policy.
+    parent = Path(metadata).resolve().parent
+    with tempfile.TemporaryDirectory(dir=parent, prefix=".verify-") as staging:
+        staged = Path(staging)
+        for policy in ("verification-keyring.keys", "verification-unsigned.tsv"):
+            shutil.copyfile(parent / policy, staged / policy)
+        staged_xml, staged_signatures = staged / "metadata.xml", staged / "signatures.tsv"
+        staged_xml.write_text(xml, encoding="utf-8")
+        staged_signatures.write_text(detached, encoding="utf-8")
+        verify_cache(staged_xml, staged_signatures, files)
+    Path(metadata).write_text(xml, encoding="utf-8")
+    Path(signatures_path).write_text(detached, encoding="utf-8")
 
 
-def keyring_ids(path):
-    text = Path(path).read_text(encoding="utf-8")
-    return set(re.findall(r"^(?:pub|sub) +([0-9A-F]{16})$", text, re.M))
+@contextmanager
+def keyring_verifier(path):
+    # Gradle's armored export omits UID self-certifications. Trust comes from
+    # the committed full signing-key fingerprint for this exact artifact.
+    build = Path(__file__).resolve().parents[1] / "build"
+    build.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=build, prefix="gradle-keyring-") as directory:
+        home = Path(directory)
+        binary = home / "committed.gpg"
+        base = ["gpg", "--no-options", "--batch", "--no-tty", "--homedir", directory,
+                "--no-autostart", "--no-auto-key-retrieve"]
+        def run(options, data=None):
+            result = subprocess.run(base + options, input=data, capture_output=True, timeout=30)
+            if result.returncode:
+                fail(f"{path}: OpenPGP verification failed: {result.stderr.decode(errors='replace').strip()}")
+            return result.stdout.decode("utf-8", errors="replace").splitlines()
+        run(["--dearmor", "--output", str(binary), str(Path(path).resolve())])
+        options = ["--no-default-keyring", "--keyring", str(binary),
+                   "--allow-non-selfsigned-uid", "--trust-model", "always"]
+        known = {line.split(":")[9] for line in run(options + [
+            "--with-colons", "--with-fingerprint", "--with-subkey-fingerprint", "--list-keys"])
+                 if line.startswith("fpr:")}
+
+        def verify(key, artifact, detached, fingerprint):
+            signature = home / "artifact.asc"
+            signature.write_bytes(detached)
+            status = run(options + ["--status-fd", "1", "--verify", str(signature), "-"], artifact)
+            signers = [line.split()[2] for line in status if line.startswith("[GNUPG:] VALIDSIG ")]
+            if signers != [fingerprint]:
+                fail(f"{':'.join(key)}: expected signing fingerprint {fingerprint}, got {signers}")
+        yield known, verify
 
 
-def validate(root, path, keyring, signatures_path):
+def explicit_unsigned(path):
+    unsigned = {}
+    for number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if (len(fields) != 4 or fields[0].count(":") != 2 or not SHA256.fullmatch(fields[2])
+                or not fields[3].strip()):
+            fail(f"{path}:{number}: expected coordinate, file, SHA-256 and reason")
+        key = (*fields[0].split(":"), fields[1])
+        if key in unsigned:
+            fail(f"{path}:{number}: duplicate unsigned artifact {key}")
+        unsigned[key] = fields[2]
+    return unsigned
+
+
+def validate(root, path, known, signatures_path):
     settings = {local(n.tag): n for n in root.find("v:configuration", Q)}
     expected = {"verify-metadata": "true", "verify-signatures": "true", "keyring-format": "armored"}
     for tag, value in expected.items():
@@ -426,37 +489,46 @@ def validate(root, path, keyring, signatures_path):
     for artifact in root.iterfind(".//v:trust", Q):
         fail(f"{path}: <trust> is not allowed: {artifact.attrib}")
     pinned = pins(root, path)
-    known = keyring_ids(keyring)
-    rules = 0
-    trusted = set()
+    trusted = {}
     for key in root.iterfind("v:configuration/v:trusted-keys/v:trusted-key", Q):
         fingerprint = key.attrib.get("id", "")
         if not FINGERPRINT.fullmatch(fingerprint):
             fail(f"{path}: trusted key is not a full fingerprint: {fingerprint}")
-        if fingerprint[-16:] not in known:
-            fail(f"{path}: trusted key {fingerprint} is missing from {keyring}")
+        if fingerprint not in known:
+            fail(f"{path}: trusted key {fingerprint} is missing from the committed keyring")
         own = {k: v for k, v in key.attrib.items() if k != "id"}
         nested = [dict(t.attrib) for t in key.iterfind("v:trusting", Q)]
         if bool(own) == bool(nested):
             fail(f"{path}: trusted key {fingerprint} must have either inline or nested rules")
         for rule in nested or [own]:
-            rules += 1
             if set(rule) != {"group", "name", "version", "file"}:
                 fail(f"{path}: trusted key {fingerprint} rule must name exactly group, name, version and file: {rule}")
             if (rule["group"], rule["name"], rule["version"], rule["file"]) not in pinned:
                 fail(f"{path}: trusted key {fingerprint} trusts an unpinned file: {rule}")
-            trusted.add((rule["group"], rule["name"], rule["version"], rule["file"]))
+            identity = tuple(rule[field] for field in ("group", "name", "version", "file"))
+            if identity in trusted:
+                fail(f"{path}: ambiguous or duplicate signer rule for {identity}")
+            trusted[identity] = fingerprint
     listed = set(signatures(signatures_path))
-    if listed != trusted:
-        fail(f"{signatures_path} must list exactly the trusted files; unlisted {sorted(trusted - listed)[:3]}, "
-             f"untrusted {sorted(listed - trusted)[:3]}")
-    return pinned, rules
+    if listed != set(trusted):
+        fail(f"{signatures_path} must list exactly the trusted files; unlisted {sorted(trusted.keys() - listed)[:3]}, "
+             f"untrusted {sorted(listed - trusted.keys())[:3]}")
+    unsigned = explicit_unsigned(Path(path).with_name("verification-unsigned.tsv"))
+    if unsigned != {key: digest for key, digest in pinned.items() if key not in trusted}:
+        fail(f"{path}: checksum-only artifacts must exactly match verification-unsigned.tsv")
+    if settings.get("ignored-keys") is not None and len(settings["ignored-keys"]):
+        fail(f"{path}: ignored signing keys are not permitted")
+    return pinned, trusted
 
 
 def check(committed_path, regenerated_path, supplement_path, signatures_path, keyring):
-    committed, rules = validate(parse(committed_path), committed_path, keyring, signatures_path)
+    with keyring_verifier(keyring) as (known, _):
+        committed, trusted = validate(parse(committed_path), committed_path, known, signatures_path)
     regenerated = pins(parse(regenerated_path, generated=True), regenerated_path)
     extra = supplement(supplement_path)
+    for key, (_, signer, _) in extra.items():
+        if trusted.get(key) != signer:
+            fail(f"{':'.join(key)}: trusted signer differs from {supplement_path}")
     conflicts = sorted(k for k in set(extra) & set(regenerated) if regenerated[k] != extra[k][0])
     if conflicts:
         fail(f"generated SHA-256 differs from {supplement_path}: {conflicts}")
@@ -474,7 +546,7 @@ def check(committed_path, regenerated_path, supplement_path, signatures_path, ke
         print("\n".join(problems), file=sys.stderr)
         fail(f"{len(problems)} artifact difference(s); run scripts/gradle-dependency-verification.sh update")
     print(f"{len(committed)} pinned artifacts match the resolved build "
-          f"({len(extra)} supplemental); {rules} exact trusted-key rules, each with a pinned signature")
+          f"({len(extra)} supplemental); {len(trusted)} exact trusted-key rules, each with a pinned signature")
 
 
 def module_urls(data, label):
@@ -556,12 +628,17 @@ def signature_paths(signed, published):
             for g, n, v, f in signed}
 
 
-def build_repository(metadata, signatures_path, files, output):
+def verify_layout(metadata, signatures_path, layout, published):
+    with keyring_verifier(Path(metadata).with_name("verification-keyring.keys")) as (known, verify):
+        _, trusted = validate(parse(metadata), metadata, known, signatures_path)
+        for relative, key in signature_paths(trusted, published).items():
+            verify(key, layout[relative[:-4]], layout[relative], trusted[key])
+
+
+def cache_layout(metadata, signatures_path, files):
     pinned = pins(parse(metadata), metadata)
     signed = signatures(signatures_path)
-    files, output = Path(files), Path(output)
-    if output.exists() or output.is_symlink():
-        fail(f"{output} already exists")
+    files = Path(files)
     candidates = cache_candidates(files)
 
     def read(key, url):
@@ -577,12 +654,26 @@ def build_repository(metadata, signatures_path, files, output):
         if data is None:
             fail(f"{files}: the pinned signature {url} of {':'.join(key[:3])} is missing or altered")
         layout[relative] = data
+    verify_layout(metadata, signatures_path, layout, published)
+    return layout, len(pinned), len(signed)
+
+
+def verify_cache(metadata, signatures_path, files):
+    _, artifacts, detached = cache_layout(metadata, signatures_path, files)
+    print(f"verified {artifacts} pinned files and {detached} exact OpenPGP signatures in {files}")
+
+
+def build_repository(metadata, signatures_path, files, output):
+    output = Path(output)
+    if output.exists() or output.is_symlink():
+        fail(f"{output} already exists")
+    layout, artifacts, detached = cache_layout(metadata, signatures_path, files)
     for relative, data in layout.items():
         target = output / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
     digest = write_manifest(output, layout)
-    print(f"verified repository: {len(pinned)} pinned artifacts, {len(signed)} pinned signatures, "
+    print(f"verified repository: {artifacts} pinned artifacts, {detached} verified signatures, "
           f"manifest {digest}")
 
 
@@ -621,6 +712,7 @@ def validate_repository(metadata, signatures_path, repository):
         fail(f"{root}: missing {absent[:3]}")
     manifest = root / MANIFEST
     entries = {r: p.read_bytes() for r, p in present.items()}
+    verify_layout(metadata, signatures_path, entries, published)
     expected_manifest = "".join(f"{hashlib.sha256(d).hexdigest()}  {p}\n" for p, d in sorted(entries.items()))
     if not manifest.is_file() or manifest.read_text(encoding="ascii") != expected_manifest:
         fail(f"{root}: {MANIFEST} doesn't match the repository")
@@ -631,7 +723,7 @@ def validate_repository(metadata, signatures_path, repository):
 
 # Each command and its exact argument count. scripts/test-gradle-verification-metadata.py
 # checks every invocation in the workflows, the Dockerfile and the scripts against it.
-COMMANDS = {"finalize": (finalize, 4), "check": (check, 5), "build-repository": (build_repository, 4),
+COMMANDS = {"verify-cache": (verify_cache, 3), "finalize": (finalize, 4), "check": (check, 5), "build-repository": (build_repository, 4),
             "validate-repository": (validate_repository, 3)}
 
 
