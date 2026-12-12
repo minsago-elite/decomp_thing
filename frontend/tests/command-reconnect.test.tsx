@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/preact';
+import { useState } from 'preact/hooks';
 import { LocationProvider } from 'preact-iso/router';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type * as ClientModule from '../src/api/client';
@@ -85,7 +86,13 @@ const client = () => transport as unknown as ReturnType<typeof createApiClient>;
 
 it('keeps the first explicit foreground PATCH and applies its one authoritative readback', async () => {
   const changed = vi.fn();
-  const view = render(<JobOrganization job={job()} client={client()} basePath="/nested/" session={session} onChanged={changed} />);
+  const transport = client();
+  function Owner() {
+    const [current, setCurrent] = useState(job());
+    return <JobOrganization job={current} client={transport} basePath="/nested/" session={session}
+      onChanged={next => { changed(next); setCurrent(next); }} />;
+  }
+  render(<Owner />);
   fireEvent.input(screen.getByLabelText(jobOrganizationCopy.displayLabel), { target: { value: 'Router firmware' } });
   const save = button(jobOrganizationCopy.save);
   Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
@@ -119,8 +126,6 @@ it('keeps the first explicit foreground PATCH and applies its one authoritative 
   get.calls[0]!.resolve({ data: fresh });
   await settle();
   expect(changed).toHaveBeenCalledExactlyOnceWith(fresh);
-  view.rerender(<JobOrganization job={fresh} client={client()} basePath="/nested/" session={session} onChanged={changed} />);
-  await settle();
   expect(screen.getByLabelText<HTMLInputElement>(jobOrganizationCopy.displayLabel).value).toBe('Updated router');
   expect(patch.settings.signal?.aborted).toBe(false);
   expect(get.fn).toHaveBeenCalledOnce();
