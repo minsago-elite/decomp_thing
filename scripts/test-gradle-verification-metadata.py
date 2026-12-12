@@ -5,6 +5,7 @@ import importlib.util
 import json
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TOOL = ROOT / "scripts/gradle-verification-metadata.py"
 NS = "https://schema.gradle.org/dependency-verification"
-KEY = "A" * 24 + "0123456789ABCDEF"
+FIXTURE = ROOT / "scripts/fixtures/gradle-verification"
+KEY = "6F538074CCEBF35F28AF9B066A0975F8B1127B83"
 OTHER_KEY = "B" * 40
 
 
@@ -22,14 +24,14 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-JAR = b"jar bytes"
-POM = b"<project/>"
+JAR = (FIXTURE / "kotlin-tooling-core-2.4.0.pom").read_bytes()
+POM = (FIXTURE / "kotlin-script-runtime-2.4.21.pom").read_bytes()
 MODULE = json.dumps({"variants": [{"files": [{"name": "lib-jvm-1.0.jar", "url": "lib-1.0.jar"}]}]}).encode()
-OLD_POM = b"<project>old</project>"
-EVICTED = b"<project>evicted</project>"
-SIGNATURE = b"jar signature"
-OLD_SIGNATURE = b"old pom signature"
-EVICTED_SIGNATURE = b"evicted signature"
+OLD_POM = (FIXTURE / "kotlin-tooling-core-2.4.21.pom").read_bytes()
+EVICTED = (FIXTURE / "kotlin-script-runtime-2.4.0.pom").read_bytes()
+SIGNATURE = (FIXTURE / "kotlin-tooling-core-2.4.0.pom.asc").read_bytes()
+OLD_SIGNATURE = (FIXTURE / "kotlin-tooling-core-2.4.21.pom.asc").read_bytes()
+EVICTED_SIGNATURE = (FIXTURE / "kotlin-script-runtime-2.4.0.pom.asc").read_bytes()
 
 
 def metadata(trusted, components, settings=None):
@@ -57,8 +59,11 @@ class Tool(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix="gradle-verification-tool-", dir=ROOT / "build")
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        self.keyring = self.root / "keys"
-        self.keyring.write_text(f"pub    {KEY[-16:]}\nuid    Example\n", encoding="utf-8")
+        self.keyring = self.root / "verification-keyring.keys"
+        shutil.copyfile(ROOT / "gradle/verification-keyring.keys", self.keyring)
+        self.unsigned = self.root / "verification-unsigned.tsv"
+        self.unsigned.write_text(f"org.example:lib:1.0\tlib-1.0.module\t{sha(MODULE)}\tfixture\n"
+                                 f"org.other:tool:2.0\ttool-2.0.pom\t{sha(POM)}\tfixture\n")
         self.supplement = self.root / "supplement.tsv"
         self.supplement.write_text("# none\n", encoding="utf-8")
         self.signatures = self.root / "signatures.tsv"
@@ -97,6 +102,8 @@ class Tool(unittest.TestCase):
         self.supplement.write_text(
             f"org.other:bom:1.0\tbom-1.0.pom\t{sha(EVICTED)}\t{KEY}\tevidence\n"
             f"org.other:parent:1\tparent-1.pom\t{sha(b'parent')}\t-\tunsigned evidence\n")
+        with self.unsigned.open("a") as stream:
+            stream.write(f"org.other:parent:1\tparent-1.pom\t{sha(b'parent')}\tfixture\n")
         text = self.finalized().read_text()
         self.assertIn(sha(EVICTED), text)
         self.assertIn('name="bom" version="1.0" file="bom-1.0.pom"', text)
@@ -144,7 +151,10 @@ class Tool(unittest.TestCase):
         self.assertNotEqual(0, self.run_tool("check", trust, regenerated, self.supplement, self.signatures, self.keyring).returncode)
 
     def test_artifact_level_pgp_becomes_exact_trust_with_a_pinned_signature(self):
-        tool_signature = b"tool pom signature"
+        self.unsigned.write_text(f"org.example:lib:1.0\tlib-1.0.module\t{sha(MODULE)}\tfixture\n"
+                                 f"org.example:lib:1.0\tlib-jvm-1.0.jar\t{sha(JAR)}\tfixture\n"
+                                 f"org.example:lib:0.9\tlib-0.9.pom\t{sha(OLD_POM)}\tfixture\n")
+        tool_signature = (FIXTURE / "kotlin-script-runtime-2.4.21.pom.asc").read_bytes()
         generated = COMPONENTS.replace(f'<sha256 value="{sha(POM)}"/>',
                                        f'<pgp value="{KEY}"/><sha256 value="{sha(POM)}"/>')
         path = self.write("pgp.xml", metadata("", generated))
@@ -329,6 +339,33 @@ class Tool(unittest.TestCase):
         broken = self.tampered(committed, repository,
                                lambda r: (r / "verified-repository.sha256").write_text(""), consistent_manifest=False)
         self.assertNotEqual(0, broken.returncode)
+
+    def test_repository_requires_the_full_file_specific_signing_fingerprint(self):
+        committed, repository = self.repository()
+        original = committed.read_text()
+        # Both full keys are in the real ring. Only one signed the fixture.
+        wrong = "EAA4DA9D9A94DE207AD45C58907944958AEBAE0A"
+        for label, forged in (("wrong signer", wrong), ("same long key ID", "0" * 24 + KEY[-16:])):
+            with self.subTest(label):
+                committed.write_text(original.replace(KEY, forged))
+                result = self.run_tool("validate-repository", committed, self.signatures, repository)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn("fingerprint" if forged == wrong else "missing from", result.stderr)
+        committed.write_text(original)
+        remaining = [line for line in self.signatures.read_text().splitlines() if "lib-0.9.pom" not in line]
+        self.signatures.write_text("\n".join(remaining) + "\n")
+        committed.write_text("\n".join(line for line in original.splitlines() if 'file="lib-0.9.pom"' not in line))
+        result = self.run_tool("build-repository", committed, self.signatures, self.cache(), self.root / "downgraded")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("checksum-only artifacts", result.stderr)
+
+    def test_rehashing_a_different_legitimately_signed_file_does_not_authenticate_this_file(self):
+        committed, repository = self.repository()
+        self.signatures.write_text(self.signatures.read_text().replace(sha(SIGNATURE), sha(OLD_SIGNATURE)))
+        result = self.tampered(committed, repository, lambda r:
+            (r / "org/example/lib/1.0/lib-1.0.jar.asc").write_bytes(OLD_SIGNATURE))
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("OpenPGP verification failed", result.stderr)
 
     def test_repository_requires_every_pinned_file_and_signature(self):
         committed = self.finalized()
