@@ -1410,7 +1410,7 @@ internal object LinuxFilesystemSyscalls {
         val openedBefore = identity(opened.fd)
         requireRegularIdentity(opened.identity, openedBefore, "authenticate $description")
         val named = openPathAtOrNull(parentFd, name)
-            ?: throw IOException("$description disappeared while it was authenticated")
+            ?: throw LinuxNamedRegularFileDisappearedException(description)
         named.use {
             val namedIdentity = identity(named.fd)
             val openedAfter = identity(opened.fd)
@@ -1793,6 +1793,9 @@ internal class LinuxSyscallException(
 ) : IOException("$operation failed with errno $errno")
 
 internal class LinuxResourceLimitException : IOException("filesystem read exceeds configured size limit")
+
+internal class LinuxNamedRegularFileDisappearedException(description: String) :
+    IOException("$description disappeared while it was authenticated")
 
 /** A regular name changed between two authenticated opens; callers may retry live observations. */
 internal class LinuxNamedRegularFileReplacedException : IOException("named regular file changed during authentication")

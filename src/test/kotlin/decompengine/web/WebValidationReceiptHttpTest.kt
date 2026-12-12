@@ -310,6 +310,19 @@ class WebValidationReceiptHttpTest {
         } finally { server.stop() }
     }
 
+    @Test fun `a committed receipt at the inclusive byte ceiling serves only its summary`() {
+        val run = complete(bytes = ByteArray(WebValidationReceiptProjection.MAXIMUM_BYTES.toInt()).also {
+            it.fill(32)
+            stored.copyInto(it)
+        })
+        withBrowser { browser ->
+            val detail = "${artifacts(job)}/${assertNotNull(run.acceptedRevision).artifactId}"
+            val content = browser.get("$detail/content", octets)
+            assertEquals(200, content.statusCode(), content.text())
+            assertEquals(summary, content.json())
+        }
+    }
+
     @Test fun `receipt lost between presence and descriptor open is missing`() {
         val run = complete()
         val id = assertNotNull(run.acceptedRevision).artifactId
@@ -317,16 +330,21 @@ class WebValidationReceiptHttpTest {
             JobReconstructor { _, _ -> error("unexpected reconstruction") }).use { service ->
             service.initializeExistingStorage()
             val store = WebJobArtifactStore(service)
-            val racing = object : WebArtifactStore by store {
+            val target = file(run, digest)
+            fun racing(removeParent: Boolean) = object : WebArtifactStore by store {
                 override fun present(jobId: String, runId: String, path: String): Boolean {
                     assertTrue(store.present(jobId, runId, path))
-                    Files.delete(file(run, digest))
+                    Files.delete(target)
+                    if (removeParent) Files.delete(target.parent)
                     return true
                 }
             }
-            val failure = assertFailsWith<WebAccessDenied> { WebArtifactCatalog(racing).detail(job, id, "/w/") }
-            assertEquals(404, failure.status)
-            assertEquals("NOT_FOUND", failure.code)
+            for (parent in listOf(false, true)) {
+                Files.write(target, stored)
+                val failure = assertFailsWith<WebAccessDenied> { WebArtifactCatalog(racing(parent)).detail(job, id, "/w/") }
+                assertEquals(404, failure.status)
+                assertEquals("NOT_FOUND", failure.code)
+            }
         }
     }
 

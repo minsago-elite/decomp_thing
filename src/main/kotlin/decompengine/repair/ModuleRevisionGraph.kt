@@ -7342,11 +7342,22 @@ internal fun hashStableRegularFile(
         directories += parent
         parts.dropLast(1).forEach { segment ->
             cancellationCheck()
-            parent = LinuxFilesystemSyscalls.openDirectoryAt(parent.fd, segment)
+            parent = try {
+                LinuxFilesystemSyscalls.openDirectoryAt(parent.fd, segment)
+            } catch (failure: decompengine.acp.LinuxSyscallException) {
+                if (failure.errno == LinuxFilesystemSyscalls.ENOENT) throw StableHashTargetAbsentException()
+                throw failure
+            }
             directories += parent
         }
-        authorized = LinuxFilesystemSyscalls.openRegularFileAtOrNull(parent.fd, parts.last())
-            ?: throw StableHashTargetAbsentException()
+        authorized = try {
+            LinuxFilesystemSyscalls.openRegularFileAtOrNull(parent.fd, parts.last())
+                ?: throw StableHashTargetAbsentException()
+        } catch (failure: java.io.IOException) {
+            if (failure !is decompengine.acp.LinuxNamedRegularFileReplacedException &&
+                failure !is decompengine.acp.LinuxNamedRegularFileDisappearedException) throw failure
+            throw StableFileChangedException("stable hash target changed during authentication").apply { initCause(failure) }
+        }
         readable = LinuxFilesystemSyscalls.openReadableFrom(authorized)
         requireUnchanged(readable.identity == authorized.identity) { "stable hash descriptor identity changed" }
         validateMetadata(readable)
