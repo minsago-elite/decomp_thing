@@ -39,12 +39,14 @@ internal object WebValidationReceiptProjection {
                     val field = p.currentName()
                     val token = p.nextToken()
                     when (field) {
-                        "schemaVersion" -> if (token == JsonToken.VALUE_NUMBER_INT) version = p.intValue
-                        "provider" -> provider = token == JsonToken.VALUE_STRING && p.text == "generated-c-linux-bubblewrap-cgroup-v1"
-                        "outcome" -> if (token == JsonToken.VALUE_STRING) outcome = p.text.takeIf(outcomes::contains)
-                        "caseCount" -> if (token == JsonToken.VALUE_NUMBER_INT) count = p.intValue.takeIf { it >= 0 }
-                        "matches" -> if (token.isBoolean) matches = p.booleanValue
-                        "cleanupVerified" -> if (token.isBoolean) cleanup = p.booleanValue
+                        "schemaVersion" -> version = if (token == JsonToken.VALUE_NUMBER_INT) p.intValue else return null
+                        "provider" -> provider = if (token == JsonToken.VALUE_STRING) {
+                            p.text == "generated-c-linux-bubblewrap-cgroup-v1"
+                        } else return null
+                        "outcome" -> outcome = if (token == JsonToken.VALUE_STRING) p.text.takeIf(outcomes::contains) else return null
+                        "caseCount" -> count = if (token == JsonToken.VALUE_NUMBER_INT) p.intValue.takeIf { it >= 0 } else return null
+                        "matches" -> matches = if (token?.isBoolean == true) p.booleanValue else return null
+                        "cleanupVerified" -> cleanup = if (token?.isBoolean == true) p.booleanValue else return null
                         // Jackson skips nested tokens and opaque string values without decoding base64 or building a tree.
                         else -> p.skipChildren()
                     }

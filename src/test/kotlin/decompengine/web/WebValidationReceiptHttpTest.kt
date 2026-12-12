@@ -191,12 +191,16 @@ class WebValidationReceiptHttpTest {
     @Test fun `receipt projection agrees across descriptors and downloads for large streams and unsupported documents`() {
         val large = complete(bytes = receipt("s".repeat(1024 * 1024)))
         val invalid = complete(bytes = stored + "trailing data".toByteArray())
-        val tooDeep = complete(bytes = stored.decodeToString().replace("\"inputs\":[", "\"extra\":" +
+        val text = stored.decodeToString()
+        val nestedOutcome = complete(bytes = text.replace("\"outcome\":\"behavior-checked\"",
+            "\"outcome\":{\"outcome\":\"behavior-checked\"}").toByteArray())
+        val arrayMatches = complete(bytes = text.replace("\"matches\":true", "\"matches\":[true]").toByteArray())
+        val tooDeep = complete(bytes = text.replace("\"inputs\":[", "\"extra\":" +
             "[".repeat(40) + "0" + "]".repeat(40) + ",\"inputs\":[").toByteArray())
-        val tooManyTokens = complete(bytes = stored.decodeToString().replace("\"inputs\":[",
+        val tooManyTokens = complete(bytes = text.replace("\"inputs\":[",
             "\"extra\":[" + "0,".repeat(250_000) + "0],\"inputs\":[").toByteArray())
         withBrowser { browser ->
-            for (run in listOf(large, invalid, tooDeep, tooManyTokens)) {
+            for (run in listOf(large, invalid, nestedOutcome, arrayMatches, tooDeep, tooManyTokens)) {
                 val projection = if (run == large) "redacted" else "unavailable"
                 val id = assertNotNull(run.acceptedRevision).artifactId
                 val detail = "${artifacts(job)}/$id"
