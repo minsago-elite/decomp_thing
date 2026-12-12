@@ -42,7 +42,8 @@ internal class GccBundledFullExportSnapshot internal constructor(
     programModel: ByteArray,
     sidecarManifest: ByteArray,
     functionEntryOffsets: List<ULong> = emptyList(),
-) {
+    private val retainedTreePins: GccBoundFullExportTreePins? = null,
+) : AutoCloseable {
     private val model = programModel.copyOf()
     private val sidecars = sidecarManifest.copyOf()
     private val functionEntries = java.util.List.copyOf(functionEntryOffsets)
@@ -57,9 +58,93 @@ internal class GccBundledFullExportSnapshot internal constructor(
     val sidecarManifest: ByteArray get() = sidecars.copyOf()
     val assessmentBytes: ByteArray get() = assessment.copyOf()
 
+    /** Native replay must still own the exact files read by the original full export capture. */
+    internal fun requireRetainedTree(reports: LinuxDescriptor, export: LinuxDescriptor) =
+        requireNotNull(retainedTreePins) { "native paired model lacks its original tree pins" }.verify(reports, export)
+
+    override fun close() { retainedTreePins?.close() }
+
     init {
         require(programModelBytes == model.size.toLong() && OracleArtifacts.sha256(model) == programModelSha256)
         require(outputTreeSha256.matches(Regex("[a-f0-9]{64}")))
+    }
+}
+
+/** Host-only bindings; portable output-tree receipts stay byte-based and unchanged. */
+internal class GccBoundFullExportTreePins private constructor(
+    private val exportIdentity: LinuxFileIdentity,
+    private val reportFiles: Map<String, GccBoundExportFilePin>,
+    private val exportFiles: Map<String, GccBoundExportFilePin>,
+    private val directories: Map<String, Pair<LinuxDescriptor, Map<String, GccBoundExportFilePin>>>,
+) : AutoCloseable {
+    companion object {
+        /** Duplicate the original open directory descriptions, never re-open a pathname to issue a pin. */
+        fun retain(capture: GccBoundExportFiles, reports: LinuxDescriptor, export: LinuxDescriptor,
+            directories: Map<String, LinuxDescriptor>): GccBoundFullExportTreePins {
+            val held = linkedMapOf<String, Pair<LinuxDescriptor, Map<String, GccBoundExportFilePin>>>()
+            try {
+                for ((name, directory) in directories) {
+                    val pins = capture.retainedPins(directory)
+                    val duplicate = LinuxFilesystemSyscalls.duplicate(directory)
+                    try {
+                        held[name] = duplicate to pins
+                    } catch (failure: Throwable) {
+                        duplicate.close()
+                        throw failure
+                    }
+                }
+                return GccBoundFullExportTreePins(export.identity, capture.retainedPins(reports),
+                    capture.retainedPins(export), held)
+            } catch (failure: Throwable) {
+                held.values.forEach { it.first.close() }
+                throw failure
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() { directories.values.forEach { it.first.close() } }
+
+    /** No caller-provided checkpoint may run during this final metadata and membership sweep. */
+    @Synchronized
+    fun verify(reports: LinuxDescriptor, export: LinuxDescriptor) {
+        require(export.identity == exportIdentity && LinuxFilesystemSyscalls.identity(export.fd) == exportIdentity) {
+            "native paired model export directory changed"
+        }
+        fun requireNames(directory: LinuxDescriptor, names: Set<String>) {
+            require(LinuxFilesystemSyscalls.directoryEntryNames(directory, names.size + 1).toSet() == names) {
+                "native paired model sidecar membership changed"
+            }
+        }
+        reportFiles.forEach { (name, pin) -> pin.verify(reports, name) }
+        exportFiles.forEach { (name, pin) -> pin.verify(export, name) }
+        requireNames(export, exportFiles.keys + directories.keys)
+        for ((name, retained) in directories) {
+            val (directory, files) = retained
+            // Holding the original inode open prevents reuse even if an empty directory is unlinked.
+            directory.whileOpen { fd ->
+                fun requireOriginalNamedDirectory() {
+                    val heldIdentity = LinuxFilesystemSyscalls.identity(fd)
+                    LinuxFilesystemSyscalls.openDirectoryAt(export.fd, name).use { named ->
+                        require(heldIdentity == directory.identity && named.identity == heldIdentity &&
+                            LinuxFilesystemSyscalls.identity(named.fd) == heldIdentity) {
+                            "native paired model sidecar directory changed"
+                        }
+                    }
+                }
+                requireOriginalNamedDirectory()
+                requireNames(directory, files.keys)
+                files.forEach { (file, pin) -> pin.verify(directory, file) }
+                requireNames(directory, files.keys)
+                requireOriginalNamedDirectory()
+            }
+        }
+        requireNames(export, exportFiles.keys + directories.keys)
+        LinuxFilesystemSyscalls.openDirectoryAt(reports.fd, "program_model.json.export").use { current ->
+            require(current.identity == exportIdentity && LinuxFilesystemSyscalls.identity(export.fd) == exportIdentity) {
+                "native paired model export directory changed"
+            }
+        }
     }
 }
 
@@ -362,37 +447,50 @@ internal object GccBundledFullExportCapture {
         ))
         val treeBytes = OracleJson.canonicalBytes(outputTree, manifestLimits)
         val treeSha = OracleArtifacts.sha256(treeBytes)
-        return GccBundledFullExportSnapshot(
-            inputSha256 = expectedInput,
-            inputBytes = expectedInputBytes,
-            exporterSha256 = expectedExporter,
-            exporterBytes = expectedExporterBytes,
-            analysisToolSha256 = expectedAnalysisTool,
-            analysisToolBytes = expectedAnalysisToolBytes,
-            language = target.language,
-            compilerSpec = target.compilerSpec,
-            stateSha256 = OracleArtifacts.sha256(stateBytes),
-            progressSha256 = OracleArtifacts.sha256(progressBytes),
-            programModelSha256 = OracleArtifacts.sha256(model),
-            programModelBytes = model.size.toLong(),
-            functionCount = progress.total,
-            recovered = progress.recovered,
-            partial = progress.partial,
-            failed = progress.failed,
-            reused = progress.reused,
-            outputTreeSha256 = treeSha,
-            outputFileCount = entries.size.toLong() + 3L,
-            capturedBytes = capture.bytes,
-            programModel = model,
-            sidecarManifest = OracleJson.canonicalBytes(JsonObject(linkedMapOf(
-                "outputTreeSha256" to JsonPrimitive(treeSha),
-                "tree" to outputTree,
-            )), manifestLimits),
-            functionEntryOffsets = functionNames.map { name ->
-                checkpoint()
-                name.removePrefix("fn_").removeSuffix(".json").toULong(16)
-            },
-        )
+        val sidecarTreeManifest = OracleJson.canonicalBytes(JsonObject(linkedMapOf(
+            "outputTreeSha256" to JsonPrimitive(treeSha),
+            "tree" to outputTree,
+        )), manifestLimits)
+        val functionEntryOffsets = functionNames.map { name ->
+            checkpoint()
+            name.removePrefix("fn_").removeSuffix(".json").toULong(16)
+        }
+        val retainedTreePins = if ("native-calls-v1" in expectedReportNames)
+            GccBoundFullExportTreePins.retain(capture, reports, export, mapOf(
+                "planning-batches" to planning, "functions" to functions, "globals" to globals,
+                "types" to types, "failures" to failures,
+            )) else null
+        try {
+            return GccBundledFullExportSnapshot(
+                inputSha256 = expectedInput,
+                inputBytes = expectedInputBytes,
+                exporterSha256 = expectedExporter,
+                exporterBytes = expectedExporterBytes,
+                analysisToolSha256 = expectedAnalysisTool,
+                analysisToolBytes = expectedAnalysisToolBytes,
+                language = target.language,
+                compilerSpec = target.compilerSpec,
+                stateSha256 = OracleArtifacts.sha256(stateBytes),
+                progressSha256 = OracleArtifacts.sha256(progressBytes),
+                programModelSha256 = OracleArtifacts.sha256(model),
+                programModelBytes = model.size.toLong(),
+                functionCount = progress.total,
+                recovered = progress.recovered,
+                partial = progress.partial,
+                failed = progress.failed,
+                reused = progress.reused,
+                outputTreeSha256 = treeSha,
+                outputFileCount = entries.size.toLong() + 3L,
+                capturedBytes = capture.bytes,
+                programModel = model,
+                sidecarManifest = sidecarTreeManifest,
+                functionEntryOffsets = functionEntryOffsets,
+                retainedTreePins = retainedTreePins,
+            )
+        } catch (failure: Throwable) {
+            retainedTreePins?.close()
+            throw failure
+        }
     }
 
     private fun captureDirectoryFiles(

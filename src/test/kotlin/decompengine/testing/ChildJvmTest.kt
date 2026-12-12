@@ -209,7 +209,6 @@ class ChildJvmTest {
             // The start script itself adds -XX:-UsePerfData in an unreadable launch directory; that is under test.
             "oracle/gcc/GccBundledCliCommandTest.kt :: `the installed GCC CLI admits an unreadable but searchable launch directory without a caller flag` :: listOf(launcher.toString(),\"gcc-engine-plan\") + args" to (1 to PRODUCTION),
             "oracle/gcc/GccBundledCliCommandTest.kt :: `the installed GCC CLI admits a launch directory whose name ends in a newline` :: listOf(launcher.toString(),\"gcc-engine-plan\") + args" to (1 to START_SCRIPT),
-            "oracle/machinecalls/IndependentMachineCallWorkerV1Test.kt :: `pinned bundled runtime initializes and decodes bytes in a fresh worker JVM` :: Path.of(System.getProperty(\"java.home\"),\"bin/java\").toString()" to (1 to PRIVATE_ROOT),
             "oracle/reference/ReferenceCorpusWorkerPinnedImageTest.kt :: `real worker reproduces every frozen metadata case in the pinned native image` :: command" to (1 to PRIVATE_ROOT),
             "project/GhidraReferencedBytesExporterTest.kt :: run :: arguments" to (1 to PRIVATE_ROOT),
             "project/NativeCallCollectorRealTest.kt :: run :: arguments" to (1 to PRIVATE_ROOT),
