@@ -20,13 +20,24 @@ test('incomplete credential capture publishes cleanup facts and discards earlier
   const observer = createCredentialObserver([]);
   observer.addOrigin(origin, '/nested/');
   observer.response('exchange', { url: origin + '/nested/api/v1/session', status: 200 }, 'POST');
+  const bootstrap = origin + '/nested/api/v1/bootstrap';
+  observer.response('unreadable', { url: bootstrap, status: 200 }, 'GET');
+  observer.finished('unreadable', async () => { throw new Error(canary); });
+  observer.response('canceled', { url: bootstrap, status: 200 }, 'GET');
+  observer.failed('canceled', true);
+  observer.response('failed', { url: bootstrap, status: 200 }, 'GET');
+  observer.failed('failed', false);
+  observer.response('unowned', { url: 'http://127.0.0.1:4567/nested/api/v1/session', status: 200 }, 'POST');
   const report = { mode: 'workflow', driverCommit: 'test-head', shutdownConfirmed: true, workCleanupConfirmed: false,
     workRetained: true, residualProcesses: [{ detail: canary }], error: canary };
-  const { primaryText } = await publishCredentialFailure(root, report, () => observer.flush(0));
+  const { primaryText } = await publishCredentialFailure(root, report, () => observer.flush(100));
   assert.deepEqual(await fs.readdir(root), ['report.json']);
   assert.equal(await fs.readFile(join(root, 'report.json'), 'utf8'), primaryText);
   assert.ok(!primaryText.includes(canary));
   const result = JSON.parse(primaryText);
+  assert.deepEqual(result.credentialObservation, {
+    pendingResponseBodies: 1, unreadableResponses: 1, canceledResponses: 1, failedResponses: 1, missingIssuedCookies: 1,
+  });
   assert.deepEqual({ status: result.status, credentialObservationFailed: result.credentialObservationFailed,
     shutdownConfirmed: result.shutdownConfirmed, workCleanupConfirmed: result.workCleanupConfirmed,
     residualProcessCount: result.residualProcessCount, artifacts: result.artifacts }, {
