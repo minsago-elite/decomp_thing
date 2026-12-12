@@ -51,32 +51,26 @@ internal object AuthoredValidationReceiptMetadata {
         })
     }
     val runtimeSha256 = sha256(OracleJson.canonicalBytes(runtime))
-}
 
-/** Authored receipt DTOs and rendered strings only. No validation, process, server or browser trial. */
-class RecordedRepairValidationCasesTest {
-    private val graph = "a".repeat(64)
-    private val nonce = "validation_" + "b".repeat(32)
-    private data class Fixture(val binding: RepairRecordedValidationObservation, val root: JsonObject, val bytes: ByteArray,
-        val diffBytes: ByteArray? = null)
-    private fun encoded(bytes: ByteArray) = JsonPrimitive(Base64.getEncoder().encodeToString(bytes))
-    private fun executableManifest(role: String): String? = when (role) {
+    // Shared authored scope records, also used by the repair acceptance attestation controls.
+    fun encoded(bytes: ByteArray) = JsonPrimitive(Base64.getEncoder().encodeToString(bytes))
+    fun executableManifest(role: String): String? = when (role) {
         "reference" -> "1".repeat(64)
         "candidate" -> "2".repeat(64)
         else -> null
     }
-    private fun sandboxFields(fields: List<Pair<String, String>>) = JsonArray(fields.map { (name, value) ->
+    fun sandboxFields(fields: List<Pair<String, String>>) = JsonArray(fields.map { (name, value) ->
         JsonArray(listOf(JsonPrimitive(name), JsonPrimitive(value)))
     })
-    private fun sandboxDigest(fields: List<Pair<String, String>>) = sha256(buildString {
+    fun sandboxDigest(fields: List<Pair<String, String>>) = sha256(buildString {
         fields.forEach { (name, value) -> append(name.length).append(':').append(name)
             .append(value.length).append(':').append(value).append(';') }
     }.toByteArray(Charsets.UTF_8))
-    private fun outputQuota() = buildJsonObject {
+    fun outputQuota() = buildJsonObject {
         put("provider", "dedicated-tmpfs-size+nr_inodes"); put("mountId", 1); put("maximumBytes", 4096)
         put("maximumEntries", 20); put("mountPathSha256", sha256("/PRIVATE-output".toByteArray(Charsets.UTF_8)))
     }
-    private fun scope(role: String, id: String?, exit: Int = 0, stdout: ByteArray = byteArrayOf(0, -1),
+    fun scope(role: String, id: String?, exit: Int = 0, stdout: ByteArray = byteArrayOf(0, -1),
         stderr: ByteArray = byteArrayOf(10)): JsonObject = buildJsonObject {
         put("role", role); put("inputId", id?.let(::JsonPrimitive) ?: JsonNull)
         val command = listOf("PRIVATE-command")
@@ -102,6 +96,40 @@ class RecordedRepairValidationCasesTest {
         put("sandboxSha256", sandboxDigest(fields.toList())); put("sandboxFields", sandboxFields(fields.toList()))
         put("cleanupVerified", true)
     }
+    fun executable(hash: String?, role: String): JsonElement = hash?.let { buildJsonObject {
+        put("sha256", it); put("runtimeManifestSha256", requireNotNull(executableManifest(role)))
+        put("role", role); put("mode", 320); put("bytes", 1)
+    } } ?: JsonNull
+    fun buildOutputLink() = buildJsonObject {
+        put("path", "build"); put("role", "application-owned-output-link"); put("target", "/PRIVATE-output/program")
+        put("quota", outputQuota())
+    }
+    /** A source snapshot of exactly [sources], bound to the authored source mount. */
+    fun snapshot(sources: Map<String, ByteArray>, buildDefinition: String = "Makefile"): JsonObject {
+        val rows = JsonArray(sources.toSortedMap().map { (path, bytes) -> buildJsonObject {
+            put("path", path); put("role", if (path == buildDefinition) "build-file" else "source")
+            put("mode", 292); put("bytes", bytes.size); put("sha256", sha256(bytes))
+        } })
+        return buildJsonObject {
+            put("manifestSha256", sha256(OracleJson.canonicalBytes(rows))); put("files", rows)
+            put("quota", quota(2, "/PRIVATE-source"))
+        }
+    }
+}
+
+/** Authored receipt DTOs and rendered strings only. No validation, process, server or browser trial. */
+class RecordedRepairValidationCasesTest {
+    private val graph = "a".repeat(64)
+    private val nonce = "validation_" + "b".repeat(32)
+    private data class Fixture(val binding: RepairRecordedValidationObservation, val root: JsonObject, val bytes: ByteArray,
+        val diffBytes: ByteArray? = null)
+    private fun encoded(bytes: ByteArray) = AuthoredValidationReceiptMetadata.encoded(bytes)
+    private fun executableManifest(role: String): String? = AuthoredValidationReceiptMetadata.executableManifest(role)
+    private fun sandboxFields(fields: List<Pair<String, String>>) = AuthoredValidationReceiptMetadata.sandboxFields(fields)
+    private fun sandboxDigest(fields: List<Pair<String, String>>) = AuthoredValidationReceiptMetadata.sandboxDigest(fields)
+    private fun outputQuota() = AuthoredValidationReceiptMetadata.outputQuota()
+    private fun scope(role: String, id: String?, exit: Int = 0, stdout: ByteArray = byteArrayOf(0, -1),
+        stderr: ByteArray = byteArrayOf(10)): JsonObject = AuthoredValidationReceiptMetadata.scope(role, id, exit, stdout, stderr)
     private fun fixture(count: Int = 2, outcome: RepairValidationObservedOutcome = RepairValidationObservedOutcome.BEHAVIOR_CHECKED,
         mismatch: Boolean = false, exit: Int = 0): Fixture {
         val ids = (0 until count).map { "PRIVATE-case-" + it.toString().padStart(4, '0') }

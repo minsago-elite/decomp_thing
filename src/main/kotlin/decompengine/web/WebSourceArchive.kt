@@ -105,7 +105,7 @@ internal class WebSourceArchives(
                 put("failureCode", progress?.takeIf { !it.verified }?.failureCode?.let(::JsonPrimitive) ?: JsonNull)
                 put("previousVerifiedSha256", previous?.archiveSha256?.takeIf { state == "stale" }?.let(::JsonPrimitive) ?: JsonNull)
             })
-            put("build", build(jobId, runId))
+            put("build", build(jobId, runId, snapshot.buildContractSha256))
             put("acceptance", if (run.acceptedRevision?.revisionId == revisionId) "accepted" else "not-evaluated")
             // Git provenance belongs to the #205 envelope; until a repository records it, the mapping is unavailable.
             put("git", buildJsonObject { put("state", "unavailable"); put("reason", "not-recorded") })
@@ -113,8 +113,10 @@ internal class WebSourceArchives(
     }
 
     /** The reconstruction's recorded build: contract and executable digests, never a build run by this read. */
-    private fun build(jobId: String, runId: String): JsonObject {
-        val bytes = try { readContract(jobId, runId) } catch (failure: Exception) {
+    private fun build(jobId: String, runId: String, expectedSha256: String?): JsonObject {
+        val bytes = try {
+            expectedSha256?.let { expected -> readContract(jobId, runId)?.takeIf { WebExplorationArtifact.sha256(it) == expected } }
+        } catch (failure: Exception) {
             if (failure is InterruptedException) throw failure
             null
         }
@@ -209,7 +211,7 @@ internal class WebSourceArchives(
             when {
                 verified.sha256 != record.archiveSha256 -> "ARCHIVE_CHANGED"
                 // The archive's own build contract must be the descriptor that binds this revision's source digest.
-                verified.contractSha256 != now.descriptorSha256 || verified.manifestSha256 != now.manifestSha256 ||
+                verified.contractSha256 != now.buildContractSha256 || verified.manifestSha256 != now.manifestSha256 ||
                     now.metadataVersion != record.metadataVersion -> "REVISION_MISMATCH"
                 else -> null
             }

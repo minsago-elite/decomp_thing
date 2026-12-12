@@ -15,8 +15,8 @@ internal class WebJobArtifactStore(private val jobs: WebJobService) : WebArtifac
     override fun stream(jobId: String, runId: String, path: String, declaredSize: (Long) -> Unit,
         consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit) =
         jobs.streamRunArtifact(jobId, runId, path, declaredSize, consume, cancellationCheck)
-    override fun revisionCommitments(jobId: String, runId: String, revisionId: String, budget: WebArtifactReadBudget): Pair<String, String>? = try {
-        jobs.readArtifactRevisionSources(jobId, runId, revisionId, budget).let { it.manifestSha256 to it.descriptorSha256 }
+    override fun revisionCommitments(jobId: String, runId: String, revisionId: String, budget: WebArtifactReadBudget): Pair<String, String?>? = try {
+        jobs.readArtifactRevisionSources(jobId, runId, revisionId, budget).let { it.manifestSha256 to it.buildContractSha256 }
     } catch (failure: Exception) {
         if (failure is InterruptedException || failure is CancellationException) throw failure
         null // Unavailable or inconsistent metadata is reported as not verified, never as verified.

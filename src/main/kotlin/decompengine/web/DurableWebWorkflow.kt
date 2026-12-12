@@ -142,14 +142,21 @@ data class DurableWebWorkflowLaunch(
 
 /** Trusted, bounded and read-only: verify retained canonical evidence for a completed candidate. */
 fun interface DurableWebWorkflowPublication {
+    /** Checks startup eligibility using only the already decoded attempt. */
+    fun eligibleForStartup(attempt: WorkflowAttempt): Boolean = true
     fun verify(context: DurableWebWorkflowPublicationContext): WorkflowAcceptanceReference?
 }
 
-/** Verifiers must reserve each capture before reading and checkpoint between bounded read units. */
+/**
+ * Verifiers must reserve each file before opening it ([reserveEntry]) and each capture's size before
+ * reading it ([reserveCapture]), and checkpoint between bounded read units. During startup both
+ * reservations charge one startup-wide allowance shared by every attested attempt.
+ */
 data class DurableWebWorkflowPublicationContext(
     val job: Job, val attempt: WorkflowAttempt, val reportsDirectory: Path,
     val checkpoint: () -> Unit = { if (Thread.currentThread().isInterrupted) throw InterruptedException("Publication interrupted") },
     val reserveCapture: (Long) -> Unit = {},
+    val reserveEntry: () -> Unit = {},
 )
 
 /**
@@ -159,7 +166,9 @@ data class DurableWebWorkflowPublicationContext(
  */
 data class DurableWebWorkflowContext(val job: Job, val attempt: WorkflowAttempt, val reportsDirectory: Path,
     /** Retained for source compatibility. Verified continuation receives detached checkpoint bytes. */
-    val predecessorReportsDirectory: Path? = null, val inputSourceTree: Path? = null)
+    val predecessorReportsDirectory: Path? = null, val inputSourceTree: Path? = null,
+    /** Persisted digest when the selected input is an accepted revision. */
+    val acceptedInputSha256: String? = null)
 
 sealed interface DurableWebWorkflowOutcome {
     data class Completed(val candidate: WorkflowCandidate? = null, val usage: WorkflowUsage? = null,

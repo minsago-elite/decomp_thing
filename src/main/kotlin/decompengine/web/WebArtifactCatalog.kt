@@ -34,7 +34,7 @@ internal interface WebArtifactStore {
     fun stream(jobId: String, runId: String, path: String, declaredSize: (Long) -> Unit,
         consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit): StableFileDigest
     /** Manifest and build-contract digests that were cross-checked against the persisted candidate, or null. */
-    fun revisionCommitments(jobId: String, runId: String, revisionId: String, budget: WebArtifactReadBudget): Pair<String, String>?
+    fun revisionCommitments(jobId: String, runId: String, revisionId: String, budget: WebArtifactReadBudget): Pair<String, String?>?
 }
 
 /** Shared conservative byte reservations include failed reads and optional inventory captures. */
@@ -135,7 +135,7 @@ internal class WebArtifactCatalog(
             parts[1].toInt().also { if (it >= candidates.size) invalidCursor() }
         } ?: 0
         val items = ArrayList<JsonObject>(filter.limit)
-        val commitments = HashMap<String, Pair<String, String>?>()
+        val commitments = HashMap<String, Pair<String, String?>?>()
         val budget = WebArtifactReadBudget(maximumPageHashBytes, cancellationCheck)
         var position = offset; var unavailable = 0
         // Each page inspects at most 200 candidates, so unavailable counts and work stay bounded too.

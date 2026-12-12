@@ -6,9 +6,11 @@ import decompengine.project.GeneratedFileEvidence
 import decompengine.project.ProjectContentKind
 import decompengine.project.ProjectFileRole
 import decompengine.project.ReconstructionProfile
+import decompengine.project.SourceTreeManifest
 import decompengine.project.SourceTreeManifestReader
 import decompengine.repair.RepairBudgetExceededException
 import decompengine.repair.StableRegularFile
+import decompengine.repair.recordedRepairAcceptanceFacts
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Collections
@@ -141,12 +143,11 @@ internal class WebSourceCatalogEvidence(
         try {
             val root = "reports/runs/${reference.runId}/source-tree"
             val manifestPath = "$root/source_tree_manifest.json"
-            val descriptorPath = "$root/reports/build_contract.json"
             canonicalReportSegments(manifestPath)
             val input = readInput(reference.jobId)
             val captured = readArtifact(reference.jobId, manifestPath, MAXIMUM_MANIFEST_BYTES)
-            val descriptor = readArtifact(reference.jobId, descriptorPath, MAXIMUM_MANIFEST_BYTES)
-            require(captured.bytes.size.toLong() <= MAXIMUM_MANIFEST_BYTES && descriptor.bytes.size.toLong() <= MAXIMUM_MANIFEST_BYTES)
+            require(captured.bytes.size.toLong() <= MAXIMUM_MANIFEST_BYTES)
+            val descriptor = captureDescriptor(reference)
             fun evidence(entry: GeneratedFileEvidence, maximum: Int): ByteArray? {
                 val record = try { readArtifact(reference.jobId, "$root/${entry.path}", maximum.toLong()) }
                     catch (_: RepairBudgetExceededException) { return null }
@@ -166,9 +167,7 @@ internal class WebSourceCatalogEvidence(
                 require(((document["files"] as? JsonArray)?.size ?: Int.MAX_VALUE) <= WebSourceCatalogSnapshot.MAXIMUM_FILES)
                 val manifest = SourceTreeManifestReader.parse(document.toString(), profile)
                 require(manifest.inputSha256 == input.sha256)
-                val descriptorDocument = OracleJson.parse(descriptor.bytes, JSON_LIMITS) as? JsonObject
-                    ?: throw IllegalArgumentException("Source input descriptor is invalid.")
-                val snapshot = parseWebRevisionSourceInputs(reference, manifest, captured.sha256, descriptorDocument, descriptor.sha256)
+                val snapshot = descriptor.project(manifest, captured.sha256)
                 WebProgramStructureBuilder.build(snapshot, profile, manifest, ::evidence).also { cache.put(key, it) }
             }
             // Retention pins change the attempt version without changing the candidate; the projection depends
@@ -180,23 +179,58 @@ internal class WebSourceCatalogEvidence(
                 if (record.sha256 != model.sha256 || WebExplorationArtifact.sha256(record.bytes) != model.sha256) revisionSourceChanged()
                 record.bytes
             }
-            requireSame(descriptor, readArtifact(reference.jobId, descriptorPath, MAXIMUM_MANIFEST_BYTES))
+            descriptor.revalidate()
             requireSame(captured, readArtifact(reference.jobId, manifestPath, MAXIMUM_MANIFEST_BYTES))
             requireSame(input, readInput(reference.jobId))
             return result
         } finally { capturing.set(false) }
     }
 
-    private fun <T> revision(reference: WebRevisionSourceReference, manifest: decompengine.project.SourceTreeManifest,
+    private class RevisionDescriptor(
+        val sha256: String,
+        val revalidate: () -> Unit,
+        val project: (SourceTreeManifest, String) -> WebRevisionSourceSnapshot,
+    )
+
+    /** The stored acceptance selects the authority before any descriptor is opened. */
+    private fun captureDescriptor(reference: WebRevisionSourceReference): RevisionDescriptor {
+        val root = "reports/runs/${reference.runId}/source-tree"
+        val binding = reference.acceptedRepair
+        // Publication and later readback must admit the same bounded repair graph and recovery records.
+        val ceiling = if (binding == null) MAXIMUM_MANIFEST_BYTES else MAXIMUM_ATTESTED_EVIDENCE_BYTES
+        fun read(relative: String) = readArtifact(reference.jobId, "$root/$relative", ceiling).also {
+            require(it.bytes.size.toLong() <= ceiling)
+        }
+        if (binding == null) {
+            val path = "reports/build_contract.json"
+            val contract = read(path)
+            return RevisionDescriptor(contract.sha256, { requireSame(contract, read(path)) }) { manifest, manifestSha256 ->
+                val document = OracleJson.parse(contract.bytes, JSON_LIMITS) as? JsonObject
+                    ?: throw IllegalArgumentException("Source input descriptor is invalid.")
+                parseWebRevisionSourceInputs(reference, manifest, manifestSha256, document, contract.sha256)
+            }
+        }
+        val graph = read(ATTESTED_GRAPH)
+        if (graph.sha256 != binding.graphSha256) revisionSourceChanged()
+        val recovery = read(ATTESTED_RECOVERY_BINDING)
+        val sha256 = revisionSourceDigest("accepted-repair-source-descriptor-v1\n${graph.sha256}\n${recovery.sha256}\n")
+        return RevisionDescriptor(sha256, {
+            requireSame(graph, read(ATTESTED_GRAPH))
+            requireSame(recovery, read(ATTESTED_RECOVERY_BINDING))
+        }) { manifest, manifestSha256 ->
+            val facts = try { recordedRepairAcceptanceFacts(graph.bytes, recovery.bytes) }
+                catch (_: decompengine.repair.RepairHistorySnapshotRefusal) { revisionSourceChanged() }
+            if (facts.graphSha256 != binding.graphSha256 || facts.profileId != manifest.profileId ||
+                !acceptedRelease(facts, binding)) revisionSourceChanged()
+            bindWebRevisionSourceInputs(reference, manifest, manifestSha256, facts.sources, sha256, buildContractSha256 = null)
+        }
+    }
+
+    private fun <T> revision(reference: WebRevisionSourceReference, manifest: SourceTreeManifest,
         captured: StableRegularFile, project: (WebRevisionSourceSnapshot) -> T): T {
-        val path = "reports/runs/${reference.runId}/source-tree/reports/build_contract.json"
-        val descriptor = readArtifact(reference.jobId, path, MAXIMUM_MANIFEST_BYTES)
-        require(descriptor.bytes.size.toLong() <= MAXIMUM_MANIFEST_BYTES)
-        val document = OracleJson.parse(descriptor.bytes, JSON_LIMITS) as? JsonObject
-            ?: throw IllegalArgumentException("Source input descriptor is invalid.")
-        val snapshot = parseWebRevisionSourceInputs(reference, manifest, captured.sha256, document, descriptor.sha256)
-        val result = project(snapshot)
-        requireSame(descriptor, readArtifact(reference.jobId, path, MAXIMUM_MANIFEST_BYTES))
+        val descriptor = captureDescriptor(reference)
+        val result = project(descriptor.project(manifest, captured.sha256))
+        descriptor.revalidate()
         return result
     }
 

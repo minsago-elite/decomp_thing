@@ -19,6 +19,7 @@ import java.nio.channels.FileLock
 import java.nio.channels.OverlappingFileLockException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
@@ -26,6 +27,7 @@ import java.nio.file.StandardOpenOption.CREATE
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.time.Clock
 import java.time.Instant
@@ -558,7 +560,8 @@ class WorkflowAttemptStore private constructor(
         if (startup == null) persist(directory, updated) else {
             val replacement = encodeSnapshot(updated)
             startup.retain(replacement.size.toLong())
-            persistPrepared(directory, replacement, startup::checkpoint)
+            // All budgeted preparation is complete before the first write.
+            persistPrepared(directory, replacement, startup::checkCancellation)
         }
         WorkflowMutation(updated, attempt)
     }
@@ -577,6 +580,7 @@ class WorkflowAttemptStore private constructor(
         limits: WorkflowStartupRecoveryLimits = WorkflowStartupRecoveryLimits(),
         cancellation: () -> Boolean = { false },
         budget: WorkflowStartupRecoveryBudget = WorkflowStartupRecoveryBudget(limits, cancellation),
+        observeRecovered: (WorkflowJobSnapshot) -> Unit = {},
         beforeChanges: (() -> Unit) -> Unit = {},
         observe: ((String, WorkflowJobInspection.Available, ByteArray, Boolean) -> Unit)? = null,
     ) = lifetime.write {
@@ -609,7 +613,9 @@ class WorkflowAttemptStore private constructor(
                             fail("CORRUPT_WORKFLOW_STATE", "The reserved pending state file is invalid; preserve storage for recovery.")
                         }
                         budget.checkpoint()
-                        val replacement = recoveredWorkflowSnapshot(inspected.snapshot, clock::instant, newId)?.let(::encodeSnapshot)
+                        val recovered = recoveredWorkflowSnapshot(inspected.snapshot, clock::instant, newId)
+                        observeRecovered(recovered ?: inspected.snapshot)
+                        val replacement = recovered?.let(::encodeSnapshot)
                         try { observe?.invoke(jobId, inspected, checkNotNull(legacyBytes), replacement != null || hasPending) }
                         catch (_: Exception) { /* Optional read-only cache observation never changes recovery. */ }
                         if (replacement == null && !hasPending) null else WorkflowStartupRecoveryMutation(
@@ -760,21 +766,35 @@ class WorkflowAttemptStore private constructor(
                 throw failure
             }
             if (committed) return // An ordinary post-commit failure cannot turn a durable admission into failure.
+            val cancelled = failure is WorkflowStoreException && failure.code == "RECOVERY_CANCELLED"
             if (!renameAttempted) {
-                try { removePending(directory) } catch (cleanup: Exception) { failure.addSuppressed(cleanup) }
+                try {
+                    removePending(directory)
+                } catch (cleanup: Exception) {
+                    poisoned.set(true)
+                    failure.addSuppressed(cleanup)
+                    throw WorkflowStoreException(if (cancelled) "RECOVERY_CANCELLED" else "PERSISTENCE_FAILED",
+                        "Cleanup of an unpublished workflow state failed; close and reopen storage to reconcile before retrying.",
+                        outcomeUnknown = true, cause = failure)
+                }
             } else poisoned.set(true)
-            if (failure is WorkflowStoreException && failure.code == "RECOVERY_CANCELLED") throw failure
+            if (cancelled) throw failure
             throw WorkflowStoreException("PERSISTENCE_FAILED", if (renameAttempted) "Workflow publication may have committed; close and reopen storage to reconcile before retrying." else "Workflow state was not published; the prior durable state is preserved.", renameAttempted, failure)
         }
     }
 
     private fun removePending(directory: Path) {
         val path = directory.resolve(PENDING_FILE)
-        if (Files.exists(path, NOFOLLOW_LINKS)) {
-            if (!Files.isRegularFile(path, NOFOLLOW_LINKS) || Files.size(path) > STATE_BYTES) fail("CORRUPT_WORKFLOW_STATE", "The reserved pending state file is invalid; preserve storage for recovery.")
-            Files.delete(path)
-            forceDirectory(directory)
+        val attributes = try {
+            Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return
         }
+        if (!attributes.isRegularFile || attributes.size() > STATE_BYTES) {
+            fail("CORRUPT_WORKFLOW_STATE", "The reserved pending state file is invalid; preserve storage for recovery.")
+        }
+        Files.delete(path)
+        forceDirectory(directory)
     }
 
     private fun readLegacy(jobId: String, directory: Path, read: (Path, Int) -> ByteArray): Pair<LegacyJobRecord, ByteArray> {
@@ -1022,10 +1042,13 @@ internal data class WorkflowStartupRecoveryLimits(
     val maximumEntries: Int = 4096, val maximumReadBytes: Long = 64L * 1024 * 1024,
     val maximumPlanBytes: Long = 64L * 1024 * 1024,
     val profile: WorkflowStartupRecoveryProfile = WorkflowStartupRecoveryProfile.LEGACY,
+    /** Files opened by all publication attestations together; separate from the root-entry quota. */
+    val maximumEvidenceEntries: Int = 65_536,
 ) {
     init {
         require(maximumEntries in 1..profile.maximumEntries)
         require(maximumReadBytes in 1..64L * 1024 * 1024 && maximumPlanBytes in 1..64L * 1024 * 1024)
+        require(maximumEvidenceEntries in 1..1_048_576)
     }
     companion object {
         fun webLibrary() = WorkflowStartupRecoveryLimits(
@@ -1041,6 +1064,7 @@ internal class WorkflowStartupRecoveryBudget(
     private val cancellation: () -> Boolean = { false },
 ) {
     var entries: Int = 0; private set
+    var evidenceEntries: Int = 0; private set
     var jobs: Int = 0; private set
     var readBytes: Long = 0; private set
     var planBytes: Long = 0; private set
@@ -1054,7 +1078,12 @@ internal class WorkflowStartupRecoveryBudget(
     }
 
     fun checkpoint() {
+        checkCancellation()
         refusal?.let { throw it }
+    }
+
+    /** Startup can open after optional reads exhaust the budget, but cancellation still wins. */
+    fun checkCancellation() {
         if (cancelled || Thread.currentThread().isInterrupted || cancellation()) {
             cancelled = true
             throw WorkflowStoreException("RECOVERY_CANCELLED", if (changesStarted)
@@ -1062,6 +1091,11 @@ internal class WorkflowStartupRecoveryBudget(
                 else "Startup recovery was cancelled before any recovery changes.", changesStarted)
         }
     }
+
+    /** Only our own reservation/read limit can defer publication. Writes never charge the budget. */
+    fun isReadOrRetentionLimit(failure: WorkflowStoreException): Boolean =
+        failure === refusal && failure.code == "STORE_LIMIT"
+
     fun entry() {
         checkpoint()
         if (entries >= limits.maximumEntries) refuse("STORE_LIMIT", "Startup recovery exceeds its complete root-entry limit.")
@@ -1106,6 +1140,13 @@ internal class WorkflowStartupRecoveryBudget(
 
     /** Reserve BEFORE an evidence capture; conservatively retain its full size through this operation. */
     fun reserveEvidence(bytes: Long) { checkpoint(); chargeRead(bytes); retain(bytes) }
+    /** Reserve BEFORE opening each evidence file, across every attempt this startup attests. */
+    fun reserveEvidenceEntry() {
+        checkpoint()
+        if (evidenceEntries >= limits.maximumEvidenceEntries)
+            refuse("STORE_LIMIT", "Startup recovery exceeds its aggregate evidence-entry limit.")
+        evidenceEntries++
+    }
     fun beginChanges() { checkpoint(); changesStarted = true }
 }
 
@@ -1114,7 +1155,7 @@ internal class WorkflowStartupRecoveryMutation(val retainedBytes: Long, val appl
 internal fun executeWorkflowStartupRecovery(
     rootEntries: Sequence<String>, budget: WorkflowStartupRecoveryBudget,
     prepare: (String) -> WorkflowStartupRecoveryMutation?, beforeChanges: () -> Unit,
-): List<String> {
+) {
     budget.checkpoint()
     val ids = ArrayList<String>()
     for (name in rootEntries) { budget.entry(); if (JOB_ID.matches(name)) { budget.job(); ids += name } }
@@ -1134,7 +1175,6 @@ internal fun executeWorkflowStartupRecovery(
         throw WorkflowStoreException((failure as? WorkflowStoreException)?.code ?: "STARTUP_RECOVERY_INCOMPLETE",
             "Startup recovery did not finish; changes may have begun. Preserve storage and reconcile before retrying.", true, failure)
     }
-    return ids.sorted()
 }
 
 internal fun recoveredWorkflowSnapshot(
