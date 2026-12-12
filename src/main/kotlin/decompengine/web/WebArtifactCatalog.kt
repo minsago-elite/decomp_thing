@@ -260,7 +260,9 @@ internal class WebArtifactCatalog(
     /** Detail re-hashes current bytes; the ID's digest must still describe them. */
     fun detail(jobId: String, artifactId: String, basePath: String, cancellationCheck: () -> Unit = {}): JsonObject {
         val selection = resolveWebArtifact(store, jobId, artifactId)
-        if (!store.present(jobId, selection.attempt.runId, selection.path)) webArtifactUnavailable()
+        // A bound receipt has a known digest. Let the pinned open distinguish loss from replacement.
+        if (selection.family != WebArtifactFamily.RECEIPT &&
+            !store.present(jobId, selection.attempt.runId, selection.path)) webArtifactUnavailable()
         val budget = WebArtifactReadBudget(maximumArtifactBytes, cancellationCheck)
         val read = try {
             store.readForProjection(jobId, selection.attempt.runId, selection.path,

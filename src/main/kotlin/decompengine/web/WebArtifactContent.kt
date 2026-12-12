@@ -96,7 +96,9 @@ internal class WebArtifactContent(private val store: WebArtifactStore,
             if (values.size != 1 || values.single().length > 1024) throw WebAccessDenied(400, "INVALID_HEADER", "A conditional or range header is repeated or too long.")
         }
         val selection = resolveWebArtifact(store, jobId, artifactId)
-        if (!store.present(jobId, selection.attempt.runId, selection.path)) webArtifactUnavailable()
+        // A bound receipt has a known digest. Let the pinned open distinguish loss from replacement.
+        if (selection.family != WebArtifactFamily.RECEIPT &&
+            !store.present(jobId, selection.attempt.runId, selection.path)) webArtifactUnavailable()
         val cancellation = webExchangeCancellation(exchange)
         val deadline = WebRequestDeadline.of(exchange)
         val family = selection.family

@@ -338,39 +338,24 @@ class WebValidationReceiptHttpTest {
         }
     }
 
-    @Test fun `receipt admission distinguishes disappearance from type replacement`() {
+    @Test fun `receipt admission distinguishes disappearance from type replacement on both routes`() {
         val run = complete()
-        val id = assertNotNull(run.acceptedRevision).artifactId
-        WebJobService(jobs, JobAnalyzer { _, _ -> error("unexpected analysis") },
-            JobReconstructor { _, _ -> error("unexpected reconstruction") }).use { service ->
-            service.initializeExistingStorage()
-            val store = WebJobArtifactStore(service)
-            val target = file(run, digest)
-            fun racing(replace: () -> Unit) = object : WebArtifactStore by store {
-                override fun present(jobId: String, runId: String, path: String): Boolean {
-                    assertTrue(store.present(jobId, runId, path))
-                    Files.delete(target)
-                    replace()
-                    return true
-                }
-            }
-            fun refusal(status: Int, code: String, replace: () -> Unit) {
-                Files.createDirectories(target.parent)
-                Files.write(target, stored)
-                val failure = assertFailsWith<WebAccessDenied> { WebArtifactCatalog(racing(replace)).detail(job, id, "/w/") }
-                assertEquals(status, failure.status)
-                assertEquals(code, failure.code)
-            }
-            refusal(404, "NOT_FOUND") {}
-            refusal(404, "NOT_FOUND") { Files.delete(target.parent) }
-            refusal(409, "ARTIFACT_CHANGED") { Files.createDirectory(target) }
+        val detail = "${artifacts(job)}/${assertNotNull(run.acceptedRevision).artifactId}"
+        val target = file(run, digest)
+        withBrowser { browser ->
             Files.delete(target)
-            refusal(409, "ARTIFACT_CHANGED") { Files.createSymbolicLink(target, Path.of("missing")) }
+            browser.assertArtifactError(detail, 404, "NOT_FOUND")
+            Files.delete(target.parent)
+            browser.assertArtifactError(detail, 404, "NOT_FOUND")
+            Files.createDirectories(target)
+            browser.assertArtifactError(detail, 409, "ARTIFACT_CHANGED")
             Files.delete(target)
-            refusal(409, "ARTIFACT_CHANGED") {
-                Files.delete(target.parent)
-                Files.writeString(target.parent, "replaced")
-            }
+            Files.createSymbolicLink(target, Path.of("missing"))
+            browser.assertArtifactError(detail, 409, "ARTIFACT_CHANGED")
+            Files.delete(target)
+            Files.delete(target.parent)
+            Files.writeString(target.parent, "replaced")
+            browser.assertArtifactError(detail, 409, "ARTIFACT_CHANGED")
         }
     }
 
