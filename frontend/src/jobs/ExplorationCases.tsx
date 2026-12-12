@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { Artifact } from '../api/generated';
 import { withApiFailureReference } from '../api/errors';
 import { isDeletedJob } from '../shared/retainMetadata';
@@ -10,7 +10,7 @@ import type { RetainedCase, RetainedCases } from './explorationCases';
 import type { FailureRetainedCase, FailureRetainedCases } from './explorationFailureCases';
 import { parsePartialCases } from './explorationPreparationCases';
 import type { PreparationCase, PreparationCases } from './explorationPreparationCases';
-import { explorationLocation, useExplorationSelection } from './explorationNavigation';
+import { explorationLocation, useExplorationSelection, ownsExplorationRead } from './explorationNavigation';
 import type { ExplorationCaseLocation } from './explorationNavigation';
 import { useTraversalFocus } from '../shared/traversalFocus';
 import { restoreSettledFocus, useDepartingFocus } from '../shared/departingFocus';
@@ -137,23 +137,25 @@ function CaseReader({ artifact, jobId, runId, basePath, producerSchemaVersion = 
     restoreSettledFocus(from, readControl.current);
   });
   const settle = () => { const from = departingFocus(); settledFrom.current = from === readControl.current ? from : null; };
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!active) { setData(null); setError(''); setLoading(false); return; }
     const controller = new AbortController();
+    const stillHere = () => !controller.signal.aborted && ownsExplorationRead(selection.pathname, artifact.sha256);
+    if (!stillHere()) return;
     setLoading(true); setError(''); setData(null);
     void client.readArtifactText(artifact, { jobId, runId }, { signal: controller.signal }).then(text => {
-      if (controller.signal.aborted) return;
+      if (!stillHere()) return;
       settle();
       setData(receive(producerSchemaVersion === 1 ? parsePartialCases(text)
         : parseRetainedCases(text, producerSchemaVersion === 2 ? 2 : null))); setLoading(false);
     }).catch((failure: unknown) => {
-      if (controller.signal.aborted) return;
+      if (!stillHere()) return;
       if (isDeletedJob(failure) && deletedHandler.current) { deletedHandler.current(failure); return; }
       settle();
       setError(withApiFailureReference(copy.unavailable, failure)); setLoading(false);
-    }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    }).finally(() => { if (stillHere()) setLoading(false); });
     return () => { controller.abort(); };
-  }, [artifact, jobId, runId, client, active, selection.refresh, producerSchemaVersion]);
+  }, [artifact, jobId, runId, client, active, selection.pathname, selection.refresh, producerSchemaVersion]);
   const view = data && saved ? resolveCaseView(data, saved) : firstView;
   const { source, page, selected } = view;
   const filtered = useMemo(() => data?.cases.flatMap((value, index) => !source || value.source === source ? [{ value, index }] : []) ?? [], [data, source]);

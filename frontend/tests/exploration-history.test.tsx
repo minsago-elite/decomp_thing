@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { beforeEach, expect, it, vi } from 'vitest';
 import type * as ClientModule from '../src/api/client';
+import { ApiClientError } from '../src/api/client';
 import type { Artifact, Bootstrap, Report, Run } from '../src/api/generated';
 import { App } from '../src/app/App';
 import { runViewPath } from '../src/app/paths';
@@ -67,6 +68,44 @@ async function traverse(direction: 'back' | 'forward', url: string) {
   await act(() => { if (direction === 'back') history.back(); else history.forward(); });
   await waitFor(() => expect(`${location.pathname}${location.search}`).toBe(url));
 }
+
+it.each([
+  ['report', false], ['cases', false], ['report', true], ['cases', true],
+])('settles an exploration %s tombstone only when the address owns the read (%s)', async (read, owned) => {
+  const auth = await session();
+  let refuse!: (failure: unknown) => void;
+  const pending = new Promise<never>((_, reject) => { refuse = reject; });
+  if (read === 'report') {
+    const serve = transport.get.getMockImplementation()!;
+    transport.get.mockImplementation((kind, path, options) => kind === 'report' ? pending : serve(kind, path, options));
+  } else {
+    transport.readArtifactText.mockReturnValue(pending);
+  }
+  const selection = read === 'report' ? 'exploration=report' : opened;
+  history.replaceState(null, '', evidence + '?' + selection);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await waitFor(() => expect(read === 'report' ? reportReads() : caseReads()).toBe(1));
+    const signal = read === 'report' ? transport.get.mock.calls.find(([kind]) => kind === 'report')?.[2].signal
+      : transport.readArtifactText.mock.calls[0]?.[2].signal;
+    const restored = owned ? evidence + '?' + selection + '&' + validation
+      : evidence + (read === 'cases' ? '?exploration=report' : '');
+    // Update the browser address before notifying the router, as can happen when a read settles during traversal.
+    history.replaceState(null, '', restored);
+    expect(signal?.aborted).toBe(false);
+    await act(async () => {
+      refuse(new ApiClientError('http_error', { status: 410, serverCode: 'RESOURCE_GONE' }));
+      await Promise.resolve();
+    });
+    if (owned) {
+      expect(await screen.findByText(/job was deleted from the library/u)).toBeTruthy();
+    } else {
+      expect(screen.queryByText(/job was deleted from the library/u)).toBeNull();
+      await act(() => { window.dispatchEvent(new PopStateEvent('popstate')); });
+      expect(await screen.findByRole('button', { name: read === 'cases' ? 'Read retained case details' : 'Read exploration evidence' })).toBeTruthy();
+    }
+  } finally { auth.dispose(); cleanup(); }
+});
 
 it('keeps the read report, case filter, page and inspected case in the attempt URL through Back, Forward and reload', async () => {
   const auth = await session();

@@ -45,6 +45,16 @@ export function explorationLocation(search: string): ExplorationLocation {
     page: page === null ? 1 : Number(page), selected: selected === null ? null : Number(selected) } };
 }
 
+/** Check a read against the live address, which can change before the router commits its new selection. */
+export function ownsExplorationRead(pathname: string | null, artifactSha256?: string): boolean {
+  if (pathname === null) return true;
+  if (window.location.pathname !== pathname) return false;
+  try {
+    const saved = explorationLocation(window.location.search);
+    return saved !== null && (artifactSha256 === undefined || saved.cases?.artifactSha256 === artifactSha256);
+  } catch { return false; }
+}
+
 /** Replace only the exploration keys in the current attempt query; the first page and an unfiltered list are implicit. */
 export function explorationRouteSearch(current: string, next: ExplorationLocation): string {
   const params = new URLSearchParams();
@@ -66,6 +76,7 @@ export function explorationRouteSearch(current: string, next: ExplorationLocatio
 export type ExplorationSelection = {
   /** False in the legacy embedding, which keeps the same selection in component state. */
   routed: boolean;
+  pathname: string | null;
   saved: ExplorationLocation;
   /** The saved keys were malformed; they are ignored and the next selection replaces them. */
   invalid: boolean;
@@ -94,7 +105,7 @@ export function useExplorationSelection(): ExplorationSelection {
   const [refresh, setRefresh] = useState(0);
   const [overflow, setOverflow] = useState<string | null>(null);
   if (!route.url) {
-    return { routed: false, saved: local, invalid: false, tooLong: false, savedTooLong: false, search: '', refresh, select: (next, options = {}) => {
+    return { routed: false, pathname: null, saved: local, invalid: false, tooLong: false, savedTooLong: false, search: '', refresh, select: (next, options = {}) => {
       setLocal(next); if (options.reread) setRefresh(value => value + 1);
       return true;
     } };
@@ -103,7 +114,7 @@ export function useExplorationSelection(): ExplorationSelection {
   let saved: ExplorationLocation = null, invalid = false, savedTooLong = false;
   try { saved = explorationLocation(address.search); }
   catch (failure: unknown) { if (failure instanceof AddressTooLong) savedTooLong = true; else invalid = true; }
-  return { routed: true, saved, invalid, tooLong: overflow === address.search, savedTooLong, search: address.search, refresh, select: (next, options = {}) => {
+  return { routed: true, pathname: address.pathname, saved, invalid, tooLong: overflow === address.search, savedTooLong, search: address.search, refresh, select: (next, options = {}) => {
     // A late activation from a view the user already left must not rewrite another address.
     if (window.location.pathname !== address.pathname) return false;
     const current = window.location.search;

@@ -439,10 +439,15 @@ export function LogViewer({ jobId, runId, basePath, onDeleted }: { jobId: string
           const lowest = buffer.firstLine > BigInt(LOG_PAGE_LINES) ? buffer.firstLine - BigInt(LOG_PAGE_LINES) : 1n;
           if (!fits({ sourceSha256, line: lowest })) return;
           const certain = roomFor({ sourceSha256, line: buffer.firstLine - 1n });
-          pause();
+          if (certain) pause();
           // The server fills this page backward from the line before the window, so it is always adjacent.
           void read({ beforeLine: String(buffer.firstLine), limit: String(LOG_PAGE_LINES) }, 'start', undefined, certain ? {}
-            : { accept: data => fits({ sourceSha256, line: BigInt(data.range.firstLine) }) }).then(data => {
+            : { accept: data => {
+              if (!fits({ sourceSha256, line: BigInt(data.range.firstLine) })) return false;
+              // Pause once the position fits, keeping the accepted read alive to install its range.
+              followRef.current = 'off'; setFollow('off');
+              return true;
+            } }).then(data => {
             // The opened earlier range is saved by its first line, so Back returns to the range it replaced.
             const loaded = bufferRef.current;
             if (data?.sourceSha256 === sourceSha256 && loaded?.sourceSha256 === sourceSha256) publish({ sourceSha256, line: BigInt(data.range.firstLine) });

@@ -513,6 +513,40 @@ it('clears the previous window when Back restores another position, so a failed 
   } finally { auth.dispose(); cleanup(); }
 }, 15000);
 
+it.each([600, 1099])('changes Follow only when the earlier range starting at %s fits in the address', async earlier => {
+  const auth = await session();
+  const query = '?x=' + 'y'.repeat(4012);
+  const start = 1100;
+  const tail = (first: number, count: number) => range(first, count, recorded, {
+    totalLines: '1299', attempt: { ...logFixture.attempt, state: 'running', endedAt: null },
+  });
+  const serve = transport.get.getMockImplementation()!;
+  transport.get.mockImplementation((kind, path, options) => {
+    if (kind === 'logRange' && path.includes('tail=true')) return Promise.resolve({ data: tail(start, 200) });
+    if (kind === 'logRange' && path.includes('beforeLine=')) return Promise.resolve({ data: tail(earlier, start - earlier) });
+    return serve(kind, path, options);
+  });
+  history.replaceState(null, '', logs + query);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText(/Showing lines 1100–1299 of 1299/u);
+    fireEvent.click(screen.getByRole('button', { name: 'Follow new lines' }));
+    expect(screen.getByRole('button', { name: 'Pause following' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Load earlier lines' }));
+    if (earlier === 600) {
+      await screen.findByText(/Showing lines 600–1299 of 1299/u);
+      expect(logLocation(location.search)?.line).toBe(600n);
+      expect(screen.getByRole('button', { name: 'Follow new lines' })).toBeTruthy();
+    } else {
+      await screen.findByText(/The address is too long to also save this build-log position/u);
+      expect(location.search).toBe(query);
+      expect(screen.getByText(/Showing lines 1100–1299 of 1299/u)).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Pause following' })).toBeTruthy();
+    }
+    expect(logReads().filter(read => read.includes('beforeLine='))).toEqual(['?beforeLine=1100&limit=500']);
+  } finally { auth.dispose(); cleanup(); }
+});
+
 it('pauses active Follow on Back to another newest entry and clears a paused Find on Forward', async () => {
   const auth = await session();
   transport.get.mockImplementation(kind => kind === 'run' ? Promise.resolve({ data: run }) : Promise.resolve({

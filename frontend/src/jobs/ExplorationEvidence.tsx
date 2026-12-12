@@ -1,13 +1,13 @@
 import { explorationEvidenceCopy as copy } from '../copy/attempt';
 import { message as displayMessage } from '../shared/messages';
 import { usePrivateTransport } from '../session/PrivateTransport';
-import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { isDeletedJob } from '../shared/retainMetadata';
 import type { Report } from '../api/generated';
 import { withApiFailureReference } from '../api/errors';
 import { ExplorationCases } from './ExplorationCases';
 import { OutputSignatureBreadth } from './OutputSignatureBreadth';
-import { useExplorationSelection } from './explorationNavigation';
+import { useExplorationSelection, ownsExplorationRead } from './explorationNavigation';
 import { useTraversalFocus } from '../shared/traversalFocus';
 import { restoreSettledFocus, useDepartingFocus } from '../shared/departingFocus';
 
@@ -56,12 +56,15 @@ export function ExplorationEvidence({ jobId, runId, basePath, onDeleted }: { job
   // The check waits for a restored report read, which disables the read control while it runs.
   useTraversalFocus(panel, selection.search, () => readControl.current?.disabled ? heading.current : readControl.current,
     !requested || (!loading && (report !== undefined || error !== '')));
-  useEffect(() => {
+  useLayoutEffect(() => {
     // An entry without a read report shows the unread panel; Back to it discards the report, as before it was read.
     if (!requested) { setReport(null); setError(''); setLoading(false); return; }
-    const controller = new AbortController(); setLoading(true); setError(''); setReport(null);
+    const controller = new AbortController();
+    const stillHere = () => !controller.signal.aborted && ownsExplorationRead(selection.pathname);
+    if (!stillHere()) return;
+    setLoading(true); setError(''); setReport(null);
     void client.get('report', `/jobs/${jobId}/runs/${runId}/reports/exploration`, { signal: controller.signal }).then(response => {
-      if (controller.signal.aborted) return;
+      if (!stillHere()) return;
       const value = response.data;
       settle();
       if (value.binding.jobId !== jobId || value.binding.runId !== runId || value.reportType !== 'exploration') {
@@ -69,13 +72,13 @@ export function ExplorationEvidence({ jobId, runId, basePath, onDeleted }: { job
       }
       setReport(receive(value)); setLoading(false);
     }).catch((failure: unknown) => {
-      if (controller.signal.aborted) return;
+      if (!stillHere()) return;
       if (isDeletedJob(failure) && deletedHandler.current) { deletedHandler.current(failure); return; }
       settle();
       setError(withApiFailureReference(copy.explorationEvidenceCouldNotBeReadCheckTheSessionAnd, failure)); setLoading(false);
-    }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    }).finally(() => { if (stillHere()) setLoading(false); });
     return () => { controller.abort(); };
-  }, [client, jobId, runId, requested, selection.refresh]);
+  }, [client, jobId, runId, requested, selection.pathname, selection.refresh]);
   const summary = report?.summary && 'confidence' in report.summary ? report.summary : null;
   const savedCases = selection.saved?.cases ?? null;
   const caseSchema = caseSchemaVersion(report);
