@@ -26,6 +26,8 @@ class WorkflowUsageProvenanceTest {
         assertTrue(measurement(end.minusNanos(1)).hasWireTimestamp)
         assertFalse(measurement(end).hasWireTimestamp)
         assertEquals(JsonPrimitive("0000-01-01T00:00:00Z"), localMeasurementJson(measurement(first))["sampledAt"])
+        assertEquals(JsonPrimitive("9999-12-31T23:59:59.999999999Z"),
+            localMeasurementJson(measurement(end.minusNanos(1)))["sampledAt"])
     }
 
     @Test fun `expanded meter year preserves a freshly measured zero through reload`() {

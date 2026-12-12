@@ -8,9 +8,9 @@
     "workflow": "reconstruct",
     "state": "failed",
     "version": "run_version_2",
-    "createdAt": "2026-09-05T00:00:00Z",
-    "startedAt": "2026-09-05T00:00:00Z",
-    "endedAt": "2026-09-05T00:00:01Z",
+    "createdAt": "0000-01-01T00:00:00Z",
+    "startedAt": "0000-01-01T00:00:00Z",
+    "endedAt": "0000-01-01T00:00:01Z",
     "previousRunId": null,
     "inputRevisionId": null,
     "resultRevisionId": null,
@@ -29,7 +29,7 @@
           "toolCalls",
           "wallClockMs"
         ],
-        "sampledAt": "2026-09-05T00:00:00.020Z"
+        "sampledAt": "0000-01-01T00:00:00Z"
       }
     },
     "limits": {
