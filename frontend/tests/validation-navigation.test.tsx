@@ -231,6 +231,39 @@ function respondRouted(total = 80) {
 }
 const validationReads = () => transport.get.mock.calls.filter(([kind]) => kind !== 'run').length;
 
+it.each(['exploration=report', 'artifacts=run'])('keeps a pending validation read through a sibling push (%s)', async query => {
+  respondRouted();
+  const auth = await routedSession();
+  const navigation = Object.assign(new EventTarget(), { currentEntry: { key: 'initial' } });
+  vi.stubGlobal('navigation', navigation);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const read = await screen.findByRole('button', { name: 'Read validation evidence' });
+    const serve = transport.get.getMockImplementation()!;
+    let finish!: () => void;
+    let signal: AbortSignal | undefined;
+    transport.get.mockImplementation((kind, path, options) => {
+      if (kind !== 'validationHistory') return serve(kind, path, options);
+      signal = options.signal;
+      return new Promise(resolve => { finish = () => resolve(historyPage()); });
+    });
+    fireEvent.click(read);
+    expect(signal?.aborted).toBe(false);
+    await act(async () => {
+      navigation.dispatchEvent(Object.assign(new Event('navigate'), { navigationType: 'push' }));
+      history.pushState(null, '', `${pathname}?${query}`);
+      navigation.currentEntry = { key: 'sibling' };
+      navigation.dispatchEvent(Object.assign(new Event('currententrychange'), { navigationType: 'push' }));
+      finish();
+      await Promise.resolve();
+    });
+    expect(signal?.aborted).toBe(false);
+    expect(validationReads()).toBe(1);
+    expect(location.search).toBe(validationRouteSearch(`?${query}`,
+      validationSearch({ ...saved(), selected: null })));
+  } finally { auth.dispose(); cleanup(); vi.unstubAllGlobals(); }
+}, 15000);
+
 it.each(['popstate', 'before success', 'after success'] as const)(
   'keeps the restored duplicate Evidence entry when a pending validation read settles (%s)', async timing => {
     respondRouted();
@@ -265,6 +298,7 @@ it.each(['popstate', 'before success', 'after success'] as const)(
         expect(signal?.aborted).toBe(false);
         startTraversal();
         navigation.currentEntry = { key: 'first' };
+        navigation.dispatchEvent(Object.assign(new Event('currententrychange'), { navigationType: 'traverse' }));
         if (timing === 'before success') await act(async () => { finish(); await Promise.resolve(); });
         await act(() => { navigation.dispatchEvent(new Event('navigatesuccess')); });
       }

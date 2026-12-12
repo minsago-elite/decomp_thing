@@ -1,6 +1,6 @@
 import type { ComponentChildren, RefObject } from 'preact';
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { listenForEntryTraversal, TraversalCapture } from '../shared/traversalCapture';
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { listenForTraversal, TraversalCapture } from '../shared/traversalCapture';
 import { useTraversalFocus } from '../shared/traversalFocus';
 import { AddressTooLong } from '../shared/addressLength';
 import type { Report, ValidationBytePreview, ValidationHistory, ValidationOwner } from '../api/generated';
@@ -58,19 +58,31 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
   type View = { binding: typeof binding; locationKey: string; history: ValidationHistory | null; selected: ValidationOwner | null;
     report: Report | null; loading: boolean; error: string };
   const [stored, setStored] = useState<View | null>(null);
-  const proposal = useRef<{ controller: AbortController; entryKey: string | undefined; previous: View | null } | null>(null);
+  const proposal = useRef<{ controller: AbortController; previous: View | null } | null>(null);
   const captures = useContext(TraversalCapture);
-  const retireDepartedProposal = useCallback(() => {
-    const pending = proposal.current;
-    if (!pending || pending.controller !== binding.active || activeBinding.current !== binding) return;
-    if (pending.entryKey !== undefined && pending.entryKey === window.navigation?.currentEntry?.key) return;
-    proposal.current = null;
-    pending.controller.abort();
-    binding.active = null;
-    setStored(pending.previous);
-  }, [binding]);
-  useEffect(() => navigation && listenForEntryTraversal(captures, retireDepartedProposal),
-    [captures, navigation !== undefined, retireDepartedProposal]);
+  const routed = navigation !== undefined;
+  useLayoutEffect(() => {
+    if (!routed) return;
+    const retire = () => {
+      const pending = proposal.current;
+      if (!pending || pending.controller !== binding.active || activeBinding.current !== binding) return;
+      proposal.current = null;
+      pending.controller.abort();
+      binding.active = null;
+      setStored(pending.previous);
+    };
+    // A committed duplicate traversal may omit popstate. Sibling pushes keep the read's owned selection.
+    const api = window.navigation;
+    const onEntryChange = (event: NavigationCurrentEntryChangeEvent) => {
+      if (event.navigationType === 'traverse') retire();
+    };
+    const unsubscribe = listenForTraversal(captures, retire);
+    api?.addEventListener('currententrychange', onEntryChange);
+    return () => {
+      unsubscribe();
+      api?.removeEventListener('currententrychange', onEntryChange);
+    };
+  }, [binding, captures, routed]);
   type Baseline = { binding: typeof binding; snapshot: ValidationComparisonSnapshot; history: ValidationHistory; owner: ValidationOwner; page: number;
     receipt: ReceiptTime | undefined };
   const [savedBaseline, setSavedBaseline] = useState<Baseline | null>(null);
@@ -91,9 +103,6 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
       (!requested.invalid || search === nav.search);
   }
   function current(controller: AbortController): boolean {
-    // A duplicate entry can commit before navigatesuccess and without popstate.
-    if (proposal.current?.controller === controller && proposal.current.entryKey !== window.navigation?.currentEntry?.key)
-      retireDepartedProposal();
     const nav = liveNavigation.current;
     const search = nav?.currentSearch();
     return activeBinding.current === binding && binding.active === controller && !controller.signal.aborted &&
@@ -104,7 +113,7 @@ export function RecordedValidationEvidence({ jobId, runId, basePath, navigation,
     const controller = new AbortController(); binding.active = controller;
     binding.requestSearch = liveNavigation.current ? requested.key : null;
     proposal.current = mode === 'propose' && liveNavigation.current
-      ? { controller, entryKey: window.navigation?.currentEntry?.key, previous: view } : null;
+      ? { controller, previous: view } : null;
     if (liveNavigation.current) installed.current = { binding, key: requested.key };
     // An explicit routed read is a proposal until its result fits the current address.
     // A route restore has no matching applied view and starts empty.
