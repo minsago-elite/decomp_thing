@@ -99,8 +99,7 @@ export async function seedHistory(root, { includeAccepted = false } = {}) {
   return { jobId, directory, retained, count: attempts.length, reportPath, exploration, progressPath, progress, acceptedRevision, acceptedSources };
 }
 
-export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready, waitFor, browserOrigin }) {
-  const tab = await makeTarget();
+export async function qualifyHistory({ fixture, tab, makeTarget, cdp, evaluate, ready, waitFor, browserOrigin }) {
   const path = `/nested/jobs/${fixture.jobId}/runs`;
   const { runId, revisionId, sourceSha256 } = fixture.acceptedRevision;
   const evidencePath = `${path}/${runId}/evidence`;

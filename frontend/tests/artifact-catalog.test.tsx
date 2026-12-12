@@ -56,7 +56,8 @@ it('lists artifacts explicitly and distinguishes checked inventories from unvali
   expect(await screen.findByText('Showing 3 artifacts on this page.')).toBeTruthy();
   expect(fetcher.mock.calls[0]![0] as string).toBe(`/api/v1/jobs/${jobId}/artifacts?runId=${runId}&limit=50`);
   expect(screen.getAllByText(/^Digest not validated; source inventory checked:/u)).toHaveLength(1);
-  expect(screen.getAllByText(/^Available file, digest not validated:/u)).toHaveLength(2);
+  expect(screen.getAllByText(/^Available file\. The catalog computed/u)).toHaveLength(2);
+  expect(screen.getByText(/Show source archive status.*currently retained archive.*Match its Archive SHA-256 to the catalog SHA-256.*64 MiB/u)).toBeTruthy();
   expect(screen.queryByText(/^Verified/u)).toBeNull();
   const links = screen.getAllByRole('link', { name: /^Download /u });
   expect(links.map(link => link.getAttribute('download'))).toEqual(['exploration.json', 'source_tree_manifest.json', 'source-tree.zip']);

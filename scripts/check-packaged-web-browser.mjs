@@ -11,6 +11,7 @@ import { seedScale, qualifyScale, dashboardFiltersWithSnapshot, evaluateBudgetGa
 import { seedStructure, qualifyStructure, structureFailureEvidence } from './packaged-browser-structure.mjs';
 import { seedLive, qualifyLive } from './packaged-browser-live.mjs';
 import { qualifyLifecycle } from './packaged-browser-lifecycle.mjs';
+import { qualifyArtifactHistory } from './packaged-browser-artifact-history.mjs';
 import { seedHistory, qualifyHistory } from './packaged-browser-history.mjs';
 import { seedSources, qualifySources } from './packaged-browser-sources.mjs';
 import { seedLogs, qualifyLogs, logsFailureEvidence } from './packaged-browser-logs.mjs';
@@ -1531,7 +1532,10 @@ try {
       report.jobDataCreated = true;
     }
     if (historyFixture) {
-      report.populatedHistory = await qualifyHistory({ fixture: historyFixture, makeTarget, cdp, evaluate, ready, waitFor, browserOrigin });
+      const tab = await makeTarget();
+      const historyContext = { fixture: historyFixture, tab, cdp, evaluate, ready, waitFor, browserOrigin };
+      report.artifactCatalog = await qualifyArtifactHistory(historyContext);
+      report.populatedHistory = await qualifyHistory({ ...historyContext, makeTarget });
       report.jobDataCreated = true;
     }
     if (sourcesFixture) {

@@ -171,7 +171,7 @@ const verdict = (audit, served = responses) => assertAudit(audit, manifest, serv
 test('a clean audit with every packaged asset and the worker has no failures', () => {
   const audit = clean();
   assert.deepEqual(auditFixtures(repo, manifest.buildId).pages.map(page => page.name), auditPageNames);
-  assert.deepEqual([audit.layout.length, audit.contrast.length, audit.focus.length, audit.chart.length], [130, 52, 26, 10]);
+  assert.deepEqual([audit.layout.length, audit.contrast.length, audit.focus.length, audit.chart.length], [140, 56, 28, 10]);
   assert.deepEqual(verdict(audit), []);
 });
 
@@ -1004,6 +1004,23 @@ test('reports API reads the fixture set does not cover', () => {
   assert.match(verdict(audit).join('\n'), /unmapped API reads/);
 });
 
+test('the catalog audit waits for a populated, job-bound artifact page under the installed base path', () => {
+  const fixtures = auditFixtures(repo, manifest.buildId);
+  const page = fixtures.pages.find(page => page.name === 'job artifacts');
+  const api = `/jobs/${fileOpenContract.jobId}/artifacts`;
+  assert.equal(page.path, `/nested${api}`);
+  const { data } = fixtures.respond('GET', api, 'application/json', 'limit=50').document;
+  assert.deepEqual(data.binding, { jobId: fileOpenContract.jobId, runId: null, revisionId: null });
+  assert.equal(data.page.limit, 50);
+  assert.equal(data.items.length, 2);
+  assert.equal(page.rendered, `Showing ${data.items.length} artifacts on this page.`);
+  for (const item of data.items) {
+    assert.equal(item.binding.jobId, data.binding.jobId);
+    assert.equal(item.contentHref, `/nested/api/v1${api}/${item.artifactId}/content`);
+  }
+  assert.equal(fixtures.respond('GET', api, 'application/json', 'limit=50&cursor=stale').status, 404);
+});
+
 test('fixtures bind one job, attempt and revision with long names and a self-consistent source chunk', () => {
   const fixtures = auditFixtures(repo, manifest.buildId);
   assert.equal(new Set(fixtures.pages.map((page) => page.path)).size, fixtures.pages.length);
@@ -1151,7 +1168,7 @@ test('qualifyAudit prepares every fresh layout/contrast/focus navigation before 
       return current.evaluate(tab, expression);
     },
   }), error => error === completed);
-  assert.deepEqual(counts, { layout: 130, contrast: 52, focus: 52, chart: 10, navigations: 91, chartCaptureEvaluations: 4 });
+  assert.deepEqual(counts, { layout: 140, contrast: 56, focus: 56, chart: 10, navigations: 98, chartCaptureEvaluations: 4 });
   assert.deepEqual(calls.filter(([method]) => ['Emulation.setCPUThrottlingRate', 'Network.emulateNetworkConditions'].includes(method)), [
     ['Emulation.setCPUThrottlingRate', { rate: 4 }],
     ['Network.emulateNetworkConditions', { offline: false, latency: 100,
