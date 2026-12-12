@@ -6,6 +6,7 @@ import decompengine.oracle.core.OracleJson
 import decompengine.oracle.gcc.GccKotlinBootClasspathReference
 import decompengine.oracle.machinecalls.MachineCallFileV1
 import decompengine.oracle.machinecalls.MachineCallRuntimeV2
+import decompengine.testing.ChildJvm
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
@@ -359,9 +360,9 @@ class RecoveredExternalNamespaceWorkerV1Test {
         val home = Files.createDirectory(root.resolve("worker-home"))
         val temporary = Files.createDirectory(root.resolve("worker-tmp"))
         val log = Files.createTempDirectory(root.parent, "recovered-worker-evidence-").resolve("worker.log")
-        val process = ProcessBuilder(Path.of(System.getProperty("java.home"), "bin/java").toString(), "-Xmx512m",
-            "-XX:-UsePerfData", "-XX:+DisableAttachMechanism", "-Duser.home=$home", "-Djava.io.tmpdir=$temporary", "-Djna.tmpdir=$temporary",
-            "-cp", classpath, RecoveredExternalNamespaceWorkerV1::class.java.name, request.toString(), digest)
+        val process = ProcessBuilder(ChildJvm.command("-Xmx512m",
+            "-XX:+DisableAttachMechanism", "-Duser.home=$home", "-Djava.io.tmpdir=$temporary", "-Djna.tmpdir=$temporary",
+            "-cp", classpath, RecoveredExternalNamespaceWorkerV1::class.java.name, request.toString(), digest))
             .directory(root.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).apply {
                 environment().clear()
                 environment()["HOME"] = home.toString(); environment()["TMPDIR"] = temporary.toString()
