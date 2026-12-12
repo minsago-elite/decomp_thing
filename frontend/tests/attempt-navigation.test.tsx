@@ -1108,7 +1108,7 @@ it.each([false, true])('binds the first foreground organization Save to its rout
     const label = screen.getByRole<HTMLInputElement>('textbox', { name: jobOrganizationCopy.displayLabel });
     const save = screen.getByRole<HTMLButtonElement>('button', { name: jobOrganizationCopy.save });
     expect(save.disabled).toBe(true);
-    await act(async () => { fireEvent.input(label, { target: { value: 'Submitted label' } }); });
+    await act(() => { fireEvent.input(label, { target: { value: 'Submitted label' } }); });
     expect(transport.get).toHaveBeenCalledOnce();
     expect(transport.put).not.toHaveBeenCalled();
 
@@ -1128,14 +1128,14 @@ it.each([false, true])('binds the first foreground organization Save to its rout
     expect(settings.signal.aborted).toBe(false);
 
     if (interrupted) {
-      await act(async () => { setVisible(false); });
+      await act(() => { setVisible(false); });
       expect(settings.signal.aborted).toBe(true);
     }
     // The controlled transport permits a late successful reply even after abort.
-    await act(async () => { resolvePatch!({ data: patchResult }); });
+    await act(async () => { resolvePatch!({ data: patchResult }); await Promise.resolve(); });
     if (interrupted) {
       expect(transport.get).toHaveBeenCalledOnce();
-      await act(async () => { setVisible(true); });
+      await act(() => { setVisible(true); });
       expect(screen.getByText(jobOrganizationCopy.unconfirmed)).toBeTruthy();
       expect(screen.getByRole('heading', { name: initial.label })).toBeTruthy();
       expect(transport.get).toHaveBeenCalledOnce();
