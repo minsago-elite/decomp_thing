@@ -28,6 +28,15 @@ it retains its lock and descriptors while authenticating an exact caller-supplie
 acquisition artifact, and its snapshot cannot authorize mutation, release, or
 recovery. These boundaries preserve historical evidence and unresolved states.
 
+The supported controlled environment assumes exclusive mount administration
+for the full teardown interval. The cooperative mount lock and release-stage
+checks do not establish safety against a separate privileged actor changing
+mount state concurrently. Accordingly, the teardown evidence below does not
+qualify concurrent privileged peer activity; deployments must keep such peers
+from administering the mount until teardown is complete. This assumption does
+not expand the controller's authority or change its admission, ownership, or
+refusal guarantees.
+
 The source of truth for this slice is
 [`FullTreeDiskScratchAuthority.kt`](../src/main/kotlin/decompengine/oracle/fulltree/FullTreeDiskScratchAuthority.kt),
 with focused behavioral coverage in
