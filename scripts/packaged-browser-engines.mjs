@@ -5,7 +5,7 @@ import { promises as fs, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { assertAudit, auditFixtures, auditProfileEvidence, auditViewports, captureOutputSignatureChart, chartCaptureSets, engineSupplementalInteractionContexts, measureContrast, measureFocus, measureOutputSignatureChart, measurePage } from './packaged-browser-audit.mjs';
+import { assertAudit, auditFixtures, auditProfileEvidence, auditViewports, captureOutputSignatureChart, chartCaptureSets, collectAuditFocusStops, engineSupplementalInteractionContexts, measureContrast, measureOutputSignatureChart, measurePage } from './packaged-browser-audit.mjs';
 import { isPlaywrightScreenshotCspViolation, openEngineAuditPage, serveEngineAuditFixtures } from './packaged-browser-engine-adapter.mjs';
 import { attachExceptionContext, summarizeExceptionContexts } from './packaged-browser-exception-context.mjs';
 
@@ -617,17 +617,8 @@ async function auditWithFixtures(origin, fixtures, fulfilled, unmapped) {
         for (const scheme of ['light', 'dark']) {
           await target.emulateMedia({ colorScheme: scheme, reducedMotion: 'reduce' });
           await open(target, page, `focus ${scheme}`);
-          const stops = [];
-          for (const backward of [false, true]) {
-            await target.evaluate(() => document.querySelector('main h1').focus());
-            const seen = new Set();
-            for (let index = 0; index < 80; index += 1) {
-              await target.keyboard.press(backward ? 'Shift+Tab' : 'Tab');
-              const stop = await target.evaluate(measureFocus);
-              if (stop === null || seen.has(stop.key) || stop.heading) break;
-              seen.add(stop.key); stops.push({ ...stop, direction: backward ? 'backward' : 'forward' });
-            }
-          }
+          const stops = await collectAuditFocusStops({ evaluate: expression => target.evaluate(expression),
+            pressTab: backward => target.keyboard.press(backward ? 'Shift+Tab' : 'Tab') });
           focus.push({ page: page.name, scheme, stops });
         }
       }

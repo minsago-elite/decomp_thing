@@ -35,6 +35,7 @@ export async function openEngineAuditPage(target, { origin, page, fulfilled, con
   await target.waitForFunction(enginePageReady, { rendered: page.rendered }, { timeout: 30000 });
   const interactions = [];
   if (!prepare) return interactions; // Initial-route metadata timing is not explicit-read coverage.
+  if (page.initialContent) await target.waitForFunction(engineContentReady, page.initialContent, { timeout: 30000 });
   for (const [stepIndex, step] of (page.preparation ?? []).entries()) {
     const before = fulfilled.length;
     const started = Date.now();
@@ -66,7 +67,7 @@ export async function serveEngineAuditFixtures(packagedOrigin, fixtures, fulfill
     const pathname = url.pathname;
     if (pathname === '/nested/api/v1' || pathname.startsWith('/nested/api/v1/')) {
       const path = pathname.slice('/nested/api/v1'.length);
-      const response = fixtures.respond(incoming.method, path, incoming.headers.accept ?? '');
+      const response = fixtures.respond(incoming.method, path, incoming.headers.accept ?? '', url.search.slice(1));
       if (response.status === 404) unmapped.push(`${incoming.method} ${path}`);
       fulfilled.push({ method: incoming.method, path, status: response.status,
         ...(incoming.method === 'POST' ? { idempotencyKey: incoming.headers['idempotency-key'] ?? null,

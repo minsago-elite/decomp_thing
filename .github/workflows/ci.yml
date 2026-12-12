@@ -344,7 +344,7 @@ jobs:
             --archive "$WEB_TEST_ARCHIVE" \
             --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
             --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode restart --no-sandbox
-      - name: Audit packaged routes for reflow, contrast, focus, assets under CSP and timing
+      - name: Audit 19 packaged routes including logs, diffs, Structure and Git for accessibility, assets and timing
         run: |
           node scripts/check-packaged-web-browser.mjs \
             --archive "$WEB_TEST_ARCHIVE" \

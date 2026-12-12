@@ -109,7 +109,7 @@ jobs:
           web_distribution=("$GITHUB_WORKSPACE"/build/distributions/*.zip)
           test "${#web_distribution[@]}" -eq 1
           echo "WEB_TEST_ARCHIVE=${web_distribution[0]}" >> "$GITHUB_ENV"
-      - name: Run the packaged smoke and audit in each engine
+      - name: Run the packaged smoke and expanded 19-route accessibility audit in each engine
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/build/pw-browsers
           PLAYWRIGHT_DOWNLOAD_HOST: http://127.0.0.1:9

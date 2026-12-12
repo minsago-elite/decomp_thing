@@ -107,10 +107,39 @@ function Ownership({ entity, basePath, selected, version }: { entity: StructureE
     : <>{copy.ownership[entity.ownership]}</>;
 }
 
+/** Only actual overflow needs its own keyboard stop. Observe the viewport and table
+ * content so resizing, font changes and refreshed records remove or restore that stop. */
+function useOverflowStop<T extends HTMLElement>(content: ComponentChildren) {
+  const ref = useRef<T>(null);
+  const [overflowing, setOverflowing] = useState(false);
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    const update = () => setOverflowing(element.scrollWidth > element.clientWidth || element.scrollHeight > element.clientHeight);
+    update();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(update);
+    observer?.observe(element);
+    for (const child of element.children) observer?.observe(child);
+    window.addEventListener('resize', update);
+    return () => { observer?.disconnect(); window.removeEventListener('resize', update); };
+  }, [content]);
+  return { ref, tabIndex: overflowing ? 0 : -1 };
+}
+
+function StructureTable({ caption, children }: { caption: string; children: ComponentChildren }) {
+  const stop = useOverflowStop<HTMLDivElement>(children);
+  return <div class="structure-table" role="region" aria-label={caption} {...stop}><table>{children}</table></div>;
+}
+
+function StructurePreview({ label, text }: { label: string; text: string }) {
+  const stop = useOverflowStop<HTMLPreElement>(text);
+  return <pre class="structure-preview" role="region" aria-label={label} {...stop}>{text}</pre>;
+}
+
 function EntityTable({ items, basePath, selected, version, caption }: {
   items: (StructureEntity | StructureUnrecordedEntity)[]; basePath: string; selected: SourceSelection; version: string; caption: string;
 }) {
-  return <div class="structure-table"><table>
+  return <StructureTable caption={caption}>
     <caption>{caption}</caption>
     <thead><tr>
       <th scope="col">{copy.columns.address}</th><th scope="col">{copy.columns.name}</th><th scope="col">{copy.columns.identity}</th>
@@ -129,7 +158,7 @@ function EntityTable({ items, basePath, selected, version, caption }: {
     </tr> : <tr key={item.entityId}>
       <td>—</td><td>{copy.unrecordedEntity}</td><td><code>{item.entityId}</code></td><td colSpan={4}>{copy.notRecorded}</td>
     </tr>)}</tbody>
-  </table></div>;
+  </StructureTable>;
 }
 
 function EvidenceMeanings() {
@@ -226,7 +255,7 @@ function Modules({ selected, basePath, search }: { selected: SourceSelection; ba
     if (cursor || version) { moveFocus.current = true; location.route(structureListPath(basePath, selected, 'modules')); } else refresh();
   }} navigation={<p><a href={structureListPath(basePath, selected, 'functions')}>{copy.browseFunctions}</a></p>}>
     {summary && <>
-      <div class="structure-table"><table>
+      <StructureTable caption={copy.summaryTitle}>
         <caption>{copy.summaryTitle}</caption>
         <thead><tr><th scope="col">{copy.summaryColumns.kind}</th><th scope="col">{copy.summaryColumns.total}</th>
           {EVIDENCE_CLASSES.map(value => <th scope="col" key={value}>{copy.evidence[value]}</th>)}
@@ -236,7 +265,7 @@ function Modules({ selected, basePath, search }: { selected: SourceSelection; ba
           {EVIDENCE_CLASSES.map(value => <td key={value}>{summary[kind].evidence[value]}</td>)}
           <td>{summary[kind].ownership.owned}</td><td>{summary[kind].ownership.unowned}</td><td>{summary[kind].ownership.ambiguous}</td>
         </tr>)}</tbody>
-      </table></div>
+      </StructureTable>
       <h2>{copy.diagnostics}</h2>
       <dl class="job-facts">
         <dt>{copy.modulesCount}</dt><dd>{summary.modules}</dd>
@@ -252,7 +281,7 @@ function Modules({ selected, basePath, search }: { selected: SourceSelection; ba
     <h2 ref={results} tabIndex={-1}>{copy.moduleResults}</h2>
     {data?.state === 'available' && (data.totalModules === null ? <p>{copy.noModules}</p> : <>
       <p role="status">{message(copy.moduleRange, { first: data.items.length ? offset + 1 : 0, last: offset + data.items.length, total: data.totalModules })}</p>
-      <div class="structure-table"><table>
+      <StructureTable caption={copy.modulesTitle}>
         <caption>{copy.modulesTitle}</caption>
         <thead><tr>{Object.values(copy.moduleColumns).map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead>
         <tbody>{data.items.map(module => <tr key={module.moduleId}>
@@ -262,7 +291,7 @@ function Modules({ selected, basePath, search }: { selected: SourceSelection; ba
           <td>{copy.declarations[module.implementationDeclaration]}</td>
           <td>{message(copy.progress, module.functionEvidence)}</td>
         </tr>)}</tbody>
-      </table></div>
+      </StructureTable>
     </>)}
     <nav class="job-actions" aria-label={copy.modulePages}>
       <button type="button" disabled={read.state === 'loading' || cursor === undefined} onClick={() => { moveFocus.current = true; location.route(structureListPath(basePath, selected, 'modules')); }}>{copy.first}</button>
@@ -345,7 +374,7 @@ function Preview({ label, value }: { label: string; value: { recorded: boolean; 
   return <section>
     <h3>{label}</h3>
     {value.preview ? <>
-      <pre class="structure-preview">{value.preview.text}</pre>
+      <StructurePreview label={label} text={value.preview.text} />
       <p>{value.preview.truncated ? message(copy.textTruncated, { shown: value.preview.text.length, total: value.preview.characters })
         : message(copy.textComplete, { total: value.preview.characters })}</p>
     </> : <p>{copy.textNotRecorded}</p>}

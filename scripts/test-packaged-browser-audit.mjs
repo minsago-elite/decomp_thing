@@ -4,7 +4,7 @@ import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
-import { assertAudit, connectedSessionText, connectionAxSummary, connectionNoticeFailures, connectionNoticeNames, connectionNoticeShots, measureConnectionState, qualifyConnectionNotice, auditContentReady, auditFixtures, auditPageNames, auditPageReady, auditTokenKinds, auditViewports, compactJobFilterAuditEvidence, compactTimedAuditEvidence, focusTrajectoryFrames, focusTrajectoryMs, fileOpenChunkQuery, fileOpenContract, fileOpenEvidenceContract, fileOpenFailures, fileOpenMetadataPhase, fileOpenPin, fileOpenPreviewPhase, renderedPreviewDigest, sourceResponseIdentity, timedPhaseScript, filterElementVisible, focusFilterSubmitForTiming, jobFilterContract, measureContrast, measureFocus, measurePage, prepareAuditPage, qualifyAudit, applyAuditProfile, auditProfileEvidence, chromiumSupplementalInteractionContexts, engineSupplementalInteractionContexts, preparedFocusInteractionContexts,
+import { assertAudit, connectedSessionText, connectionAxSummary, connectionNoticeFailures, connectionNoticeNames, connectionNoticeShots, measureConnectionState, qualifyConnectionNotice, auditContentReady, auditFixtures, auditPageNames, auditPageReady, auditTokenKinds, auditViewports, compactJobFilterAuditEvidence, compactTimedAuditEvidence, collectAuditFocusStops, focusTrajectoryFrames, focusTrajectoryMs, fileOpenChunkQuery, fileOpenContract, fileOpenEvidenceContract, fileOpenFailures, fileOpenMetadataPhase, fileOpenPin, fileOpenPreviewPhase, renderedPreviewDigest, sourceResponseIdentity, timedPhaseScript, filterElementVisible, focusFilterSubmitForTiming, jobFilterContract, measureContrast, measureFocus, measurePage, prepareAuditPage, qualifyAudit, applyAuditProfile, auditProfileEvidence, chromiumSupplementalInteractionContexts, engineSupplementalInteractionContexts, preparedFocusInteractionContexts,
   captureOutputSignatureChart, chartCaptureFailures, chartCaptureSets, measureChartCaptureTile, measureOutputSignatureChart, pngDimensions, prepareChartCaptureTile } from './packaged-browser-audit.mjs';
 
 // Controls for the packaged audit's own verdict: each injected defect must be reported, so a
@@ -103,6 +103,16 @@ function jobFilterEvidence() {
   }) };
 }
 const fileBinding = () => ({ jobId: fileOpenContract.jobId, runId: fileOpenContract.runId, revisionId: fileOpenContract.revisionId });
+function modeledStructureRegions(page) {
+  const region = (kind, name, y = 0) => ({ kind, name, named: true, fits: true,
+    horizontalOverflow: 0, verticalOverflow: y, horizontalScrollable: false, verticalScrollable: y > 0,
+    focusable: y > 0, actionsChecked: 0, offscreenActions: 0, unreachableActions: [] });
+  if (page === 'structure functions') return [region('table', 'Functions')];
+  if (page === 'structure modules') return [region('table', 'Summary'), region('table', 'Modules')];
+  if (page === 'structure module detail') return [region('table', 'Owned functions')];
+  if (page === 'structure entity detail') return [region('preview', 'Recorded prototype'), region('preview', 'Recorded decompiler output', 300)];
+  return [];
+}
 function clean(captures = cleanCaptures) {
   const fixtures = auditFixtures(repo, manifest.buildId);
   const matrix = fixtures.pages.flatMap(({ name: page }) => auditViewports.flatMap(viewport =>
@@ -135,11 +145,19 @@ function clean(captures = cleanCaptures) {
     profile: auditProfileEvidence('reference'),
     layout: matrix.map(identity => ({ ...identity, pageOverflowPx: 0, overflow: [], overflowCount: 0, clippedActions: [], smallTargets: [],
       headingWithinWidth: true, navigation: { narrow: true, toggleShown: true, linksShown: false }, animations: 0,
-      scrollRegions: [{ fits: true, scrolls: true, focusable: true, named: true }] })),
+      scrollRegions: identity.page === 'attempt logs'
+        ? [{ kind: 'log', horizontalOverflow: 600, fits: true, scrolls: true, focusable: true, named: true }]
+        : [{ fits: true, scrolls: true, focusable: true, named: true }], structureRegions: modeledStructureRegions(identity.page) })),
     contrast: matrix.filter(entry => ['desktop 1440x900', 'reflow 320'].includes(entry.viewport)).map(identity => ({ ...identity,
       measured: 40, minimum: 4.8, failures: [], failureCount: 0, unsupported: [], tokens: Object.fromEntries(auditTokenKinds.map(kind => [kind, 1])) })),
     focus: fixtures.pages.flatMap(({ name: page }) => ['light', 'dark'].map(scheme => ({ page, scheme,
-      stops: [{ ...stop }, { ...stop, key: 2 }, { ...stop, key: 3 }] }))),
+      stops: page === 'structure entity detail'
+        ? ['forward', 'backward'].flatMap(direction => {
+          const ordered = ['a "core"', 'pre "Recorded decompiler output"', 'a "src/modules/core.c"']
+            .map((target, index) => ({ ...stop, key: index + 1, direction, target }));
+          return direction === 'forward' ? ordered : ordered.reverse();
+        })
+        : [{ ...stop }, { ...stop, key: 2 }, { ...stop, key: 3 }] }))),
     interactions,
     unmapped: [],
     fulfilled: [...filterRequests, ...opened.fulfilled],
@@ -171,7 +189,7 @@ const verdict = (audit, served = responses) => assertAudit(audit, manifest, serv
 test('a clean audit with every packaged asset and the worker has no failures', () => {
   const audit = clean();
   assert.deepEqual(auditFixtures(repo, manifest.buildId).pages.map(page => page.name), auditPageNames);
-  assert.deepEqual([audit.layout.length, audit.contrast.length, audit.focus.length, audit.chart.length], [130, 52, 26, 10]);
+  assert.deepEqual([audit.layout.length, audit.contrast.length, audit.focus.length, audit.chart.length], [190, 76, 38, 10]);
   assert.deepEqual(verdict(audit), []);
 });
 
@@ -544,7 +562,7 @@ test('Firefox/WebKit focus contexts derive from every prepared fixture page (#18
   { page: 'source file', context: 'worker/CSP qualification' }];
   const legacyFailures = engineVerdict(hosted, legacy).join('\n');
   assert.match(legacyFailures, /unexpected action \["structure functions",0,"Refresh from the first page","focus light"\]/);
-  assert.match(legacyFailures, /requires 89 finite/);
+  assert.match(legacyFailures, /requires 124 finite/);
 
   // Missing focus record for structure functions fails closed.
   const missing = structuredClone(hosted);
@@ -1043,13 +1061,132 @@ test('fixtures bind one job, attempt and revision with long names and a self-con
   assert.equal(fixtures.respond('GET', events, 'application/json').status, 200);
 });
 
+test('expanded pages expose bound populated fixtures, including a virtualized log and repository panel', () => {
+  const fixtures = auditFixtures(repo, manifest.buildId);
+  const page = name => fixtures.pages.find(candidate => candidate.name === name);
+  const read = path => fixtures.respond('GET', path, 'application/json');
+  for (const [name, kind] of [
+    ['source diff', 'sourceDiff'], ['source file diff', 'sourceFileDiff'],
+    ['structure modules', 'moduleInventory'], ['structure module detail', 'moduleDetail'],
+    ['structure entity detail', 'entityDetail'],
+  ]) {
+    const selected = page(name);
+    const [path] = selected.preparation[0].reads;
+    const response = read(path);
+    assert.equal(response.status, 200);
+    assert.equal(response.document.kind, kind);
+    const [, jobId, runId, revisionId] = path.match(/^\/jobs\/([^/]+)\/runs\/([^/]+)\/revisions\/([^/]+)/);
+    assert.deepEqual(response.document.data.binding, { jobId, runId, revisionId });
+    assert.ok(selected.path.startsWith('/nested' + path));
+  }
+  const [logPath] = page('attempt logs').preparation[0].reads;
+  const log = fixtures.respond('GET', logPath, 'application/json', 'tail=true&limit=200').document.data;
+  const earlier = fixtures.respond('GET', logPath, 'application/json', 'beforeLine=41&limit=500').document.data;
+  const download = read(logPath + '/content');
+  assert.equal(log.runId, fixtures.runId);
+  assert.equal(log.lines.length, 200);
+  assert.equal(earlier.lines.length, 40);
+  assert.equal(log.range.firstLine, '41');
+  assert.ok(log.lines.length > 480 / 20 + 20, 'log must exceed the virtualized viewport');
+  assert.equal(log.lines.at(-1).number, log.totalLines);
+  assert.equal(download.bytes.toString(), [...earlier.lines, ...log.lines].map(line => line.text).join('\n') + '\n');
+  assert.equal(createHash('sha256').update(download.bytes).digest('hex'), log.sourceSha256);
+  const [repoPath, workspacePath] = page('job detail').preparation[0].reads;
+  const listing = read(repoPath).document.data;
+  const workspace = read(workspacePath).document.data;
+  assert.equal(listing.repositories[0].repositoryId, workspace.repositoryId);
+  assert.equal(listing.repositories[0].worktreeId, workspace.worktreeId);
+  assert.equal(read('/bootstrap').document.data.capabilities.find(capability => capability.id === 'git').state, 'supported');
+});
+
+// Model sequential focus without wrapping through browser chrome (as in Firefox). The
+// anchor/focus setup executes the actual driver expressions; only browser input and rendering
+// are modeled, and the resulting measured stops go through the real shared verdict.
+function focusWalkModel({ prototypeFocusable = false, bodyFocusable = true } = {}) {
+  const elements = [];
+  const document = {
+    activeElement: null,
+    body: { append(element) { elements.push(element); } },
+    createElement(tagName) {
+      return {
+        tagName, tabIndex: -1,
+        focus() { document.activeElement = this; },
+        remove() { elements.splice(elements.indexOf(this), 1); },
+      };
+    },
+    getElementById(id) { return elements.find(element => element.id === id); },
+    querySelector(selector) { assert.equal(selector, 'main h1'); return heading; },
+  };
+  const add = (target, tabIndex = 0) => {
+    const node = document.createElement('div');
+    Object.assign(node, { tabIndex, sample: { ...stop, key: elements.length + 1, target } });
+    document.body.append(node);
+    return node;
+  };
+  add('a "Skip to content"');
+  const heading = add('h1 "Structure entity"', -1);
+  add('a "core"');
+  add('pre "Recorded prototype"', prototypeFocusable ? 0 : -1);
+  add('pre "Recorded decompiler output"', bodyFocusable ? 0 : -1);
+  add('a "src/modules/core.c"');
+  const original = [...elements];
+  return {
+    async evaluate(expression) {
+      if (expression === measureFocus) return document.activeElement?.sample ?? null;
+      return runInNewContext(expression, { document });
+    },
+    async pressTab(backward) {
+      const index = elements.indexOf(document.activeElement);
+      assert.ok(index >= 0, 'walk must start on a focused document element');
+      if (backward && !document.activeElement.sample) {
+        assert.equal(elements.at(-1), document.activeElement, 'reverse anchor must follow all page content');
+        assert.equal(document.activeElement.tabIndex, -1, 'anchor is not a real Tab stop');
+      }
+      const candidates = backward ? elements.slice(0, index).reverse() : elements.slice(index + 1);
+      document.activeElement = candidates.find(element => element.tabIndex === 0) ?? document.body;
+    },
+    assertClean() { assert.deepEqual(elements, original, 'temporary reverse anchor must be removed'); },
+  };
+}
+
+test('non-wrapping keyboard focus walk reaches the overflowing preview in both directions and themes', async () => {
+  const page = 'structure entity detail';
+  for (const scheme of ['light', 'dark']) {
+    for (const options of [{}, { prototypeFocusable: true }, { bodyFocusable: false }]) {
+      const model = focusWalkModel(options);
+      const stops = await collectAuditFocusStops(model);
+      model.assertClean();
+      const audit = clean();
+      audit.focus.find(record => record.page === page && record.scheme === scheme).stops = stops;
+      const failures = verdict(audit);
+      if (options.prototypeFocusable) {
+        for (const direction of ['forward', 'backward'])
+          assert.ok(failures.some(failure => failure.includes(`(${scheme}): expected 0 ${direction} Tab stops for pre "Recorded prototype"`)));
+      } else if (options.bodyFocusable === false) {
+        for (const direction of ['forward', 'backward'])
+          assert.ok(failures.some(failure => failure.includes(`(${scheme}): expected 1 ${direction} Tab stops for pre "Recorded decompiler output"`)));
+      } else {
+        assert.deepEqual(failures, []);
+        assert.deepEqual(stops.filter(entry => entry.direction === 'forward').map(entry => entry.target),
+          ['a "core"', 'pre "Recorded decompiler output"', 'a "src/modules/core.c"']);
+        assert.deepEqual(stops.filter(entry => entry.direction === 'backward').map(entry => entry.target),
+          ['a "src/modules/core.c"', 'pre "Recorded decompiler output"', 'a "core"', 'a "Skip to content"']);
+      }
+    }
+  }
+});
+
 // Dependency-free DOM models test the actual measurement/predicate strings. These controls
 // are not browser rendering evidence; the packaged CI run supplies that qualification.
 function contentModel(page, { omitRead = null, omitContent = null, onRead = () => {} } = {}) {
-  const nodes = new Map();
+  const nodes = new Map((page.initialContent ?? []).map(check => [check.selector,
+    { textContent: check.text, getClientRects: () => [{}] }]));
   const fulfilled = []; const actions = [];
+  let anchor;
   const document = {
-    body: { innerText: page.rendered },
+    body: { innerText: page.rendered, append(element) { anchor = element; } },
+    createElement() { return { focus() { document.activeElement = this; }, remove() { anchor = undefined; } }; },
+    getElementById(id) { return anchor?.id === id ? anchor : null; },
     querySelector: selector => selector === 'main h1' ? { focus() {} } : null,
     querySelectorAll(selector) {
       if (selector === 'main button') return (page.preparation ?? []).map(step => ({
@@ -1081,7 +1218,7 @@ test('shells are not populated activity, chart/table, validation receipt or high
     await prepareAuditPage({ tab: null, page, ...model });
     assert.equal(await model.evaluate(null, auditPageReady(page, true)), true);
     assert.deepEqual(model.actions, page.preparation.map(step => step.action));
-    for (const selector of [...model.nodes.keys()]) {
+    for (const selector of new Set(page.preparation.flatMap(step => step.content.map(check => check.selector)))) {
       const element = model.nodes.get(selector);
       model.nodes.delete(selector);
       assert.equal(await model.evaluate(null, auditPageReady(page, true)), false, `missing ${selector}`);
@@ -1121,7 +1258,7 @@ test('qualifyAudit prepares every fresh layout/contrast/focus navigation before 
         assert.ok(page, params.url);
         counts.navigations++;
         current = contentModel(page, { onRead(path) {
-          onRequest({ requestId: 'modeled', request: { url: `${origin}/nested/api/v1${path}`,
+          onRequest({ requestId: 'modeled', request: { url: `${origin}/nested/api/v1${path}${path.endsWith('/logs/build') ? '?beforeLine=41&limit=500' : ''}`,
             method: 'GET', headers: { Accept: 'application/json' } } });
         } });
       }
@@ -1151,7 +1288,7 @@ test('qualifyAudit prepares every fresh layout/contrast/focus navigation before 
       return current.evaluate(tab, expression);
     },
   }), error => error === completed);
-  assert.deepEqual(counts, { layout: 130, contrast: 52, focus: 52, chart: 10, navigations: 91, chartCaptureEvaluations: 4 });
+  assert.deepEqual(counts, { layout: 190, contrast: 76, focus: 76, chart: 10, navigations: 133, chartCaptureEvaluations: 4 });
   assert.deepEqual(calls.filter(([method]) => ['Emulation.setCPUThrottlingRate', 'Network.emulateNetworkConditions'].includes(method)), [
     ['Emulation.setCPUThrottlingRate', { rate: 4 }],
     ['Network.emulateNetworkConditions', { offline: false, latency: 100,
@@ -1281,6 +1418,142 @@ test('measurement and verdict reject bounded non-exempt scrolling and clipping w
   assert.equal(measured.overflowCount, 0);
   const audit = clean(); Object.assign(audit.layout[0], measured);
   assert.deepEqual(verdict(audit), []);
+});
+
+// A clipped action is outside its own table viewport even though the page itself fits.
+// Model actual scrollLeft movement separately from the CSS overflow declaration.
+function structureTableGeometry({ overflowX = 'auto', moves = true, log = false } = {}) {
+  const selector = log ? '.log-viewport' : '.structure-table, .structure-preview';
+  const rect = (left, right) => ({ left, right, width: right - left, height: 32 });
+  const node = (tag, text) => ({ tagName: tag.toUpperCase(), id: '', classList: [], textContent: text,
+    tabIndex: 0, clientWidth: 300, scrollWidth: 300, clientHeight: 32, scrollHeight: 32, clientLeft: 0,
+    closest: () => null, matches: () => false, checkVisibility: () => true,
+    getBoundingClientRect: () => rect(0, 300), getAttribute: () => 'Functions' });
+  const table = node('div', 'Functions');
+  table.scrollWidth = 900; table.classList = [log ? 'log-viewport' : 'structure-table'];
+  let scroll = 0;
+  Object.defineProperty(table, 'scrollLeft', { get: () => scroll,
+    set: value => { if (moves) scroll = Math.min(600, Math.max(0, value)); } });
+  table.matches = query => query === '.structure-table';
+  table.closest = query => query === selector ? table : null;
+  const link = node(log ? 'span' : 'a', log ? 'long log row' : 'far function'); link.clientWidth = 50; link.scrollWidth = 50;
+  link.getBoundingClientRect = () => rect(500 - scroll, 550 - scroll);
+  link.closest = table.closest;
+  const heading = node('h1', 'Structure'); const toggle = node('button', 'Navigation');
+  const document = {
+    scrollingElement: { clientWidth: 320, scrollWidth: 320 },
+    body: { querySelectorAll: () => [table, link, heading] },
+    querySelectorAll(query) {
+      if (query === selector) return [table];
+      if (query.startsWith('button, a[href]')) return log ? [] : [link];
+      return [];
+    },
+    querySelector(query) {
+      return query === 'main h1' ? heading : query === '.navigation-toggle' ? toggle : null;
+    },
+    getAnimations: () => [],
+  };
+  const result = runInNewContext(measurePage, { document, innerWidth: 320, innerHeight: 640, devicePixelRatio: 1,
+    matchMedia: () => ({ matches: true }),
+    getComputedStyle: () => ({ visibility: 'visible', display: 'block', overflowX, overflowY: 'auto' }),
+  });
+  assert.equal(scroll, 0, 'measurement must restore the original scroll offset');
+  return result;
+}
+
+test('Structure table exemption requires real horizontal scrolling and reachable actions; clipped link fails the verdict', () => {
+  const apply = measured => {
+    const audit = clean();
+    Object.assign(audit.layout.find(record => record.page === 'structure functions' && record.viewport === 'reflow 320'), measured);
+    return verdict(audit);
+  };
+  const positive = structureTableGeometry();
+  assert.equal(positive.overflowCount, 0);
+  assert.equal(positive.clippedActions.length, 0);
+  assert.equal(positive.structureRegions[0].horizontalScrollable, true);
+  assert.equal(positive.structureRegions[0].offscreenActions, 1);
+  assert.deepEqual(apply(positive), []);
+  for (const options of [{ overflowX: 'hidden' }, { overflowX: 'clip' }, { moves: false }]) {
+    const negative = structureTableGeometry(options);
+    assert.equal(negative.pageOverflowPx, 0);
+    assert.equal(negative.structureRegions[0].horizontalScrollable, false);
+    assert.equal(negative.clippedActions.length, 1);
+    assert.match(negative.clippedActions[0], /far function/);
+    const rejected = apply(negative).join('\n');
+    assert.match(rejected, /non-exempt horizontal overflow/);
+    assert.match(rejected, /actions outside the viewport:.*far function/);
+    assert.match(rejected, /Structure scroll region/);
+  }
+});
+
+test('log reflow exemption requires real horizontal scroll movement and rejects clipped logs', () => {
+  const apply = measured => {
+    const audit = clean();
+    Object.assign(audit.layout.find(record => record.page === 'attempt logs' && record.viewport === 'reflow 320'), measured);
+    return verdict(audit);
+  };
+  const positive = structureTableGeometry({ log: true });
+  assert.equal(positive.pageOverflowPx, 0);
+  assert.equal(positive.overflowCount, 0);
+  assert.equal(positive.scrollRegions[0].horizontalOverflow, 600);
+  assert.equal(positive.scrollRegions[0].scrolls, true);
+  assert.deepEqual(apply(positive), []);
+  for (const options of [{ overflowX: 'clip', moves: false }, { overflowX: 'hidden' }, { moves: false }]) {
+    const negative = structureTableGeometry({ log: true, ...options });
+    assert.equal(negative.pageOverflowPx, 0);
+    assert.equal(negative.scrollRegions[0].horizontalOverflow, 600);
+    assert.equal(negative.scrollRegions[0].scrolls, false);
+    assert.ok(negative.overflowCount > 0);
+    assert.match(apply(negative).join('\n'), /non-exempt horizontal overflow/);
+    assert.match(apply(negative).join('\n'), /scroll region .*"kind":"log"/);
+  }
+  assert.match(apply({ ...positive, scrollRegions: [] }).join('\n'), /missing or unexpected log scroll-region evidence/);
+});
+
+test('Structure evidence rejects extra fitting stops, missing overflowing stops and missing regions', () => {
+  const page = 'structure entity detail';
+  const modify = mutator => {
+    const audit = clean();
+    mutator(audit.layout.find(record => record.page === page), audit.focus.find(record => record.page === page));
+    return verdict(audit).join('\n');
+  };
+  assert.match(modify(layout => { layout.structureRegions[0].focusable = true; }), /Structure scroll region/);
+  assert.match(modify(layout => { layout.structureRegions[1].focusable = false; }), /Structure scroll region/);
+  assert.match(modify(layout => { layout.structureRegions = []; }), /missing or unexpected Structure scroll-region evidence/);
+  assert.match(modify((_layout, focus) => { focus.stops.push({ ...stop, direction: 'forward', target: 'pre "Recorded prototype"' }); }),
+    /expected 0 forward Tab stops for pre "Recorded prototype"/);
+  assert.match(modify((_layout, focus) => { focus.stops = focus.stops.filter(entry => entry.direction !== 'backward'); }),
+    /expected 1 backward Tab stops for pre "Recorded decompiler output"/);
+});
+
+test('Structure preview order rejects swapped stops with identical directional counts in both themes', () => {
+  const page = 'structure entity detail';
+  const preview = 'pre "Recorded decompiler output"';
+  for (const scheme of ['light', 'dark']) {
+    for (const direction of ['forward', 'backward']) {
+      for (const neighbor of ['a "core"', 'a "src/modules/core.c"']) {
+        const audit = clean();
+        const { stops } = audit.focus.find(record => record.page === page && record.scheme === scheme);
+        const left = stops.findIndex(entry => entry.direction === direction && entry.target === preview);
+        const right = stops.findIndex(entry => entry.direction === direction && entry.target === neighbor);
+        assert.ok(left >= 0 && right >= 0);
+        [stops[left], stops[right]] = [stops[right], stops[left]];
+        const failures = verdict(audit);
+        assert.equal(failures.length, 1, JSON.stringify(failures));
+        assert.ok(failures[0].includes(`${page} (${scheme}): expected ${direction} Tab order`), failures[0]);
+      }
+    }
+  }
+});
+
+test('Git refresh cannot substitute for binary metadata readiness on job detail', async () => {
+  const page = interactionPages.find(candidate => candidate.name === 'job detail');
+  assert.equal(page.rendered, 'Binary metadata');
+  const model = contentModel(page);
+  await prepareAuditPage({ tab: null, page, ...model });
+  assert.equal(await model.evaluate(null, auditPageReady(page, true)), true);
+  model.document.body.innerText = 'Repository state was read from the server.';
+  assert.equal(await model.evaluate(null, auditPageReady(page, true)), false);
 });
 
 test('clipped native file-picker internals do not masquerade as page overflow or hide an off-screen control', () => {

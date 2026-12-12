@@ -10,7 +10,8 @@ import { join } from 'node:path';
 // response is a schema fixture the SPA validates exactly as it would a server response.
 
 export const auditPageNames = ['workspace', 'upload', 'runtime', 'job detail', 'attempt history',
-  'attempt overview', 'attempt activity', 'attempt evidence', 'source directory', 'source search form', 'source search results', 'source file', 'structure functions'];
+  'attempt overview', 'attempt activity', 'attempt evidence', 'source directory', 'source search form', 'source search results', 'source file', 'structure functions',
+  'attempt logs', 'source diff', 'source file diff', 'structure modules', 'structure module detail', 'structure entity detail'];
 export const auditTokenKinds = ['plain', 'keyword', 'string', 'comment', 'number'];
 export const focusInteractionContexts = Object.freeze(['focus light', 'focus dark']);
 export const supplementalInteractionContextNames = Object.freeze([...focusInteractionContexts,
@@ -362,6 +363,39 @@ export function auditFixtures(repo, buildId) {
   const sourceSearch = bound('source-search-complete', selected);
   // The lazily loaded Structure route reads the recorded function inventory for this revision.
   const functions = bound('function-inventory', selected);
+  const modules = bound('module-inventory', selected);
+  const moduleDetail = bound('module-detail', selected);
+  const entityDetail = bound('entity-detail-function', selected);
+  // Keep the bounded preview length but force vertical overflow even at the desktop viewport.
+  // The prototype remains a fitting one-line control in the same populated entity.
+  const bodyPreview = entityDetail.data.entity.texts.find(text => text.field === 'decompiledC').preview;
+  bodyPreview.text = bodyPreview.text.replace(/.{32}/g, group => group.slice(0, -1) + '\n');
+  const diff = bound('source-diff-page', selected);
+  const fileDiff = bound('source-file-diff-text', selected);
+  const diffBase = { runId: 'run_audit_base', revisionId: 'revision_audit_base' };
+  for (const document of [diff, fileDiff]) document.data.base = diffBase;
+  Object.assign(diff.data, { items: [{ status: 'modified', baseFile: fileDiff.data.baseFile, headFile: fileDiff.data.headFile }, ...diff.data.items.slice(1)],
+    counts: { ...diff.data.counts, renamed: 0 }, totalChanged: 3 });
+  Object.assign(diff.data.page, { limit: 50, nextCursor: null });
+  const diffQuery = `baseRunId=${diffBase.runId}&baseRevisionId=${diffBase.revisionId}`;
+  const fileDiffQuery = `${diffQuery}&baseFileId=${fileDiff.data.baseFile.fileId}&headFileId=${fileDiff.data.headFile.fileId}`;
+  // A genuinely virtualized log: more rows than the viewport can mount, with a stable tail marker.
+  const log = load('log-range-available');
+  const logLines = Array.from({ length: 240 }, (_, index) => ({
+    number: String(index + 1), text: `Audit build output line ${index + 1}${index === 189 ? ' — ' + 'long-output-'.repeat(24) : ''}`,
+    truncated: false, replacedInvalidText: false, redacted: false }));
+  const logBytes = Buffer.from(logLines.map(line => line.text).join('\n') + '\n');
+  Object.assign(log.data, { jobId, runId, attempt: { state: run.data.state, startedAt: run.data.startedAt, endedAt: run.data.endedAt },
+    totalLines: String(logLines.length), redactedLines: '0', search: null,
+    totalBytes: String(logBytes.length), sourceSha256: createHash('sha256').update(logBytes).digest('hex'),
+  });
+  const logRange = (first, end) => ({ ...log, data: { ...log.data, lines: logLines.slice(first - 1, end),
+    range: { firstLine: String(first), lineCount: String(end - first + 1), truncatedBefore: first > 1,
+      truncatedAfter: end < logLines.length, byteLimited: false } } });
+  const repositories = load('git-repositories');
+  const workspace = load('git-workspace-unborn-dirty');
+  Object.assign(bootstrap.data.capabilities.find(capability => capability.id === 'git'),
+    { state: 'supported', reasonCode: null, message: null });
   const owner = history.data.items[0];
   const validation = bound('report-normal-cases', { jobId, runId, revisionId: owner.candidateId });
   const routes = [
@@ -376,6 +410,16 @@ export function auditFixtures(repo, buildId) {
     [/^\/jobs$/, (accept, query) => query === jobFilter.filteredQuery ? ok(filteredJobs)
       : query === null || query === jobFilter.unfilteredQuery ? ok(jobs) : error(404, 'NOT_FOUND')],
     [new RegExp(`^/jobs/${jobId}$`), () => ok(job)],
+    [new RegExp(`^/jobs/${jobId}/repositories$`), () => ok(repositories)],
+    [new RegExp(`^/jobs/${jobId}/repositories/${workspace.data.repositoryId}$`), () => ok(workspace)],
+    [new RegExp(`^/jobs/${jobId}/runs/${runId}/logs/build$`), (accept, query) => query === 'tail=true&limit=200' ? ok(logRange(41, 240))
+      : query === 'beforeLine=41&limit=500' ? ok(logRange(1, 40)) : error(404, 'NOT_FOUND')],
+    [new RegExp(`^/jobs/${jobId}/runs/${runId}/logs/build/content$`), () => ({ status: 200, bytes: logBytes, contentType: 'text/plain; charset=utf-8' })],
+    [new RegExp(`^/jobs/${jobId}/runs/${runId}/revisions/${revisionId}/source-diff$`), () => ok(diff)],
+    [new RegExp(`^/jobs/${jobId}/runs/${runId}/revisions/${revisionId}/source-diff/file$`), () => ok(fileDiff)],
+    [new RegExp(`^/jobs/${jobId}/runs/${runId}/revisions/${revisionId}/modules$`), () => ok(modules)],
+    [new RegExp(`^/jobs/${jobId}/runs/${runId}/revisions/${revisionId}/modules/${moduleDetail.data.module.selector}$`), () => ok(moduleDetail)],
+    [new RegExp(`^/jobs/${jobId}/runs/${runId}/revisions/${revisionId}/functions/${entityDetail.data.entity.selector}$`), () => ok(entityDetail)],
     [new RegExp(`^/jobs/${jobId}/runs$`), () => ok(load('runs-page'))],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}$`), () => ok(run)],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}/snapshot$`), () => ok(load('snapshot'))],
@@ -416,11 +460,24 @@ export function auditFixtures(repo, buildId) {
   const inventoryRange = `Showing 1–${functions.data.items.length} of ${functions.data.matchedFunctions} matching functions (${functions.data.totalFunctions} recorded).`;
   // Unknown paths are a server 404 document, not an SPA view, so the router's not-found view
   // stays covered by the component accessibility gate.
+  const revisionApi = `${api}/revisions/${revisionId}`;
+  const populatedRead = (name, readPath, rendered, content, action, query = '') => ({
+    name, path: `/nested${readPath}${query}`, rendered,
+    preparation: [{ action, reads: [readPath], content }],
+  });
+  const structureRead = (name, suffix, rendered, content) =>
+    populatedRead(name, revisionApi + suffix, rendered, content, 'Refresh from the first page');
   const pages = [
     { name: 'workspace', path: '/nested/', rendered: longFilename },
     { name: 'upload', path: '/nested/upload', rendered: 'Binary file' },
     { name: 'runtime', path: '/nested/runtime', rendered: 'Page build identity' },
-    { name: 'job detail', path: `/nested/jobs/${jobId}`, rendered: 'Binary metadata' },
+    { name: 'job detail', path: `/nested/jobs/${jobId}`, rendered: 'Binary metadata',
+      initialContent: [{ selector: '.git-repository > button:not(:disabled)', text: 'Refresh repository' },
+        { selector: '.git-repository [role="status"]', text: 'Repository state was read from the server.' }],
+      preparation: [{ action: 'Refresh repository', reads: [`/jobs/${jobId}/repositories`, `/jobs/${jobId}/repositories/${workspace.data.repositoryId}`],
+        content: [{ selector: '.git-repository dd:nth-of-type(1)', text: 'Branch trunk (no commits yet)' },
+          { selector: '.git-repository dd:nth-of-type(2)', text: 'Has uncommitted or untracked files' },
+          { selector: '.git-repository button:not(:disabled)', text: 'Refresh repository' }] }] },
     { name: 'attempt history', path: `/nested/jobs/${jobId}/runs`, rendered: runId },
     { name: 'attempt overview', path: base, rendered: 'Attempt identity', preparation: [...activity, ...evidence] },
     { name: 'attempt activity', path: `${base}/activity`, rendered: 'Attempt identity', preparation: activity },
@@ -442,6 +499,31 @@ export function auditFixtures(repo, buildId) {
         { selector: '.structure-view [role="status"]', text: inventoryRange },
         { selector: '.structure-view tbody', text: functions.data.items.at(-1).address },
       ] }] },
+    { ...populatedRead('attempt logs', `${api}/logs/build`, 'Download the redacted log',
+      [{ selector: '#log-title ~ p', text: 'Showing lines 1–240 of 240.' },
+        { selector: '.log-viewport .log-row', text: 'Audit build output line 190' },
+        { selector: 'a[download]', text: 'Download the redacted log' }], 'Load earlier lines'), path: `${base}/logs` },
+    populatedRead('source diff', `${revisionApi}/source-diff`, fileDiff.data.headFile.displayName,
+      [{ selector: '.source-diff-entries > li[data-diff-status="modified"]', text: fileDiff.data.headFile.displayName },
+        { selector: '.source-diff-entries > li[data-diff-status="added"]', text: 'UNRESOLVED.md' },
+        { selector: '.source-diff-entries > li[data-diff-status="removed"]', text: 'src/modules/old.c' }],
+      'Refresh comparison', '?' + diffQuery),
+    populatedRead('source file diff', `${revisionApi}/source-diff/file`, fileDiff.data.headFile.displayName,
+      [{ selector: '.source-diff-row.source-diff-added', text: fileDiff.data.hunks[0].lines.find(line => line.kind === 'added').text },
+        { selector: '.source-diff-row.source-diff-removed', text: fileDiff.data.hunks[0].lines.find(line => line.kind === 'removed').text }],
+      'Refresh comparison', '?' + fileDiffQuery),
+    structureRead('structure modules', '/modules', modules.data.items[0].moduleId, [
+      { selector: '.structure-table tbody tr:nth-child(2)', text: modules.data.items[1].moduleId },
+      { selector: '.structure-table tbody tr:nth-child(1)', text: modules.data.items[0].moduleId },
+    ]),
+    structureRead('structure module detail', `/modules/${moduleDetail.data.module.selector}`, moduleDetail.data.module.implementationPath, [
+      { selector: '.structure-table tbody', text: moduleDetail.data.owned.items[0].entityId },
+      { selector: '.job-facts', text: moduleDetail.data.module.interfacePath },
+    ]),
+    structureRead('structure entity detail', `/functions/${entityDetail.data.entity.selector}`, entityDetail.data.entity.entityId, [
+      { selector: '.structure-preview', text: entityDetail.data.entity.texts[0].preview.text },
+      { selector: '.structure-view li', text: entityDetail.data.entity.calledBy.items[0].entityId },
+    ]),
   ];
   return {
     pages, controls, csrfToken: bootstrap.data.csrfToken, sourceBytes: bytes, sourceName: file.data.item.displayName, runId, runVersion: run.data.version, retriedRunId: retried.data.runId, chartExpected,
@@ -663,6 +745,8 @@ export function chartCaptureFailures(capture, set) {
 // push the page wider than its viewport or hide an action off-screen.
 export const measurePage = `(() => {
   const scrollRegions = '.source-rows, .retained-case-table';
+  const logSelector = '.log-viewport';
+  const structureSelector = '.structure-table, .structure-preview';
   const root = document.scrollingElement;
   const width = root.clientWidth;
   const describe = element => [element.tagName.toLowerCase(), element.id ? '#' + element.id : '',
@@ -674,9 +758,53 @@ export const measurePage = `(() => {
     const style = getComputedStyle(element);
     return style.visibility === 'visible' && style.display !== 'none';
   };
+  const structureRegions = [...document.querySelectorAll(structureSelector)].filter(shown);
+  // Only a genuine user-scrollable region may exempt descendants from root reflow.
+  // Programmatic scrollLeft alone is insufficient: overflow:hidden is not keyboard-scrollable.
+  const canScroll = (region, axis, excess) => {
+    if (excess <= 0) return false;
+    const horizontal = axis === 'X';
+    if (!['auto', 'scroll'].includes(getComputedStyle(region)['overflow' + axis])) return false;
+    const position = horizontal ? 'scrollLeft' : 'scrollTop';
+    const original = region[position];
+    try {
+      region[position] = excess;
+      if (region[position] !== original) return true;
+      region[position] = -excess;
+      return region[position] !== original;
+    } finally { region[position] = original; }
+  };
+  // Log rows may extend beyond the viewport only when the named log actually scrolls.
+  const logMeasurements = new Map([...document.querySelectorAll(logSelector)].filter(shown).map(region => {
+    const horizontalOverflow = Math.max(0, region.scrollWidth - region.clientWidth);
+    return [region, { kind: 'log', horizontalOverflow,
+      fits: region.getBoundingClientRect().left >= -1 && region.getBoundingClientRect().right <= width + 1,
+      scrolls: canScroll(region, 'X', horizontalOverflow),
+      focusable: region.tabIndex === 0, named: !!region.getAttribute('aria-label') }];
+  }));
+  const structureMeasurements = new Map(structureRegions.map(region => {
+    const x = Math.max(0, region.scrollWidth - region.clientWidth);
+    const y = Math.max(0, region.scrollHeight - region.clientHeight);
+    const box = region.getBoundingClientRect();
+    return [region, { kind: region.matches('.structure-table') ? 'table' : 'preview',
+      fits: box.left >= -1 && box.right <= width + 1,
+      horizontalOverflow: x, verticalOverflow: y,
+      horizontalScrollable: canScroll(region, 'X', x), verticalScrollable: canScroll(region, 'Y', y),
+      focusable: region.tabIndex === 0, named: !!region.getAttribute('aria-label'), name: region.getAttribute('aria-label'),
+      actionsChecked: 0, offscreenActions: 0, unreachableActions: [] }];
+  }));
+  const structureRegionFor = element => {
+    const region = element.closest(structureSelector);
+    return structureMeasurements.get(region)?.horizontalScrollable ? region : null;
+  };
+  const logRegionFor = element => {
+    const region = element.closest(logSelector);
+    return logMeasurements.get(region)?.scrolls ? region : null;
+  };
+  const regionFor = element => element.closest(scrollRegions) ?? logRegionFor(element) ?? structureRegionFor(element);
   const overflow = [];
   for (const element of document.body.querySelectorAll('*')) {
-    const region = element.closest(scrollRegions);
+    const region = regionFor(element);
     if ((region && region !== element) || !shown(element)) continue;
     const box = element.getBoundingClientRect();
     const outside = box.width > 0 && (box.right > width + 1 || box.left < -1);
@@ -690,7 +818,34 @@ export const measurePage = `(() => {
   }
   const actions = [...document.querySelectorAll('button, a[href], input, select, textarea, summary')].filter(shown);
   const clipped = actions.filter(element => {
-    if (element.closest(scrollRegions)) return false;
+    if (element.closest(scrollRegions) || logRegionFor(element)) return false;
+    const region = element.closest(structureSelector);
+    const measured = structureMeasurements.get(region);
+    if (measured && region !== element) {
+      measured.actionsChecked++;
+      const limits = () => {
+        const box = region.getBoundingClientRect();
+        const left = box.left + region.clientLeft;
+        return { left, right: left + region.clientWidth };
+      };
+      const inside = () => {
+        const box = element.getBoundingClientRect(), bounds = limits();
+        return box.left >= bounds.left - 1 && box.right <= bounds.right + 1;
+      };
+      if (inside()) return false;
+      measured.offscreenActions++;
+      const original = region.scrollLeft;
+      let reachable = false;
+      try {
+        if (measured.horizontalScrollable) {
+          const box = element.getBoundingClientRect(), bounds = limits();
+          region.scrollLeft += box.left < bounds.left ? box.left - bounds.left : box.right - bounds.right;
+          reachable = inside();
+        }
+      } finally { region.scrollLeft = original; }
+      if (!reachable) measured.unreachableActions.push(describe(element));
+      return !reachable;
+    }
     const box = element.getBoundingClientRect();
     return box.right > width + 1 || box.left < -1;
   }).map(describe);
@@ -713,9 +868,10 @@ export const measurePage = `(() => {
     navigation: { narrow, toggleShown: !!toggle && shown(toggle), linksShown: !!links && shown(links) },
     headingWithinWidth: !!headingBox && headingBox.left >= -1 && headingBox.right <= width + 1,
     animations: document.getAnimations().length,
-    scrollRegions: [...document.querySelectorAll(scrollRegions)].filter(shown).map(region => ({
+    structureRegions: [...structureMeasurements.values()],
+    scrollRegions: [...[...document.querySelectorAll(scrollRegions)].filter(shown).map(region => ({
       fits: region.getBoundingClientRect().right <= width + 1, scrolls: region.scrollWidth > region.clientWidth,
-      focusable: region.tabIndex === 0, named: !!region.getAttribute('aria-label') })),
+      focusable: region.tabIndex === 0, named: !!region.getAttribute('aria-label') })), ...logMeasurements.values()],
   };
 })()`;
 
@@ -847,6 +1003,42 @@ export const measureFocus = `(async () => {
   return result;
 })()`;
 
+// Reverse navigation cannot depend on wrapping through browser chrome: Firefox may leave the
+// document at its first Tab stop. Start after all application content with a temporary, empty
+// programmatic-only focus anchor (not a sequential Tab stop). Keep it in place for the walk.
+const backwardFocusAnchorId = '__decompAuditBackwardFocusAnchor';
+const startBackwardFocus = `(() => {
+  const anchor = document.createElement('div');
+  anchor.id = '${backwardFocusAnchorId}';
+  anchor.tabIndex = -1;
+  document.body.append(anchor);
+  anchor.focus({ preventScroll: true });
+  return document.activeElement === anchor;
+})()`;
+const endBackwardFocus = `document.getElementById('${backwardFocusAnchorId}')?.remove()`;
+
+/** Both drivers record actual keyboard stops, with identical directional coverage. */
+export async function collectAuditFocusStops({ evaluate, pressTab }) {
+  const stops = [];
+  for (const backward of [false, true]) {
+    try {
+      if (backward) assert.equal(await evaluate(startBackwardFocus), true, 'Could not focus the end-of-document audit anchor');
+      else await evaluate(`document.querySelector('main h1').focus()`);
+      const seen = new Set();
+      for (let index = 0; index < 80; index += 1) {
+        await pressTab(backward);
+        const stop = await evaluate(measureFocus);
+        if (stop === null || seen.has(stop.key) || stop.heading) break;
+        seen.add(stop.key);
+        stops.push({ ...stop, direction: backward ? 'backward' : 'forward' });
+      }
+    } finally {
+      if (backward) await evaluate(endBackwardFocus);
+    }
+  }
+  return stops;
+}
+
 function percentile(values, fraction) {
   const sorted = [...values].sort((a, b) => a - b);
   return sorted[Math.min(sorted.length - 1, Math.ceil(fraction * sorted.length) - 1)];
@@ -866,6 +1058,7 @@ export const auditContentReady = (checks) => `(${JSON.stringify(checks)}).every(
 /** Runs after every fresh navigation, before any layout/contrast/focus measurement. */
 export async function prepareAuditPage({ tab, page, evaluate, ready, fulfilled }) {
   const interactions = [];
+  if (page.initialContent) await ready(tab, auditContentReady(page.initialContent), `${page.name}: initial content`);
   for (const [stepIndex, step] of (page.preparation ?? []).entries()) {
     const before = fulfilled.length;
     const started = Date.now();
@@ -1052,7 +1245,7 @@ export async function qualifyAudit({ origin, repo, manifest, evidenceDirectory, 
       const pathname = url.pathname.slice('/nested/api/v1'.length);
       const headers = Object.fromEntries(Object.entries(event.request.headers).map(([name, value]) => [name.toLowerCase(), value]));
       const query = url.search.slice(1);
-      const response = fixtures.respond(event.request.method, pathname, headers.accept ?? '', pathname === '/jobs' ? query : null);
+      const response = fixtures.respond(event.request.method, pathname, headers.accept ?? '', query);
       if (response.status === 404) unmapped.push(`${event.request.method} ${pathname}`);
       const evidence = { method: event.request.method, path: pathname, status: response.status };
       if (pathname === '/jobs') Object.assign(evidence, { query,
@@ -1134,22 +1327,12 @@ export async function qualifyAudit({ origin, repo, manifest, evidenceDirectory, 
       await cdp.call('Page.navigate', { url: origin + page.path }, tab.sessionId);
       await ready(tab, populated(page), `${page.name} for focus`);
       await prepare(tab, page, `focus ${scheme}`);
-      // Route focus lands on the page heading. Walk forward to the end of the page, then back from
-      // the heading to the skip link, so every stop is reached by real keyboard input.
-      const stops = [];
-      for (const shift of [false, true]) {
-        await evaluate(tab, `document.querySelector('main h1').focus()`);
-        const seen = new Set();
-        for (let index = 0; index < 80; index += 1) {
-          const key = { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, modifiers: shift ? 8 : 0 };
+      const stops = await collectAuditFocusStops({ evaluate: expression => evaluate(tab, expression),
+        pressTab: async backward => {
+          const key = { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, modifiers: backward ? 8 : 0 };
           await cdp.call('Input.dispatchKeyEvent', { type: 'keyDown', ...key }, tab.sessionId);
           await cdp.call('Input.dispatchKeyEvent', { type: 'keyUp', ...key }, tab.sessionId);
-          const stop = await evaluate(tab, measureFocus);
-          if (stop === null || seen.has(stop.key) || stop.heading) break;
-          seen.add(stop.key);
-          stops.push({ ...stop, direction: shift ? 'backward' : 'forward' });
-        }
-      }
+        } });
       focus.push({ page: page.name, scheme, stops });
     }
   }
@@ -1607,6 +1790,8 @@ export function assertAudit(audit, manifest, responses, origin, budgets = {}, {
       || actualBarWidths.some((width, index) => !Number.isFinite(width) || Math.abs(width - expectedBarWidths[index]) > 0.1))
       failures.push(`${where}: visual bar widths do not represent the reported counts`);
   }
+  const expectedStructureRegions = { 'structure functions': ['table'], 'structure modules': ['table', 'table'],
+    'structure module detail': ['table'], 'structure entity detail': ['preview', 'preview'] };
   for (const entry of layout) {
     const where = `${entry.page} @ ${entry.viewport} (${entry.scheme})`;
     if (entry.pageOverflowPx > 1) failures.push(`${where}: page scrolls horizontally by ${entry.pageOverflowPx}px: ${entry.overflow.join('; ')}`);
@@ -1617,8 +1802,31 @@ export function assertAudit(audit, manifest, responses, origin, budgets = {}, {
     if (entry.navigation.narrow !== entry.navigation.toggleShown || (entry.navigation.narrow && entry.navigation.linksShown))
       failures.push(`${where}: navigation disclosure state ${JSON.stringify(entry.navigation)}`);
     if (entry.animations !== 0) failures.push(`${where}: ${entry.animations} animations under reduced motion`);
-    for (const region of entry.scrollRegions) if (!region.fits || !region.focusable || !region.named)
+    for (const region of entry.scrollRegions) if (!region.fits || !region.focusable || !region.named
+      || (region.kind === 'log' && (!Number.isFinite(region.horizontalOverflow) || region.horizontalOverflow < 0
+        || region.scrolls !== (region.horizontalOverflow > 0))))
       failures.push(`${where}: scroll region ${JSON.stringify(region)}`);
+    if (entry.scrollRegions.filter(region => region.kind === 'log').length !== (entry.page === 'attempt logs' ? 1 : 0))
+      failures.push(`${where}: missing or unexpected log scroll-region evidence`);
+    const expectedKinds = expectedStructureRegions[entry.page] ?? [];
+    const actual = entry.structureRegions;
+    if (!Array.isArray(actual) || JSON.stringify(actual.map(region => region?.kind)) !== JSON.stringify(expectedKinds)) {
+      failures.push(`${where}: missing or unexpected Structure scroll-region evidence`);
+      continue;
+    }
+    for (const region of actual) {
+      const x = region.horizontalOverflow, y = region.verticalOverflow;
+      if (!Number.isFinite(x) || x < 0 || !Number.isFinite(y) || y < 0 || !region.fits || !region.named || typeof region.name !== 'string' || !region.name.trim()
+        || region.horizontalScrollable !== (x > 0) || region.verticalScrollable !== (y > 0)
+        || region.focusable !== (x > 0 || y > 0)
+        || !Number.isInteger(region.actionsChecked) || !Number.isInteger(region.offscreenActions)
+        || region.offscreenActions < 0 || region.actionsChecked < region.offscreenActions
+        || !Array.isArray(region.unreachableActions) || region.unreachableActions.length)
+        failures.push(`${where}: Structure scroll region ${JSON.stringify(region)}`);
+    }
+    if (entry.page === 'structure entity detail' && actual.length === 2
+      && (actual[0].focusable !== false || actual[1].focusable !== true || !(actual[1].verticalOverflow > 0)))
+      failures.push(`${where}: expected a fitting prototype and an overflowing body preview`);
   }
   for (const entry of contrast) {
     const where = `${entry.page} @ ${entry.viewport} (${entry.scheme})`;
@@ -1632,6 +1840,27 @@ export function assertAudit(audit, manifest, responses, origin, budgets = {}, {
   }
   for (const entry of focus) {
     if (entry.stops.length < 3) failures.push(`${entry.page} (${entry.scheme}): only ${entry.stops.length} Tab stops`);
+    const desktop = layout.find(record => record.page === entry.page && record.scheme === entry.scheme && record.viewport === 'desktop 1440x900');
+    for (const region of Array.isArray(desktop?.structureRegions) ? desktop.structureRegions.filter(Boolean) : []) {
+      const target = (region.kind === 'table' ? 'div' : 'pre') + ' ' + JSON.stringify(region.name?.slice(0, 40));
+      for (const direction of ['forward', 'backward']) {
+        const count = entry.stops.filter(stop => stop.target === target && stop.direction === direction).length;
+        if (count !== (region.focusable ? 1 : 0))
+          failures.push(`${entry.page} (${entry.scheme}): expected ${region.focusable ? 1 : 0} ${direction} Tab stops for ${target}, found ${count}`);
+      }
+    }
+    if (entry.page === 'structure entity detail') {
+      // The bound fixture's owning-module link precedes the text previews, and the first
+      // source-occurrence link follows them. The overflowing preview must be between these
+      // unique controls, not merely present somewhere in each directional focus walk.
+      const forward = ['a "core"', 'pre "Recorded decompiler output"', 'a "src/modules/core.c"'];
+      for (const direction of ['forward', 'backward']) {
+        const expectedOrder = direction === 'forward' ? forward : [...forward].reverse();
+        const actualOrder = entry.stops.filter(stop => stop.direction === direction && forward.includes(stop.target)).map(stop => stop.target);
+        if (!same(actualOrder, expectedOrder))
+          failures.push(`${entry.page} (${entry.scheme}): expected ${direction} Tab order ${JSON.stringify(expectedOrder)}, found ${JSON.stringify(actualOrder)}`);
+      }
+    }
     for (const stop of entry.stops) {
       if (!stop.focusVisible || stop.outlineStyle === 'none' || stop.outlineWidth < 2 || stop.contrast === null || stop.contrast < 3 || !stop.inViewport || !stop.unobscured)
         failures.push(`${entry.page} (${entry.scheme}): focus ${JSON.stringify(stop)}`);
