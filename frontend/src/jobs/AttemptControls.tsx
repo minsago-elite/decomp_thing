@@ -7,7 +7,7 @@ import { runPath } from '../app/paths';
 import type { BrowserSession } from '../session/session';
 import { useBrowserAvailability } from '../session/useBrowserAvailability';
 import { message as displayMessage, textMessage } from '../shared/messages';
-import { isDeletedJob } from '../shared/retainMetadata';
+import { isDeletedJob, metadataFailureKind } from '../shared/retainMetadata';
 import { restoreSettledFocus, useDepartingFocus } from '../shared/departingFocus';
 import { createAttemptCommandRecovery, type AttemptCommand, type AttemptCommandRecovery } from './attemptCommandRecovery';
 
@@ -93,7 +93,17 @@ export function AttemptControls({ jobId, runId, basePath, session, run, onChange
       await readControls(controller);
       if (!controller.signal.aborted) setStatus(copy.verified);
     } catch (failure: unknown) {
-      if (!controller.signal.aborted && !escalated(failure)) setStatus(withApiFailureReference(copy.unverified, failure));
+      if (!controller.signal.aborted && !escalated(failure)) {
+        const message = {
+          session: copy.readSessionExpired,
+          denied: copy.readAccessDenied,
+          missing: copy.readMissing,
+          unsupported: copy.readUnsupported,
+          unverified: copy.unverified,
+          failed: copy.readFailed,
+        }[metadataFailureKind(failure)];
+        setStatus(withApiFailureReference(message, failure));
+      }
     } finally {
       if (active.current === controller) { settle(); active.current = null; setActivity(null); }
     }

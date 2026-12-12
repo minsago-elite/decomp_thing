@@ -69,12 +69,12 @@ function chromeBlurOnRemoval() {
 const slot = 'decomp.attempt-command.v1:/nested';
 const recovery = () => createAttemptCommandRecovery('/nested');
 
-type Panel = { name: string; view: '' | '/evidence'; kind: string; button: string; panelError: string; otherErrors?: string[] };
+type Panel = { name: string; view: '' | '/evidence'; kind: string; button: string; panelError: string; otherErrors?: string[]; missingError?: string; deniedError?: string };
 const panels: Panel[] = [
   { name: 'exploration evidence', view: '/evidence', kind: 'report', button: explorationEvidenceCopy.readExplorationEvidence,
-    panelError: explorationEvidenceCopy.explorationEvidenceCouldNotBeReadCheckTheSessionAnd },
-  { name: 'available actions', view: '', kind: 'attemptControls', button: attemptControlsCopy.read, panelError: attemptControlsCopy.unverified },
-  { name: 'validation evidence', view: '/evidence', kind: 'validationHistory', button: recordedValidationCopy.read, panelError: recordedValidationCopy.failed },
+    panelError: explorationEvidenceCopy.failed, missingError: explorationEvidenceCopy.missing, deniedError: explorationEvidenceCopy.accessDenied },
+  { name: 'available actions', view: '', kind: 'attemptControls', button: attemptControlsCopy.read, panelError: attemptControlsCopy.readFailed, missingError: attemptControlsCopy.readMissing, deniedError: attemptControlsCopy.readAccessDenied },
+  { name: 'validation evidence', view: '/evidence', kind: 'validationHistory', button: recordedValidationCopy.read, panelError: recordedValidationCopy.readFailed, missingError: recordedValidationCopy.missing, deniedError: recordedValidationCopy.accessDenied },
   // #1805's catalog: a deletion tombstone is not an expired catalog page.
   { name: 'artifact catalog', view: '/evidence', kind: 'artifacts', button: artifactCopy.read, panelError: artifactCopy.expired, otherErrors: [artifactCopy.failed] },
 ];
@@ -122,7 +122,9 @@ for (const panel of panels) {
       expect(screen.queryByRole('button', { name: panel.button })).toBeNull();
       expect(screen.queryByRole('button', { name: runCopy.refreshAttempt })).toBeNull();
       expect(screen.queryByRole('button', { name: attemptControlsCopy.read })).toBeNull();
-      expect(screen.queryByText(panel.panelError, { exact: false })).toBeNull();
+      for (const text of [panel.panelError, panel.missingError, panel.deniedError, ...panel.otherErrors ?? []]) {
+        if (text) expect(screen.queryByText(text, { exact: false })).toBeNull();
+      }
       expect(screen.getByRole('link', { name: 'Return to jobs' })).toBeTruthy();
       expect(document.activeElement?.closest('[role="alert"]')).toBe(notice);
       expect(document.activeElement).not.toBe(document.body);
@@ -148,7 +150,8 @@ for (const panel of panels) {
       const auth = await route(panel, () => Promise.reject(failure));
       try {
         fireEvent.click(screen.getByRole('button', { name: panel.button }));
-        await waitFor(() => expect([panel.panelError, ...panel.otherErrors ?? []].some(text => document.body.textContent?.includes(text))).toBe(true));
+        const expected = failure.status === 410 ? panel.missingError : failure.status === 403 ? panel.deniedError : panel.panelError;
+        await waitFor(() => expect([expected ?? panel.panelError, ...panel.otherErrors ?? []].some(text => document.body.textContent?.includes(text))).toBe(true));
         expect(screen.queryByText(runCopy.thisJobWasDeleted, { exact: false })).toBeNull();
         expect(screen.getByRole('button', { name: runCopy.refreshAttempt })).toBeTruthy();
         const again = screen.getAllByRole('button').find(node => node.textContent && [panel.button,
@@ -493,7 +496,7 @@ for (const [label, failure] of [['EVENT_GAP 410', gone('EVENT_GAP')], ['unverifi
       transport.get.mockImplementation((kind: string) => kind === 'run' ? Promise.resolve({ data: run })
         : Promise.reject(kind === 'attemptControls' ? failure : unavailable()));
       fireEvent.click(screen.getByRole('button', { name: attemptControlsCopy.read }));
-      await waitFor(() => expect(document.body.textContent).toContain(attemptControlsCopy.unverified));
+      await waitFor(() => expect(document.body.textContent).toContain(failure.status === 410 ? attemptControlsCopy.readMissing : failure.status === 403 ? attemptControlsCopy.readAccessDenied : attemptControlsCopy.readFailed));
       expect(sessionStorage.getItem(slot)).toBe(raw);
       expect(screen.getByRole('button', { name: attemptControlsCopy.replay })).toBeTruthy();
     } finally { auth.dispose(); }
@@ -589,7 +592,7 @@ it.each(['focused', 'moved', 'other job', 'ordinary 410', 'signed out'] as const
       if (scenario === 'signed out') {
         expect(screen.queryByText(jobCopy.thisJobWasDeleted, { exact: false })).toBeNull();
       } else if (scenario === 'ordinary 410') {
-        await screen.findByText(gitRepositoryCopy.readFailed, { exact: false });
+        await screen.findByText(gitRepositoryCopy.readMissing, { exact: false });
         expect(screen.getByRole('button', { name: jobOrganizationCopy.save })).toBeTruthy();
       } else {
         const notice = screen.getByText(jobCopy.thisJobWasDeleted, { exact: false });
@@ -676,7 +679,7 @@ for (const [label, failure] of [['EVENT_GAP 410', gone('EVENT_GAP')], ['unverifi
     const { auth, read } = await queuedRoute(() => Promise.reject(failure));
     try {
       fireEvent.click(read);
-      await screen.findByText(queuePositionCopy.failed, { exact: false });
+      await screen.findByText(failure.status === 410 || failure.status === 404 ? queuePositionCopy.missing : queuePositionCopy.failed, { exact: false });
       expect(screen.queryByText(runCopy.thisJobWasDeleted, { exact: false })).toBeNull();
       expect(screen.getByRole('button', { name: runCopy.refreshAttempt })).toBeTruthy();
       expect(recovery().read()).toEqual({ kind: 'pending', command });

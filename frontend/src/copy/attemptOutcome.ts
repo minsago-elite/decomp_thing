@@ -36,5 +36,10 @@ export const queuePositionCopy = {
   notQueued: 'This attempt is no longer queued; its recorded state is {state}.',
   external: 'Queue position is unavailable: an externally supplied executor runs this service\'s workflows.',
   notInQueue: 'Queue position is unavailable: the attempt is not in this process\'s queue. It may be starting or waiting for recovery.',
-  failed: 'Queue position could not be read. The attempt state above remains the authority.',
+  sessionExpired: 'Reconnect the local session before checking queue position.',
+  accessDenied: 'This session cannot inspect queue position. Check the local session and server permissions.',
+  missing: 'Queue position is unavailable for this job and attempt. Check that the job and attempt still exist.',
+  unsupported: 'This interface cannot read the queue-position format. Reload the application to load a matching version.',
+  unverified: 'Queue position could not be verified. The attempt state above remains the authority.',
+  failed: 'Queue position could not be read. The attempt state above remains the authority. Check queue position to retry.',
 } as const;

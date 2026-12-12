@@ -93,7 +93,8 @@ export const panelBoundaryCopy = {
     upload: 'Upload', dashboard: 'Uploaded jobs', workflowAvailability: 'Workflow availability',
     attemptControls: 'Attempt actions', progressPin: 'Progress pin', activity: 'Activity',
     exploration: 'Exploration evidence', validation: 'Validation evidence',
-    sourcePreview: 'Source preview', digestCheck: 'Download digest check',
+    sourcePreview: 'Source preview', digestCheck: 'Download digest check', storage: 'Stored data',
+    scheduler: 'Web workflow scheduler', progressRetention: 'Progress history retention', recovery: 'Recovery files',
     logs: 'Run logs', artifacts: 'Artifact catalog',
   },
 } as const;

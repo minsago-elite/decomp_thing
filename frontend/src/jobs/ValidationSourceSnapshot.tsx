@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { sourceDirectoryPath } from '../app/paths';
 import { ApiClientError, withApiFailureReference } from '../api/errors';
-import { isDeletedJob } from '../shared/retainMetadata';
 import { recordedValidationCopy as copy } from '../copy/attempt';
 import { commonCopy } from '../copy/common';
 import { message } from '../shared/messages';
@@ -11,6 +10,7 @@ import { bindDirectory, directoryReadRoute } from '../sources/navigation';
 import { receive } from '../shared/receiptTime';
 import type { Received } from '../shared/receiptTime';
 import { MetadataReceipt } from '../shared/MetadataReceipt';
+import { isDeletedJob, metadataFailureKind } from '../shared/retainMetadata';
 
 /** Resolve the durable workflow candidate by its exact source commitment, without equating revision namespaces. */
 export function ValidationSourceSnapshot({ jobId, runId, validationRevisionId, sourceSha256, basePath, onDeleted }: {
@@ -44,7 +44,14 @@ export function ValidationSourceSnapshot({ jobId, runId, validationRevisionId, s
       if (controller.signal.aborted) return;
       if (isDeletedJob(failure) && onDeleted) { onDeleted(failure); return; }
       setStored(current => current?.binding === binding ? { binding, data: null, loading: false,
-        error: withApiFailureReference(copy.sourceUnavailable, failure) } : current);
+        error: withApiFailureReference({
+          session: copy.sourceSessionExpired,
+          denied: copy.sourceAccessDenied,
+          missing: copy.sourceMissing,
+          unsupported: copy.sourceUnsupported,
+          unverified: copy.sourceUnverified,
+          failed: copy.sourceFailed,
+        }[metadataFailureKind(failure)], failure) } : current);
     }
   }
   return <section aria-label={copy.sourceTitle}>

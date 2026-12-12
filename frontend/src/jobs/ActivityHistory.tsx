@@ -4,14 +4,14 @@ import { ApiClientError, withApiFailureReference } from '../api/client';
 import { appPath, runViewPath } from '../app/paths';
 import { activityHistoryCopy as copy, activityCopy, runCopy } from '../copy/attempt';
 import { message as displayMessage } from '../shared/messages';
-import { canRetainMetadata, isDeletedJob } from '../shared/retainMetadata';
+import { canRetainMetadata, isDeletedJob, metadataFailureKind } from '../shared/retainMetadata';
 import { jobCopy } from '../copy/job';
 import { usePrivateTransport } from '../session/PrivateTransport';
 import { ActivityRow } from './ActivityRow';
 import { ActivityStages } from './ActivityStages';
 import { useIdentityDigests } from './activityCorrelation';
 import { activityWindowCapacity, activityWindowLocation, activityWindowPageLimit, activityWindowSearch,
-  appendActivityWindowPage, invalidActivityWindow, type ActivityNavigation, type ActivityWindow } from './activityNavigation';
+  appendActivityWindowPage, invalidActivityWindow, InvalidActivityWindowError, type ActivityNavigation, type ActivityWindow } from './activityNavigation';
 
 /** Saved windows are read-only. They never enter the live follower or its reconnect loop. */
 export function ActivityHistory({ jobId, runId, basePath, navigation, window, onDeleted }: {
@@ -56,11 +56,17 @@ export function ActivityHistory({ jobId, runId, basePath, navigation, window, on
         return invalidActivityWindow();
       } catch (failure: unknown) {
         if (!current()) return;
-        const message = failure instanceof ApiClientError && failure.status === 401 ? copy.session
-          : failure instanceof ApiClientError && failure.status === 403 ? copy.denied
+        const kind = metadataFailureKind(failure);
+        const message = failure instanceof InvalidActivityWindowError ? copy.unavailable
+          : kind === 'session' ? copy.session : kind === 'denied' ? copy.denied
           : isDeletedJob(failure) ? runCopy.thisJobWasDeleted
-          : failure instanceof ApiClientError && (failure.status === 410 || failure.serverCode === 'INVALID_CURSOR') ? copy.expired
-          : copy.unavailable;
+          : failure instanceof ApiClientError && (failure.status === 410 || failure.serverCode === 'INVALID_CURSOR')
+          ? copy.expired : {
+            missing: copy.missing,
+            unsupported: copy.unsupported,
+            unverified: copy.unverified,
+            failed: copy.readFailed,
+          }[kind];
         setStored(previous => ({ binding,
           rows: previous.binding === binding && canRetainMetadata(failure) ? previous.rows : [],
           snapshot: previous.binding === binding && canRetainMetadata(failure) ? previous.snapshot : null,

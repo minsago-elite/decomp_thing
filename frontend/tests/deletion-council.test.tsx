@@ -482,7 +482,7 @@ for (const [name, failure] of [['EVENT_GAP', gone('EVENT_GAP')], ['an unverified
     const auth = await pinRoute(failure);
     try {
       fireEvent.click(screen.getByRole('button', { name: progressPinCopy.readProgressPin }));
-      await waitFor(() => expect(document.body.textContent).toContain(progressPinCopy.theCurrentPinPolicyCouldNotBeVerifiedCheckThe));
+      await waitFor(() => expect(document.body.textContent).toContain(progressPinCopy.readMissing));
       expect(screen.queryByText(runCopy.thisJobWasDeleted)).toBeNull();
       expect(screen.getByRole('button', { name: runCopy.refreshAttempt })).toBeTruthy();
       expect(screen.getByRole('button', { name: progressPinCopy.readProgressPin })).toBeTruthy();

@@ -2,9 +2,9 @@ import { explorationEvidenceCopy as copy } from '../copy/attempt';
 import { message as displayMessage } from '../shared/messages';
 import { usePrivateTransport } from '../session/PrivateTransport';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { isDeletedJob } from '../shared/retainMetadata';
 import type { Report } from '../api/generated';
 import { withApiFailureReference } from '../api/errors';
+import { isDeletedJob, metadataFailureKind } from '../shared/retainMetadata';
 import { ExplorationCases } from './ExplorationCases';
 import { OutputSignatureBreadth } from './OutputSignatureBreadth';
 
@@ -36,7 +36,15 @@ export function ExplorationEvidence({ jobId, runId, basePath, onDeleted }: { job
     }).catch((failure: unknown) => {
       if (controller.signal.aborted) return;
       if (isDeletedJob(failure) && deletedHandler.current) { deletedHandler.current(failure); return; }
-      setError(withApiFailureReference(copy.explorationEvidenceCouldNotBeReadCheckTheSessionAnd, failure));
+      const message = {
+        session: copy.sessionExpired,
+        denied: copy.accessDenied,
+        missing: copy.missing,
+        unsupported: copy.unsupported,
+        unverified: copy.unverified,
+        failed: copy.failed,
+      }[metadataFailureKind(failure)];
+      setError(withApiFailureReference(message, failure));
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => { controller.abort(); };
   }, [client, jobId, runId, request]);
