@@ -80,9 +80,12 @@ export type StartDecision =
 type SettledDecision = Exclude<StartDecision, { kind: 'unchecked' | 'rereading' }>;
 
 /** An omitted readinessObserved (an older v1 server) means definite facts, as before the field existed. */
-export function startDecision(capability: Pick<Capability, 'id' | 'state' | 'reasonCode'>, view: StartControlsView | undefined): StartDecision {
+export function startDecision(capability: Pick<Capability, 'id' | 'state' | 'reasonCode' | 'launch' | 'workflows'>,
+  view: StartControlsView | undefined): StartDecision {
   if (view?.state !== 'ready') return { kind: 'unchecked' };
-  const option = view.controls.options.find(entry => entry.capabilityId === capability.id);
+  const option = view.controls.options.find(entry => entry.capabilityId === capability.id
+    && capability.workflows.length === 1 && entry.workflow === capability.workflows[0]
+    && entry.harnessCapabilityId === capability.launch?.harnessCapabilityId);
   const settled: SettledDecision = !option ? { kind: 'unreported' } : !option.available ? { kind: 'refused', option }
     : !launchStartable(capability) ? { kind: 'runtimeOlder', option, observed: view.controls.readinessObserved !== false }
     : { kind: 'ready', option, observed: view.controls.readinessObserved !== false };

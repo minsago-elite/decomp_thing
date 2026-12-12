@@ -145,6 +145,23 @@ it('withholds an option the server did not report for this job', () => {
     .toContain('The server did not report start checks for this option on this job, so it cannot start.');
 });
 
+it.each<Partial<WorkflowStartOption>>([
+  { harnessCapabilityId: 'agent-acp' },
+  { workflow: 'repair' },
+])('requires the start checks to match the exact launch option (%j)', change => {
+  const controls = withOption(available, 'workflow-reconstruct-evidence-only', change);
+  overview(ready(controls));
+  const candidate = radio('Reconstruction: evidence only');
+  expect(candidate.disabled).toBe(true);
+  expect(facts('Reconstruction: evidence only').textContent)
+    .toContain('The server did not report start checks for this option on this job, so it cannot start.');
+  expect(row('workflow-reconstruct-evidence-only').textContent)
+    .toContain('The server did not report start checks for this option on this job, so it cannot start.');
+  expect(radio('Exploration: local tools').disabled).toBe(false);
+  submitForm();
+  expect(transport.post).not.toHaveBeenCalled();
+});
+
 it.each<[string, StartControlsView | undefined]>([
   ['no checks', undefined],
   ['a read in progress', { state: 'reading', retry: vi.fn() }],
@@ -172,6 +189,20 @@ it('keeps a chosen option explained but not startable while its checks are read 
   expect(startButton()).toHaveProperty('disabled', true);
   submitForm();
   expect(transport.post).not.toHaveBeenCalled();
+});
+
+it.each(['option', 'start'])('recovers focus when a reread disables the focused %s control', kind => {
+  const { update } = launchForm(ready(available));
+  const option = radio('Reconstruction: evidence only');
+  fireEvent.click(option);
+  const control = kind === 'option' ? option : startButton();
+  expect(control).toHaveProperty('disabled', false);
+  control.focus();
+  update(ready(available, true));
+  expect(control).toHaveProperty('disabled', true);
+  expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Start a workflow' }));
+  update(ready(available));
+  expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Start a workflow' }));
 });
 
 it('uses the re-reading state consistently in the summary, report row and form', () => {

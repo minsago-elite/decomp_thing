@@ -226,12 +226,16 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
     const from = departingFocus();
     settledFrom.current = from && section.current?.contains(from) ? { from, fallback } : null;
   };
-  // A failed or stale reread removes the previous revision list, but does not end the choice.
-  // Capture focus before committing that removal; the settings' input heading survives it.
+  // A reread disables the choices and Start. Failed or stale checks also remove the revision list.
+  // Capture those controls before committing the change, while their persistent headings can still receive focus.
   const focused = section.current?.ownerDocument.activeElement;
-  if (selected && listingOption === null && (startControls?.state === 'failed' || startControls?.state === 'stale')
-    && focused?.id === 'launch-input' && section.current?.contains(focused) && !settledFrom.current) {
-    settledFrom.current = { from: focused, fallback: 'input' };
+  if (focused && section.current?.contains(focused) && !settledFrom.current) {
+    if (!checked && focused.matches('input[name="workflow-option"], button[type="submit"]')) {
+      settledFrom.current = { from: focused, fallback: 'heading' };
+    } else if (selected && listingOption === null && focused.id === 'launch-input'
+      && (startControls?.state === 'failed' || startControls?.state === 'stale')) {
+      settledFrom.current = { from: focused, fallback: 'input' };
+    }
   }
   useLayoutEffect(() => {
     const settled = settledFrom.current;
@@ -243,7 +247,8 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
     if (document.activeElement === settled.from && settled.from.isConnected && !settled.from.matches(':disabled')) return;
     const fallback = { heading: heading.current, input: inputHeading.current, notice: noticeLine.current }[settled.fallback];
     restoreSettledFocus(settled.from, fallback);
-    if (!document.activeElement || document.activeElement === document.body) fallback?.focus();
+    if (!document.activeElement || document.activeElement === document.body ||
+      (document.activeElement === settled.from && settled.from.matches(':disabled'))) fallback?.focus();
   });
   // A newer observation of the same job resets the form, except while a request is outstanding: that command, its key
   // and the navigation to the attempt it records stay alive, and the next start is bound to the newer version.
