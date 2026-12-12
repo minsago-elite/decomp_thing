@@ -112,7 +112,7 @@ it('locks an open attempt when the first enabled foreground pin read receives a 
     .mockResolvedValueOnce(Response.json(run, { headers: { 'X-Request-ID': run.requestId } }))
     .mockImplementationOnce((_, { signal } = {}) => new Promise<Response>((complete, reject) => {
       signal?.throwIfAborted();
-      const abort = () => reject(signal?.reason);
+      const abort = () => reject(new DOMException('Pin request aborted', 'AbortError'));
       signal?.addEventListener('abort', abort, { once: true });
       completePin = response => {
         signal?.removeEventListener('abort', abort);
