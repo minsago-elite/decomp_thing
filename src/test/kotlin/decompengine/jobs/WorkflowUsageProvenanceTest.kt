@@ -16,6 +16,18 @@ import kotlin.test.*
 
 @ExtendWith(RecoveryMatrixEvidence::class)
 class WorkflowUsageProvenanceTest {
+    @Test fun `web timestamps admit exactly four digit UTC years`() {
+        val first = Instant.parse("0000-01-01T00:00:00Z")
+        val end = Instant.parse("+10000-01-01T00:00:00Z")
+        fun measurement(instant: Instant) = WorkflowLocalMeasurement(instant, listOf("wallClockMs"))
+
+        assertFalse(measurement(first.minusNanos(1)).hasWireTimestamp)
+        assertTrue(measurement(first).hasWireTimestamp)
+        assertTrue(measurement(end.minusNanos(1)).hasWireTimestamp)
+        assertFalse(measurement(end).hasWireTimestamp)
+        assertEquals(JsonPrimitive("0000-01-01T00:00:00Z"), localMeasurementJson(measurement(first))["sampledAt"])
+    }
+
     @Test fun `expanded meter year preserves a freshly measured zero through reload`() {
         val root = recoveryMatrixTempDirectory("usage-expanded-")
         try {

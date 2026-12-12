@@ -272,7 +272,7 @@ function UsageSource({ usage, field }: { usage: Usage; field?: 'wallClockMs' | '
     const template = field === 'toolCalls' ? outcomeCopy.observedToolsSource : outcomeCopy.localMeasurementSource;
     text = displayMessage(template, { time: <time dateTime={local.sampledAt} title={local.sampledAt}>{formatExactTimestamp(local.sampledAt)}</time> });
   } else {
-    text = usage[field] === null ? outcomeCopy.noLocalMeasurementSource : outcomeCopy.legacyLocalSource;
+    text = usage[field] === null ? outcomeCopy.noLocalMeasurementSource : outcomeCopy.unavailableLocalProvenance;
   }
   return <small class="usage-source" data-usage-source={field ?? 'provider'}>{text}</small>;
 }

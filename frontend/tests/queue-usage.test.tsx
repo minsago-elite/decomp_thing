@@ -148,7 +148,7 @@ it('attributes usage counters to local meter or provider without inventing sampl
     // Legacy usage without localMeasurement: no backfilled sample time anywhere.
     ({ view, source } = await show({ ...base }));
     expect(view.container.querySelectorAll(`time[datetime="${sampled}"]`).length).toBe(0);
-    for (const field of ['wallClockMs', 'toolCalls']) expect(source(field)[0]!.textContent).toBe('Receipt value. Local measurement time unknown.');
+    for (const field of ['wallClockMs', 'toolCalls']) expect(source(field)[0]!.textContent).toBe('Measurement source and time unavailable.');
     for (const node of source('provider')) expect(node.textContent).toBe('Receipt value. Provider measurement time not reported.');
     expect(screen.getByText(/Source: the attempt's terminal receipt, recorded at/)).toBeTruthy();
     view.unmount();

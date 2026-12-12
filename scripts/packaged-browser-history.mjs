@@ -175,7 +175,7 @@ async function checkTerminalUsage({ fixture, tab, cdp, evaluate, ready, browserO
       } else {
         assert.equal(sampledAt, null);
         if (field === 'wallClockMs' || field === 'toolCalls') {
-          assert.equal(source, count === null ? 'Local measurement time unavailable for this counter.' : 'Receipt value. Local measurement time unknown.');
+          assert.equal(source, count === null ? 'Local measurement time unavailable for this counter.' : 'Measurement source and time unavailable.');
         } else {
           const tokenSource = usage.localMeasurement
             ? 'Sum of receipts reporting this token field. Invocations without a value are excluded. Provider measurement time not reported.'
