@@ -110,7 +110,15 @@ it('locks an open attempt when the first enabled foreground pin read receives a 
   let completePin!: (response: Response) => void;
   const fetcher = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(Response.json(run, { headers: { 'X-Request-ID': run.requestId } }))
-    .mockImplementationOnce(() => new Promise<Response>(complete => { completePin = complete; }));
+    .mockImplementationOnce((_, { signal } = {}) => new Promise<Response>((complete, reject) => {
+      signal?.throwIfAborted();
+      const abort = () => reject(signal?.reason);
+      signal?.addEventListener('abort', abort, { once: true });
+      completePin = response => {
+        signal?.removeEventListener('abort', abort);
+        complete(response);
+      };
+    }));
   vi.stubGlobal('fetch', fetcher);
   const gateway = {
     bootstrap: vi.fn().mockResolvedValue({
@@ -119,14 +127,15 @@ it('locks an open attempt when the first enabled foreground pin read receives a 
     exchange: vi.fn(), logout: vi.fn(),
   };
   const session = createBrowserSession(gateway, '/nested');
+  let unmount: (() => void) | undefined;
   try {
     await session.initialize({ kind: 'absent' });
-    render(<LocationProvider>
+    unmount = render(<LocationProvider>
       <PrivateSessionContext.Provider value={session}>
         <SessionStatus session={session} />
         <Run jobId={run.data.jobId} runId={run.data.runId} basePath="/nested" session={session} />
       </PrivateSessionContext.Provider>
-    </LocationProvider>);
+    </LocationProvider>).unmount;
     const pin = await screen.findByRole<HTMLButtonElement>('button', { name: 'Read progress pin' });
     expect(pin.disabled).toBe(true);
     expect(screen.getByRole('list', { name: 'Activity observations' })).toBeTruthy();
@@ -162,6 +171,7 @@ it('locks an open attempt when the first enabled foreground pin read receives a 
     expect(fetcher).toHaveBeenCalledTimes(2);
     expect(gateway.bootstrap).toHaveBeenCalledOnce();
   } finally {
+    unmount?.();
     visibility.mockRestore();
     history.replaceState(null, '', previousUrl);
     session.dispose();
