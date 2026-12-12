@@ -18,6 +18,7 @@ import java.nio.channels.SocketChannel
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.jar.JarFile
 import org.apache.commons.compress.archivers.zip.ZipArchiveEntry
@@ -1134,8 +1135,10 @@ private class PackedMeasurementGuardFixture : AutoCloseable {
     init {
         for ((filename, className, expected) in codecs) {
             val origin = Path.of(Class.forName(className, false, NativeMeasurementDeploymentGuardProbe::class.java.classLoader).protectionDomain.codeSource.location.toURI())
-            assertEquals(expected, OracleArtifacts.sha256(Files.readAllBytes(origin)))
-            Files.copy(origin, codecDirectory.resolve(filename))
+            val bytes = Files.readAllBytes(origin)
+            assertEquals(expected, OracleArtifacts.sha256(bytes))
+            // The drift control mutates private copies of dependencies that may be read-only.
+            Files.write(codecDirectory.resolve(filename), bytes, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
         }
         // Deliberately cached/synthetic: actual current three-source classes overlay cached baseline
         // application outputs. This supports negative guard regression only, never installed proof.
