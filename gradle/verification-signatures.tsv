@@ -171,16 +171,12 @@ org.jetbrains.kotlinx:kotlinx-io-core:0.5.4	kotlinx-io-core-0.5.4.module	6229625
 org.jetbrains.kotlinx:kotlinx-io-core-jvm:0.5.4	kotlinx-io-core-jvm-0.5.4.jar	2de7f6cf3ad4c17f4fa2a7866f17d56827087b02be7459d64efd8a7ce58c6f8a
 org.jetbrains.kotlinx:kotlinx-io-core-jvm:0.5.4	kotlinx-io-core-jvm-0.5.4.module	81c99439497f6901db9bda82575026873eb536fe687d4dafeea29aa65cb2f78a
 org.jetbrains.kotlinx:kotlinx-serialization-bom:1.11.0	kotlinx-serialization-bom-1.11.0.pom	3553517777781dc67e0e548129c34527ed8e064da189a83d506bdad71c0bc554
-org.jetbrains.kotlinx:kotlinx-serialization-bom:1.9.0	kotlinx-serialization-bom-1.9.0.pom	5a6ed51fc5d86b3ba11bfe08cdb7e3aa7aafc13205d4ebbbf914fe68a89caf11
 org.jetbrains.kotlinx:kotlinx-serialization-core:1.11.0	kotlinx-serialization-core-1.11.0.module	93189c90810263a5c4b1c7fb18ed32a8e1a8c23bf8e1e63ea2f4af3bfcfcc093
-org.jetbrains.kotlinx:kotlinx-serialization-core:1.9.0	kotlinx-serialization-core-1.9.0.module	e3b399cc3afdd28215bf6e9cca554ad0e4bc9930a9ccb100873f1d7b7ef42ce2
 org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.11.0	kotlinx-serialization-core-jvm-1.11.0.jar	6de5262b181fda3b1c44012823d3290263263f2802d96980576486b6a44c7564
 org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.11.0	kotlinx-serialization-core-jvm-1.11.0.module	99ad3d75400a4032866ace10e56f355d0c769a16c7ffaa94b0ab8c6fa117e58a
 org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0	kotlinx-serialization-json-1.11.0.module	2f5658fc975371f216e655e78d8e5843df4d67c4266afb98c820b65a312b892e
-org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0	kotlinx-serialization-json-1.9.0.module	f21cc609f4358fa0abb748ee70e9db046ec8e686907e9e54e89d6d856912663d
 org.jetbrains.kotlinx:kotlinx-serialization-json-jvm:1.11.0	kotlinx-serialization-json-jvm-1.11.0.jar	8d3ab1bf9b81a6357675561389ab20af139d739cca400cae77a3cd692e71c43b
 org.jetbrains.kotlinx:kotlinx-serialization-json-jvm:1.11.0	kotlinx-serialization-json-jvm-1.11.0.module	bc112b21f1d726cd71d9498b670adcd1a1252c1cfe7922f96f04be48eb5403d2
-org.jetbrains.kotlinx:kotlinx-serialization-json-jvm:1.9.0	kotlinx-serialization-json-jvm-1.9.0.module	6212eb7c515c80a24fe98d3bf10144ee61c12b5003fe4cf0a22b6d59a201e72d
 org.junit:junit-bom:5.10.1	junit-bom-5.10.1.module	42e77a09c57d56476350b1b94aa12be0a96cc389ed00fa986a18fb22c29ff0e0
 org.junit:junit-bom:5.10.1	junit-bom-5.10.1.pom	8316b1a6607dd734f62edc855ddecd76fc338ce12a0a135f85a819c622c99a43
 org.junit:junit-bom:5.12.2	junit-bom-5.12.2.module	715c4a7df1a482494e4d310a3ebbcad885fb9a329909732aafa5c469c27f954c

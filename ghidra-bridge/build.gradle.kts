@@ -8,6 +8,13 @@ import java.nio.file.attribute.PosixFilePermission
 import java.security.MessageDigest
 import java.time.Duration
 
+buildscript {
+    check(file("buildscript-gradle.lockfile").isFile || gradle.startParameter.isWriteDependencyLocks) {
+        "Missing buildscript dependency lock for ${project.path}"
+    }
+    configurations.classpath { resolutionStrategy.activateDependencyLocking() }
+}
+
 plugins { java }
 
 java { toolchain { languageVersion.set(JavaLanguageVersion.of(21)) } }

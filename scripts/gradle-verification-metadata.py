@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Maintain and check gradle/verification-metadata.xml (#2044).
 
-finalize METADATA SUPPLEMENT FILES_2_1 SIGNATURES
+finalize METADATA SUPPLEMENT FILES_2_1 SIGNATURES PREVIOUS_METADATA
     After Gradle regenerates METADATA, add the independently verified pins in
     SUPPLEMENT and scope every trusted key to exact pinned files. Gradle groups
     trusted keys by group or regular expression, so a correctly signed but unpinned
     version, classifier or metadata file would pass on its signature alone. After
     this step, each trusted key names group, name, version and file, only for
     pinned files that have a detached signature in the Gradle cache's FILES_2_1
-    tree. SIGNATURES is rewritten with the SHA-256 of each of those signatures.
+    tree. Restore exact rules from PREVIOUS_METADATA for unchanged signed
+    files. Verify all signature bytes before writing METADATA and SIGNATURES.
 
 check COMMITTED REGENERATED SUPPLEMENT SIGNATURES KEYRING
     Compare only the artifact names and SHA-256 values. COMMITTED must pin
@@ -16,6 +17,11 @@ check COMMITTED REGENERATED SUPPLEMENT SIGNATURES KEYRING
     SUPPLEMENT; a supplement entry may also be generated, with the same SHA-256.
     Then validate the committed verification settings and trust rules on their
     own: SIGNATURES must list exactly the trusted files.
+
+verify-cache METADATA SIGNATURES FILES_2_1
+    Verify every pinned file, detached signature and file-specific full signing
+    fingerprint. The armored keyring and unsigned exceptions are read beside
+    METADATA. This is the cold online admission check.
 
 build-repository METADATA SIGNATURES FILES_2_1 OUTPUT
     Copy every pinned artifact from a Gradle cache's files-2.1 tree into a new
@@ -312,7 +318,7 @@ def matches(rule, coordinate, file):
     return True
 
 
-def finalize(metadata, supplement_path, files, signatures_path):
+def finalize(metadata, supplement_path, files, signatures_path, previous_metadata):
     root = parse(metadata, generated=True)
     prior = signatures(signatures_path) if Path(signatures_path).is_file() else {}
     extra = supplement(supplement_path)
@@ -348,7 +354,6 @@ def finalize(metadata, supplement_path, files, signatures_path):
             # depending on whether the signing key could be fetched.
             if ("sha256", value) not in [(tag, attrib.get("value")) for tag, attrib in existing]:
                 fail(f"{group}:{name}:{version} {file}: generated SHA-256 differs from {supplement_path}")
-            continue
         components.setdefault((group, name, version), {})[file] = [
             ("sha256", {"value": value, "origin": "Independently verified", "reason": evidence})]
     trust = {}
@@ -369,16 +374,26 @@ def finalize(metadata, supplement_path, files, signatures_path):
         if not FINGERPRINT.fullmatch(fingerprint):
             fail(f"{':'.join(key)}: artifact-level key is not a full fingerprint: {fingerprint}")
         trust.setdefault(fingerprint, set()).add(key)
-    ignored_ids = {k.get("id", "") for k in ignored}
+    if ignored:
+        fail(f"{metadata}: ignored signing keys are not permitted; verify the full fingerprint independently")
     for key, (_, signer, _) in extra.items():
         if signer is not None:
-            if any(signer.endswith(i) for i in ignored_ids):
-                fail(f"supplement signer {signer} is an ignored key")
             trust.setdefault(signer, set()).add(key)
     # Keep trust only where the Gradle cache has the file's detached signature,
     # and pin that signature's bytes.
     pinned = {(*c, f): next(a["value"] for t, a in checks if t == "sha256")
               for c, files_ in components.items() for f, checks in files_.items()}
+    if prior:
+        # Offline Gradle generation can omit a key rule for a cached file.
+        # Restore only the exact previously approved identity. The original
+        # signature digest and its cryptographic verification are required below.
+        with keyring_verifier(Path(metadata).with_name("verification-keyring.keys")) as (known, _):
+            old_pins, old_signers = validate(parse(previous_metadata), previous_metadata, known,
+                                             signatures_path, check_unsigned=False)
+        for key in prior.keys() & pinned.keys():
+            if pinned[key] != old_pins[key]:
+                fail(f"{':'.join(key)}: artifact checksum changed for an already reviewed release")
+            trust.setdefault(old_signers[key], set()).add(key)
     candidates = cache_candidates(files)
     urls = published_urls(pinned, lambda key, url: [p.read_bytes() for p in candidates.get(key, [])])
     signed = {}
@@ -409,6 +424,17 @@ def finalize(metadata, supplement_path, files, signatures_path):
     if lost:
         fail(f"{len(lost)} committed signature requirement(s) would be dropped, for example {lost[:3]}; "
              f"restore the key or signature, or remove the entry from {signatures_path} deliberately")
+    replaced = sorted(key for key in prior.keys() & signed.keys() if prior[key] != signed[key])
+    if replaced:
+        fail(f"published detached signature changed for an already pinned file: {replaced[:3]}; "
+             f"check the repository origin and review the replacement independently")
+    # Offline generation can annotate cached metadata as unsigned even when
+    # we have its pinned detached signature. Keep the independent supplement
+    # evidence and remove only Gradle's inaccurate generated annotation.
+    for group, name, version, file in signed:
+        for _, check in components[group, name, version][file]:
+            if check.get("origin") == "Generated by Gradle" and check.get("reason") == "Artifact is not signed":
+                del check["reason"]
     xml = render(configuration, ignored, trust, components)
     detached = SIGNATURES_HEADER + "".join(
         f"{g}:{n}:{v}\t{f}\t{d}\n" for (g, n, v, f), d in sorted(signed.items()))
@@ -446,17 +472,29 @@ def keyring_verifier(path):
         run(["--dearmor", "--output", str(binary), str(Path(path).resolve())])
         options = ["--no-default-keyring", "--keyring", str(binary),
                    "--allow-non-selfsigned-uid", "--trust-model", "always"]
-        known = {line.split(":")[9] for line in run(options + [
-            "--with-colons", "--with-fingerprint", "--with-subkey-fingerprint", "--list-keys"])
-                 if line.startswith("fpr:")}
+        packets = run(options + ["--with-colons", "--with-fingerprint", "--with-subkey-fingerprint", "--list-keys"])
+        known = {}
+        primary = None
+        for line in packets:
+            fields = line.split(":")
+            if fields[0] == "pub":
+                primary = None
+            if fields[0] == "fpr":
+                fingerprint = fields[9]
+                if primary is None:
+                    primary = fingerprint
+                if known.setdefault(fingerprint, primary) != primary:
+                    fail(f"{path}: ambiguous primary key for {fingerprint}")
 
         def verify(key, artifact, detached, fingerprint):
             signature = home / "artifact.asc"
             signature.write_bytes(detached)
             status = run(options + ["--status-fd", "1", "--verify", str(signature), "-"], artifact)
-            signers = [line.split()[2] for line in status if line.startswith("[GNUPG:] VALIDSIG ")]
-            if signers != [fingerprint]:
-                fail(f"{':'.join(key)}: expected signing fingerprint {fingerprint}, got {signers}")
+            valid = [line.split() for line in status if line.startswith("[GNUPG:] VALIDSIG ")]
+            signers = [(fields[2], fields[-1]) for fields in valid if len(fields) == 12]
+            if signers != [(fingerprint, known[fingerprint])] or len(valid) != 1:
+                fail(f"{':'.join(key)}: expected signing fingerprint {fingerprint} "
+                     f"under primary {known[fingerprint]}, got {signers}")
         yield known, verify
 
 
@@ -476,7 +514,7 @@ def explicit_unsigned(path):
     return unsigned
 
 
-def validate(root, path, known, signatures_path):
+def validate(root, path, known, signatures_path, check_unsigned=True):
     settings = {local(n.tag): n for n in root.find("v:configuration", Q)}
     expected = {"verify-metadata": "true", "verify-signatures": "true", "keyring-format": "armored"}
     for tag, value in expected.items():
@@ -513,9 +551,12 @@ def validate(root, path, known, signatures_path):
     if listed != set(trusted):
         fail(f"{signatures_path} must list exactly the trusted files; unlisted {sorted(trusted.keys() - listed)[:3]}, "
              f"untrusted {sorted(listed - trusted.keys())[:3]}")
-    unsigned = explicit_unsigned(Path(path).with_name("verification-unsigned.tsv"))
-    if unsigned != {key: digest for key, digest in pinned.items() if key not in trusted}:
-        fail(f"{path}: checksum-only artifacts must exactly match verification-unsigned.tsv")
+    if check_unsigned:
+        # The exception file describes the candidate revision. A caller reading
+        # the previous signed rules needs only the prior signer and SHA-256.
+        unsigned = explicit_unsigned(Path(path).with_name("verification-unsigned.tsv"))
+        if unsigned != {key: digest for key, digest in pinned.items() if key not in trusted}:
+            fail(f"{path}: checksum-only artifacts must exactly match verification-unsigned.tsv")
     if settings.get("ignored-keys") is not None and len(settings["ignored-keys"]):
         fail(f"{path}: ignored signing keys are not permitted")
     return pinned, trusted
@@ -649,8 +690,8 @@ def cache_layout(metadata, signatures_path, files):
     # replace the signature that a trusted-key rule relies on.
     for relative, key in signature_paths(signed, published).items():
         url = relative.rsplit("/", 1)[1]
-        data = next((p.read_bytes() for p in candidates.get((*key[:3], url), [])
-                     if hashlib.sha256(p.read_bytes()).hexdigest() == signed[key]), None)
+        available = (p.read_bytes() for p in candidates.get((*key[:3], url), []))
+        data = next((d for d in available if hashlib.sha256(d).hexdigest() == signed[key]), None)
         if data is None:
             fail(f"{files}: the pinned signature {url} of {':'.join(key[:3])} is missing or altered")
         layout[relative] = data
@@ -703,17 +744,18 @@ def validate_repository(metadata, signatures_path, repository):
             if path.read_bytes() != expected[relative]:
                 fail(f"{root}: {relative} differs from the pinned content")
         elif relative in expected_signatures:
-            if hashlib.sha256(path.read_bytes()).hexdigest() != signed[expected_signatures[relative]]:
+            detached = path.read_bytes()
+            if hashlib.sha256(detached).hexdigest() != signed[expected_signatures[relative]]:
                 fail(f"{root}: signature {relative} differs from the pinned signature")
+            expected[relative] = detached
         else:
             fail(f"{root}: {relative} is neither a pinned file nor a pinned signature")
     absent = sorted((set(expected) | set(expected_signatures)) - set(present))
     if absent:
         fail(f"{root}: missing {absent[:3]}")
     manifest = root / MANIFEST
-    entries = {r: p.read_bytes() for r, p in present.items()}
-    verify_layout(metadata, signatures_path, entries, published)
-    expected_manifest = "".join(f"{hashlib.sha256(d).hexdigest()}  {p}\n" for p, d in sorted(entries.items()))
+    verify_layout(metadata, signatures_path, expected, published)
+    expected_manifest = "".join(f"{hashlib.sha256(d).hexdigest()}  {p}\n" for p, d in sorted(expected.items()))
     if not manifest.is_file() or manifest.read_text(encoding="ascii") != expected_manifest:
         fail(f"{root}: {MANIFEST} doesn't match the repository")
     print(f"verified repository matches {metadata}: {len(pinned)} pinned artifacts, "
@@ -723,7 +765,7 @@ def validate_repository(metadata, signatures_path, repository):
 
 # Each command and its exact argument count. scripts/test-gradle-verification-metadata.py
 # checks every invocation in the workflows, the Dockerfile and the scripts against it.
-COMMANDS = {"verify-cache": (verify_cache, 3), "finalize": (finalize, 4), "check": (check, 5), "build-repository": (build_repository, 4),
+COMMANDS = {"verify-cache": (verify_cache, 3), "finalize": (finalize, 5), "check": (check, 5), "build-repository": (build_repository, 4),
             "validate-repository": (validate_repository, 3)}
 
 
