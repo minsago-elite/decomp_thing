@@ -45,7 +45,7 @@ const RECORDED = ['source_accepted', 'source_candidate', 'source_oldest', 'sourc
  * Server start checks agreeing with the given session report (#503): a ready option is admitted, any other is refused
  * by its reported prerequisite, and a queued or running job is busy. Focused #503 cases live in job-start-controls.
  */
-function checksFor(capabilities: Capability[], selected: Job): StartControlsView {
+function checksFor(capabilities: Capability[], selected: Job): Extract<StartControlsView, { state: 'ready' }> {
   const busy = selected.status === 'queued' || selected.status === 'running';
   const options = capabilities.filter(capability => capability.launch && capability.workflows.length === 1).map(capability => {
     const launch = capability.launch!;
@@ -61,11 +61,13 @@ function checksFor(capabilities: Capability[], selected: Job): StartControlsView
 function mount(options: { capabilities?: Capability[]; selected?: Job; onDeleted?: (failure: unknown) => void;
   startControls?: StartControlsView } = {}) {
   const onStarted = vi.fn<(path: string) => void>(); const onRefresh = vi.fn();
-  const element = (selected: Job) => <WorkflowLaunch key={selected.jobId} job={selected} runtime={runtime(options.capabilities)} basePath="/nested/"
+  const element = (selected: Job, controls = options.startControls) => <WorkflowLaunch key={selected.jobId} job={selected} runtime={runtime(options.capabilities)} basePath="/nested/"
     session={session} onRefresh={onRefresh} onStarted={onStarted} {...(options.onDeleted ? { onDeleted: options.onDeleted } : {})}
-    startControls={options.startControls ?? checksFor(options.capabilities ?? launchBootstrap.capabilities, selected)} />;
-  const view = render(element(options.selected ?? job));
-  return { view, onStarted, onRefresh, observe: (next: Job) => { view.rerender(element(next)); } };
+    startControls={controls ?? checksFor(options.capabilities ?? launchBootstrap.capabilities, selected)} />;
+  let selected = options.selected ?? job;
+  const view = render(element(selected));
+  return { view, onStarted, onRefresh, observe: (next: Job) => { selected = next; view.rerender(element(selected)); },
+    observeControls: (controls: StartControlsView) => { view.rerender(element(selected, controls)); } };
 }
 const start = (name: RegExp = /^Start/) => screen.getByRole('button', { name });
 
@@ -379,6 +381,56 @@ it('keeps the original start labeled as a resend after switching workflows away 
   expect(second?.slice(0, 4)).toEqual(first?.slice(0, 4));
   expect(second?.[4].idempotencyKey).toBe(first?.[4].idempotencyKey);
   expect(second?.[4].ifMatch).toBe(first?.[4].ifMatch);
+});
+
+it('keeps the other workflow and its edited limits when the original start is refused', async () => {
+  transport.post.mockRejectedValueOnce(new ApiClientError('timeout')).mockRejectedValueOnce(new ApiClientError('http_error', {
+    status: 503, serverCode: 'CAPABILITY_UNAVAILABLE', startPrerequisite: 'SANDBOX_HELPER_MISSING',
+  }));
+  const controls = checksFor(launchBootstrap.capabilities, job);
+  mount({ startControls: controls });
+  fireEvent.click(screen.getByLabelText('Exploration: local tools'));
+  fireEvent.click(start());
+  await screen.findByText(/did not confirm/u);
+  const reconstruction = screen.getByLabelText<HTMLInputElement>('Reconstruction: evidence only');
+  fireEvent.click(reconstruction);
+  fireEvent.input(screen.getByLabelText('Idle limit (ms)'), { target: { value: '5000' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Resend original start request' }));
+  await screen.findByText(/The sandbox helpers this option needs are unavailable on the server/u);
+  expect(transport.post).toHaveBeenCalledTimes(2);
+  expect(controls.retry).toHaveBeenCalledOnce();
+  const [first, replay] = transport.post.mock.calls;
+  expect(replay?.slice(0, 4)).toEqual(first?.slice(0, 4));
+  expect(replay?.[4].idempotencyKey).toBe(first?.[4].idempotencyKey);
+  expect(replay?.[4].ifMatch).toBe(first?.[4].ifMatch);
+  expect(reconstruction.checked).toBe(true);
+  expect(screen.getByRole('alert').textContent).toContain('The server refused the original start request.');
+  expect(screen.getByLabelText('Idle limit (ms)')).toHaveProperty('value', '5000');
+  expect(start(/Start Reconstruction/u)).toHaveProperty('disabled', false);
+});
+
+it.each([true, false])('preserves focus when a controls reread moves Resend back into the form (owns focus: %s)', async ownsFocus => {
+  transport.post.mockRejectedValueOnce(new ApiClientError('timeout'));
+  const controls = checksFor(launchBootstrap.capabilities, job);
+  const { observeControls } = mount({ startControls: controls });
+  fireEvent.click(screen.getByLabelText('Exploration: local tools'));
+  fireEvent.click(start());
+  await screen.findByText(/did not confirm/u);
+  observeControls({ ...controls, refreshing: true });
+  const standalone = screen.getByRole('button', { name: 'Resend original start request' });
+  expect(standalone.closest('form')).toBeNull();
+  standalone.focus();
+  const other = document.body.appendChild(document.createElement('button'));
+  try {
+    if (!ownsFocus) other.focus();
+    let admit!: (value: typeof controls) => void;
+    const delayed = new Promise<typeof controls>(resolve => { admit = resolve; }).then(observeControls);
+    await act(async () => { admit(controls); await delayed; });
+    const inForm = screen.getByRole('button', { name: 'Resend original start request' });
+    expect(inForm.closest('form')).not.toBeNull();
+    expect(document.activeElement).toBe(ownsFocus ? inForm : other);
+    expect(transport.post).toHaveBeenCalledOnce();
+  } finally { other.remove(); }
 });
 
 it('changing the configuration after an uncertain answer sends a fresh key', async () => {

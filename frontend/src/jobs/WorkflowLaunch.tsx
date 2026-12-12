@@ -225,12 +225,14 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   const section = useRef<HTMLElement>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const noticeLine = useRef<HTMLParagraphElement>(null);
+  const submitControl = useRef<HTMLButtonElement>(null);
+  const standaloneResend = useRef<HTMLButtonElement>(null);
   const departingFocus = useDepartingFocus(section);
   /**
    * The control focus departed from when a request settled or the job changed, with the persistent destination that
    * takes focus if that control is gone or stays disabled. Focus the user moved anywhere is left alone.
    */
-  const settledFrom = useRef<{ from: Element; fallback: 'notice' | 'heading' | 'input' } | null>(null);
+  const settledFrom = useRef<{ from: Element; fallback: 'notice' | 'heading' | 'input' | 'submit' } | null>(null);
   const inputHeading = useRef<HTMLHeadingElement>(null);
   const settle = (fallback: 'notice' | 'heading' | 'input') => {
     const from = departingFocus();
@@ -254,7 +256,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
     settledFrom.current = null;
     // The control stayed mounted and focused: nothing to recover, and the settlement must not pull focus back later.
     if (document.activeElement === settled.from && settled.from.isConnected && !settled.from.matches(':disabled')) return;
-    const fallback = { heading: heading.current, input: inputHeading.current, notice: noticeLine.current }[settled.fallback];
+    const fallback = { heading: heading.current, input: inputHeading.current, notice: noticeLine.current, submit: submitControl.current }[settled.fallback];
     restoreSettledFocus(settled.from, fallback);
     if (!document.activeElement || document.activeElement === document.body ||
       (document.activeElement === settled.from && settled.from.matches(':disabled'))) fallback?.focus();
@@ -306,6 +308,10 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   const unconfirmed = !pending && intent?.unconfirmed && intent.jobId === job.jobId ? intent : null;
   const resendInForm = unconfirmed !== null && unconfirmed.settings === settings && !jobBusy && checked;
   const retryOriginal = resendInForm ? null : unconfirmed;
+  // The controls reread can move Resend into the form without a user action.
+  if (resendInForm && focused && focused === standaloneResend.current && !settledFrom.current) {
+    settledFrom.current = { from: focused, fallback: 'submit' };
+  }
 
   async function submit(event: Event) {
     event.preventDefault();
@@ -348,10 +354,14 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
       const result = failureMessage(failure);
       if (result.renew) setIntent(null);
       else if (result.unconfirmed) setIntent({ ...command, unconfirmed: true });
+      const refusedSelection = sent.launchSelection?.capabilityId === selectedId;
       settle('notice');
-      setNotice({ text: result.text, refresh: result.refresh, alert: true });
+      setNotice({
+        text: result.recheck && !refusedSelection ? textMessage(copy.originalRefused, { reason: result.text }) : result.text,
+        refresh: result.refresh, alert: true,
+      });
       if (result.recheck) {
-        clearSelection();
+        if (refusedSelection) clearSelection();
         startControls?.retry();
       }
     } finally {
@@ -446,7 +456,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
         </dl>
       </section>}
       {!checked && <p>{startEligibilityCopy.formUnchecked}</p>}
-      <button type="submit" disabled={!body || pending || jobBusy || !checked}>
+      <button type="submit" ref={submitControl} disabled={!body || pending || jobBusy || !checked}>
         {resendInForm ? copy.retryOriginalStart
           : textMessage(copy.start, { workflow: selected ? workflowLabels[selected.workflows[0]!] : copy.workflowOption })}</button>
     </form>
@@ -454,7 +464,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
       {/* Keyed by role so a refusal inserts a fresh alert instead of retagging the status line. */}
       {notice && <p key={notice.alert ? 'alert' : 'status'} role={notice.alert ? 'alert' : 'status'} ref={noticeLine} tabIndex={-1}>{notice.text}</p>}
       {notice?.refresh && <button type="button" onClick={onRefresh}>{copy.refreshJob}</button>}
-      {retryOriginal && <button type="button" disabled={pending} onClick={() => { void send(retryOriginal); }}>
+      {retryOriginal && <button type="button" ref={standaloneResend} disabled={pending} onClick={() => { void send(retryOriginal); }}>
         {copy.retryOriginalStart}</button>}
       {startedPath && <a href={startedPath}>{copy.openStartedAttempt}</a>}
     </div>

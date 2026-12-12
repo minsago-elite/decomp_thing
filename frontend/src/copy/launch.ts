@@ -76,6 +76,7 @@ export const launchCopy = {
   "revisionUnavailable": "The selected revision is unavailable for this job. Refresh the job and choose another.",
   "uncertain": "The server did not confirm whether the attempt was recorded. Resend the same request to check its outcome.",
   "retryOriginalStart": "Resend original start request",
+  "originalRefused": "The server refused the original start request. {reason}",
   "jobUnavailable": "The server no longer starts attempts for this job; it may have been removed. Nothing was started. Refresh the job.",
   "recordedMismatch": "The server did not confirm the submitted configuration: the attempt it reports differs from this request, so it was not opened. Check this job's attempts before starting again.",
   "sessionLost": "The local session expired or was denied. Reconnect, then start again.",
