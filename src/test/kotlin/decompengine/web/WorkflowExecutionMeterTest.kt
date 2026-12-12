@@ -35,7 +35,7 @@ class WorkflowExecutionMeterTest {
         assertNull(meter.usage(3).toolCalls)
     }
 
-    @Test fun receiptCeilingDoesNotTruncateLaterCallsOrDoubleCountAnotherReceipt() {
+    @Test fun lateEventsCoveredByTheReceiptCeilingDoNotCountTwice() {
         val meter = WorkflowExecutionMeter(Path.of("reports"), true)
         val invocation = meter.invocation()
         val binding = AgentExecutionRequestBinding(AGENT_EXECUTION_CONTRACT_VERSION, "a".repeat(64), "b".repeat(64))
@@ -44,8 +44,40 @@ class WorkflowExecutionMeterTest {
         invocation.receipt(receipt)
         invocation.observe(AgentToolEvent(0, "later", "inert", AgentToolStatus.SUCCEEDED))
         invocation.receipt(receipt)
-        assertEquals(Int.MAX_VALUE.toULong() + 1uL, meter.usage(1).toolCalls)
-        assertTrue(meter.exceedsToolLimit(Int.MAX_VALUE.toULong()))
+        assertEquals(Int.MAX_VALUE.toULong(), meter.usage(1).toolCalls)
+        assertFalse(meter.exceedsToolLimit(Int.MAX_VALUE.toULong()))
+    }
+
+    @Test fun lateEventsReconcileWithTheLargestReceiptInEitherOrder() {
+        val meter = WorkflowExecutionMeter(Path.of("reports"), true)
+        val invocation = meter.invocation()
+        fun event(id: Long) = invocation.observe(AgentToolEvent(id, "tool-$id", "inert", AgentToolStatus.SUCCEEDED))
+        val binding = AgentExecutionRequestBinding(AGENT_EXECUTION_CONTRACT_VERSION, "a".repeat(64), "b".repeat(64))
+        fun report(n: Int) = invocation.receipt(AgentExecutionReceipt(binding, AgentExecutionOutcome.Returned(
+            AgentExecutionResult(AgentStopReason.COMPLETED, usage = AgentUsage(toolCalls = n)))))
+        event(1); event(2); report(3); report(2); event(2); event(3)
+        assertEquals(3uL, meter.usage(1).toolCalls)
+        assertFalse(meter.exceedsToolLimit(3uL))
+        event(4); report(4)
+        assertEquals(4uL, meter.usage(2).toolCalls)
+        assertTrue(meter.exceedsToolLimit(3uL))
+    }
+
+    @Test fun overflowStaysUnknownAndExhaustedAfterAnotherObservation() {
+        val count = WorkflowExecutionMeter.ObservedCount()
+        count.add(ULong.MAX_VALUE)
+        assertEquals(ULong.MAX_VALUE, count.value())
+        count.add(1uL)
+        count.add(1uL)
+        assertNull(count.value())
+        assertTrue(count.exceeds(ULong.MAX_VALUE))
+    }
+
+    @Test fun outOfRangeClockOmitsOnlyTheMeasurement() {
+        val clock = Clock.fixed(Instant.parse("+10000-01-01T00:00:00Z"), ZoneOffset.UTC)
+        val usage = WorkflowExecutionMeter(Path.of("reports"), true, clock = clock).usage(42)
+        assertEquals(42uL, usage.wallClockMs)
+        assertNull(usage.localMeasurement)
     }
 
     @Test fun measurementCarriesOnlyApplicableLocalFields() {

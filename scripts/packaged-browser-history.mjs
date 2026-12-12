@@ -297,7 +297,7 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   await ready(tab, `document.body.innerText.includes('revision_fixture_3')`, 'pinned earlier attempt reload');
   const progressEndpoint = `/nested/api/v1/jobs/${fixture.jobId}/runs/run_fixture_3`;
   let activityStreams = 0;
-  let lastStreamAfter;
+  let lastStreamAfter, lastStreamQuery;
   let activityPolls = 0;
   let lastPollAfter;
   cdp.on('Network.requestWillBeSent', event => {
@@ -306,6 +306,7 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
     const accept = event.request.headers.Accept ?? event.request.headers.accept ?? '';
     if (accept === 'text/event-stream') {
       activityStreams++;
+      lastStreamQuery = requestUrl.searchParams.getAll('after');
       lastStreamAfter = Object.entries(event.request.headers).find(([name]) => name.toLowerCase() === 'last-event-id')?.[1];
     }
     if (requestUrl.searchParams.get('transport') === 'poll') {
@@ -528,6 +529,7 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
     }
     assert.equal(activityPolls, pollingBeforeAppend + 1);
     assert.equal(lastPollAfter, finalCursor, 'Resume must acknowledge the final usage sample');
+    assert.ok(lastStreamQuery.every(cursor => cursor === finalCursor), 'A stream query must agree with Last-Event-ID');
     assert.equal(lastStreamAfter, finalCursor, 'The next stream must start after the same sample');
     assert.deepEqual(await evaluate(tab, activityRows), expectedRows);
     await evaluate(tab, `[...document.querySelectorAll('button')].find(b => b.textContent === 'Pause activity').click()`);

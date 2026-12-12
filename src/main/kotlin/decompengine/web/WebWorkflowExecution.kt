@@ -39,7 +39,7 @@ internal class WorkflowExecutionMeter(
 ) {
     // Missing observations and unrepresentable sums both project as unknown. Keep overflow
     // sticky so a later small receipt cannot restart a total or bypass a tool-call limit.
-    private class ObservedCount {
+    internal class ObservedCount {
         private var sum: ULong? = null
         private var overflow = false
 
@@ -74,13 +74,18 @@ internal class WorkflowExecutionMeter(
      */
     inner class Invocation internal constructor() {
         private val identities = HashSet<String>()
+        // A receipt can reach the meter before the corresponding events. Its excess
+        // covers subsequent distinct IDs until the event count overtakes the receipt.
+        private var reportedAhead = 0
         private var counted = 0
 
         fun observe(event: AgentExecutionEvent) {
             activity()
             if (event is AgentToolEvent) synchronized(this) {
                 if (identities.size < 100_000) {
-                    if (identities.add(event.toolCallId)) count(1)
+                    if (identities.add(event.toolCallId)) {
+                        if (reportedAhead > 0) reportedAhead-- else count(1)
+                    }
                 } else if (event.toolCallId !in identities) {
                     // Count each untracked event toward the limit. Its identity cannot be retained for later updates.
                     count(1, exactDelta = false)
@@ -91,7 +96,13 @@ internal class WorkflowExecutionMeter(
         fun receipt(receipt: AgentExecutionReceipt) {
             activity()
             val usage = (receipt.outcome as? AgentExecutionOutcome.Returned)?.result?.usage ?: return
-            synchronized(this) { usage.toolCalls?.let { reported -> count((reported - counted).coerceAtLeast(0)) } }
+            usage.toolCalls?.let { reported ->
+                synchronized(this) {
+                    val extra = (reported - counted).coerceAtLeast(0)
+                    reportedAhead += extra // bounded by counted + extra, at most Int.MAX_VALUE
+                    count(extra)
+                }
+            }
             usage.inputTokens?.let { inputTokens.add(it.toULong()) }
             usage.outputTokens?.let { outputTokens.add(it.toULong()) }
             usage.cachedInputTokens?.let { cachedInputTokens.add(it.toULong()) }
@@ -147,7 +158,8 @@ internal class WorkflowExecutionMeter(
             cachedInputTokens = cachedInputTokens.value(),
             toolCalls = observedCalls,
             wallClockMs = wallClockMillis.coerceAtLeast(0).toULong(),
-            localMeasurement = WorkflowLocalMeasurement(Instant.now(clock), if (observedCalls != null) listOf("wallClockMs", "toolCalls") else listOf("wallClockMs")),
+            localMeasurement = WorkflowLocalMeasurement(Instant.now(clock), if (observedCalls != null) listOf("wallClockMs", "toolCalls") else listOf("wallClockMs"))
+                .takeIf { it.hasWireTimestamp },
         )
     }
 
