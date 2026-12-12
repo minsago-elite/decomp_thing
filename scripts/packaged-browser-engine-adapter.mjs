@@ -108,3 +108,21 @@ export async function serveEngineAuditFixtures(packagedOrigin, fixtures, fulfill
       server.closeAllConnections();
     }) };
 }
+
+/** Exercise native same-document traversal after the router is mounted, with its Navigation API fallback. */
+export async function checkActivityTraversalFocus(page, origin, activityPath) {
+  await page.addInitScript(() => Object.defineProperty(window, 'navigation', { configurable: true, value: undefined }));
+  const saved = origin + activityPath + '?after=incomplete';
+  await page.goto(saved);
+  assert.equal(await page.evaluate(() => window.navigation), undefined);
+  const fresh = page.getByRole('link', { name: 'Open live activity explicitly' });
+  await fresh.press('Enter');
+  const live = page.getByRole('button', { name: 'Follow activity' });
+  await live.focus();
+  await page.goBack();
+  await page.waitForFunction(() => document.activeElement?.matches('a[href]') && document.activeElement.textContent === 'Open live activity explicitly');
+  assert.equal(page.url(), saved);
+  await page.goForward();
+  await page.waitForFunction(() => document.activeElement?.matches('button') && document.activeElement.textContent === 'Follow activity');
+  assert.equal(page.url(), origin + activityPath);
+}

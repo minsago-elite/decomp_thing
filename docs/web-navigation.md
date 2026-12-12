@@ -310,9 +310,10 @@ retained exploration and validation panels. The overview preserves its combined 
 Navigation and browser Back/Forward only select read-only views. A result-source link continues
 to use the revision recorded by that attempt; it never advances to the latest job revision.
 
-These routes implement the currently available attempt views. The full workspace Structure,
-Revisions, Artifacts and Git routes, URL-bound continuation/comparison state and physical
-scroll/selection restoration still require their original implementation and qualification.
+These routes implement the currently available attempt views, and their remaining query state is
+summarized in [job filter history](web-job-filter-history.md#attempt-url-state-summary). The Revisions
+and Git routes and their URL state belong to #583, and the job Artifacts catalog to #551. Scroll is
+not restored to a pixel offset; a restored target is focused and in view.
 
 
 ## Job snapshot page history
@@ -419,7 +420,8 @@ their original qualification; inert component controls do not close that scope.
 
 When Back or Forward changes the route, the shell still focuses its heading for
 the route announcement, with `preventScroll` so that focus does not scroll over
-the browser's own restored viewport. A new link navigation keeps the existing
+the browser's own restored viewport. When that viewport leaves the heading off
+screen, the heading is then revealed with the least scrolling (#495). A new link navigation keeps the existing
 heading scroll behavior. Query-only navigation keeps its existing focus policy;
 the shell does not replace browser scroll restoration or persist private data.
 The capture-phase history listener is removed with the shell, retains only one
@@ -434,7 +436,10 @@ or the full cross-resource scroll/selection acceptance.
 
 The run component subscribes to the router's URL directly. Validation metadata
 owns the validation/baseline/comparison query namespace; unrelated existing run
-query context is preserved. Namespace keys remain strictly parsed, and requests
+query context is preserved. The artifact catalog, exploration evidence, Activity
+category and build-log position keys, the shared address-length rule, focus after
+Back and Forward, and a summary of all attempt URL state are in
+[job filter history](web-job-filter-history.md#attempt-url-state-summary). Namespace keys remain strictly parsed, and requests
 and publication are fenced by the complete current URI. A legacy embedding
 without a router still uses its supplied navigation port or explicit local reads.
 The original discovery/sign-out and restart/obsolete-response controls remain
@@ -455,7 +460,9 @@ On the named attempt Activity route, **Open this paused activity window** explic
 opens `?after={opaqueCursor}&through={opaqueCursor}`. The first cursor is exclusive,
 the last is inclusive; both are server-issued journal positions. An optional
 `event={opaqueCursor}` selects an observation inside that verified window. Ordinary
-live delivery does not write history. Task substring input and retained output do
+live delivery does not write history. Window, event, and return-to-live links preserve the
+other query fields as written. When the resulting query would exceed 4,096 characters,
+the panel explains how to make room for the link. Task substring input and retained output do
 not enter this URL. The legacy combined overview keeps its existing live controls.
 
 Restoration reads one current snapshot and at most four bounded polling pages,
@@ -468,9 +475,9 @@ selection fields make no Activity request. A gap, missing selected event, mismat
 response or exhausted read bound preserves the URL and shows recovery. Retry is
 explicit. New route/client bindings abort and reject obsolete responses.
 
-This is an event-window foundation. Log ranges, task/session/revision evidence
-destinations, complete workspace addressing and physical scroll/focus/selection
-qualification remain with their existing open acceptance criteria.
+This is an event-window foundation. Build-log positions have their own keys on the
+Build log route ([build log position](web-job-filter-history.md#build-log-position)).
+Task, session and revision evidence destinations remain with their own issues.
 
 
 ## First source observation in history

@@ -10,7 +10,7 @@ import { usePrivateTransport } from '../session/PrivateTransport';
 import { ActivityRow } from './ActivityRow';
 import { ActivityStages } from './ActivityStages';
 import { useIdentityDigests } from './activityCorrelation';
-import { activityWindowCapacity, activityWindowLocation, activityWindowPageLimit, activityWindowSearch,
+import { activityWindowCapacity, activityWindowLocation, activityWindowPageLimit, activityWindowLinks,
   appendActivityWindowPage, invalidActivityWindow, type ActivityNavigation, type ActivityWindow } from './activityNavigation';
 
 /** Saved windows are read-only. They never enter the live follower or its reconnect loop. */
@@ -72,13 +72,16 @@ export function ActivityHistory({ jobId, runId, basePath, navigation, window, on
     return () => { controller.abort(); };
   }, [binding, client, jobId, runId, retry]);
   const path = runViewPath(basePath, jobId, runId, 'activity');
+  const links = activityWindowLinks(path, navigation.search);
+  const observations = state.rows.map(event => ({ event, href: links.saved({ ...window, event: event.cursor }) }));
   const identities = useIdentityDigests(state.snapshot?.run ?? null);
   return <section aria-labelledby="activity-history-title" aria-busy={state.loading}>
     <h2 id="activity-history-title">{copy.title}</h2>
     <p>{copy.boundary}</p>
     <p>{activityCopy.journalObservationsDoNotEstablishValidationOrAcceptanceMessageText}</p>
     <button type="button" disabled={state.loading} onClick={() => setRetry(value => value + 1)}>{copy.retry}</button>{' '}
-    <a href={path}>{copy.fresh}</a>
+    {links.live && <a href={links.live}>{copy.fresh}</a>}
+    {(!links.live || observations.some(row => row.href === null)) && <p>{copy.linkTooLong}</p>}
     {state.loading && <p role="status">{state.rows.length > 0 ? copy.refreshing : copy.loading}</p>}
     {state.error && <p role="alert">{state.error}</p>}
     {'deleted' in state && state.deleted && <p><a href={appPath(basePath, '/')}>{jobCopy.returnToJobs}</a></p>}
@@ -86,9 +89,9 @@ export function ActivityHistory({ jobId, runId, basePath, navigation, window, on
     {state.snapshot && <p>{displayMessage(copy.snapshot, { state: state.snapshot.run.state, acceptance: state.snapshot.run.acceptance })}</p>}
     {state.rows.length > 0 && <ActivityStages run={state.snapshot?.run ?? null} events={state.rows} />}
     <ol aria-label={copy.observations}>
-      {state.rows.map(event => <ActivityRow key={event.cursor!} event={event} basePath={basePath}
+      {observations.map(({ event, href }) => <ActivityRow key={event.cursor!} event={event} basePath={basePath}
         selected={window.event === event.cursor} identities={identities}
-        inspectionHref={`${path}${activityWindowSearch({ ...window, event: event.cursor })}`} />)}
+        {...(href ? { inspectionHref: href } : {})} />)}
     </ol>
   </section>;
 }

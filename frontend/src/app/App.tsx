@@ -5,6 +5,7 @@ import { message as displayMessage, textMessage } from '../shared/messages';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { LocationProvider, Route, Router, useLocation } from 'preact-iso/router';
 import { NotFound } from '../routes/NotFound';
+import { TraversalCapture } from '../shared/traversalCapture';
 import { ViewBoundary } from '../shared/ViewBoundary';
 import { AssetRecoveryNotice, BuildMismatchNotice } from '../shared/AssetRecoveryNotice';
 import { createReloadGuard } from './reloadGuard';
@@ -47,6 +48,14 @@ function ConnectionNotice({ availability }: { availability: ReturnType<typeof us
   </section>;
 }
 
+/** Scroll a still-focused heading into view only when the restored viewport left it off screen. */
+function revealIfHidden(heading: HTMLElement) {
+  if (document.activeElement !== heading || !heading.isConnected) return;
+  const rect = heading.getBoundingClientRect();
+  if (rect.height > 0 && rect.bottom > 0 && rect.top < window.innerHeight) return;
+  heading.scrollIntoView?.({ block: 'nearest' });
+}
+
 function Shell({ basePath, guard, identity, recovery, reload, session }: ShellProps) {
   const sessionState = useSession(session);
   const availability = useBrowserAvailability();
@@ -78,16 +87,23 @@ function Shell({ basePath, guard, identity, recovery, reload, session }: ShellPr
   const navigationToggle = useRef<HTMLButtonElement>(null);
   const pendingNavigationFocus = useRef<'toggle' | 'link' | null>(null);
   const focusedPath = useRef<string | null>(null);
+  // One re-check after the traversal's task, for a viewport the browser restores after this render.
+  const revealTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useLayoutEffect(() => () => { if (revealTimer.current !== null) clearTimeout(revealTimer.current); }, []);
   // A history traversal keeps the viewport restored by the browser. Route focus
   // still announces its heading, without scrolling that heading into view again.
+  // This child mounts its layout effect before LocationProvider installs the router's popstate listener.
+  // Later mounts (including lazy routes) can therefore capture the departing DOM in all engines.
+  const captures = useMemo(() => new Set<() => void>(), []);
   const historyFocusPath = useRef<string | null>(null);
   useLayoutEffect(() => {
     const traversed = () => {
+      for (const capture of captures) capture();
       historyFocusPath.current = window.location.pathname.replace(/\/+$/g, '') || '/';
     };
     window.addEventListener('popstate', traversed, true);
     return () => window.removeEventListener('popstate', traversed, true);
-  }, []);
+  }, [captures]);
   const [loading, setLoading] = useState(false);
   const [narrowNavigation, setNarrowNavigation] = useState(() => window.matchMedia?.('(width < 48rem)').matches ?? false);
   const [navigationOpen, setNavigationOpen] = useState(false);
@@ -130,14 +146,26 @@ function Shell({ basePath, guard, identity, recovery, reload, session }: ShellPr
     const heading = main.current?.querySelector('h1');
     if (!heading) return; // A lazy route will call viewReady after its heading commits.
     if (!heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1');
-    heading.focus({ preventScroll: historyFocusPath.current === path || recovery.snapshot() !== 'ready' });
+    const traversed = historyFocusPath.current === path;
+    heading.focus({ preventScroll: traversed || recovery.snapshot() !== 'ready' });
     historyFocusPath.current = null;
     focusedPath.current = path;
+    // The browser's restored viewport is kept when the heading is visible in it. An entry saved scrolled below its
+    // heading would otherwise leave the focused heading off screen, so it is revealed with the least scrolling (#495).
+    if (traversed) {
+      revealIfHidden(heading);
+      if (revealTimer.current !== null) clearTimeout(revealTimer.current);
+      revealTimer.current = setTimeout(() => { revealTimer.current = null; revealIfHidden(heading); }, 0);
+    }
   }
 
+  const lastRoutePath = useRef<string | null>(null);
   useLayoutEffect(() => {
     document.title = textMessage(copy.documentTitle, { page: pageTitle });
     setNavigationOpen(false);
+    // A new route has not had its heading focused yet, even when a quick Back returns to the path focused before it
+    // and the route in between never rendered its heading (#495).
+    if (lastRoutePath.current !== location.path) { focusedPath.current = null; lastRoutePath.current = location.path; }
     focusRouteHeading(location.url);
   }, [pageTitle, location.path]);
 
@@ -173,7 +201,7 @@ function Shell({ basePath, guard, identity, recovery, reload, session }: ShellPr
   }
 
   return (
-    <>
+    <TraversalCapture.Provider value={captures}>
       <a class="skip-link" href="#main" onClick={() => main.current?.focus()}>{copy.skipToContent}</a>
       <header class="app-header">
         <a class="brand" href={homePath} aria-label={copy.decompWorkbenchHome}>
@@ -246,7 +274,7 @@ function Shell({ basePath, guard, identity, recovery, reload, session }: ShellPr
         </main>
       </div>
       <footer class="app-footer">{copy.sourceAndValidationEvidenceStayConnectedToTheirRevision}</footer>
-    </>
+    </TraversalCapture.Provider>
   );
 }
 

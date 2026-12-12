@@ -179,6 +179,35 @@ it('states unsupported or exceeded models explicitly instead of an empty success
   auth.dispose();
 });
 
+it('restores focus when traversal removes a Structure entity reference', async () => {
+  const auth = await session();
+  const detail = fixture<EntityDetail>('entity-detail-function-references');
+  const path = `${revision}/functions/${detail.entity!.selector}`;
+  history.replaceState(null, '', path + '?structureVersion=' + detail.structureVersion);
+  transport.get.mockResolvedValue({ data: detail });
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByRole('link', { name: 'helper' });
+    fireEvent.click(screen.getByRole('button', { name: copy.refresh }));
+    await waitFor(() => expect(location.search).toBe(''));
+    const title = screen.getByRole('heading', { name: copy.entityTitles.function, level: 1 });
+    for (const [direction, moveFocus] of [['back', false], ['forward', false], ['back', true]] as const) {
+      const reference = await screen.findByRole('link', { name: 'helper' });
+      reference.focus();
+      let finish: (() => void) | undefined;
+      transport.get.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ data: detail }); }));
+      await act(() => { history[direction](); });
+      await waitFor(() => expect(finish).toBeDefined());
+      expect(reference.isConnected).toBe(false);
+      const destination = moveFocus ? screen.getByRole('link', { name: copy.returnAttempt }) : title;
+      if (moveFocus) destination.focus();
+      await act(() => { finish!(); });
+      await screen.findByRole('link', { name: 'helper' });
+      expect(document.activeElement).toBe(destination);
+    }
+  } finally { auth.dispose(); }
+});
+
 it('shows entity facts with bounded previews, revision-scoped cross links and unrecorded families', async () => {
   const auth = await session();
   const detail = fixture<EntityDetail>('entity-detail-function-references');
@@ -423,5 +452,181 @@ it('uses identical count units for non-BMP structure preview text and its advert
     render(<App basePath="/nested" session={auth} />);
     const expected = copy.textTruncated.replace('{shown}', String(text.length)).replace('{total}', '5000');
     await screen.findByText(expected);
+  } finally { auth.dispose(); }
+});
+
+it('restores the function filters, sort and page cursor through Back, Forward and reload with the form in step', async () => {
+  const auth = await session();
+  const filtered = { ...inventory, matchedFunctions: 5 };
+  const last = { ...inventory, items: inventory.items.slice(0, 2), page: { ...inventory.page, nextCursor: null } };
+  transport.get.mockImplementation((_kind, path) => Promise.resolve({ data: path.includes('cursor=') ? last : path.includes('search=help') ? filtered : inventory }));
+  history.replaceState(null, '', `${revision}/functions`);
+  const filters = '?sort=name&search=help&evidence=unresolved';
+  const traverse = async (direction: 'back' | 'forward', search: string) => {
+    await act(() => { if (direction === 'back') history.back(); else history.forward(); });
+    await waitFor(() => expect(location.search).toBe(search));
+  };
+  const form = () => ({ search: screen.getByRole<HTMLInputElement>('searchbox', { name: copy.search }).value,
+    evidence: screen.getByRole<HTMLSelectElement>('combobox', { name: copy.evidenceFilter }).value,
+    sort: screen.getByRole<HTMLSelectElement>('combobox', { name: copy.sort }).value });
+  try {
+    const view = render(<App basePath="/nested" session={auth} />);
+    await screen.findByText('Showing 1–3 of 5 matching functions (5 recorded).');
+    const initial = form();
+    fireEvent.input(screen.getByRole('searchbox', { name: copy.search }), { target: { value: 'help' } });
+    fireEvent.change(screen.getByRole('combobox', { name: copy.evidenceFilter }), { target: { value: 'unresolved' } });
+    fireEvent.change(screen.getByRole('combobox', { name: copy.sort }), { target: { value: 'name' } });
+    fireEvent.click(screen.getByRole('button', { name: copy.apply }));
+    await waitFor(() => expect(location.search).toBe(filters));
+    fireEvent.click(await screen.findByRole('button', { name: copy.next }));
+    const paged = `${filters}&cursor=${inventory.page.nextCursor}`;
+    await waitFor(() => expect(location.search).toBe(paged));
+    await screen.findByText('Showing 4–5 of 5 matching functions (5 recorded).');
+
+    screen.getByRole('button', { name: copy.first }).focus();
+    await traverse('back', filters);
+    await screen.findByText('Showing 1–3 of 5 matching functions (5 recorded).');
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: copy.results }));
+    expect(form()).toEqual({ search: 'help', evidence: 'unresolved', sort: 'name' });
+    await traverse('back', '');
+    await waitFor(() => expect(form()).toEqual(initial));
+    await traverse('forward', filters);
+    await waitFor(() => expect(form()).toEqual({ search: 'help', evidence: 'unresolved', sort: 'name' }));
+    screen.getByRole('button', { name: copy.next }).focus();
+    await traverse('forward', paged);
+    await screen.findByText('Showing 4–5 of 5 matching functions (5 recorded).');
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: copy.results }));
+    view.unmount(); transport.get.mockClear();
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText('Showing 4–5 of 5 matching functions (5 recorded).');
+    expect(form()).toEqual({ search: 'help', evidence: 'unresolved', sort: 'name' });
+    expect(transport.get).toHaveBeenCalledWith('functionInventory',
+      `${api}/functions?sort=name&search=help&evidence=unresolved&cursor=${inventory.page.nextCursor}&limit=100`, expect.anything());
+  } finally { auth.dispose(); }
+}, 15000);
+
+it('reveals a surviving Structure heading on Back between function filters', async () => {
+  const auth = await session();
+  transport.get.mockResolvedValue({ data: inventory });
+  history.replaceState(null, '', revision + '/functions');
+  history.pushState(null, '', revision + '/functions?search=help');
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByText('Showing 1–3 of 5 matching functions (5 recorded).');
+    const heading = screen.getByRole('heading', { level: 1 });
+    heading.focus();
+    let top = -400;
+    vi.spyOn(heading, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0, top, 200, 40));
+    const reveal = vi.fn(() => { top = 20; });
+    Object.defineProperty(heading, 'scrollIntoView', { configurable: true, value: reveal });
+    await act(() => { history.back(); });
+    await waitFor(() => expect(location.search).toBe(''));
+    await waitFor(() => expect(reveal).toHaveBeenCalledWith({ block: 'nearest' }));
+    expect(document.activeElement).toBe(heading);
+    expect(heading.getBoundingClientRect().top).toBe(20);
+  } finally { auth.dispose(); }
+}, 15000);
+
+it('restores the module detail owned-kind selection through Back, Forward and reload', async () => {
+  const auth = await session();
+  const detail = fixture<ModuleDetail>('module-detail');
+  transport.get.mockImplementation((_kind, path) => {
+    const kind = new URL(path, 'https://structure.invalid').searchParams.get('kind') ?? 'functions';
+    return Promise.resolve({ data: { ...detail, owned: { ...detail.owned, kind } } });
+  });
+  const module = `${revision}/modules/extra`;
+  history.replaceState(null, '', module);
+  const shown = (kind: 'functions' | 'globals') => screen.findByRole('table', { name: copy.ownedKinds[kind] });
+  const traverse = async (direction: 'back' | 'forward', search: string) => {
+    await act(() => { if (direction === 'back') history.back(); else history.forward(); });
+    await waitFor(() => expect(location.search).toBe(search));
+  };
+  try {
+    const view = render(<App basePath="/nested" session={auth} />);
+    await shown('functions');
+    fireEvent.click(screen.getByRole('link', { name: copy.ownedKinds.globals }));
+    await waitFor(() => expect(location.search).toBe('?kind=globals'));
+    await shown('globals');
+    expect(screen.getByRole('link', { name: copy.ownedKinds.globals }).getAttribute('aria-current')).toBe('page');
+    await traverse('back', ''); await shown('functions');
+    await traverse('forward', '?kind=globals'); await shown('globals');
+    view.unmount(); transport.get.mockClear();
+    render(<App basePath="/nested" session={auth} />);
+    await shown('globals');
+    expect(transport.get.mock.calls.every(([, path]) => path.includes('kind=globals'))).toBe(true);
+  } finally { auth.dispose(); }
+}, 15000);
+
+it.each(['modules', 'modules/extra'])('hands pagination focus to restored %s results and respects a move during Forward', async path => {
+  const auth = await session();
+  const owned = path === 'modules/extra';
+  const module = fixture<ModuleDetail>('module-detail'), modules = fixture<ModuleInventory>('module-inventory');
+  const cursor = inventory.page.nextCursor!;
+  if (owned) module.owned!.page.nextCursor = cursor;
+  else modules.page.nextCursor = cursor;
+  const first = owned ? module : modules;
+  const last = owned ? { ...module, owned: { ...module.owned!, page: { ...module.owned!.page, nextCursor: null } } }
+    : { ...modules, page: { ...modules.page, nextCursor: null } };
+  transport.get.mockImplementation((_kind, route) => Promise.resolve({ data: route.includes('cursor=') ? last : first }));
+  history.replaceState(null, '', revision + '/' + path);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    fireEvent.click(await screen.findByRole('button', { name: copy.next }));
+    const start = await screen.findByRole('button', { name: copy.first });
+    await waitFor(() => expect(start).toHaveProperty('disabled', false));
+    start.focus();
+    await act(() => { history.back(); });
+    const title = owned ? copy.ownedTitle : copy.moduleResults;
+    await waitFor(() => {
+      expect(location.search).toBe('');
+      expect(document.activeElement).toBe(screen.getByRole('heading', { name: title }));
+    });
+
+    let finish: (() => void) | undefined;
+    transport.get.mockImplementation(() => new Promise(resolve => { finish = () => resolve({ data: last }); }));
+    screen.getByRole('button', { name: copy.next }).focus();
+    await act(() => { history.forward(); });
+    await waitFor(() => expect(finish).toBeDefined());
+    const link = screen.getByRole('link', { name: copy.returnAttempt });
+    link.focus();
+    await act(() => { finish!(); });
+    await screen.findByRole('heading', { name: title });
+    expect(document.activeElement).toBe(link);
+  } finally { auth.dispose(); }
+});
+
+it.each(['functions', 'modules', 'modules/extra'])('restores focus from a removed %s link after a held Back read', async path => {
+  const auth = await session();
+  const owned = path === 'modules/extra';
+  const data = owned ? fixture<ModuleDetail>('module-detail') : path === 'modules' ? fixture<ModuleInventory>('module-inventory') : inventory;
+  const title = owned ? copy.ownedTitle : path === 'modules' ? copy.moduleResults : copy.results;
+  history.replaceState(null, '', revision + '/' + path);
+  history.pushState(null, '', revision + '/' + path + (owned ? '?kind=functions' : '?cursor=' + inventory.page.nextCursor!));
+  transport.get.mockResolvedValue({ data });
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    const tableName = owned ? copy.ownedKinds.functions : path === 'modules' ? copy.modulesTitle : copy.functionsTitle;
+    const resultLink = () => owned ? screen.getByRole('link', { name: copy.ownedKinds.globals })
+      : within(screen.getByRole('table', { name: tableName })).getAllByRole('link')[0]!;
+    await screen.findByRole('table', { name: tableName });
+    const link = resultLink();
+    link.focus();
+    let finish: (() => void) | undefined;
+    transport.get.mockImplementation(() => new Promise(resolve => { finish = () => resolve({ data }); }));
+    await act(() => { history.back(); });
+    await waitFor(() => expect(finish).toBeDefined());
+    expect(link.isConnected).toBe(false);
+    await act(() => { finish!(); });
+    const restored = await screen.findByRole('heading', { name: title });
+    await waitFor(() => expect(document.activeElement).toBe(restored));
+    resultLink().focus();
+    finish = undefined;
+    await act(() => { history.forward(); });
+    await waitFor(() => expect(finish).toBeDefined());
+    const elsewhere = screen.getByRole('link', { name: copy.returnAttempt });
+    elsewhere.focus();
+    await act(() => { finish!(); });
+    await screen.findByRole('table', { name: tableName });
+    expect(document.activeElement).toBe(elsewhere);
   } finally { auth.dispose(); }
 });
