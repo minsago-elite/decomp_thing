@@ -959,15 +959,11 @@ jobs:
       - name: Verify bounded Gradle plugin resolution for archival builds
         timeout-minutes: 12
         run: JAVA_HOME="$JAVA_HOME_21_X64" python3 -B scripts/test-archival-gradle-resolution.py
-      - name: Download the verified Gradle repository
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: ./.github/actions/use-verified-gradle-repository
         with:
-          artifact-ids: ${{ needs.gradle-dependency-verification.outputs.repository-artifact-id }}
-          # Extract into path itself rather than a per-artifact subdirectory.
-          merge-multiple: true
-          path: build/gradle-verified-repository
-      - name: Validate the verified Gradle repository
-        run: python3 -I -B scripts/gradle-verification-metadata.py validate-repository gradle/verification-metadata.xml gradle/verification-signatures.tsv "$DECOMP_ARCHIVAL_GRADLE_REPOSITORY"
+          artifact-id: ${{ needs.gradle-dependency-verification.outputs.repository-artifact-id }}
+          manifest-sha256: ${{ needs.gradle-dependency-verification.outputs.repository-manifest-sha256 }}
+          configure-gradle: 'false'
       - run: scripts/validate-archival-docker.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()

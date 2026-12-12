@@ -480,7 +480,7 @@ class Invocations(unittest.TestCase):
                          ("scripts/gradle-dependency-verification.sh", "finalize"),
                          ("scripts/gradle-dependency-verification.sh", "check")):
             self.assertIn(expected, seen)
-        for source in (provision, consumer, ".github/workflows/ci.yml"):
+        for source in (provision, consumer):
             self.assertEqual(1, sum(1 for s, _, c, _ in found if (s, c) == (source, "validate-repository")), source)
 
     def test_the_lint_detects_a_missing_argument(self):

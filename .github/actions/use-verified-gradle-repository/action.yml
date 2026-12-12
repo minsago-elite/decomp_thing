@@ -7,6 +7,9 @@ inputs:
   manifest-sha256:
     description: SHA-256 of the verified repository manifest
     required: true
+  configure-gradle:
+    description: Install the exclusive resolver in the job's Gradle home
+    default: 'true'
 runs:
   using: composite
   steps:
@@ -27,7 +30,7 @@ runs:
         artifact-ids: ${{ inputs.artifact-id }}
         digest-mismatch: error
         path: build/gradle-verified-repository
-    - name: Validate and use the verified repository
+    - name: Validate the verified repository
       shell: bash
       env:
         EXPECTED_MANIFEST_SHA256: ${{ inputs.manifest-sha256 }}
@@ -37,5 +40,10 @@ runs:
         python3 -I -B scripts/gradle-verification-metadata.py validate-repository gradle/verification-metadata.xml gradle/verification-signatures.tsv "$repository"
         printf '%s  %s\n' "$EXPECTED_MANIFEST_SHA256" "$repository/verified-repository.sha256" | sha256sum --strict --check
         chmod -R a-w "$repository"
+    - name: Install the exclusive Gradle resolver
+      if: inputs.configure-gradle == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
         install -D -m 0444 scripts/gradle-verified-repository.init.gradle.kts "$GRADLE_USER_HOME/init.d/verified-repository.init.gradle.kts"
-        printf 'DECOMP_GRADLE_VERIFIED_REPOSITORY=%s\n' "$repository" >> "$GITHUB_ENV"
+        printf 'DECOMP_GRADLE_VERIFIED_REPOSITORY=%s/build/gradle-verified-repository\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
