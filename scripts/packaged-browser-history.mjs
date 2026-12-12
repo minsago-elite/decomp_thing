@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { nativeDownloadByClick } from './packaged-browser-native-download.mjs';
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
@@ -98,7 +99,7 @@ export async function seedHistory(root, { includeAccepted = false } = {}) {
   return { jobId, directory, retained, count: attempts.length, reportPath, exploration, progressPath, progress, acceptedRevision, acceptedSources };
 }
 
-export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready, browserOrigin }) {
+export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready, waitFor, browserOrigin }) {
   const tab = await makeTarget();
   const path = `/nested/jobs/${fixture.jobId}/runs`;
   const { runId, revisionId, sourceSha256 } = fixture.acceptedRevision;
@@ -120,7 +121,10 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
     'accepted attempt evidence with its source link');
   const evidenceFacts = await evaluate(tab, facts('dl.job-facts dt'));
   assert.equal(evidenceFacts['Attempt identity'], runId);
-  assert.equal(evidenceFacts.Acceptance, 'accepted');
+  // The attempt's own acceptance stays a named fact: readable copy beside its exact recorded protocol value (#502).
+  assert.equal(evidenceFacts['Recorded acceptance'], 'Accepted (accepted)');
+  assert.equal(await evaluate(tab, `[...document.querySelectorAll('dl.job-facts dt')].find(dt => dt.textContent.trim() === 'Recorded acceptance')
+    ?.nextElementSibling.querySelector('code')?.textContent ?? null`), 'accepted');
   assert.equal(evidenceFacts['Result revision'], revisionId);
   const beforeSources = tab.requests.length;
   await evaluate(tab, `(${revisionSourceLink}).click()`);
@@ -155,6 +159,42 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   assert.deepEqual(await evaluate(tab, rows), secondPage);
   assert.equal(await evaluate(tab, `document.querySelector('a[aria-label="Result revision sources of revision revision_fixture_3 from attempt run_fixture_3"]')?.getAttribute('href')`),
     `${path}/run_fixture_3/revisions/revision_fixture_3/sources/root`);
+  const earlierCatalog = `${path}/run_fixture_3/evidence?artifacts=run`;
+  const artifactLink = `document.querySelector('ul[aria-label="Recorded attempts"] a[aria-label="Artifacts for attempt run_fixture_3"]')`;
+  assert.equal(await evaluate(tab, `(${artifactLink}).getAttribute('href')`), earlierCatalog);
+  const catalogEndpoint = `/nested/api/v1/jobs/${fixture.jobId}/artifacts`;
+  let catalogReads = 0, matchingCatalogReads = 0;
+  // The shared request report omits query strings. Check this page's filter on the live event.
+  const stopCatalogCapture = cdp.on('Network.requestWillBeSent', ({ request }) => {
+    const url = new URL(request.url);
+    if (!url.pathname.endsWith('/artifacts')) return;
+    catalogReads++;
+    if (request.method === 'GET' && url.origin === browserOrigin && url.pathname === catalogEndpoint &&
+        url.searchParams.size === 2 && url.searchParams.get('runId') === 'run_fixture_3' && url.searchParams.get('limit') === '50') matchingCatalogReads++;
+  }, tab.sessionId);
+  try {
+    await evaluate(tab, `(${artifactLink}).click()`);
+    await ready(tab, `location.pathname + location.search === '${earlierCatalog}' &&
+      [...document.querySelectorAll('ul[aria-label="Retained artifacts"] h3')].some(h => h.textContent === 'Exploration report')`, 'earlier attempt catalog from its history row');
+  } finally { stopCatalogCapture(); }
+  assert.equal(catalogReads, 1, 'History should open one catalog page');
+  assert.equal(matchingCatalogReads, 1, 'The catalog read should name the selected attempt and page size');
+  const standing = `document.querySelector('section[aria-labelledby="attempt-standing-title"]')`;
+  const compare = `(${standing}).querySelector('button')`;
+  assert.equal(await evaluate(tab, `(${compare}).textContent`), 'Compare with the job record');
+  await evaluate(tab, `(${compare}).click()`);
+  await ready(tab, `!!(${standing}).querySelector('dl[aria-label="Attempt standing in the job"]')`, 'earlier attempt compared with the job record');
+  const comparison = await evaluate(tab, facts('dl[aria-label="Attempt standing in the job"] dt'));
+  assert.ok(comparison.Position.includes('Earlier attempt. The latest recorded attempt is run_fixture_54.'));
+  assert.ok(comparison['Accepted reconstruction'].includes(`The job’s accepted revision is ${revisionId}, recorded by another attempt.`));
+  await evaluate(tab, `(${standing}).querySelector('a[href="/nested/jobs/${fixture.jobId}"]').click()`);
+  await ready(tab, `!!(${acceptedEvidence})`, 'accepted job link after comparing the earlier attempt');
+  assert.equal(await evaluate(tab, `(${acceptedEvidence}).getAttribute('href')`), evidencePath);
+  await evaluate(tab, 'history.back()');
+  await ready(tab, `location.pathname + location.search === '${earlierCatalog}' && !!document.getElementById('artifact-catalog-title')`, 'Back to earlier attempt artifacts');
+  await evaluate(tab, 'history.back()');
+  await ready(tab, `location.pathname === '${path}' && (${rows}).length === 5`, 'Back to the saved history page after comparing');
+  assert.deepEqual(await evaluate(tab, rows), secondPage);
   await evaluate(tab, `document.querySelector('a[href="${path}/run_fixture_3/evidence"]').click()`);
   await ready(tab, `location.pathname === '${path}/run_fixture_3/evidence' && document.querySelector('h1')?.textContent === 'Attempt evidence' && document.body.innerText.includes('revision_fixture_3')`, 'earlier attempt evidence view from history');
   await evaluate(tab, 'history.back()');
@@ -460,17 +500,14 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   assert.ok(chartAccessibility.nodes.some(node => ['img', 'image'].includes(node.role?.value)
     && node.name?.value === 'Observed output signature counts'), 'The chart must have its accessible image name in the browser accessibility tree');
   assert.equal(await fs.readFile(fixture.reportPath, 'utf8'), fixture.exploration);
-  const downloads = join(fixture.directory, '..', '..', 'browser downloads');
-  await fs.mkdir(downloads, { mode: 0o700 });
-  await cdp.call('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads });
-  await evaluate(tab, `document.querySelector('a[download="exploration.json"]').click()`);
-  const downloaded = join(downloads, 'exploration.json');
-  const deadline = Date.now() + 15000;
-  while (!(await fs.stat(downloaded).then(() => true, () => false))) {
-    assert.ok(Date.now() < deadline, 'Native report download did not complete');
-    await new Promise(resolve => setTimeout(resolve, 50));
-  }
-  assert.equal(await fs.readFile(downloaded, 'utf8'), fixture.exploration);
+  const reportLinkText = 'Download observed exploration JSON';
+  assert.equal(await evaluate(tab, `document.querySelector('a[download="exploration.json"]')?.textContent`), reportLinkText);
+  const reportDownload = await nativeDownloadByClick({
+    cdp, tab, evaluate, waitFor, directory: join(fixture.directory, '..', '..', 'browser downloads'),
+    text: reportLinkText, expectedFilename: 'exploration.json',
+    expected: Buffer.from(fixture.exploration), timeout: 15_000,
+  });
+  assert.equal(await fs.readFile(fixture.reportPath, 'utf8'), fixture.exploration);
   assert.equal(await evaluate(tab, 'location.pathname'), `${path}/run_fixture_3`);
   await evaluate(tab, `[...document.querySelectorAll('a')].find(a => a.textContent === 'Open previous attempt').click()`);
   await ready(tab, `document.body.innerText.includes('PROCESS_INTERRUPTED')`, 'previous interrupted attempt');
@@ -512,10 +549,12 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   assert.deepEqual(tab.exceptions, []);
   return { activityUi: { emptyCutoverSnapshotAndSseResume: true, emptyCutoverFixtureRestored: true, expiredCursorShowsGap: true, explicitGapRecovery: true, appendedObservationViaSseWithoutPolling: true, appendedFixtureRestored: true, pausedReceiptAgeAdvances: true, receiptAgeIsNotSourceAge: true, exactObservedUsage: true, explicitUsageUnitsAndProvenance: true, durationWithoutRounding: true, missingPricingBasis: true, backgroundSuspendsReads: true, offlineSuspendsReads: true, recoveryReconcilesSnapshot: true, recoveryPreservesRows: true, lastReceivedTime: true, categoryAndTaskFilters: true, filtersPreserveCursor: true, exactAttemptLinks: true, correlationReferences: true, narrowViewport: 320, firstPage: 200, continuationPage: 5, keyboardStart: true, focusPreserved: true, pauseStopsPolling: true, resumeWithoutDuplicates: true, navigationStopsPolling: true, privateTextWithheld: true, politeStatusOnly: true }, progressPolling: true, nativeEventSourceMatchesPolling: true, targetPollingQuery: true, cursorAliasPreservesPage: true, privateProseAbsentFromResponses: true, privatePathsAbsentFromResponses: true, presentationOmissionsCounted: true, progressBytesRestoredAfterControlledAppend: true, fixtureAttempts: 55, firstPage: 50, secondPage: 5, exactOrder: true, cursorReload: true, historyPageAndAttemptViewBackForward: true,
     acceptedEvidenceToSources: { jobId: fixture.jobId, runId, revisionId, sourceSha256, sourcesEndpoint, populatedDirectory: true },
+    earlierAttemptCatalog: { runId: 'run_fixture_3', endpoint: catalogEndpoint, requests: catalogReads },
+    earlierAttemptComparison: { latestRunId: 'run_fixture_54', acceptedRevisionId: revisionId, acceptedEvidencePath: evidencePath },
     earlierAttemptReload: true, previousInterruptedAttempt: true, exactUnsignedUsage: true,
     unacceptedCandidate: true, explorationSummary: true, explorationChart: { accessibleName: true, reportAndRunIdentityDescribed: true,
       measurementAndDenominatorTable: true, noProgramCoverageClaim: true, accessibilityTreeRole: true },
-    nativeReportDownload: true, downloadedBytesMatch: true, reportBytesUnchanged: true, readPhaseRetainedBytesUnchanged: true,
+    reportDownload, nativeReportDownload: true, downloadedBytesMatch: true, reportBytesUnchanged: true, readPhaseRetainedBytesUnchanged: true,
     pinUi: { readBeforeChange: true, pinAndUnpinReconciled: true, auditedBrowserActor: true, otherAttemptDataPreserved: true },
     mutationRequests: 2, executionStarted: false };
 }
