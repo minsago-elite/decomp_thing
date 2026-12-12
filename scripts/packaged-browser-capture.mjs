@@ -87,7 +87,7 @@ export function validatePng(bytes, { width = SCREENSHOT_WIDTH, height = SCREENSH
  * otherwise resize the layout viewport and reflow the measured figure); its
  * dimensions are checked by the caller, and it returns the written PNG bytes.
  */
-export function createCapture({ cdp, directory, ledger, targetIndex = () => null, now = Date.now }) {
+export function createCapture({ cdp, directory, ledger, targetIndex = () => null, now = Date.now, guard }) {
   async function shoot(target, name, phase, dimensions, params) {
     if (typeof name !== 'string' || basename(name) !== name || !name.endsWith('.png')) throw new Error(`Unsafe screenshot name: ${name}`);
     if (dimensions !== null && (!Number.isSafeInteger(dimensions.width) || dimensions.width <= 0
@@ -99,6 +99,12 @@ export function createCapture({ cdp, directory, ledger, targetIndex = () => null
     let method = 'Page.bringToFront';
     try {
       await cdp.call(method, {}, target.sessionId, { label: name });
+      if (guard) {
+        method = 'guard';
+        if (await guard(target, { name, phase }) !== true) {
+          throw new Error('Screenshot excluded: uncleared fragment, unavailable page or sensitive content');
+        }
+      }
       method = 'Page.captureScreenshot';
       const { data } = await cdp.call(method, params, target.sessionId, { label: name });
       method = 'validate';

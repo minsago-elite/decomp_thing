@@ -411,7 +411,10 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
     'accepted attempt evidence with its source link');
   const evidenceFacts = await evaluate(tab, facts('dl.job-facts dt'));
   assert.equal(evidenceFacts['Attempt identity'], runId);
-  assert.equal(evidenceFacts.Acceptance, 'accepted');
+  // The attempt's own acceptance stays a named fact: readable copy beside its exact recorded protocol value (#502).
+  assert.equal(evidenceFacts['Recorded acceptance'], 'Accepted (accepted)');
+  assert.equal(await evaluate(tab, `[...document.querySelectorAll('dl.job-facts dt')].find(dt => dt.textContent.trim() === 'Recorded acceptance')
+    ?.nextElementSibling.querySelector('code')?.textContent ?? null`), 'accepted');
   assert.equal(evidenceFacts['Result revision'], revisionId);
   const beforeSources = tab.requests.length;
   await evaluate(tab, `(${revisionSourceLink}).click()`);
@@ -447,6 +450,42 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   assert.deepEqual(await evaluate(tab, rows), secondPage);
   assert.equal(await evaluate(tab, `document.querySelector('a[aria-label="Result revision sources of revision revision_fixture_3 from attempt run_fixture_3"]')?.getAttribute('href')`),
     `${path}/run_fixture_3/revisions/revision_fixture_3/sources/root`);
+  const earlierCatalog = `${path}/run_fixture_3/evidence?artifacts=run`;
+  const artifactLink = `document.querySelector('ul[aria-label="Recorded attempts"] a[aria-label="Artifacts for attempt run_fixture_3"]')`;
+  assert.equal(await evaluate(tab, `(${artifactLink}).getAttribute('href')`), earlierCatalog);
+  const catalogEndpoint = `/nested/api/v1/jobs/${fixture.jobId}/artifacts`;
+  let catalogReads = 0, matchingCatalogReads = 0;
+  // The shared request report omits query strings. Check this page's filter on the live event.
+  const stopCatalogCapture = cdp.on('Network.requestWillBeSent', ({ request }) => {
+    const url = new URL(request.url);
+    if (!url.pathname.endsWith('/artifacts')) return;
+    catalogReads++;
+    if (request.method === 'GET' && url.origin === browserOrigin && url.pathname === catalogEndpoint &&
+        url.searchParams.size === 2 && url.searchParams.get('runId') === 'run_fixture_3' && url.searchParams.get('limit') === '50') matchingCatalogReads++;
+  }, tab.sessionId);
+  try {
+    await evaluate(tab, `(${artifactLink}).click()`);
+    await ready(tab, `location.pathname + location.search === '${earlierCatalog}' &&
+      [...document.querySelectorAll('ul[aria-label="Retained artifacts"] h3')].some(h => h.textContent === 'Exploration report')`, 'earlier attempt catalog from its history row');
+  } finally { stopCatalogCapture(); }
+  assert.equal(catalogReads, 1, 'History should open one catalog page');
+  assert.equal(matchingCatalogReads, 1, 'The catalog read should name the selected attempt and page size');
+  const standing = `document.querySelector('section[aria-labelledby="attempt-standing-title"]')`;
+  const compare = `(${standing}).querySelector('button')`;
+  assert.equal(await evaluate(tab, `(${compare}).textContent`), 'Compare with the job record');
+  await evaluate(tab, `(${compare}).click()`);
+  await ready(tab, `!!(${standing}).querySelector('dl[aria-label="Attempt standing in the job"]')`, 'earlier attempt compared with the job record');
+  const comparison = await evaluate(tab, facts('dl[aria-label="Attempt standing in the job"] dt'));
+  assert.ok(comparison.Position.includes('Earlier attempt. The latest recorded attempt is run_fixture_54.'));
+  assert.ok(comparison['Accepted reconstruction'].includes(`The job’s accepted revision is ${revisionId}, recorded by another attempt.`));
+  await evaluate(tab, `(${standing}).querySelector('a[href="/nested/jobs/${fixture.jobId}"]').click()`);
+  await ready(tab, `!!(${acceptedEvidence})`, 'accepted job link after comparing the earlier attempt');
+  assert.equal(await evaluate(tab, `(${acceptedEvidence}).getAttribute('href')`), evidencePath);
+  await evaluate(tab, 'history.back()');
+  await ready(tab, `location.pathname + location.search === '${earlierCatalog}' && !!document.getElementById('artifact-catalog-title')`, 'Back to earlier attempt artifacts');
+  await evaluate(tab, 'history.back()');
+  await ready(tab, `location.pathname === '${path}' && (${rows}).length === 5`, 'Back to the saved history page after comparing');
+  assert.deepEqual(await evaluate(tab, rows), secondPage);
   await evaluate(tab, `document.querySelector('a[href="${path}/run_fixture_3/evidence"]').click()`);
   await ready(tab, `location.pathname === '${path}/run_fixture_3/evidence' && document.querySelector('h1')?.textContent === 'Attempt evidence' && document.body.innerText.includes('revision_fixture_3')`, 'earlier attempt evidence view from history');
   await evaluate(tab, 'history.back()');
@@ -834,6 +873,8 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   const workspaceUrlState = fixture.navigation ? await qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, browserOrigin }) : null;
   return { workspaceUrlState, activityUi: { emptyCutoverSnapshotAndSseResume: true, emptyCutoverFixtureRestored: true, expiredCursorShowsGap: true, explicitGapRecovery: true, appendedObservationViaSseWithoutPolling: true, appendedFixtureRestored: true, pausedReceiptAgeAdvances: true, receiptAgeIsNotSourceAge: true, exactObservedUsage: true, explicitUsageUnitsAndProvenance: true, durationWithoutRounding: true, missingPricingBasis: true, backgroundSuspendsReads: true, offlineSuspendsReads: true, recoveryReconcilesSnapshot: true, recoveryPreservesRows: true, lastReceivedTime: true, categoryAndTaskFilters: true, filtersPreserveCursor: true, exactAttemptLinks: true, correlationReferences: true, narrowViewport: 320, firstPage: 200, continuationPage: 5, keyboardStart: true, focusPreserved: true, pauseStopsPolling: true, resumeWithoutDuplicates: true, navigationStopsPolling: true, privateTextWithheld: true, politeStatusOnly: true }, progressPolling: true, nativeEventSourceMatchesPolling: true, targetPollingQuery: true, cursorAliasPreservesPage: true, privateProseAbsentFromResponses: true, privatePathsAbsentFromResponses: true, presentationOmissionsCounted: true, progressBytesRestoredAfterControlledAppend: true, fixtureAttempts: 55, firstPage: 50, secondPage: 5, exactOrder: true, cursorReload: true, historyPageAndAttemptViewBackForward: true, attemptTabsBackForwardReload: true, explorationReportRestoredByBack: true,
     acceptedEvidenceToSources: { jobId: fixture.jobId, runId, revisionId, sourceSha256, sourcesEndpoint, populatedDirectory: true },
+    earlierAttemptCatalog: { runId: 'run_fixture_3', endpoint: catalogEndpoint, requests: catalogReads },
+    earlierAttemptComparison: { latestRunId: 'run_fixture_54', acceptedRevisionId: revisionId, acceptedEvidencePath: evidencePath },
     earlierAttemptReload: true, previousInterruptedAttempt: true, exactUnsignedUsage: true,
     unacceptedCandidate: true, explorationSummary: true, explorationChart: { accessibleName: true, reportAndRunIdentityDescribed: true,
       measurementAndDenominatorTable: true, noProgramCoverageClaim: true, accessibilityTreeRole: true },

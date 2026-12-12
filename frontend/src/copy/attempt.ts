@@ -358,7 +358,7 @@ export const runCopy = {
   "attemptIdentity": "Attempt identity",
   "workflow": "Workflow",
   "attemptState": "Attempt state",
-  "acceptance": "Acceptance",
+  "acceptance": "Recorded acceptance",
   "created": "Created",
   "started": "Started",
   "ended": "Ended",
@@ -389,7 +389,6 @@ export const runCopy = {
   "toolCalls": "Tool calls",
   "wallClockUsage2": "Wall-clock usage",
   "usageWasNotReportedForThisAttempt": "Usage was not reported for this attempt.",
-  "sourceAndArtifactNavigationForThisAttemptIsNotConnected": "Source and artifact navigation for this attempt is not connected yet.",
   "workflowAttempt": "Workflow attempt",
   "returnToJobOverview": "Return to job overview",
   "browseAttemptHistory": "Browse attempt history",
@@ -403,6 +402,52 @@ export const runCopy = {
   "originalUploadedInput": "Original uploaded input",
   "noResultRevisionRecorded": "No result revision recorded",
   "notReported": "Not reported"
+} as const;
+
+/**
+ * The selected attempt compared with the job record (#502). Each attempt keeps its own evidence; only the job record names
+ * the accepted reconstruction, so an earlier attempt is never presented as, or in place of, it.
+ */
+export const attemptStandingCopy = {
+  title: 'This attempt and the job',
+  boundary: 'Evidence, report snapshots and artifacts on this page belong to this attempt. Its sources and revision-bound artifacts belong to its own result revision. Only the job record names the job’s accepted reconstruction.',
+  boundaryAcceptedRevision: 'Evidence, report snapshots and artifacts on this page belong to this attempt. Its sources and revision-bound artifacts belong to its result revision, which is the revision the job names as accepted.',
+  jobWork: 'Current and accepted work on the job overview',
+  read: 'Compare with the job record',
+  refresh: 'Compare again',
+  reading: 'Reading the job record…',
+  changed: 'This attempt record changed after the comparison was requested, so that comparison was discarded. Compare with the job record again for the attempt record shown now.',
+  facts: 'Attempt standing in the job',
+  position: 'Position',
+  latest: 'Latest recorded attempt of this job.',
+  earlier: 'Earlier attempt. The latest recorded attempt is {runId}.',
+  openLatest: 'Open the latest attempt',
+  openLatestFor: 'Open the latest attempt {runId}',
+  accepted: 'Accepted reconstruction',
+  none: 'No accepted revision is recorded for this job. This attempt record does not establish one.',
+  unrecorded: 'This attempt record shows acceptance, but the job record names no accepted revision. Recording acceptance always updates the job record, so the two records disagree. Refresh the attempt, then compare again to read both.',
+  sameRecorded: 'This attempt recorded acceptance of revision {revisionId}, the revision the job names as accepted. The job record does not say which attempt its acceptance refers to. Open the job overview to look for the attempt that recorded acceptance.',
+  sameUnrecorded: 'Both records name revision ID {revisionId}. This attempt has no recorded acceptance. Open the job overview to look for the attempt that recorded acceptance.',
+  superseded: 'This attempt recorded acceptance of revision {own}, but the job’s accepted revision is now {accepted}. This attempt’s sources and revision-bound artifacts describe revision {own} only.',
+  other: 'The job’s accepted revision is {accepted}, recorded by another attempt. This attempt’s evidence does not replace it.',
+  unattributed: 'The job’s accepted revision is {accepted}. This attempt record had no final result when it was read, so this comparison does not say which attempt recorded that acceptance.',
+  disagreementLatest: 'This attempt record shows acceptance of revision {own}, but the job record names revision {accepted} as accepted. A later accepted revision needs a later attempt, and this is the latest attempt, so the two records disagree. Refresh the attempt, then compare again to read both.',
+  disagreementNoResult: 'This attempt record shows acceptance without a result revision, while the job record names revision {accepted} as accepted. The two records disagree. Refresh the attempt, then compare again to read both.',
+  unbound: 'The job record does not list any latest attempt, so it cannot be compared with this attempt.',
+  summary: 'Compared with the job record. {position} {acceptance}',
+  summaryLatest: 'This is the job’s latest attempt.',
+  summaryEarlier: 'This is an earlier attempt.',
+  summaryNone: 'The job has no accepted revision.',
+  summaryUnrecorded: 'This attempt record and the job record disagree; refresh the attempt and compare again.',
+  summaryDisagreement: 'This attempt record and the job record disagree; refresh the attempt and compare again.',
+  summarySameRecorded: 'This attempt recorded acceptance of the revision the job names as accepted.',
+  summarySameUnrecorded: 'Both records name the same revision ID.',
+  summarySuperseded: 'Its recorded acceptance was superseded by another accepted revision.',
+  summaryOther: 'Another attempt recorded the job’s accepted revision.',
+  summaryUnattributed: 'The job names an accepted revision that this comparison does not attribute.',
+  mismatch: 'The job record does not belong to this job, so no standing is shown.',
+  session: 'Reconnect the local session to compare this attempt with the job record.',
+  failed: 'The job record could not be read. This attempt’s own details are unchanged.',
 } as const;
 
 export const activityHistoryCopy = {

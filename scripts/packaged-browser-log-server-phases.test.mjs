@@ -8,6 +8,7 @@ import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { recordCleanupTruth } from './packaged-browser-capture.mjs';
+import { publishCredentialFailure } from './packaged-browser-artifacts.mjs';
 import {
   createServerPhaseCollector, serverPhaseReport, UNAVAILABLE_NO_RECORD, COLLECTOR_ERROR_RESULT,
   MAX_LINE_BYTES, MAX_SCANNED_BYTES,
@@ -297,8 +298,8 @@ function once(text, anchor) {
 }
 const IMPORT = "import { createServerPhaseCollector, serverPhaseReport } from './packaged-browser-log-server-phases.mjs';\n";
 const LAUNCH = "async function launchApplication(installation, port = '0', frontendOrigin, gitImportRoot) {";
-const RING_CALLBACK = "  application.stderr.on('data', (chunk) => { applicationError = (applicationError + chunk).slice(-1048576); phases?.push(chunk); });\n";
-const ALL_SETTLED = '  const cleanup = await Promise.allSettled([stop(browser), stop(application), stop(vite)]);\n';
+const RING_CALLBACK = "  application.stderr.on('data', (chunk) => { observeStderr(chunk); applicationError = (applicationError + chunk).slice(-1048576); phases?.push(chunk); serverLog = (serverLog + chunk).slice(-2097152); });\n";
+const ALL_SETTLED = '  const cleanup = await Promise.allSettled([stop(browser), stopApplication(application), stop(vite)]);\n';
 const FIELD = "  if (values.mode === 'logs') report.serverDownloadPhases = serverPhaseReport(applicationPhases);\n";
 const FINALLY = "} finally {\n  if (cdp) await cdp.call('Browser.close').catch(() => {});";
 const FINALLY_END = "console.log(`Shutdown ${report.shutdownConfirmed ? 'confirmed' : 'UNCONFIRMED'}. Report: ${join(root, 'report.json')}`);\n}";
@@ -343,13 +344,14 @@ function launchContext(mode, factory, { failAt = 0, failure = new Error('synthet
     values: { mode }, join: (...parts) => parts.join('/'), console: { log() {} },
     startOwned: () => {
       if (++starts === failAt) throw failure;
-      const child = { stdout: new EventEmitter(), stderr: new EventEmitter(), exitCode: null, signalCode: null };
+      const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), exitCode: null, signalCode: null });
       children.push(child);
       return child;
     },
     waitFor: async (check) => { children.at(-1).stdout.emit('data', Buffer.from('ready http://127.0.0.1:4000\n')); return check(); },
     createServerPhaseCollector: factory,
-    application: undefined, applicationOutput: '', applicationError: '', applicationPhases: null,
+    application: undefined, applicationOutput: '', applicationError: '', applicationPhases: null, serverLog: '', launches: 0,
+    credentials: { addOrigin() {} }, applicationOutputClosed: new WeakMap(), serverCanary: { stream: () => () => {} },
   });
   vm.runInContext(launchSlice(), context);
   return { context, children };
@@ -428,16 +430,21 @@ async function runFinalizer(body, { mode = 'logs', collector = null, rejectAppli
   const report = { status: 'failed', mode, applicationError: 'pre-stop ring copy', requests: {} };
   const processFake = { exitCode: 1 };
   const application = { name: 'application' };
-  const context = vm.createContext({
-    cdp: { call: async (method) => { log.push(`cdp:${method}`); }, lateEvidence: () => ({ settlements: [], dropped: 0 }) },
-    recordCleanupTruth,
-    stop: async (child) => {
+  const stop = async (child) => {
       log.push(`stop:${child?.name}`);
       if (child === application && recordDuringStop) collector.push(Buffer.from(recordDuringStop));
       if (child === application && rejectApplication) throw new Error('stop failed');
-    },
+    };
+  const context = vm.createContext({
+    cdp: { call: async (method) => { log.push(`cdp:${method}`); }, lateEvidence: () => ({ settlements: [], dropped: 0 }) },
+    recordCleanupTruth,
+    stop, stopApplication: stop,
     browser: { name: 'browser' }, application, vite: undefined, values: { mode, 'keep-workdir': false }, forcedKill: new Set(), report,
     safeDiagnostic: (value) => String(value), process: processFake,
+    safeEvidence: value => value, targets: [], trace: [], serverLog: '',
+    credentials: { flush: async () => {} }, publishCredentialFailure, completeProcessTail: String, safeText: String,
+    writeArtifact: async name => { log.push(`artifact:${name}`); },
+    residualProcesses: async () => [],
     cdpDiagnostics: { snapshot: () => { log.push('cdpDiagnostics'); return { targets: 0 }; } },
     removeOwnedWork: async () => { log.push('removeOwnedWork'); },
     fs: { rm: async (path) => { log.push(`rm:${path}`); } },
