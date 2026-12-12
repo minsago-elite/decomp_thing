@@ -273,6 +273,8 @@ class WebRevisionSourceRoutesTest {
             .getValue("fileId").jsonPrimitive.content
         val newBytes = inputs.getValue(editable) + "\n/* checked repair fixture */\n".toByteArray()
         lateinit var repair: Attempt
+        lateinit var repairReference: WebRevisionSourceReference
+        lateinit var originalReference: WebRevisionSourceReference
         fixture.restart { owner ->
             fun snapshot() = (owner.inspect(fixture.jobId) as WorkflowJobInspection.Available).snapshot
             val initial = snapshot()
@@ -305,6 +307,9 @@ class WebRevisionSourceRoutesTest {
                 finished, reports)))
             owner.recordAcceptedRevision(fixture.jobId, finished.runId, snapshot().version, finished.version, accepted)
             repair = Attempt(finished.runId, revisionId, tree)
+            val published = snapshot()
+            repairReference = selectWebRevisionSource(published, fixture.jobId, repair.runId, repair.revisionId)
+            originalReference = selectWebRevisionSource(published, fixture.jobId, original.runId, original.revisionId)
         }
         fun acceptedAttempt(): Attempt {
             val job = data(get(fixture, fixture.api), "job")
@@ -364,13 +369,24 @@ class WebRevisionSourceRoutesTest {
             val document = Json.parseToJsonElement(String(response.body())).jsonObject
             assertEquals(JsonPrimitive(code), document.getValue("error").jsonObject.getValue("code"))
         }
-        fun refuseOversized(path: Path, revisionPath: String, ceiling: Long) {
+        fun refuseOversized(path: Path, attempt: Attempt, reference: WebRevisionSourceReference, ceiling: Long) {
             val saved = path.resolveSibling("${path.fileName}.size-control-original")
             Files.move(path, saved)
             try {
                 // Sparse fixture. The admitted read must reject its length before interpreting its body.
                 RandomAccessFile(path.toFile(), "rw").use { it.setLength(ceiling + 1) }
-                refuse("$revisionPath/sources", 503, "SOURCE_REVISION_UNAVAILABLE")
+                refuse("${fixture.revision(attempt)}/sources", 503, "SOURCE_REVISION_UNAVAILABLE")
+                // An HTTP 503 can also come from parsing an invalid descriptor. Check the actual reader argument.
+                val reached = IllegalStateException("Reached the selected metadata read.")
+                val store = JobStore(fixture.root)
+                val reader = WebSourceCatalogEvidence(defaultWebSourceProfiles(), store::readInput) { id, relative, maximum ->
+                    if (fixture.root.resolve(id).resolve(relative) == path) {
+                        assertEquals(ceiling, maximum, relative)
+                        throw reached
+                    }
+                    store.readArtifact(id, relative, maximum)
+                }
+                assertSame(reached, assertFailsWith<IllegalStateException> { reader.readRevision(reference) })
             } finally {
                 Files.delete(path)
                 Files.move(saved, path)
@@ -396,11 +412,12 @@ class WebRevisionSourceRoutesTest {
         Files.copy(original.tree.resolve("source_tree_manifest.json"), manifestPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
         refuse("$revision/sources", 409, "SOURCE_REVISION_CHANGED")
         Files.write(manifestPath, repairManifest)
-        refuseOversized(graph, revision, MAXIMUM_ATTESTED_EVIDENCE_BYTES)
-        refuseOversized(recovery, revision, MAXIMUM_ATTESTED_EVIDENCE_BYTES)
-        refuseOversized(manifestPath, revision, WebSourceCatalogEvidence.MAXIMUM_MANIFEST_BYTES)
-        refuseOversized(original.tree.resolve("reports/build_contract.json"), fixture.revision(original),
-            WebSourceCatalogEvidence.MAXIMUM_MANIFEST_BYTES)
+        val repairCeiling = 64L * 1024 * 1024
+        val originalCeiling = 16L * 1024 * 1024
+        refuseOversized(graph, selected, repairReference, repairCeiling)
+        refuseOversized(recovery, selected, repairReference, repairCeiling)
+        refuseOversized(manifestPath, selected, repairReference, originalCeiling)
+        refuseOversized(original.tree.resolve("reports/build_contract.json"), original, originalReference, originalCeiling)
         Files.write(repair.tree.resolve(editable), newBytes + " ".toByteArray())
         refuse("$revision/source-files/$fileId/content", 409, "SOURCE_REVISION_CHANGED", "application/octet-stream")
     }
