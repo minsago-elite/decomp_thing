@@ -9,6 +9,7 @@ import decompengine.jobs.WorkflowAttemptStore
 import decompengine.jobs.WorkflowCancellationReceipts
 import decompengine.jobs.WorkflowJobInspection
 import decompengine.jobs.WorkflowKind
+import decompengine.jobs.WorkflowRecoveryDisposition
 import decompengine.jobs.WorkflowRecoveryMode
 import decompengine.jobs.WorkflowRunState
 import decompengine.jobs.WorkflowStoreException
@@ -610,7 +611,18 @@ class WebJobService(
         var seedBytes = 0L
         var seedEligible = seedBefore != null
         try {
-            val admittedIds = acquired.recoverForStartup(limits = startupRecoveryLimits, budget = budget,
+            val hasPublishers = registrations.values.any { it.adapter.publication != null }
+            val pendingJobIds = mutableListOf<String>()
+            val counts = IntArray(WorkflowRecoveryDisposition.entries.size)
+            acquired.recoverForStartup(limits = startupRecoveryLimits, budget = budget,
+                observeRecovered = { snapshot ->
+                    if (hasPublishers) {
+                        snapshot.attempts.forEach { counts[it.recoveryDisposition.ordinal]++ }
+                        if (snapshot.latestRun?.let(::startupPublisher) != null) {
+                            pendingJobIds += snapshot.jobId
+                        }
+                    }
+                },
                 observe = { jobId, inspected, jobJson, mutationPlanned ->
                     if (seedEligible) {
                         if (mutationPlanned) { seedEligible = false; seedRows.clear() }
@@ -675,8 +687,8 @@ class WebJobService(
                 }
             }
             attemptReadLifetime.write { attempts = acquired }
-            if (registrations.values.any { it.adapter.publication != null }) reconcileStartupPublications(acquired, admittedIds, budget)
-            budget.checkpoint()
+            if (hasPublishers) reconcileStartupPublications(acquired, pendingJobIds, counts, budget)
+            budget.checkCancellation()
             return acquired
         } catch (failure: Throwable) {
             attemptReadLifetime.write { attempts = null }
@@ -1614,12 +1626,12 @@ class WebJobService(
         val publicVersion = webJob(presentation(jobId)).getValue("version").jsonPrimitive.content
         if (publicVersion != expectedJobVersion) throw WorkflowStoreException("VERSION_CONFLICT", "The workflow version changed; refresh before starting another attempt.")
         if (active.containsKey(jobId) || view.snapshot.attempts.any { !it.state.terminal }) return DurableWebWorkflowAdmission.AlreadyRunning
-        val inputSourceTree = selectInput(jobId, view.snapshot, registration.adapter.input, request.inputRevisionId)
+        val selectedInput = selectInput(jobId, view.snapshot, registration.adapter.input, request.inputRevisionId)
         val job = store.get(jobId)
         val queued = owner.create(jobId, view.snapshot.version,
             NewWorkflowAttempt(request.workflow, registration.limits, request.inputRevisionId,
                 harnessCapabilityId = registration.harnessCapabilityId, previousRunId = request.previousRunId))
-        val task = DurableTask(job, queued.attempt, registration.adapter, inputSourceTree = inputSourceTree)
+        val task = DurableTask(job, queued.attempt, registration.adapter, selectedInput = selectedInput)
         invalidateDashboardCollection()
         active[jobId] = task
         try { workflowExecutor.execute(task) }
@@ -1667,13 +1679,13 @@ class WebJobService(
         val publicVersion = webJob(presentation(jobId)).getValue("version").jsonPrimitive.content
         if (publicVersion != expectedJobVersion) throw WebJobServiceException("VERSION_CONFLICT", "The job version changed. Refresh before starting new work.")
         jobStartRefusals(jobId, view.snapshot).firstOrNull()?.let(::refuseStart)
-        val inputSourceTree = selectInput(jobId, view.snapshot, registration.adapter.input, request.inputRevisionId)
+        val selectedInput = selectInput(jobId, view.snapshot, registration.adapter.input, request.inputRevisionId)
         val job = store.get(jobId)
         val admitted = publishStart(jobId) {
             owner.createIdempotent(jobId, view.snapshot.version, request, requestKey, expectedJobVersion)
         }
         if (admitted.replayed) return DurableWebWorkflowStartResult(admitted.attempt, replayed = true)
-        return dispatchAdmitted(DurableTask(job, admitted.attempt, registration.adapter, inputSourceTree = inputSourceTree))
+        return dispatchAdmitted(DurableTask(job, admitted.attempt, registration.adapter, selectedInput = selectedInput))
     }
 
     /** Avoid probing for a replay or an invalid selection. Recheck under the monitor after inspection,
@@ -1747,6 +1759,7 @@ class WebJobService(
         val publication = adapter.publication ?: return null
         val completed = synchronized(this) {
             if (closed || stopping) return null
+            checkPublicationOwnership(job.id, runId, startup = false)
             (attempts?.inspect(job.id) as? WorkflowJobInspection.Available)?.snapshot?.attempts?.singleOrNull { it.runId == runId }
         } ?: return null
         if (!completed.publicationPending) return null
@@ -1758,12 +1771,23 @@ class WebJobService(
         return synchronized(this) { recordAcceptance(job.id, completed, reference) }
     }
 
+    /** A finished live task retains its admission slot until publication returns. Startup owns the monitor. */
+    private fun checkPublicationOwnership(jobId: String, runId: String, startup: Boolean) {
+        check(Thread.holdsLock(this))
+        val task = active[jobId]
+        if (startup) check(task == null) { "Startup publication requires an idle job" }
+        else check(task is DurableTask && task.attempt.runId == runId && task.terminal && task.worker === Thread.currentThread()) {
+            "Live publication requires the completed run's admission slot"
+        }
+    }
+
     /** Called under the service monitor. recordAcceptedRevision refuses a second acceptance for the attempt. */
     private fun recordAcceptance(jobId: String, verified: WorkflowAttempt, reference: decompengine.jobs.WorkflowAcceptanceReference,
         startup: decompengine.jobs.WorkflowStartupRecoveryBudget? = null,
     ): WorkflowAttempt? = completionPublication.publishCompletion {
             val owner = attempts
             if (closed || stopping || owner == null || publicationFailures.isNotEmpty()) return@publishCompletion null
+            checkPublicationOwnership(jobId, verified.runId, startup != null)
             val view = (if (startup == null) owner.inspect(jobId) else owner.inspectForListing(
                 jobId,
                 { relative, maximum -> startup.read(store.storageRoot, relative, maximum) },
@@ -1774,6 +1798,7 @@ class WebJobService(
             try {
                 owner.recordAcceptedRevision(jobId, current.runId, view.snapshot.version, current.version, reference, startup).attempt
             } catch (failure: WorkflowStoreException) {
+                if (startup != null && failure.outcomeUnknown) throw failure
                 if (failure.outcomeUnknown) publicationFailures[jobId] = WebJobDiagnostic(jobId, "RECOVERY_REQUIRED",
                     "Acceptance publication is uncertain. Reopen storage to reconcile before admitting more work.")
                 null
@@ -1785,42 +1810,58 @@ class WebJobService(
      * interrupted; a completed candidate whose trusted attestation verifies is published once; an
      * existing acceptance is never repeated. Nothing here executes a binary, model or adapter body.
      */
-    private fun reconcileStartupPublications(owner: WorkflowAttemptStore, admittedIds: List<String>,
+    private fun reconcileStartupPublications(owner: WorkflowAttemptStore, pendingJobIds: List<String>, counts: IntArray,
         budget: decompengine.jobs.WorkflowStartupRecoveryBudget,
     ) {
-        val counts = IntArray(decompengine.jobs.WorkflowRecoveryDisposition.entries.size)
         var published = 0
-        // Reuse the complete admitted inventory, not a second unaccounted root enumeration.
-        for (jobId in admittedIds) {
-            budget.checkpoint()
-            var jobBytes: ByteArray? = null
-            val snapshot = (owner.inspectForListing(
-                jobId,
-                { relative, maximum -> budget.read(store.storageRoot, relative, maximum).also {
-                    if (relative.endsWith("/job.json")) jobBytes = it
-                } },
-            ) { it } as? WorkflowJobInspection.Available)?.snapshot ?: continue
-            snapshot.attempts.forEach { counts[it.recoveryDisposition.ordinal]++ }
-            val latest = snapshot.latestRun?.takeIf { it.publicationPending } ?: continue
-            val registration = registrations[latest.workflow to latest.harnessCapabilityId] ?: continue
-            val publication = registration.adapter.publication ?: continue
-            val reference = try {
-                val job = store.decodeJobRecord(jobId, decompengine.oracle.core.OracleJson.parse(checkNotNull(jobBytes)) as kotlinx.serialization.json.JsonObject)
-                publication.verify(DurableWebWorkflowPublicationContext(job, latest, store.runReportsDirectory(jobId, latest.runId),
-                    budget::checkpoint, budget::reserveEvidence))
-            } catch (_: Exception) { null }
-            budget.checkpoint() // A diagnostic reader/adapter cannot swallow cancellation or exhaustion.
-            if (reference == null) continue
-            val recorded = recordAcceptance(jobId, latest, reference, budget)
-            budget.checkpoint()
-            if (recorded != null) {
+        for (jobId in pendingJobIds) {
+            try {
+                if (!reconcileStartupPublication(owner, jobId, budget)) continue
+                startupCollectionSeed = null // The scan's row predates this durable acceptance.
                 published++
-                counts[decompengine.jobs.WorkflowRecoveryDisposition.COMPLETED_UNPUBLISHED.ordinal]--
-                counts[decompengine.jobs.WorkflowRecoveryDisposition.ACCEPTED.ordinal]++
+                counts[WorkflowRecoveryDisposition.COMPLETED_UNPUBLISHED.ordinal]--
+                counts[WorkflowRecoveryDisposition.ACCEPTED.ordinal]++
+            } catch (failure: WorkflowStoreException) {
+                if (!budget.isReadOrRetentionLimit(failure)) throw failure
+                break // No budgeted reads for any remaining job this startup.
             }
         }
         startupReconciliation = WebStartupReconciliation(
-            decompengine.jobs.WorkflowRecoveryDisposition.entries.associateWith { counts[it.ordinal] }, published)
+            WorkflowRecoveryDisposition.entries.associateWith { counts[it.ordinal] }, published)
+    }
+
+    private fun startupPublisher(attempt: WorkflowAttempt): DurableWebWorkflowPublication? {
+        if (!attempt.publicationPending) return null
+        return registrations[attempt.workflow to attempt.harnessCapabilityId]?.adapter?.publication
+            ?.takeIf { it.eligibleForStartup(attempt) }
+    }
+
+    /** Recheck the job and its publisher under the original scan's budget. */
+    private fun reconcileStartupPublication(owner: WorkflowAttemptStore, jobId: String,
+        budget: decompengine.jobs.WorkflowStartupRecoveryBudget,
+    ): Boolean {
+        budget.checkpoint()
+        var jobBytes: ByteArray? = null
+        val latest = owner.inspectForListing(jobId, { relative, maximum ->
+            budget.read(store.storageRoot, relative, maximum).also { if (relative.endsWith("/job.json")) jobBytes = it }
+        }) { it.snapshot.latestRun } ?: return false
+        val publication = startupPublisher(latest) ?: return false
+        checkPublicationOwnership(jobId, latest.runId, startup = true)
+        val reference = try {
+            val job = store.decodeJobRecord(jobId, OracleJson.parse(checkNotNull(jobBytes)).jsonObject)
+            publication.verify(DurableWebWorkflowPublicationContext(job, latest, store.runReportsDirectory(jobId, latest.runId),
+                budget::checkpoint, budget::reserveEvidence, budget::reserveEvidenceEntry))
+        } catch (failure: WorkflowStoreException) {
+            if (failure.code == "RECOVERY_CANCELLED" || failure.outcomeUnknown) throw failure
+            null
+        } catch (failure: java.util.concurrent.CancellationException) {
+            throw failure
+        } catch (failure: Exception) {
+            if (failure is InterruptedException) Thread.currentThread().interrupt()
+            null
+        }
+        budget.checkpoint() // Verification may withhold a capture failure.
+        return reference != null && recordAcceptance(jobId, latest, reference, budget) != null
     }
 
     @Volatile private var startupReconciliation: WebStartupReconciliation? = null
@@ -1828,9 +1869,11 @@ class WebJobService(
     /** Last startup reconciliation, or null when no registered workflow publishes acceptance. */
     internal fun startupReconciliation(): WebStartupReconciliation? = startupReconciliation
 
+    private data class SelectedInput(val tree: Path, val acceptedSha256: String?)
+
     /** Applies the adapter's input policy under the service monitor; the returned source tree never leaves the service. */
     private fun selectInput(jobId: String, snapshot: decompengine.jobs.WorkflowJobSnapshot, policy: DurableWebWorkflowInput,
-        inputRevisionId: String?): Path? {
+        inputRevisionId: String?): SelectedInput? {
         fun unavailable(message: String = "The selected input revision is unavailable for this job."): Nothing =
             throw WebJobServiceException("INPUT_REVISION_UNAVAILABLE", message)
         return when (policy) {
@@ -1845,27 +1888,29 @@ class WebJobService(
             DurableWebWorkflowInput.RECORDED_REQUIRED -> {
                 if (inputRevisionId == null) throw WebJobServiceException("INPUT_REVISION_REQUIRED",
                     "This workflow starts from a revision recorded by this job. Select one before starting.")
-                val sourceRun = recordedInputRun(snapshot, inputRevisionId) ?: unavailable()
-                retainedSourceTree(jobId, sourceRun) ?: unavailable("The selected revision's retained source is unavailable.")
+                val recorded = recordedInputs(snapshot)[inputRevisionId] ?: unavailable()
+                val tree = retainedSourceTree(jobId, recorded.runId) ?: unavailable("The selected revision's retained source is unavailable.")
+                SelectedInput(tree, recorded.acceptedSha256)
             }
         }
     }
 
-    private fun recordedInputRun(snapshot: decompengine.jobs.WorkflowJobSnapshot, revisionId: String): String? =
-        recordedInputRuns(snapshot)[revisionId]
+    private data class RecordedInput(val runId: String, val acceptedSha256: String?)
 
-    /**
-     * Each revision this job recorded and the run whose retained source it starts from, newest recorded first:
-     * the accepted revision's own run takes precedence, otherwise the newest completed attempt with that candidate.
-     */
-    private fun recordedInputRuns(snapshot: decompengine.jobs.WorkflowJobSnapshot): Map<String, String> {
-        val runs = LinkedHashMap<String, String>()
-        snapshot.acceptedRevision?.let { runs[it.revisionId] = it.runId }
+    /** Keep the newest recorded order, with the accepted run authoritative when a candidate shares its revision ID. */
+    private fun recordedInputs(snapshot: decompengine.jobs.WorkflowJobSnapshot): Map<String, RecordedInput> {
+        val inputs = LinkedHashMap<String, RecordedInput>()
+        snapshot.acceptedRevision?.let { inputs[it.revisionId] = RecordedInput(it.runId, it.sourceSha256) }
         for (attempt in snapshot.attempts.asReversed()) {
             val candidate = attempt.candidate ?: continue
-            if (attempt.state == WorkflowRunState.COMPLETED) runs.putIfAbsent(candidate.revisionId, attempt.runId)
+            if (attempt.state != WorkflowRunState.COMPLETED) continue
+            val accepted = attempt.acceptedRevision
+            val previous = inputs[candidate.revisionId]
+            if (previous == null || (previous.acceptedSha256 == null && accepted != null)) {
+                inputs[candidate.revisionId] = RecordedInput(accepted?.runId ?: attempt.runId, accepted?.sourceSha256)
+            }
         }
-        return runs
+        return inputs
     }
 
     private fun retainedSourceTree(jobId: String, runId: String): Path? {
@@ -1882,8 +1927,8 @@ class WebJobService(
         DurableWebWorkflowInput.NONE -> emptyList<String>() to false
         DurableWebWorkflowInput.ACCEPTED_OPTIONAL -> listOfNotNull(snapshot.acceptedRevision?.revisionId).let { it to it.isNotEmpty() }
         DurableWebWorkflowInput.RECORDED_REQUIRED -> {
-            val recorded = recordedInputRuns(snapshot)
-            recorded.filter { (_, runId) -> retainedSourceTree(jobId, runId) != null }.keys.toList() to recorded.isNotEmpty()
+            val recorded = recordedInputs(snapshot)
+            recorded.filter { (_, input) -> retainedSourceTree(jobId, input.runId) != null }.keys.toList() to recorded.isNotEmpty()
         }
     }
 
@@ -1977,7 +2022,7 @@ class WebJobService(
 
     private sealed interface RecoveryDecision {
         data class Admissible(val registration: Registration, val recovery: WorkflowAttemptRecovery,
-            val inputSourceTree: Path? = null) : RecoveryDecision
+            val selectedInput: SelectedInput? = null) : RecoveryDecision
         data class Refused(val code: String) : RecoveryDecision
     }
 
@@ -2048,7 +2093,7 @@ class WebJobService(
                 "HARNESS_CHANGED" else "WORKFLOW_UNAVAILABLE")
         // Never silently substitute another workspace: the recorded input must still be trusted evidence.
         // An option that starts from a recorded revision re-resolves that revision's retained source here.
-        val inputSourceTree = if (registration.adapter.input == DurableWebWorkflowInput.RECORDED_REQUIRED) {
+        val selectedInput = if (registration.adapter.input == DurableWebWorkflowInput.RECORDED_REQUIRED) {
             try { selectInput(jobId, snapshot, registration.adapter.input, predecessor.inputRevisionId) }
             catch (_: WebJobServiceException) { return refuse("INPUT_UNVERIFIED") }
         } else {
@@ -2058,7 +2103,7 @@ class WebJobService(
             null
         }
         val decision = if (mode == WorkflowRecoveryMode.RETRY) {
-            RecoveryDecision.Admissible(registration, WorkflowAttemptRecovery(WorkflowRecoveryMode.RETRY), inputSourceTree)
+            RecoveryDecision.Admissible(registration, WorkflowAttemptRecovery(WorkflowRecoveryMode.RETRY), selectedInput)
         } else {
             if (registration.adapter.continuation == null) return refuse("RESUME_UNSUPPORTED")
             val policy = registration.adapter.checkpoints ?: return refuse("RESUME_UNSUPPORTED")
@@ -2073,7 +2118,7 @@ class WebJobService(
                 is DurableWebWorkflowCheckpoint.Refused -> return refuse(checkpoint.reason.code)
                 is DurableWebWorkflowCheckpoint.Verified -> RecoveryDecision.Admissible(registration,
                     WorkflowAttemptRecovery(WorkflowRecoveryMode.RESUME, checkpoint.restores, checkpoint.checkpointSha256),
-                    inputSourceTree)
+                    selectedInput)
             }
         }
         if (uploads.isNotEmpty()) return refuse("UPLOAD_CAPACITY")
@@ -2131,7 +2176,7 @@ class WebJobService(
         }
         if (admitted.replayed) return@withRecoveryInspection RecoveryStep.Done(DurableWebWorkflowStartResult(admitted.attempt, replayed = true))
         RecoveryStep.Done(dispatchAdmitted(DurableTask(job, admitted.attempt, decision.registration.adapter,
-            decision.inputSourceTree, predecessor)))
+            decision.selectedInput, predecessor)))
     }
 
     /** Shared by starts and recovery commands: a declared prerequisite must hold in the supplied snapshot. */
@@ -2565,7 +2610,7 @@ class WebJobService(
     }
 
     private inner class DurableTask(val job: Job, var attempt: WorkflowAttempt, val adapter: DurableWebWorkflowAdapter,
-        val inputSourceTree: Path? = null, private var admittedPredecessor: WorkflowAttempt? = null) : OwnedTask(job.id) {
+        val selectedInput: SelectedInput? = null, private var admittedPredecessor: WorkflowAttempt? = null) : OwnedTask(job.id) {
         // Invoked under the service monitor only after pin publication succeeded.
         fun pinPublished(previous: WorkflowAttempt, current: WorkflowAttempt) {
             if (current.runId == attempt.runId) attempt = current
@@ -2590,7 +2635,7 @@ class WebJobService(
                     worker = Thread.currentThread()
                     attempt = checkNotNull(attempts).transition(jobId, attempt.runId, attempt.version, WorkflowTransition.Start).attempt
                     DurableWebWorkflowContext(job, attempt, store.runReportsDirectory(jobId, attempt.runId, create = true),
-                        inputSourceTree = inputSourceTree)
+                        inputSourceTree = selectedInput?.tree, acceptedInputSha256 = selectedInput?.acceptedSha256)
                 }
                 val outcome = when {
                     !matchesAdmission(context.attempt) -> DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.REFUSED)

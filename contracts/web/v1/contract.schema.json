@@ -647,6 +647,35 @@
               "type": "null"
             }
           ]
+        },
+        "localMeasurement": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "source",
+            "sampledAt",
+            "fields"
+          ],
+          "properties": {
+            "source": {
+              "const": "workflow-execution-meter"
+            },
+            "sampledAt": {
+              "$ref": "#/definitions/instant"
+            },
+            "fields": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 2,
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "wallClockMs",
+                  "toolCalls"
+                ]
+              }
+            }
+          }
         }
       },
       "required": [
@@ -656,7 +685,53 @@
         "toolCalls",
         "wallClockMs"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "toolCalls": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "localMeasurement": {
+                "properties": {
+                  "fields": {
+                    "items": {
+                      "const": "wallClockMs"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "wallClockMs": {
+                "type": "null"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "localMeasurement": {
+                "properties": {
+                  "fields": {
+                    "items": {
+                      "const": "toolCalls"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
     },
     "run": {
       "type": "object",

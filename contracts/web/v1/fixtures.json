@@ -1618,6 +1618,26 @@
     {
       "file": "fixtures/git-status.json",
       "valid": true
+    },
+    {
+      "file": "fixtures/run-measurement-valid.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/invalid-run-measurement-null-tool.json",
+      "valid": false
+    },
+    {
+      "file": "fixtures/invalid-run-measurement-null-wall.json",
+      "valid": false
+    },
+    {
+      "file": "fixtures/invalid-run-measurement-long-time.json",
+      "valid": false
+    },
+    {
+      "file": "fixtures/invalid-run-measurement-expanded-year.json",
+      "valid": false
     }
   ]
 }

@@ -7,7 +7,7 @@ import decompengine.exploration.AutomaticExplorer
 import decompengine.exploration.CandidateInput
 import decompengine.exploration.CandidateSource
 import decompengine.jobs.BestEffortProgressJournal
-import decompengine.jobs.WorkflowAcceptanceReference
+import decompengine.jobs.WorkflowAttempt
 import decompengine.jobs.WorkflowCandidate
 import decompengine.jobs.WorkflowExecutionLimits
 import decompengine.jobs.WorkflowRepairBinding
@@ -17,6 +17,10 @@ import decompengine.oracle.core.OracleJson
 import decompengine.oracle.core.StrictJsonLimits
 import decompengine.project.ArchivalReconstructionService
 import decompengine.project.GhidraHeadlessProgramModelAnalyzer
+import decompengine.project.ReconstructionAdapters
+import decompengine.project.ReconstructionProfiles
+import decompengine.repair.RepairIndexProfile
+import decompengine.repair.installedRepairSourceRevisionSha256
 import decompengine.repair.ModuleRevisionStatus
 import decompengine.repair.RepairPublicationCommitment
 import decompengine.repair.RepairPublicationOwner
@@ -49,6 +53,13 @@ internal data class WebRepairResult(val status: RepairRunStatus, val publication
  * entry points the `explore`, `reconstruct` and `repair` commands use.
  */
 internal interface WebWorkflowEngines {
+    /** One registered profile selects both the pre-launch source index and the repair runtime. */
+    val repairIndexProfile: RepairIndexProfile
+        get() {
+            val profile = ReconstructionProfiles.default
+            return ReconstructionAdapters.resolve(profile).repairIndexProfile(profile)
+        }
+
     /** [activity] is called after each completed exploration sample. */
     fun explore(binary: Path, reportsDirectory: Path, activity: () -> Unit)
     fun reconstruct(binary: Path, reportsDirectory: Path, mode: WebReconstructionMode, progress: AgentWorkflowProgress)
@@ -74,7 +85,7 @@ internal interface WebWorkflowEngines {
 
             override fun repair(project: Path, binary: Path, reportsDirectory: Path, harness: String,
                 owner: RepairPublicationOwner?): WebRepairResult {
-                val configuration = RepairRuntimeConfiguration("generated-c-make-v1", reportsDirectory.resolve("repair_history.json"),
+                val configuration = RepairRuntimeConfiguration(repairIndexProfile.profileId(), reportsDirectory.resolve("repair_history.json"),
                     harnessOverride = harness)
                 return SecureRepairRuntime.open(configuration).use { runtime ->
                     val inputs = listOf(ProcessInput("default"))
@@ -199,6 +210,7 @@ internal class ReconstructWorkflowAdapter(
 
     override fun execute(context: DurableWebWorkflowContext): DurableWebWorkflowOutcome {
         if (agent && !allowTestOnlyExecution) return DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.REFUSED)
+        // Evidence-only reconstruction still enforces its zero-tool-call limit.
         val meter = WorkflowExecutionMeter(context.reportsDirectory, toolCallsMetered = true)
         val (result, usage) = executor.run(context.attempt.limits, meter) {
             BestEffortProgressJournal(context.reportsDirectory, "reconstruction", sensitiveValues).use { journal ->
@@ -239,8 +251,8 @@ internal class RepairWorkflowAdapter(
     private val engines: WebWorkflowEngines,
     private val executor: BoundedWorkflowExecutor,
     override val harnessCapabilityId: String,
-    // Inert integration seam only; metadata cannot attest production acceptance (see #478).
-    private val acceptTestOnlyPublication: Boolean = false,
+    /** One read allowance per acceptance attestation; it never selects which evidence qualifies. */
+    private val acceptanceLimits: RepairAcceptanceReadLimits = RepairAcceptanceReadLimits(),
 ) : DurableWebWorkflowAdapter {
     override val workflow = WorkflowKind.REPAIR
     // No production checkpoint policy yet (no agent-session journal reconciliation), so POST R/recover
@@ -254,10 +266,12 @@ internal class RepairWorkflowAdapter(
     override val input = DurableWebWorkflowInput.RECORDED_REQUIRED
     override val launch = DurableWebWorkflowLaunch(DurableWebWorkflowMode.AGENT, executesBinary = true, contactsAgent = true,
         requiredTools = listOf("sandbox", "agent-harness", "c-toolchain"))
-    // No production publisher until canonical evidence attestation is qualified; do not scan a
-    // library's graphs merely because the repair execution adapter is registered.
-    override val publication: DurableWebWorkflowPublication? = if (acceptTestOnlyPublication)
-        DurableWebWorkflowPublication { context -> verifyRepairAcceptance(context, allowTestOnly = true) } else null
+    // Bounded read-only attestation of the dispatch-bound graph, installed sources and receipt body.
+    // An attempt without a persisted repair binding is never scanned for acceptance.
+    override val publication = object : DurableWebWorkflowPublication {
+        override fun eligibleForStartup(attempt: WorkflowAttempt) = attempt.repairBinding != null
+        override fun verify(context: DurableWebWorkflowPublicationContext) = verifyRepairAcceptance(context, acceptanceLimits)
+    }
     private val harness = when (harnessCapabilityId) {
         "agent-legacy-openai" -> "legacy-openai"
         else -> "acp"
@@ -269,18 +283,22 @@ internal class RepairWorkflowAdapter(
         val meter = WorkflowExecutionMeter(context.reportsDirectory, toolCallsMetered = false)
         val (result, usage) = executor.run(context.attempt.limits, meter) {
             // The attempt owns a private copy; the selected revision's retained evidence is never modified.
-            copyWebSourceTree(input, project)
+            copyRepairInput(input, project, context.acceptedInputSha256)
             val owner = context.attempt.repairPublicationNonce?.let {
                 RepairPublicationOwner(context.job.id, context.attempt.runId, it)
             }
             engines.repair(project, context.job.binaryPath, context.reportsDirectory, harness, owner)
         }
         val completed = unwrap(result)
+        if (completed is BoundedWorkflowResult.Threw && completed.failure is AcceptedRepairSourceChanged) {
+            System.err.println("Repair refused: SOURCE_REVISION_CHANGED (run ${context.attempt.runId})")
+            return DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.REFUSED, usage = usage)
+        }
         val binding = (completed as? BoundedWorkflowResult.Returned)?.value?.publication?.let {
             WorkflowRepairBinding.from(context.attempt, it)
         }
         val candidate = binding?.let { WorkflowCandidate(webSourceRevisionId(it.sourceSha256), it.sourceSha256) }
-            ?: repairCandidate(project, context.attempt.startedAt?.toEpochMilli(), acceptTestOnlyPublication)
+            ?: repairCandidate(project, context.attempt.startedAt?.toEpochMilli())
         return when (completed) {
             is BoundedWorkflowResult.Exhausted -> DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.LIMIT_EXHAUSTED, candidate, usage)
             is BoundedWorkflowResult.Threw -> DurableWebWorkflowOutcome.Failed(candidate = candidate, usage = usage)
@@ -293,6 +311,21 @@ internal class RepairWorkflowAdapter(
             }
         }
     }
+
+    private fun copyRepairInput(input: Path, project: Path, acceptedSha256: String?) {
+        try {
+            copyWebSourceTree(input, project)
+            if (acceptedSha256 == null || installedRepairSourceRevisionSha256(project, engines.repairIndexProfile) == acceptedSha256) return
+        } catch (cancelled: InterruptedException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (acceptedSha256 == null) throw failure
+            // An unreadable or incomplete copy cannot be consumed under the accepted identity.
+        }
+        throw AcceptedRepairSourceChanged()
+    }
+
+    private class AcceptedRepairSourceChanged : Exception()
 }
 
 private val GRAPH_IDENTITY = Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -310,19 +343,19 @@ private fun nodeSource(snapshot: RepairHistorySnapshot, identity: decompengine.r
  * The repair graph's fully accepted head, bound to a fully accepted run that began within this
  * attempt (a copied input history cannot lend its earlier acceptance) and published for release.
  */
-private fun acceptedHead(snapshot: RepairHistorySnapshot, attemptStartedMillis: Long?, allowTestOnly: Boolean): Pair<String, String>? {
+private fun acceptedHead(snapshot: RepairHistorySnapshot, attemptStartedMillis: Long?): Pair<String, String>? {
     val head = snapshot.fullyAcceptedHead ?: return null
     val started = attemptStartedMillis ?: return null
     if (snapshot.runs.none { it.status == RepairRunStatus.FULLY_ACCEPTED && it.acceptedHead == head && it.startedEpochMillis >= started }) return null
     if (head.rawIdentityWithheld || !head.value.matches(GRAPH_IDENTITY)) return null
     // A baseline that already validated is the accepted root itself; it has no iteration entry.
     snapshot.acceptedBaseline?.takeIf { it.identity == head }?.let { baseline ->
-        if (!allowTestOnly && baseline.assurance != RepairValidationAssurance.STRICT_CONTAINED) return null
+        if (baseline.assurance != RepairValidationAssurance.STRICT_CONTAINED) return null
         return head.value to (baseline.sourceRevisionSha256.takeIf { it.matches(DIGEST) } ?: return null)
     }
     val node = snapshot.attempts.singleOrNull { it.identity == head } ?: return null
     if (node.status != ModuleRevisionStatus.ACCEPTED) return null
-    if (!allowTestOnly && node.publicationMode == RepairPublicationMode.TEST_ONLY_NON_RELEASE) return null
+    if (node.publicationMode == RepairPublicationMode.TEST_ONLY_NON_RELEASE) return null
     return head.value to (nodeSource(snapshot, head) ?: return null)
 }
 
@@ -331,33 +364,13 @@ private fun recordedHistory(project: Path): RepairHistorySnapshot? {
     return history.snapshot?.takeIf { history.status == RepairHistoryReadStatus.RECORDED }
 }
 
-private fun repairCandidate(project: Path, attemptStartedMillis: Long?, allowTestOnly: Boolean): WorkflowCandidate? {
+/** Candidate identity only, for attempts without a dispatch binding; recorded metadata never publishes acceptance. */
+private fun repairCandidate(project: Path, attemptStartedMillis: Long?): WorkflowCandidate? {
     val snapshot = recordedHistory(project)
     // Prefer the accepted head; otherwise the published head remains an unaccepted candidate.
-    val sha = snapshot?.let { acceptedHead(it, attemptStartedMillis, allowTestOnly)?.second ?: nodeSource(it, it.publishedHead) }
+    val sha = snapshot?.let { acceptedHead(it, attemptStartedMillis)?.second ?: nodeSource(it, it.publishedHead) }
         ?: return reconstructionCandidate(project)
     return WorkflowCandidate(webSourceRevisionId(sha), sha)
-}
-
-/**
- * Inert publication control only. Recorded history is metadata, NOT acceptance authority: it does
- * not verify installed sources, blobs, receipt bodies or their binary/profile/corpus commitments.
- * Production must remain closed until a workflow-owned bounded read-only attestation is qualified
- * for that full scope (#478). Never substitute the mutating graph recovery path here.
- */
-internal fun verifyRepairAcceptance(context: DurableWebWorkflowPublicationContext, allowTestOnly: Boolean = false): WorkflowAcceptanceReference? {
-    if (!allowTestOnly) return null
-    val candidate = context.attempt.candidate ?: return null
-    context.checkpoint()
-    val history = readProjectRecordedRepairHistory(context.reportsDirectory.resolve("source-tree"),
-        reserveCapture = context.reserveCapture, cancel = context.checkpoint)
-    // The diagnostic reader withholds a snapshot on any failure; never swallow the caller's latch.
-    context.checkpoint()
-    val snapshot = history.snapshot?.takeIf { history.status == RepairHistoryReadStatus.RECORDED } ?: return null
-    val (node, sha) = acceptedHead(snapshot, context.attempt.startedAt?.toEpochMilli(), allowTestOnly) ?: return null
-    if (candidate != WorkflowCandidate(webSourceRevisionId(sha), sha) || !snapshot.graphSha256.matches(DIGEST)) return null
-    return WorkflowAcceptanceReference(context.attempt.jobId, context.attempt.runId, candidate.revisionId, sha,
-        node, "repair-graph", snapshot.graphSha256)
 }
 
 /** Bounded copy of regular files and directories only; links and special files refuse the copy. */

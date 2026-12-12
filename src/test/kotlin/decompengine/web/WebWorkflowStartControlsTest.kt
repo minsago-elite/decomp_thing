@@ -79,6 +79,45 @@ class WebWorkflowStartControlsTest {
     }
 
     @Test
+    fun `controls and start use the historical accepted input ahead of a newer duplicate candidate`() = withRoot { root ->
+        val store = JobStore(root)
+        val job = store.createFromUpload("historical.elf", elfFixture())
+        val historical = WorkflowCandidate("candidate_historical", "a".repeat(64))
+        val newer = WorkflowCandidate("candidate_current", "b".repeat(64))
+        val acceptedTree = WorkflowAttemptStore.open(root).use { owner ->
+            fun complete(candidate: WorkflowCandidate, accept: Boolean): WorkflowAttempt {
+                val snapshot = (owner.inspect(job.id) as WorkflowJobInspection.Available).snapshot
+                val queued = owner.create(job.id, snapshot.version, REQUEST).attempt
+                val running = owner.transition(job.id, queued.runId, queued.version, WorkflowTransition.Start).attempt
+                val finished = owner.transition(job.id, running.runId, running.version, WorkflowTransition.Finish(
+                    WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED, candidate))
+                if (accept) owner.recordAcceptedRevision(job.id, running.runId, finished.snapshot.version,
+                    finished.attempt.version, WorkflowAcceptanceReference(job.id, running.runId, candidate.revisionId,
+                        candidate.sourceSha256, "graph_node", "repair-graph", candidate.sourceSha256))
+                return finished.attempt
+            }
+            val oldest = complete(historical, accept = true)
+            complete(newer, accept = true)
+            complete(historical, accept = false)
+            Files.createDirectories(store.runReportsDirectory(job.id, oldest.runId).resolve("source-tree"))
+        }
+        var observed: DurableWebWorkflowContext? = null
+        val repair = adapter(WorkflowKind.REPAIR, input = DurableWebWorkflowInput.RECORDED_REQUIRED, action = {
+            observed = it
+            DurableWebWorkflowOutcome.Completed()
+        })
+        service(store, listOf(repair)).use { service ->
+            service.initializeExistingStorage()
+            val request = NewWorkflowAttempt(WorkflowKind.REPAIR, LIMITS, inputRevisionId = historical.revisionId,
+                harnessCapabilityId = CAPABILITY)
+            assertEquals(listOf(historical.revisionId), option(service, job.id, request).inputRevisionIds)
+            assertAgrees(service, job.id, request, "historical_input_000", expected = emptyList())
+            assertEquals(acceptedTree, assertNotNull(observed).inputSourceTree)
+            assertEquals(historical.sourceSha256, assertNotNull(observed).acceptedInputSha256)
+        }
+    }
+
+    @Test
     fun `an unavailable or unknown prerequisite is reported with its reason and refused at start`() = withRoot { root ->
         val store = JobStore(root); val job = store.createFromUpload("denied.elf", elfFixture())
         val agent = adapter(requirements = setOf(WebWorkflowRequirement.AGENT_HARNESS))

@@ -2,7 +2,10 @@ package decompengine.web
 
 import decompengine.jobs.*
 import decompengine.project.*
+import decompengine.repair.RepairEvidence
+import decompengine.repair.RepairPublicationOwner
 import kotlinx.serialization.json.*
+import java.io.RandomAccessFile
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -254,6 +257,169 @@ class WebRevisionSourceRoutesTest {
         Files.write(fixture.first.tree.resolve("source_tree_manifest.json"), manifestBytes + "\n".toByteArray())
         val changed = get(fixture, href, "application/octet-stream")
         assertEquals(409, changed.statusCode()); assertTrue(String(changed.body()).contains("ARTIFACT_CHANGED"))
+    }
+
+    @Test fun `an accepted repaired source stays readable across restart without overwriting the input build contract`() = withFixture { fixture ->
+        val original = fixture.second
+        val inheritedContract = Files.readAllBytes(original.tree.resolve("reports/build_contract.json"))
+        val originalListing = flat(fixture, original)
+        val inputEntries = originalListing.filter { it.getValue("commitment").jsonPrimitive.content == "source-input" }
+        val inputs = inputEntries.associate { entry ->
+            val path = entry.getValue("displayName").jsonPrimitive.content
+            path to Files.readAllBytes(original.tree.resolve(path))
+        }
+        val editable = inputs.keys.first { it.endsWith(".c") }
+        val originalFileId = inputEntries.single { it.getValue("displayName").jsonPrimitive.content == editable }
+            .getValue("fileId").jsonPrimitive.content
+        val newBytes = inputs.getValue(editable) + "\n/* checked repair fixture */\n".toByteArray()
+        lateinit var repair: Attempt
+        lateinit var repairReference: WebRevisionSourceReference
+        lateinit var originalReference: WebRevisionSourceReference
+        fixture.restart { owner ->
+            fun snapshot() = (owner.inspect(fixture.jobId) as WorkflowJobInspection.Available).snapshot
+            val initial = snapshot()
+            val earlier = initial.attempts.single { it.runId == original.runId }
+            val expected = assertNotNull(earlier.candidate)
+            owner.recordAcceptedRevision(fixture.jobId, earlier.runId, initial.version, earlier.version,
+                WorkflowAcceptanceReference(fixture.jobId, earlier.runId, expected.revisionId, expected.sourceSha256,
+                    "original_graph", "original_artifact", expected.sourceSha256))
+            val queued = owner.create(fixture.jobId, snapshot().version, NewWorkflowAttempt(
+                WorkflowKind.REPAIR, WebWorkflowDefaults.REPAIR, original.revisionId, "agent-acp")).attempt
+            val started = owner.transition(fixture.jobId, queued.runId, queued.version, WorkflowTransition.Start).attempt
+            val store = JobStore(fixture.root)
+            val reports = store.runReportsDirectory(fixture.jobId, started.runId, create = true)
+            val tree = reports.resolve("source-tree")
+            copyWebSourceTree(original.tree, tree)
+            // Retained run evidence crosses the manifest ceiling without changing the repaired input set.
+            val summary = "x".repeat(4 * 1024 * 1024)
+            val committed = ReleaseAcceptanceFixture.commit(tree,
+                RepairPublicationOwner(fixture.jobId, started.runId, assertNotNull(started.repairPublicationNonce)),
+                acceptedSources = inputs + (editable to newBytes), editablePath = editable,
+                previousRunEvidence = List(4) { RepairEvidence("rejected", summary) })
+            assertTrue(Files.size(tree.resolve(ATTESTED_GRAPH)) in (16L * 1024 * 1024 + 1)..(17L * 1024 * 1024))
+            val binding = assertNotNull(WorkflowRepairBinding.from(started, assertNotNull(committed.publication)))
+            val revisionId = webSourceRevisionId(binding.sourceSha256)
+            assertNotEquals(expected.sourceSha256, binding.sourceSha256)
+            val finished = owner.transition(fixture.jobId, started.runId, started.version, WorkflowTransition.Finish(
+                WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                WorkflowCandidate(revisionId, binding.sourceSha256), repairBinding = binding)).attempt
+            val accepted = assertNotNull(verifyRepairAcceptance(DurableWebWorkflowPublicationContext(store.get(fixture.jobId),
+                finished, reports)))
+            owner.recordAcceptedRevision(fixture.jobId, finished.runId, snapshot().version, finished.version, accepted)
+            repair = Attempt(finished.runId, revisionId, tree)
+            val published = snapshot()
+            repairReference = selectWebRevisionSource(published, fixture.jobId, repair.runId, repair.revisionId)
+            originalReference = selectWebRevisionSource(published, fixture.jobId, original.runId, original.revisionId)
+        }
+        fun acceptedAttempt(): Attempt {
+            val job = data(get(fixture, fixture.api), "job")
+            val revisionId = job.getValue("acceptedRevisionId").jsonPrimitive.content
+            val history = data(get(fixture, "${fixture.api}/runs?limit=10"), "runs")
+            assertEquals(JsonPrimitive(fixture.jobId), history.getValue("jobId"))
+            val accepted = history.getValue("items").jsonArray.map { it.jsonObject }.single { run ->
+                run.getValue("resultRevisionId") == JsonPrimitive(revisionId) &&
+                    run.getValue("acceptance") == JsonPrimitive("accepted")
+            }
+            val runId = accepted.getValue("runId").jsonPrimitive.content
+            assertEquals(repair.runId, runId)
+            assertEquals(repair.revisionId, revisionId)
+            return Attempt(runId, revisionId, repair.tree)
+        }
+        val selected = acceptedAttempt()
+        assertContentEquals(inheritedContract, Files.readAllBytes(repair.tree.resolve("reports/build_contract.json")))
+        assertEquals(sha256(newBytes), manifest(repair)[editable])
+        val listed = flat(fixture, selected).single { it.getValue("displayName").jsonPrimitive.content == editable }
+        assertEquals(sha256(newBytes), listed.getValue("sha256").jsonPrimitive.content)
+        val fileId = listed.getValue("fileId").jsonPrimitive.content
+        assertNotEquals(originalFileId, fileId)
+        val revision = fixture.revision(selected)
+        val metadata = data(get(fixture, "$revision/source-files/$fileId"), "revisionFile")
+        assertEquals(JsonPrimitive(repair.revisionId), metadata.getValue("binding").jsonObject.getValue("revisionId"))
+        val inventory = data(get(fixture, "$revision/sources?limit=200"), "revisionSources")
+        val version = inventory.getValue("metadataVersion").jsonPrimitive.content
+        val build = data(get(fixture, "$revision/source-archive"), "sourceArchive").getValue("build").jsonObject
+        assertEquals(JsonPrimitive("not-recorded"), build.getValue("state"))
+        assertEquals(JsonNull, build.getValue("contractSha256"))
+        val artifacts = data(get(fixture, "${fixture.api}/artifacts?runId=${repair.runId}&revisionId=${repair.revisionId}"), "artifacts")
+        val contract = artifacts.getValue("items").jsonArray.map { it.jsonObject }
+            .single { it.getValue("family").jsonPrimitive.content == "build-contract" }
+        assertEquals(JsonPrimitive("not-verified"), contract.getValue("verification"))
+        val content = get(fixture, "$revision/source-files/$fileId/content?metadataVersion=$version", "application/octet-stream")
+        assertEquals(200, content.statusCode())
+        assertContentEquals(newBytes, content.body())
+        assertEquals(originalListing, flat(fixture, original))
+        val historical = get(fixture, "${fixture.revision(original)}/source-files/$originalFileId/content", "application/octet-stream")
+        assertEquals(200, historical.statusCode())
+        assertContentEquals(inputs.getValue(editable), historical.body())
+        assertEquals(404, get(fixture, "$revision/source-files/$originalFileId").statusCode())
+        fixture.restart { }
+        val restored = acceptedAttempt()
+        val restoredRevision = fixture.revision(restored)
+        val restoredInventory = data(get(fixture, "$restoredRevision/sources?limit=200"), "revisionSources")
+        val restoredFile = restoredInventory.getValue("items").jsonArray.map { it.jsonObject }
+            .single { it.getValue("displayName").jsonPrimitive.content == editable }
+        assertEquals(listed, restoredFile)
+        assertEquals(JsonPrimitive(version), restoredInventory.getValue("metadataVersion"))
+        val reopened = get(fixture, "$restoredRevision/source-files/$fileId/content?metadataVersion=$version", "application/octet-stream")
+        assertEquals(200, reopened.statusCode())
+        assertContentEquals(newBytes, reopened.body())
+        fun refuse(path: String, status: Int, code: String, accept: String = "application/json") {
+            val response = get(fixture, path, accept)
+            assertEquals(status, response.statusCode(), String(response.body()))
+            val document = Json.parseToJsonElement(String(response.body())).jsonObject
+            assertEquals(JsonPrimitive(code), document.getValue("error").jsonObject.getValue("code"))
+        }
+        fun refuseOversized(path: Path, attempt: Attempt, reference: WebRevisionSourceReference, ceiling: Long) {
+            val saved = path.resolveSibling("${path.fileName}.size-control-original")
+            Files.move(path, saved)
+            try {
+                // Sparse fixture. The admitted read must reject its length before interpreting its body.
+                RandomAccessFile(path.toFile(), "rw").use { it.setLength(ceiling + 1) }
+                refuse("${fixture.revision(attempt)}/sources", 503, "SOURCE_REVISION_UNAVAILABLE")
+                // An HTTP 503 can also come from parsing an invalid descriptor. Check the actual reader argument.
+                val reached = IllegalStateException("Reached the selected metadata read.")
+                val store = JobStore(fixture.root)
+                val reader = WebSourceCatalogEvidence(defaultWebSourceProfiles(), store::readInput) { id, relative, maximum ->
+                    if (fixture.root.resolve(id).resolve(relative) == path) {
+                        assertEquals(ceiling, maximum, relative)
+                        throw reached
+                    }
+                    store.readArtifact(id, relative, maximum)
+                }
+                assertSame(reached, assertFailsWith<IllegalStateException> { reader.readRevision(reference) })
+            } finally {
+                Files.delete(path)
+                Files.move(saved, path)
+            }
+        }
+
+        val recovery = repair.tree.resolve(ATTESTED_RECOVERY_BINDING)
+        val retainedRecovery = Files.readString(recovery)
+        val indexDigest = Json.parseToJsonElement(retainedRecovery).jsonObject.getValue("indexSha256").jsonPrimitive.content
+        val foreignDigest = if (indexDigest.startsWith("0")) "1".repeat(64) else "0".repeat(64)
+        val otherRecovery = retainedRecovery.replaceFirst(indexDigest, foreignDigest)
+        assertNotEquals(retainedRecovery, otherRecovery)
+        Files.writeString(recovery, otherRecovery)
+        refuse("$revision/sources", 409, "SOURCE_REVISION_CHANGED")
+        Files.writeString(recovery, retainedRecovery)
+        val graph = repair.tree.resolve(ATTESTED_GRAPH)
+        val graphBytes = Files.readAllBytes(graph)
+        Files.write(graph, graphBytes + "\n".toByteArray())
+        refuse("$revision/sources", 409, "SOURCE_REVISION_CHANGED")
+        Files.write(graph, graphBytes)
+        val manifestPath = repair.tree.resolve("source_tree_manifest.json")
+        val repairManifest = Files.readAllBytes(manifestPath)
+        Files.copy(original.tree.resolve("source_tree_manifest.json"), manifestPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        refuse("$revision/sources", 409, "SOURCE_REVISION_CHANGED")
+        Files.write(manifestPath, repairManifest)
+        val repairCeiling = 64L * 1024 * 1024
+        val originalCeiling = 16L * 1024 * 1024
+        refuseOversized(graph, selected, repairReference, repairCeiling)
+        refuseOversized(recovery, selected, repairReference, repairCeiling)
+        refuseOversized(manifestPath, selected, repairReference, originalCeiling)
+        refuseOversized(original.tree.resolve("reports/build_contract.json"), original, originalReference, originalCeiling)
+        Files.write(repair.tree.resolve(editable), newBytes + " ".toByteArray())
+        refuse("$revision/source-files/$fileId/content", 409, "SOURCE_REVISION_CHANGED", "application/octet-stream")
     }
 
     @Test fun `manifest-only reports and notes are browsable through the real reader with digest checks`() = withFixture { fixture ->
