@@ -52,7 +52,7 @@ function limitProblem(key: LimitKey, value: string, ceiling: string, values: Rec
   return null;
 }
 
-function failureMessage(failure: unknown): { text: string; refresh: boolean; renew: boolean; recheck?: boolean } {
+function failureMessage(failure: unknown): { text: string; refresh: boolean; renew: boolean; recheck?: boolean; retryOriginal?: boolean } {
   const status = failure instanceof ApiClientError ? failure.status : undefined;
   const code = failure instanceof ApiClientError ? failure.serverCode : undefined;
   const result = (text: string, refresh = false, renew = false) => ({ text: withApiFailureReference(text, failure), refresh, renew });
@@ -72,7 +72,7 @@ function failureMessage(failure: unknown): { text: string; refresh: boolean; ren
       : result(copy.capabilityUnavailable, true, true);
   }
   // A lost or unknown answer may have been recorded; the unchanged intent resends its original key.
-  return result(copy.uncertain);
+  return { ...result(copy.uncertain), retryOriginal: true };
 }
 
 /** A started attempt must record exactly the submitted option; absent or null would mean it was not bound. */
@@ -89,6 +89,7 @@ function recordsRequest(run: Run, jobId: string, body: WorkflowStart): boolean {
 }
 
 interface Revision { id: string; label: string }
+interface StartIntent { jobId: string; settings: string; key: string; body: WorkflowStart; version: string }
 
 /** The store retains at most 1024 attempts, so six 200-row pages always reach the oldest one. */
 const MAXIMUM_REVISION_PAGES = 6;
@@ -180,11 +181,15 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   /** A settled read withdrew the chosen input: only a new choice by the user clears this, so it is never restored. */
   const [chooseAgain, setChooseAgain] = useState(false);
   const [pending, setPending] = useState(false);
-  const [notice, setNotice] = useState<{ text: string; refresh: boolean; alert: boolean } | null>(null);
+  const [notice, setNotice] = useState<{ text: string; refresh: boolean; alert: boolean; retryOriginal?: boolean } | null>(null);
   /** The command as first sent: an unchanged resend repeats its key, body and `If-Match` even after a newer observation. */
-  const [intent, setIntent] = useState<{ settings: string; key: string; body: WorkflowStart; version: string } | null>(null);
+  const [intent, setIntent] = useState<StartIntent | null>(null);
   const [startedPath, setStartedPath] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
+  const formVersion = useRef(job.version);
+  const clearSelection = () => {
+    setSelectedId(null); setLimits(null); setInputRevisionId(''); setChooseAgain(false);
+  };
   // A settled read that refuses the chosen option ends that choice, so a later read can never re-select it silently.
   // The refusal is recorded at once; it ends the choice when no request is outstanding, even if a later read admits it.
   const refusedChoice = checked && selectedId !== null && options.some(option => option.id === selectedId && decide(option).kind !== 'ready');
@@ -197,7 +202,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
     // The cleared settings unmount the control that may hold focus; a settlement the request already recorded wins.
     holdFocusThroughTransition(document.activeElement);
     if (!settledFrom.current) settle('heading');
-    setSelectedId(null); setLimits(null); setInputRevisionId(''); setChooseAgain(false);
+    clearSelection();
   }, [refusedId, pending, selectedId]);
   // The server's ACTIVE_RUN guard when its checks were read; the job's reported status only describes it otherwise.
   const checks = startControls?.state === 'ready' && startControls.controls.options.length > 0 ? startControls.controls : null;
@@ -231,15 +236,14 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
     const from = departingFocus();
     settledFrom.current = from && section.current?.contains(from) ? { from, fallback } : null;
   };
-  // A reread disables the choices and Start. Failed or stale checks also remove the revision list.
+  // A reread disables the choices and Start. Without the previous observation it also removes the revision list.
   // Capture those controls before committing the change, while their persistent headings can still receive focus.
   const focused = section.current?.ownerDocument.activeElement;
   if (focused && section.current?.contains(focused) && !settledFrom.current) {
     if (!checked && focused.matches('input[name="workflow-option"], button[type="submit"]')) {
       settledFrom.current = { from: focused, fallback: 'heading' };
-    } else if (selected && listingOption === null && focused.id === 'launch-input'
-      && (startControls?.state === 'failed' || startControls?.state === 'stale')) {
-      settledFrom.current = { from: focused, fallback: 'input' };
+    } else if (selected && listingOption === null && focused.id === 'launch-input') {
+      settledFrom.current = { from: focused, fallback: formVersion.current === job.version ? 'input' : 'heading' };
     }
   }
   useLayoutEffect(() => {
@@ -257,13 +261,14 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   });
   // A newer observation of the same job resets the form, except while a request is outstanding: that command, its key
   // and the navigation to the attempt it records stay alive, and the next start is bound to the newer version.
-  const formVersion = useRef(job.version);
   useLayoutEffect(() => {
     if (formVersion.current === job.version) return;
     formVersion.current = job.version;
     if (active.current) return;
-    settle('heading');
-    setSelectedId(null); setLimits(null); setInputRevisionId(''); setChooseAgain(false); setNotice(null); setIntent(null); setStartedPath(null);
+    if (!settledFrom.current) settle('heading');
+    clearSelection();
+    if (!notice?.retryOriginal) { setNotice(null); setIntent(null); }
+    setStartedPath(null);
   }, [job.version]);
 
   function choose(option: LaunchOption) {
@@ -298,14 +303,21 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   } : null;
   // The chosen settings alone: a newer job version observed while a command was outstanding is not a new intent.
   const settings = body ? JSON.stringify([job.jobId, body]) : null;
+  const retryOriginal = notice?.retryOriginal && intent?.jobId === job.jobId &&
+    (intent.settings !== settings || jobBusy || !checked) ? intent : null;
 
   async function submit(event: Event) {
     event.preventDefault();
     if (!body || !settings || pending || active.current || jobBusy || !checked) return;
+    const command = intent?.settings === settings ? intent
+      : { jobId: job.jobId, settings, key: crypto.randomUUID().replaceAll('-', ''), body, version: job.version };
+    await send(command);
+  }
+
+  async function send(command: StartIntent) {
+    if (pending || active.current || command.jobId !== job.jobId) return;
     const csrfToken = session.csrf();
     if (!csrfToken) { setNotice({ text: copy.sessionLost, refresh: false, alert: true }); return; }
-    const command = intent?.settings === settings ? intent
-      : { settings, key: crypto.randomUUID().replaceAll('-', ''), body, version: job.version };
     setIntent(command);
     const { key, body: sent, version } = command;
     const controller = new AbortController(); active.current = controller;
@@ -317,7 +329,11 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
       if (controller.signal.aborted) return;
       const run: Run = response.data;
       // The key is kept: a resend replays this same answer instead of starting another attempt.
-      if (!recordsRequest(run, job.jobId, sent)) { settle('notice'); setNotice({ text: copy.recordedMismatch, refresh: false, alert: true }); return; }
+      if (!recordsRequest(run, job.jobId, sent)) {
+        settle('notice');
+        setNotice({ text: copy.recordedMismatch, refresh: false, alert: true, retryOriginal: true });
+        return;
+      }
       const path = runPath(basePath, job.jobId, run.runId);
       setNotice({ text: textMessage(copy.startedOpening, { run: run.runId }), refresh: false, alert: false });
       setStartedPath(path);
@@ -328,8 +344,12 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
       const result = failureMessage(failure);
       if (result.renew) setIntent(null);
       settle('notice');
-      setNotice({ text: result.text, refresh: result.refresh, alert: true });
-      if (result.recheck) startControls?.retry();
+      setNotice({ text: result.text, refresh: result.refresh, alert: true,
+        ...(result.retryOriginal && { retryOriginal: true }) });
+      if (result.recheck) {
+        clearSelection();
+        startControls?.retry();
+      }
     } finally {
       if (active.current === controller) { active.current = null; setPending(false); }
     }
@@ -429,6 +449,8 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
       {/* Keyed by role so a refusal inserts a fresh alert instead of retagging the status line. */}
       {notice && <p key={notice.alert ? 'alert' : 'status'} role={notice.alert ? 'alert' : 'status'} ref={noticeLine} tabIndex={-1}>{notice.text}</p>}
       {notice?.refresh && <button type="button" onClick={onRefresh}>{copy.refreshJob}</button>}
+      {retryOriginal && <button type="button" disabled={pending} onClick={() => { void send(retryOriginal); }}>
+        {copy.retryOriginalStart}</button>}
       {startedPath && <a href={startedPath}>{copy.openStartedAttempt}</a>}
     </div>
   </section>;

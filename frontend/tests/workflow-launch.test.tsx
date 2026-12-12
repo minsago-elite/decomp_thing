@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type * as ClientModule from '../src/api/client';
 import { ApiClientError } from '../src/api/client';
@@ -301,6 +301,25 @@ it('explains a definite prerequisite refusal and rereads checks without repeatin
   expect(onRefresh).not.toHaveBeenCalled();
   expect(onStarted).not.toHaveBeenCalled();
   expect(transport.post).toHaveBeenCalledOnce();
+});
+
+it('lets the original unconfirmed start be resent while fresh starts are blocked', async () => {
+  let loseReply!: (failure: ApiClientError) => void;
+  transport.post.mockImplementationOnce(() => new Promise((_, reject) => { loseReply = reject; }));
+  transport.post.mockImplementationOnce(recorded({ runId: 'run_original' }));
+  const { observe, onStarted } = mount();
+  fireEvent.click(screen.getByLabelText('Exploration: local tools'));
+  fireEvent.click(start());
+  observe({ ...job, version: 'job_version_running', status: 'running', latestRunId: 'run_original' });
+  await act(async () => { loseReply(new ApiClientError('timeout')); await Promise.resolve(); });
+  expect(start()).toHaveProperty('disabled', true);
+  expect(transport.post).toHaveBeenCalledOnce();
+  fireEvent.click(await screen.findByRole('button', { name: 'Resend original start request' }));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  const [original, replay] = transport.post.mock.calls;
+  expect(replay?.slice(0, 4)).toEqual(original?.slice(0, 4));
+  expect(replay?.[4].idempotencyKey).toBe(original?.[4].idempotencyKey);
+  expect(replay?.[4].ifMatch).toBe(`"${job.version}"`);
 });
 
 it('changing the configuration after an uncertain answer sends a fresh key', async () => {

@@ -294,7 +294,10 @@ class WebWorkflowStartControlsTest {
                             else -> try { CountDownLatch(1).await(); error("unexpected release") } finally { interrupted.countDown() }
                         }
                         2 -> WebPrerequisite.AVAILABLE
-                        else -> WebPrerequisite.SANDBOX_MISSING
+                        else -> {
+                            now.set(2 * ttl)
+                            WebPrerequisite.SANDBOX_MISSING
+                        }
                     }
                 })
             val sandbox = adapter(harness = null, requirements = setOf(WebWorkflowRequirement.SANDBOX)) {
@@ -336,7 +339,11 @@ class WebWorkflowStartControlsTest {
                     assertTrue(option().getValue("checkedAtStart").jsonPrimitive.boolean)
                     assertEquals(listOf(2, 2, 1), counts())
                     val after = version(service, job.id)
+                    now.set(2 * ttl - 1)
                     assertRefusal(http.start(job.id, after, "sandbox_next_new_start", harness = null), "SANDBOX_HELPER_MISSING")
+                    val refusalAtExpiry = option()
+                    assertEquals(JsonNull, refusalAtExpiry["prerequisite"])
+                    assertTrue(refusalAtExpiry.getValue("checkedAtStart").jsonPrimitive.boolean)
                     assertEquals(1, attempts()); assertEquals(after, version(service, job.id))
                     now.addAndGet(ttl)
                     val replay = http.start(job.id, before, key, harness = null)

@@ -2046,9 +2046,11 @@ uncertain 503 replays the same request instead of starting twice; a changed conf
 a stale job (412), an active or conflicting attempt (409) or an unavailable option or
 input (503 `CAPABILITY_UNAVAILABLE`, 422) uses a fresh key after review. Double activation
 is ignored while a request is pending. A recognized prerequisite refusal explains why
-the option is blocked and triggers one read of start controls. A busy job
-(`queued` or `running`) disables the
-form and links its active attempt. A successful answer must name the same job and workflow;
+the option was blocked, clears the choice, and triggers one read of start controls.
+A busy job (`queued` or `running`) disables fresh starts and links its active attempt.
+An unconfirmed request can still be resent explicitly with its original body, key,
+and version. The server checks for a keyed replay before it admits fresh work.
+A successful answer must name the same job and workflow;
 the form then opens the attempt, whose overview shows the recorded workflow, harness
 capability, input revision and limits. The form never retries automatically.
 

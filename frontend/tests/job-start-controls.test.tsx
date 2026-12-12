@@ -434,13 +434,14 @@ it('reads the start checks for each job observation, keeps them while re-reading
   } finally { session.dispose(); }
 });
 
-it('rereads the owning job controls exactly once after an explicit prerequisite refusal', async () => {
+it.each([false, true])('rereads the owning job controls once and clears the refused choice (readiness expired: %s)', async expired => {
   const session = await routeSession();
   const refused = withOption(available, 'workflow-explore-tools', {
     available: false, checkedAtStart: false, reasons: ['WORKFLOW_PREREQUISITE_UNAVAILABLE'],
     prerequisite: { reasonCode: 'SANDBOX_HELPER_MISSING', unknown: false, message: 'The sandbox helpers are unavailable.' },
   });
-  const observations = [available, refused];
+  const expiredControls = { ...withOption(available, 'workflow-explore-tools', { checkedAtStart: true }), readinessObserved: false };
+  const observations = [available, expired ? expiredControls : refused];
   transport.get.mockImplementation((kind, path) => {
     if (kind === 'job') return Promise.resolve({ data: job });
     if (kind === 'workflowStartControls') {
@@ -460,8 +461,10 @@ it('rereads the owning job controls exactly once after an explicit prerequisite 
     fireEvent.click(radio('Exploration: local tools'));
     fireEvent.click(startButton());
     expect(await screen.findByText(/The sandbox helpers this option needs are unavailable/, { selector: '[role="alert"]' })).toBeTruthy();
-    await waitFor(() => expect(facts('Exploration: local tools').textContent).toContain('SANDBOX_HELPER_MISSING'));
-    expect(radio('Exploration: local tools').disabled).toBe(true);
+    await waitFor(() => expect(facts('Exploration: local tools').textContent).toContain(expired
+      ? "The server checks this option's runtime prerequisites" : 'SANDBOX_HELPER_MISSING'));
+    expect(radio('Exploration: local tools').disabled).toBe(!expired);
+    expect(radio('Exploration: local tools').checked).toBe(false);
     expect(startButton()).toHaveProperty('disabled', true);
     expect(transport.get.mock.calls.filter(call => call[0] === 'workflowStartControls')).toHaveLength(2);
     expect(transport.get.mock.calls.filter(call => call[0] === 'job')).toHaveLength(1);
@@ -759,6 +762,21 @@ it('moves focus from the revision selector to the heading when a re-read refuses
   expect(document.activeElement).toBe(select);
   update(ready(withOption(available, 'workflow-repair-agent', { available: false, reasons: ['CAPACITY_UNAVAILABLE'], inputRevisionIds: [] })));
   await waitFor(() => expect(screen.queryByLabelText('Input revision')).toBeNull());
+  expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Start a workflow' }));
+});
+
+it('recovers revision-selector focus when a new job version starts a fresh controls read', async () => {
+  transport.get.mockImplementation(kind => kind === 'runs'
+    ? Promise.resolve({ data: candidateRuns('revision_candidate_2') }) : Promise.reject(new ApiClientError('timeout')));
+  const selected = { ...job, acceptedRevisionId: 'revision_accepted_1' };
+  const element = (value: Job, startControls: StartControlsView) => <WorkflowLaunch job={value} runtime={runtime()}
+    basePath="/nested/" session={{ csrf: () => 'a'.repeat(43) }} onRefresh={vi.fn()} onStarted={vi.fn()}
+    startControls={startControls} />;
+  const view = render(element(selected, ready(available)));
+  fireEvent.click(radio('Repair: configured agent'));
+  (await screen.findByLabelText('Input revision')).focus();
+  view.rerender(element({ ...selected, version: 'job_version_newer' }, { state: 'reading', retry: vi.fn() }));
+  expect(screen.queryByLabelText('Input revision')).toBeNull();
   expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Start a workflow' }));
 });
 
