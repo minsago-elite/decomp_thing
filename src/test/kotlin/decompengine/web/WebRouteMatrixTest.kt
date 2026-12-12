@@ -143,11 +143,10 @@ class WebRouteMatrixTest {
             Live(setOf("GET", "HEAD"), Outcome(404, "REVISION_NOT_FOUND")),
     )
 
-    /** Documented statuses that this matrix cannot produce without a fault injector, and where they are owned. */
+    /** Documented statuses exercised by focused suites instead of this matrix, and where they are owned. */
     private val statusesOwnedElsewhere = mapOf(
         429 to "decompengine.web.WebAdmissionBoundsTest",
         500 to "decompengine.web.WebNegotiationMatrixTest",
-        503 to "decompengine.web.UploadUncertaintyHttpTest",
     )
     /** Documented in the error table, emitted by no current producer path. */
     private val reservedStatuses = setOf(501, 504)
@@ -286,7 +285,7 @@ class WebRouteMatrixTest {
         expectError(call(server, "POST", cancel, session.all(server) + key + mapOf("If-Match" to "\"stale_version\""),
             "{\"action\":\"cancel\"}"), 412, "VERSION_CONFLICT", "stale cancel guard")
         expectError(call(server, "POST", cancel, session.all(server) + key + mapOf("If-Match" to "\"stale_version\""),
-            "{\"action\":\"cancel\",\"pad\":\"${"x".repeat(2048)}\"}"), 413, "BODY_TOO_LARGE", "oversized cancel")
+            "{}".padEnd(SMALL_REQUEST_BYTES + 1, ' ')), 413, "BODY_TOO_LARGE", "oversized cancel")
         val version = Json.parseToJsonElement(call(server, "GET", run, session.cookie).text()).jsonObject.getValue("data")
             .jsonObject.getValue("version").jsonPrimitive.content
         val etag = "\"$version\""
@@ -313,6 +312,9 @@ class WebRouteMatrixTest {
         expectError(call(server, "GET", "/w/api/v1/jobs?unsupported=1", session.cookie), 422, "VALIDATION_FAILED", "unknown filter")
         expectError(call(server, "GET", "${fixture.resolve(J)}?unsupported=1", session.cookie), 400, "VALIDATION_FAILED", "unknown query")
 
+        expectError(call(server, "GET", "$run/source-catalog", session.cookie), 503, "SOURCE_CATALOG_UNAVAILABLE",
+            "source catalog without a retained revision")
+
         val documented = documentedErrorStatuses()
         assertTrue(documented.containsAll(listOf(400, 401, 403, 404, 405, 406, 409, 410, 412, 413, 415, 422, 428, 429, 500, 503)),
             "the documented error table was not found or parsed: $documented")
@@ -328,66 +330,137 @@ class WebRouteMatrixTest {
         assertTrue((statuses intersect reservedStatuses).isEmpty(), "a reserved status is now produced; document and test it: $observed")
     }
 
+    private data class RequestRoute(
+        val method: String,
+        val path: String,
+        val headers: Map<String, String>,
+        val bodyLimit: Int,
+        val validOutcome: Outcome,
+        val wrongShapeStatus: Int = 422,
+    )
+
     @Test
-    fun `contract request fixtures and malformed bodies are refused before any state change`() = withServer { server, fixture ->
+    fun `contract request fixtures and malformed bodies are refused before any state change`() = withServer(
+        // Register an inert workflow so start/recover reach their body readers. The synthetic start
+        // fixture selects a harness we do not register, and no request may ever execute an adapter.
+        durableAdapters = listOf(object : DurableWebWorkflowAdapter {
+            override val workflow = WorkflowKind.RECONSTRUCT
+            override val limits = WorkflowExecutionLimits(60000u, 15000u, 1048576u, 16u)
+            override fun execute(context: DurableWebWorkflowContext): DurableWebWorkflowOutcome =
+                error("contract probes must not execute a workflow")
+        }),
+    ) { server, fixture ->
         val session = signIn(server)
+        val job = fixture.resolve(J)
         val run = fixture.resolve(R)
-        val guard = mapOf("If-Match" to "\"stale_version\"", "Idempotency-Key" to "route-matrix-fixture-1")
-        // Request kinds bound to live mutation routes, with the outcome a schema-valid body reaches.
+        val key = mapOf("Idempotency-Key" to "route-matrix-fixture-1")
+        val guard = key + ("If-Match" to "\"stale_version\"")
+        val stale = Outcome(412, "VERSION_CONFLICT")
+        val invalid = Outcome(422, "VALIDATION_FAILED")
+        val repositories = RequestRoute("POST", "$job/repositories", guard, GIT_REQUEST_BYTES, stale)
+        // The schema-valid examples must reach a semantic outcome, not merely pass a header check.
+        // The deletion sample confirms a synthetic job ID rather than this fixture's generated ID.
         val routes = mapOf(
-            "workflowCancelRequest" to Triple("POST", "$run/cancel", guard),
-            "progressPinRequest" to Triple("PUT", "$run/progress-pin", guard),
-            "agentPreflightRequest" to Triple("POST", "/w/api/v1/agent/preflight", emptyMap()),
-            "sessionStartRequest" to Triple("POST", "/w/api/v1/session", emptyMap()),
+            "workflowStartRequest" to RequestRoute("POST", "$job/runs", guard, WORKFLOW_START_REQUEST_BYTES,
+                Outcome(503, "CAPABILITY_UNAVAILABLE")),
+            "workflowCancelRequest" to RequestRoute("POST", "$run/cancel", guard, SMALL_REQUEST_BYTES, stale),
+            "recoverRequest" to RequestRoute("POST", "$run/recover", guard, SMALL_REQUEST_BYTES, stale),
+            "progressPinRequest" to RequestRoute("PUT", "$run/progress-pin", guard, SMALL_REQUEST_BYTES, stale, 400),
+            "jobOrganizationRequest" to RequestRoute("PATCH", job, guard, JOB_LIFECYCLE_REQUEST_BYTES, stale, 400),
+            "jobDeletionRequest" to RequestRoute("DELETE", job, guard, JOB_LIFECYCLE_REQUEST_BYTES, invalid, 400),
+            "archiveVerificationRequest" to RequestRoute("POST", fixture.resolve("$R/revisions/{revisionId}/archive-verifications"),
+                key, SMALL_REQUEST_BYTES, Outcome(404, "REVISION_NOT_FOUND")),
+            "gitRepositoryInitRequest" to repositories,
+            "gitRepositoryAttachRequest" to repositories,
+            "agentPreflightRequest" to RequestRoute("POST", "/w/api/v1/agent/preflight", emptyMap(), SMALL_REQUEST_BYTES,
+                Outcome(202, "agentPreflight")),
+            // The synthetic fixture token is schema-valid but not a canonical server-issued token.
+            "sessionStartRequest" to RequestRoute("POST", "/w/api/v1/session", emptyMap(), SMALL_REQUEST_BYTES,
+                Outcome(400, "VALIDATION_FAILED"), 400),
         )
-        val validOutcome = mapOf(
-            "workflowCancelRequest" to (412 to "VERSION_CONFLICT"),
-            "progressPinRequest" to (412 to "VERSION_CONFLICT"),
-            "agentPreflightRequest" to (202 to "agentPreflight"),
-            // The synthetic fixture token is schema-valid but deliberately not a server-issued token.
-            "sessionStartRequest" to (400 to "VALIDATION_FAILED"),
-        )
+        // Neither commit nor push is currently a live HTTP mutation. New request kinds must be
+        // classified explicitly instead of disappearing silently through the fixture skip.
+        val reservedRequestKinds = setOf("gitCommitRequest", "gitPushRequest")
         val manifest = Json.parseToJsonElement(Files.readString(Path.of("contracts/web/v1/fixtures.json"))).jsonObject
+        val exercisedKinds = mutableSetOf<String>()
         var exercised = 0
-        val before = storageDigest(server)
+        var before = storageDigest(server)
+
+        fun probe(route: RequestRoute, label: String, text: String? = null, body: ByteArray? = null,
+                  chunked: Boolean = false): HttpResponse<ByteArray> {
+            val credentials = if (route.path == "/w/api/v1/session") origin(server, true) else session.all(server)
+            val response = call(server, route.method, route.path, credentials + route.headers, text, body, chunked)
+            // Agent preflight only changes its in-memory snapshot; the inert inspector cannot launch work.
+            // Advance the prefix after each probe, so even audit entries appended by this test are protected.
+            before = assertStorageUnchanged(server, before, "$label must not change stored job bytes")
+            return response
+        }
+
         for (entry in manifest.getValue("fixtures").let { it as kotlinx.serialization.json.JsonArray }) {
             val file = entry.jsonObject.getValue("file").jsonPrimitive.content
             val document = Json.parseToJsonElement(Files.readString(Path.of("contracts/web/v1").resolve(file))).jsonObject
             val kind = document.getValue("kind").jsonPrimitive.content
-            val (method, path, headers) = routes[kind] ?: continue
-            val valid = entry.jsonObject.getValue("valid").jsonPrimitive.content == "true"
-            val credentials = if (kind == "sessionStartRequest") origin(server, true) else session.all(server)
-            val response = call(server, method, path, credentials + headers, document.getValue("data").toString())
-            if (valid) {
-                val (status, kindOrCode) = validOutcome.getValue(kind)
-                if (status < 400) { assertEquals(status, response.statusCode(), file); assertEnvelope(response, kindOrCode, file) }
-                else expectError(response, status, kindOrCode, file)
-            } else {
-                assertTrue(response.statusCode() in setOf(400, 422), "$file must be refused as invalid: ${response.statusCode()} ${response.text()}")
-                expectError(response, response.statusCode(), errorCode(response), file)
+            val route = routes[kind]
+            if (route == null) {
+                assertTrue(!kind.endsWith("Request") || kind in reservedRequestKinds, "$file: unclassified request kind $kind")
+                continue
             }
+            val valid = entry.jsonObject.getValue("valid").jsonPrimitive.content == "true"
+            val response = probe(route, file, document.getValue("data").toString())
+            if (valid) {
+                val (status, kindOrCode) = route.validOutcome
+                if (status < 400) {
+                    assertEquals(status, response.statusCode(), file)
+                    assertEquals("$JSON; charset=utf-8", response.header("Content-Type"), file)
+                    assertEnvelope(response, kindOrCode, file)
+                } else expectError(response, status, kindOrCode, file)
+            } else {
+                // Organization distinguishes unexpected keys from invalid field values. Other body
+                // readers return their shape-validation status for all invalid manifest fixtures.
+                val status = if (kind == "jobOrganizationRequest" && file.endsWith("invalid-job-label-control.json")) 422
+                    else route.wrongShapeStatus
+                expectError(response, status, "VALIDATION_FAILED", file)
+            }
+            exercisedKinds += kind
             exercised++
         }
-        assertTrue(exercised >= 7, "contract request fixtures were not exercised: $exercised")
-        // Syntax failures are uniformly 400 MALFORMED_JSON; a well-formed body of the wrong shape is a validation refusal.
+        assertEquals(routes.keys, exercisedKinds, "every live request kind needs fixture coverage")
+        assertTrue(exercised >= 28, "contract request fixtures were not exercised: $exercised")
+
+        // Syntax failures are uniformly 400 MALFORMED_JSON; a well-formed body of the wrong shape
+        // reaches the endpoint's specific validation refusal, including on the session route.
         val malformed = listOf("{", "{\"action\":\"cancel\",\"action\":\"cancel\"}", "", "{\"pinned\":false}x")
         val misshapen = listOf("[]", "null", "\"cancel\"", "{}")
-        for ((method, path, headers) in routes.values.filter { it.second != "/w/api/v1/session" }) {
+        for (route in routes.values.distinct()) {
+            val label = "${route.method} ${route.path}"
             for (body in malformed) {
-                expectError(call(server, method, path, session.all(server) + headers, body), 400, "MALFORMED_JSON", "$method $path body '$body'")
+                expectError(probe(route, "$label malformed", body), 400, "MALFORMED_JSON", "$label body '$body'")
             }
             for (body in misshapen) {
-                val response = call(server, method, path, session.all(server) + headers, body)
-                assertTrue(response.statusCode() in setOf(400, 422), "$method $path body '$body': ${response.text()}")
-                expectError(response, response.statusCode(), "VALIDATION_FAILED", "$method $path body '$body'")
+                expectError(probe(route, "$label wrong shape", body), route.wrongShapeStatus, "VALIDATION_FAILED", "$label body '$body'")
             }
-            expectError(call(server, method, path, session.all(server) + headers, body = byteArrayOf(0x7b, 0x22, 0xff.toByte(), 0x22, 0x7d)),
-                400, "MALFORMED_JSON", "$method $path invalid UTF-8")
-            expectError(call(server, method, path, session.all(server) + headers, "{\"pad\":\"${"x".repeat(4096)}\"}"),
-                413, "BODY_TOO_LARGE", "$method $path oversized body")
+            // Replacement decoding would produce a syntactically valid JSON string, not malformed JSON.
+            expectError(probe(route, "$label invalid UTF-8", body = byteArrayOf(0x22, 0xff.toByte(), 0x22)),
+                400, "MALFORMED_JSON", "$label invalid UTF-8")
+            // ASCII JSON plus whitespace is exactly the declared byte limit, without exercising a
+            // parser string-length bound. One more byte must change the refusal to BODY_TOO_LARGE.
+            val boundary = "{}".padEnd(route.bodyLimit, ' ')
+            expectError(probe(route, "$label at limit", boundary), route.wrongShapeStatus, "VALIDATION_FAILED", "$label at limit")
+            expectError(probe(route, "$label oversized", "$boundary "), 413, "BODY_TOO_LARGE", "$label one byte over limit")
+            // Unknown length exercises the body reader independently of Content-Length checks.
+            expectError(probe(route, "$label chunked at limit", boundary, chunked = true),
+                route.wrongShapeStatus, "VALIDATION_FAILED", "$label chunked at limit")
+            expectError(probe(route, "$label chunked oversized", "$boundary ", chunked = true),
+                413, "BODY_TOO_LARGE", "$label chunked one byte over limit")
         }
-        // Agent preflight leaves storage untouched; the inert inspector only fails its own snapshot.
-        assertStorageUnchanged(server, before, "refused contract inputs must not change stored job bytes")
+
+        val archive = routes.getValue("archiveVerificationRequest")
+        // Use a canonical digest with one unexpected field to isolate the closed-object check;
+        // the invalid digest fixture above separately isolates the canonical lowercase check.
+        expectError(probe(archive, "archive unknown field", "{\"archiveSha256\":\"${"a".repeat(64)}\",\"unexpected\":true}"),
+            422, "VALIDATION_FAILED", "archive unknown field")
+        expectError(probe(archive, "archive short digest", "{\"archiveSha256\":\"abc\"}"),
+            422, "VALIDATION_FAILED", "archive short digest")
     }
 
     // ---- fixture, transport and contract helpers ----
@@ -414,7 +487,7 @@ class WebRouteMatrixTest {
     /** [documents] are the success kinds the row names, e.g. `200 runs`, `200 run`. */
     private data class DocumentedRoute(val method: String, val template: String, val documents: Set<String>)
 
-    private fun withServer(block: (Server, Fixture) -> Unit) {
+    private fun withServer(durableAdapters: List<DurableWebWorkflowAdapter>? = null, block: (Server, Fixture) -> Unit) {
         val job = JobStore(root).createFromUpload("inert.elf", elfFixture())
         val runs = WorkflowAttemptStore.open(root).use { owner ->
             List(2) {
@@ -433,7 +506,8 @@ class WebRouteMatrixTest {
         Files.writeString(reports.resolve("exploration.json"), "{\"fixture\":\"inert route matrix\"}")
         val upload = UploadServer("127.0.0.1", 0, root, JobAnalyzer { _, _ -> error("analysis must remain inert") },
             JobReconstructor { _, _ -> error("reconstruction must remain inert") }, uiMode = WebUiMode.SPA, basePath = "/w/",
-            sensitiveValues = emptyList(), authenticationInspector = { error("inert fixture: no agent is launched") })
+            sensitiveValues = emptyList(), authenticationInspector = { error("inert fixture: no agent is launched") },
+            durableAdapters = durableAdapters)
         upload.start()
         try {
             val server = Server(upload)
@@ -458,8 +532,11 @@ class WebRouteMatrixTest {
         if (mutation) mapOf("Origin" to server.base, "Content-Type" to contentType) else emptyMap()
 
     private fun call(server: Server, method: String, path: String, headers: Map<String, String> = emptyMap(),
-                     text: String? = null, body: ByteArray? = null): HttpResponse<ByteArray> {
-        val publisher = body?.let(HttpRequest.BodyPublishers::ofByteArray) ?: text?.let(HttpRequest.BodyPublishers::ofString)
+                     text: String? = null, body: ByteArray? = null, chunked: Boolean = false): HttpResponse<ByteArray> {
+        val publisher = if (chunked) {
+            val bytes = checkNotNull(body ?: text?.toByteArray())
+            HttpRequest.BodyPublishers.ofInputStream { bytes.inputStream() }.also { assertEquals(-1L, it.contentLength()) }
+        } else body?.let(HttpRequest.BodyPublishers::ofByteArray) ?: text?.let(HttpRequest.BodyPublishers::ofString)
             ?: HttpRequest.BodyPublishers.noBody()
         val builder = HttpRequest.newBuilder(URI(server.base + path)).timeout(Duration.ofSeconds(30)).method(method, publisher)
         if ("Accept" !in headers) builder.header("Accept", JSON)
@@ -525,15 +602,22 @@ class WebRouteMatrixTest {
      * Refused and accepted sensitive requests are durably audited (#521), so the audit segment may only gain
      * appended entries. Every other stored byte, including the audit loss marker, must be unchanged.
      */
-    private fun assertStorageUnchanged(server: Server, before: Map<String, String>, message: String) {
+    private fun assertStorageUnchanged(server: Server, before: Map<String, String>, message: String): Map<String, String> {
         val after = storageDigest(server)
         assertEquals(before - AUDIT_SEGMENT, after - AUDIT_SEGMENT, message)
         before[AUDIT_SEGMENT]?.let { prior ->
             assertTrue(after[AUDIT_SEGMENT]?.startsWith(prior) == true, "$message: audit history was rewritten")
         }
+        return after
     }
 
     companion object {
+        // Public byte limits independently pinned by the exact-boundary HTTP assertions above.
+        // Producer limits are private constants (or inline literals), not a public Kotlin API.
+        private const val SMALL_REQUEST_BYTES = 1024 // session, cancel, pin, recovery, preflight, archive verification
+        private const val GIT_REQUEST_BYTES = 2048
+        private const val WORKFLOW_START_REQUEST_BYTES = 4096
+        private const val JOB_LIFECYCLE_REQUEST_BYTES = 4096
         private const val AUDIT_SEGMENT = ".web-audit/current.jsonl"
         private const val JSON = "application/json"
         private const val OCTETS = "application/octet-stream"
