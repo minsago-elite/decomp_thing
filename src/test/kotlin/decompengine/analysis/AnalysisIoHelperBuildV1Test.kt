@@ -1,5 +1,6 @@
 package decompengine.analysis
 
+import decompengine.oracle.core.BuildRecordPathText
 import decompengine.oracle.core.OracleJson
 import java.nio.file.Files
 import java.nio.file.Path
@@ -14,8 +15,14 @@ import kotlin.test.assertTrue
 
 class AnalysisIoHelperBuildV1Test {
     @Test fun `actual compiler builds the closed analysis source policy executable tuple`() = withAnalysisBuildDirectory { root ->
+        // Model a configurable compiler under a developer's home, not /usr/bin. The wrapper
+        // is a cooperating build principal and still invokes the real compiler for both builds.
+        val compilerExecutable = root.resolve("developer-home/toolchain/cc")
+        Files.createDirectories(compilerExecutable.parent)
+        Files.writeString(compilerExecutable, "#!/bin/sh\nexec '${analysisTestCompiler().toString().replace("'", "'\\''")}' \"\$@\"\n")
+        Files.setPosixFilePermissions(compilerExecutable, PosixFilePermissions.fromString("rwxr-xr-x"))
         val output = Files.createDirectory(root.resolve("output"))
-        val tuple = AnalysisIoHelperBuildV1.build(analysisTestCompiler(), analysisTestSource(), output)
+        val tuple = AnalysisIoHelperBuildV1.build(compilerExecutable, analysisTestSource(), output)
         val metadata = tuple.parent
         val propertiesBytes = Files.readAllBytes(tuple)
         val lines = propertiesBytes.toString(Charsets.US_ASCII).lineSequence().filter(String::isNotEmpty).toList()
@@ -48,7 +55,11 @@ class AnalysisIoHelperBuildV1Test {
         }
         assertEquals(JsonPrimitive(helper.size), record["helperBytes"])
         val compiler = record.getValue("compiler") as JsonObject
-        assertEquals(JsonPrimitive(analysisTestCompiler().toString()), compiler["path"])
+        assertEquals(JsonPrimitive(ANALYSIS_IO_RECORDED_COMPILER), compiler["path"])
+        assertEquals(JsonPrimitive(Files.size(compilerExecutable)), compiler["bytes"])
+        assertEquals(JsonPrimitive(analysisBuildSha256(Files.readAllBytes(compilerExecutable))), compiler["sha256"])
+        assertEquals(kotlinx.serialization.json.JsonArray(listOf(ANALYSIS_IO_RECORDED_COMPILER, "--version").map(::JsonPrimitive)),
+            compiler["versionCommand"])
         val compilation = record.getValue("compilation") as JsonObject
         assertEquals(JsonPrimitive(30000), compilation["timeoutMillis"])
         listOf(compiler, compilation).forEach {
@@ -56,6 +67,70 @@ class AnalysisIoHelperBuildV1Test {
             assertEquals(JsonPrimitive(0), result["exitCode"])
             assertEquals(kotlinx.serialization.json.JsonNull, result["signal"])
         }
+        // Shipped records name the private build directory by a fixed token, never by host path.
+        val recordText = recordBytes.decodeToString()
+        assertTrue(root.toString() !in recordText && "analysis-io-build" !in recordText, recordText)
+        assertEquals(analysisRecordedArguments().map(::JsonPrimitive),
+            (compilation.getValue("arguments") as kotlinx.serialization.json.JsonArray).toList())
+        val environment = compilation.getValue("environment") as JsonObject
+        assertEquals(JsonPrimitive("$ANALYSIS_IO_RECORDED_BUILD_ROOT/home"), environment["HOME"])
+        assertEquals(JsonPrimitive("$ANALYSIS_IO_RECORDED_BUILD_ROOT/tmp"), environment["TMPDIR"])
+        // Relocating identical compiler bytes must not change the shipped metadata either.
+        val relocatedCompiler = Files.copy(compilerExecutable, root.resolve("relocated-cc"))
+        val rebuilt = AnalysisIoHelperBuildV1.build(relocatedCompiler, analysisTestSource(), Files.createDirectory(root.resolve("rebuilt")))
+        for (name in listOf("source.c", "build-policy.txt", "build-v1.json", tuple.fileName.toString())) {
+            assertTrue(Files.readAllBytes(metadata.resolve(name)).contentEquals(Files.readAllBytes(rebuilt.resolveSibling(name))), name)
+        }
+    }
+
+    @Test fun `compiler banner path text is neutralized in shipped metadata while the raw output stays committed`() = withAnalysisBuildDirectory { root ->
+        // A toolchain may print its installation, SDK or include roots in `--version`; none of that
+        // is under the checkout, so only the producer can keep it out of the shipped record.
+        val banner = "cc 1.0 ('/home/builder/sdk') -I/home/builder/include \"/opt/sdk\" C:\\Users\\builder\\sdk " +
+            "\\\\buildhost\\share\\sdk D:sdk %2Fhome%2Fbuilder%2Fsdk -ID:sdk " +
+            "%252fhome%252Fsdk %255C%255cserver%255Cshare v: 1.0 v:\u00A01.0\nInstalledDir: /home/builder/sdk/bin\n"
+        val compilerExecutable = root.resolve("cc")
+        Files.writeString(compilerExecutable, "#!/bin/sh\nif [ \"\$1\" = --version ]; then cat <<'BANNER'\n${banner}BANNER\nexit 0; fi\n" +
+            "exec '${analysisTestCompiler().toString().replace("'", "'\\''")}' \"\$@\"\n")
+        Files.setPosixFilePermissions(compilerExecutable, PosixFilePermissions.fromString("rwxr-xr-x"))
+        val tuple = AnalysisIoHelperBuildV1.build(compilerExecutable, analysisTestSource(), Files.createDirectory(root.resolve("output")))
+        val recordBytes = Files.readAllBytes(tuple.resolveSibling("build-v1.json"))
+        val record = OracleJson.parseCanonical(recordBytes) as JsonObject
+        val compiler = record.getValue("compiler") as JsonObject
+        val token = BuildRecordPathText.REDACTED_PATH
+        assertEquals(JsonPrimitive("cc 1.0 $token $token $token $token $token $token $token $token $token $token v: 1.0 v:\u00A01.0"), compiler["version"])
+        val result = compiler.getValue("result") as JsonObject
+        assertEquals(JsonPrimitive(banner.encodeToByteArray().size), result["stdoutBytes"])
+        assertEquals(JsonPrimitive(analysisBuildSha256(banner.encodeToByteArray())), result["stdoutSha256"])
+        for (name in listOf("build-v1.json", tuple.fileName.toString())) {
+            val text = Files.readString(tuple.resolveSibling(name))
+            assertTrue("builder" !in text && "/opt" !in text && root.toString() !in text, text)
+            assertTrue('\\' !in text && "buildhost" !in text && "Users" !in text && "D:sdk" !in text, text)
+            assertTrue("%2" !in text && "-ID:" !in text && "server" !in text, text)
+        }
+        // The installed verifier accepts the neutralized record and refuses the raw banner even
+        // when the tuple's record size and digest are rebound to the rewritten bytes.
+        val properties = AnalysisNativeIoHelper.parseProperties(Files.readAllBytes(tuple))
+        AnalysisNativeIoHelper.verifyBuildRecord(recordBytes, properties)
+        for (version in listOf(banner.lineSequence().first(), "cc 1.0 -I/home/builder/include", "cc 1.0 sdk/bin",
+            "cc SDK C:\\Users\\builder\\sdk", "cc \\\\buildhost\\share\\sdk", "cc sdk\\bin", "cc D:sdk", "cc ('C:sdk')",
+            "cc %2Fhome%2Fbuilder%2Fsdk", "cc %2fhome%2fbuilder", "cc %5CUsers%5cbuilder", "cc -ID:sdk", "cc -isystemD:sdk", "cc v:1.0",
+            "cc %252fhome%252Fsdk", "cc %255C%255cserver%255Cshare", "cc %252525252Fhome")) {
+            val rewritten = OracleJson.canonicalBytes(JsonObject(record + ("compiler" to JsonObject(compiler + ("version" to JsonPrimitive(version))))))
+            val rebound = properties + mapOf("buildRecordBytes" to rewritten.size.toString(), "buildRecordSha256" to analysisBuildSha256(rewritten))
+            assertFailsWith<IllegalArgumentException>(version) { AnalysisNativeIoHelper.verifyBuildRecord(rewritten, rebound) }
+        }
+        // A label whose colon ends its token is not a drive designator and stays acceptable.
+        for (version in listOf("cc v: 1.0", "cc 1.0 v:", "cc v:\u00A01.0")) {
+            AnalysisNativeIoHelper.verifyBuildRecord(OracleJson.canonicalBytes(JsonObject(record +
+                ("compiler" to JsonObject(compiler + ("version" to JsonPrimitive(version)))))), properties)
+        }
+    }
+
+    @Test fun `recorded compiler version uses the shared rule and stays bounded`() {
+        // The spellings themselves are covered once, by the shared case table in BuildRecordPathTextTest.
+        assertEquals("cc 1.0 ${BuildRecordPathText.REDACTED_PATH}", analysisRecordedCompilerVersion("cc 1.0 /home/builder/sdk"))
+        assertFailsWith<IllegalArgumentException> { analysisRecordedCompilerVersion("/ ".repeat(2048)) }
     }
 
     @Test fun `substituted source failed compiler and writable compiler cannot publish a tuple`() = withAnalysisBuildDirectory { root ->

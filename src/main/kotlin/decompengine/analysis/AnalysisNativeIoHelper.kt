@@ -6,6 +6,7 @@ import com.sun.jna.Native
 import com.sun.jna.NativeLong
 import com.sun.jna.Platform
 import com.sun.jna.Pointer
+import decompengine.oracle.core.BuildRecordPathText
 import decompengine.oracle.core.OracleJson
 import decompengine.oracle.core.StrictJsonLimits
 import java.io.FileDescriptor
@@ -314,7 +315,8 @@ internal object AnalysisNativeIoHelper {
         require(loads > 0)
     }
 
-    private fun verifyBuildRecord(bytes: ByteArray, properties: Map<String, String>) {
+    /** Pure closed-record check; internal so producer output and rebound records are testable directly. */
+    internal fun verifyBuildRecord(bytes: ByteArray, properties: Map<String, String>) {
         // Reuse only a bounded, duplicate-rejecting parser; no oracle execution authority is used.
         val root = OracleJson.parse(bytes, StrictJsonLimits(
             maximumInputBytes = MAXIMUM_RECORD_BYTES, maximumCanonicalBytes = MAXIMUM_RECORD_BYTES,
@@ -331,8 +333,9 @@ internal object AnalysisNativeIoHelper {
         val compiler = root.obj("compiler")
         compiler.keysExactly("path", "bytes", "sha256", "version", "versionCommand", "result")
         val compilerPath = compiler.string("path")
-        require(Path.of(compilerPath).isAbsolute && compiler.number("bytes") in 1..(512L * 1024 * 1024) &&
-            sha256Pattern.matches(compiler.string("sha256")) && compiler.string("version").isNotBlank())
+        require(compilerPath == ANALYSIS_IO_RECORDED_COMPILER && compiler.number("bytes") in 1..(512L * 1024 * 1024) &&
+            sha256Pattern.matches(compiler.string("sha256")) && compiler.string("version").isNotBlank() &&
+            !BuildRecordPathText.carriesPathText(compiler.string("version")))
         require(compiler.array("versionCommand").map(::jsonString) == listOf(compilerPath, "--version"))
         verifySuccessfulResult(compiler.obj("result"))
         val compilation = root.obj("compilation")
@@ -344,13 +347,14 @@ internal object AnalysisNativeIoHelper {
         require(arguments.size == 13 && arguments.take(prefix.size) == prefix && arguments[11] == "-o") {
             "analysis helper build record differs from its fixed static recipe"
         }
-        val source = Path.of(arguments[10])
-        val output = Path.of(arguments[12])
-        require(source.isAbsolute && output.isAbsolute && source.parent == output.parent &&
-            source.fileName.toString() == "decomp_analysis_io_helper.c" && output.fileName.toString() == BINARY_NAME)
+        // Build-tree paths are recorded relative to the fixed build-root token, never as host paths.
+        require(arguments == analysisRecordedArguments()) {
+            "analysis helper build record names build-host paths instead of its recorded build root"
+        }
         val environment = compilation.obj("environment")
         environment.keysExactly("HOME", "TMPDIR", "PATH", "LC_ALL", "LANG", "TZ", "SOURCE_DATE_EPOCH")
-        require(Path.of(environment.string("HOME")).isAbsolute && Path.of(environment.string("TMPDIR")).isAbsolute &&
+        require(environment.string("HOME") == "$ANALYSIS_IO_RECORDED_BUILD_ROOT/home" &&
+            environment.string("TMPDIR") == "$ANALYSIS_IO_RECORDED_BUILD_ROOT/tmp" &&
             environment.string("PATH") == "/usr/bin:/bin" && environment.string("LC_ALL") == "C" &&
             environment.string("LANG") == "C" && environment.string("TZ") == "UTC" &&
             environment.string("SOURCE_DATE_EPOCH") == "1779182222")

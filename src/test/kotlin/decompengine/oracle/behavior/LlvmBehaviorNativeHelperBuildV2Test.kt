@@ -1,5 +1,6 @@
 package decompengine.oracle.behavior
 
+import decompengine.oracle.core.BuildRecordPathText
 import decompengine.oracle.core.OracleArtifacts
 import decompengine.oracle.core.OracleJson
 import java.nio.file.Files
@@ -19,8 +20,14 @@ class LlvmBehaviorNativeHelperBuildV2Test {
         assertFailsWith<UnsupportedOperationException> { (NATIVE_HELPER_INSTALLED_NAMES as MutableList<String>)[0] = "foreign" }
     }
     @Test fun `actual compiler produces the closed v2 build record and deployment provenance`() = withNativeHelperTestDirectory { root ->
+        // Configurable compilers can live under a developer's home. Keep the actual compiler
+        // execution while measuring this cooperating wrapper, rather than assuming /usr/bin.
+        val compilerExecutable = root.resolve("developer-home/toolchain/cc")
+        Files.createDirectories(compilerExecutable.parent)
+        Files.writeString(compilerExecutable, "#!/bin/sh\nexec '${nativeHelperTestCompiler().toString().replace("'", "'\\''")}' \"\$@\"\n")
+        Files.setPosixFilePermissions(compilerExecutable, PosixFilePermissions.fromString("rwxr-xr-x"))
         val output = Files.createDirectory(root.resolve("output"))
-        LlvmBehaviorNativeHelperBuildV2.build(nativeHelperTestCompiler(), nativeHelperTestSource(), output)
+        LlvmBehaviorNativeHelperBuildV2.build(compilerExecutable, nativeHelperTestSource(), output)
         val source = Files.readAllBytes(output.resolve(NATIVE_HELPER_SOURCE_NAME))
         val build = Files.readAllBytes(output.resolve(NATIVE_HELPER_BUILD_NAME))
         val reference = Files.readAllBytes(output.resolve(NATIVE_HELPER_REFERENCE_NAME))
@@ -30,6 +37,25 @@ class LlvmBehaviorNativeHelperBuildV2Test {
         assertEquals(Files.readAllBytes(nativeHelperTestSource()).toList(), source.toList())
         val record = OracleJson.parseCanonical(build) as JsonObject
         assertEquals(helperStrings(NATIVE_HELPER_ARGUMENT_TEMPLATE), record["argumentTemplate"])
+        val deployment = OracleJson.parseCanonical(reference) as JsonObject
+        val compiler = deployment.getValue("compiler") as JsonObject
+        assertEquals(JsonPrimitive(NATIVE_HELPER_RECORDED_COMPILER), compiler["path"])
+        assertEquals(JsonPrimitive(Files.size(compilerExecutable)), compiler["bytes"])
+        assertEquals(JsonPrimitive(OracleArtifacts.sha256(Files.readAllBytes(compilerExecutable))), compiler["sha256"])
+        assertEquals(helperStrings(listOf(NATIVE_HELPER_RECORDED_COMPILER, "--version")), compiler["versionCommand"])
+        assertEquals(JsonPrimitive(NATIVE_HELPER_RECORDED_COMPILER), (record.getValue("compiler") as JsonObject)["executable"])
+        assertEquals(helperStrings(nativeHelperRecordedArguments()),
+            (deployment.getValue("compilation") as JsonObject)["arguments"])
+        // The shipped reference and build record must not contain either host directory.
+        val referenceText = reference.decodeToString()
+        assertTrue(root.toString() !in referenceText && "native-helper-build-" !in referenceText, referenceText)
+        assertTrue(root.toString() !in build.decodeToString())
+        val rebuilt = Files.createDirectory(root.resolve("rebuilt"))
+        val relocatedCompiler = Files.copy(compilerExecutable, root.resolve("relocated-cc"))
+        LlvmBehaviorNativeHelperBuildV2.build(relocatedCompiler, nativeHelperTestSource(), rebuilt)
+        for (name in listOf(NATIVE_HELPER_SOURCE_NAME, NATIVE_HELPER_BUILD_NAME, NATIVE_HELPER_REFERENCE_NAME)) {
+            assertTrue(Files.readAllBytes(output.resolve(name)).contentEquals(Files.readAllBytes(rebuilt.resolve(name))), name)
+        }
         assertFalse(artifact.digestPinnedByReference)
         assertFalse(artifact.startAuthorized)
         val schema = OracleJson.parse(Files.readAllBytes(Path.of("oracle/llvm-behavior-native-sandbox-policy-v2.schema.json").toAbsolutePath())) as JsonObject
@@ -51,6 +77,66 @@ class LlvmBehaviorNativeHelperBuildV2Test {
         assertFalse(validated.startAuthorized)
         assertFalse(validated.scoringAuthority)
         assertFalse(validated.releaseEligible)
+    }
+
+    @Test fun `compiler banner path text is neutralized in both shipped records while the raw output stays committed`() = withNativeHelperTestDirectory { root ->
+        // A toolchain may print its installation, SDK or include roots in `--version`; none of that
+        // is under the checkout, so only the producer can keep it out of the shipped records.
+        val banner = "cc 1.0 ('/home/builder/sdk') -I/home/builder/include \"/opt/sdk\" C:\\Users\\builder\\sdk " +
+            "\\\\buildhost\\share\\sdk D:sdk %2Fhome%2Fbuilder%2Fsdk -ID:sdk " +
+            "%252fhome%252Fsdk %255C%255cserver%255Cshare v: 1.0 v:\u00A01.0\nInstalledDir: /home/builder/sdk/bin\n"
+        val compilerExecutable = root.resolve("cc")
+        Files.writeString(compilerExecutable, "#!/bin/sh\nif [ \"\$1\" = --version ]; then cat <<'BANNER'\n${banner}BANNER\nexit 0; fi\n" +
+            "exec '${nativeHelperTestCompiler().toString().replace("'", "'\\''")}' \"\$@\"\n")
+        Files.setPosixFilePermissions(compilerExecutable, PosixFilePermissions.fromString("rwxr-xr-x"))
+        val output = Files.createDirectory(root.resolve("output"))
+        LlvmBehaviorNativeHelperBuildV2.build(compilerExecutable, nativeHelperTestSource(), output)
+        val source = Files.readAllBytes(output.resolve(NATIVE_HELPER_SOURCE_NAME))
+        val build = Files.readAllBytes(output.resolve(NATIVE_HELPER_BUILD_NAME))
+        val reference = Files.readAllBytes(output.resolve(NATIVE_HELPER_REFERENCE_NAME))
+        parseNativeHelperReference(reference, source, build)
+        val record = OracleJson.parseCanonical(build) as JsonObject
+        val deployment = OracleJson.parseCanonical(reference) as JsonObject
+        val compiler = deployment.getValue("compiler") as JsonObject
+        val token = BuildRecordPathText.REDACTED_PATH
+        val recorded = JsonPrimitive("cc 1.0 $token $token $token $token $token $token $token $token $token $token v: 1.0 v:\u00A01.0")
+        assertEquals(recorded, compiler["version"])
+        assertEquals(recorded, (record.getValue("compiler") as JsonObject)["version"])
+        assertEquals(helperFileRecord("stdout", banner.encodeToByteArray()), (compiler.getValue("result") as JsonObject)["stdout"])
+        for (bytes in listOf(build, reference)) {
+            val text = bytes.decodeToString()
+            assertTrue("builder" !in text && "/opt" !in text && root.toString() !in text, text)
+            assertTrue('\\' !in text && "buildhost" !in text && "Users" !in text && "D:sdk" !in text, text)
+            assertTrue("%2" !in text && "-ID:" !in text && "server" !in text, text)
+        }
+        // Rebinding the build-record identity and closure cannot reintroduce the raw banner.
+        fun rebound(version: String): Pair<ByteArray, ByteArray> {
+            val rewrittenBuild = OracleJson.canonicalBytes(JsonObject(record + ("compiler" to JsonObject(
+                (record.getValue("compiler") as JsonObject) + ("version" to JsonPrimitive(version))))))
+            val unsigned = JsonObject(deployment - "closureSha256" + ("compiler" to JsonObject(compiler + ("version" to JsonPrimitive(version)))) +
+                ("buildRecord" to helperFileRecord(NATIVE_HELPER_BUILD_NAME, rewrittenBuild)))
+            return OracleJson.canonicalBytes(JsonObject(unsigned + ("closureSha256" to JsonPrimitive(
+                OracleArtifacts.sha256(OracleJson.canonicalBytes(unsigned)))))) to rewrittenBuild
+        }
+        for (version in listOf(banner.lineSequence().first(), "cc 1.0 -I/home/builder/include", "cc 1.0 sdk/bin",
+            "cc SDK C:\\Users\\builder\\sdk", "cc \\\\buildhost\\share\\sdk", "cc sdk\\bin", "cc D:sdk", "cc ('C:sdk')",
+            "cc %2Fhome%2Fbuilder%2Fsdk", "cc %2fhome%2fbuilder", "cc %5CUsers%5cbuilder", "cc -ID:sdk", "cc -isystemD:sdk", "cc v:1.0",
+            "cc %252fhome%252Fsdk", "cc %255C%255cserver%255Cshare", "cc %252525252Fhome")) {
+            val (rewritten, rewrittenBuild) = rebound(version)
+            val failure = assertFailsWith<IllegalArgumentException>(version) { parseNativeHelperReference(rewritten, source, rewrittenBuild) }
+            assertTrue(failure.message.orEmpty().contains("path text"), failure.message)
+        }
+        // A label whose colon ends its token is not a drive designator and stays acceptable.
+        for (version in listOf("cc v: 1.0", "cc 1.0 v:", "cc v:\u00A01.0")) {
+            val (rewritten, rewrittenBuild) = rebound(version)
+            parseNativeHelperReference(rewritten, source, rewrittenBuild)
+        }
+    }
+
+    @Test fun `recorded compiler version uses the shared rule and stays bounded`() {
+        // The spellings themselves are covered once, by the shared case table in BuildRecordPathTextTest.
+        assertEquals("cc 1.0 ${BuildRecordPathText.REDACTED_PATH}", nativeHelperRecordedCompilerVersion("cc 1.0 /home/builder/sdk"))
+        assertFailsWith<IllegalArgumentException> { nativeHelperRecordedCompilerVersion("/ ".repeat(2048)) }
     }
 
     @Test fun `substituted source and failed compiler never publish deployment authority`() = withNativeHelperTestDirectory { root ->
