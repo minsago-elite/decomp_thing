@@ -8,6 +8,10 @@ import java.nio.file.attribute.PosixFilePermission
 import java.security.MessageDigest
 import java.time.Duration
 
+buildscript {
+    configurations.classpath { resolutionStrategy.activateDependencyLocking() }
+}
+
 plugins { java }
 
 java { toolchain { languageVersion.set(JavaLanguageVersion.of(21)) } }

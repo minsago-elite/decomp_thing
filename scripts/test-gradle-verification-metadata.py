@@ -418,7 +418,7 @@ class Invocations(unittest.TestCase):
                     lexer.whitespace_split = True
                     arguments = []
                     for token in lexer:
-                        if token and set(token) <= set(";&|()"):
+                        if token and set(token) <= set(";&|()<>"):
                             break
                         arguments.append(token)
                     yield source.relative_to(ROOT).as_posix(), number, match.group(1), arguments

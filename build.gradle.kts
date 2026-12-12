@@ -32,6 +32,10 @@ import java.util.jar.JarFile
 import java.util.jar.Manifest
 import org.gradle.api.tasks.testing.Test
 
+buildscript {
+    configurations.classpath { resolutionStrategy.activateDependencyLocking() }
+}
+
 plugins {
     kotlin("jvm") version "2.4.0"
     application
@@ -42,6 +46,10 @@ version = "0.1.0"
 
 // Reuse compilation only. Qualification results must be produced by this build.
 allprojects {
+    dependencyLocking {
+        lockAllConfigurations()
+        lockMode.set(LockMode.STRICT)
+    }
     tasks.configureEach {
         if (path == ":ghidra-bridge:fetchGhidra" &&
             providers.gradleProperty("ghidraInstallOverlapPrivateCache").isPresent) {
