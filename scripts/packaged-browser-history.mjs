@@ -297,13 +297,21 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   await ready(tab, `document.body.innerText.includes('revision_fixture_3')`, 'pinned earlier attempt reload');
   const progressEndpoint = `/nested/api/v1/jobs/${fixture.jobId}/runs/run_fixture_3`;
   let activityStreams = 0;
+  let lastStreamAfter;
   let activityPolls = 0;
+  let lastPollAfter;
   cdp.on('Network.requestWillBeSent', event => {
     const requestUrl = new URL(event.request.url);
     if (event.type !== 'Fetch' || requestUrl.pathname !== progressEndpoint + '/events') return;
     const accept = event.request.headers.Accept ?? event.request.headers.accept ?? '';
-    if (accept === 'text/event-stream') activityStreams++;
-    if (requestUrl.searchParams.get('transport') === 'poll') activityPolls++;
+    if (accept === 'text/event-stream') {
+      activityStreams++;
+      lastStreamAfter = requestUrl.searchParams.get('after');
+    }
+    if (requestUrl.searchParams.get('transport') === 'poll') {
+      activityPolls++;
+      lastPollAfter = requestUrl.searchParams.get('after');
+    }
   }, tab.sessionId);
   const polling = await evaluate(tab, `(async () => {
     const read = async path => { const response = await fetch(path); if (!response.ok) throw new Error('Progress request failed'); return (await response.json()).data; };
@@ -465,7 +473,7 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   assert.deepEqual(await evaluate(tab, activityRows), Array.from({ length: 5 }, (_, index) => `Sequence ${index + 200}`));
   assert.equal(snapshotRequests(), beforeOfflineSnapshots + 1, 'Online resume must read a fresh snapshot');
   assert.ok(await evaluate(tab, `document.body.innerText.includes('Last activity received:')`));
-  // Publish one inert observation into the owned fixture while Activity is already streaming.
+  // Publish a private canary and three consecutive usage samples in one journal replacement.
   const streamDeadline = Date.now() + 10000;
   while (activityStreams <= streamsBeforeOnline) {
     assert.ok(Date.now() < streamDeadline, 'Activity did not open its SSE fetch');
@@ -474,13 +482,19 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   const pollingBeforeAppend = activityPolls;
   const appended = JSON.parse(fixture.progress);
   appended.events.push({ ...appended.events[0], sequence: 205, text: 'Synthetic private streamed content' });
-  appended.nextSequence = 206;
+  const usageBurst = ['9007199254740994', '9007199254740995', '9007199254740996'];
+  for (const [index, contextUsedTokens] of usageBurst.entries()) {
+    appended.events.push({ ...appended.events[202], sequence: 206 + index, contextUsedTokens });
+  }
+  appended.nextSequence = appended.events.length;
+  const published = JSON.stringify(appended);
+  const expectedRows = appended.events.slice(200).map(event => `Sequence ${event.sequence}`);
   const publication = fixture.progressPath + '.browser-publication';
   try {
-    await fs.writeFile(publication, JSON.stringify(appended), { flag: 'wx', mode: 0o600 });
+    await fs.writeFile(publication, published, { flag: 'wx', mode: 0o600 });
     await fs.rename(publication, fixture.progressPath);
     try {
-      await ready(tab, `(${activityRows}).includes('Sequence 205')`, 'Activity received appended SSE observation');
+      await ready(tab, `(${activityRows}).includes('Sequence 208')`, 'Activity received the final streamed usage sample');
     } catch (error) {
       const diagnostic = await evaluate(tab, `({
         visibility: document.visibilityState, online: navigator.onLine,
@@ -489,12 +503,34 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
       })`);
       throw new Error(`Activity append diagnostic: ${JSON.stringify(diagnostic)}; responses: ${JSON.stringify(tab.responses.slice(-8))}`, { cause: error });
     }
-    assert.deepEqual(await evaluate(tab, activityRows), Array.from({ length: 6 }, (_, index) => `Sequence ${index + 200}`));
+    assert.deepEqual(await evaluate(tab, activityRows), expectedRows);
     assert.equal(activityPolls, pollingBeforeAppend,
       'The appended observation must arrive over the existing stream, without another polling request');
     assert.equal(await evaluate(tab, `document.body.innerText.includes('Synthetic private streamed content')`), false);
     await evaluate(tab, `[...document.querySelectorAll('button')].find(b => b.textContent === 'Pause activity').click()`);
     await ready(tab, `document.body.innerText.includes('Activity paused.')`, 'pause appended stream');
+    assert.deepEqual(await evaluate(tab, activityRows), expectedRows);
+    const snapshot = await evaluate(tab, `(async () => (await (await fetch('${progressEndpoint}/snapshot')).json()).data)()`);
+    assert.equal(snapshot.throughSequence, '208');
+    assert.ok(snapshot.throughCursor);
+    const beforeResume = activityStreams;
+    await evaluate(tab, `[...document.querySelectorAll('button')].find(b => b.textContent === 'Resume activity').click()`);
+    const burstDeadline = Date.now() + 10000;
+    while (activityStreams === beforeResume) {
+      assert.ok(Date.now() < burstDeadline, 'Activity did not resume after the usage burst');
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(activityPolls, pollingBeforeAppend + 1);
+    assert.equal(lastPollAfter, snapshot.throughCursor, 'Resume must acknowledge the final usage sample');
+    assert.equal(lastStreamAfter, snapshot.throughCursor, 'The next stream must start after the same sample');
+    assert.deepEqual(await evaluate(tab, activityRows), expectedRows);
+    await evaluate(tab, `[...document.querySelectorAll('button')].find(b => b.textContent === 'Pause activity').click()`);
+    await ready(tab, `document.body.innerText.includes('Activity paused.')`, 'pause resumed usage stream');
+    await evaluate(tab, `[...document.querySelectorAll('ol[aria-label="Activity observations"] details:not([open]) summary')]
+      .filter(summary => summary.textContent.startsWith('Context usage')).forEach(summary => summary.click())`);
+    const resumedUsage = await evaluate(tab, `document.querySelector('ol[aria-label="Activity observations"]').innerText`);
+    for (const value of usageBurst) assert.ok(resumedUsage.includes(value), 'Missing usage sample after resume');
+    assert.equal(await fs.readFile(fixture.progressPath, 'utf8'), published);
   } finally {
     await fs.rm(publication, { force: true });
     await fs.writeFile(publication, fixture.progress, { flag: 'wx', mode: 0o600 });
@@ -505,7 +541,7 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   // Resume must expose a gap and preserve rows until explicit fresh-history recovery.
   await evaluate(tab, `[...document.querySelectorAll('button')].find(b => b.textContent === 'Resume activity').click()`);
   await ready(tab, `document.querySelector('[role="alert"]')?.textContent.includes('Retained history has a gap')`, 'expired Activity cursor reports EVENT_GAP');
-  assert.deepEqual(await evaluate(tab, activityRows), Array.from({ length: 6 }, (_, index) => `Sequence ${index + 200}`));
+  assert.deepEqual(await evaluate(tab, activityRows), expectedRows);
   await evaluate(tab, `[...document.querySelectorAll('button')].find(b => b.textContent === 'Read fresh activity history').click()`);
   await ready(tab, `(${activityRows}).length === 200 && !document.querySelector('[role="alert"]')`, 'explicit Activity gap recovery');
   // Fully evicted history must still supply an acknowledged snapshot watermark.
@@ -636,7 +672,7 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   });
   for (const name of ['input.elf', 'job.json']) assert.deepEqual(await fs.readFile(join(fixture.directory, name)), Buffer.from(fixture.retained[name]));
   assert.deepEqual(tab.exceptions, []);
-  return { activityUi: { emptyCutoverSnapshotAndSseResume: true, emptyCutoverFixtureRestored: true, expiredCursorShowsGap: true, explicitGapRecovery: true, appendedObservationViaSseWithoutPolling: true, appendedFixtureRestored: true, pausedReceiptAgeAdvances: true, receiptAgeIsNotSourceAge: true, exactObservedUsage: true, explicitUsageUnitsAndProvenance: true, durationWithoutRounding: true, missingPricingBasis: true, backgroundSuspendsReads: true, offlineSuspendsReads: true, recoveryReconcilesSnapshot: true, recoveryPreservesRows: true, lastReceivedTime: true, categoryAndTaskFilters: true, filtersPreserveCursor: true, exactAttemptLinks: true, correlationReferences: true, narrowViewport: 320, firstPage: 200, continuationPage: 5, keyboardStart: true, focusPreserved: true, pauseStopsPolling: true, resumeWithoutDuplicates: true, navigationStopsPolling: true, privateTextWithheld: true, politeStatusOnly: true }, progressPolling: true, nativeEventSourceMatchesPolling: true, targetPollingQuery: true, cursorAliasPreservesPage: true, privateProseAbsentFromResponses: true, privatePathsAbsentFromResponses: true, presentationOmissionsCounted: true, progressBytesRestoredAfterControlledAppend: true, fixtureAttempts: 55, firstPage: 50, secondPage: 5, exactOrder: true, cursorReload: true, historyPageAndAttemptViewBackForward: true,
+  return { activityUi: { emptyCutoverSnapshotAndSseResume: true, emptyCutoverFixtureRestored: true, expiredCursorShowsGap: true, explicitGapRecovery: true, appendedObservationViaSseWithoutPolling: true, usageBurstRows: usageBurst.length, usageBurstCursorResumed: true, usageBurstBytesPreserved: true, appendedFixtureRestored: true, pausedReceiptAgeAdvances: true, receiptAgeIsNotSourceAge: true, exactObservedUsage: true, explicitUsageUnitsAndProvenance: true, durationWithoutRounding: true, missingPricingBasis: true, backgroundSuspendsReads: true, offlineSuspendsReads: true, recoveryReconcilesSnapshot: true, recoveryPreservesRows: true, lastReceivedTime: true, categoryAndTaskFilters: true, filtersPreserveCursor: true, exactAttemptLinks: true, correlationReferences: true, narrowViewport: 320, firstPage: 200, continuationPage: 5, keyboardStart: true, focusPreserved: true, pauseStopsPolling: true, resumeWithoutDuplicates: true, navigationStopsPolling: true, privateTextWithheld: true, politeStatusOnly: true }, progressPolling: true, nativeEventSourceMatchesPolling: true, targetPollingQuery: true, cursorAliasPreservesPage: true, privateProseAbsentFromResponses: true, privatePathsAbsentFromResponses: true, presentationOmissionsCounted: true, progressBytesRestoredAfterControlledAppend: true, fixtureAttempts: 55, firstPage: 50, secondPage: 5, exactOrder: true, cursorReload: true, historyPageAndAttemptViewBackForward: true,
     acceptedEvidenceToSources: { jobId: fixture.jobId, runId, revisionId, sourceSha256, sourcesEndpoint, populatedDirectory: true },
     earlierAttemptReload: true, previousInterruptedAttempt: true, exactUnsignedUsage: true, terminalUsageCases: ['absent', 'partial', 'large', 'legacy', 'legacy-evidence-only', 'legacy-expanded-year'],
     earlierAttemptCatalog: { runId: 'run_fixture_3', endpoint: catalogEndpoint, requests: catalogReads },
