@@ -72,6 +72,7 @@ export function JobOrganization({ job, client, basePath, session, onChanged, rea
       await client.put('job', `/jobs/${job.jobId}`, 'jobOrganizationRequest', change, {
         csrfToken, ifMatch: `"${job.version}"`, idempotencyKey: crypto.randomUUID(), signal: controller.signal,
       }, 'PATCH');
+      if (controller.signal.aborted) return;
       answered = true;
       notifyLibraryChanged(basePath);
       await reread(controller.signal);

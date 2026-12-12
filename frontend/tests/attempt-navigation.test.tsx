@@ -1083,6 +1083,77 @@ it.each([
   } finally { auth.dispose(); }
 });
 
+it.each([false, true])('binds the first foreground organization Save to its route (interrupted=%s)', async interrupted => {
+  const auth = await session();
+  const initial = { ...sampleJob, latestRunId: null, acceptedRevisionId: null, label: 'Original label', archived: false };
+  const patchResult = { ...initial, version: v('archive-patch'), label: 'PATCH label' };
+  const readback = { ...patchResult, version: v('archive-readback'), label: 'Readback label' };
+  let resolvePatch: ((result: { data: Job }) => void) | undefined;
+  transport.put.mockImplementation(() => new Promise(resolve => { resolvePatch = resolve; }));
+  transport.get.mockImplementation((kind, path) => {
+    if (kind !== 'job' || path !== `/jobs/${jobId}`) throw new Error('Unexpected read');
+    return Promise.resolve({ data: resolvePatch ? readback : initial });
+  });
+  history.replaceState(null, '', `/nested/jobs/${jobId}`);
+  const visibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+  function setVisible(visible: boolean) {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: visible ? 'visible' : 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }
+  try {
+    setVisible(false);
+    render(<App basePath="/nested" session={auth} />);
+    await screen.findByRole('textbox', { name: jobOrganizationCopy.displayLabel });
+    await act(async () => { await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0))); });
+    const label = screen.getByRole<HTMLInputElement>('textbox', { name: jobOrganizationCopy.displayLabel });
+    const save = screen.getByRole<HTMLButtonElement>('button', { name: jobOrganizationCopy.save });
+    expect(save.disabled).toBe(true);
+    await act(async () => { fireEvent.input(label, { target: { value: 'Submitted label' } }); });
+    expect(transport.get).toHaveBeenCalledOnce();
+    expect(transport.put).not.toHaveBeenCalled();
+
+    setVisible(true);
+    await Promise.resolve();
+    expect(save.disabled).toBe(false);
+    expect(label.value).toBe('Submitted label');
+    save.click();
+    expect(transport.put).toHaveBeenCalledOnce();
+    const [kind, path, request, payload, options, method] = transport.put.mock.calls[0]!;
+    expect([kind, path, request, payload, method]).toEqual([
+      'job', `/jobs/${jobId}`, 'jobOrganizationRequest', { label: 'Submitted label' }, 'PATCH',
+    ]);
+    const settings = options as { signal: AbortSignal; ifMatch: string; idempotencyKey: string };
+    expect(settings.ifMatch).toBe(`"${initial.version}"`);
+    expect(settings.idempotencyKey).toMatch(/^[a-f0-9-]{36}$/);
+    expect(settings.signal.aborted).toBe(false);
+
+    if (interrupted) {
+      await act(async () => { setVisible(false); });
+      expect(settings.signal.aborted).toBe(true);
+    }
+    // The controlled transport permits a late successful reply even after abort.
+    await act(async () => { resolvePatch!({ data: patchResult }); });
+    if (interrupted) {
+      expect(transport.get).toHaveBeenCalledOnce();
+      await act(async () => { setVisible(true); });
+      expect(screen.getByText(jobOrganizationCopy.unconfirmed)).toBeTruthy();
+      expect(screen.getByRole('heading', { name: initial.label })).toBeTruthy();
+      expect(transport.get).toHaveBeenCalledOnce();
+    } else {
+      expect(await screen.findByRole('heading', { name: readback.label })).toBeTruthy();
+      expect(screen.getByText(jobOrganizationCopy.saved)).toBeTruthy();
+      expect(transport.get).toHaveBeenCalledTimes(2);
+      expect(transport.get.mock.calls[1]![2].signal).toBe(settings.signal);
+      expect(settings.signal.aborted).toBe(false);
+    }
+    expect(transport.put).toHaveBeenCalledOnce();
+  } finally {
+    if (visibility) Object.defineProperty(document, 'visibilityState', visibility);
+    else Reflect.deleteProperty(document, 'visibilityState');
+    auth.dispose();
+  }
+});
+
 it('applies an unopposed organization reread and still reports a current failure', async () => {
   const auth = await session();
   let fail = false;
