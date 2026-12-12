@@ -1,11 +1,13 @@
 package decompengine.web
 
 import decompengine.jobs.WorkflowJobSnapshot
+import decompengine.jobs.WorkflowRepairBinding
 import decompengine.jobs.WorkflowRunState
 import decompengine.project.GeneratedFileEvidence
 import decompengine.project.ProjectContentKind
 import decompengine.project.ProjectFileRole
 import decompengine.project.SourceTreeManifest
+import decompengine.repair.IndexedSource
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Collections
@@ -16,6 +18,7 @@ import kotlinx.serialization.json.*
 /** A persisted candidate reference, never an attestation of execution or accepted publication. */
 internal data class WebRevisionSourceReference(
     val jobId: String, val runId: String, val revisionId: String, val sourceSha256: String, val attemptVersion: String,
+    val acceptedRepair: WorkflowRepairBinding? = null,
 )
 
 internal fun selectWebRevisionSource(
@@ -34,7 +37,15 @@ internal fun selectWebRevisionSource(
         (other.candidate?.let { it.revisionId == revisionId && it.sourceSha256 != candidate.sourceSha256 } == true) ||
             (other.acceptedRevision?.let { it.revisionId == revisionId && it.sourceSha256 != candidate.sourceSha256 } == true)
     }) revisionSourceChanged()
-    return WebRevisionSourceReference(jobId, runId, revisionId, candidate.sourceSha256, attempt.version)
+    val acceptedRepair = attempt.repairBinding?.takeIf { attempt.acceptedRevision != null }?.also { binding ->
+        val accepted = checkNotNull(attempt.acceptedRevision)
+        if (binding.jobId != jobId || binding.runId != runId || binding.nonce != attempt.repairPublicationNonce ||
+            binding.sourceSha256 != candidate.sourceSha256 || accepted.jobId != jobId || accepted.runId != runId ||
+            accepted.revisionId != revisionId || accepted.sourceSha256 != binding.sourceSha256 ||
+            accepted.graphNodeId != binding.graphNodeId || accepted.artifactId != "repair-graph" ||
+            accepted.artifactSha256 != binding.graphSha256) revisionSourceChanged()
+    }
+    return WebRevisionSourceReference(jobId, runId, revisionId, candidate.sourceSha256, attempt.version, acceptedRepair)
 }
 
 /**
@@ -66,6 +77,7 @@ internal class WebRevisionSourceSnapshot(
     val manifestSha256: String,
     val descriptorSha256: String,
     files: List<WebRevisionSourceFile>,
+    val buildContractSha256: String? = descriptorSha256,
 ) {
     val files: List<WebRevisionSourceFile>
     /** Selector order preserves the original canonical-input indices, independently of display ordering. */
@@ -88,7 +100,7 @@ internal class WebRevisionSourceSnapshot(
     /** Unnegotiated v1 responses retain the original canonical-input inventory and non-null size type. */
     fun inventory(includeManifest: Boolean): WebRevisionSourceSnapshot =
         if (includeManifest || files.size == inputFiles.size) this
-        else WebRevisionSourceSnapshot(reference, manifestSha256, descriptorSha256, inputFiles)
+        else WebRevisionSourceSnapshot(reference, manifestSha256, descriptorSha256, inputFiles, buildContractSha256)
 
     fun identityIndex(file: WebRevisionSourceFile): Int = identityIndices.getValue(file.evidence.path)
     fun fileId(file: WebRevisionSourceFile): String = revisionSourceFileId(reference, identityIndex(file), file.evidence.path)
@@ -111,31 +123,41 @@ internal fun parseWebRevisionSourceInputs(
     if (recordedRevision.content != reference.sourceSha256) revisionSourceChanged()
     val records = descriptor["sourceInputs"] as? JsonArray ?: error("Source input descriptor is invalid.")
     require(records.size in 1..WebSourceCatalogSnapshot.MAXIMUM_FILES)
-    val expected = manifest.files.filter { ProjectFileRole.BUILD_INPUT in it.roles }.associateBy { it.path }
-    require(expected.isNotEmpty() && expected.values.any { ProjectFileRole.BUILD_DEFINITION in it.roles })
-    val paths = ArrayList<String>(records.size)
-    val files = records.map { value ->
+    val inputs = records.map { value ->
         val item = value as? JsonObject ?: error("Source input descriptor is invalid.")
         require(item.keys == setOf("path", "bytes", "sha256"))
         fun text(key: String): String = (item[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
             ?: error("Source input descriptor is invalid.")
-        val path = text("path")
-        val evidence = expected[path] ?: revisionSourceChanged()
-        if (text("sha256") != evidence.sha256) revisionSourceChanged()
         val size = item["bytes"] as? JsonPrimitive ?: error("Source input descriptor is invalid.")
         require(!size.isString && size.content.matches(Regex("0|[1-9][0-9]{0,18}")))
-        val bytes = requireNotNull(size.longOrNull)
-        paths += path
-        WebRevisionSourceFile(evidence, bytes)
+        IndexedSource(text("path"), requireNotNull(size.longOrNull), text("sha256"))
     }
-    require(paths == paths.sorted() && paths.distinct().size == paths.size)
+    return bindWebRevisionSourceInputs(reference, manifest, manifestSha256, inputs, descriptorSha256, descriptorSha256)
+}
+
+internal fun bindWebRevisionSourceInputs(
+    reference: WebRevisionSourceReference,
+    manifest: SourceTreeManifest,
+    manifestSha256: String,
+    inputs: List<IndexedSource>,
+    descriptorSha256: String,
+    buildContractSha256: String?,
+): WebRevisionSourceSnapshot {
+    require(inputs.size in 1..WebSourceCatalogSnapshot.MAXIMUM_FILES)
+    val paths = inputs.map { it.path }
+    require(paths == paths.distinct().sorted())
+    val expected = manifest.files.filter { ProjectFileRole.BUILD_INPUT in it.roles }.associateBy { it.path }
+    require(expected.values.any { ProjectFileRole.BUILD_DEFINITION in it.roles })
     if (paths.toSet() != expected.keys) revisionSourceChanged()
-    // Identical to the existing build/repair source preimage, including UTF-16 path length and exact decimal sizes.
-    val canonical = files.joinToString("") { "${it.evidence.path.length}:${it.evidence.path}:${it.sizeBytes}:${it.evidence.sha256}\n" }
-    if (revisionSourceDigest(canonical) != reference.sourceSha256) revisionSourceChanged()
-    // Remaining manifest entries are reachable for inspection; they never enter the source revision digest.
+    val files = inputs.map { source ->
+        val evidence = expected.getValue(source.path)
+        if (source.sha256 != evidence.sha256) revisionSourceChanged()
+        WebRevisionSourceFile(evidence, source.bytes)
+    }
+    if (decompengine.repair.installedRepairSourceRevisionSha256(inputs) != reference.sourceSha256) revisionSourceChanged()
+    // Remaining manifest entries never enter the source revision digest.
     val recorded = manifest.files.filter { ProjectFileRole.BUILD_INPUT !in it.roles }.map { WebRevisionSourceFile(it, null) }
-    return WebRevisionSourceSnapshot(reference, manifestSha256, descriptorSha256, files + recorded)
+    return WebRevisionSourceSnapshot(reference, manifestSha256, descriptorSha256, files + recorded, buildContractSha256)
 }
 
 internal fun revisionSourceChanged(): Nothing = throw WebAccessDenied(409, "SOURCE_REVISION_CHANGED",

@@ -44,19 +44,12 @@ class WebValidationReceiptHttpTest {
             put("sourceSnapshot", AuthoredValidationReceiptMetadata.snapshot)
             put("behaviorBudgetEvidence", decompengine.project.GeneratedCValidationBudgetPolicy.DEFAULT
                 .admit(AuthoredValidationReceiptMetadata.context.budget))
-            put("buildOutputLink", buildJsonObject {
-                put("path", "build"); put("role", "application-owned-output-link"); put("target", "/PRIVATE-output/program")
-                put("quota", authoredValidationOutputQuota())
-            })
-            for ((key, role) in listOf("originalExecutable" to "reference", "rebuiltExecutable" to "candidate")) {
-                put(key, buildJsonObject {
-                    put("sha256", source); put("runtimeManifestSha256", authoredValidationExecutableManifest(role))
-                    put("bytes", 1); put("mode", 320); put("role", role)
-                })
-            }
+            put("buildOutputLink", AuthoredValidationReceiptMetadata.buildOutputLink())
+            put("originalExecutable", AuthoredValidationReceiptMetadata.executable(source, "reference"))
+            put("rebuiltExecutable", AuthoredValidationReceiptMetadata.executable(source, "candidate"))
             put("inputs", buildJsonArray { add(input) })
             put("scopes", buildJsonArray {
-                for (role in listOf("build", "reference", "candidate")) add(authoredValidationScope(role,
+                for (role in listOf("build", "reference", "candidate")) add(AuthoredValidationReceiptMetadata.scope(role,
                     processInput.id.takeUnless { role == "build" }, stdout = stdout.toByteArray(),
                     stderr = "stderr-private-token".toByteArray()))
             })
