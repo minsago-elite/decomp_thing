@@ -16,7 +16,7 @@ class BuiltinInvocationArchiveTest {
     private fun request(root: AgentWorkspaceRoot, sensitiveContext: String = "private-secret") = AgentExecutionRequest("repair source $sensitiveContext", listOf(root),
         accessPolicy = AgentAccessPolicy(listOf(AgentPathRule(AgentWorkspacePath(root.id, "source.c"), setOf(AgentOperation.READ_FILE, AgentOperation.WRITE_FILE)))))
     private fun response(calls: List<ModelToolCall> = emptyList(), finish: ModelFinishReason = if (calls.isEmpty()) ModelFinishReason.STOP else ModelFinishReason.TOOL_CALLS,
-        text: String = "") = ModelResponse(text, calls, finish, ModelUsage(100, 10, false), 1)
+        text: String = "", usage: ModelUsage = ModelUsage(100, 10, false)) = ModelResponse(text, calls, finish, usage, 1)
     private fun write() = ModelToolCall("write1", "write_text", buildJsonObject { put("root", "project"); put("path", "source.c"); put("content", "candidate") })
     private data class Invocation(val configuration: BuiltinJournalConfiguration, val request: AgentExecutionRequest,
         val receipt: AgentExecutionReceipt, val identity: BuiltinInvocationArchiveIdentity, val secrets: List<String>)
@@ -31,9 +31,9 @@ class BuiltinInvocationArchiveTest {
         val provider = ModelProvider { _, _ ->
             if (turns++ == 0) response(listOf(write()), text = echoedProviderState)
             else when (ending) {
-                "failed" -> throw ModelProviderException(ModelFailureKind.TRANSPORT)
+                "failed" -> throw ModelProviderException(ModelFailureKind.TRANSPORT, usage = ModelUsage(80, 7, true))
                 "refused" -> response(finish = ModelFinishReason.REFUSED, text = echoedProviderState)
-                else -> response(text = echoedProviderState)
+                else -> response(text = echoedProviderState, usage = ModelUsage(50, 5, true))
             }
         }
         lateinit var request: AgentExecutionRequest
@@ -113,6 +113,41 @@ class BuiltinInvocationArchiveTest {
         }
     }
 
+    @Test fun `archive round-trips reconciled usage of both successful and failed invocations`() {
+        for ((ending, expected) in listOf("done" to ModelUsage(150, 15, true, 50, 5),
+            "failed" to ModelUsage(180, 17, true, 80, 7))) {
+            val invocation = invocation(ending, ending)
+            val document = capture(invocation)
+            val root = root(document)
+            val receipt = root.getValue("receipt").jsonObject
+            assertEquals(JsonPrimitive(2), root["schemaVersion"])
+            assertEquals(JsonPrimitive(document.schemaVersion), root["schemaVersion"])
+            assertEquals(expected, readModelUsage(receipt))
+            val records = root.getValue("records").jsonArray.map { it.jsonObject }
+            val terminal = records.last().getValue("payload").jsonObject.getValue("usage").jsonObject
+            assertEquals(expected, readModelUsage(terminal))
+            if (ending == "failed") {
+                // Captured repair wraps the underlying receipt but must retain its failure accounting.
+                val shared = assertNotNull(invocation.receipt.usage)
+                assertEquals(180L, shared.inputTokens)
+                assertEquals(80L, shared.estimatedInputTokens)
+                assertEquals(100L, shared.reportedInputTokens)
+                val failure = records.single { it["kind"] == JsonPrimitive("MODEL_FAILURE") }
+                assertEquals(ModelUsage(80, 7, true), readModelUsage(failure.getValue("payload").jsonObject.getValue("usage").jsonObject))
+                assertTrue(document.verified.indeterminate)
+            }
+            assertEquals(document.verified.terminalOutcome, verifyBuiltinInvocationArchive(document.bytes,
+                invocation.identity, commitment(invocation)).terminalOutcome)
+            // A consistent total with a forged partition must still disagree with the terminal evidence.
+            val forgedReceipt = JsonObject(receipt + mapOf("reportedInputTokens" to JsonPrimitive(0),
+                "estimatedInputTokens" to receipt.getValue("inputTokens")))
+            val forged = JsonObject(root + ("receipt" to forgedReceipt))
+            assertFailsWith<BuiltinJournalException> {
+                verifyBuiltinInvocationArchive(encode(forged), invocation.identity, commitment(invocation))
+            }
+        }
+    }
+
     @Test fun `failed archive binds failure classification to terminal evidence`() {
         val invocation = invocation(ending = "failed")
         val document = capture(invocation)
@@ -186,10 +221,10 @@ class BuiltinInvocationArchiveTest {
         }
     }
 
-    @Test fun `even rehashed journals reject cross-paired tool results and executable schema extensions`() {
+    @Test fun `rehashed journals reject invalid tool correlation schemas and usage but retain legacy archive verification`() {
         val invocation = invocation()
         val original = root(capture(invocation))
-        for (damage in listOf("result", "schema")) {
+        for (damage in listOf("result", "schema", "usage", "legacy")) {
             var previous = "0".repeat(64)
             var totalBytes = 0L
             fun sorted(value: JsonElement): JsonElement = when (value) {
@@ -212,6 +247,20 @@ class BuiltinInvocationArchiveTest {
                     }
                     record = JsonObject(record + ("payload" to JsonObject(payload + ("context" to JsonObject(context + ("tools" to JsonArray(tools)))))))
                 }
+                val payload = record.getValue("payload").jsonObject
+                if (damage == "usage" && record["kind"] == JsonPrimitive("MODEL_RESPONSE")) {
+                    val usage = payload.getValue("usage").jsonObject
+                    // Preserve total tokens while falsely marking every token estimated.
+                    val changedUsage = JsonObject(usage + mapOf("estimated" to JsonPrimitive(true),
+                        "reportedInputTokens" to JsonPrimitive(0), "reportedOutputTokens" to JsonPrimitive(0),
+                        "estimatedInputTokens" to usage.getValue("inputTokens"),
+                        "estimatedOutputTokens" to usage.getValue("outputTokens")))
+                    record = JsonObject(record + ("payload" to JsonObject(payload + ("usage" to changedUsage))))
+                }
+                if (damage == "legacy" && "usage" in payload) {
+                    val aggregate = JsonObject(payload.getValue("usage").jsonObject - BUILTIN_USAGE_SUBTOTAL_KEYS)
+                    record = JsonObject(record + ("payload" to JsonObject(payload + ("usage" to aggregate))))
+                }
                 previous = checkpointHash(encode(sorted(record).jsonObject))
                 val signed = JsonObject(record + ("sha256" to JsonPrimitive(previous)))
                 totalBytes += encode(sorted(signed).jsonObject).size + 1
@@ -221,7 +270,13 @@ class BuiltinInvocationArchiveTest {
             val changed = JsonObject(original + mapOf("records" to JsonArray(records), "commitment" to buildJsonObject {
                 put("records", expected.records); put("bytes", expected.bytes); put("headSha256", expected.headSha256)
             }))
-            assertFailsWith<BuiltinJournalException> { verifyBuiltinInvocationArchive(encode(changed), invocation.identity, expected) }
+            if (damage == "legacy") {
+                val legacy = JsonObject(changed + mapOf("schemaVersion" to JsonPrimitive(1),
+                    "receipt" to JsonObject(changed.getValue("receipt").jsonObject - BUILTIN_USAGE_SUBTOTAL_KEYS)))
+                assertTrue(verifyBuiltinInvocationArchive(encode(legacy), invocation.identity, expected).candidateEvidenceComplete)
+            } else {
+                assertFailsWith<BuiltinJournalException> { verifyBuiltinInvocationArchive(encode(changed), invocation.identity, expected) }
+            }
         }
     }
 

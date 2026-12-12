@@ -11,18 +11,18 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parent.parent
 EXPECTED = {
     "decompengine.agent.AgentExecutionContractTest": 10,
-    "decompengine.builtin.BuiltinAgentHarnessTest": 16,
+    "decompengine.builtin.BuiltinAgentHarnessTest": 19,
     "decompengine.builtin.BuiltinFilesystemToolsTest": 7,
     "decompengine.builtin.BuiltinCapturedContextToolsTest": 15,
     "decompengine.builtin.BuiltinContextPackageTest": 8,
     "decompengine.builtin.BuiltinJournalTest": 16,
-    "decompengine.builtin.BuiltinCheckpointTest": 19,
+    "decompengine.builtin.BuiltinCheckpointTest": 20,
     "decompengine.builtin.BuiltinDeterminismTest": 4,
     "decompengine.builtin.BuiltinCapturedResumeTest": 9,
     "decompengine.builtin.BuiltinSourceStoreTest": 9,
-    "decompengine.builtin.BuiltinInvocationArchiveTest": 14,
+    "decompengine.builtin.BuiltinInvocationArchiveTest": 15,
     "decompengine.builtin.BuiltinTerminalToolsTest": 8,
-    "decompengine.builtin.provider.OpenAiCompatibleModelProviderTest": 26,
+    "decompengine.builtin.provider.OpenAiCompatibleModelProviderTest": 32,
 }
 
 

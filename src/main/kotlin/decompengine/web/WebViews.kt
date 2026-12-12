@@ -297,6 +297,7 @@ internal fun renderJobDocument(job: Job, reportContext: WebReportContext? = null
                   event.acceptedRevisionSha256 ? 'accepted source ' + event.acceptedRevisionSha256 : '',
                   event.presentationOmittedFields ? 'Some event fields withheld' : '',
                   ...[['inputTokens', 'input tokens'], ['outputTokens', 'output tokens'],
+                    ['reportedInputTokens', 'provider-reported input tokens'], ['reportedOutputTokens', 'provider-reported output tokens'], ['estimatedInputTokens', 'estimated input tokens'], ['estimatedOutputTokens', 'estimated output tokens'],
                     ['cachedInputTokens', 'cached input tokens'], ['toolCalls', 'tool calls'],
                     ['wallClock', 'elapsed'], ['contextUsedTokens', 'context used'],
                     ['contextWindowTokens', 'context capacity'], ['reportedCostAmount', 'reported cost'],
@@ -393,6 +394,7 @@ private fun renderAgentProgress(snapshot: JsonObject?): String {
             event.text("acceptedRevisionSha256").let { if (it.isBlank()) "" else "accepted source $it" },
             if ("presentationOmittedFields" in event) "Some event fields withheld" else "",
             listOf("inputTokens" to "input tokens", "outputTokens" to "output tokens",
+                "reportedInputTokens" to "provider-reported input tokens", "reportedOutputTokens" to "provider-reported output tokens", "estimatedInputTokens" to "estimated input tokens", "estimatedOutputTokens" to "estimated output tokens",
                 "cachedInputTokens" to "cached input tokens", "toolCalls" to "tool calls", "wallClock" to "elapsed",
                 "contextUsedTokens" to "context used", "contextWindowTokens" to "context capacity",
                 "reportedCostAmount" to "reported cost", "reportedCostCurrency" to "cost currency")

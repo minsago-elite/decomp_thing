@@ -45,9 +45,9 @@ class BuiltinCheckpointTest {
         BuiltinAgentHarness(providerIdentity?.let(provider::withBuiltinTestIdentity) ?: provider,
             { _, _ -> session }, limits, secrets, fixture.journal, fixture.checkpoint)
     private fun suspended(fixture: Fixture, request: AgentExecutionRequest = request(), limits: BuiltinLoopLimits = BuiltinLoopLimits(),
-        inputTokens: Long = 100): BuiltinCheckpointReference {
+        inputTokens: Long = 100, estimated: Boolean = false): BuiltinCheckpointReference {
         val receipt = harness(fixture, ModelProvider { _, _ -> ModelResponse("", listOf(edit()), ModelFinishReason.TOOL_CALLS,
-            ModelUsage(inputTokens, 10, false), 1) }, limits = limits).executeReceipt(request) {}
+            ModelUsage(inputTokens, 10, estimated), 1) }, limits = limits).executeReceipt(request) {}
         val evidence = assertIs<BuiltinLoopEvidence>(receipt.providerEvidence)
         assertEquals(BuiltinStop.SUSPENDED, evidence.stop)
         assertEquals(AgentStopReason.CANCELLED, receipt.requireResult().stopReason)
@@ -59,7 +59,7 @@ class BuiltinCheckpointTest {
 
     @Test fun `fresh invocation resumes completed tool history from verified staged bytes without repeating the edit`() {
         val fixture = fixture()
-        val reference = suspended(fixture)
+        val reference = suspended(fixture, estimated = true)
         assertEquals("candidate", Files.readString(fixture.source))
         val reopened = Session(fixture.source)
         var calls = 0
@@ -75,10 +75,84 @@ class BuiltinCheckpointTest {
         assertEquals(BuiltinStop.VALIDATION_REQUIRED, evidence.stop)
         assertEquals(2, evidence.modelCalls); assertEquals(1, evidence.toolCalls)
         assertEquals(200, evidence.inputTokens); assertEquals(20, evidence.outputTokens)
+        assertEquals(ModelUsage(200, 20, true, 100, 10), evidence.reconciledUsage)
         assertTrue(evidence.journal!!.complete); assertFalse(evidence.journal.indeterminate)
         val inspection = BuiltinJournal.inspect(fixture.journal, AgentExecutionRequestBinding.capture(request()), evidence.journal.commitment)
         assertEquals(1, inspection.records.count { it["kind"] == JsonPrimitive("RESUME") })
         assertEquals(1, inspection.records.count { it["kind"] == JsonPrimitive("TOOL_REQUEST") })
+        val checkpoints = inspection.records.filter { it["kind"] == JsonPrimitive("CHECKPOINT") }
+        val usage = checkpoints.last().getValue("payload").jsonObject.getValue("resumeState").jsonObject.getValue("usage").jsonObject
+        assertEquals(ModelUsage(100, 10, true), readModelUsage(usage))
+    }
+
+    @Test fun `schema three mixed usage resumes original committed edits and verifies archive`() {
+        val fixture = fixture("mixed") { _, calls ->
+            if (calls == 2) BuiltinCheckpointAction.SUSPEND else BuiltinCheckpointAction.CONTINUE
+        }
+        val req = request(AgentExecutionLimits(maxInputTokens = 50_000))
+        var turns = 0
+        val original = harness(fixture, ModelProvider { _, _ ->
+            val index = ++turns
+            ModelResponse("", listOf(edit("call$index", "candidate-$index")), ModelFinishReason.TOOL_CALLS,
+                ModelUsage(100, 10, index == 2), 1)
+        }).executeReceipt(req) {}
+        val originalEvidence = assertIs<BuiltinLoopEvidence>(original.providerEvidence)
+        assertEquals(BuiltinStop.SUSPENDED, originalEvidence.stop)
+        val records = BuiltinJournal.inspect(fixture.journal, AgentExecutionRequestBinding.capture(req),
+            originalEvidence.journal!!.commitment).records
+        fun legacyFixture(name: String, inconsistent: Boolean): Pair<Fixture, BuiltinCheckpointReference> {
+            val path = Files.createDirectory(directory.resolve(name))
+            Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rwx------"))
+            val legacy = fixture.copy(journal = BuiltinJournalConfiguration(path.resolve("journal.jsonl"), fixture.journal.identity))
+            val commitment = BuiltinJournal.open(legacy.journal, req, emptyList()).use { journal ->
+                records.drop(1).forEachIndexed { index, record ->
+                    val kind = BuiltinJournalKind.valueOf(record.getValue("kind").jsonPrimitive.content)
+                    var payload = record.getValue("payload").jsonObject
+                    if (kind == BuiltinJournalKind.MODEL_RESPONSE) {
+                        payload = JsonObject(payload + ("usage" to JsonObject(payload.getValue("usage").jsonObject - BUILTIN_USAGE_SUBTOTAL_KEYS)))
+                    }
+                    if (kind == BuiltinJournalKind.CHECKPOINT) {
+                        val state = payload.getValue("resumeState").jsonObject
+                        var usage = JsonObject(state.getValue("usage").jsonObject - BUILTIN_USAGE_SUBTOTAL_KEYS)
+                        if (inconsistent && index == records.size - 2) usage = JsonObject(usage + ("inputTokens" to JsonPrimitive(201)))
+                        val oldState = JsonObject(state + mapOf("version" to JsonPrimitive(3), "usage" to usage))
+                        payload = JsonObject(payload + mapOf("resumeState" to oldState,
+                            "stateSha256" to JsonPrimitive(checkpointStateHash(oldState, legacy.journal.maximumRecordBytes))))
+                    }
+                    journal.append(kind, payload)
+                }
+                journal.evidence.commitment
+            }
+            return legacy to BuiltinCheckpointStore(legacy.checkpoint, legacy.journal, req).publish(commitment)
+        }
+        val (bad, badReference) = legacyFixture("bad-legacy", true)
+        val badPrefix = Files.readAllBytes(bad.journal.path)
+        val refused = harness(bad, ModelProvider { _, _ -> error("mismatched aggregate must not reach provider") })
+            .resumeReceipt(req, badReference, acceptedRevision) {}
+        assertEquals(AgentFailureKind.PROTOCOL, assertIs<AgentExecutionOutcome.Failed>(refused.outcome).failure.kind)
+        assertContentEquals(badPrefix, Files.readAllBytes(bad.journal.path))
+
+        val (legacy, reference) = legacyFixture("valid-legacy", false)
+        val prefix = Files.readAllBytes(legacy.journal.path)
+        val reopened = Session(legacy.source)
+        val resumed = harness(legacy, ModelProvider { model, _ ->
+            assertEquals(49_800L, model.inputTokenAllowance)
+            assertEquals(listOf("call1", "call2"), model.messages.filter { it.role == ModelRole.TOOL }.map { it.toolCallId })
+            answer()
+        }, reopened).resumeReceipt(req, reference, acceptedRevision) {}
+        val evidence = assertIs<BuiltinLoopEvidence>(resumed.providerEvidence)
+        assertEquals(BuiltinStop.VALIDATION_REQUIRED, evidence.stop)
+        assertEquals(ModelUsage(300, 30, true, 100, 10), evidence.reconciledUsage)
+        assertEquals(2, evidence.toolCalls)
+        assertEquals(0, reopened.executions)
+        assertEquals("candidate-2", Files.readString(legacy.source))
+        assertContentEquals(prefix, Files.readAllBytes(legacy.journal.path).copyOf(prefix.size))
+        val identity = BuiltinInvocationArchiveIdentity("repair", "attempt-legacy", "d".repeat(64),
+            AgentExecutionRequestBinding.capture(req), legacy.journal.identity)
+        val archive = BuiltinInvocationArchiveDocument.capture(identity, req, resumed, legacy.journal, emptyList())
+        assertTrue(verifyBuiltinInvocationArchive(archive.bytes, identity, evidence.journal!!.commitment).candidateEvidenceComplete)
+        assertEquals(ModelUsage(300, 30, true, 100, 10),
+            readModelUsage(Json.parseToJsonElement(archive.bytes.decodeToString()).jsonObject.getValue("receipt").jsonObject))
     }
 
     @Test fun `checkpoint context entries retain bounded descriptions across resume`() {
@@ -91,7 +165,7 @@ class BuiltinCheckpointTest {
         val checkpointRecord = BuiltinJournal.inspect(fixture.journal, AgentExecutionRequestBinding.capture(req), evidence.journal!!.commitment)
             .records.first { it["kind"] == JsonPrimitive("CHECKPOINT") }
         val state = checkpointRecord.getValue("payload").jsonObject.getValue("resumeState").jsonObject
-        assertEquals(JsonPrimitive(3), state.getValue("version"))
+        assertEquals(JsonPrimitive(4), state.getValue("version"))
         assertEquals(JsonPrimitive(BUILTIN_TEST_PROVIDER_IDENTITY.provider), state.getValue("provider"))
         assertEquals(JsonPrimitive(BUILTIN_TEST_PROVIDER_IDENTITY.model), state.getValue("model"))
         assertEquals(JsonPrimitive(fixture.journal.identity.stageSha256), state.getValue("stageSha256"))
@@ -398,18 +472,22 @@ class BuiltinCheckpointTest {
         assertEquals(BuiltinStop.VALIDATION_REQUIRED, assertIs<BuiltinLoopEvidence>(resumed.providerEvidence).stop)
     }
 
-    @Test fun `legacy checkpoint schemas with a valid journal and commitment are refused`() {
+    @Test fun `legacy checkpoint schemas and inconsistent usage with a valid commitment are refused`() {
         val identityKeys = setOf("provider", "model", "stageSha256", "acceptedRevisionSha256")
-        for (legacy in listOf("schema-1", "schema-2", "version-2-with-identity")) {
+        for (legacy in listOf("schema-1", "schema-2", "version-2-with-identity", "schema-3-mixed-prefix", "invalid-usage")) {
             val fixture = fixture(legacy)
             val reference = suspended(fixture)
             val store = BuiltinCheckpointStore(fixture.checkpoint, fixture.journal, request())
             val (journal, payload) = BuiltinJournal.reopenCheckpoint(fixture.journal, request(), store.read(reference), emptyList())
             val current = payload.getValue("resumeState").jsonObject
-            assertEquals(JsonPrimitive(3), current["version"])
+            assertEquals(JsonPrimitive(4), current["version"])
             val state = when (legacy) {
                 "schema-1" -> JsonObject(current.filterKeys { it !in identityKeys + "toolAuthoritySha256" } + ("version" to JsonPrimitive(1)))
                 "schema-2" -> JsonObject(current.filterKeys { it !in identityKeys } + ("version" to JsonPrimitive(2)))
+                "schema-3-mixed-prefix" -> JsonObject(current + mapOf("version" to JsonPrimitive(3),
+                    "usage" to JsonObject(current.getValue("usage").jsonObject - BUILTIN_USAGE_SUBTOTAL_KEYS)))
+                "invalid-usage" -> JsonObject(current + ("usage" to JsonObject(
+                    current.getValue("usage").jsonObject + ("reportedInputTokens" to JsonPrimitive(99)))))
                 else -> JsonObject(current + ("version" to JsonPrimitive(2)))
             }
             val commitment = journal.use {

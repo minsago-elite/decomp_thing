@@ -29,6 +29,10 @@ internal fun webRun(run: WorkflowAttempt): JsonObject = buildJsonObject {
     put("usage", run.usage?.let { usage -> buildJsonObject {
         fun count(name: String, value: ULong?) { put(name, value?.let { JsonPrimitive(it.toString()) } ?: JsonNull) }
         count("inputTokens", usage.inputTokens); count("outputTokens", usage.outputTokens)
+        usage.reportedInputTokens?.let { count("reportedInputTokens", it) }
+        usage.reportedOutputTokens?.let { count("reportedOutputTokens", it) }
+        usage.estimatedInputTokens?.let { count("estimatedInputTokens", it) }
+        usage.estimatedOutputTokens?.let { count("estimatedOutputTokens", it) }
         count("cachedInputTokens", usage.cachedInputTokens); count("toolCalls", usage.toolCalls); count("wallClockMs", usage.wallClockMs)
     } } ?: JsonNull)
 }
