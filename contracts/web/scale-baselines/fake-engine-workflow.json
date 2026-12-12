@@ -1,0 +1,43 @@
+{
+  "reference": {
+    "measurementVersion": "exact-requests-v1",
+    "reportSha256": "d97dae932210025a21b16798254a0f704fb9f314be727fe535ab4d2173ce5ca3",
+    "driverCommit": "845f244e6a0531052bb178bb05667367731ae8ec",
+    "driverTree": "307c9143a2e13aa4931fdd31e1c81442f21e3f22",
+    "archiveSha256": "feb2b8f9f1d98d1b8df6794968f876eafa39b8f1b6cad0ec28f9fec65c1d64fe",
+    "chrome": "Chrome/149.0.7827.55",
+    "node": "24.20.0",
+    "jvmOptions": "-Xmx512m"
+  },
+  "budgets": {
+    "fixture": "fake-engine-workflow",
+    "mode": "workflow",
+    "comparisons": [
+      {
+        "metric": "apiPayloadBytesTotal",
+        "unit": "bytes",
+        "measured": 105496
+      },
+      {
+        "metric": "peakBrowserHeapBytes",
+        "unit": "bytes",
+        "measured": 12209184
+      },
+      {
+        "metric": "serverPeakRssBytes",
+        "unit": "bytes",
+        "measured": 307642368
+      },
+      {
+        "metric": "serverThreads",
+        "unit": "count",
+        "measured": 61
+      },
+      {
+        "metric": "serverOpenFiles",
+        "unit": "count",
+        "measured": 58
+      }
+    ]
+  }
+}

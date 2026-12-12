@@ -1,5 +1,6 @@
 import { qualifyFilterContrast } from './packaged-browser-contrast.mjs';
 import assert from 'node:assert/strict';
+import { measureDashboardTransfers } from './web-scale-budgets.mjs';
 import { promises as fs } from 'node:fs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -223,24 +224,6 @@ export function instrumentRequests(cdp, tab, records, currentPhase = () => 'uncl
   cdp.on('Network.loadingFailed', (event) => finish(event, true), tab.sessionId);
 }
 
-// Retain byte counts only. Recovery requires a single unencoded, fixed-length HTTP/1 refusal.
-export function refusalWireHead(headersText) {
-  if (typeof headersText !== 'string' || !/^HTTP\/1\.[01] 503 /.test(headersText) ||
-      !headersText.endsWith('\r\n\r\n') || /[^\x09\x0a\x0d\x20-\x7e]/.test(headersText) ||
-      /\r\n(?:transfer-encoding|content-encoding):/i.test(headersText)) return null;
-  const lengths = headersText.split('\r\n').filter(line => /^content-length:/i.test(line));
-  const match = lengths.length === 1 && /^content-length:[ \t]*([0-9]+)[ \t]*$/i.exec(lengths[0]);
-  const bodyBytes = match && Number(match[1]);
-  if (!Number.isSafeInteger(bodyBytes) || bodyBytes <= 0) return null;
-  return { headBytes: Buffer.byteLength(headersText), bodyBytes };
-}
-
-export function capturedRefusalBytes(response, page) {
-  if (!response.wireHead || response.redirected || response.requestId !== page?.requestId ||
-      response.wireHead.bodyBytes !== response.bodyBytes) return null;
-  return response.wireHead.headBytes + response.bodyBytes;
-}
-
 /** Captures the body of one exact cursor-free dashboard response through CDP, without refetching it. */
 async function captureDashboardResponseBodies(cdp, tab, browserOrigin) {
   const requests = new Map();
@@ -272,20 +255,14 @@ async function captureDashboardResponseBodies(cdp, tab, browserOrigin) {
   cdp.on('Network.requestWillBeSent', (event) => {
     const url = new URL(event.request.url);
     if (url.pathname.includes('/api/')) apiRequests.push({ method: event.request.method, path: url.pathname });
-    if (event.redirectResponse && requests.has(event.requestId)) requests.get(event.requestId).redirected = true;
-    if (url.origin !== browserOrigin || url.pathname !== '/nested/api/v1/jobs' ||
-        event.request.method !== 'GET' || url.searchParams.has('cursor')) return;
-    requests.set(event.requestId, { requestId: event.requestId, method: event.request.method, redirected: !!event.redirectResponse,
+    if (url.pathname !== '/nested/api/v1/jobs' || event.request.method !== 'GET' || url.searchParams.has('cursor')) return;
+    requests.set(event.requestId, { requestId: event.requestId, method: event.request.method,
       path: url.pathname, queryKeys: [...url.searchParams.keys()].sort(), limitValues: url.searchParams.getAll('limit'),
       startedAt: event.timestamp, status: null, completed: false, networkFailed: false, encodedDataBytes: 0 });
   }, tab.sessionId);
   cdp.on('Network.responseReceived', (event) => {
     const request = requests.get(event.requestId);
     if (request) request.status = event.response.status;
-  }, tab.sessionId);
-  cdp.on('Network.responseReceivedExtraInfo', (event) => {
-    const request = requests.get(event.requestId);
-    if (request) request.wireHead = request.wireHead === undefined ? refusalWireHead(event.headersText) : null;
   }, tab.sessionId);
   cdp.on('Network.dataReceived', (event) => {
     const request = requests.get(event.requestId);
@@ -501,7 +478,9 @@ async function coldLoads({ fixture, makeTarget, cdp, evaluate, ready, restartSer
     const requestDeadline = performance.now() + 2000;
     let page;
     while (!page && performance.now() < requestDeadline) {
-      page = tabRecords.find(record => record.class === '/nested/api/v1/jobs' && record.responseStatus === 200);
+      const matches = tabRecords.filter(record => record.class === '/nested/api/v1/jobs' && record.responseStatus === 200);
+      assert.ok(matches.length <= 1, 'Cold load observed ambiguous first job page responses');
+      [page] = matches;
       if (!page) await new Promise(resolve => setTimeout(resolve, 20));
     }
     assert.ok(page, `Cold load must observe its first job page response; completed API events: ${JSON.stringify(
@@ -509,9 +488,8 @@ async function coldLoads({ fixture, makeTarget, cdp, evaluate, ready, restartSer
         ({ class: requestClass, method, responseStatus, failed, ...(failed ? { errorText, canceled, blockedReason } : {}) }))
     )}`);
     const timing = await evaluate(tab, `(() => {
-      const entry = performance.getEntriesByType('resource').filter(item => {
-        try { return new URL(item.name).pathname === '/nested/api/v1/jobs'; } catch { return false; }
-      }).at(-1);
+      const entries = performance.getEntriesByName(${JSON.stringify(browserOrigin + '/nested/api/v1/jobs?limit=50')}, 'resource');
+      const entry = entries.length === 1 ? entries[0] : null;
       return entry ? { requestStart: entry.requestStart, responseStart: entry.responseStart,
         responseEnd: entry.responseEnd, transferSize: entry.transferSize, encodedBodySize: entry.encodedBodySize } : null;
     })()`);
@@ -519,12 +497,14 @@ async function coldLoads({ fixture, makeTarget, cdp, evaluate, ready, restartSer
       `Cold load must retain complete same-origin resource timing for its page response: ${JSON.stringify(timing)}`);
     const responseMs = timing.responseEnd - timing.requestStart;
     firstPageMs.push(responseMs);
-    if (page.failed && page.responseStatus === 200 && timing.transferSize > 0) {
-      page.responseBytes = timing.transferSize;
+    const exactTransfer = tab.transfers.get(page.requestId);
+    assert.ok(exactTransfer?.finished, 'Cold load is missing exact response transfer bytes');
+    if (page.failed && page.responseStatus === 200) {
+      page.responseBytes = exactTransfer.bytes;
       page.consumedResponse = true;
     }
     firstPageEvidence.push({ method: page.method, responseStatus: page.responseStatus,
-      requestHeadBytes: page.requestBytes, responseTransferBytes: timing.transferSize,
+      requestHeadBytes: page.requestBytes, responseTransferBytes: exactTransfer.bytes,
       responseBodyBytes: timing.encodedBodySize, responseMs: Math.round(responseMs),
       ...(page.failed ? { cdpLoaderAbortAfterUiConsumption: page.errorText } : {}) });
     records.push(...tabRecords);
@@ -606,13 +586,14 @@ async function coldLoads({ fixture, makeTarget, cdp, evaluate, ready, restartSer
       sampleEvidence.cdpAbortAfterCapturedBody = response?.networkFailed === true &&
         response?.errorText === 'net::ERR_ABORTED' && response?.bodyCaptureSource === 'Fetch.getResponseBody' &&
         Number.isSafeInteger(response?.bodyBytes) && response.bodyBytes > 0;
-      if (sampleEvidence.cdpAbortAfterCapturedBody) {
-        const bytes = capturedRefusalBytes(response, page.length === 1 ? page[0] : null);
-        sampleEvidence.responseBytes = bytes;
-        if (bytes !== null) {
-          page[0].responseBytes = bytes;
+      if (sampleEvidence.cdpAbortAfterCapturedBody && page.length === 1) {
+        sampleEvidence.responseBytes = null;
+        tab.transfers.capturedBody(response.requestId, activeServer.browserOrigin + response.path, response.bodyBytes);
+        const exactTransfer = tab.transfers.get(response.requestId);
+        if (exactTransfer?.finished && page[0].requestId === response.requestId) {
+          sampleEvidence.responseBytes = exactTransfer.bytes;
+          page[0].responseBytes = exactTransfer.bytes;
           page[0].consumedResponse = true;
-          sampleEvidence.transferSource = 'wire-head-and-captured-body';
         }
       }
       sampleEvidence.renderedRowCount = Array.isArray(renderedRows) ? renderedRows.length : null;
@@ -807,9 +788,12 @@ async function scaleJourney({ fixture, makeTarget, cdp, evaluate, ready, browser
   instrumentRequests(cdp, tab, records, () => phase);
   const rows = rowsExpression;
   const timings = [];
+  const pageTransfers = new Set();
   let peakBrowserHeapBytes = 0;
+  let peakDomNodes = 0;
   await cdp.call('Performance.enable', {}, tab.sessionId);
   const pages = Math.ceil(n / 200);
+  let responseFrom = tab.responses.length;
   let start = performance.now();
   await cdp.call('Page.navigate', { url: browserOrigin + '/nested/?limit=200' }, tab.sessionId);
   for (let page = 0; page < pages; page++) {
@@ -817,11 +801,22 @@ async function scaleJourney({ fixture, makeTarget, cdp, evaluate, ready, browser
     await ready(tab, `(${rows})[0] === ${JSON.stringify(expected[0])} && (${rows}).length === ${expected.length}`, `scale dashboard page ${page + 1}`);
     timings.push(performance.now() - start);
     assert.deepEqual(await evaluate(tab, rows), expected);
+    const cursor = page === 0 ? null : await evaluate(tab, `new URLSearchParams(location.search).get('cursor')`);
+    if (page > 0) assert.match(cursor, /^[A-Za-z0-9_-]{1,128}$/, 'Expected the displayed dashboard continuation cursor');
+    const matches = tab.responses.slice(responseFrom).filter(response => {
+      const url = tab.listingRequestUrls.get(response.requestId);
+      return response.status === 200 && url?.origin === browserOrigin && url.pathname === '/nested/api/v1/jobs' &&
+        url.searchParams.get('cursor') === cursor && !pageTransfers.has(response.requestId);
+    });
+    assert.equal(matches.length, 1, `Expected one observed response for dashboard page ${page + 1}`);
+    pageTransfers.add(matches[0].requestId);
     if (page) assert.equal(await evaluate(tab, 'document.activeElement.textContent'), 'Job results');
     peakBrowserHeapBytes = Math.max(peakBrowserHeapBytes, await heap(cdp, tab));
+    peakDomNodes = Math.max(peakDomNodes, await evaluate(tab, `document.getElementsByTagName('*').length`));
     if (page < pages - 1) {
       // Exercise the native keyboard activation path, including focus handoff after rendering.
       await evaluate(tab, `${button('Next page')}.focus()`);
+      responseFrom = tab.responses.length;
       start = performance.now();
       await press(cdp, tab);
     }
@@ -940,9 +935,12 @@ async function scaleJourney({ fixture, makeTarget, cdp, evaluate, ready, browser
   await evaluate(tab, `[...document.querySelectorAll('button')].find(b => b.textContent === 'Reset filters').click()`);
   await ready(tab, `!document.querySelector('#job-filter-error') && document.activeElement.textContent === 'Job results'`, 'invalid date reset recovery');
   const filterContrast = await qualifyFilterContrast({ tab, cdp, evaluate });
+  peakBrowserHeapBytes = Math.max(peakBrowserHeapBytes, cold.peakBrowserHeapBytes, await heap(cdp, tab));
+  const measurements = { peakBrowserHeapBytes: Math.round(peakBrowserHeapBytes), maxPageLatencyMs: Math.round(Math.max(...timings)),
+    ...measureDashboardTransfers(tab.transfers, pageTransfers, pages),
+    peakDomNodes };
   assert.deepEqual(tab.exceptions, []);
   assert.ok(tab.requests.every(request => ['GET', 'HEAD'].includes(request.method)));
-  peakBrowserHeapBytes = Math.max(peakBrowserHeapBytes, cold.peakBrowserHeapBytes, await heap(cdp, tab));
   const controls = await qualifyControls({ fixture, makeTarget, cdp, evaluate, ready, browserOrigin, sessionCookie, profile });
   records.push(...controls.records);
   const requestBudgetGate = evaluateApiRequestBudgetGate(records, {
@@ -964,7 +962,7 @@ async function scaleJourney({ fixture, makeTarget, cdp, evaluate, ready, browser
     explicitContinuationRecovery: true, searchReload: true, combinedNanosecondFiltersReload: true,
     oldestFirstPagesReloadReset: true, previousFirstPageRetained: true, narrowReflow: reflow,
     accessibleFilterNames: true, invalidDateDescriptionFocusRecovery: true, filterContrast, mutationRequests: 0,
-    cold, peakBrowserHeapBytes, postTraversalGcHeapBytes, serverRss: rss, controls,
+    cold, measurements, peakBrowserHeapBytes, postTraversalGcHeapBytes, serverRss: rss, controls,
     requests: summarizeRequests(records), requestBudgetGate, budgets, budgetsMet: budgets.every(budget => budget.pass),
     warmTraversalPageLatencyMs: timings.map(ms => Math.round(ms)),
     warmTraversalPageLatencyP95Ms: Math.round(percentile(timings, 0.95)),

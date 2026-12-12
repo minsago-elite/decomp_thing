@@ -4,7 +4,9 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import vm from 'node:vm';
-import { recordCleanupTruth } from './packaged-browser-capture.mjs';
+import { recordCleanupTruth, recordPrimaryError } from './packaged-browser-capture.mjs';
+import { createServerCanaryLatch } from './packaged-browser-canary.mjs';
+import { publishCredentialFailure } from './packaged-browser-artifacts.mjs';
 import { releaseHeldPin, qualifyStoppedReads, RETRY_QUIET_MS, ACTIVITY_RETRY, CONDITION_NOTICES, RETRY_GAP_SLACK_MS, assertBoundedJitteredBackoff, assertDistinctCondition, assertGracefulShutdown, bootstrapHashExpression, assertOnlyPinWrites, boundReport, findBootstrap, hasOpenEventStream, isProgressReadUrl, matchingResponse, publishAtomically, publishReport, scrubTokens, summarizeRequests, MAX_REPORT_BYTES, MAX_REPORT_PARTS, REPORT_PART_BYTES } from './packaged-browser-restart.mjs';
 
 const origin = 'http://127.0.0.1:4000';
@@ -576,7 +578,7 @@ test('evidence and primary I/O failures are recorded once, without retry, overwr
 });
 
 // The actual driver finalizer block, run in a VM with fake browser/process boundaries; the driver itself is never imported.
-async function runDriverFinalizer({ report, root, sensitiveValues, values = { mode: 'audit', 'keep-workdir': false }, rejectStop = false }) {
+async function runDriverFinalizer({ report, root, sensitiveValues, values = { mode: 'audit', 'keep-workdir': false }, rejectStop = false, shutdownLeak = false }) {
   const source = await readFile(new URL('./check-packaged-web-browser.mjs', import.meta.url), 'utf8');
   const start = source.lastIndexOf('\n} finally {\n');
   assert.ok(start > 0 && source.trimEnd().endsWith('}'));
@@ -584,15 +586,21 @@ async function runDriverFinalizer({ report, root, sensitiveValues, values = { mo
   const calls = [];
   const logs = [];
   const process = { exitCode: report.status === 'failed' ? 1 : undefined };
-  const context = vm.createContext({ report, root, sensitiveValues, values, process, join, publishReport, boundReport, scrubTokens, recordCleanupTruth,
+  const serverCanary = createServerCanaryLatch(token);
+  const emit = serverCanary.stream();
+  const stop = async child => { if (shutdownLeak && child === 'application') emit(token); calls.push(`stop ${child}`); if (rejectStop && child === 'application') throw new Error(`stuck ${sensitiveValues[0]}`); };
+  const context = vm.createContext({ report, root, sensitiveValues, values, process, join, publishReport, boundReport, scrubTokens, recordCleanupTruth, recordPrimaryError, serverCanary,
     cdp: { call: async method => { calls.push(`cdp ${method}`); }, lateEvidence: () => ({ settlements: [], dropped: 0 }) },
-    stop: async child => { calls.push(`stop ${child}`); if (rejectStop && child === 'application') throw new Error(`stuck ${sensitiveValues[0]}`); },
+    stop, stopApplication: stop,
     browser: 'browser', application: 'application', vite: null, forcedKill: new Set(), profile: '/fake/profile', browserTmp: null,
     safeDiagnostic: value => scrubTokens(String(value), sensitiveValues),
+    safeEvidence: value => scrubTokens(value, sensitiveValues), targets: [], trace: [], serverLog: '',
+    credentials: { flush: async () => {} }, publishCredentialFailure, completeProcessTail: String, safeText: String,
+    writeArtifact: async () => {}, residualProcesses: async () => [],
     cdpDiagnostics: { snapshot: () => ({ calls: calls.length }) },
     removeOwnedWork: async () => { calls.push('remove work'); },
     fs: { rm: async path => { calls.push(`rm ${path}`); }, writeFile: async () => { throw new Error('driver must publish through publishReport'); } },
-    console: { log: text => { calls.push('log'); logs.push(String(text)); } } });
+    console: { error() {}, log: text => { calls.push('log'); logs.push(String(text)); } } });
   let failure = null;
   await vm.runInContext(`(async () => {${block}\n})()`, context).catch(error => { failure = error; });
   return { calls, logs, process, failure };
@@ -810,3 +818,18 @@ test('requires each connection condition to show its own notice and no other (#5
   assert.throws(() => assertDistinctCondition('restarted', { ...restarted, activity: reconnecting.activity }, CONDITION_NOTICES),
     /also showed the reconnecting notice/);
 });
+
+test('actual driver finalization fails a workflow when shutdown emits a canary', () => scratch(async root => {
+  const report = { status: 'passed', mode: 'workflow', workflow: { canary: { leaks: 0 } } };
+  const { failure, process } = await runDriverFinalizer({
+    report, root, sensitiveValues: [token], values: { mode: 'workflow' }, shutdownLeak: true,
+  });
+  assert.equal(failure, null);
+  assert.equal(process.exitCode, 1);
+  const published = JSON.parse(await readFile(join(root, 'report.json'), 'utf8'));
+  assert.equal(published.status, 'failed');
+  assert.equal(published.workflow.canary.serverLog, false);
+  assert.equal(published.workflow.canary.leaks, 1);
+  assert.equal(published.shutdownConfirmed, true);
+  assert.match(published.error, /escaped through server output/);
+}));

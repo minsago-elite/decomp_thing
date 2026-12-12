@@ -8,6 +8,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import cp from 'node:child_process';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createTransferLedger } from './web-scale-budgets.mjs';
 const refuse = (name) => () => { throw new Error(`guard: ${name} refused`); };
 net.Server.prototype.listen = refuse('listen'); net.connect = net.createConnection = refuse('net.connect');
 http.request = http.get = refuse('http'); http.createServer = refuse('http.createServer');
@@ -50,11 +51,11 @@ function harness({ fail } = {}) {
   assert.ok(eventStart > 0 && eventEnd > eventStart);
   new Function('cdp', 'cdpDiagnostics', source.slice(eventStart, eventEnd))(cdp, diag);
   const env = { targets: [], lastTarget: undefined };
-  const factory = new Function('assert', 'cdp', 'targetLifecycle', 'cdpDiagnostics', 'env',
+  const factory = new Function('assert', 'cdp', 'targetLifecycle', 'cdpDiagnostics', 'env', 'createTransferLedger',
     `const targets = env.targets; let lastTarget; const correlateDocumentResponse = () => {}; const urlPath = (u) => u; const responseHeader = () => null;
      ${block}
      return { makeTarget, last: () => lastTarget };`);
-  return { sent, timers, lifecycle, diag, env, cdp, deliver: (m) => handlers.message({ data: JSON.stringify(m) }), ...factory(assert, cdp, lifecycle, diag, env) };
+  return { sent, timers, lifecycle, diag, env, cdp, deliver: (m) => handlers.message({ data: JSON.stringify(m) }), ...factory(assert, cdp, lifecycle, diag, env, createTransferLedger) };
 }
 const results = {};
 { // success, restart's newWindow
