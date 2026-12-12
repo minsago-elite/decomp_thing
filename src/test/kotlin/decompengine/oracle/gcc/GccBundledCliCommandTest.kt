@@ -4,18 +4,25 @@ import decompengine.testing.ChildJvm
 import decompengine.testing.ChildJvm.withLauncherJavaOpts
 import decompengine.acp.LinuxFilesystemSyscalls
 import decompengine.oracle.core.DescriptorBoundAtomicStateFile
+import decompengine.oracle.core.DescriptorBoundCommitFaultInjector
+import decompengine.oracle.core.DescriptorBoundCommitFaultPoint
+import decompengine.oracle.fulltree.ContainedCommandOperationDeadline
 import decompengine.oracle.core.OracleJson
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -131,6 +138,119 @@ class GccBundledCliCommandTest {
             Files.move(moved, options.output)
         }
     }
+
+    @Test
+    fun `interface marker refuses replacement descriptor even when the original pathname is restored`() = fixture { root ->
+        val cli = interfaceInvocation(root)
+        val output = cli.options.output
+        val moved = root.resolve("moved-output")
+        val foreign = root.resolve("foreign-output")
+        Files.move(output, moved)
+        privateDirectory(output)
+        LinuxFilesystemSyscalls.openRoot(output).use { replacement ->
+            Files.move(output, foreign)
+            Files.move(moved, output)
+            cli.requireCurrent()
+            val tracker = GccBundledHostWorkTracker()
+            val failure = assertFailsWith<IllegalArgumentException> {
+                GccBundledInterfaceCliResultV1.publishResultMarker(tracker, replacement, cli,
+                    interfaceMarker(), ContainedCommandOperationDeadline(1_800_000),
+                    beforeCommit = { error("replacement must be rejected before capture sweep") })
+            }
+            assertEquals("CLI output descriptor differs from its recorded identity", failure.message)
+            assertTrue(tracker.inFlightStages.isEmpty())
+        }
+        assertFalse(Files.exists(output.resolve("result.json")))
+        Files.list(foreign).use { assertEquals(0L, it.count()) }
+    }
+
+    @Test
+    fun `interface publication expires during final sweep link or durability sync without reporting success`() {
+        for (point in listOf(null, DescriptorBoundCommitFaultPoint.AFTER_COMMIT,
+            DescriptorBoundCommitFaultPoint.AFTER_COMMIT_DIRECTORY_SYNC)) fixture { root ->
+            val cli = interfaceInvocation(root)
+            val output = cli.options.output
+            val tracker = GccBundledHostWorkTracker()
+            val clock = AtomicLong()
+            val deadline = ContainedCommandOperationDeadline(1_800_000, clock::get)
+            var reached = false
+            LinuxFilesystemSyscalls.openRoot(output).use { descriptor ->
+                assertFails {
+                    GccBundledInterfaceCliResultV1.publishResultMarker(tracker, descriptor, cli,
+                        interfaceMarker(), deadline, beforeCommit = {
+                            if (point == null) {
+                                reached = true
+                                clock.set(1_800_000_000_000)
+                            }
+                        }, faultInjector = DescriptorBoundCommitFaultInjector { hit ->
+                            if (hit == point) {
+                                assertTrue(Files.exists(output.resolve("result.json")), "commit must have linked the marker")
+                                reached = true
+                                clock.set(1_800_000_000_000)
+                            }
+                        })
+                }
+            }
+            tracker.requireRetired(10_000)
+            assertTrue(reached, "expiry injection must run: $point")
+            Files.list(output).use { files ->
+                assertEquals(setOf("inputs", "journal"), files.map { it.fileName.toString() }.toList().toSet(), point.toString())
+            }
+        }
+    }
+
+    @Test
+    fun `interface result marker commits exact bytes to its recorded path while current`() = fixture { root ->
+        val cli = interfaceInvocation(root)
+        val tracker = GccBundledHostWorkTracker()
+        val bytes = interfaceMarker()
+        LinuxFilesystemSyscalls.openRoot(cli.options.output).use { descriptor ->
+            GccBundledInterfaceCliResultV1.publishResultMarker(tracker, descriptor, cli,
+                bytes, ContainedCommandOperationDeadline(1_800_000), beforeCommit = {})
+        }
+        tracker.requireRetired(10_000)
+        assertContentEquals(bytes, Files.readAllBytes(cli.options.output.resolve("result.json")))
+    }
+
+    @Test
+    fun `interface result marker is revoked if the recorded output path changes after commit`() = fixture { root ->
+        val cli = interfaceInvocation(root)
+        val output = cli.options.output
+        val displaced = root.resolve("displaced-output")
+        val tracker = GccBundledHostWorkTracker()
+        LinuxFilesystemSyscalls.openRoot(output).use { descriptor ->
+            assertFails {
+                GccBundledInterfaceCliResultV1.publishResultMarker(tracker, descriptor, cli,
+                    interfaceMarker(), ContainedCommandOperationDeadline(1_800_000), beforeCommit = {},
+                    faultInjector = DescriptorBoundCommitFaultInjector { hit ->
+                        if (hit == DescriptorBoundCommitFaultPoint.AFTER_COMMIT_DIRECTORY_SYNC) {
+                            assertTrue(Files.exists(output.resolve("result.json")))
+                            Files.move(output, displaced)
+                            privateDirectory(output)
+                        }
+                    })
+            }
+        }
+        tracker.requireRetired(10_000)
+        assertTrue(Files.isDirectory(displaced))
+        assertFalse(Files.exists(displaced.resolve("result.json")))
+        Files.list(output).use { assertEquals(0L, it.count()) }
+    }
+
+    private fun interfaceInvocation(root: Path): GccBundledCliInvocation {
+        val args = listOf("driver") + arguments(root).drop(1)
+        val options = GccBundledCliOptions.parse(args, nativeInterfaceObservations = true)
+        val children = listOf(options.output, privateDirectory(options.output.resolve("inputs")),
+            privateDirectory(options.output.resolve("journal")))
+        val identities = children.associateWith { path -> LinuxFilesystemSyscalls.openRoot(path).use { it.identity } }
+        return GccBundledCliInvocation(options, args, identities)
+    }
+
+    private fun interfaceMarker(): ByteArray = OracleJson.canonicalBytes(JsonObject(
+        listOf("complete", "productionInterfacesAdmitted", "scored", "authoritativeOracleEvidence", "releaseEligible")
+            .associateWith { JsonPrimitive(false) } + mapOf(
+            "provider" to JsonPrimitive("gcc-bundled-cli-interface-observation-result-v1"),
+            "schemaVersion" to JsonPrimitive(1))))
 
     @Test
     fun `full recovery mode is fixed by the distinct invocation command`() = fixture { root ->

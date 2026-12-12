@@ -17,6 +17,9 @@ internal object GccBundledCliCommand {
     private fun runAdmitted(options: GccBundledCliOptions, arguments: List<String>): Path = admit(options, arguments).use { owner ->
         if (options.runtimeDiagnostics) {
             owner.executeRuntimeDiagnostic()
+        } else if (options.nativeInterfaceObservations) {
+            owner.executeInterfaceObservations()
+            owner.publishInterfaceCliResult()
         } else if (options.nativeCallObservations) {
             owner.executeNativeCallObservations()
             owner.publishNativeCallCliResult()
@@ -74,7 +77,8 @@ internal object GccBundledCliCommand {
             if (options.resumeAfterCheckpoint == null) GccCompilerEngineContainmentRunKind.FRESH_CONTROL else GccCompilerEngineContainmentRunKind.INTERRUPTED,
             options.binary, options.profile, options.archive, options.output.resolve("inputs"), journal, options.scratch,
             options.diskPolicy, invocation, fullRecoveryExport = options.fullRecoveryExport,
-            runtimeDiagnostics = options.runtimeDiagnostics, nativeCallObservations = options.nativeCallObservations)
+            runtimeDiagnostics = options.runtimeDiagnostics, nativeCallObservations = options.nativeCallObservations,
+            nativeInterfaceObservations = options.nativeInterfaceObservations)
         if (options.fullRecoveryExport && !options.runtimeDiagnostics) {
             GccDriverStructuralInputsV1.load(options.profile.parent, options.engineId, parallelProfile(options))
                 .requireFullExportIntent(intent.canonicalBytes)
@@ -135,7 +139,8 @@ internal object GccBundledCliCommand {
 
     private fun requireSelection(options: GccBundledCliOptions, arguments: List<String>) {
         require(GccBundledCliOptions.parse(arguments, fullRecoveryExport = options.fullRecoveryExport,
-            runtimeDiagnostics = options.runtimeDiagnostics, nativeCallObservations = options.nativeCallObservations) == options)
+            runtimeDiagnostics = options.runtimeDiagnostics, nativeCallObservations = options.nativeCallObservations,
+            nativeInterfaceObservations = options.nativeInterfaceObservations) == options)
         listOf(options.binary, options.profile, options.archive, options.output, options.scratch).forEach { path ->
             require(path.toRealPath() == path) { "CLI paths must resolve without links" }
         }
