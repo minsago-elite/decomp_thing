@@ -2847,9 +2847,60 @@ class UploadServerTest {
             val moved = dataDir.resolve("moved-job")
             Files.move(original, moved)
             Files.createSymbolicLink(original, moved)
-            assertRejectedWithoutMarker(request(server, "GET", "/jobs/$jobId/source/source.c"))
-            assertRejectedWithoutMarker(request(server, "GET", "/jobs/$jobId/artifacts/reports/source-tree/source.c"))
-            assertRejectedWithoutMarker(request(server, "GET", "/jobs/$jobId"))
+            for (path in listOf("/jobs/$jobId/source/source.c", "/jobs/$jobId/artifacts/reports/source-tree/source.c", "/jobs/$jobId")) {
+                val response = request(server, "GET", path)
+                assertEquals(404, response.status, path)
+                val body = response.body.decodeToString()
+                assertTrue(body.contains("JOB_NOT_FOUND"), path)
+                assertFalse(body.contains("outside-boundary-marker"), path)
+                assertFalse(body.contains(dataDir.toString()), path)
+            }
+        }
+    }
+
+    @Test
+    fun `legacy job lookup stays unavailable until its owned storage root is restored`() {
+        withServer { server, root ->
+            val jobId = uploadedJobId(server)
+            server.awaitRequestsIdle()
+            val original = root.resolveSibling("${root.fileName}-owned")
+            Files.move(root, original)
+            try {
+                Files.createDirectory(root)
+                fun assertUnavailable() {
+                    val response = request(server, "GET", "/jobs/$jobId")
+                    assertEquals(503, response.status)
+                    assertFalse(response.body.decodeToString().contains(root.toString()))
+                }
+                assertUnavailable()
+                Files.createFile(root.resolve(jobId))
+                assertUnavailable()
+                Files.delete(root.resolve(jobId))
+                Files.createDirectory(root.resolve(jobId))
+                assertUnavailable()
+            } finally {
+                root.toFile().deleteRecursively()
+                Files.move(original, root)
+            }
+            assertEquals(200, request(server, "GET", "/jobs/$jobId").status)
+        }
+    }
+
+    @Test
+    fun `legacy job lookup remains unavailable when the storage root cannot be searched`() {
+        withServer { server, dataDir ->
+            val jobId = uploadedJobId(server)
+            val permissions = Files.getPosixFilePermissions(dataDir)
+            try {
+                Files.setPosixFilePermissions(dataDir, emptySet())
+                org.junit.jupiter.api.Assumptions.assumeFalse(Files.isExecutable(dataDir), "process can search mode-000 directories")
+                val response = request(server, "GET", "/jobs/$jobId")
+                assertEquals(503, response.status)
+                assertFalse(response.body.decodeToString().contains(dataDir.toString()))
+            } finally {
+                Files.setPosixFilePermissions(dataDir, permissions)
+            }
+            assertEquals(200, request(server, "GET", "/jobs/$jobId").status)
         }
     }
 

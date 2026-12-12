@@ -1,5 +1,7 @@
 package decompengine.web
 
+import decompengine.jobs.ArtifactChangedException
+import decompengine.jobs.JobStoreException
 import decompengine.jobs.JobStore
 import decompengine.oracle.core.OracleJson
 import decompengine.oracle.core.StrictJsonLimits
@@ -60,16 +62,21 @@ internal class WebSourceEvidence(
             total += snapshot.bytes.size
             entry.path to snapshot
         }
-        fun requireSame(expected: StableRegularFile, current: StableRegularFile) {
-            require(expected.sha256 == current.sha256 && expected.identity == current.identity) {
-                "source evidence changed during observation"
+        fun revalidate(expected: StableRegularFile, read: () -> StableRegularFile) {
+            val current = try { read() }
+                catch (_: JobStoreException) { throw ArtifactChangedException("source evidence changed during observation") }
+                catch (_: decompengine.repair.RepairBudgetExceededException) {
+                    throw ArtifactChangedException("source evidence changed during observation")
+                }
+            if (expected.sha256 != current.sha256 || expected.identity != current.identity) {
+                throw ArtifactChangedException("source evidence changed during observation")
             }
         }
         manifest.files.forEach { entry ->
-            requireSame(files.getValue(entry.path), readArtifact(jobId, "$reportPrefix/source-tree/${entry.path}", MAXIMUM_SOURCE_BYTES))
+            revalidate(files.getValue(entry.path)) { readArtifact(jobId, "$reportPrefix/source-tree/${entry.path}", MAXIMUM_SOURCE_BYTES) }
         }
-        requireSame(manifestSnapshot, readArtifact(jobId, manifestPath, MAXIMUM_MANIFEST_BYTES))
-        requireSame(input, store.readInput(jobId))
+        revalidate(manifestSnapshot) { readArtifact(jobId, manifestPath, MAXIMUM_MANIFEST_BYTES) }
+        revalidate(input) { store.readInput(jobId) }
         return WebSourceSnapshot(manifest, manifestDocument, files, profile, manifestSnapshot.sha256)
     }
 

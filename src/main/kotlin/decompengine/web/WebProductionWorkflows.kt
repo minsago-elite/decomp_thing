@@ -212,7 +212,7 @@ internal class ReconstructWorkflowAdapter(
             }
         }
         // Candidate output is recorded whenever a canonical source revision exists; it is never acceptance.
-        val candidate = reconstructionCandidate(context.reportsDirectory.resolve("source-tree"))
+        val candidate = reconstructionCandidate(context)
         return when (unwrap(result)) {
             is BoundedWorkflowResult.Returned -> DurableWebWorkflowOutcome.Completed(candidate, usage)
             is BoundedWorkflowResult.Exhausted -> DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.LIMIT_EXHAUSTED, candidate, usage)
@@ -221,12 +221,20 @@ internal class ReconstructWorkflowAdapter(
     }
 }
 
+private fun DurableWebWorkflowContext.selectedCandidateStore(): decompengine.jobs.JobStore? {
+    val store = candidateStore ?: return null
+    if (job.id != attempt.jobId || !attempt.runId.matches(RECORD_IDENTITY)) return null
+    val directory = store.storageRoot.resolve(job.id).resolve("reports/runs").resolve(attempt.runId)
+    return store.takeIf { directory == reportsDirectory.toAbsolutePath().normalize() }
+}
+
 /** The schema-3 build contract records the canonical source digest of the generated inputs. */
-internal fun reconstructionCandidate(sourceTree: Path): WorkflowCandidate? {
-    val contract = sourceTree.resolve("reports").resolve("build_contract.json")
+private fun reconstructionCandidate(context: DurableWebWorkflowContext): WorkflowCandidate? {
     return try {
-        if (!Files.isRegularFile(contract, NOFOLLOW_LINKS) || Files.size(contract) > MAXIMUM_CONTRACT_BYTES) return null
-        val document = OracleJson.parse(Files.readAllBytes(contract), StrictJsonLimits(MAXIMUM_CONTRACT_BYTES.toInt(),
+        val store = context.selectedCandidateStore() ?: return null
+        val contract = store.readArtifact(context.job.id,
+            "reports/runs/${context.attempt.runId}/source-tree/reports/build_contract.json", MAXIMUM_CONTRACT_BYTES)
+        val document = OracleJson.parse(contract.bytes, StrictJsonLimits(MAXIMUM_CONTRACT_BYTES.toInt(),
             MAXIMUM_CONTRACT_BYTES.toInt(), 16, 100_000, 64 * 1024, MAXIMUM_CONTRACT_BYTES.toInt(), 32)) as? JsonObject ?: return null
         val sha = (document["sourceRevisionSha256"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
         if (!sha.matches(Regex("[0-9a-f]{64}"))) null else WorkflowCandidate(webSourceRevisionId(sha), sha)
@@ -280,7 +288,7 @@ internal class RepairWorkflowAdapter(
             WorkflowRepairBinding.from(context.attempt, it)
         }
         val candidate = binding?.let { WorkflowCandidate(webSourceRevisionId(it.sourceSha256), it.sourceSha256) }
-            ?: repairCandidate(project, context.attempt.startedAt?.toEpochMilli(), acceptTestOnlyPublication)
+            ?: repairCandidate(context, acceptTestOnlyPublication)
         return when (completed) {
             is BoundedWorkflowResult.Exhausted -> DurableWebWorkflowOutcome.Failed(WorkflowTerminalReason.LIMIT_EXHAUSTED, candidate, usage)
             is BoundedWorkflowResult.Threw -> DurableWebWorkflowOutcome.Failed(candidate = candidate, usage = usage)
@@ -295,12 +303,12 @@ internal class RepairWorkflowAdapter(
     }
 }
 
-private val GRAPH_IDENTITY = Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+private val RECORD_IDENTITY = Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 private val DIGEST = Regex("[0-9a-f]{64}")
 
 /** The source digest of one recorded graph node, when its identity and digest are disclosed. */
 private fun nodeSource(snapshot: RepairHistorySnapshot, identity: decompengine.repair.RepairRecordedIdentity?): String? {
-    if (identity == null || identity.rawIdentityWithheld || !identity.value.matches(GRAPH_IDENTITY)) return null
+    if (identity == null || identity.rawIdentityWithheld || !identity.value.matches(RECORD_IDENTITY)) return null
     val source = snapshot.attempts.singleOrNull { it.identity == identity }?.sourceRevisionSha256
         ?: snapshot.acceptedBaseline?.takeIf { it.identity == identity }?.sourceRevisionSha256
     return source?.takeIf { it.matches(DIGEST) }
@@ -314,7 +322,7 @@ private fun acceptedHead(snapshot: RepairHistorySnapshot, attemptStartedMillis: 
     val head = snapshot.fullyAcceptedHead ?: return null
     val started = attemptStartedMillis ?: return null
     if (snapshot.runs.none { it.status == RepairRunStatus.FULLY_ACCEPTED && it.acceptedHead == head && it.startedEpochMillis >= started }) return null
-    if (head.rawIdentityWithheld || !head.value.matches(GRAPH_IDENTITY)) return null
+    if (head.rawIdentityWithheld || !head.value.matches(RECORD_IDENTITY)) return null
     // A baseline that already validated is the accepted root itself; it has no iteration entry.
     snapshot.acceptedBaseline?.takeIf { it.identity == head }?.let { baseline ->
         if (!allowTestOnly && baseline.assurance != RepairValidationAssurance.STRICT_CONTAINED) return null
@@ -326,16 +334,14 @@ private fun acceptedHead(snapshot: RepairHistorySnapshot, attemptStartedMillis: 
     return head.value to (nodeSource(snapshot, head) ?: return null)
 }
 
-private fun recordedHistory(project: Path): RepairHistorySnapshot? {
-    val history = try { readProjectRecordedRepairHistory(project) } catch (_: Exception) { return null }
-    return history.snapshot?.takeIf { history.status == RepairHistoryReadStatus.RECORDED }
-}
-
-private fun repairCandidate(project: Path, attemptStartedMillis: Long?, allowTestOnly: Boolean): WorkflowCandidate? {
-    val snapshot = recordedHistory(project)
+private fun repairCandidate(context: DurableWebWorkflowContext, allowTestOnly: Boolean): WorkflowCandidate? {
+    val store = context.selectedCandidateStore() ?: return null
+    val history = store.readRecordedRepairHistory(context.job.id, context.attempt.runId)
+    val snapshot = history.snapshot?.takeIf { history.status == RepairHistoryReadStatus.RECORDED }
     // Prefer the accepted head; otherwise the published head remains an unaccepted candidate.
-    val sha = snapshot?.let { acceptedHead(it, attemptStartedMillis, allowTestOnly)?.second ?: nodeSource(it, it.publishedHead) }
-        ?: return reconstructionCandidate(project)
+    val sha = snapshot?.let {
+        acceptedHead(it, context.attempt.startedAt?.toEpochMilli(), allowTestOnly)?.second ?: nodeSource(it, it.publishedHead)
+    } ?: return reconstructionCandidate(context)
     return WorkflowCandidate(webSourceRevisionId(sha), sha)
 }
 

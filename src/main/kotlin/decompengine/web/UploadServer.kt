@@ -284,6 +284,7 @@ class UploadServer(
         durableAdapters = durableAdapters ?: if (uiMode == WebUiMode.SPA) productionDurableWebWorkflows(sensitiveValues = sensitiveValues) else emptyList(),
         shutdownTimeoutMs = 5000, failureDiagnostic = { diagnostic(it, "Background operation failed") },
         sourceProfiles = admittedSourceProfiles, listingRefusalDiagnosticOutput = requestDiagnosticOutput,
+        legacyJobLookup = uiMode == WebUiMode.LEGACY,
         uploadAvailableBytes = uploadAvailableBytes)
     /** Test seam for holding a physical dashboard metadata read while exercising the HTTP routes. */
     @Volatile internal var listingReadObserver: (String) -> Unit = {}

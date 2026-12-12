@@ -255,6 +255,18 @@ class WebRecordedModuleProvenanceTest {
         }
     }
 
+    @Test fun `optional report growth after size admission conflicts on either read`() {
+        for (read in 1..2) {
+            val control = captureControl { path, count, record ->
+                if (path.endsWith("/reports/confidence.json") && count == read)
+                    throw decompengine.repair.PostAdmissionGrowthException(privateText)
+                record
+            }
+            val failure = assertFailsWith<WebAccessDenied> { control.source.readFileMetadata(control.reference, control.fileId) }
+            assertEquals("SOURCE_REVISION_CHANGED", failure.code)
+        }
+    }
+
     @Test fun `optional capture fallback never swallows unrelated failures cancellation interruption or fatal errors`() {
         for (failure in listOf(IllegalStateException(privateText), WebAccessDenied(409, "SOURCE_CATALOG_CHANGED", "Changed"),
             java.util.concurrent.CancellationException(privateText), InterruptedException(privateText), AssertionError(privateText))) {

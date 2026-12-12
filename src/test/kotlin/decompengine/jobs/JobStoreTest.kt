@@ -18,6 +18,58 @@ import org.junit.jupiter.api.Assumptions.assumeTrue
 
 @ExtendWith(RecoveryMatrixEvidence::class)
 class JobStoreTest {
+    @Test fun `native access denial retains its type through the job reader`() {
+        for (errno in listOf(decompengine.acp.LinuxFilesystemSyscalls.EACCES, decompengine.acp.LinuxFilesystemSyscalls.EPERM)) {
+            val native = decompengine.acp.LinuxSyscallException("fixture read", errno)
+            val classified = classifyJobReadIo("artifact", native)
+            kotlin.test.assertIs<ArtifactAccessUnavailableException>(classified)
+            kotlin.test.assertIs<JobStoreException>(classified)
+        }
+    }
+
+    @Test fun `workflow records retain parent identity during real multipart staging`() {
+        val root = createTempDirectory("workflow-staging-lookup-")
+        val store = JobStore(root)
+        val job = store.createFromUpload("original.elf", elfFixture())
+        val parent = root.resolve(job.id)
+        val policy = decompengine.repair.DirectoryLinkCountPolicy.WORKFLOW_RECORD
+        for ((depth, path) in listOf(root, parent).withIndex()) {
+            val expected = directoryIdentity(path)
+            val churn = expected.copy(linkCount = expected.linkCount + 1)
+            assertTrue(policy.matches(expected, churn, depth, 1))
+            for (other in listOf(churn.copy(key = churn.key.copy(inode = churn.key.inode + 1)),
+                churn.copy(mode = churn.mode xor 1), churn.copy(uid = churn.uid + 1), churn.copy(gid = churn.gid + 1),
+                churn.copy(mountId = churn.mountId + 1), churn.copy(isSymbolicLink = true))) {
+                kotlin.test.assertFalse(policy.matches(expected, other, depth, 1))
+            }
+            kotlin.test.assertFalse(decompengine.repair.DirectoryLinkCountPolicy.STRICT.matches(expected, churn, depth, 1))
+        }
+        WorkflowAttemptStore.open(root).use { owner ->
+            val first = (owner.inspect(job.id) as WorkflowJobInspection.Available).snapshot
+            val attempt = owner.create(job.id, first.version, NewWorkflowAttempt(WorkflowKind.EXPLORE,
+                WorkflowExecutionLimits(1000u, 1000u, 1024u, 0u))).attempt
+            for (name in listOf("job.json", "workflow-state.json")) {
+                val original = parent.resolve(name).readBytes()
+                val captured = decompengine.repair.readStableWorkflowMetadataFile(root, "${job.id}/$name", original.size.toLong()) {
+                    StagedJobUpload(root).publish { sink ->
+                        sink.write(elfFixture())
+                        java.nio.file.Files.createDirectory(parent.resolve("owned-$name"))
+                        val snapshot = (owner.inspect(job.id) as WorkflowJobInspection.Available).snapshot
+                        assertEquals(attempt, snapshot.attempts.single())
+                        "staged.elf"
+                    }
+                }
+                kotlin.test.assertContentEquals(original, captured.bytes)
+                val retained = java.nio.file.Files.createLink(parent.resolve("retained-$name"), parent.resolve(name))
+                try {
+                    assertFailsWith<decompengine.repair.StableFileUnavailableException> {
+                        decompengine.repair.readStableWorkflowMetadataFile(root, "${job.id}/$name", 1)
+                    }
+                } finally { java.nio.file.Files.delete(retained) }
+            }
+        }
+    }
+
     @Test
     fun `strict metadata read detects only owned sibling directory link count change`() {
         val root = createTempDirectory("jobs-metadata-sibling-diagnostic-")

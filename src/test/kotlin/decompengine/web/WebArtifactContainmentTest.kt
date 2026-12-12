@@ -111,6 +111,41 @@ class WebArtifactContainmentTest {
         } finally { root.toFile().deleteRecursively(); outside.toFile().deleteRecursively() }
     }
 
+    @Test fun `passive artifact metadata detects publication and deletion and releases its descriptors`() {
+        val root = directory("passive")
+        try {
+            val store = JobStore(root)
+            val job = store.createFromUpload("fixture.elf", elfFixture())
+            val name = "reports/runs/run_1/source-tree.zip"
+            val file = root.resolve(job.id).resolve(name)
+            Files.createDirectories(file.parent)
+            // A passive receipt can inspect an oversized sparse file without spending a content byte budget.
+            val length = WebArtifactCatalog.MAXIMUM_ARTIFACT_BYTES + 1
+            java.io.RandomAccessFile(file.toFile(), "rw").use { it.setLength(length) }
+            assertEquals(length, store.artifactMetadata(job.id, name) {}?.size)
+            for (delete in listOf(false, true)) {
+                Files.writeString(file, "owned first publication")
+                var changed = false
+                val failure = assertFailsWith<ArtifactChangedException> {
+                    store.artifactMetadata(job.id, name) {
+                        if (!changed && openDescriptorsUnder(file) > 0) {
+                            changed = true
+                            if (delete) Files.delete(file) else {
+                                val next = Files.writeString(file.resolveSibling("next"), "owned replacement")
+                                Files.move(next, file, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                            }
+                        }
+                    }
+                }
+                assertTrue(changed)
+                assertFalse(failure.message.orEmpty().contains(root.toString()))
+                assertEquals(0, openDescriptorsUnder(root))
+            }
+            kotlin.test.assertNull(store.artifactMetadata(job.id, name) {})
+            assertEquals(0, openDescriptorsUnder(root))
+        } finally { root.toFile().deleteRecursively() }
+    }
+
     @Test fun `receipts stream sizes and digests and changed or growing files are explicit conflicts`() {
         val root = directory("receipts")
         try {
@@ -131,7 +166,7 @@ class WebArtifactContainmentTest {
             assertFailsWith<ArtifactChangedException> {
                 store.artifactReceipt(job.id, "reports/source-tree/src/a.c", 1024) {
                     // Append only once the pinned descriptor is open, i.e. during the streamed read.
-                    if (!appended && openDescriptorsUnder(tree) > 0) {
+                    if (!appended && openDescriptorsUnder(tree.resolve("a.c")) > 0) {
                         appended = true
                         Files.writeString(tree.resolve("a.c"), "int b;\n", java.nio.file.StandardOpenOption.APPEND)
                     }
