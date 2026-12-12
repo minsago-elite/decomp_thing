@@ -1,85 +1,192 @@
-import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { nativeDownloadByClick } from './packaged-browser-native-download.mjs';
-import { seedSources } from './packaged-browser-sources.mjs';
+import { setTimeout as delay } from 'node:timers/promises';
+import { publishReport } from './packaged-browser-restart.mjs';
 
-export const artifactHeapBytes = 64 * 1024 * 1024;
+const token = /^[A-Za-z0-9_-]{32,128}$/;
+const credentialRoute = /^(?:\/nested)?\/api\/v1\/(?:session(?:\/csrf)?|bootstrap)$/;
 
-export async function seedArtifacts(root, python, fileHash) {
-  const { jobId, directory } = await seedSources(root);
-  const runId = 'run_source_a';
-  const file = join(directory, 'reports', 'runs', runId, 'source-tree.zip');
-  execFileSync(python, [fileURLToPath(new URL('./packaged-browser-artifact-fixture.py', import.meta.url)), file]);
-  const truth = { bytes: (await fs.stat(file)).size, sha256: await fileHash(file) };
-  assert.ok(truth.bytes > 2 * artifactHeapBytes);
-  return { jobId, runId, file, truth };
-}
-
-async function descriptorCount(pid, file) {
-  const directory = `/proc/${pid}/fd`;
-  const links = await Promise.all((await fs.readdir(directory)).map(async fd => {
-    try { return await fs.readlink(join(directory, fd)); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
-  }));
-  return links.filter(link => link === file).length;
-}
-
-export async function qualifyArtifacts({ fixture, pid, heapBytes, origin, tab, cdp, evaluate, ready, waitFor, directory, cookie }) {
-  const { jobId, runId, truth, file } = fixture;
-  assert.equal(heapBytes, artifactHeapBytes, 'Effective packaged JVM heap cap');
-  const job = `${origin}/nested/api/v1/jobs/${jobId}`;
-  const page = `${origin}/nested/jobs/${jobId}/runs/${runId}/evidence?artifacts=run`;
-  await cdp.call('Page.navigate', { url: page }, tab.sessionId);
-  const link = 'document.querySelector(\'a[download="source-tree.zip"]\')';
-  await ready(tab, `${link}?.closest('li')?.innerText.includes('${truth.sha256}')`, 'catalog entry with fixture digest');
-  const href = await evaluate(tab, `${link}.href`);
-  const binding = new URL(href);
-  assert.equal(binding.origin, origin);
-  assert.ok(href.startsWith(job + '/artifacts/archive_') && href.endsWith('_' + truth.sha256 + '/content'));
-  const request = (url, options = {}) => fetch(url, { redirect: 'error', ...options, headers: {
-    Accept: 'application/octet-stream', Cookie: cookie, ...options.headers }, signal: options.signal ?? AbortSignal.timeout(15_000) });
-  const head = await request(href, { method: 'HEAD' });
-  assert.equal(head.status, 200);
-  assert.equal(head.headers.get('content-length'), String(truth.bytes));
-  assert.equal(head.headers.get('content-type'), 'application/octet-stream');
-  assert.equal(head.headers.get('content-disposition'), 'attachment; filename="source-tree.zip"; filename*=UTF-8\'\'source-tree.zip');
-  assert.equal(head.headers.get('x-content-type-options'), 'nosniff');
-  assert.match(head.headers.get('content-security-policy'), /(?:^|; )sandbox;/);
-  assert.equal(head.headers.get('etag'), `"${truth.sha256}"`);
-  assert.equal(head.headers.get('x-decomp-content-sha256'), truth.sha256);
-
-  // Hold both per-session slots with real, back-pressured clients. Abort only after
-  // a positive body read, live descriptors and a refused third request prove contention.
-  const controllers = [];
-  const prefixes = [];
-  let openDescriptors;
-  try {
-    for (let i = 0; i < 2; i++) {
-      const controller = new AbortController();
-      controllers.push(controller);
-      const response = await request(href, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]) });
-      assert.equal(response.status, 200);
-      const { value } = await response.body.getReader().read();
-      assert.ok(value.length > 0 && value.length < truth.bytes);
-      prefixes.push(value.length);
+/** Collect credentials from the owned HTTP exchanges before any artifact can be retained. */
+export function createCredentialObserver(sensitiveValues, recoverCsrf) {
+  const cookieNames = new Set();
+  const origins = new Set();
+  const pending = new Map();
+  const expectedCookies = new Set();
+  const issuedCookies = new Map();
+  const requestCookies = new Map();
+  const observedBodies = new Set();
+  const observedBindings = new Set();
+  const recoveries = new Map();
+  let terminalError;
+  const cookieFor = key => issuedCookies.get(key) ?? requestCookies.get(key);
+  const recordBinding = key => {
+    const cookie = cookieFor(key);
+    if (cookie && observedBodies.has(key)) observedBindings.add(cookie.value);
+  };
+  const register = value => {
+    if (typeof value !== 'string' || !token.test(value)) return false;
+    if (!sensitiveValues.includes(value)) sensitiveValues.push(value);
+    return true;
+  };
+  const owns = url => {
+    try { return origins.has(new URL(url).origin); } catch { return false; }
+  };
+  const recover = (key, item) => {
+    const cookie = cookieFor(key);
+    if (!recoverCsrf || !item?.outcome || !cookie ||
+        observedBindings.has(cookie.value) || recoveries.has(cookie.value)) return;
+    const recovery = Promise.resolve().then(() => recoverCsrf(cookie)).then(value => {
+      if (register(value)) observedBindings.add(cookie.value);
+    }).catch(() => {}); // A failed recovery leaves the observation incomplete.
+    recoveries.set(cookie.value, recovery);
+  };
+  const headers = (values, url, key) => {
+    if (!owns(url)) return;
+    for (const [name, value] of Object.entries(values ?? {})) {
+      if (typeof value !== 'string') continue;
+      switch (name.toLowerCase()) {
+        case 'cookie':
+        case 'set-cookie':
+          for (const field of value.split(/[;\r\n]/)) {
+            const [cookieName, credential] = field.trim().split('=');
+            if (cookieNames.has(cookieName) && register(credential) && key) {
+              const cookies = name.toLowerCase() === 'set-cookie' ? issuedCookies : requestCookies;
+              cookies.set(key, { name: cookieName, value: credential, url });
+              recordBinding(key);
+              recover(key, pending.get(key));
+            }
+          }
+          break;
+        case 'x-csrf-token':
+          register(value);
+      }
     }
-    openDescriptors = await descriptorCount(pid, file);
-    assert.ok(openDescriptors >= 2);
-    const limited = await request(href, { method: 'HEAD' });
-    assert.equal(limited.status, 429);
-    const runs = await request(job + '/runs', { headers: { Accept: 'application/json' } });
-    assert.equal(runs.status, 200);
-    assert.ok((await runs.json()).data.items.some(item => item.runId === runId));
-  } finally {
-    for (const controller of controllers) controller.abort();
+  };
+  const flush = async (timeoutMs = 15_000) => {
+    if (terminalError) throw terminalError;
+    const deadline = performance.now() + timeoutMs;
+    while (true) {
+      const expired = performance.now() >= deadline;
+      // CSRF is stable for one cookie. A canceled or unobservable revalidation can
+      // only be covered by a successful credential body bound to that exact cookie.
+      for (const [key, item] of pending) {
+        if ((item.outcome || expired) && observedBindings.has(cookieFor(key)?.value)) pending.delete(key);
+        else recover(key, item);
+      }
+      const unreadable = [...pending.values()].filter(item => item.outcome === 'unreadable').length;
+      const missingCookies = [...expectedCookies].filter(key => !issuedCookies.has(key)).length;
+      if (!unreadable && !pending.size && !missingCookies) return;
+      if (expired) {
+        const routes = [...new Set([...pending.values()].map(item => `${item.method} ${item.path} ${item.outcome ?? 'pending'}`))];
+        terminalError = new Error(`Owned session credential observation is incomplete (${unreadable} unreadable bodies, ${pending.size} pending responses, ${missingCookies} missing issued cookies${routes.length ? `; ${routes.join(', ')}` : ''})`);
+        throw terminalError;
+      }
+      await delay(25);
+    }
+  };
+  return {
+    addOrigin(origin, basePath) {
+      origins.add(origin);
+      cookieNames.add('decomp_session_' + createHash('sha256').update(origin + '\n' + basePath).digest('hex').slice(0, 16));
+    },
+    headers,
+    response(key, response, method) {
+      if (!owns(response.url)) return;
+      headers(response.headers, response.url, key);
+      const path = new URL(response.url).pathname;
+      if (response.status === 200 && credentialRoute.test(path) && method === (path.endsWith('/session') ? 'POST' : 'GET')) {
+        if (method === 'POST') expectedCookies.add(key);
+        pending.set(key, { method, path });
+      }
+    },
+    failed(key, canceled) {
+      const item = pending.get(key);
+      if (item) item.outcome = canceled ? 'canceled' : 'failed';
+      recover(key, item);
+    },
+    finished(key, read) {
+      const item = pending.get(key);
+      if (!item || item.completion) return;
+      item.completion = Promise.resolve().then(read).then(({ body, base64Encoded }) => {
+        const json = JSON.parse(base64Encoded ? Buffer.from(body, 'base64').toString('utf8') : body);
+        if (!register(json.data?.csrfToken)) {
+          item.outcome = 'unreadable';
+        } else {
+          observedBodies.add(key);
+          recordBinding(key);
+          pending.delete(key);
+        }
+      }).catch(() => { item.outcome = 'unreadable'; });
+    },
+    flush,
+  };
+}
+
+/** Preserve cleanup evidence even if credentials could not be verified. */
+export async function publishCredentialFailure(root, report, flush) {
+  try {
+    await flush();
+    return null;
+  } catch {
+    const entries = await fs.readdir(root, { withFileTypes: true });
+    // Root files are evidence. Owned working directories are handled by cleanup.
+    for (const entry of entries.filter(item => !item.isDirectory())) {
+      await fs.rm(join(root, entry.name), { force: true });
+    }
+    return publishReport(root, {
+      status: 'failed', mode: report.mode, driverCommit: report.driverCommit,
+      error: 'Owned session credential observation is incomplete. Browser and server artifacts were withheld.',
+      credentialObservationFailed: true,
+      shutdownConfirmed: report.shutdownConfirmed, workCleanupConfirmed: report.workCleanupConfirmed,
+      workRetained: report.workRetained, residualProcessCount: report.residualProcesses.length,
+      artifacts: ['report.json'],
+    }, []);
   }
-  await waitFor(async () => await descriptorCount(pid, file) === 0, 'release of both aborted file descriptors', 10_000);
-  const saved = await nativeDownloadByClick({ tab, cdp, evaluate, waitFor, directory: join(directory, 'download'),
-    text: 'Download source-tree.zip', expectedFilename: 'source-tree.zip', expectedDigest: truth, timeout: 60_000 });
-  await waitFor(async () => await descriptorCount(pid, file) === 0, 'completed file descriptor release');
-  return { heapBytes, fixture: truth, partialBytes: prefixes, descriptorsWhileHeld: openDescriptors, descriptorsAfterAbort: 0,
-    concurrentAdmissionStatus: 429, workflowHistoryWhileHeld: true, headStatus: head.status, etag: head.headers.get('etag'), saved };
+}
+
+// Artifact-only redaction. Product canary checks must continue to inspect raw observations.
+export function createArtifactSanitizer(sensitiveValues) {
+  const safeDiagnostic = (value) => {
+    let safe = String(value).replaceAll(/#bootstrap=[A-Za-z0-9_-]+/g, '#bootstrap=[redacted]');
+    for (const sensitive of sensitiveValues) if (sensitive) safe = safe.replaceAll(sensitive, '[redacted]');
+    return safe;
+  };
+  const safeEvidence = (value) => {
+    if (Array.isArray(value)) return value.map(safeEvidence);
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [safeDiagnostic(key), safeEvidence(item)]));
+    return typeof value === 'string' ? safeDiagnostic(value) : value;
+  };
+  const safeText = (value, limit) => safeDiagnostic(value).slice(0, limit);
+  return { safeDiagnostic, safeEvidence, safeText };
+}
+
+// A raw size-limited process ring can start inside a credential. Keep only complete
+// leading lines before final redaction, once the credential registry is complete.
+export function completeProcessTail(text, limit) {
+  const tail = text.slice(-limit);
+  if (text.length < limit) return text;
+  const boundary = tail.indexOf('\n');
+  return boundary === -1 ? '' : tail.slice(boundary + 1);
+}
+
+// Fail closed on unavailable DOM or credential text, even on successful journey captures.
+// Editable values are inspected before hiding controls, since value properties need not be in HTML.
+export function screenshotGuardExpression(sensitiveValues, { hideFields = true } = {}) {
+  return `(() => {
+    if ((location.hash !== '' && location.hash !== '#main') ||
+        !document.body || !document.documentElement) return false;
+    const fields = [...document.querySelectorAll('input, textarea, [contenteditable]')];
+    const surfaces = [document.documentElement.outerHTML, document.body.innerText, ...fields.map(element => element.value ?? element.textContent ?? '')];
+    if (${JSON.stringify(sensitiveValues)}.filter(Boolean).some(value => surfaces.some(text => text.includes(value)))) return false;
+    if (${hideFields}) fields.forEach(element => { element.style.visibility = 'hidden'; });
+    return true;
+  })()`;
+}
+
+/** Keep fixed facts only. Alert text may contain credentials unknown to the artifact registry. */
+export function libraryLoadDiagnosticExpression(libraryText) {
+  return `({ pathname: location.pathname,
+    alertPresent: document.querySelector('[role="alert"]') !== null,
+    libraryVisible: document.body.innerText.includes(${JSON.stringify(libraryText)}) })`;
 }
