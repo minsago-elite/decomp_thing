@@ -2110,9 +2110,10 @@ not `supported` stays visible but cannot be selected, and nothing is preselected
 evidence-only reconstruction is always an explicit choice, and evidence-only shows its
 limitations. Settings start from the server-approved defaults. Adjustable limits accept
 whole decimal values no larger than each default (positive for time and output, and an
-idle limit no larger than the wall clock); fixed limits are read-only. Options whose input
-policy is `recorded-required` load the job's attempt history once and offer the accepted
-revision and completed candidates; the form never accepts a typed revision or path.
+idle limit no larger than the wall clock); fixed limits are read-only. For a
+`recorded-required` option, the form uses attempt history for revision labels. The
+picker offers only IDs that the selected option lists in `inputRevisionIds` in the
+`GET J/start-controls` response for the current job version.
 
 Before submitting, the form shows the exact body it will send (workflow, option,
 harness capability, input revision and limits). Submitting sends one `POST J/runs` with
