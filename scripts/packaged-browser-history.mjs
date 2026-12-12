@@ -306,7 +306,7 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
     const accept = event.request.headers.Accept ?? event.request.headers.accept ?? '';
     if (accept === 'text/event-stream') {
       activityStreams++;
-      lastStreamQuery = requestUrl.searchParams.getAll('after');
+      lastStreamQuery = ['after', 'cursor'].filter(key => requestUrl.searchParams.has(key));
       lastStreamAfter = Object.entries(event.request.headers).find(([name]) => name.toLowerCase() === 'last-event-id')?.[1];
     }
     if (requestUrl.searchParams.get('transport') === 'poll') {
@@ -529,7 +529,7 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
     }
     assert.equal(activityPolls, pollingBeforeAppend + 1);
     assert.equal(lastPollAfter, finalCursor, 'Resume must acknowledge the final usage sample');
-    assert.ok(lastStreamQuery.every(cursor => cursor === finalCursor), 'A stream query must agree with Last-Event-ID');
+    assert.deepEqual(lastStreamQuery, [], 'Last-Event-ID must be the only stream cursor');
     assert.equal(lastStreamAfter, finalCursor, 'The next stream must start after the same sample');
     assert.deepEqual(await evaluate(tab, activityRows), expectedRows);
     await evaluate(tab, `[...document.querySelectorAll('button')].find(b => b.textContent === 'Pause activity').click()`);

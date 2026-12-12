@@ -1406,9 +1406,10 @@ The store preserves the original receipt.
 
 Each token counter sums just the receipts reporting that field. A total through the unsigned
 64-bit maximum is exact. A larger sum is unavailable. Provider measurement time is unknown.
-Missing counters display as "Not reported". New samples use four-digit UTC years. Older receipts
-can omit the sample or contain an expanded year. The latter retains its counters and stored
-sample, while the public usage omits the unrepresentable measurement. Limits name the
+Missing counters display as "Not reported". Older receipts can omit the sample.
+The store preserves measured fields and counters even when the sample year falls outside
+the four-digit UTC range. In that case the API omits the measurement object and retains
+the counters, including a measured zero. Limits name the
 configuration persisted at `createdAt`. Live context-usage observations are coalesced for display only (one pending snapshot
 per 100 ms window) and never change the acknowledged cursor or persisted evidence.
 

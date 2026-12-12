@@ -87,8 +87,12 @@ internal class WorkflowExecutionMeter(
                         if (reportedAhead > 0) reportedAhead-- else count(1)
                     }
                 } else if (event.toolCallId !in identities) {
-                    // Count each untracked event toward the limit. Its identity cannot be retained for later updates.
-                    count(1, exactDelta = false)
+                    // Every untracked update counts as an event, including those already covered
+                    // by a receipt. Losing the identity makes the public count inexact either way.
+                    if (reportedAhead > 0) {
+                        reportedAhead--
+                        count(0, exactDelta = false)
+                    } else count(1, exactDelta = false)
                 }
             }
         }
@@ -158,8 +162,7 @@ internal class WorkflowExecutionMeter(
             cachedInputTokens = cachedInputTokens.value(),
             toolCalls = observedCalls,
             wallClockMs = wallClockMillis.coerceAtLeast(0).toULong(),
-            localMeasurement = WorkflowLocalMeasurement(Instant.now(clock), if (observedCalls != null) listOf("wallClockMs", "toolCalls") else listOf("wallClockMs"))
-                .takeIf { it.hasWireTimestamp },
+            localMeasurement = WorkflowLocalMeasurement(Instant.now(clock), if (observedCalls != null) listOf("wallClockMs", "toolCalls") else listOf("wallClockMs")),
         )
     }
 

@@ -252,9 +252,7 @@ val WorkflowAttempt.recoveryDisposition: WorkflowRecoveryDisposition get() = whe
 sealed interface WorkflowTransition {
     data object Start : WorkflowTransition
     data object RequestCancellation : WorkflowTransition
-    data class Finish(val state: WorkflowRunState, val reason: WorkflowTerminalReason, val candidate: WorkflowCandidate? = null, val usage: WorkflowUsage? = null, val repairBinding: WorkflowRepairBinding? = null) : WorkflowTransition {
-        init { require(usage?.localMeasurement?.hasWireTimestamp != false) { "local measurement requires a four-digit UTC year" } }
-    }
+    data class Finish(val state: WorkflowRunState, val reason: WorkflowTerminalReason, val candidate: WorkflowCandidate? = null, val usage: WorkflowUsage? = null, val repairBinding: WorkflowRepairBinding? = null) : WorkflowTransition
 }
 
 data class LegacyWorkflowObservation(val originalJobSha256: String, val status: String, val recoveredInterrupted: Boolean)

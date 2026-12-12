@@ -16,6 +16,34 @@ import kotlin.test.*
 
 @ExtendWith(RecoveryMatrixEvidence::class)
 class WorkflowUsageProvenanceTest {
+    @Test fun `expanded meter year preserves a freshly measured zero through reload`() {
+        val root = recoveryMatrixTempDirectory("usage-expanded-")
+        try {
+            val job = JobStore(root).createFromUpload("sample.elf", elfFixture()).id
+            val sample = Instant.parse("+10000-01-01T00:00:00Z")
+            val meter = WorkflowExecutionMeter(root, true, clock = Clock.fixed(sample, ZoneOffset.UTC))
+            val binding = AgentExecutionRequestBinding(AGENT_EXECUTION_CONTRACT_VERSION, "a".repeat(64), "b".repeat(64))
+            meter.invocation().receipt(AgentExecutionReceipt(binding, AgentExecutionOutcome.Returned(
+                AgentExecutionResult(AgentStopReason.COMPLETED, usage = AgentUsage(toolCalls = 0)))))
+            WorkflowAttemptStore.open(root).use { store ->
+                val version = (store.inspect(job) as WorkflowJobInspection.Available).snapshot.version
+                val created = store.create(job, version, NewWorkflowAttempt(WorkflowKind.RECONSTRUCT,
+                    WorkflowExecutionLimits(60_000u, 60_000u, 1024u, 10u))).attempt
+                val started = store.transition(job, created.runId, created.version, WorkflowTransition.Start).attempt
+                store.transition(job, started.runId, started.version,
+                    WorkflowTransition.Finish(WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED, usage = meter.usage(42)))
+            }
+            WorkflowAttemptStore.open(root).use { store ->
+                val attempt = (store.inspect(job) as WorkflowJobInspection.Available).snapshot.latestRun!!
+                assertEquals(sample, attempt.usage!!.localMeasurement!!.sampledAt)
+                val usage = webRun(attempt)["usage"]!!.jsonObject
+                assertEquals(JsonPrimitive("0"), usage["toolCalls"])
+                assertEquals(JsonPrimitive("42"), usage["wallClockMs"])
+                assertFalse("localMeasurement" in usage)
+            }
+        } finally { root.toFile().deleteRecursively() }
+    }
+
     @Test fun `local measurement defensively copies fields before validation`() {
         val sampleTime = Instant.parse("2026-01-02T03:04:05Z")
         val fields = mutableListOf("wallClockMs", "toolCalls")
@@ -142,10 +170,6 @@ class WorkflowUsageProvenanceTest {
             // Older stores accepted expanded years. Keep the receipt readable and intact even
             // after an unrelated store mutation, and withhold the unsupported public timestamp.
             val expanded = WorkflowLocalMeasurement(Instant.parse("+10000-01-01T00:00:00Z"), listOf("toolCalls"))
-            assertFailsWith<IllegalArgumentException> {
-                WorkflowTransition.Finish(WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
-                    usage = WorkflowUsage(toolCalls = 0u, localMeasurement = expanded))
-            }
             val historicUsage = JsonObject(zeroUsage + ("localMeasurement" to localMeasurementJson(expanded)))
             seed(JsonObject(oldAttempt + ("usage" to historicUsage)))
             WorkflowAttemptStore.open(root).use { reopened ->

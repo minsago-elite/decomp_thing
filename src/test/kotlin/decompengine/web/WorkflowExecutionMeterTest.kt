@@ -73,11 +73,24 @@ class WorkflowExecutionMeterTest {
         assertTrue(count.exceeds(ULong.MAX_VALUE))
     }
 
-    @Test fun outOfRangeClockOmitsOnlyTheMeasurement() {
-        val clock = Clock.fixed(Instant.parse("+10000-01-01T00:00:00Z"), ZoneOffset.UTC)
-        val usage = WorkflowExecutionMeter(Path.of("reports"), true, clock = clock).usage(42)
-        assertEquals(42uL, usage.wallClockMs)
-        assertNull(usage.localMeasurement)
+    @Test fun receiptOrderDoesNotChangeEnforcementAtTheIdentityCap() {
+        val binding = AgentExecutionRequestBinding(AGENT_EXECUTION_CONTRACT_VERSION, "a".repeat(64), "b".repeat(64))
+        val receipt = AgentExecutionReceipt(binding, AgentExecutionOutcome.Returned(
+            AgentExecutionResult(AgentStopReason.COMPLETED, usage = AgentUsage(toolCalls = 100_001))))
+        for (receiptFirst in listOf(true, false)) {
+            val meter = WorkflowExecutionMeter(Path.of("reports"), true)
+            val invocation = meter.invocation()
+            fun observe(id: Int) = invocation.observe(AgentToolEvent(id.toLong(), "tool-$id", "inert", AgentToolStatus.SUCCEEDED))
+            if (receiptFirst) invocation.receipt(receipt)
+            repeat(100_001, ::observe)
+            if (!receiptFirst) invocation.receipt(receipt)
+            assertNull(meter.usage(1).toolCalls)
+            assertTrue(meter.exceedsToolLimit(100_000uL))
+            assertFalse(meter.exceedsToolLimit(100_001uL))
+            observe(100_000)
+            assertTrue(meter.exceedsToolLimit(100_001uL))
+            assertNull(meter.usage(2).toolCalls)
+        }
     }
 
     @Test fun measurementCarriesOnlyApplicableLocalFields() {
