@@ -732,7 +732,10 @@ class Shell(unittest.TestCase):
                           'image_build_started=0\nimage_build_verified=0\nimage_built=0\n'
                           'trap \'s=$?; if ((image_build_started && !image_build_verified)); then echo retain; else echo verified; fi; exit "$s"\' EXIT\n'
                           + block + '\nimage_built=1\necho built=$image_built\n')
-                result = subprocess.run(["bash", "-c", script], cwd=root, capture_output=True, timeout=5)
+                env = {key: value for key, value in os.environ.items() if key not in {
+                    "GITHUB_ACTIONS", "DECOMP_ARCHIVAL_GRADLE_REPOSITORY", "DECOMP_ARCHIVAL_REPOSITORY_MANIFEST_SHA256",
+                }}
+                result = subprocess.run(["bash", "-c", script], cwd=root, capture_output=True, timeout=5, env=env)
                 self.assertEqual(expected, result.returncode)
                 self.assertIn(b"verified" if expected == 0 else b"retain", result.stdout)
                 self.assertEqual(expected == 0, b"built=1" in result.stdout)

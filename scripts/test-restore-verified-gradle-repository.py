@@ -7,6 +7,7 @@ import stat
 import tempfile
 import unittest
 import urllib.error
+import urllib.parse
 import zipfile
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -53,6 +54,41 @@ class SourceTests(unittest.TestCase):
         for changes in ({"digest": None}, {"digest": "sha1:34"}, {"size_in_bytes": RESTORE.MAX_ARCHIVE + 1}):
             with self.subTest(changes=changes), self.assertRaises(RESTORE.Refused):
                 RESTORE.select([artifact(**changes)], 30, "master", 40, NAME, lambda _: run())
+
+    def test_reuses_a_verified_publisher_beyond_the_first_page(self):
+        lookups = []
+
+        def metadata(path):
+            lookups.append(path)
+            if "/actions/runs/" in path:
+                return run()
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            self.assertEqual([NAME], query["name"])
+            if query["page"] == ["1"]:
+                return {"total_count": 41, "artifacts": [artifact(expired=True)] * 40}
+            self.assertEqual(["2"], query["page"])
+            return {"total_count": 41, "artifacts": [artifact()]}
+
+        self.assertEqual(RESTORE.find_artifact("/repos/project/repo", 30, "master", 40, NAME, metadata),
+                         (10, 20, SOURCE, 42, DIGEST))
+        self.assertEqual(3, len(lookups))
+        self.assertTrue(lookups[-1].endswith("/actions/runs/20"))
+
+    def test_distinguishes_an_exhausted_listing_from_the_search_limit(self):
+        def find(count):
+            reads = []
+            def metadata(path):
+                reads.append(path)
+                return {"total_count": count, "artifacts": [artifact(expired=True)]}
+            return reads, metadata
+
+        reads, metadata = find(41)
+        self.assertIsNone(RESTORE.find_artifact("/repos/project/repo", 30, "master", 40, NAME, metadata))
+        self.assertEqual(2, len(reads))
+        reads, metadata = find(201)
+        with self.assertRaisesRegex(RESTORE.Refused, "reached its page limit"):
+            RESTORE.find_artifact("/repos/project/repo", 30, "master", 40, NAME, metadata)
+        self.assertEqual(5, len(reads))
 
 
 class ArchiveTests(unittest.TestCase):

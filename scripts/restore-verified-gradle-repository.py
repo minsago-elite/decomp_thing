@@ -25,6 +25,8 @@ BUILD = ROOT / "build"
 DESTINATION = BUILD / "gradle-verified-repository"
 API = "https://api.github.com"
 MAX_METADATA = 2 * 1024 * 1024
+ARTIFACTS_PER_PAGE = 40
+MAX_ARTIFACT_PAGES = 5
 MAX_ARCHIVE = 256 * 1024 * 1024
 MAX_FILES = 4096
 MAX_EXPANDED = 512 * 1024 * 1024
@@ -89,6 +91,29 @@ def select(artifacts, repository_id, default_branch, workflow_id, name, get_run)
             raise Refused("the default-branch artifact lacks a SHA-256 digest")
         return artifact_id, run_id, source, size, digest.removeprefix("sha256:")
     return None
+
+
+def find_artifact(scope, repository_id, default_branch, workflow_id, name, get_metadata):
+    """Inspect bounded pages in order and report a cold miss only at the end of the listing."""
+    runs = {}
+
+    def get_run(run_id):
+        if run_id not in runs:
+            runs[run_id] = get_metadata(f"{scope}/actions/runs/{run_id}")
+        return runs[run_id]
+
+    for page in range(1, MAX_ARTIFACT_PAGES + 1):
+        query = urllib.parse.urlencode({"name": name, "per_page": ARTIFACTS_PER_PAGE, "page": page})
+        listing = get_metadata(f"{scope}/actions/artifacts?{query}")
+        count, candidates = listing["total_count"], listing["artifacts"]
+        if type(count) is not int or count < 0 or not isinstance(candidates, list) or len(candidates) > ARTIFACTS_PER_PAGE:
+            raise Refused("Actions artifact listing is outside its expected bounds")
+        choice = select(candidates, repository_id, default_branch, workflow_id, name, get_run)
+        if choice is not None:
+            return choice
+        if page * ARTIFACTS_PER_PAGE >= count:
+            return None
+    raise Refused("Actions artifact search reached its page limit before the listing ended")
 
 
 def download(opener, path, token, archive, size, expected_digest):
@@ -159,11 +184,8 @@ def restore(key, repository, token):
             or workflow.get("path") != ".github/workflows/ci.yml" or not positive_id(workflow_id)):
         raise Refused("default-branch CI identity could not be established")
     name = f"gradle-verified-default-v2-{key}"
-    query = urllib.parse.urlencode({"name": name, "per_page": 40})
-    listing = metadata(opener, f"{scope}/actions/artifacts?{query}", token)
-    candidates = listing["artifacts"]
-    choice = select(candidates, repository_id, default_branch, workflow_id, name,
-                    lambda run_id: metadata(opener, f"{scope}/actions/runs/{run_id}", token))
+    choice = find_artifact(scope, repository_id, default_branch, workflow_id, name,
+                           lambda path: metadata(opener, path, token))
     if choice is None:
         return {"restored": False, "inputKey": key}
 
