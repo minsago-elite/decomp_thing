@@ -1,13 +1,15 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { LocationProvider } from 'preact-iso';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { Bootstrap, Job as JobData } from '../src/api/generated';
+import type { Bootstrap, Job as JobData, ResponseOf } from '../src/api/generated';
 import { PrivateSessionContext, usePrivateTransport } from '../src/session/PrivateTransport';
 import { createBrowserSession } from '../src/session/session';
 import { SessionStatus } from '../src/session/SessionStatus';
 import Runtime from '../src/routes/Runtime';
 import Job from '../src/routes/Job';
+import Run from '../src/routes/Run';
 
 const fixture = JSON.parse(readFileSync(resolve('../contracts/web/v1/fixtures/bootstrap-scheduler-saturated.json'), 'utf8')) as { data: Bootstrap };
 const error = { apiVersion: 1, kind: 'error', requestId: 'request_example_1', error: {
@@ -98,3 +100,70 @@ for (const mode of ['get', 'stream', 'put'] as const) {
     } finally { session.dispose(); }
   });
 }
+
+it('locks an open attempt when the first enabled foreground pin read receives a 401', async () => {
+  const run = JSON.parse(readFileSync(resolve('../contracts/web/v1/fixtures/run-completed-unaccepted.json'), 'utf8')) as ResponseOf<'run'>;
+  const resource = `/jobs/${run.data.jobId}/runs/${run.data.runId}`;
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+  const previousUrl = location.href;
+  history.replaceState(null, '', `/nested${resource}`);
+  let completePin!: (response: Response) => void;
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json(run, { headers: { 'X-Request-ID': run.requestId } }))
+    .mockImplementationOnce(() => new Promise<Response>(complete => { completePin = complete; }));
+  vi.stubGlobal('fetch', fetcher);
+  const gateway = {
+    bootstrap: vi.fn().mockResolvedValue({
+      ...fixture.data, basePath: '/nested/', sessionExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+    }),
+    exchange: vi.fn(), logout: vi.fn(),
+  };
+  const session = createBrowserSession(gateway, '/nested');
+  try {
+    await session.initialize({ kind: 'absent' });
+    render(<LocationProvider>
+      <PrivateSessionContext.Provider value={session}>
+        <SessionStatus session={session} />
+        <Run jobId={run.data.jobId} runId={run.data.runId} basePath="/nested" session={session} />
+      </PrivateSessionContext.Provider>
+    </LocationProvider>);
+    const pin = await screen.findByRole<HTMLButtonElement>('button', { name: 'Read progress pin' });
+    expect(pin.disabled).toBe(true);
+    expect(screen.getByRole('list', { name: 'Activity observations' })).toBeTruthy();
+    expect(screen.getByText('9007199254740993')).toBeTruthy();
+    expect(fetcher).toHaveBeenCalledOnce();
+
+    // Activate from the first enabled DOM commit, as the packaged history driver does.
+    const observer = new MutationObserver(() => {
+      if (document.visibilityState !== 'visible' || pin.disabled) return;
+      observer.disconnect();
+      pin.click();
+    });
+    observer.observe(pin, { attributes: true, attributeFilter: ['disabled'] });
+    try {
+      visibility.mockReturnValue('visible');
+      document.dispatchEvent(new Event('visibilitychange'));
+      await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+    } finally { observer.disconnect(); }
+    const [url, settings] = fetcher.mock.calls[1]!;
+    expect(url).toBe(`/nested/api/v1${resource}/progress-pin`);
+    expect(settings?.method).toBe('GET');
+    expect(settings?.signal?.aborted).toBe(false);
+
+    await act(() => { completePin(Response.json(error, {
+      status: 401, headers: { 'X-Request-ID': error.requestId },
+    })); });
+    await screen.findByText('Connect a local session to view this attempt.');
+    expect(screen.getByText(/Your local session expired/)).toBeTruthy();
+    expect(session.csrf()).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Read progress pin' })).toBeNull();
+    expect(screen.queryByRole('list', { name: 'Activity observations' })).toBeNull();
+    expect(screen.queryByText('9007199254740993')).toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(gateway.bootstrap).toHaveBeenCalledOnce();
+  } finally {
+    visibility.mockRestore();
+    history.replaceState(null, '', previousUrl);
+    session.dispose();
+  }
+});
