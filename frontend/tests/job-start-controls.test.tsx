@@ -434,6 +434,41 @@ it('reads the start checks for each job observation, keeps them while re-reading
   } finally { session.dispose(); }
 });
 
+it('rereads the owning job controls exactly once after an explicit prerequisite refusal', async () => {
+  const session = await routeSession();
+  const refused = withOption(available, 'workflow-explore-tools', {
+    available: false, checkedAtStart: false, reasons: ['WORKFLOW_PREREQUISITE_UNAVAILABLE'],
+    prerequisite: { reasonCode: 'SANDBOX_HELPER_MISSING', unknown: false, message: 'The sandbox helpers are unavailable.' },
+  });
+  const observations = [available, refused];
+  transport.get.mockImplementation((kind, path) => {
+    if (kind === 'job') return Promise.resolve({ data: job });
+    if (kind === 'workflowStartControls') {
+      expect(path).toBe(`/jobs/${job.jobId}/start-controls`);
+      return Promise.resolve({ data: observations.shift()! });
+    }
+    if (kind === 'runs') return Promise.resolve({ data: emptyRuns });
+    return Promise.reject(new ApiClientError('timeout'));
+  });
+  transport.post.mockRejectedValue(new ApiClientError('http_error', {
+    status: 503, serverCode: 'CAPABILITY_UNAVAILABLE', startPrerequisite: 'SANDBOX_HELPER_MISSING',
+  }));
+  history.replaceState(null, '', `/nested/jobs/${job.jobId}`);
+  try {
+    render(<App basePath="/nested" session={session} />);
+    await waitFor(() => expect(radio('Exploration: local tools').disabled).toBe(false));
+    fireEvent.click(radio('Exploration: local tools'));
+    fireEvent.click(startButton());
+    expect(await screen.findByText(/The sandbox helpers this option needs are unavailable/, { selector: '[role="alert"]' })).toBeTruthy();
+    await waitFor(() => expect(facts('Exploration: local tools').textContent).toContain('SANDBOX_HELPER_MISSING'));
+    expect(radio('Exploration: local tools').disabled).toBe(true);
+    expect(startButton()).toHaveProperty('disabled', true);
+    expect(transport.get.mock.calls.filter(call => call[0] === 'workflowStartControls')).toHaveLength(2);
+    expect(transport.get.mock.calls.filter(call => call[0] === 'job')).toHaveLength(1);
+    expect(transport.post).toHaveBeenCalledOnce();
+  } finally { session.dispose(); }
+});
+
 it('recovers from a failed read with an explicit retry', async () => {
   const session = await routeSession();
   const answers = [() => Promise.reject(new ApiClientError('timeout')), () => Promise.resolve({ data: prerequisite })];
