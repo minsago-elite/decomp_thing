@@ -1,0 +1,11 @@
+{
+  "apiVersion": 1,
+  "kind": "workflowStartControls",
+  "requestId": "request_start_controls_4",
+  "data": {
+    "jobId": "1234567890abcdef1234567890abcdef",
+    "jobVersion": "job_version_1",
+    "readinessObserved": true,
+    "options": []
+  }
+}

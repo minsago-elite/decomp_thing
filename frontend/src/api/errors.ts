@@ -4,20 +4,32 @@ export type ApiErrorCode = 'invalid_json' | 'response_too_large' | 'invalid_resp
   | 'unsupported_contract' | 'unexpected_response' | 'http_error' | 'network_error'
   | 'timeout' | 'aborted' | 'invalid_request' | 'invalid_headers';
 
+export const startPrerequisiteCodes = [
+  'SANDBOX_HELPER_MISSING', 'PROBE_FAILED', 'PROBE_TIMEOUT', 'PREREQUISITES_UNKNOWN', 'SANDBOX_HELPER_UNCHECKED',
+  'GHIDRA_MISSING', 'HARNESS_NOT_CONFIGURED', 'HARNESS_UNSUPPORTED', 'HARNESS_CONFIGURATION_INVALID',
+  'AGENT_PREFLIGHT_FAILED', 'EXPLORATION_HELPERS_UNQUALIFIED', 'MODULE_COMPILATION_UNQUALIFIED',
+  'REPAIR_VALIDATOR_UNQUALIFIED',
+] as const;
+export type StartPrerequisiteCode = typeof startPrerequisiteCodes[number];
+
 /** Diagnostics contain bounded correlation metadata, never a response body, URL or token. */
 export class ApiClientError extends Error {
   readonly code: ApiErrorCode;
   readonly status: number | undefined;
   readonly requestId: string | undefined;
   readonly serverCode: string | undefined;
+  readonly startPrerequisite: StartPrerequisiteCode | undefined;
 
-  constructor(code: ApiErrorCode, metadata: { status?: number; requestId?: string; serverCode?: string } = {}) {
+  constructor(code: ApiErrorCode, metadata: {
+    status?: number; requestId?: string; serverCode?: string; startPrerequisite?: StartPrerequisiteCode;
+  } = {}) {
     super(`Web API request failed (${code}).`);
     this.name = 'ApiClientError';
     this.code = code;
     this.status = metadata.status;
     this.requestId = metadata.requestId;
     this.serverCode = metadata.serverCode;
+    this.startPrerequisite = metadata.startPrerequisite;
   }
 }
 

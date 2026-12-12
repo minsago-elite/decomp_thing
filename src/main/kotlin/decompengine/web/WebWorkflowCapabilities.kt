@@ -29,15 +29,14 @@ internal fun webWorkflowCapabilities(adapters: List<DurableWebWorkflowAdapter>, 
         "Workflow actions are unavailable in this preview.", emptyList(), null, null, null))
     val options = described.map { adapter ->
         val launch = checkNotNull(adapter.launch)
-        val prerequisites = readiness.prerequisites
-        val unmet = prerequisites?.unmet(adapter.requirements)
-        val (state, reason, message) = when {
-            adapter.requirements.isNotEmpty() && prerequisites == null -> Triple("unknown", readiness.reasonCode ?: "PROBE_FAILED",
-                "Runtime prerequisites could not be determined, so this workflow's availability is unknown. Refresh readiness to check again.")
-            // An unchecked prerequisite (passive page load) is unknown, never supported.
-            unmet != null -> Triple(if (unmet.unknown) "unknown" else "unavailable", unmet.reasonCode, unmet.message)
-            else -> Triple("supported", null, "Every prerequisite this workflow declares was present at the last readiness check.")
+        val unmet = webPrerequisiteDecision(adapter.requirements, readiness.prerequisites).unmet
+        val state = when {
+            unmet == null -> "supported"
+            unmet.unknown -> "unknown"
+            else -> "unavailable"
         }
+        val reason = unmet?.reasonCode
+        val message = unmet?.message ?: "Every prerequisite this workflow declares was present at the last readiness check."
         capability(webWorkflowCapabilityId(adapter), state, reason, message, listOf(adapter.workflow),
             if (launch.contactsAgent) WEB_AGENT_CONTRACT_VERSION else null, adapter.limits, buildJsonObject {
                 put("harnessCapabilityId", adapter.harnessCapabilityId?.let(::JsonPrimitive) ?: JsonNull)
@@ -92,7 +91,6 @@ internal fun webAdmissionPrerequisites(
     val adapter = adapters.firstOrNull { it.workflow == workflow && it.harnessCapabilityId == harnessCapabilityId }
         ?: adapters.singleOrNull { it.workflow == workflow }.takeIf { harnessCapabilityId == null }
         ?: return facts
-    if (WebWorkflowRequirement.SANDBOX !in adapter.requirements || !facts.sandbox.unknown) return facts
-    if (facts.copy(sandbox = WebPrerequisite.AVAILABLE).unmet(adapter.requirements) != null) return facts
+    if (!webPrerequisiteDecision(adapter.requirements, facts).checkedAtStart) return facts
     return facts.copy(sandbox = inspectSandbox())
 }

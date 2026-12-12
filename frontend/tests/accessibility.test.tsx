@@ -187,14 +187,39 @@ it('has no automated WCAG A/AA violations on the workflow launch form with setti
   sessions.push(value);
   await value.initialize({ kind: 'absent' });
   history.replaceState(null, '', `/nested/jobs/${jobId}`);
+  responses.workflowStartControls = () => fixture('start-controls-available');
   render(<App basePath="/nested" session={value} />);
-  fireEvent.click(await screen.findByLabelText('Exploration: local tools'));
+  await waitFor(() => expect(screen.getByLabelText<HTMLInputElement>('Exploration: local tools').disabled).toBe(false));
+  fireEvent.click(screen.getByLabelText('Exploration: local tools'));
   await settle();
   expect(screen.getByRole('region', { name: 'Configuration to submit' })).toBeTruthy();
   fireEvent.input(screen.getByLabelText('Wall-clock limit (ms)'), { target: { value: 'invalid' } });
   await settle();
   expect(await violations()).toEqual([]);
+  Reflect.deleteProperty(responses, 'workflowStartControls');
 });
+
+for (const controls of ['start-controls-prerequisite', 'start-controls-active-run']) {
+  it(`has no automated WCAG A/AA violations on the job overview explaining ${controls}`, async () => {
+    const launch = fixture('bootstrap-workflow-launch').data as unknown as Bootstrap;
+    const capabilities = launch.capabilities.map(capability => capability.launch
+      ? { ...capability, state: 'supported' as const, reasonCode: null, message: 'Ready.' } : capability);
+    const value = createBrowserSession({
+      bootstrap: () => Promise.resolve({ ...launch, capabilities, basePath: '/nested/', sessionExpiresAt: new Date(Date.now() + 60000).toISOString() }),
+      exchange: vi.fn(), logout: () => Promise.resolve(),
+    }, '/nested');
+    sessions.push(value);
+    await value.initialize({ kind: 'absent' });
+    responses.workflowStartControls = () => fixture(controls);
+    try {
+      history.replaceState(null, '', `/nested/jobs/${jobId}`);
+      render(<App basePath="/nested" session={value} />);
+      expect(await screen.findAllByText('Cannot start now:')).not.toHaveLength(0);
+      await settle();
+      expect(await violations()).toEqual([]);
+    } finally { Reflect.deleteProperty(responses, 'workflowStartControls'); }
+  });
+}
 
 it('has no automated WCAG A/AA violations when a revision records an unsupported program model', async () => {
   transport.get.mockImplementation(kind => Promise.resolve(kind === 'functionInventory'

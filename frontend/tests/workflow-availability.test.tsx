@@ -136,9 +136,9 @@ it('explains per workflow whether a launch option is ready and which prerequisit
   const status = (name: string) => within(view.getByRole('heading', { name }).closest('li')!);
   expect(status('Exploration').getByText(/At least one option for this workflow is ready/)).toBeTruthy();
   expect(status('Reconstruction').getByText(/At least one option for this workflow is ready/)).toBeTruthy();
-  expect(status('Reconstruction').getByText('HARNESS_NOT_CONFIGURED')).toBeTruthy();
+  expect(status('Reconstruction').getByText('MODULE_COMPILATION_UNQUALIFIED')).toBeTruthy();
   expect(status('Repair').getByText(/No option for this workflow is ready to start/)).toBeTruthy();
-  expect(status('Repair').getByText('HARNESS_NOT_CONFIGURED')).toBeTruthy();
+  expect(status('Repair').getByText('REPAIR_VALIDATOR_UNQUALIFIED')).toBeTruthy();
   expect(status('Build').getByText('The server offers no start option for this workflow.')).toBeTruthy();
   expect(status('Build').getByText('WORKFLOW_NOT_IMPLEMENTED')).toBeTruthy();
   expect(view.queryByRole('button')).toBeNull();
@@ -155,7 +155,7 @@ it('shows job input and tool requirements alongside each workflow option in the 
   const workflow = (name: string) => within(view.getByRole('heading', { name }).closest('li')!);
   expect(workflow('Exploration').getByText('sandbox, angr')).toBeTruthy();
   expect(workflow('Exploration').getByText('This workflow uses the uploaded binary directly.')).toBeTruthy();
-  expect(workflow('Reconstruction').getByText('HARNESS_NOT_CONFIGURED')).toBeTruthy();
+  expect(workflow('Reconstruction').getByText('MODULE_COMPILATION_UNQUALIFIED')).toBeTruthy();
   expect(workflow('Repair').getByText(/names no accepted revision, so use the result of a completed attempt/)).toBeTruthy();
   expect(workflow('Repair').getByText(/and use its Result revision\./)).toBeTruthy();
   // Without a route, the panel names the attempt history in text but links nowhere of its own.

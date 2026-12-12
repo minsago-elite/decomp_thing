@@ -44,8 +44,8 @@
       {
         "id": "workflow-reconstruct-agent",
         "state": "unavailable",
-        "reasonCode": "HARNESS_NOT_CONFIGURED",
-        "message": "No agent harness is configured.",
+        "reasonCode": "MODULE_COMPILATION_UNQUALIFIED",
+        "message": "Generated-C compilation is not yet contained and qualified for production agent reconstruction.",
         "workflows": [
           "reconstruct"
         ],
@@ -101,8 +101,8 @@
       {
         "id": "workflow-repair-agent",
         "state": "unavailable",
-        "reasonCode": "HARNESS_NOT_CONFIGURED",
-        "message": "No agent harness is configured.",
+        "reasonCode": "REPAIR_VALIDATOR_UNQUALIFIED",
+        "message": "The contained repair validator is not yet qualified for production use, so repair cannot run on this server.",
         "workflows": [
           "repair"
         ],

@@ -119,7 +119,7 @@ internal class AuthorizedLegacyWebJobStart internal constructor(
 /** Versioned start capability; caller input cannot select paths, adapters or commands. */
 internal class AuthorizedWebWorkflowStart internal constructor(private val jobs: WebJobService) {
     fun request(jobId: String, expectedJobVersion: String, request: NewWorkflowAttempt,
-        requestKey: String, prerequisites: WebWorkflowPrerequisites?): DurableWebWorkflowStartResult =
+        requestKey: String, prerequisites: () -> WebWorkflowPrerequisites?): DurableWebWorkflowStartResult =
         jobs.requestDurableStart(jobId, expectedJobVersion, request, requestKey, prerequisites)
 }
 

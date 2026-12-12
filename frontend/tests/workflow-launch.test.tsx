@@ -1,10 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type * as ClientModule from '../src/api/client';
 import { ApiClientError } from '../src/api/client';
-import type { Bootstrap, Capability, Job, Run, WorkflowStart } from '../src/api/generated';
+import type { Bootstrap, Capability, Job, Run, WorkflowStart, WorkflowStartReason } from '../src/api/generated';
+import { launchStartable } from '../src/jobs/capabilityFacts';
+import type { StartControlsView } from '../src/jobs/startControls';
 import { WorkflowLaunch } from '../src/jobs/WorkflowLaunch';
 import type { RuntimeSnapshot } from '../src/session/session';
 
@@ -37,12 +39,35 @@ function recorded(overrides: Partial<Run> = {}) {
   return (...[, , , body]: Parameters<Post>) => Promise.resolve(run({ workflow: body.workflow, inputRevisionId: body.inputRevisionId,
     harnessCapabilityId: body.harnessCapabilityId, launchSelection: body.launchSelection ?? null, limits: body.limits, ...overrides }));
 }
-function mount(options: { capabilities?: Capability[]; selected?: Job; onDeleted?: (failure: unknown) => void } = {}) {
+/** Every revision these cases record; the server admits them as inputs for a recorded-input option. */
+const RECORDED = ['source_accepted', 'source_candidate', 'source_oldest', 'source_partial', 'source_older', 'source_done'];
+/**
+ * Server start checks agreeing with the given session report (#503): a ready option is admitted, any other is refused
+ * by its reported prerequisite, and a queued or running job is busy. Focused #503 cases live in job-start-controls.
+ */
+function checksFor(capabilities: Capability[], selected: Job): Extract<StartControlsView, { state: 'ready' }> {
+  const busy = selected.status === 'queued' || selected.status === 'running';
+  const options = capabilities.filter(capability => capability.launch && capability.workflows.length === 1).map(capability => {
+    const launch = capability.launch!;
+    const prerequisite = launchStartable(capability) ? null
+      : { reasonCode: capability.reasonCode ?? 'NOT_READY', unknown: capability.state === 'unknown', message: capability.message || 'Not ready.' };
+    const reasons: WorkflowStartReason[] = [...(prerequisite ? ['WORKFLOW_PREREQUISITE_UNAVAILABLE' as const] : []), ...(busy ? ['ACTIVE_RUN' as const] : [])];
+    const inputs = launch.input === 'recorded-required' ? RECORDED : launch.input === 'accepted-optional' && selected.acceptedRevisionId ? [selected.acceptedRevisionId] : [];
+    return { capabilityId: capability.id, workflow: capability.workflows[0]!, harnessCapabilityId: launch.harnessCapabilityId,
+      available: reasons.length === 0, reasons, prerequisite, checkedAtStart: prerequisite === null && capability.state !== 'supported', inputRevisionIds: inputs };
+  });
+  return { state: 'ready', controls: { jobId: selected.jobId, jobVersion: selected.version, readinessObserved: true, options }, refreshing: false, retry: vi.fn() };
+}
+function mount(options: { capabilities?: Capability[]; selected?: Job; onDeleted?: (failure: unknown) => void;
+  startControls?: StartControlsView } = {}) {
   const onStarted = vi.fn<(path: string) => void>(); const onRefresh = vi.fn();
-  const element = (selected: Job) => <WorkflowLaunch key={selected.jobId} job={selected} runtime={runtime(options.capabilities)} basePath="/nested/"
-    session={session} onRefresh={onRefresh} onStarted={onStarted} {...(options.onDeleted ? { onDeleted: options.onDeleted } : {})} />;
-  const view = render(element(options.selected ?? job));
-  return { view, onStarted, onRefresh, observe: (next: Job) => { view.rerender(element(next)); } };
+  const element = (selected: Job, controls = options.startControls) => <WorkflowLaunch key={selected.jobId} job={selected} runtime={runtime(options.capabilities)} basePath="/nested/"
+    session={session} onRefresh={onRefresh} onStarted={onStarted} {...(options.onDeleted ? { onDeleted: options.onDeleted } : {})}
+    startControls={controls ?? checksFor(options.capabilities ?? launchBootstrap.capabilities, selected)} />;
+  let selected = options.selected ?? job;
+  const view = render(element(selected));
+  return { view, onStarted, onRefresh, observe: (next: Job) => { selected = next; view.rerender(element(selected)); },
+    observeControls: (controls: StartControlsView) => { view.rerender(element(selected, controls)); } };
 }
 const start = (name: RegExp = /^Start/) => screen.getByRole('button', { name });
 
@@ -59,7 +84,7 @@ it('describes every server option and allows an explicit choice only among suppo
   expect(start()).toHaveProperty('disabled', true);
   const agent = screen.getByLabelText('Reconstruction: configured agent');
   const facts = document.getElementById(agent.getAttribute('aria-describedby')!)!;
-  expect(facts.textContent).toContain('HARNESS_NOT_CONFIGURED');
+  expect(facts.textContent).toContain('MODULE_COMPILATION_UNQUALIFIED');
   expect(facts.textContent).toContain('Contacts the configured agent (agent contract 1)');
   expect(facts.textContent).toContain('a configured agent harness');
   const explore = document.getElementById(screen.getByLabelText('Exploration: local tools').getAttribute('aria-describedby')!)!;
@@ -228,7 +253,7 @@ it('blocks a busy job and explains that only one attempt may be active', () => {
   mount({ selected: { ...job, status: 'running', latestRunId: 'run_active' } });
   fireEvent.click(screen.getByLabelText('Exploration: local tools'));
   expect(screen.getByRole('note').textContent).toContain('already has an active attempt');
-  expect(screen.getByRole('link', { name: 'Open the active attempt' }).getAttribute('href')).toBe('/nested/jobs/' + job.jobId + '/runs/run_active');
+  expect(screen.getByRole('link', { name: "Open this job's latest attempt" }).getAttribute('href')).toBe('/nested/jobs/' + job.jobId + '/runs/run_active');
   expect(start()).toHaveProperty('disabled', true);
 });
 
@@ -255,11 +280,157 @@ it.each([
   const refreshButton = screen.queryByRole('button', { name: 'Refresh job' });
   expect(refreshButton !== null).toBe(refresh);
   if (refreshButton) { fireEvent.click(refreshButton); expect(onRefresh).toHaveBeenCalledOnce(); }
-  expect(start()).toHaveProperty('disabled', false);
-  fireEvent.click(start());
+  const retry = text.source.includes('did not confirm')
+    ? screen.getByRole('button', { name: 'Resend original start request' }) : start();
+  expect(retry).toHaveProperty('disabled', false);
+  fireEvent.click(retry);
   await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
   const [first, second] = transport.post.mock.calls.map(call => call[4].idempotencyKey);
   expect(first === second).toBe(!renewed);
+});
+
+it('explains a definite prerequisite refusal and rereads checks without repeating the start', async () => {
+  const requestId = '8fcfd44d-7eea-4d5b-8c8c-f2a936bb83cd';
+  transport.post.mockRejectedValueOnce(new ApiClientError('http_error', {
+    status: 503, serverCode: 'CAPABILITY_UNAVAILABLE', startPrerequisite: 'SANDBOX_HELPER_MISSING', requestId,
+  }));
+  const startControls = checksFor(launchBootstrap.capabilities, job);
+  const { onRefresh, onStarted } = mount({ startControls });
+  fireEvent.click(screen.getByLabelText('Exploration: local tools'));
+  fireEvent.click(start());
+  const notice = await screen.findByRole('alert');
+  expect(notice.textContent).toContain('The sandbox helpers this option needs are unavailable on the server.');
+  expect(notice.textContent).toContain(requestId);
+  expect(startControls.retry).toHaveBeenCalledOnce();
+  expect(onRefresh).not.toHaveBeenCalled();
+  expect(onStarted).not.toHaveBeenCalled();
+  expect(transport.post).toHaveBeenCalledOnce();
+});
+
+it('lets the original unconfirmed start be resent while fresh starts are blocked', async () => {
+  let loseReply!: (failure: ApiClientError) => void;
+  transport.post.mockImplementationOnce(() => new Promise((_, reject) => { loseReply = reject; }));
+  transport.post.mockImplementationOnce(recorded({ runId: 'run_original' }));
+  const { observe, onStarted } = mount();
+  fireEvent.click(screen.getByLabelText('Exploration: local tools'));
+  fireEvent.click(start());
+  observe({ ...job, version: 'job_version_running', status: 'running', latestRunId: 'run_original' });
+  await act(async () => { loseReply(new ApiClientError('timeout')); await Promise.resolve(); });
+  expect(start()).toHaveProperty('disabled', true);
+  expect(transport.post).toHaveBeenCalledOnce();
+  fireEvent.click(await screen.findByRole('button', { name: 'Resend original start request' }));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  expect(screen.getByRole('link', { name: 'Open the started attempt' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Resend original start request' })).toBeNull();
+  const [original, replay] = transport.post.mock.calls;
+  expect(replay?.slice(0, 4)).toEqual(original?.slice(0, 4));
+  expect(replay?.[4].idempotencyKey).toBe(original?.[4].idempotencyKey);
+  expect(replay?.[4].ifMatch).toBe(`"${job.version}"`);
+});
+
+it.each([false, true])('names and focuses the explicit resend through a delayed refusal (fresh starts blocked: %s)', async blocked => {
+  let loseReply!: (failure: ApiClientError) => void;
+  let refuseReplay!: (failure: ApiClientError) => void;
+  transport.post
+    .mockImplementationOnce(() => new Promise((_, reject) => { loseReply = reject; }))
+    .mockImplementationOnce(() => new Promise((_, reject) => { refuseReplay = reject; }));
+  const { observe, onStarted } = mount();
+  fireEvent.click(screen.getByLabelText('Exploration: local tools'));
+  fireEvent.click(start());
+  if (blocked) observe({ ...job, version: 'job_version_running', status: 'running', latestRunId: 'run_original' });
+  await act(async () => { loseReply(new ApiClientError('timeout')); await Promise.resolve(); });
+  expect(transport.post).toHaveBeenCalledOnce();
+  const resend = screen.getByRole('button', { name: 'Resend original start request' });
+  expect(resend.closest('form') !== null).toBe(!blocked);
+  resend.focus();
+  fireEvent.keyDown(resend, { key: 'Enter' }); fireEvent.click(resend);
+  const pending = await screen.findByText(/Do not leave this page until the server answers/u);
+  expect(document.activeElement).toBe(pending);
+  await act(async () => {
+    refuseReplay(new ApiClientError('http_error', {
+      status: 503, serverCode: 'CAPABILITY_UNAVAILABLE', startPrerequisite: 'SANDBOX_HELPER_MISSING',
+    }));
+    await Promise.resolve();
+  });
+  const refusal = await screen.findByRole('alert');
+  expect(refusal.textContent).toContain('The sandbox helpers this option needs are unavailable on the server.');
+  expect(document.activeElement).toBe(refusal);
+  expect(transport.post).toHaveBeenCalledTimes(2);
+  expect(onStarted).not.toHaveBeenCalled();
+});
+
+it('keeps the original start labeled as a resend after switching workflows away and back', async () => {
+  transport.post.mockRejectedValueOnce(new ApiClientError('timeout')).mockImplementationOnce(recorded());
+  const { onStarted } = mount();
+  const explore = screen.getByLabelText('Exploration: local tools');
+  fireEvent.click(explore);
+  fireEvent.click(start());
+  await screen.findByText(/did not confirm/u);
+  fireEvent.click(screen.getByLabelText('Reconstruction: evidence only'));
+  expect(start(/Start Reconstruction/u)).toHaveProperty('disabled', false);
+  expect(transport.post).toHaveBeenCalledOnce();
+  fireEvent.click(explore);
+  expect(transport.post).toHaveBeenCalledOnce();
+  const resend = screen.getByRole('button', { name: 'Resend original start request' });
+  expect(resend.closest('form')).not.toBeNull();
+  fireEvent.click(resend);
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  expect(screen.getByRole('link', { name: 'Open the started attempt' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Resend original start request' })).toBeNull();
+  const [first, second] = transport.post.mock.calls;
+  expect(second?.slice(0, 4)).toEqual(first?.slice(0, 4));
+  expect(second?.[4].idempotencyKey).toBe(first?.[4].idempotencyKey);
+  expect(second?.[4].ifMatch).toBe(first?.[4].ifMatch);
+});
+
+it('keeps the other workflow and its edited limits when the original start is refused', async () => {
+  transport.post.mockRejectedValueOnce(new ApiClientError('timeout')).mockRejectedValueOnce(new ApiClientError('http_error', {
+    status: 503, serverCode: 'CAPABILITY_UNAVAILABLE', startPrerequisite: 'SANDBOX_HELPER_MISSING',
+  }));
+  const controls = checksFor(launchBootstrap.capabilities, job);
+  mount({ startControls: controls });
+  fireEvent.click(screen.getByLabelText('Exploration: local tools'));
+  fireEvent.click(start());
+  await screen.findByText(/did not confirm/u);
+  const reconstruction = screen.getByLabelText<HTMLInputElement>('Reconstruction: evidence only');
+  fireEvent.click(reconstruction);
+  fireEvent.input(screen.getByLabelText('Idle limit (ms)'), { target: { value: '5000' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Resend original start request' }));
+  await screen.findByText(/The sandbox helpers this option needs are unavailable on the server/u);
+  expect(transport.post).toHaveBeenCalledTimes(2);
+  expect(controls.retry).toHaveBeenCalledOnce();
+  const [first, replay] = transport.post.mock.calls;
+  expect(replay?.slice(0, 4)).toEqual(first?.slice(0, 4));
+  expect(replay?.[4].idempotencyKey).toBe(first?.[4].idempotencyKey);
+  expect(replay?.[4].ifMatch).toBe(first?.[4].ifMatch);
+  expect(reconstruction.checked).toBe(true);
+  expect(screen.getByRole('alert').textContent).toContain('The server refused the original start request.');
+  expect(screen.getByLabelText('Idle limit (ms)')).toHaveProperty('value', '5000');
+  expect(start(/Start Reconstruction/u)).toHaveProperty('disabled', false);
+});
+
+it.each([true, false])('preserves focus when a controls reread moves Resend back into the form (owns focus: %s)', async ownsFocus => {
+  transport.post.mockRejectedValueOnce(new ApiClientError('timeout'));
+  const controls = checksFor(launchBootstrap.capabilities, job);
+  const { observeControls } = mount({ startControls: controls });
+  fireEvent.click(screen.getByLabelText('Exploration: local tools'));
+  fireEvent.click(start());
+  await screen.findByText(/did not confirm/u);
+  observeControls({ ...controls, refreshing: true });
+  const standalone = screen.getByRole('button', { name: 'Resend original start request' });
+  expect(standalone.closest('form')).toBeNull();
+  standalone.focus();
+  const other = document.body.appendChild(document.createElement('button'));
+  try {
+    if (!ownsFocus) other.focus();
+    let admit!: (value: typeof controls) => void;
+    const delayed = new Promise<typeof controls>(resolve => { admit = resolve; }).then(observeControls);
+    await act(async () => { admit(controls); await delayed; });
+    const inForm = screen.getByRole('button', { name: 'Resend original start request' });
+    expect(inForm.closest('form')).not.toBeNull();
+    expect(document.activeElement).toBe(ownsFocus ? inForm : other);
+    expect(transport.post).toHaveBeenCalledOnce();
+  } finally { other.remove(); }
 });
 
 it('changing the configuration after an uncertain answer sends a fresh key', async () => {
@@ -330,7 +501,7 @@ it.each([
   expect(onStarted).not.toHaveBeenCalled();
   expect(screen.queryByRole('link', { name: 'Open the started attempt' })).toBeNull();
   // The unconfirmed intent keeps its key, so a resend replays instead of starting a second attempt.
-  fireEvent.click(start(/Start Reconstruction/));
+  fireEvent.click(screen.getByRole('button', { name: 'Resend original start request' }));
   await waitFor(() => expect(transport.post).toHaveBeenCalledTimes(2));
   const [first, second] = transport.post.mock.calls.map(call => call[4]);
   expect(second!.idempotencyKey).toBe(first!.idempotencyKey);
@@ -361,7 +532,7 @@ it.each([
     'The server did not confirm the submitted configuration: the attempt it reports differs from this request, so it was not opened. Check this job\'s attempts before starting again.');
   expect(onStarted).not.toHaveBeenCalled();
   expect(screen.queryByRole('link', { name: 'Open the started attempt' })).toBeNull();
-  fireEvent.click(start(/Start Reconstruction/));
+  fireEvent.click(screen.getByRole('button', { name: 'Resend original start request' }));
   await waitFor(() => expect(transport.post).toHaveBeenCalledTimes(2));
   const [first, second] = transport.post.mock.calls.map(call => call[4].idempotencyKey);
   expect(second).toBe(first);

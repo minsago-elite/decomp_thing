@@ -39,12 +39,12 @@ internal class WebApiController(
     private val uploadProgress = WebUploadProgress()
     private val progressPins = WebProgressPinController(access, jobs, jobMutations)
     private val workflowStarts = WebWorkflowStartController(jobs, jobMutations, assets.basePath) { request ->
-        webAdmissionPrerequisites(jobs.durableRegistrations(), request, readiness().prerequisites, harnessReadiness::inspectSandbox)
+        harnessReadiness.admissionPrerequisites(jobs.durableRegistrations(), request.workflow, request.harnessCapabilityId, agentPreflight::snapshot)
     }
     private val cancellations = WebCancellationController(jobMutations, assets.basePath)
     private val runLogs = WebRunLogs(WebLogRedaction.forHost(jobs.redactionStorageRoot))
     private val recoveries = WebRecoveryController(jobs, jobMutations, assets.basePath) { workflow, harness ->
-        webAdmissionPrerequisites(jobs.durableRegistrations(), workflow, harness, readiness().prerequisites, harnessReadiness::inspectSandbox)
+        harnessReadiness.admissionPrerequisites(jobs.durableRegistrations(), workflow, harness, agentPreflight::snapshot)
     }
     private val agentPreflights = WebAgentPreflightController(access, agentPreflight, assets.basePath)
     private val gitRoutes = WebGitController(access, jobs, jobMutations, git, assets.basePath)
@@ -105,6 +105,7 @@ internal class WebApiController(
         "jobs/[^/]+/runs/[^/]+/cancel",
         "jobs/[^/]+/runs/[^/]+/recover",
         "jobs/[^/]+/runs/[^/]+/controls",
+        "jobs/[^/]+/start-controls",
         "jobs/[^/]+/runs/[^/]+/queue-position",
         "jobs/[^/]+/artifacts/[^/]+/content",
         "jobs/[^/]+/runs/[^/]+/queue-position",
@@ -452,6 +453,17 @@ internal class WebApiController(
                         catch (_: IllegalArgumentException) { null }
                     if (jobs.getAttempt(parts[1], parts[3]).version != attempt.version) throw WebJobServiceException("REPORT_CHANGED", "The attempt changed during this read. Refresh its evidence.")
                     sendWebApiResponse(exchange, 200, "report", webExplorationReport(parts[1], parts[3], bytes, assets.basePath))
+                }
+                resource.matches(Regex("jobs/[^/]+/start-controls")) -> {
+                    access.authorize(exchange, WebEndpointPolicy.privateRead())
+                    requireNoWebApiQuery(exchange); requireJsonAccept(exchange)
+                    // A current cached observation only: reading eligibility never starts a probe or an agent. Without
+                    // one (absent or expired), runtime prerequisites are reported checked at start and the start
+                    // refreshes readiness. No ETag: the reasons also change with other jobs' work and readiness.
+                    val passive = harnessReadiness.cachedObservation()?.withAgentInspection(agentPreflight.snapshot())
+                    val controls = jobs.workflowStartControls(resource.split('/')[1], passive?.prerequisites,
+                        readinessObserved = passive != null)
+                    sendWebApiResponse(exchange, 200, "workflowStartControls", controls.toJson())
                 }
                 resource.matches(Regex("jobs/[^/]+/runs")) && exchange.requestMethod == "POST" -> {
                     workflowStarts.handle(exchange, resource.split('/')[1])

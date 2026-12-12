@@ -85,12 +85,14 @@ it('keeps retained revision facts through a transient job refresh and clears the
     expect(reads('job')).toBe(3);
     // Only the first job report names an accepted revision, so only it reads history.
     expect(reads('runs')).toBe(1);
-    expect(transport.get.mock.calls.every(call => call[0] === 'job' || call[0] === 'runs')).toBe(true);
+    // Each applied job observation also reads the server's start checks for that job (#503); nothing else is read.
+    expect(transport.get.mock.calls.every(call => ['job', 'runs', 'workflowStartControls'].includes(call[0]))).toBe(true);
     // Refresh job reads the job record only; the session report is still the first bootstrap.
     expect(bootstrap).toHaveBeenCalledTimes(1);
-    // The availability panel adds no controls; starting belongs to the separate start form.
+    // The availability panel adds no start controls; starting belongs to the separate start form. Its only control
+    // re-reads the start checks this mock refuses.
     const availability = within(screen.getByRole('region', { name: 'Workflow availability for this job' }));
-    expect(availability.queryByRole('button', { name: /start|select|reload|check/i })).toBeNull();
+    expect((await availability.findAllByRole('button')).map(button => button.textContent)).toEqual(['Read start checks again']);
   } finally { session.dispose(); }
 });
 
@@ -118,8 +120,8 @@ it.each(['metadata', 'missing-metadata'])('leads from the required-input guidanc
   try {
     render(<App basePath="/nested" session={session} />);
     await screen.findByRole('heading', { name: 'Workflow availability for this job' });
-    // The overview reads only the job record and names the field, not any attempt's IDs.
-    expect(transport.get.mock.calls.map(call => call[0])).toEqual(['job']);
+    // The overview reads the job record and this job's start checks, and names the field, not any attempt's IDs.
+    await waitFor(() => expect(transport.get.mock.calls.map(call => call[0])).toEqual(['job', 'workflowStartControls']));
     expect(inputValue('Repair').textContent).toContain('Open a completed attempt in attempt history and use its Result revision. If it has none, check another attempt.');
     expect(inputValue('Repair').textContent).toContain('Source is unverified here.');
     expect(screen.queryByText(result)).toBeNull();

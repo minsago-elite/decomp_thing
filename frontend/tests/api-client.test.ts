@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApiClient } from '../src/api/client';
 import { decodeContract } from '../src/api/decode';
-import type { RevisionFile } from '../src/api/generated';
+import type { ErrorData, RevisionFile, WorkflowStart } from '../src/api/generated';
 
 const fixture = (name: string) => readFileSync(resolve(process.cwd(), `../contracts/web/v1/fixtures/${name}.json`), 'utf8');
 const response = (name = 'session', status = 200, headers: Record<string, string> = {}) => new Response(fixture(name), {
@@ -257,6 +257,30 @@ describe('bounded v1 fetch client', () => {
     const fetcher = vi.fn<typeof fetch>().mockResolvedValue(response('error-validation', 422));
     await expect(createApiClient({ basePath: '/', fetch: fetcher }).get('job', '/jobs/example')).rejects.toMatchObject({ code: 'http_error', status: 422, requestId: 'request_example_1', serverCode: 'VALIDATION_FAILED', message: 'Web API request failed (http_error).' });
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    ['POST', 503, '/workflow', 'SANDBOX_HELPER_MISSING', 'SANDBOX_HELPER_MISSING'],
+    ['POST', 503, '/workflow', 'FUTURE_PREREQUISITE', undefined],
+    ['POST', 503, '/inputRevisionId', 'SANDBOX_HELPER_MISSING', undefined],
+    ['POST', 422, '/workflow', 'SANDBOX_HELPER_MISSING', undefined],
+    ['GET', 503, '/workflow', 'SANDBOX_HELPER_MISSING', undefined],
+  ] as const)('preserves bounded details from a matching start refusal only (%s %s %s %s)', async (method, status, pointer, code, expected) => {
+    const document = JSON.parse(fixture('error-validation')) as { requestId: string; error: ErrorData };
+    document.error.code = 'CAPABILITY_UNAVAILABLE';
+    document.error.details = [{ pointer, code, message: 'Private diagnostic canary.' }];
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify(document), {
+      status, headers: { 'Content-Type': 'application/json', 'X-Request-ID': document.requestId },
+    }));
+    const client = createApiClient({ basePath: '/', fetch: fetcher });
+    const path = `/jobs/${'1'.repeat(32)}/runs`;
+    const body: WorkflowStart = { workflow: 'explore', inputRevisionId: null, harnessCapabilityId: null,
+      limits: { wallClockMs: '10', idleMs: '10', maxOutputBytes: '10', maxToolCalls: '0' } };
+    const call = method === 'POST' ? client.post('run', path, 'workflowStartRequest', body, {
+      ifMatch: '"version_1"', csrfToken: 'a'.repeat(43), idempotencyKey: 'b'.repeat(32),
+    }) : client.get('runs', path);
+    await expect(call).rejects.toMatchObject({ code: 'http_error', status, serverCode: 'CAPABILITY_UNAVAILABLE',
+      startPrerequisite: expected, message: 'Web API request failed (http_error).' });
+    expect(fetcher).toHaveBeenCalledOnce();
   });
   it('rejects HTML, missing or conflicting request IDs and wrong success kinds', async () => {
     const cases = [

@@ -11,6 +11,7 @@ import { useSession } from '../session/useSession';
 import { JobSummary } from '../jobs/JobSummary';
 import { WorkflowAvailability } from '../jobs/WorkflowAvailability';
 import { WorkflowLaunch } from '../jobs/WorkflowLaunch';
+import { useStartControls } from '../jobs/startControls';
 import { useLocation } from 'preact-iso/router';
 import { GitRepositoryPanel } from '../jobs/GitRepositoryPanel';
 import { AcceptedWork } from '../jobs/AcceptedWork';
@@ -56,6 +57,11 @@ function JobDetails({ jobId, basePath, runtime, runtimeReceipt, session, generat
   };
   const [deletionMessage, setDeletionMessage] = useState<string | null>(null);
   const deleted = deletionMessage !== null;
+  // Server start checks for the observed job, read again with every applied observation (#503). Without a reported
+  // launch option there is nothing to check: the server derives both from the same workflow registrations.
+  const launchable = runtime.capabilities.some(capability => capability.launch != null);
+  const startControls = useStartControls(basePath, deleted || !launchable ? undefined : job ?? undefined, observed,
+    failure => { markDeleted(failure); });
   const [operation, setOperation] = useState<Operation | null>(null);
   // `departingRead` serves a read failure that clears the overview; `departing` serves the deletion notice (#512).
   const departingRead = useRef<Element | null>(null);
@@ -236,9 +242,10 @@ function JobDetails({ jobId, basePath, runtime, runtimeReceipt, session, generat
       <p>{copy.completionIsAnAttemptOutcomeOnlyTheRecordedAcceptedRevision}</p>
       <p>{copy.theAttemptPageRetainsItsExactIdentityAsNewerWork}</p>
       <PanelBoundary name={panelBoundaryCopy.names.workflowAvailability}>
-        <WorkflowAvailability runtime={runtime} job={job} attemptHistory={`${jobPath(basePath, job.jobId)}/runs`} {...(runtimeReceipt ? { receipt: runtimeReceipt } : {})} />
+        <WorkflowAvailability runtime={runtime} job={job} attemptHistory={`${jobPath(basePath, job.jobId)}/runs`} {...(launchable ? { startControls } : {})}
+          {...(runtimeReceipt ? { receipt: runtimeReceipt } : {})} />
       </PanelBoundary>
-      <WorkflowLaunch key={job.jobId} job={job} runtime={runtime} basePath={basePath} session={session}
+      <WorkflowLaunch key={job.jobId} job={job} runtime={runtime} basePath={basePath} session={session} {...(launchable ? { startControls } : {})}
         onRefresh={() => { setRefresh(value => value + 1); }}
         onStarted={path => { if (location.url) location.route(path); else window.location.assign(path); }} onDeleted={markDeleted} />
       <GitRepositoryPanel job={job} capabilities={runtime.capabilities} basePath={basePath} session={session} onDeleted={markDeleted} />
