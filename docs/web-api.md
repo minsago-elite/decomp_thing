@@ -492,6 +492,13 @@ credential-based fallback between them; `repair` copies the selected recorded
 revision's retained source tree into the new attempt and runs the secure repair
 runtime there, so the selected revision's evidence is never modified.
 
+The start controls list recorded inputs with retained source. The current accepted
+revision comes first, followed by other revisions in newest recorded order. If a
+later unpublished candidate has the same revision ID as an accepted run, the
+revision keeps its list position and the accepted run supplies the source tree.
+For an accepted input, repair verifies the private copy against the recorded
+source SHA-256 before invoking the engine.
+
 Every adapter runs its body on an owned child thread and enforces the attempt's
 recorded limits: wall-clock time, idle time (no new output or agent progress),
 the byte total of the attempt's own report directory and, where metered, agent
@@ -583,10 +590,10 @@ containment. Live agent-session resume is pending B2 in
 fresh linked attempt with the predecessor's own option and recorded (possibly
 lowered) limits; recovery never raises them. A new recovery command passes the same
 runtime-prerequisite admission as a fresh start, including the bounded sandbox check
-at submission, while a keyed replay stays read-only. A repair retry
-re-resolves the predecessor's recorded input revision (accepted or completed
-candidate) and copies its retained source afresh; if that revision is no longer
-retained, retry is refused with `INPUT_UNVERIFIED`.
+at submission, while a keyed replay stays read-only. A repair retry uses the same
+source selection and digest checks as a fresh start. It resolves the predecessor's
+recorded revision and makes a new source copy. If the retained source is unavailable,
+retry returns `INPUT_UNVERIFIED`.
 
 Startup recovery keeps its existing transitions and then reconciles. Queued
 attempts become `interrupted` with no `startedAt`: they never executed. Active

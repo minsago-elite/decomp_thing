@@ -79,11 +79,13 @@ class WebWorkflowStartControlsTest {
     }
 
     @Test
-    fun `controls and start use the historical accepted input ahead of a newer duplicate candidate`() = withRoot { root ->
+    fun `controls order recorded inputs and start and retry use the historical accepted owner`() = withRoot { root ->
         val store = JobStore(root)
         val job = store.createFromUpload("historical.elf", elfFixture())
         val historical = WorkflowCandidate("candidate_historical", "a".repeat(64))
-        val newer = WorkflowCandidate("candidate_current", "b".repeat(64))
+        val current = WorkflowCandidate("candidate_current", "b".repeat(64))
+        val olderCandidate = WorkflowCandidate("candidate_older", "c".repeat(64))
+        val newestCandidate = WorkflowCandidate("candidate_newest", "d".repeat(64))
         val acceptedTree = WorkflowAttemptStore.open(root).use { owner ->
             fun complete(candidate: WorkflowCandidate, accept: Boolean): WorkflowAttempt {
                 val snapshot = (owner.inspect(job.id) as WorkflowJobInspection.Available).snapshot
@@ -96,24 +98,48 @@ class WebWorkflowStartControlsTest {
                         candidate.sourceSha256, "graph_node", "repair-graph", candidate.sourceSha256))
                 return finished.attempt
             }
-            val oldest = complete(historical, accept = true)
-            complete(newer, accept = true)
+            fun retainSource(attempt: WorkflowAttempt): Path =
+                Files.createDirectories(store.runReportsDirectory(job.id, attempt.runId).resolve("source-tree"))
+
+            val historicalTree = retainSource(complete(historical, accept = true))
+            retainSource(complete(current, accept = true))
+            retainSource(complete(olderCandidate, accept = false))
+            // Only the accepted owner retains a source tree for this revision.
             complete(historical, accept = false)
-            Files.createDirectories(store.runReportsDirectory(job.id, oldest.runId).resolve("source-tree"))
+            retainSource(complete(newestCandidate, accept = false))
+            historicalTree
         }
-        var observed: DurableWebWorkflowContext? = null
-        val repair = adapter(WorkflowKind.REPAIR, input = DurableWebWorkflowInput.RECORDED_REQUIRED, action = {
-            observed = it
-            DurableWebWorkflowOutcome.Completed()
-        })
+        val deliveries = mutableListOf<DurableWebWorkflowContext>()
+        val repair = adapter(WorkflowKind.REPAIR, input = DurableWebWorkflowInput.RECORDED_REQUIRED) { context ->
+            deliveries += context
+            if (context.attempt.previousRunId == null) DurableWebWorkflowOutcome.Failed()
+            else DurableWebWorkflowOutcome.Completed()
+        }
         service(store, listOf(repair)).use { service ->
             service.initializeExistingStorage()
             val request = NewWorkflowAttempt(WorkflowKind.REPAIR, LIMITS, inputRevisionId = historical.revisionId,
                 harnessCapabilityId = CAPABILITY)
-            assertEquals(listOf(historical.revisionId), option(service, job.id, request).inputRevisionIds)
-            assertAgrees(service, job.id, request, "historical_input_000", expected = emptyList())
-            assertEquals(acceptedTree, assertNotNull(observed).inputSourceTree)
-            assertEquals(historical.sourceSha256, assertNotNull(observed).acceptedInputSha256)
+            val controls = service.workflowStartControls(job.id, WebWorkflowPrerequisites.UNCHECKED)
+            val option = select(controls, request)
+            assertTrue(option.reasons.isEmpty())
+            assertEquals(
+                listOf(current.revisionId, newestCandidate.revisionId, historical.revisionId, olderCandidate.revisionId),
+                option.inputRevisionIds,
+            )
+
+            val started = service.requestDurableStart(job.id, controls.jobVersion, request, "historical_input_000")
+            val snapshot = (service.inspectDurableJob(job.id) as WorkflowJobInspection.Available).snapshot
+            val predecessor = snapshot.attempts.single { it.runId == started.attempt.runId }
+            assertEquals(WorkflowRunState.FAILED, predecessor.state)
+            val retry = service.requestDurableRecovery(job.id, predecessor.runId, predecessor.version,
+                WorkflowRecoveryMode.RETRY, historical.revisionId, "historical_retry_000")
+
+            assertEquals(predecessor.runId, retry.attempt.previousRunId)
+            assertEquals(listOf(started.attempt.runId, retry.attempt.runId), deliveries.map { it.attempt.runId })
+            for (delivery in deliveries) {
+                assertEquals(acceptedTree, delivery.inputSourceTree)
+                assertEquals(historical.sourceSha256, delivery.acceptedInputSha256)
+            }
         }
     }
 
