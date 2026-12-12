@@ -74,6 +74,8 @@ class GitAdapterTest {
         assertFailsWith<IllegalArgumentException> { GitInvocation("-c") }
         assertFailsWith<IllegalArgumentException> { GitInvocation("--git-dir=/") }
         assertFailsWith<IllegalArgumentException> { GitInvocation("push") }
+        assertFailsWith<IllegalArgumentException> { GitInvocation("add") }
+        assertFailsWith<IllegalArgumentException> { GitInvocation("commit") }
         assertFailsWith<IllegalArgumentException> { GitInvocation("status", listOf("a\u0000b")) }
         assertFailsWith<IllegalArgumentException> { GitInvocation("status", List(257) { "x" }) }
         assertFailsWith<IllegalArgumentException> { GitInvocation("status", gitDir = Path.of("relative")) }
@@ -300,6 +302,8 @@ class GitAdapterTest {
         // ... so the policy decision is made where only the policy applies.
         val paths = listOf("secret.key", "input.elf", "build/main.o", "src/deep/.env", "main.c", ".gitignore", "src/build/rules.c")
         assertEquals(setOf("secret.key", "input.elf", "build/main.o", "src/deep/.env"), GitTrackingPolicy.excluded(f.runner, paths))
+        val mixedCase = listOf(".ENV", "Credentials.json", "src/deep/Server.PEM", "BUILD/main.c", "cmakefiles/rules.make")
+        assertEquals(mixedCase.toSet(), GitTrackingPolicy.excluded(f.runner, mixedCase + listOf("src/BUILD/rules.c", "src/Module.C")))
         assertEquals(setOf("-rf.key", "new\nline.key", "ünï.pem"),
             GitTrackingPolicy.excluded(f.runner, (1..450).map { "src/file$it.c" } + listOf("-rf.key", "new\nline.key", "ünï.pem", "quote\".c")))
     }

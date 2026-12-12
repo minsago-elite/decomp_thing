@@ -74,6 +74,10 @@ internal class AuthorizedWebGitRepository internal constructor(private val jobs:
     fun request(repositories: decompengine.git.ManagedGitRepositories, jobId: String,
         request: decompengine.git.GitRepositoryRequest, requestKey: String, precondition: () -> Unit,
     ): decompengine.git.GitOperationAdmission = jobs.withGitAdmission(jobId) { repositories.request(jobId, request, requestKey, precondition) }
+
+    fun requestWorkspace(repositories: decompengine.git.ManagedGitRepositories, jobId: String, repositoryId: String,
+        request: decompengine.git.GitRepositoryRequest, requestKey: String,
+    ): decompengine.git.GitOperationAdmission = jobs.withGitAdmission(jobId) { repositories.requestWorkspace(jobId, repositoryId, request, requestKey) }
 }
 
 /** Display-metadata capability; the body selects only allowlisted label/archive values. */

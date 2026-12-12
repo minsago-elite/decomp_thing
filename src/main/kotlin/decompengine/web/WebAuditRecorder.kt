@@ -116,7 +116,8 @@ internal class WebAuditRecorder(
                 resource == "jobs" && method == "POST" -> WebAuditAction.JOB_UPLOAD
                 resource == "agent/preflight" && method == "POST" -> WebAuditAction.AGENT_PREFLIGHT
                 resource == "support-export" && method == "GET" -> WebAuditAction.SUPPORT_EXPORT
-                parts.size == 3 && parts[0] == "jobs" && parts[2] == "repositories" && method == "POST" -> WebAuditAction.GIT_REPOSITORY_MUTATION
+                (parts.size == 3 || (parts.size == 5 && parts[4] == "operations")) && parts[0] == "jobs" &&
+                    parts[2] == "repositories" && method == "POST" -> WebAuditAction.GIT_REPOSITORY_MUTATION
                 parts.size == 2 && parts[0] == "jobs" && method == "PATCH" -> WebAuditAction.JOB_UPDATE
                 parts.size == 2 && parts[0] == "jobs" && method == "DELETE" -> WebAuditAction.JOB_DELETE
                 parts.size == 3 && parts[0] == "jobs" && parts[2] == "runs" && method == "POST" -> WebAuditAction.RUN_START
@@ -131,7 +132,7 @@ internal class WebAuditRecorder(
                 else -> null
             } ?: return null
             val revision = if (action == WebAuditAction.ARCHIVE_VERIFY) parts[5].takeIf(RUN::matches) else null
-            return action to WebAuditTarget(jobId = job(), runId = if (parts.size >= 4) run() else null, revisionId = revision)
+            return action to WebAuditTarget(jobId = job(), runId = if (parts.size >= 4 && parts[2] == "runs") run() else null, revisionId = revision)
         }
 
         /** Legacy presentation mutations, by path segment. */

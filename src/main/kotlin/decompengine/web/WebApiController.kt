@@ -108,7 +108,7 @@ internal class WebApiController(
         "jobs/[^/]+/runs/[^/]+/queue-position",
         "jobs/[^/]+/artifacts/[^/]+/content",
         "jobs/[^/]+/runs/[^/]+/queue-position",
-        "jobs/[^/]+/repositories(?:/[^/]+(?:/operations/[^/]+)?)?",
+        "jobs/[^/]+/repositories(?:/[^/]+(?:/operations(?:/[^/]+)?)?)?",
         "jobs/[^/]+/repositories/[^/]+/(?:status|history|diff|refs)",
         "jobs/[^/]+/(?:deletion-preview|operations/[^/]+)",
         "jobs/[^/]+/runs/[^/]+/revisions/[^/]+/source-search",
@@ -223,7 +223,7 @@ internal class WebApiController(
                     }
                 }
                 resource == "agent/preflight" -> agentPreflights.handle(exchange)
-                resource.matches(Regex("jobs/[^/]+/repositories(?:/[^/]+(?:/operations/[^/]+|/(?:status|history|diff|refs))?)?")) -> gitRoutes.handle(exchange, resource.split('/'))
+                resource.matches(Regex("jobs/[^/]+/repositories(?:/[^/]+(?:/operations(?:/[^/]+)?|/(?:status|history|diff|refs))?)?")) -> gitRoutes.handle(exchange, resource.split('/'))
                 resource == "storage" || resource == "storage/maintenance-preview" -> lifecycle.storage(exchange, resource != "storage")
                 resource.matches(Regex("jobs/[^/]+/deletion-preview")) -> lifecycle.deletionPreview(exchange, resource.split('/')[1])
                 resource.matches(Regex("jobs/[^/]+/operations/[^/]+")) -> {
@@ -601,6 +601,11 @@ internal class WebApiController(
      */
     private fun withResourceMethods(failure: WebAccessDenied, resource: String): WebAccessDenied {
         if (failure.status != 405) return failure
+        // The workspace-operations collection is strictly POST-only, even when a rejected
+        // request was authorized against a generic private-read policy.
+        if (resource.matches(Regex("jobs/[^/]+/repositories/[^/]+/operations"))) {
+            return WebAccessDenied(405, failure.code, failure.message ?: "The endpoint does not support this method.", setOf("POST"))
+        }
         val methods = when {
             resource == "jobs" || resource == "agent/preflight" -> setOf("GET", "POST")
             resource.matches(Regex("jobs/[^/]+/repositories")) -> setOf("GET", "POST")

@@ -55,20 +55,27 @@ object GitTrackingPolicy {
     private val policyLock = Any()
     private const val BATCH = 200
 
+    /** Prepare the immutable policy repository during startup, never on a GET read. */
+    internal fun prepare(runner: GitCommandRunner) {
+        policyRepository(runner)
+    }
+
     /**
      * Paths this policy excludes, decided independently of the repository. In a managed repository
      * `info/exclude` only makes excluded files appear ignored, and a `.gitignore` in source content
      * outranks it (`!secret.key` would re-include a credential). The decision is therefore made in a
      * server-owned scratch repository whose only ignore source is this policy, with `--no-index`, so
-     * nothing a repository contains can override it. Staging enforces this result.
+     * nothing a repository contains can override it. The runner explicitly forces case-insensitive
+     * check-ignore matching; status, staging, commit and mapping all use this same decision.
      */
-    fun excluded(runner: GitCommandRunner, paths: Collection<String>): Set<String> {
+    fun excluded(runner: GitCommandRunner, paths: Collection<String>, readOnly: Boolean = false): Set<String> {
         if (paths.isEmpty()) return emptySet()
-        val (gitDir, workTree) = policyRepository(runner)
+        val (gitDir, workTree) = policyRepository(runner, readOnly)
         val excluded = HashSet<String>()
         fun check(batch: List<String>) = runner.run(GitInvocation("check-ignore", listOf("--no-index", "--") + batch, gitDir = gitDir,
             workTree = workTree, allowedExitCodes = setOf(0, 1),
-            limits = GitExecutionLimits(java.time.Duration.ofSeconds(20), 4 * 1024 * 1024, 16 * 1024)))
+            limits = GitExecutionLimits(java.time.Duration.ofSeconds(20), 4 * 1024 * 1024, 16 * 1024,
+                maxAddressSpaceBytes = GitExecutionLimits.MANAGED_READ_MEMORY_BYTES)))
         // Plain names are matched in batches by their exact output lines; names Git would quote are
         // decided one at a time by exit status, so no output parsing can confuse two names.
         val (plain, quoted) = paths.distinct().partition { path -> path.all { it.code in 0x20..0x7e && it != '"' && it != '\\' } }
@@ -80,7 +87,7 @@ object GitTrackingPolicy {
         return excluded
     }
 
-    private fun policyRepository(runner: GitCommandRunner): Pair<java.nio.file.Path, java.nio.file.Path> = synchronized(policyLock) {
+    private fun policyRepository(runner: GitCommandRunner, readOnly: Boolean = false): Pair<java.nio.file.Path, java.nio.file.Path> = synchronized(policyLock) {
         val root = runner.environment.root.resolve("policy-$VERSION")
         val gitDir = root.resolve("repository.git")
         val workTree = root.resolve("empty")
@@ -88,6 +95,7 @@ object GitTrackingPolicy {
         val ready = java.nio.file.Files.isRegularFile(exclude, java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
             java.nio.file.Files.readString(exclude) == excludeFile()
         if (!ready) {
+            if (readOnly) throw java.io.IOException("The server-owned tracking policy is unavailable.")
             java.nio.file.Files.createDirectories(workTree)
             if (!java.nio.file.Files.exists(gitDir.resolve("HEAD"), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
                 runner.run(GitInvocation("init", listOf("--quiet", "--bare", gitDir.toString())))

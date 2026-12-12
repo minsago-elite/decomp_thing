@@ -2,6 +2,7 @@ package decompengine.git
 
 import decompengine.git.GitStorage.hex
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -21,12 +22,16 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.security.SecureRandom
 import java.time.Clock
 import java.time.Instant
+import java.util.Base64
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
-enum class GitOperationAction(val wireName: String) { INIT("git.init"), ATTACH("git.attach") }
+enum class GitOperationAction(val wireName: String, val workspace: Boolean = false) {
+    INIT("git.init"), ATTACH("git.attach"),
+    STAGE("git.stage", true), UNSTAGE("git.unstage", true), COMMIT("git.commit", true),
+}
 
 enum class GitOperationState(val wireName: String, val terminal: Boolean) {
     QUEUED("queued", false), RUNNING("running", false), COMPLETED("completed", true), FAILED("failed", true),
@@ -89,7 +94,7 @@ data class GitRepositoryRecord(
 }
 
 /** Read view of one registered repository plus its current bounded observation. */
-data class GitWorkspaceView(val record: GitRepositoryRecord, val observation: GitWorkspaceObservation)
+data class GitWorkspaceView(val record: GitRepositoryRecord, val observation: GitWorkspaceObservation, val mapping: GitMappingView? = null)
 
 data class GitRepositoryListing(val repositories: List<GitRepositoryRecord>, val operations: List<GitOperationRecord>)
 
@@ -126,6 +131,8 @@ data class GitRepositoryPolicy(
     val objectFormat: GitObjectFormat = GitObjectFormat.SHA1,
     val identityName: String = "Decomp Workbench",
     val identityEmail: String = "workbench@localhost.invalid",
+    /** No signing capability exists yet; a policy that requires signatures refuses every commit. */
+    val requireSignedCommits: Boolean = false,
 ) {
     init {
         require(GitRefNames.isPlausibleBranchName(defaultBranch) && objectFormat != GitObjectFormat.UNKNOWN)
@@ -161,7 +168,9 @@ data class GitRetentionReason(val code: String, val message: String) {
 }
 
 /** Crash points for recovery tests; a crash leaves records and staging exactly as a process death would. */
-enum class GitOperationCrashPoint { AFTER_RUNNING, AFTER_STAGING, BEFORE_PUBLISH, AFTER_PUBLISH }
+enum class GitOperationCrashPoint { AFTER_RUNNING, AFTER_STAGING, BEFORE_PUBLISH, AFTER_PUBLISH, AFTER_SNAPSHOT_CAPTURE,
+    AFTER_WORKSPACE_VALIDATION, AFTER_WORKSPACE_CAPTURE, BEFORE_WORKSPACE_ADMISSION_JOURNAL_RENAME,
+    AFTER_WORKSPACE_RETIREMENT, AFTER_WORKSPACE_ADMISSION_REPLACEMENT }
 internal class SimulatedGitCrash : Error("simulated process death")
 
 /**
@@ -180,6 +189,7 @@ class ManagedGitRepositories(
     private val clock: Clock = Clock.systemUTC(),
     private val crash: (GitOperationCrashPoint) -> Unit = {},
     private val importLimits: GitCheckoutLimits = GitCheckoutLimits(),
+    private val acceptance: GitAcceptanceResolver = GitAcceptanceResolver { _, _, _ -> "not-evaluated" to null },
     /** How long [close] waits for the Git worker to stop before reporting it still running. */
     private val shutdownTimeout: java.time.Duration = java.time.Duration.ofSeconds(30),
 ) : AutoCloseable {
@@ -214,7 +224,7 @@ class ManagedGitRepositories(
         importLimits: GitCheckoutLimits = GitCheckoutLimits(),
         shutdownTimeout: java.time.Duration = java.time.Duration.ofSeconds(30),
         runnerFactory: (GitAvailability.Available, GitEnvironment) -> GitCommandRunner,
-    ) : this(storeRoot, availability, sources, importRoot, policy, clock, crash, importLimits, shutdownTimeout) {
+    ) : this(storeRoot, availability, sources, importRoot, policy, clock, crash, importLimits, shutdownTimeout = shutdownTimeout) {
         this.runnerFactory = runnerFactory
     }
 
@@ -259,6 +269,7 @@ class ManagedGitRepositories(
                         }
                     }
                 }
+                is GitStageRequest, is GitCommitRequest, is GitRetainedCommit -> throw IllegalArgumentException("workspace requests use requestWorkspace")
                 is GitRepositoryRequest.Attach -> {
                     val admitted = importRoot ?: throw ManagedGitException("IMPORT_UNAVAILABLE",
                         "Repository import is not configured on this server.")
@@ -431,7 +442,15 @@ class ManagedGitRepositories(
         if (observation.objectFormat != record.objectFormat) {
             throw ManagedGitException("REPOSITORY_CORRUPT", "The repository object format changed after registration.")
         }
-        return GitWorkspaceView(record, observation)
+        // A repository .gitignore can re-include a policy exclusion; report those files as ignored too.
+        val excluded = try {
+            GitTrackingPolicy.excluded(runner, observation.status.entries.filter { it.untracked }.mapNotNull { it.path.exact }, readOnly = true)
+        } catch (_: Exception) {
+            throw ManagedGitException("REPOSITORY_UNAVAILABLE", "The server-owned tracking policy could not be read within its bounds.")
+        }
+        val shown = if (excluded.isEmpty()) observation else observation.copy(status = observation.status.copy(
+            entries = observation.status.entries.map { if (it.untracked && it.path.exact in excluded) it.copy(untracked = false, ignored = true) else it }))
+        return GitWorkspaceView(record, shown, observation.head.objectId?.let { mappingView(jobId, record, it) })
     }
 
     /** True while a queued or running operation holds this job's repository. */
@@ -575,6 +594,7 @@ class ManagedGitRepositories(
             val record = when (val request = queued.request) {
                 is GitRepositoryRequest.Init -> initialize(queued, request, staging)
                 is GitRepositoryRequest.Attach -> import(queued, request, staging)
+                is GitStageRequest, is GitCommitRequest, is GitRetainedCommit -> error("workspace operations run separately")
             }
             crash(GitOperationCrashPoint.AFTER_STAGING)
             GitStorage.replaceAtomically(staging.resolve(RECORD), encode(record).toByteArray())
@@ -699,6 +719,313 @@ class ManagedGitRepositories(
         GitConfigurationAudit.requireManaged(runner, gitDir)
     }
 
+    // ---- Workspace mutations (#576, #577) -------------------------------------------------
+
+    /**
+     * Admit one stage, unstage or commit. Keyed replay precedes [precondition]; then the request's
+     * guards and selection are checked against a fresh observation under the job lock, and again
+     * by the executor immediately before Git runs, so a race with another tab, a worker or an
+     * external edit fails instead of committing something nobody reviewed.
+     */
+    fun requestWorkspace(jobId: String, repositoryId: String, request: GitRepositoryRequest, requestKey: String,
+        precondition: () -> Unit = {}): GitOperationAdmission {
+        require(request.action.workspace && request !is GitRetainedCommit)
+        val runner = requireRunner()
+        require(requestKey.matches(Regex("[A-Za-z0-9_-]{16,128}")))
+        val keyDigest = GitStorage.sha256("git-operations-post\n$jobId\n$repositoryId\n$requestKey")
+        synchronized(lock) {
+            if (closed) throw ManagedGitException("SERVER_DRAINING", "The server is stopping; no new Git operation was admitted.")
+            val directory = jobGitDirectory(jobId)
+            reconcile(jobId)
+            val operations = operations(jobId)
+            operations.firstOrNull { it.requestKeySha256 == keyDigest }?.let { existing ->
+                if (existing.request.digest != request.digest || existing.repositoryId != repositoryId) {
+                    throw ManagedGitException("IDEMPOTENCY_CONFLICT", "The request key was used for a different repository operation.")
+                }
+                return GitOperationAdmission(existing, replayed = true)
+            }
+            precondition()
+            val located = locate(jobId, repositoryId)
+            if (operations.any { !it.state.terminal }) {
+                throw ManagedGitException("WORKTREE_BUSY", "Another repository operation is still running for this job.")
+            }
+            val retirements = retirementCandidates(operations)
+            if (operations.size > MAX_OPERATIONS || operations.size - retirements.size >= MAX_OPERATIONS || executor.queue.remainingCapacity() == 0) {
+                throw ManagedGitException("QUOTA_EXCEEDED", "Repository operation capacity is exhausted. Review existing operations first.")
+            }
+            refusing { validate(runner, located, request) }
+            // Only an admission that has passed both capacity and all reviewed guards can
+            // retire replayable records. Keep the record count within its original bound.
+            val operation = GitOperationRecord(identity("operation"), jobId, repositoryId, located.record.worktreeId,
+                request.action, GitOperationState.QUEUED, 1, clock.instant(), null, null, null, QUEUED_WORKSPACE_MESSAGE, keyDigest, request)
+            persistWorkspaceAdmission(directory, operation, retirements)
+            active += operation.operationId
+            try {
+                executor.execute { executeWorkspace(operation, located) }
+            } catch (_: RejectedExecutionException) {
+                active -= operation.operationId
+                persist(directory, finish(operation, GitOperationState.FAILED, "QUOTA_EXCEEDED",
+                    "Repository operation capacity was exhausted before this operation started."))
+            }
+            return GitOperationAdmission(operations(jobId).single { it.operationId == operation.operationId }, replayed = false)
+        }
+    }
+
+    /** Wait briefly for a just-admitted operation so small actions answer with their outcome. */
+    fun awaitOperation(jobId: String, repositoryId: String, operationId: String, timeoutMillis: Long): GitOperationRecord {
+        val deadline = System.currentTimeMillis() + timeoutMillis
+        while (System.currentTimeMillis() < deadline && synchronized(lock) { operationId in active }) Thread.sleep(10)
+        return operation(jobId, repositoryId, operationId)
+    }
+
+    private fun <T> refusing(block: () -> T): T = try { block() } catch (refusal: GitOperationRefusal) {
+        throw ManagedGitException(refusal.code, refusal.message ?: "The repository operation was refused.")
+    } catch (failure: GitRepositoryException) {
+        throw ManagedGitException(failure.code, failure.message ?: "The repository could not be read.")
+    }
+
+    /** Guards, selection and policy for one workspace request against the current observation. */
+    private fun validate(runner: GitCommandRunner, located: Located, request: GitRepositoryRequest): GitWorkspaceObservation {
+        val observation = GitRepositoryInspector.inspect(runner, located.gitDir, located.workTree)
+        when (request) {
+            is GitStageRequest -> {
+                if (request.worktreeId != located.record.worktreeId) GitWorkspaceMutations.refuse("NOT_FOUND", "The work tree is not registered.")
+                GitWorkspaceMutations.checkGuards(located.record, observation, request.guards)
+                val entries = GitWorkspaceMutations.select(located.record, observation, request.fileIds, request.stage)
+                if (request.stage) {
+                    val paths = entries.flatMap { listOfNotNull(it.path.exact, it.originalPath?.exact) }
+                    if (GitTrackingPolicy.excluded(runner, paths).isNotEmpty()) {
+                        GitWorkspaceMutations.refuse("EXCLUDED_PATH", "A selected file is excluded by the source-only tracking policy and cannot be staged.")
+                    }
+                }
+            }
+            is GitCommitRequest -> {
+                if (request.worktreeId != located.record.worktreeId) GitWorkspaceMutations.refuse("NOT_FOUND", "The work tree is not registered.")
+                GitWorkspaceMutations.validateMessage(request.message)
+                if (policy.requireSignedCommits) GitWorkspaceMutations.refuse("SIGNING_UNAVAILABLE",
+                    "Policy requires signed commits, but this server has no signing capability. Nothing was committed.")
+                GitWorkspaceMutations.checkGuards(located.record, observation, request.guards)
+                GitWorkspaceMutations.requireCommittableIndex(runner, located.gitDir, located.workTree, observation.head.objectId)
+                GitWorkspaceMutations.requireStagedSet(located.record, observation, request.fileIds)
+            }
+            else -> error("not a workspace request")
+        }
+        return observation
+    }
+
+    private fun executeWorkspace(queued: GitOperationRecord, located: Located) {
+        val directory = root.resolve(queued.jobId).resolve("git")
+        val staging = directory.resolve("staging").resolve(queued.operationId)
+        var current = queued
+        var publishedCommit: String? = null
+        var publicationAttempted = false
+        try {
+            val runner = requireRunner()
+            current = synchronized(lock) { advance(directory, current, GitOperationState.RUNNING, RUNNING_WORKSPACE_MESSAGE) }
+            crash(GitOperationCrashPoint.AFTER_RUNNING)
+            var result: String? = null
+            var message = completedMessage(queued.action)
+            when (val request = queued.request) {
+                is GitStageRequest -> {
+                    GitStorage.deleteTree(staging)
+                    GitStorage.directories(directory, "staging", queued.operationId)
+                    GitStorage.forceDirectory(staging.parent)
+                    GitStorage.forceDirectory(directory)
+                    GitWorkspaceMutations.withWorkspaceLocks(runner, located.gitDir, staging, queued.operationId, located.record.objectFormat) {
+                        // External Git writers obey index.lock, not our JVM lease. Validation,
+                        // private mutation and atomic publication all live inside that lock.
+                        val reviewed = synchronized(lock) { validate(runner, located, request) }
+                        val entries = GitWorkspaceMutations.select(located.record, reviewed, request.fileIds, request.stage)
+                        crash(GitOperationCrashPoint.AFTER_WORKSPACE_VALIDATION)
+                        val index = staging.resolve("reviewed-index")
+                        if (Files.exists(located.gitDir.resolve("index"), NOFOLLOW_LINKS)) {
+                            Files.copy(located.gitDir.resolve("index"), index)
+                        }
+                        if (request.stage) {
+                            // Ordinary status can hide skip-worktree entries as well as submodules.
+                            // Check every private-index path before update-index can remove an
+                            // unselected entry during a file/directory replacement.
+                            GitWorkspaceMutations.requireNoStagedGitlinks(runner, located.gitDir, located.workTree,
+                                request.guards.expectedHeadObjectId, index)
+                            GitWorkspaceMutations.requireNoIndexPathConflicts(
+                                runner, located.gitDir, located.workTree, index, entries,
+                            )
+                            GitWorkspaceMutations.stage(runner, located.gitDir, located.workTree, entries, reviewed, staging, index) {
+                                crash(GitOperationCrashPoint.AFTER_WORKSPACE_CAPTURE)
+                            }
+                        } else {
+                            // Ordinary status deliberately hides gitlinks. Reset uses pathspec
+                            // semantics, so hidden staged gitlinks must block publication too.
+                            GitWorkspaceMutations.requireNoStagedGitlinks(runner, located.gitDir, located.workTree,
+                                request.guards.expectedHeadObjectId, index)
+                            GitWorkspaceMutations.unstage(runner, located.gitDir, located.workTree, entries, request.guards.expectedHeadObjectId, index)
+                        }
+                        if (GitRepositoryInspector.head(runner, located.gitDir, reviewed.objectFormat) != reviewed.head) {
+                            GitWorkspaceMutations.refuse("REF_CHANGED", "The reviewed HEAD changed. Nothing was staged; read the current state first.")
+                        }
+                        GitWorkspaceMutations.publishIndex(located.gitDir, index)
+                    }
+                }
+                is GitCommitRequest -> {
+                    GitStorage.deleteTree(staging)
+                    GitStorage.directories(directory, "staging", queued.operationId)
+                    // Retain the operation directory itself before publishing witnessed lock names.
+                    GitStorage.forceDirectory(staging.parent)
+                    GitStorage.forceDirectory(directory)
+                    GitWorkspaceMutations.withCommitLocks(located.gitDir, staging, queued.operationId) {
+                        val reviewed = synchronized(lock) { validate(runner, located, request) }
+                        val messageFile = staging.resolve("message")
+                        Files.writeString(messageFile, request.message)
+                        val commit = GitWorkspaceMutations.createCommit(runner, located.gitDir, located.workTree, messageFile, policy, reviewed)
+                        crash(GitOperationCrashPoint.AFTER_STAGING)
+                        publicationAttempted = true
+                        GitWorkspaceMutations.publishCommit(runner, located.gitDir, staging, reviewed.head, reviewed.objectFormat, commit) {
+                            publishedCommit = commit
+                        }
+                    }
+                    result = checkNotNull(publishedCommit)
+                    crash(GitOperationCrashPoint.AFTER_PUBLISH)
+                    // Mapping is optional. Its IO must never turn a published commit into an
+                    // apparently uncommitted failure, and HEAD may already name another commit.
+                    val mapping = try {
+                        val after = GitRepositoryInspector.inspect(runner, located.gitDir, located.workTree)
+                        recordMapping(runner, located, result, after.dirty)
+                    } catch (_: Exception) { null }
+                    if (mapping == null) {
+                        message += " The reconstruction revision mapping could not be confirmed; treat this commit as not mapped until refreshed."
+                    }
+                }
+                else -> error("not a workspace request")
+            }
+            synchronized(lock) { current = finish(current, GitOperationState.COMPLETED, null, message, result); persist(directory, current) }
+        } catch (_: SimulatedGitCrash) {
+            synchronized(lock) { active -= queued.operationId }
+            return
+        } catch (failure: Throwable) {
+            val (code, message) = when (failure) {
+                is GitOperationRefusal -> failure.code to (failure.message ?: "")
+                is GitRepositoryException -> failure.code to (failure.message ?: "")
+                is ManagedGitException -> failure.code to (failure.message ?: "")
+                is GitCommandException -> if (failure.kind == GitCommandException.Kind.INTERRUPTED) "INTERRUPTED" to INTERRUPTED_MESSAGE
+                    else "REPOSITORY_UNAVAILABLE" to "Git did not complete within its bounds. Read the current status before trying again."
+                else -> "STORAGE_FAILED" to "Repository storage could not be written. Read the current status before trying again."
+            }
+            synchronized(lock) {
+                current = if (publishedCommit != null || (publicationAttempted && failure !is GitOperationRefusal)) {
+                    finish(current, GitOperationState.RECOVERY_REQUIRED, "COMMIT_OUTCOME_REQUIRES_REVIEW",
+                        "Commit publication was attempted before an error. Inspect history before any new commit.", publishedCommit)
+                } else finish(current, if (code == "INTERRUPTED") GitOperationState.INTERRUPTED else GitOperationState.FAILED, code, message.take(500))
+                try { persist(directory, current) } catch (_: Exception) { /* reconciled after restart */ }
+            }
+        } finally {
+            try { GitStorage.deleteTree(staging) } catch (_: Exception) { /* removed by reconciliation */ }
+            synchronized(lock) { active -= queued.operationId }
+        }
+    }
+
+    // TODO(#509, PR #1694): once JobRetentionHold lands, hold the job while its work tree is dirty or
+    // it has commits without a published mapping, so retention never deletes unpublished Git work.
+
+    /**
+     * Record a commit-to-revision mapping only when the commit tree holds exactly the copied bytes of
+     * the repository's candidate snapshot. Any other commit is a new candidate and stays unmapped.
+     */
+    private fun recordMapping(runner: GitCommandRunner, located: Located, commit: String, dirty: Boolean): GitMappingRecord? {
+        val record = located.record
+        val revisionId = record.candidateRevisionId ?: return null
+        val runId = record.runId ?: return null
+        val sourceSha256 = record.sourceSha256 ?: return null
+        val snapshot = try { sources.resolve(record.jobId, runId, revisionId) } catch (_: Exception) { return null }
+        if (snapshot.sourceSha256 != sourceSha256) return null
+        val capture = GitWorkspaceMutations.captureSnapshot(snapshot.directory, record.objectFormat) ?: return null
+        crash(GitOperationCrashPoint.AFTER_SNAPSHOT_CAPTURE)
+        // Bind the entire file set to initialization, including undeclared copied source files.
+        // Canonical commitments and Git blob IDs must describe the exact same captured bytes.
+        if (GitSourceCopy.manifestDigest(capture.commitments.mapValues { it.value.sha256 }) != record.sourceManifestSha256 ||
+            snapshot.commitments.any { (path, commitment) -> capture.commitments[path] != commitment }) return null
+        // Policy-excluded files are copied but can never be committed, so they are not expected.
+        val expected = capture.blobs - GitTrackingPolicy.excluded(runner, capture.blobs.keys)
+        val actual = GitWorkspaceMutations.commitBlobs(runner, located.gitDir, record.objectFormat, commit) ?: return null
+        if (expected != actual) return null
+        val mapping = GitMappingRecord(record.repositoryId, commit, revisionId, sourceSha256, clock.instant(), dirty)
+        val mappings = GitStorage.directories(located.gitDir.parent, "mappings")
+        GitStorage.replaceAtomically(mappings.resolve("$commit.json"), GitWorkspaceMutations.encodeMapping(mapping).toByteArray())
+        return mapping
+    }
+
+    /** The recorded mapping for one object with acceptance derived from canonical job evidence. */
+    private fun mappingView(jobId: String, record: GitRepositoryRecord, objectId: String): GitMappingView? {
+        if (record.objectFormat.objectIdOrNull(objectId) == null) return null
+        val file = root.resolve(jobId).resolve("git/repositories").resolve(record.repositoryId).resolve("mappings").resolve("$objectId.json")
+        if (!Files.isRegularFile(file, NOFOLLOW_LINKS)) return null
+        val mapping = GitWorkspaceMutations.decodeMapping(record.repositoryId, objectId,
+            try { GitStorage.read(file, MAX_RECORD_BYTES) } catch (_: IOException) { return null }) ?: return null
+        val (state, artifact) = try { acceptance.acceptance(jobId, mapping.revisionId, mapping.sourceSha256) } catch (_: Exception) { "unknown" to null }
+        return GitMappingView(mapping, state, artifact.takeIf { state == "accepted" })
+    }
+
+    /** Mappings for listed commits; absent records stay null rather than being inferred. */
+    fun mappings(jobId: String, repositoryId: String, objectIds: Collection<String>): Map<String, GitMappingView> {
+        val record = repository(jobId, repositoryId)
+        return objectIds.mapNotNull { objectId -> mappingView(jobId, record, objectId)?.let { objectId to it } }.toMap()
+    }
+
+    /**
+     * After a restart a workspace operation is never repeated. Stage and unstage may have partly
+     * updated the index, so they become `interrupted` and status must be re-read. A commit is
+     * `interrupted` while HEAD is still the reviewed parent and no unproven Git locks remain;
+     * otherwise it is `recovery-required`. A moved HEAD is included because the commit may or
+     * may not be the requested one; external or legacy partial locks are never removed blindly.
+     */
+    private fun reconcileWorkspace(jobId: String, operation: GitOperationRecord): GitOperationRecord {
+        if (operation.action != GitOperationAction.COMMIT) {
+            // Stage/unstage use the same witnessed Git locks as commits. Reclaim only inodes
+            // proven to belong to this operation; never replay an interrupted index publication.
+            val record = repositories(jobId).singleOrNull { it.repositoryId == operation.repositoryId }
+            if (record != null) {
+                val gitDir = root.resolve(jobId).resolve("git/repositories").resolve(record.repositoryId).resolve(GIT_DIR)
+                GitWorkspaceMutations.reclaimCommitLocks(gitDir,
+                    root.resolve(jobId).resolve("git/staging").resolve(operation.operationId), operation.operationId)
+            }
+            return finish(operation, GitOperationState.INTERRUPTED, "INTERRUPTED",
+                "Interrupted by a server restart. Review the current index before a new request.")
+        }
+        val guards = (operation.request as? GitRetainedCommit)?.guards
+        val head = try {
+            val runner = requireRunner()
+            // Reconciliation runs inside reconcile(); read the registration directly, never through locate().
+            val record = repositories(jobId).single { it.repositoryId == operation.repositoryId }
+            val gitDir = root.resolve(jobId).resolve("git/repositories").resolve(record.repositoryId).resolve(GIT_DIR)
+            val observed = GitRepositoryInspector.head(runner, gitDir, record.objectFormat)
+            GitWorkspaceMutations.reclaimCommitLocks(gitDir, root.resolve(jobId).resolve("git/staging").resolve(operation.operationId), operation.operationId)
+            val lockNames = listOf("index.lock", "HEAD.lock") + listOfNotNull(observed.refName?.let { "$it.lock" })
+            if (lockNames.any { Files.exists(gitDir.resolve(it), NOFOLLOW_LINKS) }) {
+                return finish(operation, GitOperationState.RECOVERY_REQUIRED, "COMMIT_LOCKS_REQUIRE_REVIEW",
+                    "Interrupted by a server restart with a Git lock whose ownership could not be confirmed. Inspect the repository and its writers before a new request.",
+                    observed.objectId.takeIf { it != guards?.expectedHeadObjectId })
+            }
+            observed.objectId
+        } catch (_: Exception) { return finish(operation, GitOperationState.RECOVERY_REQUIRED, "HEAD_UNKNOWN",
+            "Interrupted by a server restart and HEAD could not be read. Inspect the repository before a new request.") }
+        return if (head == guards?.expectedHeadObjectId) finish(operation, GitOperationState.INTERRUPTED, "INTERRUPTED",
+            "Interrupted by a server restart before a commit was created. Review the staged files and commit again explicitly.")
+        else finish(operation, GitOperationState.RECOVERY_REQUIRED, "HEAD_MOVED",
+            "Interrupted by a server restart after HEAD moved. Inspect the latest history entry before any new commit.", head)
+    }
+
+    private fun encodeGuards(guards: GitGuards) = buildJsonObject {
+        put("repositoryVersion", guards.repositoryVersion); put("worktreeVersion", guards.worktreeVersion)
+        put("expectedHeadObjectId", guards.expectedHeadObjectId?.let(::JsonPrimitive) ?: JsonNull)
+        put("expectedRefId", guards.expectedRefId?.let(::JsonPrimitive) ?: JsonNull)
+        put("expectedRefObjectId", guards.expectedRefObjectId?.let(::JsonPrimitive) ?: JsonNull)
+    }
+
+    private fun decodeGuards(value: JsonObject) = GitGuards(value.text("repositoryVersion"), value.text("worktreeVersion"),
+        value.nullableText("expectedHeadObjectId"), value.nullableText("expectedRefId"), value.nullableText("expectedRefObjectId"))
+
+    private fun fileIds(request: JsonObject): List<String> = (request.getValue("fileIds") as kotlinx.serialization.json.JsonArray)
+        .map { (it as JsonPrimitive).also { primitive -> require(primitive.isString) }.content }
+
     // ---- Recovery -------------------------------------------------------------------------
 
     /**
@@ -712,10 +1039,27 @@ class ManagedGitRepositories(
         if (jobId in reconciled) return
         val directory = root.resolve(jobId).resolve("git")
         if (Files.isDirectory(directory, NOFOLLOW_LINKS)) {
-            val published = repositories(jobId).associateBy { it.operationId }
+            val registered = repositories(jobId)
+            val published = registered.associateBy { it.operationId }
+            // Recovery is the sole authority for the explicit legacy-attributes upgrade.
+            // Audit every registered repository before changing any operation or staging
+            // evidence. In particular, workspace recovery may invoke Git and reclaim locks.
+            if (registered.isNotEmpty()) {
+                val prepared = runner ?: requireRunner()
+                for (repository in registered) {
+                    GitConfigurationAudit.migrateLegacyAttributes(prepared,
+                        directory.resolve("repositories").resolve(repository.repositoryId).resolve(GIT_DIR))
+                }
+            }
+            recoverWorkspaceAdmission(jobId, directory.resolve("operations"))
             for (operation in operations(jobId)) {
                 if (operation.state.terminal || operation.operationId in active) continue
                 val staging = directory.resolve("staging").resolve(operation.operationId)
+                if (operation.action.workspace) {
+                    persist(directory, reconcileWorkspace(jobId, operation))
+                    try { GitStorage.deleteTree(staging) } catch (_: Exception) { /* retained for inspection */ }
+                    continue
+                }
                 val recovered = published[operation.operationId]?.let { repository ->
                     finish(operation, GitOperationState.COMPLETED, null,
                         "Publication finished before the server restarted; the repository is available.", repository.initialHeadObjectId)
@@ -739,14 +1083,6 @@ class ManagedGitRepositories(
                 }
             }
         }
-        // Recovery is the sole authority for the explicit legacy-attributes upgrade.
-        if (Files.isDirectory(directory, NOFOLLOW_LINKS)) {
-            val prepared = runner ?: requireRunner()
-            for (repository in repositories(jobId)) {
-                GitConfigurationAudit.migrateLegacyAttributes(prepared,
-                    directory.resolve("repositories").resolve(repository.repositoryId).resolve(GIT_DIR))
-            }
-        }
         reconciled += jobId
     }
 
@@ -768,7 +1104,9 @@ class ManagedGitRepositories(
     private fun requireRunner(): GitCommandRunner = when (val current = availability) {
         is GitAvailability.Unavailable -> throw ManagedGitException("CAPABILITY_UNAVAILABLE", current.message)
         is GitAvailability.Available -> synchronized(lock) {
-            runner ?: try { runnerFactory(current, GitEnvironment.prepare(root.resolve(".git-runtime"))) } catch (_: Exception) {
+            runner ?: try {
+                runnerFactory(current, GitEnvironment.prepare(root.resolve(".git-runtime"))).also(GitTrackingPolicy::prepare)
+            } catch (_: Exception) {
                 throw ManagedGitException("CAPABILITY_UNAVAILABLE", "The server-owned Git runtime directory is unavailable.")
             }.also { runner = it }
         }
@@ -795,6 +1133,147 @@ class ManagedGitRepositories(
     private fun persist(directory: Path, operation: GitOperationRecord) {
         val operations = GitStorage.directories(directory, "operations")
         GitStorage.replaceAtomically(operations.resolve("${operation.operationId}.json"), encode(operation).toByteArray())
+    }
+
+    /**
+     * Routine work-tree operations must not use up the job's record quota. When the next
+     * admission would reach it, the oldest terminal work-tree records are retired so that the
+     * newest `MAX_OPERATIONS - 1` stay replayable by their keys. Initialization and import
+     * records are never retired. A retired key that is sent again is admitted as a new request,
+     * and its reviewed guards then refuse it unless the state it was reviewed against still
+     * holds.
+     */
+    private fun retirementCandidates(operations: List<GitOperationRecord>): List<GitOperationRecord> {
+        val excess = operations.size - (MAX_OPERATIONS - 1)
+        if (excess <= 0) return emptyList()
+        // A recovery-required record awaits an operator and keeps its staging tree; it is never retired.
+        return operations.filter { it.action.workspace && it.state.terminal && it.state != GitOperationState.RECOVERY_REQUIRED }
+            .sortedBy { it.createdAt }.take(excess)
+    }
+
+    /**
+     * Write a bounded durable undo journal before retiring any record. The original strict
+     * record quota stays intact: old names disappear before the new name is published. Until
+     * the journal is removed durably, no operation is exposed or dispatched.
+     */
+    private fun persistWorkspaceAdmission(directory: Path, operation: GitOperationRecord, retirements: List<GitOperationRecord>) {
+        if (retirements.isEmpty()) {
+            persist(directory, operation)
+            return
+        }
+        require(retirements.size <= MAX_ADMISSION_RETIREMENTS)
+        val operations = GitStorage.directories(directory, "operations")
+        val journal = operations.resolve(ADMISSION_JOURNAL)
+        val staging = operations.resolve(ADMISSION_STAGING)
+        val replacement = encode(operation).toByteArray()
+        require(replacement.size <= MAX_RECORD_BYTES)
+        fun entry(id: String, bytes: ByteArray) = buildJsonObject {
+            put("operationId", id)
+            put("record", Base64.getEncoder().encodeToString(bytes))
+        }
+        val retained = retirements.map { record ->
+            entry(record.operationId, GitStorage.read(operations.resolve("${record.operationId}.json"), MAX_RECORD_BYTES))
+        }
+        val journalBytes = buildJsonObject {
+            put("schemaVersion", 1)
+            put("replacement", entry(operation.operationId, replacement))
+            put("retired", JsonArray(retained))
+        }.toString().toByteArray()
+        require(journalBytes.size <= MAX_ADMISSION_JOURNAL_BYTES)
+        // Disallow reads/admission if either the write or rollback fails. Explicit audited
+        // recovery must finish the transaction before the job becomes readable again.
+        reconciled.remove(operation.jobId)
+        check(Files.notExists(journal, NOFOLLOW_LINKS) && Files.notExists(staging, NOFOLLOW_LINKS))
+        try {
+            GitStorage.replaceAtomicallyFromStaging(journal, staging, journalBytes) {
+                crash(GitOperationCrashPoint.BEFORE_WORKSPACE_ADMISSION_JOURNAL_RENAME)
+            }
+            for (record in retirements) Files.delete(operations.resolve("${record.operationId}.json"))
+            GitStorage.forceDirectory(operations)
+            crash(GitOperationCrashPoint.AFTER_WORKSPACE_RETIREMENT)
+            GitStorage.replaceAtomicallyFromStaging(operations.resolve("${operation.operationId}.json"), staging, replacement)
+            crash(GitOperationCrashPoint.AFTER_WORKSPACE_ADMISSION_REPLACEMENT)
+            Files.delete(journal)
+            GitStorage.forceDirectory(operations)
+            reconciled += operation.jobId
+        } catch (failure: Exception) {
+            try {
+                recoverWorkspaceAdmission(operation.jobId, operations)
+                // If the marker was already removed, keep the job unreconciled: the replacement
+                // may have been published durably but has not been dispatched.
+                if (Files.notExists(operations.resolve("${operation.operationId}.json"), NOFOLLOW_LINKS)) {
+                    reconciled += operation.jobId
+                }
+            } catch (rollback: Exception) { failure.addSuppressed(rollback) }
+            throw failure
+        }
+    }
+
+    /** Undo an unacknowledged admission, including a crash after replacement but before commit. */
+    private fun recoverWorkspaceAdmission(jobId: String, operations: Path) {
+        val journal = operations.resolve(ADMISSION_JOURNAL)
+        val staging = operations.resolve(ADMISSION_STAGING)
+        if (Files.notExists(operations, NOFOLLOW_LINKS)) return
+        try {
+            require(Files.isDirectory(operations, NOFOLLOW_LINKS))
+            // The admission lock serializes this single reserved name. A pre-rename file
+            // is never authoritative, even when the durable journal has not yet appeared.
+            if (!Files.notExists(staging, NOFOLLOW_LINKS)) {
+                require(Files.isRegularFile(staging, NOFOLLOW_LINKS))
+                Files.delete(staging)
+                GitStorage.forceDirectory(operations)
+            }
+            if (Files.notExists(journal, NOFOLLOW_LINKS)) return
+            val value = Json.parseToJsonElement(GitStorage.read(journal, MAX_ADMISSION_JOURNAL_BYTES).toString(Charsets.UTF_8)).jsonObject
+            require(value.keys == setOf("schemaVersion", "replacement", "retired") && value.int("schemaVersion") == 1)
+            fun entry(value: JsonElement): Pair<GitOperationRecord, ByteArray> {
+                val item = value.jsonObject
+                require(item.keys == setOf("operationId", "record"))
+                val id = item.text("operationId")
+                require(id.matches(OPERATION_ID))
+                val bytes = Base64.getDecoder().decode(item.text("record"))
+                require(bytes.size in 1..MAX_RECORD_BYTES)
+                return decodeOperation(jobId, id, bytes) to bytes
+            }
+            val (replacement, replacementBytes) = entry(value.getValue("replacement"))
+            val retiredArray = value.getValue("retired") as JsonArray
+            require(retiredArray.size in 1..MAX_ADMISSION_RETIREMENTS)
+            val retired = retiredArray.map(::entry)
+            require(replacement.action.workspace && replacement.state == GitOperationState.QUEUED && replacement.revision == 1)
+            require(retired.all { (record, _) ->
+                record.action.workspace && record.state.terminal && record.state != GitOperationState.RECOVERY_REQUIRED
+            })
+            val entries = retired + (replacement to replacementBytes)
+            require(entries.map { it.first.operationId }.toSet().size == entries.size)
+            fun file(record: GitOperationRecord) = operations.resolve("${record.operationId}.json")
+            // Check every surviving name before modifying anything. A conflicting record or
+            // corrupt journal refuses recovery rather than replacing unrelated evidence.
+            for ((record, bytes) in entries) {
+                val path = file(record)
+                if (!Files.notExists(path, NOFOLLOW_LINKS)) {
+                    require(GitStorage.read(path, MAX_RECORD_BYTES).contentEquals(bytes))
+                }
+            }
+            val replacementPresent = Files.exists(file(replacement), NOFOLLOW_LINKS)
+            val missing = retired.count { (record, _) -> Files.notExists(file(record), NOFOLLOW_LINKS) }
+            val count = Files.newDirectoryStream(operations).use { files ->
+                files.filter { OPERATION_ID.matches(it.fileName.toString().removeSuffix(".json")) && it.fileName.toString().endsWith(".json") }
+                    .take(MAX_OPERATIONS + 1).count()
+            }
+            // Even rollback remains within the same strict admitted operation-record quota.
+            require(count <= MAX_OPERATIONS && count - (if (replacementPresent) 1 else 0) + missing <= MAX_OPERATIONS)
+            Files.deleteIfExists(file(replacement))
+            GitStorage.forceDirectory(operations)
+            for ((record, bytes) in retired) {
+                if (Files.notExists(file(record), NOFOLLOW_LINKS)) {
+                    GitStorage.replaceAtomicallyFromStaging(file(record), staging, bytes)
+                }
+            }
+            Files.delete(journal)
+            GitStorage.forceDirectory(operations)
+        } catch (_: Exception) {
+            throw ManagedGitException("STORAGE_FAILED", "A repository admission journal could not be recovered. Preserve storage and inspect it.")
+        }
     }
 
     private fun operations(jobId: String): List<GitOperationRecord> {
@@ -835,6 +1314,20 @@ class ManagedGitRepositories(
                 put("initialBranch", request.initialBranch?.let(::JsonPrimitive) ?: JsonNull)
             }
             is GitRepositoryRequest.Attach -> buildJsonObject { put("sourceName", request.sourceName) }
+            is GitStageRequest -> buildJsonObject {
+                put("worktreeId", request.worktreeId); put("guards", encodeGuards(request.guards))
+                put("fileIds", kotlinx.serialization.json.JsonArray(request.fileIds.map(::JsonPrimitive)))
+            }
+            is GitCommitRequest -> buildJsonObject {
+                put("worktreeId", request.worktreeId); put("guards", encodeGuards(request.guards))
+                put("fileIds", kotlinx.serialization.json.JsonArray(request.fileIds.map(::JsonPrimitive)))
+                put("messageSha256", GitStorage.sha256(request.message))
+            }
+            is GitRetainedCommit -> buildJsonObject {
+                put("worktreeId", request.worktreeId); put("guards", encodeGuards(request.guards))
+                put("fileIds", kotlinx.serialization.json.JsonArray(request.fileIds.map(::JsonPrimitive)))
+                put("messageSha256", request.messageSha256)
+            }
         })
     }.toString()
 
@@ -851,7 +1344,12 @@ class ManagedGitRepositories(
     }.toString()
 
     private fun decodeOperation(jobId: String, operationId: String, file: Path): GitOperationRecord = try {
-        val bytes = GitStorage.read(file, MAX_RECORD_BYTES)
+        decodeOperation(jobId, operationId, GitStorage.read(file, MAX_RECORD_BYTES))
+    } catch (_: Exception) {
+        throw ManagedGitException("STORAGE_FAILED", "A repository operation record is unreadable. Preserve storage and inspect it.")
+    }
+
+    private fun decodeOperation(jobId: String, operationId: String, bytes: ByteArray): GitOperationRecord = try {
         val value = Json.parseToJsonElement(bytes.toString(Charsets.UTF_8)).jsonObject
         require(value.int("schemaVersion") == 1 && value.text("operationId") == operationId && value.text("jobId") == jobId)
         val action = GitOperationAction.entries.single { it.wireName == value.text("action") }
@@ -859,6 +1357,11 @@ class ManagedGitRepositories(
             when (action) {
                 GitOperationAction.INIT -> GitRepositoryRequest.Init(request.text("runId"), request.text("revisionId"), request.nullableText("initialBranch"))
                 GitOperationAction.ATTACH -> GitRepositoryRequest.Attach(request.text("sourceName"))
+                GitOperationAction.STAGE, GitOperationAction.UNSTAGE -> GitStageRequest(request.text("worktreeId"),
+                    decodeGuards(request.getValue("guards").jsonObject), fileIds(request), action == GitOperationAction.STAGE)
+                // The message itself is kept only for execution; a retained record proves its digest.
+                GitOperationAction.COMMIT -> GitRetainedCommit(request.text("worktreeId"), decodeGuards(request.getValue("guards").jsonObject),
+                    fileIds(request), request.text("messageSha256"))
             }
         }
         GitOperationRecord(operationId, jobId, value.text("repositoryId").also { require(it.matches(ID)) },
@@ -893,6 +1396,9 @@ class ManagedGitRepositories(
     private fun completedMessage(action: GitOperationAction) = when (action) {
         GitOperationAction.INIT -> "Initialized without a commit. Every copied source file is untracked until an explicit commit."
         GitOperationAction.ATTACH -> "Imported branches, tags and objects into an isolated managed copy. Imported configuration, hooks and submodules were not copied."
+        GitOperationAction.STAGE -> "Staged exactly the selected files. Nothing was committed."
+        GitOperationAction.UNSTAGE -> "Unstaged exactly the selected files. Work-tree contents were not changed."
+        GitOperationAction.COMMIT -> "Committed exactly the reviewed staged files. A commit records source state; it is not validation or acceptance."
     }
 
     internal companion object {
@@ -903,12 +1409,20 @@ class ManagedGitRepositories(
         const val MAX_LISTED_OPERATIONS = 20
         const val MAX_QUEUED = 8
         const val MAX_RECORD_BYTES = 16 * 1024
+        private const val ADMISSION_JOURNAL = ".admission-journal.json"
+        private const val ADMISSION_STAGING = ".admission-staging.tmp"
+        // A valid admission owns at most MAX_OPERATIONS records; at most one retires.
+        private const val MAX_ADMISSION_RETIREMENTS = 1
+        private const val MAX_ADMISSION_JOURNAL_BYTES = (MAX_ADMISSION_RETIREMENTS + 1) * (MAX_RECORD_BYTES * 2 + 256)
+        private val OPERATION_ID = Regex("operation_[0-9a-f]{32}")
         /** Local branch/tag tips inspected for unpushed work; excess tips retain conservatively. */
         const val MAX_RETENTION_BRANCHES = 256
         val JOB_ID = Regex("[a-f0-9]{32}")
         val ID = Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
         const val QUEUED_MESSAGE = "Queued. The repository becomes visible only after it is completely prepared."
         const val RUNNING_MESSAGE = "Preparing the repository in private staging."
+        const val QUEUED_WORKSPACE_MESSAGE = "Queued. Guards are rechecked immediately before Git runs."
+        const val RUNNING_WORKSPACE_MESSAGE = "Rechecking the reviewed state and applying the change."
         const val INTERRUPTED_MESSAGE = "Stopped before publication. No repository was published; start a new request explicitly."
         const val RESTART_MESSAGE = "Interrupted by a server restart before publication. No repository was published and the source snapshot was not changed. Start a new request explicitly."
         const val STAGING_RETAINED_MESSAGE = "Interrupted staging could not be removed. Preserve storage and inspect it before retrying."

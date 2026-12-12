@@ -199,7 +199,7 @@ data class GitInvocation(
     val limits: GitExecutionLimits = GitExecutionLimits(),
     /** Bounded standard input, written once and closed; null keeps stdin closed. */
     val input: ByteArray? = null,
-    /** Additional variables from a fixed allowlist (commit identity and dates only). */
+    /** Additional server-owned variables from a fixed allowlist (identity, dates and private index). */
     val variables: Map<String, String> = emptyMap(),
 ) {
     init {
@@ -218,11 +218,13 @@ data class GitInvocation(
 
     companion object {
         const val MAX_ARGUMENT_LENGTH = 4096
-        val VARIABLES = setOf("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE")
         val SUBCOMMANDS = setOf(
             "version", "init", "config", "check-ref-format", "rev-parse", "symbolic-ref", "for-each-ref",
-            "status", "read-tree", "fsck", "cat-file", "ls-files", "ls-tree", "check-ignore", "update-ref", "reflog", "log", "diff", "diff-tree",
+            "status", "read-tree", "fsck", "cat-file", "ls-files", "ls-tree", "check-ignore", "update-ref", "reflog",
+            "log", "diff", "diff-tree", "rm", "reset", "write-tree", "commit-tree", "hash-object", "update-index",
         )
+        val VARIABLES = setOf("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE",
+            "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE", "GIT_INDEX_FILE")
     }
 }
 
@@ -239,6 +241,9 @@ class GitCommandRunner internal constructor(
         // check-ignore takes plain path names and refuses pathspec magic, including `literal`.
         if (invocation.subcommand != "check-ignore") add("--literal-pathspecs")
         environment.configuration().forEach { (key, value) -> add("-c"); add("$key=$value") }
+        // The source-only policy must not inherit filesystem-dependent case behavior.
+        // Limit this override to check-ignore; ordinary repository operations retain their semantics.
+        if (invocation.subcommand == "check-ignore") { add("-c"); add("core.ignoreCase=true") }
         invocation.gitDir?.let { add("--git-dir=$it") }
         invocation.workTree?.let { add("--work-tree=$it") }
         add(invocation.subcommand)
