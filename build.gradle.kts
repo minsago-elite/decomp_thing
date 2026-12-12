@@ -918,6 +918,8 @@ val stageKotlinBootRuntime = tasks.register<Sync>("stageKotlinBootRuntime") {
     into(kotlinBootRuntimeDirectory)
     from(tasks.named("jar"))
     from(configurations.runtimeClasspath)
+    // The verified repository is read-only, but this staging directory is rebuilt in place.
+    filePermissions { unix("rw-r--r--") }
 }
 
 val generateKotlinBootClasspathReference = tasks.register("generateKotlinBootClasspathReference") {
@@ -1800,6 +1802,11 @@ val generateLlvmBehaviorHelperChecksum = tasks.register("generateLlvmBehaviorHel
 distributions {
     main {
         contents {
+            eachFile {
+                if (path.startsWith("lib/") && name.endsWith(".jar")) {
+                    permissions { unix("rw-r--r--") }
+                }
+            }
             from(frontendDirectory.file("THIRD_PARTY_NOTICES.txt")) {
                 into("docs")
                 rename { "frontend-THIRD_PARTY_NOTICES.txt" }
