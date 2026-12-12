@@ -465,6 +465,26 @@ class RecordedRepairValidationDiagnosticTest {
         assertTrue(failure.getValue("corpusSha256") != history.getValue("corpusSha256"))
         assertFalse(history.toString().contains("PRIVATE"))
     }
+    @Test fun `failed operation origin follows its own enclosing run without reading diagnostic bytes`() {
+        val snapshot = apiFailureSnapshot(apiFailureFixture())
+        val run = snapshot.runs.single()
+        val page = RepairRecordedHistoryPage.select(snapshot, RepairRecordedHistorySelection(), 20)
+        val capture = WebValidationHistoryCapture(RepairHistoryReadResult.recorded(snapshot), page)
+        for ((value, expected) in listOf(capture to "unknown", capture.copy(ownGraphRunId = run.identity.value) to "this-attempt",
+                capture.copy(inputSnapshot = snapshot) to "inherited",
+                capture.copy(ownGraphRunId = run.identity.value, inputSnapshot = snapshot) to "unknown")) {
+            val rows = webValidationHistory(apiJob, apiRun, value)
+                .getValue("items") as JsonArray
+            assertEquals(2, rows.size)
+            for (entry in rows) {
+                val row = entry as JsonObject
+                assertEquals(JsonPrimitive(expected), row.getValue("origin"))
+                assertEquals(JsonPrimitive(run.identity.value), row.getValue("ownerId"))
+            }
+            assertEquals(JsonPrimitive("run-baseline"), (rows[0] as JsonObject).getValue("ownerKind"))
+            assertEquals(JsonPrimitive("run-failure"), (rows[1] as JsonObject).getValue("ownerKind"))
+        }
+    }
     @Test fun `failed operation report identity binds both artifacts and cannot collide with normal baseline`() {
         val f = apiFailureFixture(); val report = failureReport(f)
         val changed = f.withRecord(f.record.copy(reason = GeneratedCValidationFailureReason.RESOURCE_EXHAUSTED))

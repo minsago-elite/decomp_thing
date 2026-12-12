@@ -719,6 +719,11 @@
       "valid": true
     },
     {
+      "file": "fixtures/invalid-validation-history-origin.json",
+      "valid": false,
+      "reason": "Validation owner origin must use a recorded attribution state."
+    },
+    {
       "file": "fixtures/invalid-validation-history-unrecorded-inspection.json",
       "valid": false
     },

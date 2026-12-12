@@ -502,14 +502,17 @@ class WebProductionWorkflowsTest {
         assertEquals("unavailable" to "HARNESS_NOT_CONFIGURED", state("workflow-reconstruct-agent"))
         assertEquals("unavailable" to "GHIDRA_MISSING", state("workflow-reconstruct-evidence-only"))
         assertEquals("unavailable" to "HARNESS_NOT_CONFIGURED", state("workflow-repair-agent"))
-        assertEquals("unsupported" to "WORKFLOW_NOT_IMPLEMENTED", state("workflow-build"))
+        // No standalone build/validate adapter has recorded validator history to link (#562).
+        for (kind in listOf("workflow-build", "workflow-validate")) {
+            assertEquals("unsupported" to "WORKFLOW_NOT_IMPLEMENTED", state(kind))
+            assertEquals(JsonNull, reported.getValue(kind).getValue("launch"))
+        }
         val repair = reported.getValue("workflow-repair-agent").getValue("launch").jsonObject
         assertEquals("recorded-required", repair.getValue("input").jsonPrimitive.content)
         assertEquals("false", repair.getValue("limitsAdjustable").jsonPrimitive.content)
         assertEquals("1", reported.getValue("workflow-repair-agent").getValue("agentContractVersion").jsonPrimitive.content)
         assertEquals(JsonNull, reported.getValue("workflow-reconstruct-evidence-only").getValue("agentContractVersion"))
         assertEquals("true", reported.getValue("workflow-explore-tools").getValue("launch").jsonObject.getValue("executesBinary").jsonPrimitive.content)
-        assertEquals(JsonNull, reported.getValue("workflow-build").getValue("launch"))
         val unknown = webWorkflowCapabilities(adapters, WebHarnessReadiness("unavailable", "PROBE_TIMEOUT", "timed out"))
         assertTrue(unknown.filter { it["launch"] != JsonNull }.all { it.getValue("state").jsonPrimitive.content == "unknown" })
         val text = reported.values.joinToString()

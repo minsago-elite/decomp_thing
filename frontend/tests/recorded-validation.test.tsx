@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/preact';
 import { expect, it, vi } from 'vitest';
 import type { Report, ResponseOf } from '../src/api/generated';
 import { RecordedValidationEvidence } from '../src/jobs/RecordedValidationEvidence';
@@ -63,6 +63,57 @@ it('bounds validation history and case previews in named keyboard-scrollable tab
   expect(fetcher).toHaveBeenCalledTimes(2);
 });
 
+it('shows validator origin per operation without changing the selected receipt owner', async () => {
+  const history = failureHistoryFixture();
+  const baseline = history.data.items.find(row => row.ownerKind === 'run-baseline')!;
+  const failure = history.data.items.find(row => row.ownerKind === 'run-failure')!;
+  const legacy = { ...baseline, ownerId: 'run_legacy' }; delete legacy.origin;
+  history.data.items = [
+    { ...baseline, ownerId: 'run_earlier', origin: 'inherited' },
+    { ...baseline, ownerId: 'run_accepted', origin: 'this-attempt' },
+    { ...baseline, origin: 'unknown' },
+    { ...failure, origin: 'unknown' },
+    legacy,
+  ];
+  const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(response(history))
+    .mockResolvedValueOnce(response(failureReportFixture()));
+  vi.stubGlobal('fetch', fetcher); mount();
+  fireEvent.click(screen.getByRole('button', { name: 'Read validation evidence' }));
+  const table = await screen.findByRole('table', { name: 'Recorded validation operations' });
+  expect(within(table).getByRole('columnheader', { name: 'Origin' })).toBeTruthy();
+  expect(within(within(table).getByRole('row', { name: /run-baseline: run_earlier/ })).getByText('Inherited with the input revision')).toBeTruthy();
+  expect(within(within(table).getByRole('row', { name: /run-baseline: run_accepted/ })).getByText('Recorded in this attempt')).toBeTruthy();
+  expect(within(within(table).getByRole('row', { name: /run-failure: run_00000001/ })).getByText('Not established')).toBeTruthy();
+  expect(within(within(table).getByRole('row', { name: /run-baseline: run_legacy/ })).getByText('Not established')).toBeTruthy();
+  expectOriginExplanation(table);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  fireEvent.click(within(table).getByRole('button', { name: /Inspect failure.*run-failure/ }));
+  await screen.findByRole('heading', { name: 'Recorded failed operation' });
+  expect(fetcher.mock.calls[1]?.[0]).toContain('historyFailureRun=run_00000001');
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
+
+function expectOriginExplanation(table: HTMLElement) {
+  const explanation = screen.getByText(/A result can be marked “Recorded in this attempt” only when the attempt ended in a fully accepted repair/);
+  expect(explanation.textContent).toContain('Results copied unchanged from the input revision can be marked inherited.');
+  expect(explanation.textContent).toContain('“Not established” may appear for compile-only, failed, cancelled, running, exhausted or no-change attempts, or records from older servers without origin tracking.');
+  expect(explanation.textContent).toContain('It does not mean the result came from elsewhere. Origin does not affect the recorded result or repair acceptance.');
+  expect(table.getAttribute('aria-describedby')).toBe(explanation.id);
+}
+
+it('explains not-established origin even when an older server omits every origin field', async () => {
+  const history = historyFixture();
+  for (const owner of history.data.items) delete owner.origin;
+  // Older servers do not know about origin and cannot supply an explanation.
+  history.data.limitations = ['Recorded metadata only.'];
+  const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(response(history));
+  vi.stubGlobal('fetch', fetcher); mount(); await discover();
+  const table = screen.getByRole('table', { name: 'Recorded validation operations' });
+  expect(within(table).getAllByRole('cell', { name: 'Not established' })).toHaveLength(history.data.items.length);
+  expectOriginExplanation(table);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
 type SavedValidation = Pick<Report, 'reportId' | 'binding' | 'summary' | 'validationCases' | 'validationFailure'> & {
   format: string; exportSchemaVersion: number; scope: string; limitations: string[];
 };
@@ -80,6 +131,7 @@ function exportSelection(failed = false) {
 function comparisonDocument(id: string, ordinals: readonly number[], page = 1, total = 61) {
   const document = reportFixture(), original = document.data.validationCases!, item = original.items[0]!;
   const owner = { ...exportSelection().owner, ownerKind: 'attempt' as const, ownerId: `attempt_${id}`,
+    origin: id === 'before' ? 'inherited' as const : 'this-attempt' as const,
     candidateId: `revision_${id}`, sourceSha256: (id === 'before' ? 'd' : 'e').repeat(64), normalOutcome: 'behavior-checked' as const };
   const differences = new Set(ordinals), bytes = new Uint8Array(Math.ceil(total / 8));
   for (const ordinal of differences) {
@@ -174,7 +226,11 @@ it('pins and compares observations without extra reads and inspects an exact lat
   const fetcher = vi.fn<typeof fetch>().mockResolvedValueOnce(response(comparisonHistory()))
     .mockResolvedValueOnce(response(before.document)).mockResolvedValueOnce(response(after.document))
     .mockResolvedValueOnce(response(comparisonDocument('after', [22, 61], 4).document));
-  vi.stubGlobal('fetch', fetcher); mount(); await discoverComparisons(); await inspectComparison('before');
+  vi.stubGlobal('fetch', fetcher); mount(); await discoverComparisons();
+  const operations = screen.getByRole('table', { name: 'Recorded validation operations' });
+  expect(within(within(operations).getByRole('row', { name: /attempt: attempt_before/ })).getByText('Inherited with the input revision')).toBeTruthy();
+  expect(within(within(operations).getByRole('row', { name: /attempt: attempt_after/ })).getByText('Recorded in this attempt')).toBeTruthy();
+  await inspectComparison('before');
   pinComparison(); expect(fetcher).toHaveBeenCalledTimes(2);
   await inspectComparison('after');
   const table = await screen.findByRole('table', { name: 'Complete-corpus mismatch changes' });
