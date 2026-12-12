@@ -318,6 +318,8 @@ it('lets the original unconfirmed start be resent while fresh starts are blocked
   expect(transport.post).toHaveBeenCalledOnce();
   fireEvent.click(await screen.findByRole('button', { name: 'Resend original start request' }));
   await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  expect(screen.getByRole('link', { name: 'Open the started attempt' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Resend original start request' })).toBeNull();
   const [original, replay] = transport.post.mock.calls;
   expect(replay?.slice(0, 4)).toEqual(original?.slice(0, 4));
   expect(replay?.[4].idempotencyKey).toBe(original?.[4].idempotencyKey);
@@ -371,6 +373,8 @@ it('keeps the original start labeled as a resend after switching workflows away 
   expect(resend.closest('form')).not.toBeNull();
   fireEvent.click(resend);
   await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  expect(screen.getByRole('link', { name: 'Open the started attempt' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Resend original start request' })).toBeNull();
   const [first, second] = transport.post.mock.calls;
   expect(second?.slice(0, 4)).toEqual(first?.slice(0, 4));
   expect(second?.[4].idempotencyKey).toBe(first?.[4].idempotencyKey);

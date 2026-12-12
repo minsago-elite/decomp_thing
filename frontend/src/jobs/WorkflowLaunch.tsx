@@ -89,7 +89,7 @@ function recordsRequest(run: Run, jobId: string, body: WorkflowStart): boolean {
 }
 
 interface Revision { id: string; label: string }
-interface StartIntent { jobId: string; settings: string; key: string; body: WorkflowStart; version: string; unconfirmed?: true }
+interface StartIntent { jobId: string; settings: string; key: string; body: WorkflowStart; version: string; unconfirmed?: boolean }
 
 /** The store retains at most 1024 attempts, so six 200-row pages always reach the oldest one. */
 const MAXIMUM_REVISION_PAGES = 6;
@@ -330,13 +330,14 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
       });
       if (controller.signal.aborted) return;
       const run: Run = response.data;
-      // The key is kept: a resend replays this same answer instead of starting another attempt.
       if (!recordsRequest(run, job.jobId, sent)) {
         settle('notice');
         setIntent({ ...command, unconfirmed: true });
         setNotice({ text: copy.recordedMismatch, refresh: false, alert: true });
         return;
       }
+      // The accepted attempt resolves the uncertainty. Retain the key while navigation is pending.
+      setIntent({ ...command, unconfirmed: false });
       const path = runPath(basePath, job.jobId, run.runId);
       setNotice({ text: textMessage(copy.startedOpening, { run: run.runId }), refresh: false, alert: false });
       setStartedPath(path);
