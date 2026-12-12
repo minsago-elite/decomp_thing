@@ -39,9 +39,10 @@ export function JobOrganization({ job, client, basePath, session, onChanged, rea
   const [notice, setNotice] = useState('');
   const active = useRef<AbortController | null>(null);
   useEffect(() => { setLabel(job.label ?? ''); setArchived(job.archived ?? false); }, [job.jobId, job.version, job.label, job.archived]);
-  useEffect(() => () => { active.current?.abort(); }, [job.jobId, available]);
+  // Retire the departing request before an enabled foreground Save can install its controller.
+  useLayoutEffect(() => () => { active.current?.abort(); }, [job.jobId, available]);
   // A save aborted because another job is shown no longer owns the controls or the notice.
-  useEffect(() => { active.current = null; setBusy(false); setNotice(''); }, [job.jobId]);
+  useLayoutEffect(() => { active.current = null; setBusy(false); setNotice(''); }, [job.jobId]);
   const trimmed = label.trim();
   const invalid = trimmed.length > 0 && [...trimmed].length > 120;
   /**
@@ -71,6 +72,7 @@ export function JobOrganization({ job, client, basePath, session, onChanged, rea
       await client.put('job', `/jobs/${job.jobId}`, 'jobOrganizationRequest', change, {
         csrfToken, ifMatch: `"${job.version}"`, idempotencyKey: crypto.randomUUID(), signal: controller.signal,
       }, 'PATCH');
+      if (controller.signal.aborted) return;
       answered = true;
       notifyLibraryChanged(basePath);
       await reread(controller.signal);
