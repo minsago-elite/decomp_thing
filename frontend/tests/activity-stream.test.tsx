@@ -46,6 +46,56 @@ it('streams from the catch-up cursor, deduplicates, and cancels on pause without
   expect(transport.get.mock.calls.at(-1)![1]).toContain('after=cursor_next_2');
 });
 
+function omitCompletionRevisions(completion: typeof page.data.items[number]) {
+  delete completion.payload.fields.baselineRevisionIdSha256;
+  delete completion.payload.fields.provisionalParentRevisionIdSha256;
+  delete completion.payload.fields.revisionCorrelationMismatch;
+}
+
+it.each([
+  ['session-conflict', 'session', 'session-conflict'],
+  ['session-mismatch', 'session', 'receipt-differs'],
+  ['revision-mismatch', 'revision', 'completion-differs'],
+  ['revision-missing', 'revision', 'completion-differs'],
+] as const)('preserves polled %s evidence on a completion received over the stream', async (name, dimension, cause) => {
+  const conflict = fixture<typeof page>(`events-observation-${name === 'revision-missing' ? 'revision-mismatch' : name}`);
+  const completion = conflict.data.items.pop()!;
+  completion.payload.fields[dimension === 'session' ? 'sessionCorrelationMismatch' : 'revisionCorrelationMismatch'] = false;
+  if (name === 'revision-missing') omitCompletionRevisions(completion);
+  const lastPolled = conflict.data.items.at(-1)!;
+  conflict.data.nextCursor = lastPolled.cursor!;
+  completion.sequence = String(BigInt(lastPolled.sequence) + 1n);
+  transport.get.mockReset().mockResolvedValueOnce(snapshot).mockResolvedValueOnce(decodeContract(JSON.stringify(conflict)));
+  const live = connection();
+  fetcher.mockResolvedValueOnce(live.response);
+  await start();
+  expect(new Headers(fetcher.mock.calls[0]![1]?.headers).get('Last-Event-ID')).toBe(conflict.data.nextCursor);
+  await act(() => live.send(completion));
+  await advance(0);
+  const row = screen.getByText(`Sequence ${completion.sequence}`).closest('li');
+  expect(row?.querySelector(`[data-correlation="${dimension}"]`)?.getAttribute('data-cause')).toBe(cause);
+});
+
+it.each(['baseline and parent', 'baseline only'] as const)('both rows report missing completion revisions after polling %s', async (requested) => {
+  const conflict = fixture<typeof page>('events-observation-revision-mismatch');
+  const completion = conflict.data.items.pop()!;
+  const earlier = conflict.data.items.at(-1)!;
+  if (requested === 'baseline only') delete earlier.payload.fields.provisionalParentRevisionIdSha256;
+  conflict.data.nextCursor = earlier.cursor!;
+  omitCompletionRevisions(completion);
+  completion.sequence = String(BigInt(earlier.sequence) + 1n);
+  transport.get.mockReset().mockResolvedValueOnce(snapshot).mockResolvedValueOnce(decodeContract(JSON.stringify(conflict)));
+  const live = connection(); fetcher.mockResolvedValueOnce(live.response);
+  await start();
+  const revision = (sequence: string) => screen.getByText(`Sequence ${sequence}`).closest('li')
+    ?.querySelector('[data-correlation="revision"]')?.textContent;
+  expect(revision(earlier.sequence)).toBe('Repair revisions: Recorded; not yet confirmed because the completion row for this turn is not loaded.');
+  await act(() => live.send(completion));
+  await advance(0);
+  expect(revision(earlier.sequence)).toBe('Repair revisions: Mismatch: this turn recorded conflicting revision references. The completion row records no revisions.');
+  expect(revision(completion.sequence)).toBe('Repair revisions: Mismatch: the completion row records no revisions, although this turn\'s earlier rows named them.');
+});
+
 it('deduplicates semantically identical JSON field ordering and continues the stream', async () => {
   const live = connection(); fetcher.mockResolvedValueOnce(live.response);
   const { payload, ...envelope } = first;

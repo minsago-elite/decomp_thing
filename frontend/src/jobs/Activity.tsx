@@ -1,7 +1,7 @@
 import { activityCopy as copy, activityHistoryCopy, runCopy } from '../copy/attempt';
 import { message as displayMessage } from '../shared/messages';
 import { PrivateSessionContext, usePrivateTransport } from '../session/PrivateTransport';
-import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiClientError, withApiFailureReference } from '../api/client';
 import type { Snapshot, WebEvent } from '../api/generated';
 import { ActivityReceiptAge } from './ActivityReceiptAge';
@@ -15,6 +15,7 @@ import { createUsageDisplay, isContextUsageUpdate } from './usageDisplay';
 import { ActivityHistory } from './ActivityHistory';
 import { ActivityStages } from './ActivityStages';
 import { useIdentityDigests } from './activityCorrelation';
+import { turnCompletions } from './turnCorrelation';
 import { activityWindowLocation, activityWindowSearch, type ActivityNavigation } from './activityNavigation';
 import { appPath, runViewPath } from '../app/paths';
 import { isDeletedJob } from '../shared/retainMetadata';
@@ -211,6 +212,8 @@ function LiveActivity({ jobId, runId, basePath, windowLinks, onDeleted }: { jobI
 
   const identities = useIdentityDigests(snapshot?.run ?? null);
   const visible = rows.filter(event => matchesActivity(event, group, taskDigest));
+  // Completion rows resolve correlation for every retained row, including rows a filter hides.
+  const completions = useMemo(() => turnCompletions(rows), [rows]);
   return <section aria-labelledby="activity-title">
     <h2 id="activity-title">{copy.retainedActivity}</h2>
     <p>{copy.journalObservationsDoNotEstablishValidationOrAcceptanceMessageText}</p>
@@ -260,7 +263,7 @@ function LiveActivity({ jobId, runId, basePath, windowLinks, onDeleted }: { jobI
     <ActivityStages run={snapshot?.run ?? null} events={rows} onSelectTask={setTaskDigest} />
     {rows.length > 0 && visible.length === 0 && <p>{copy.noMatchingObservationsOnThisPageOtherRetainedPagesHave}</p>}
     <ol aria-label={copy.activityObservations}>
-      {visible.map(event => <ActivityRow key={event.cursor!} event={event} basePath={basePath} identities={identities} onSelectTask={setTaskDigest} />)}
+      {visible.map(event => <ActivityRow key={event.cursor!} event={event} basePath={basePath} identities={identities} onSelectTask={setTaskDigest} completions={completions} />)}
     </ol>
   </section>;
 }

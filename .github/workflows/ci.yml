@@ -30,6 +30,9 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The base-decoder fetch below is anonymous; no workflow token is left in the checkout.
+          persist-credentials: false
       - name: Cache reviewed frontend Node downloads
         uses: actions/cache@v6
         with:
@@ -127,6 +130,9 @@ jobs:
         run: npm --prefix frontend run typecheck
       - name: Lint frontend source and tests
         run: npm --prefix frontend run lint
+      - name: Fetch the pinned pre-correlation base decoder for v1 legacy-reader compatibility tests
+        # Pinned so that after merge the test still exercises a reader that predates #513.
+        run: git fetch --no-tags --depth=1 origin e413f8b29ce896b5bae8a01b68ce31fc8c57213d
       - name: Run frontend component and state tests
         run: |
           npm --prefix frontend test -- --reporter=default --reporter=junit \

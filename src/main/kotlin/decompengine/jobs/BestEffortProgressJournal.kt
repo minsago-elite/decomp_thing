@@ -68,12 +68,21 @@ internal class BestEffortProgressJournal(
     override fun beginTask(taskId: String, request: AgentExecutionRequest, workflowRunId: String): AgentTaskProgress =
         task { it.beginTask(taskId, request, workflowRunId) }
 
+    override fun beginTask(
+        taskId: String,
+        request: AgentExecutionRequest,
+        workflowRunId: String,
+        revisions: AgentTaskRevisionCorrelation,
+    ): AgentTaskProgress = task { it.beginTask(taskId, request, workflowRunId, revisions) }
+
     private fun task(begin: (AgentProgressJournal) -> AgentTaskProgress): AgentTaskProgress {
         var progress = AgentTaskProgress.NONE
         observe { journal?.let { progress = begin(it) } }
         return object : AgentTaskProgress {
             override fun event(event: AgentExecutionEvent) = observe { progress.event(event) }
             override fun complete(receipt: AgentExecutionReceipt) = observe { progress.complete(receipt) }
+            override fun complete(receipt: AgentExecutionReceipt, revisions: AgentTaskCompletionRevisions) =
+                observe { progress.complete(receipt, revisions) }
         }
     }
 

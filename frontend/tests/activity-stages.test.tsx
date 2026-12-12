@@ -141,7 +141,8 @@ describe('activity stages view', () => {
     const browse = await screen.findByRole('link', { name: 'Browse result revision sources' });
     expect(browse.getAttribute('href')).toBe(`/nested/jobs/${current.data.run.jobId}/runs/${current.data.run.runId}/revisions/rev_result_1/sources/root`);
     expect(screen.getByRole('link', { name: 'Open the previous attempt' }).getAttribute('href')).toBe(`/nested/jobs/${current.data.run.jobId}/runs/run_previous_1`);
-    expect(screen.getAllByText('Not recorded: this observation has no correlation for this reference.')).toHaveLength(2);
+    // Task, session, canonical baseline and provisional parent references are all unrecorded here.
+    expect(screen.getAllByText('Not recorded: this observation has no correlation for this reference.')).toHaveLength(4);
     expect(screen.getByText(/Attempt at snapshot/).textContent).toContain('Accepted');
   });
 

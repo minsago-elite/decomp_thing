@@ -1,0 +1,25 @@
+{
+  "apiVersion": 1,
+  "kind": "event",
+  "type": "workflow.observation",
+  "jobId": "1234567890abcdef1234567890abcdef",
+  "runId": "run_example_1",
+  "cursor": "cursor_correlated_4",
+  "sequence": "4",
+  "occurredAt": "2026-09-05T00:00:00Z",
+  "originRequestId": null,
+  "agentInvocationId": null,
+  "agentSequence": null,
+  "payload": {
+    "authority": "observations",
+    "writerId": "writer_fixture_1",
+    "workflow": "repair",
+    "observationKind": "agent_finished",
+    "fields": {
+      "turnId": "turn_fixture_1",
+      "taskIdSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "sessionCorrelationMismatch": false
+    },
+    "omittedFieldCount": "0"
+  }
+}

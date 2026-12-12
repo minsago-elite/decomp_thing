@@ -169,8 +169,9 @@ it('links the exact attempt and exposes digest-only correlation without inventin
   const link = await screen.findByRole('link', { name: `Attempt ${snapshot.data.run.runId}` });
   expect(link.getAttribute('href')).toBe(`/nested/jobs/${snapshot.data.run.jobId}/runs/${snapshot.data.run.runId}`);
   fireEvent.click(screen.getByText('Correlation details for sequence 9007199254740993'));
-  expect(await screen.findByText('e'.repeat(64))).toBeTruthy();
-  expect(screen.getByText('f'.repeat(64))).toBeTruthy();
+  // The session digest is also on the always-visible session line; wait for the disclosure itself.
+  expect(await screen.findByText('f'.repeat(64))).toBeTruthy();
+  expect(screen.getByText('e'.repeat(64), { selector: 'dd > code' })).toBeTruthy();
   expect(screen.getByText('b'.repeat(64))).toBeTruthy();
   expect(screen.getByText('d'.repeat(64))).toBeTruthy();
   expect(screen.getByText('turn_fixture_1')).toBeTruthy();
@@ -189,4 +190,34 @@ it('does not infer an empty plan when count metadata is absent', async () => {
   transport.get.mockResolvedValueOnce(snapshot).mockResolvedValueOnce(page);
   mount(); fireEvent.click(screen.getByRole('button', { name: 'Follow activity' }));
   expect(await screen.findByText('Plan entries reported: Not recorded. Entry details are omitted from public activity.')).toBeTruthy();
+});
+
+it('resolves row correlation through Activity from every retained row, including a completion a filter hides (#513)', async () => {
+  const correlated = fixture<typeof events>('events-observation-correlated-poll');
+  transport.get.mockResolvedValueOnce(snapshot).mockResolvedValueOnce(correlated);
+  mount(); fireEvent.click(screen.getByRole('button', { name: 'Follow activity' }));
+  const message = (await screen.findByText('Sequence 2')).closest('li')!;
+  const line = () => message.querySelector('[data-correlation="session"]');
+  expect(line()?.getAttribute('data-state')).toBe('confirmed');
+  expect(line()?.textContent).toBe('Session: Matches the completion row.');
+  // Filters are presentation only: the hidden completion row still confirms the visible message row.
+  fireEvent.change(screen.getByLabelText('Observation category'), { target: { value: 'messages' } });
+  await waitFor(() => expect(screen.queryByText('Sequence 4')).toBeNull());
+  const filtered = screen.getByText('Sequence 2').closest('li')!;
+  expect(filtered.querySelector('[data-correlation="session"]')?.textContent).toBe('Session: Matches the completion row.');
+  expect(filtered.querySelector('[data-correlation="revision"]')?.textContent).toBe('Repair revisions: Match the completion row.');
+});
+
+it('keeps a conflict reported before completion visible when a messages filter hides the reporting row (#513 A-G-J3)', async () => {
+  const conflicted = fixture<typeof events>('events-observation-session-conflict');
+  conflicted.data.items = conflicted.data.items.slice(0, 3);
+  conflicted.data.nextCursor = conflicted.data.items.at(-1)!.cursor!;
+  transport.get.mockResolvedValueOnce(snapshot).mockResolvedValueOnce(conflicted);
+  mount(); fireEvent.click(screen.getByRole('button', { name: 'Follow activity' }));
+  await screen.findByText('Sequence 3');
+  fireEvent.change(screen.getByLabelText('Observation category'), { target: { value: 'messages' } });
+  await waitFor(() => expect(screen.queryByText('Sequence 3')).toBeNull());
+  const line = screen.getByText('Sequence 2').closest('li')!.querySelector('[data-correlation="session"]');
+  expect(line?.getAttribute('data-state')).toBe('flagged');
+  expect(line?.textContent).toBe('Session: Recorded; not yet confirmed, and another row of this turn reports that a second session was bound.');
 });

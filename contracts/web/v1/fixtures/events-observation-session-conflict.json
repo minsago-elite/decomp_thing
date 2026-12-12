@@ -1,0 +1,141 @@
+{
+  "apiVersion": 1,
+  "kind": "events",
+  "requestId": "request_fixture_poll",
+  "data": {
+    "items": [
+      {
+        "apiVersion": 1,
+        "kind": "event",
+        "type": "workflow.observation",
+        "jobId": "1234567890abcdef1234567890abcdef",
+        "runId": "run_example_1",
+        "cursor": "cursor_correlated_1",
+        "sequence": "1",
+        "occurredAt": "2026-09-05T00:00:00Z",
+        "originRequestId": null,
+        "agentInvocationId": null,
+        "agentSequence": null,
+        "payload": {
+          "authority": "observations",
+          "writerId": "writer_fixture_1",
+          "workflow": "repair",
+          "observationKind": "task_started",
+          "fields": {
+            "taskIdSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "turnId": "turn_fixture_1",
+            "requestSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "workflowRunIdSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "baselineRevisionIdSha256": "3333333333333333333333333333333333333333333333333333333333333333",
+            "provisionalParentRevisionIdSha256": "4444444444444444444444444444444444444444444444444444444444444444",
+            "phase": "agent_running"
+          },
+          "omittedFieldCount": "0"
+        }
+      },
+      {
+        "apiVersion": 1,
+        "kind": "event",
+        "type": "workflow.observation",
+        "jobId": "1234567890abcdef1234567890abcdef",
+        "runId": "run_example_1",
+        "cursor": "cursor_correlated_2",
+        "sequence": "2",
+        "occurredAt": "2026-09-05T00:00:00Z",
+        "originRequestId": null,
+        "agentInvocationId": null,
+        "agentSequence": "0",
+        "payload": {
+          "authority": "observations",
+          "writerId": "writer_fixture_1",
+          "workflow": "repair",
+          "observationKind": "message",
+          "fields": {
+            "taskIdSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "turnId": "turn_fixture_1",
+            "requestSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "workflowRunIdSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sessionIdSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+            "baselineRevisionIdSha256": "3333333333333333333333333333333333333333333333333333333333333333",
+            "provisionalParentRevisionIdSha256": "4444444444444444444444444444444444444444444444444444444444444444",
+            "messageIdSha256": "6666666666666666666666666666666666666666666666666666666666666666",
+            "role": "assistant",
+            "completed": false,
+            "chunkCharacters": "12",
+            "contentSha256": "7777777777777777777777777777777777777777777777777777777777777777",
+            "messageTrackingExhausted": false
+          },
+          "omittedFieldCount": "0"
+        }
+      },
+      {
+        "apiVersion": 1,
+        "kind": "event",
+        "type": "workflow.observation",
+        "jobId": "1234567890abcdef1234567890abcdef",
+        "runId": "run_example_1",
+        "cursor": "cursor_correlated_3",
+        "sequence": "3",
+        "occurredAt": "2026-09-05T00:00:00Z",
+        "originRequestId": null,
+        "agentInvocationId": null,
+        "agentSequence": "1",
+        "payload": {
+          "authority": "observations",
+          "writerId": "writer_fixture_1",
+          "workflow": "repair",
+          "observationKind": "tool",
+          "fields": {
+            "taskIdSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "turnId": "turn_fixture_1",
+            "requestSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "workflowRunIdSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sessionIdSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+            "baselineRevisionIdSha256": "3333333333333333333333333333333333333333333333333333333333333333",
+            "provisionalParentRevisionIdSha256": "4444444444444444444444444444444444444444444444444444444444444444",
+            "toolCallIdSha256": "8888888888888888888888888888888888888888888888888888888888888888",
+            "status": "in_progress",
+            "textOmitted": true,
+            "sessionCorrelationMismatch": true
+          },
+          "omittedFieldCount": "1"
+        }
+      },
+      {
+        "apiVersion": 1,
+        "kind": "event",
+        "type": "workflow.observation",
+        "jobId": "1234567890abcdef1234567890abcdef",
+        "runId": "run_example_1",
+        "cursor": "cursor_correlated_4",
+        "sequence": "4",
+        "occurredAt": "2026-09-05T00:00:00Z",
+        "originRequestId": null,
+        "agentInvocationId": null,
+        "agentSequence": null,
+        "payload": {
+          "authority": "observations",
+          "writerId": "writer_fixture_1",
+          "workflow": "repair",
+          "observationKind": "agent_finished",
+          "fields": {
+            "taskIdSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "turnId": "turn_fixture_1",
+            "requestSha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "workflowRunIdSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "sessionIdSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+            "sessionCorrelationMismatch": true,
+            "baselineRevisionIdSha256": "3333333333333333333333333333333333333333333333333333333333333333",
+            "provisionalParentRevisionIdSha256": "4444444444444444444444444444444444444444444444444444444444444444",
+            "revisionCorrelationMismatch": false,
+            "validationPending": true,
+            "stopReason": "completed"
+          },
+          "omittedFieldCount": "0"
+        }
+      }
+    ],
+    "nextCursor": "cursor_correlated_4",
+    "hasMore": false
+  }
+}
