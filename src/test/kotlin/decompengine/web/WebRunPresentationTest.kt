@@ -17,7 +17,7 @@ class WebRunPresentationTest {
         assertEquals("revision_1", result.getValue("resultRevisionId").jsonPrimitive.content)
         val usage = result.getValue("usage").jsonObject
         assertEquals("18446744073709551615", usage.getValue("inputTokens").jsonPrimitive.content)
-        assertEquals("0", usage.getValue("toolCalls").jsonPrimitive.content)
+        assertEquals(JsonNull, usage.getValue("toolCalls"))
         assertEquals(JsonNull, usage.getValue("outputTokens"))
         val accepted = run.copy(acceptedRevision = WorkflowAcceptanceReference(run.jobId, run.runId,
             "revision_1", "a".repeat(64), "node_1", "artifact_1", "b".repeat(64)))

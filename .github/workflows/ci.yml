@@ -310,6 +310,12 @@ jobs:
             --archive "$WEB_TEST_ARCHIVE" \
             --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
             --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode history --no-sandbox
+      - name: Verify large native downloads and interrupted streams on a constrained heap
+        run: |
+          node scripts/check-packaged-web-browser.mjs \
+            --archive "$WEB_TEST_ARCHIVE" \
+            --chrome "$RUNNER_TEMP/web-test-browser/chrome" --java-home "$JAVA_HOME" \
+            --python "$(command -v python3)" --work-parent "$GITHUB_WORKSPACE/build" --mode artifacts --no-sandbox
       - name: Verify bounded dashboard paging with ten thousand persisted jobs
         run: |
           node scripts/check-packaged-web-browser.mjs \

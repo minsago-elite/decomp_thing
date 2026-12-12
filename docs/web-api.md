@@ -457,8 +457,11 @@ runtime there, so the selected revision's evidence is never modified.
 Every adapter runs its body on an owned child thread and enforces the attempt's
 recorded limits: wall-clock time, idle time (no new output or agent progress),
 the byte total of the attempt's own report directory and, where metered, agent
-tool calls (identities are distinct within each agent invocation and summed across
-invocations; a returned receipt reporting more calls raises the count). Limits are
+tool calls. The meter sums distinct tool IDs across invocations. A returned
+receipt reporting more calls raises the count for its invocation. Each invocation
+tracks up to 100,000 distinct IDs. If another ID arrives, the attempt reports
+tool usage as unknown. Subsequent events for untracked IDs count toward the
+enforced limit, and updates for tracked IDs still count only once. Limits are
 checked again when a body finishes between samples. A breach or cancellation
 interrupts the child, and the adapter does not return while that child thread is
 alive. Exploration's angr and strings helpers still have an ownership gap: a
@@ -1391,10 +1394,25 @@ could not produce any outcome, and `PROCESS_INTERRUPTED` a service stop or resta
 report `FAILED`, `REFUSED`, `LIMIT_EXHAUSTED` or `TIMED_OUT`; only the service records
 cancellation, infrastructure failure and interruption.
 
-Reported attempt usage comes from the terminal receipt. The view gives its units, its source and
-the receipt time (`endedAt`); the provider's own measurement time is not reported and stays
-"Not reported", as does every missing counter. Limits name the configuration persisted at
-`createdAt`. Live context-usage observations are coalesced for display only (one pending snapshot
+The terminal receipt supplies attempt usage and its recording time (`endedAt`).
+When the local execution meter takes its final sample, `usage.localMeasurement` identifies
+the source (`workflow-execution-meter`), the UTC sample time (`sampledAt`), and the
+`fields` measured at that time. The meter samples `wallClockMs` for every execution and includes `toolCalls`
+when agent tool events or an explicit receipt count are available. For each invocation, the meter enforces the greater of its largest receipt count and
+its event count. It counts each retained tool ID once. After retaining 100,000 IDs, it counts each
+event for an untracked ID toward the limit and withholds the public total as inexact. Invocations without either source contribute no observation. An explicit zero
+is retained. On legacy reconstruction attempts in either mode, an undesignated zero tool count
+projects as unknown. Other undesignated counts retain their recorded values. The overview
+states when the source and time of a local measurement are unavailable. The store preserves
+the original receipt.
+
+Each token counter sums just the receipts reporting that field. A total through the unsigned
+64-bit maximum is exact. A larger sum is unavailable. Provider measurement time is unknown.
+Missing counters display as "Not reported". Older receipts can omit the sample.
+The store preserves measured fields and counters even when the sample year falls outside
+the four-digit UTC range. In that case the API omits the measurement object and retains
+the counters, including a measured zero. Limits name the
+configuration persisted at `createdAt`. Live context-usage observations are coalesced for display only (one pending snapshot
 per 100 ms window) and never change the acknowledged cursor or persisted evidence.
 
 ### Attempt build log ranges
@@ -1986,8 +2004,9 @@ session (`429 DOWNLOAD_LIMIT`), preserving workers for lightweight status/contro
 Admission is released on success, failure or cancellation. A client abort, stalled reader,
 deadline or shutdown interrupt closes the exchange and releases descriptors and admission.
 Authorization runs under the job service monitor, but streaming does not hold it, so
-workflow publication, retention and deletion are never blocked by a reader. A deleted file
-ends an in-progress download short of its length.
+workflow execution and publication can proceed during a download. Job deletion observes
+a `DOWNLOAD_IN_PROGRESS` retention hold while the response is active. Closing or aborting
+the response releases its hold. Deletion can proceed once all holds have cleared.
 
 The attempt evidence view lists the catalog only after an explicit action. It can restrict
 the list to the result revision, pages with explicit controls, shows exact size, SHA-256,
@@ -1998,7 +2017,16 @@ binding and expiry, page budgets, verification and change refusal. A real-listen
 streams a 24 MiB archive with range, precondition, HEAD and change semantics. Other
 real-listener tests abort and run concurrent downloads, checking that admission and file
 descriptors are released, and change bytes during a 48 MiB stream to confirm the download
-never completes. Physical D0 throughput and heap budgets are not measured.
+never completes. The packaged browser driver’s `--mode artifacts` seeds a stored ZIP
+larger than 128 MiB before startup and checks the JVM’s effective 64 MiB heap ceiling.
+It interrupts two partial responses, checks the server's open file descriptors, and
+activates the retained attempt’s download link in Chrome. The driver hashes the saved file
+in chunks and compares its length and SHA-256 with the fixture before server startup.
+The resulting report records both hashes, the suggested filename and URL/history preservation.
+Two local runs with Chrome 149.0.7827.55 each saved the same 134,217,866 bytes and
+released all six observed archive descriptors after the clients disconnected.
+[Retained measurements and package identity](evidence/web-large-artifact-download-20261129.json).
+Physical D0 throughput is a separate qualification.
 
 ## SPA workflow launch form
 
