@@ -5,7 +5,7 @@ import { AddressTooLong, MAX_ADDRESS_QUERY, ownsQuery, replaceOwnedQuery } from 
 export type ActivityWindow = { after: string; through: string; event: string | null };
 export type ActivityNavigation = { search: string; currentSearch: () => string | null };
 const cursor = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
-const owned = new Set(['after', 'through', 'event', 'log']);
+const owned = new Set(['after', 'through', 'event']);
 export const activityWindowCapacity = 200;
 export const activityWindowPageLimit = 4;
 
@@ -21,8 +21,6 @@ export function activityWindowLocation(search: string): ActivityWindow | null {
   const params = new URLSearchParams(search);
   if (![...owned].some(key => params.has(key))) return null;
   for (const key of owned) if (params.getAll(key).length > 1) return invalidActivityWindow();
-  // Log range identities belong to their own adapter; never present event rows as log output.
-  if (params.has('log')) return invalidActivityWindow();
   const after = params.get('after'), through = params.get('through'), event = params.get('event');
   if (after === null || through === null || !cursor.test(after) || !cursor.test(through) || after === through
     || (event !== null && (!cursor.test(event) || event === after))) return invalidActivityWindow();

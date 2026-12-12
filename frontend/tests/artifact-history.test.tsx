@@ -2,11 +2,13 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { beforeEach, expect, it, vi } from 'vitest';
+import { LocationProvider } from 'preact-iso/router';
 import type * as ClientModule from '../src/api/client';
+import { ApiClientError } from '../src/api/errors';
 import type { Artifacts, Bootstrap, Run } from '../src/api/generated';
 import { App } from '../src/app/App';
 import { runViewPath } from '../src/app/paths';
-import { artifactLocation, artifactRouteSearch } from '../src/jobs/ArtifactCatalog';
+import { ArtifactCatalog, artifactLocation, artifactRouteSearch } from '../src/jobs/ArtifactCatalog';
 import { createBrowserSession } from '../src/session/session';
 
 // Authored wire DTOs and a mocked transport only; jsdom history drives Back, Forward and a remount that stands in for reload.
@@ -88,6 +90,7 @@ it('keeps the catalog scope and page in the attempt URL so Back, Forward, tab ch
     await screen.findByRole('heading', { level: 1, name: 'Workflow attempt' });
     await waitFor(() => expect(revisionFilter()).toHaveProperty('checked', true));
     expect(await screen.findByText('Showing 1 artifacts on this page.')).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole('heading', { level: 1, name: 'Workflow attempt' }));
     expect(artifactReads().at(-1)).toBe(catalog(`&revisionId=${run.resultRevisionId!}`));
 
     await traverse('back', `${overview}?${validation}&artifacts=run&artifactCursor=cursor_artifacts_2`);
@@ -234,6 +237,57 @@ it('restores the list opener when Back removes the focused page control and pres
     await screen.findByText('Showing 3 artifacts on this page.');
     expect(document.activeElement).toBe(otherPanel);
   } finally { auth.dispose(); cleanup(); }
+});
+
+it('waits for the restored page on Forward and restores the opener if it blurred while disabled', async () => {
+  const auth = await session();
+  history.replaceState(null, '', overview);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'List retained artifacts' }));
+    await screen.findByText('Showing 3 artifacts on this page.');
+    await traverse('back', overview);
+    const opener = await screen.findByRole<HTMLButtonElement>('button', { name: 'List retained artifacts' });
+    opener.focus();
+    const normalRead = transport.get.getMockImplementation()!;
+    let answer!: (value: unknown) => void;
+    let oldRowsAtRead = false;
+    transport.get.mockImplementation((...args) => {
+      if (args[0] !== 'artifacts') return normalRead(...args);
+      oldRowsAtRead = screen.queryByText('Showing 3 artifacts on this page.') !== null;
+      return new Promise(resolve => { answer = resolve; });
+    });
+    await traverse('forward', overview + '?artifacts=run');
+    await waitFor(() => expect(opener.disabled).toBe(true));
+    expect(oldRowsAtRead).toBe(false);
+    expect(screen.queryByText('Showing 3 artifacts on this page.')).toBeNull();
+    opener.blur();
+    await act(() => { answer({ data: secondPage }); });
+    expect(await screen.findByText('Showing 1 artifacts on this page.')).toBeTruthy();
+    expect(document.activeElement).toBe(opener);
+  } finally { auth.dispose(); cleanup(); }
+});
+
+it('ignores a deletion reply when the catalog address has departed before router cleanup', async () => {
+  history.replaceState(null, '', overview);
+  const onDeleted = vi.fn();
+  let refuse!: (failure: unknown) => void;
+  transport.get.mockImplementation(() => new Promise((_, reject) => { refuse = reject; }));
+  try {
+    render(<LocationProvider scope="/nested/"><ArtifactCatalog basePath="/nested" jobId={run.jobId}
+      runId={run.runId} revisionId={run.resultRevisionId} onDeleted={onDeleted} /></LocationProvider>);
+    fireEvent.click(await screen.findByRole('button', { name: 'List retained artifacts' }));
+    await waitFor(() => expect(refuse).toBeTypeOf('function'));
+    // Model the changed address before the router receives its traversal event.
+    history.replaceState(null, '', overview);
+    await act(async () => {
+      refuse(new ApiClientError('http_error', { status: 410, serverCode: 'RESOURCE_GONE' }));
+      await Promise.resolve();
+    });
+    expect(onDeleted).not.toHaveBeenCalled();
+    await act(() => { window.dispatchEvent(new PopStateEvent('popstate')); });
+    expect(await screen.findByRole('button', { name: 'List retained artifacts' })).toBeTruthy();
+  } finally { cleanup(); }
 });
 
 it('parses only the closed catalog keys and preserves other attempt query state', () => {

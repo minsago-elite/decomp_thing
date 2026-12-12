@@ -6,7 +6,7 @@ import type * as ClientModule from '../src/api/client';
 import { ApiClientError } from '../src/api/client';
 import type { Events, Snapshot, WebEvent } from '../src/api/generated';
 import { Activity } from '../src/jobs/Activity';
-import { activityWindowLocation, activityWindowSearch, appendActivityWindowPage } from '../src/jobs/activityNavigation';
+import { activityWindowLinks, activityWindowLocation, activityWindowSearch, appendActivityWindowPage } from '../src/jobs/activityNavigation';
 
 const transport = vi.hoisted(() => ({
   get: vi.fn<(kind: string, path: string, options: { signal: AbortSignal }) => Promise<unknown>>(), stream: vi.fn(),
@@ -32,11 +32,21 @@ it('parses only complete bounded public cursor windows and preserves opaque spel
   expect(activityWindowSearch(activityWindowLocation('?through=cursor_2&after=before&event=cursor_1')!)).toBe(search);
   for (const invalid of ['?after=before', '?through=cursor_2', '?event=cursor_1', '?after=before&through=before',
     '?after=before&through=cursor_2&after=other', '?after=before&through=cursor_2&event=cursor_1&event=cursor_2',
-    '?after=before&through=cursor_2&log=some-log', '?after=before&through=cursor_2&event=before',
+    '?after=before&through=cursor_2&event=before',
     '?after=before&through=%252f', '?after=before&through=%', '?after=before&through=%00',
     '?after=' + 'a'.repeat(129) + '&through=cursor_2', '?after=before&through=cursor_2&q=' + 'q'.repeat(4096)]) expect(() => activityWindowLocation(invalid)).toThrow();
   // An over-long address without window keys is another owner's state, not an invalid window (#495).
   expect(activityWindowLocation('?' + 'q'.repeat(4096))).toBeNull();
+});
+
+it('leaves both build log position fields intact when opening or clearing an Activity window', () => {
+  const window = { after: 'before', through: 'cursor_2', event: 'cursor_1' };
+  const retained = `?log=${'a'.repeat(64)}&logLine=24`;
+  const active = activityWindowSearch(window) + '&' + retained.slice(1);
+  expect(activityWindowLocation(retained)).toBeNull();
+  expect(activityWindowLocation(active)).toEqual(window);
+  expect(activityWindowLinks('/attempt', active).live).toBe('/attempt' + retained);
+  expect(activityWindowLinks('/attempt', active).saved(window)).toBe('/attempt' + retained + '&' + activityWindowSearch(window).slice(1));
 });
 
 it('reads only the saved Activity window when another field contains invalid UTF-8', () => {
