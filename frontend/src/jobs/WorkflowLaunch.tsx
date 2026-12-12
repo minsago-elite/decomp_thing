@@ -303,8 +303,9 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   } : null;
   // The chosen settings alone: a newer job version observed while a command was outstanding is not a new intent.
   const settings = body ? JSON.stringify([job.jobId, body]) : null;
-  const retryOriginal = notice?.retryOriginal && intent?.jobId === job.jobId &&
-    (intent.settings !== settings || jobBusy || !checked) ? intent : null;
+  const unconfirmed = notice?.retryOriginal && intent?.jobId === job.jobId ? intent : null;
+  const resendInForm = unconfirmed !== null && unconfirmed.settings === settings && !jobBusy && checked;
+  const retryOriginal = resendInForm ? null : unconfirmed;
 
   async function submit(event: Event) {
     event.preventDefault();
@@ -316,6 +317,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
 
   async function send(command: StartIntent) {
     if (pending || active.current || command.jobId !== job.jobId) return;
+    if (unconfirmed === command) settle('notice');
     const csrfToken = session.csrf();
     if (!csrfToken) { setNotice({ text: copy.sessionLost, refresh: false, alert: true }); return; }
     setIntent(command);
@@ -443,7 +445,8 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
       </section>}
       {!checked && <p>{startEligibilityCopy.formUnchecked}</p>}
       <button type="submit" disabled={!body || pending || jobBusy || !checked}>
-        {textMessage(copy.start, { workflow: selected ? workflowLabels[selected.workflows[0]!] : copy.workflowOption })}</button>
+        {resendInForm ? copy.retryOriginalStart
+          : textMessage(copy.start, { workflow: selected ? workflowLabels[selected.workflows[0]!] : copy.workflowOption })}</button>
     </form>
     <div>
       {/* Keyed by role so a refusal inserts a fresh alert instead of retagging the status line. */}

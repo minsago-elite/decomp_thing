@@ -278,8 +278,10 @@ it.each([
   const refreshButton = screen.queryByRole('button', { name: 'Refresh job' });
   expect(refreshButton !== null).toBe(refresh);
   if (refreshButton) { fireEvent.click(refreshButton); expect(onRefresh).toHaveBeenCalledOnce(); }
-  expect(start()).toHaveProperty('disabled', false);
-  fireEvent.click(start());
+  const retry = text.source.includes('did not confirm')
+    ? screen.getByRole('button', { name: 'Resend original start request' }) : start();
+  expect(retry).toHaveProperty('disabled', false);
+  fireEvent.click(retry);
   await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
   const [first, second] = transport.post.mock.calls.map(call => call[4].idempotencyKey);
   expect(first === second).toBe(!renewed);
@@ -320,6 +322,37 @@ it('lets the original unconfirmed start be resent while fresh starts are blocked
   expect(replay?.slice(0, 4)).toEqual(original?.slice(0, 4));
   expect(replay?.[4].idempotencyKey).toBe(original?.[4].idempotencyKey);
   expect(replay?.[4].ifMatch).toBe(`"${job.version}"`);
+});
+
+it.each([false, true])('names and focuses the explicit resend through a delayed refusal (fresh starts blocked: %s)', async blocked => {
+  let loseReply!: (failure: ApiClientError) => void;
+  let refuseReplay!: (failure: ApiClientError) => void;
+  transport.post
+    .mockImplementationOnce(() => new Promise((_, reject) => { loseReply = reject; }))
+    .mockImplementationOnce(() => new Promise((_, reject) => { refuseReplay = reject; }));
+  const { observe, onStarted } = mount();
+  fireEvent.click(screen.getByLabelText('Exploration: local tools'));
+  fireEvent.click(start());
+  if (blocked) observe({ ...job, version: 'job_version_running', status: 'running', latestRunId: 'run_original' });
+  await act(async () => { loseReply(new ApiClientError('timeout')); await Promise.resolve(); });
+  expect(transport.post).toHaveBeenCalledOnce();
+  const resend = screen.getByRole('button', { name: 'Resend original start request' });
+  expect(resend.closest('form') !== null).toBe(!blocked);
+  resend.focus();
+  fireEvent.keyDown(resend, { key: 'Enter' }); fireEvent.click(resend);
+  const pending = await screen.findByText(/Do not leave this page until the server answers/u);
+  expect(document.activeElement).toBe(pending);
+  await act(async () => {
+    refuseReplay(new ApiClientError('http_error', {
+      status: 503, serverCode: 'CAPABILITY_UNAVAILABLE', startPrerequisite: 'SANDBOX_HELPER_MISSING',
+    }));
+    await Promise.resolve();
+  });
+  const refusal = await screen.findByRole('alert');
+  expect(refusal.textContent).toContain('The sandbox helpers this option needs are unavailable on the server.');
+  expect(document.activeElement).toBe(refusal);
+  expect(transport.post).toHaveBeenCalledTimes(2);
+  expect(onStarted).not.toHaveBeenCalled();
 });
 
 it('changing the configuration after an uncertain answer sends a fresh key', async () => {
@@ -390,7 +423,7 @@ it.each([
   expect(onStarted).not.toHaveBeenCalled();
   expect(screen.queryByRole('link', { name: 'Open the started attempt' })).toBeNull();
   // The unconfirmed intent keeps its key, so a resend replays instead of starting a second attempt.
-  fireEvent.click(start(/Start Reconstruction/));
+  fireEvent.click(screen.getByRole('button', { name: 'Resend original start request' }));
   await waitFor(() => expect(transport.post).toHaveBeenCalledTimes(2));
   const [first, second] = transport.post.mock.calls.map(call => call[4]);
   expect(second!.idempotencyKey).toBe(first!.idempotencyKey);
@@ -421,7 +454,7 @@ it.each([
     'The server did not confirm the submitted configuration: the attempt it reports differs from this request, so it was not opened. Check this job\'s attempts before starting again.');
   expect(onStarted).not.toHaveBeenCalled();
   expect(screen.queryByRole('link', { name: 'Open the started attempt' })).toBeNull();
-  fireEvent.click(start(/Start Reconstruction/));
+  fireEvent.click(screen.getByRole('button', { name: 'Resend original start request' }));
   await waitFor(() => expect(transport.post).toHaveBeenCalledTimes(2));
   const [first, second] = transport.post.mock.calls.map(call => call[4].idempotencyKey);
   expect(second).toBe(first);
