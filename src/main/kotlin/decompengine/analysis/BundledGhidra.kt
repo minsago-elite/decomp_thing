@@ -27,6 +27,53 @@ internal data class GhidraInvocation(
     ) + postScripts.flatMap { listOf(it.name, it.arguments.size.toString()) + it.arguments }
 }
 
+/**
+ * Diagnostic-only analyzer-variant census. The worker fixes the two script names; this request
+ * selects no exporter, produces no program model and carries no qualification authority.
+ */
+internal data class GhidraEntryCensusInvocation(
+    val project: Path,
+    val projectName: String,
+    val input: Path,
+    val scripts: Path,
+    val output: Path,
+    val disabledAnalyzers: List<String>,
+    val analysisThreads: Int,
+) {
+    init {
+        require(projectName.matches(Regex("[A-Za-z0-9_-]{1,64}"))) { "Entry-census project name is invalid" }
+        require(analysisThreads in 1..MAXIMUM_ANALYSIS_THREADS) { "Entry-census analysis thread count is out of range" }
+        require(disabledAnalyzers.size <= 256 && disabledAnalyzers.distinct().size == disabledAnalyzers.size) {
+            "Entry-census disabled analyzers are duplicated or exceed their bound"
+        }
+        disabledAnalyzers.forEach { name ->
+            // One comma-separated worker argument carries the selection, so a name cannot contain one.
+            require(name.isNotEmpty() && name.length <= 256 && name == name.trim() && ',' !in name &&
+                name.none { it.code < 0x20 || it.code == 0x7f }) { "Entry-census disabled analyzer name is invalid" }
+        }
+    }
+
+    /** [staging] is the launcher-owned private directory beside [output] that this one invocation stages into. */
+    fun arguments(staging: Path): List<String> {
+        val directory = staging.toAbsolutePath().normalize()
+        require(directory.parent == output.toAbsolutePath().normalize().parent &&
+            directory.fileName.toString().startsWith(STAGING_PREFIX)) { "Entry-census staging directory is not beside the output" }
+        return listOf(
+            OPERATION, project.absolute(), projectName, input.absolute(), scripts.absolute(), output.absolute(),
+            directory.toString(),
+        ) + if (disabledAnalyzers.isEmpty()) emptyList() else listOf(disabledAnalyzers.joinToString(","))
+    }
+
+    companion object {
+        const val OPERATION = "analyze-entry-census-v1"
+        const val STAGING_PREFIX = ".entry-census-staging-"
+        /** The one file the worker writes into its staging directory. */
+        const val STAGED_NAME = "function-census.json"
+        const val MAXIMUM_ANALYSIS_THREADS = 64
+        val SCRIPTS = listOf("DisableAnalyzers.java", "FunctionCensus.java")
+    }
+}
+
 class BundledGhidra private constructor(val root: Path) {
     val release: Path = root.resolve("ghidra_${VERSION}_PUBLIC")
 
@@ -46,6 +93,22 @@ class BundledGhidra private constructor(val root: Path) {
         val libraries = BundledGhidraVerificationProcess().verifyAndGetLibraries(root, checkpoint)
         val command = workerCommand(checkpoint, libraries) + invocation.arguments()
         checkpoint("before returning bundled Ghidra analysis command")
+        return command
+    }
+
+    /** Diagnostic-only: the same verified bundle and worker prefix as [analysisCommand], with the fixed census operation. */
+    internal fun entryCensusCommand(
+        invocation: GhidraEntryCensusInvocation,
+        staging: Path,
+        checkpoint: (String) -> Unit = {},
+    ): List<String> {
+        val libraries = BundledGhidraVerificationProcess().verifyAndGetLibraries(root, checkpoint)
+        val worker = workerCommand(checkpoint, libraries)
+        // The only variable JVM option is the explicit, bounded analysis thread count; the launcher
+        // clears inherited JVM option variables instead of accepting caller-selected options.
+        val command = listOf(worker.first(), "-Dcpu.core.override=${invocation.analysisThreads}") + worker.drop(1) +
+            invocation.arguments(staging)
+        checkpoint("before returning bundled Ghidra entry-census command")
         return command
     }
 

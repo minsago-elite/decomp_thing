@@ -106,6 +106,13 @@ requested exporter returns. Ghidra may log script/import errors without throwing
 from `processLocal`; the worker therefore treats a missing guard completion as a
 nonzero exit, even when a stale output from an earlier run already exists.
 
+The worker also has one diagnostic-only operation, `analyze-entry-census-v1`, used
+by `ghidra-entry-census-diagnostic` for the cc1 analyzer-variant census
+([details](gcc-analysis-variants.md)). It shares the verified bundle and fixed
+worker command, runs two fixed script names around analysis instead of an
+exporter, never sets the export guard's completion, and succeeds only when the
+run itself published a census. It is not a production analysis route.
+
 `gcc-engine-plan` authenticates the bundled release against an explicit original
 `--ghidra-archive` provenance input; `--ghidra-home` is no longer accepted. The
 archive input proves bytes and is not a separate runtime installation. This
