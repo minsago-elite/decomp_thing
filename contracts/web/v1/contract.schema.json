@@ -4239,6 +4239,9 @@
         },
         "truncated": {
           "type": "boolean"
+        },
+        "withheld": {
+          "const": true
         }
       },
       "required": [
@@ -4249,7 +4252,25 @@
         "textBytes",
         "truncated"
       ],
-      "additionalProperties": false
+      "additionalProperties": false,
+      "if": {
+        "required": [
+          "withheld"
+        ]
+      },
+      "then": {
+        "properties": {
+          "hex": {
+            "const": ""
+          },
+          "text": {
+            "type": "null"
+          },
+          "textBytes": {
+            "type": "null"
+          }
+        }
+      }
     },
     "validationCase": {
       "type": "object",

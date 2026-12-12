@@ -1211,8 +1211,21 @@ test('evidence fixtures preserve attempt identity, validation owner commitments 
   assert.equal(exploration.binding.runId, fixtures.runId);
   assert.deepEqual(exploration.sourceArtifact.binding, exploration.binding);
   assert.ok(exploration.sourceArtifact.contentHref.startsWith('/nested/api/v1/'));
-  const history = read('/validation-history'), receipt = read('/reports/revision-validation');
+  const declaring = { 'x-decomp-validation-previews': 'withheld' };
+  const history = read('/validation-history');
+  const receipt = fixtures.respond('GET', `${api}/reports/revision-validation`, 'application/json', null, declaring).document.data;
   const owner = history.items[0];
+  // A read that does not declare withheld previews gets the same report without case detail and nothing recorded.
+  const undeclared = read('/reports/revision-validation');
+  assert.equal(undeclared.state, 'partial'); assert.equal(undeclared.validationCases, null); assert.equal(undeclared.summary, null);
+  assert.equal(undeclared.reportId, receipt.reportId); assert.deepEqual(undeclared.binding, receipt.binding);
+  assert.ok(undeclared.limitations[0].startsWith('An output preview on this page is withheld by the server’s redaction policy'));
+  const withheld = receipt.validationCases.items.flatMap(item => [item.originalStdoutPreview, item.rebuiltStdoutPreview]).filter(preview => preview.withheld);
+  assert.equal(withheld.length, 3);
+  for (const preview of withheld) assert.deepEqual(preview,
+    { totalBytes: '161', prefixBytes: 128, hex: '', text: null, textBytes: null, truncated: true, withheld: true });
+  const evidence = page.preparation.find(step => step.reads.includes(`${api}/reports/revision-validation`));
+  assert.ok(evidence.content.some(check => check.text === 'Preview withheld by the server’s redaction policy.'));
   assert.equal(history.binding.runId, fixtures.runId);
   assert.equal(receipt.binding.jobId, history.binding.jobId);
   assert.equal(receipt.binding.runId, fixtures.runId);

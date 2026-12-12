@@ -32,14 +32,31 @@ import java.nio.file.Path
  * Opaque protocol values (cursors, CSRF tokens, identities, digests and versions) keep their
  * exact bytes unless they contain a configured literal: a substituted cursor would silently
  * break pagination, and those fields are closed-syntax values that cannot carry a path.
- * Committed job content (source chunks, source downloads and exact-byte validation output previews) is
- * digest-bound user data, not server configuration, and is served verbatim under job authorization.
+ * Committed job content (source chunks and source downloads) is digest-bound user data, not server
+ * configuration, and is served verbatim under job authorization. Recorded validation output previews are
+ * program output, not committed source: a prefix that carries a redactable value, or that is not the
+ * producer's canonical spelling, is withheld whole ([withholdsBytePreview]), because its hexadecimal and
+ * text spellings must keep describing the same bytes.
  */
 internal class WebRedactionPolicy private constructor(
     private val literals: List<String>,
-    private val privateRoots: List<Regex>,
+    rootNames: List<String>,
     private val diagnosticRedactor: ProgressRedactor?,
 ) {
+    private val privateRoots = rootNames.map { root ->
+        val descendants = if (root.endsWith(java.io.File.separator)) PATH_TAIL else PATH_END + "(?:[/\\\\]" + PATH_TAIL + ")?"
+        Regex(PATH_START + Regex.escape(root) + descendants)
+    }
+    // One byte beyond the preview distinguishes a longer literal from a complete 128-byte match.
+    // Keep only the portion that can affect this decision, indexed once per listener.
+    private val previewLiterals = (literals + rootNames).flatMap { literal ->
+        val prefix = literal.take(MAXIMUM_RECORDED_VALIDATION_PREVIEW_BYTES + 1)
+        listOf(Charsets.UTF_8, Charsets.UTF_16LE, Charsets.UTF_16BE).map { charset ->
+            val encoded = prefix.toByteArray(charset)
+            encoded.copyOf(minOf(encoded.size, MAXIMUM_RECORDED_VALIDATION_PREVIEW_BYTES + 1))
+        }
+    }.groupBy { it.first() }
+
     /** Replace every redactable span; stable when applied twice. */
     fun text(value: String): String = text(value, paths = true)
 
@@ -66,8 +83,54 @@ internal class WebRedactionPolicy private constructor(
         return if (leaksLiteral(current) || redactOnce(current, paths) != current) SECRET_MARK else current
     }
 
-    /** Fixed-contract DTO projection only: protocol vocabulary, routing and byte-preview exemptions apply. */
+    /** Fixed-contract DTO projection only: protocol vocabulary and routing exemptions apply. */
     fun json(value: JsonElement): JsonElement = json(value, opaque = false)
+
+    /**
+     * True when a recorded output prefix must not be served. A span cannot be substituted inside a prefix
+     * without contradicting the bytes its other spelling shows, so the decision covers the whole prefix.
+     *
+     * Only the producer's own spelling is trusted: [canonicalRecordedValidationPreview] is recomputed from
+     * the hexadecimal bytes and must equal [preview] exactly, which fixes the separators, the byte count
+     * against the observed total, the escaped text and its consumed byte count. Anything else is withheld.
+     * A canonical prefix is then withheld when its bytes, or either spelling as written, carry a redactable
+     * value, or when it is truncated and stops inside a supported encoding of a configured literal or root,
+     * or inside URL user information whose terminating "@" lies beyond the cut.
+     */
+    fun withholdsBytePreview(preview: RecordedRepairValidationPreview): Boolean {
+        val hex = preview.hex
+        if (hex.length > MAXIMUM_BYTE_PREVIEW_HEX || !BYTE_PREVIEW_HEX.matches(hex)) return true
+        val bytes = ByteArray((hex.length + 1) / 3) { index -> hex.substring(index * 3, index * 3 + 2).toInt(16).toByte() }
+        if (preview.totalBytes < 0 || bytes.size.toLong() != minOf(preview.totalBytes, MAXIMUM_RECORDED_VALIDATION_PREVIEW_BYTES.toLong()) ||
+            canonicalRecordedValidationPreview(bytes, preview.totalBytes) != preview) return true
+        if (leaks(hex) || (preview.text != null && leaks(preview.text))) return true
+        if (bytes.isEmpty()) return false
+        // A cut can hide the "@" that makes "scheme://user:password" a credential; nothing after the
+        // scheme is then known to be a host, so a truncated reading that ends there is treated as one.
+        fun leaksOrCuts(reading: String) = leaks(reading) || (preview.truncated && CUT_URL_USER_INFO.containsMatchIn(reading))
+        // The single-byte reading preserves ASCII syntax around malformed UTF-8.
+        if (leaksOrCuts(String(bytes, Charsets.ISO_8859_1)) || leaksOrCuts(String(bytes, Charsets.UTF_8))) return true
+        // UTF-16 credential syntax and path separators contain a zero byte. A binary prefix can
+        // place the first code unit at either alignment. Read only complete units from each.
+        if (0.toByte() in bytes) {
+            for (offset in 0..1) {
+                val length = (bytes.size - offset) / 2 * 2
+                if (leaksOrCuts(String(bytes, offset, length, Charsets.UTF_16LE)) ||
+                    leaksOrCuts(String(bytes, offset, length, Charsets.UTF_16BE))) return true
+            }
+        }
+        // Match configured bytes at any offset, even in mixed binary output or halfway through a code unit.
+        for (start in bytes.indices) {
+            val candidates = previewLiterals[bytes[start]] ?: continue
+            val available = bytes.size - start
+            for (literal in candidates) {
+                if (literal.size > available && (!preview.truncated || available < MINIMUM_CUT_LITERAL_BYTES)) continue
+                val length = minOf(literal.size, available)
+                if (java.util.Arrays.equals(bytes, start, start + length, literal, 0, length)) return true
+            }
+        }
+        return false
+    }
 
     /**
      * Downloads keep their exact bytes when nothing needs redaction, so digest bindings computed over
@@ -181,10 +244,8 @@ internal class WebRedactionPolicy private constructor(
     private fun leaksLiteral(value: String): Boolean = literals.any { value.contains(it) }
 
     private fun json(value: JsonElement, opaque: Boolean, routing: Boolean = false): JsonElement = when (value) {
-        // Exact-byte previews of recorded program output are digest-bound job content: their text is checked
-        // against the hexadecimal bytes, so a substitution would corrupt the record without hiding the bytes.
-        is JsonObject -> if (value.keys == BYTE_PREVIEW_KEYS) value
-            else JsonObject(value.mapValues { (key, child) ->
+        is JsonObject -> {
+            val fields = JsonObject(value.mapValues { (key, child) ->
                 val safe = json(child, opaqueKey(key), routingKey(key))
                 // Redaction may expand a valid near-limit name/prose field. Withhold the whole
                 // field rather than truncate a replacement (or return an undecodable document).
@@ -192,6 +253,8 @@ internal class WebRedactionPolicy private constructor(
                 if (safe != child && maximum != null && safe is JsonPrimitive && safe.isString && safe.content.length > maximum)
                     JsonPrimitive(SECRET_MARK) else safe
             })
+            if (value.keys == BYTE_PREVIEW_KEYS || value.keys == WITHHELD_BYTE_PREVIEW_KEYS) bytePreview(value, fields) else fields
+        }
         is JsonArray -> JsonArray(value.map { json(it, opaque, routing) })
         is JsonNull -> value
         is JsonPrimitive -> if (!value.isString) value else {
@@ -204,6 +267,35 @@ internal class WebRedactionPolicy private constructor(
             } else text(content)
             if (safe == content) value else JsonPrimitive(safe)
         }
+    }
+
+    /**
+     * A recorded output prefix shows the same bytes as hexadecimal and as text. It is served unchanged only
+     * when it is a clean preview; otherwise both spellings are withheld together and the size facts remain,
+     * so the two representations can never disagree and neither can carry the value the other one hides.
+     */
+    private fun bytePreview(value: JsonObject, fields: JsonObject): JsonObject {
+        // Only this projection adds the marker; a marked object is rebuilt, never trusted to be empty.
+        val clean = BYTE_PREVIEW_WITHHELD_KEY !in value && fields == value &&
+            recordedBytePreview(value)?.let { !withholdsBytePreview(it) } == true
+        if (clean) return value
+        return JsonObject(fields + mapOf("hex" to JsonPrimitive(""), "text" to JsonNull, "textBytes" to JsonNull,
+            BYTE_PREVIEW_WITHHELD_KEY to JsonPrimitive(true)))
+    }
+
+    /** The exact wire types of a preview, or null: a canonical decimal total, JSON integers, strings and a flag. */
+    private fun recordedBytePreview(value: JsonObject): RecordedRepairValidationPreview? {
+        fun string(name: String) = (value[name] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        fun integer(name: String) = (value[name] as? JsonPrimitive)?.takeUnless { it.isString || it is JsonNull }?.content
+            ?.takeIf { it == "0" || BYTE_PREVIEW_INTEGER.matches(it) }?.toIntOrNull()
+        val total = string("totalBytes")?.takeIf { it == "0" || BYTE_PREVIEW_INTEGER.matches(it) }?.toLongOrNull() ?: return null
+        val prefix = integer("prefixBytes") ?: return null
+        val hex = string("hex") ?: return null
+        val text = value["text"]; val textBytes = value["textBytes"]
+        if ((text !is JsonNull && string("text") == null) || (textBytes !is JsonNull && integer("textBytes") == null)) return null
+        val truncated = (value["truncated"] as? JsonPrimitive)?.takeUnless { it.isString }?.content?.toBooleanStrictOrNull() ?: return null
+        val preview = RecordedRepairValidationPreview(total, prefix, hex, string("text"), integer("textBytes"))
+        return preview.takeIf { it.truncated == truncated }
     }
 
     private enum class RequiredToken { ALWAYS, COOKIE, AUTHORIZATION, BEARER }
@@ -341,6 +433,14 @@ internal class WebRedactionPolicy private constructor(
                 "COOKIE|PRIVATE|KEY|PAT|DSN|WEBHOOK|SIGNING|BEARER)(?:_|$)|(?i)(?:APIKEY|ACCESSKEY|SECRETKEY)")
         private val OPAQUE_SYNTAX = Regex("[A-Za-z0-9_.:+=-]{1,512}")
         private val BYTE_PREVIEW_KEYS = setOf("totalBytes", "prefixBytes", "hex", "text", "textBytes", "truncated")
+        private const val BYTE_PREVIEW_WITHHELD_KEY = "withheld"
+        private val WITHHELD_BYTE_PREVIEW_KEYS = BYTE_PREVIEW_KEYS + BYTE_PREVIEW_WITHHELD_KEY
+        /** The contract's canonical spelling of at most 128 bytes: two digits per byte, one separator between. */
+        private const val MAXIMUM_BYTE_PREVIEW_HEX = 128 * 3 - 1
+        private val BYTE_PREVIEW_HEX = Regex("(?:[0-9a-f]{2}(?:[ \\n][0-9a-f]{2})*)?")
+        private val BYTE_PREVIEW_INTEGER = Regex("[1-9][0-9]{0,18}")
+        /** Shorter overlaps at a truncated boundary are indistinguishable from ordinary output. */
+        private const val MINIMUM_CUT_LITERAL_BYTES = 4
         // Conservative common bounds when a name is shared by several public DTOs.
         private val PUBLIC_TEXT_BOUNDS = mapOf("displayFilename" to 255, "filename" to 255,
             "displayName" to 255, "message" to 500, "javaVersion" to 64, "gitVersion" to 64)
@@ -349,7 +449,12 @@ internal class WebRedactionPolicy private constructor(
         private const val CREDENTIAL_KEYS = "api[_-]?key|access[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|" +
             "auth[_-]?token|client[_-]?secret|password|passwd|passphrase|secret|token|(?:proxy-)?authorization"
         private val DOCUMENT_CREDENTIAL_KEY = Regex("(?i)(?:$CREDENTIAL_KEYS|cookie|set-cookie)")
-        private val URL_USER_INFO = Regex("(?i)\\b([a-z][a-z0-9+.-]{1,31}://)[^/\\s:@\"<>]*+(?::[^/\\s@\"<>]*+)?@")
+        // Every RFC 3986 scheme ends in one of these characters. Deciding on that last character alone covers
+        // one-letter and arbitrarily long schemes in linear time, and a few non-schemes such as "1://" besides.
+        private const val URL_SCHEME = "(?i)((?<=[a-z0-9+.-])://)"
+        private val URL_USER_INFO = Regex("$URL_SCHEME[^/\\s:@\"<>]*+(?::[^/\\s@\"<>]*+)?@")
+        /** The same field running to the end of a truncated prefix, before any "@" or "/" could end it. */
+        private val CUT_URL_USER_INFO = Regex("$URL_SCHEME[^/\\s@\"<>]*+\\z")
         private val CREDENTIAL_PATTERNS = listOf(
             // Recorded HTTP cookie headers may carry session secrets unknown to the listener's environment.
             // Keep the header name but withhold the entire value (including cookie attributes).
@@ -425,10 +530,8 @@ internal class WebRedactionPolicy private constructor(
                 listOfNotNull(absolute, try {
                     if (Files.exists(absolute, LinkOption.NOFOLLOW_LINKS)) absolute.toRealPath() else null
                 } catch (_: Exception) { null })
-            }.map { it.toString().trimEnd('/', '\\') }
-                .filter { it.length >= 4 && it.count { c -> c == '/' || c == '\\' } >= 1 }
+            }.map { it.toString() }
                 .distinct().sortedByDescending(String::length)
-                .map { Regex(PATH_START + Regex.escape(it) + PATH_END + "(?:[/\\\\]" + PATH_TAIL + ")?") }
             val diagnostic = try { ProgressRedactor(sensitiveValues.take(4096)) } catch (_: Exception) { null }
             return WebRedactionPolicy(literals, roots, diagnostic)
         }

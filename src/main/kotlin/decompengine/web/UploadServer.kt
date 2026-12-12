@@ -1059,7 +1059,8 @@ class UploadServer(
             repairEvidenceArtifactStates = repairEvidenceStates?.first,
             repairReceiptBindingStates = repairEvidenceStates?.second,
             recordedRepairHistory = recordedView,
-            explorationClassification = explorationClassification))
+            explorationClassification = explorationClassification,
+            redaction = redaction))
     }
 
     /** Links need the same checked listing; receipt integrity is checked per canonical attempt. */

@@ -42,6 +42,11 @@ export function createApiClient(options: ClientOptions) {
     if (method === 'GET' && (kind === 'revisionSources' || kind === 'revisionDirectory' || kind === 'revisionFile')) {
       headers.set('X-Decomp-Source-Inventory', 'manifest');
     }
+    // Declare that this decoder reads withheld output previews. A server without them ignores the header; a
+    // server that has them sends an undeclared client its original v1 report without case detail instead.
+    if (method === 'GET' && kind === 'report' && /\/reports\/revision-validation(?:\?|$)/.test(path)) {
+      headers.set('X-Decomp-Validation-Previews', 'withheld');
+    }
     const mutating = method !== 'GET' && method !== 'HEAD';
     if (mutating && !upload) headers.set('Content-Type', 'application/json');
     // The agent preflight is a single-flight server action with no resource version: session, Origin and

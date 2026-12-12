@@ -358,12 +358,17 @@ export function auditFixtures(repo, buildId) {
     sample: 'The producer’s expanded observation sample',
     approximation: 'Bar lengths are approximate; the table preserves exact reported counts.',
   };
-  const history = bound('validation-history', { jobId, runId, revisionId: null });
+  // The validation pair is what the server serves for one retained receipt whose original output is cut inside a
+  // configured credential at the preview boundary (RecordedRepairValidationCasesTest regenerates both documents).
+  const history = bound('validation-history-withheld-previews', { jobId, runId, revisionId: null });
   const sourceSearch = bound('source-search-complete', selected);
   // The lazily loaded Structure route reads the recorded function inventory for this revision.
   const functions = bound('function-inventory', selected);
   const owner = history.data.items[0];
-  const validation = bound('report-normal-cases', { jobId, runId, revisionId: owner.candidateId });
+  const validation = bound('report-validation-withheld-previews', { jobId, runId, revisionId: owner.candidateId });
+  // A read that does not declare withheld previews gets the report without case detail, as from the server.
+  const validationFallback = bound('report-validation-withheld-previews-v1-fallback', { jobId, runId, revisionId: owner.candidateId });
+  const withheldPreview = 'Preview withheld by the server’s redaction policy.';
   const routes = [
     [/^\/bootstrap$/, () => ok(bootstrap)],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}/controls$`), () => ok(controlsFor())],
@@ -384,7 +389,8 @@ export function auditFixtures(repo, buildId) {
     [new RegExp(`^/jobs/${jobId}/runs/${runId}/progress-pin$`), () => ok(load('progress-pin'))],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}/reports/exploration$`), () => ok(exploration)],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}/validation-history$`), () => ok(history)],
-    [new RegExp(`^/jobs/${jobId}/runs/${runId}/reports/revision-validation$`), () => ok(validation)],
+    [new RegExp(`^/jobs/${jobId}/runs/${runId}/reports/revision-validation$`), (accept, query, pathname, headers) =>
+      ok(headers['x-decomp-validation-previews'] === 'withheld' ? validation : validationFallback)],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}/revisions/${revisionId}/source-search$`), () => ok(sourceSearch)],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}/revisions/${revisionId}/functions$`), () => ok(functions)],
     [new RegExp(`^/jobs/${jobId}/runs/${runId}/revisions/${revisionId}/source-directories/${id}$`), () => ok(directory)],
@@ -411,7 +417,11 @@ export function auditFixtures(repo, buildId) {
     { action: 'Read validation evidence', reads: [`${api}/validation-history`],
       content: [{ selector: '[aria-label="Recorded validation operations"] tbody', text: owner.ownerId }] },
     { action: `Inspect cases: ${owner.ownerKind} ${owner.ownerId}`, reads: [`${api}/reports/revision-validation`],
-      content: [{ selector: '[aria-label="Recorded validation cases"] tbody', text: validation.data.validationCases.items[0].caseId }] },
+      // The case table exists only if the packaged client declared withheld previews on this read; its rows then
+      // state the withheld prefixes and still show the clean stream of the differing case.
+      content: [{ selector: '[aria-label="Recorded validation cases"] tbody', text: validation.data.validationCases.items[0].caseId },
+        { selector: '[aria-label="Recorded validation cases"] tbody tr:first-child td:last-child', text: withheldPreview },
+        { selector: '[aria-label="Recorded validation cases"] tbody tr:nth-child(2) td:last-child', text: 'clean rebuilt output' }] },
   ];
   const inventoryRange = `Showing 1–${functions.data.items.length} of ${functions.data.matchedFunctions} matching functions (${functions.data.totalFunctions} recorded).`;
   // Unknown paths are a server 404 document, not an SPA view, so the router's not-found view
@@ -446,9 +456,9 @@ export function auditFixtures(repo, buildId) {
   return {
     pages, controls, csrfToken: bootstrap.data.csrfToken, sourceBytes: bytes, sourceName: file.data.item.displayName, runId, runVersion: run.data.version, retriedRunId: retried.data.runId, chartExpected,
     jobFilter, fileOpen: { ...fileOpenContract, directoryPath: `${base}/revisions/${revisionId}/sources/${fileOpenContract.directoryId}` },
-    respond(method, pathname, accept, query = null) {
+    respond(method, pathname, accept, query = null, headers = {}) {
       const route = routes.find(([pattern, , verb = 'GET']) => pattern.test(pathname) && (verb === method || (verb === 'GET' && method === 'HEAD')));
-      return route ? route[1](accept, query, pathname) : error(404, 'NOT_FOUND');
+      return route ? route[1](accept, query, pathname, headers) : error(404, 'NOT_FOUND');
     },
   };
 }
@@ -1052,7 +1062,7 @@ export async function qualifyAudit({ origin, repo, manifest, evidenceDirectory, 
       const pathname = url.pathname.slice('/nested/api/v1'.length);
       const headers = Object.fromEntries(Object.entries(event.request.headers).map(([name, value]) => [name.toLowerCase(), value]));
       const query = url.search.slice(1);
-      const response = fixtures.respond(event.request.method, pathname, headers.accept ?? '', pathname === '/jobs' ? query : null);
+      const response = fixtures.respond(event.request.method, pathname, headers.accept ?? '', pathname === '/jobs' ? query : null, headers);
       if (response.status === 404) unmapped.push(`${event.request.method} ${pathname}`);
       const evidence = { method: event.request.method, path: pathname, status: response.status };
       if (pathname === '/jobs') Object.assign(evidence, { query,

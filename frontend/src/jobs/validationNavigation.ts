@@ -79,11 +79,12 @@ export function validationSearch(location: ValidationLocation | null): string {
   return search;
 }
 
-export function validationObservationLocation(history: ValidationHistory, owner: ValidationOwner, report: Report): ValidationObservationLocation {
+export function validationObservationLocation(history: ValidationHistory, owner: ValidationOwner, report: Report,
+  requestedCasePage = 1): ValidationObservationLocation {
   if (history.page === null || !owner.canInspect || !owner.hasReceipt || owner.identityWithheld) return invalid();
   return { historyPage: page(String(history.page)), ownerKind: owner.ownerKind, ownerId: identity(owner.ownerId),
     candidateId: identity(owner.candidateId), sourceSha256: digest(owner.sourceSha256), corpusSha256: digest(owner.corpusSha256),
-    reportId: identity(report.reportId), casePage: report.validationCases?.page ?? 1 };
+    reportId: identity(report.reportId), casePage: report.validationCases?.page ?? requestedCasePage };
 }
 
 /** A saved owner must still exist in the requested graph page with every original commitment. */

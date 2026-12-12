@@ -33,6 +33,60 @@ private fun selectedValidationBinding(page: RepairRecordedHistoryPage): RepairRe
     if (page.selection.evidenceRun != null) page.evidenceRuns.single().baselineValidationObservation
     else page.evidenceAttempts.single().validationObservation
 
+/** Shown wherever a recorded output prefix is withheld instead of its bytes. */
+internal const val RECORDED_VALIDATION_PREVIEW_WITHHELD = "Preview withheld by the server’s redaction policy"
+
+internal const val VALIDATION_PREVIEWS_HEADER = "X-Decomp-Validation-Previews"
+
+/**
+ * Explicit opt-in to withheld previews. A v1 client that does not send the header predates them: its decoder
+ * drops the marker and then rejects the whole report, so it receives the report without case detail.
+ */
+internal fun validationPreviewsMayBeWithheld(values: List<String>?): Boolean {
+    if (values == null) return false
+    if (values != listOf("withheld")) throw WebAccessDenied(422, "VALIDATION_FAILED",
+        "$VALIDATION_PREVIEWS_HEADER accepts only one withheld value.")
+    return true
+}
+
+private val validationPreviewFields = listOf("originalStdoutPreview", "rebuiltStdoutPreview", "originalStderrPreview", "rebuiltStderrPreview")
+
+internal const val VALIDATION_PREVIEWS_UNSUPPORTED_LIMITATION =
+    "An output preview on this page is withheld by the server’s redaction policy, and this client did not declare that it can display one, " +
+        "so the page’s case rows and result summary are omitted here. The recorded validation is unchanged. " +
+        "Reload the workbench to read the other case facts; the withheld bytes are not served to any client. " +
+        "If a current workbench shows this, ask your administrator to forward the X-Decomp-Validation-Previews request header."
+
+/**
+ * The redacted report a client receives. Redaction is unconditional; negotiation only selects how a withheld
+ * prefix is represented. The original v1 contract has no value for an absent prefix of a compared stream, and
+ * every row of a case page is mandatory, so a page with a withheld prefix is served to such a client as the
+ * contract's existing partial report: same identity and binding, no case detail, no summary, and a stated
+ * reason. Pages without a withheld prefix are identical for both kinds of client.
+ */
+internal fun publicRecordedValidationReport(report: JsonObject, policy: WebRedactionPolicy, withheldAccepted: Boolean): JsonObject =
+    negotiatedRecordedValidationReport(publicWebApiData("report", report, policy).jsonObject, policy, withheldAccepted)
+
+/** The selection alone, over an already projected report. */
+private fun negotiatedRecordedValidationReport(public: JsonObject, policy: WebRedactionPolicy, withheldAccepted: Boolean): JsonObject {
+    if (withheldAccepted) return public
+    val rows = (public["validationCases"] as? JsonObject)?.get("items") as? JsonArray ?: return public
+    val withheld = rows.any { row -> validationPreviewFields.any { field ->
+        ((row as? JsonObject)?.get(field) as? JsonObject)?.get("withheld") == JsonPrimitive(true) } }
+    // The stated reason is the one string added after projection, so it is projected here.
+    return if (withheld) JsonObject(public + mapOf(
+        "state" to JsonPrimitive("partial"), "summary" to JsonNull, "validationCases" to JsonNull, "validationFailure" to JsonNull,
+        "limitations" to JsonArray(listOf(JsonPrimitive(policy.text(VALIDATION_PREVIEWS_UNSUPPORTED_LIMITATION))) +
+            (public["limitations"] as? JsonArray).orEmpty().take(31)))) else public
+}
+
+/** The versioned route's response: the header is checked before any receipt is read, and the report is projected once. */
+internal fun sendRecordedValidationReport(exchange: com.sun.net.httpserver.HttpExchange, read: () -> JsonObject) {
+    val withheldAccepted = validationPreviewsMayBeWithheld(exchange.requestHeaders[VALIDATION_PREVIEWS_HEADER])
+    val policy = WebRedactionPolicy.of(exchange)
+    sendWebApiResponse(exchange, 200, "report", read()) { negotiatedRecordedValidationReport(it.jsonObject, policy, withheldAccepted) }
+}
+
 /** One capture/projection at a time; callbacks also permit authored in-memory boundary controls. */
 internal class WebRevisionValidationReports(
     private val capture: (String, String, RepairRecordedHistorySelection) -> WebRevisionValidationCapture,
