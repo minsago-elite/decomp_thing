@@ -112,6 +112,11 @@ image=decomp-thing-archival-ci
 # CI passes a verified Gradle repository beneath build/ (#2044). The image build
 # validates it against the committed metadata before using it.
 image_build_context=()
+repository_sha=${DECOMP_ARCHIVAL_REPOSITORY_MANIFEST_SHA256:-}
+if [[ ${GITHUB_ACTIONS:-} == true && (-z ${DECOMP_ARCHIVAL_GRADLE_REPOSITORY:-} || -z $repository_sha) ]]; then
+  echo "hosted archival validation requires the verified Gradle repository and its manifest digest" >&2
+  exit 2
+fi
 if [[ -n ${DECOMP_ARCHIVAL_GRADLE_REPOSITORY:-} ]]; then
   case $DECOMP_ARCHIVAL_GRADLE_REPOSITORY in
     */./* | */../* | */. | */.. | *//*)
@@ -123,6 +128,12 @@ if [[ -n ${DECOMP_ARCHIVAL_GRADLE_REPOSITORY:-} ]]; then
     echo "archival Gradle repository has no verified-repository.sha256 manifest" >&2; exit 2
   fi
   image_build_context=(--build-context "archival-gradle-repository=$DECOMP_ARCHIVAL_GRADLE_REPOSITORY")
+  if [[ -n $repository_sha ]]; then
+    if [[ ! $repository_sha =~ ^[0-9a-f]{64}$ ]]; then
+      echo "invalid verified Gradle repository manifest digest" >&2; exit 2
+    fi
+    image_build_context+=(--build-arg "ARCHIVAL_GRADLE_REPOSITORY_SHA256=$repository_sha")
+  fi
 fi
 image_build_started=1
 set +e
@@ -230,5 +241,18 @@ for name in symbols-a stripped-a; do
   unzip -q "$validation_root/output/$name/source-tree.zip" -d "$extract_root"
   (cd "$extract_root" && sha256sum --check ARCHIVE_MANIFEST.sha256 && make -j2)
 done
+
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+  image_sha=$(timeout --signal=TERM --kill-after=1s 10s docker image inspect --format '{{.Id}}' "$image")
+  [[ $image_sha =~ ^sha256:[0-9a-f]{64}$ ]]
+  mkdir -p "$diagnostic_directory"
+  jq -n --argjson origin "$DECOMP_ARCHIVAL_REPOSITORY_ORIGIN" \
+    --arg manifestSha "$repository_sha" --arg imageSha "$image_sha" \
+    --argjson sameRunArtifact "$DECOMP_ARCHIVAL_REPOSITORY_ARTIFACT_ID" \
+    --arg source "$GITHUB_SHA" --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+    '{origin: $origin, manifestSha256: $manifestSha, imageId: $imageSha,
+      repositoryArtifactId: $sameRunArtifact, consumerSha: $source, consumerRunId: $run, consumerAttempt: $attempt}' \
+    > "$diagnostic_directory/verified-repository.json"
+fi
 
 echo "Real Ghidra archival validation passed"

@@ -174,8 +174,8 @@ The verified repository holds only bytes that the committed metadata determines:
   no extra, missing or altered file, including signatures. It prints the manifest
   digest. The repository's own manifest isn't trusted, so a replaced entry with a
   matching manifest still fails. It runs before every use.
-  So the repository's origin doesn't matter: a restored cache entry, an artifact
-  handed between jobs, or the image build context.
+  Restored artifacts, transfers between jobs and the image build context use
+  the same validation.
 - `scripts/gradle-verified-repository.init.gradle.kts` makes the repository the
   only plugin and dependency repository, and has Gradle look for Gradle Module
   files before POMs. Gradle reads every POM, `.module` file and jar from it
@@ -186,41 +186,33 @@ The verified repository holds only bytes that the committed metadata determines:
 This isn't a new dependency source or mirror. Its contents are the declared
 repositories' artifacts, accepted only when they match the committed checksums.
 
-How CI uses it:
+The `gradle-dependency-verification` job looks up an artifact whose name contains
+the exact Gradle input hash. The key covers verification metadata, the keyring,
+signature pins, Gradle configuration, lockfiles, the wrapper and repository
+tools. A warm consumer checks the repository, workflow, default-branch push,
+completed successful run, artifact identity, size, and SHA-256 through the
+Actions API. The bounded archive download, extraction and repository validation
+run under the workspace's `build/` directory. The job runs `check` offline with
+the verified repository as its exclusive source. A genuine miss runs a bounded
+cold check against the declared repositories, builds the repository locally
+and replays it offline in a separate Gradle home before publication.
 
-1. The `gradle-dependency-verification` job restores the repository with
-   `actions/cache/restore` on every event. The key hashes the verification
-   metadata, the wrapper properties, `settings.gradle.kts` and the repository
-   tool. On a hit, the job validates the repository and runs `check` offline,
-   with the repository as its only source. On a miss, `check` resolves from the
-   declared repositories with the archival retry window, and the job builds and
-   validates a repository from that resolution.
-2. `actions/cache/save` publishes the repository only on a `push` to
-   `refs/heads/master`, and only when the exact key wasn't already present. A
-   pull request never saves an entry, and a restored entry is trusted only after
-   `validate-repository` accepts it.
-3. The job uploads the repository as an artifact named for the run attempt and
-   kept for 30 days, Actions' rerun window, and exposes its ID as a job output.
-   `archival-ghidra` needs this job, downloads that artifact by ID and validates
-   it. A full rerun uploads a new attempt's artifact rather than colliding with
-   the earlier one. Rerunning only `archival-ghidra` reuses the earlier job's output
-   and artifact.
-   `scripts/validate-archival-docker.sh` then passes it to `docker build` as the
-   named context `archival-gradle-repository`, accepting only a normalized
-   directory beneath the repository's `build/` that contains the manifest.
-4. The Dockerfile bind-mounts the context read-only.
-   `scripts/archival-gradle-install.sh` validates the repository against the
-   committed metadata inside the image, which puts the manifest digest in the
-   captured build log, then runs `installDist` with the init script and
-   `--dependency-verification=strict`. That build isn't `--offline`, because
-   `fetchGhidra` downloads its hash-locked archive, but no other repository is
-   left for dependency resolution. Without the named context, the Dockerfile's
-   empty `FROM scratch` stage of the same name is mounted, and the build resolves
-   from the declared repositories as before.
+Only default-branch pushes publish the shared artifact. A separate artifact
+for the current attempt transfers the verified repository to `archival-ghidra`
+and the Kotlin shards, including on a rerun of one consumer. Each consumer
+validates its contents and checks the manifest digest. The Kotlin shards use a
+private repository-local Gradle home with the verified repository as their
+exclusive dependency source.
 
-`actions/cache` and the artifact actions stage archives under `RUNNER_TEMP`, as
-every cached path in these workflows does. The repository, the Gradle homes and
-every Gradle output stay beneath the workspace `build/` directory.
+The archival validation script supplies the verified metadata as the read-only
+`archival-gradle-repository` BuildKit context and passes its manifest digest to
+the image build. In the image, the install script verifies the repository and
+runs `installDist` with strict dependency verification. Ghidra's independent,
+hash-locked archive can still be downloaded. Local image builds without the
+context resolve from the declared repositories. The hosted validation retains
+`verified-repository.json` with the input key, producer identity on warm runs,
+manifest digest, consumer run and attempt, and installed image ID after the
+archival fixture rebuilds pass.
 
 ## Local controls
 

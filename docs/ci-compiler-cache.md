@@ -29,10 +29,12 @@ also remain subject to GitHub's repository cache quota and eviction. Dependency
 caches are not copied into this directory or duplicated for each source revision.
 
 Dependency cache writes are restricted to the repository default branch, with
-existing read-only callers remaining read-only. All consumers use
+existing read-only callers remaining read-only. Consumers of the ordinary cache use
 `cache-family: decomp-gradle-dependencies-v1`, allowing a read-only workflow or PR
 job to fall back to a default-branch manifest from another workflow. Default-branch
-CI jobs such as `web-packaged` and the Kotlin partitions can publish these manifests.
+CI jobs such as `web-packaged` can publish these manifests. The Kotlin partitions
+use the independently verified dependency repository supplied by the
+`gradle-dependency-verification` job.
 The first cross-workflow restore requires a manifest and its content units to be
 available in the repository cache. Matrix jobs pass `${{ toJSON(matrix) }}`; the
 composite defaults to `{}` for non-matrix jobs. Generated and metadata cache keys
@@ -49,15 +51,12 @@ changes the single default-branch compiler publisher or the one-GiB limit.
 ## Archival image Gradle resolution
 
 The `archival-ghidra` job builds its image with BuildKit, whose `/root/.gradle`
-cache mount starts empty on a hosted runner. The image build no longer resolves
-every plugin and dependency from Maven Central on each run. It resolves from a
-verified Maven-layout repository that only default-branch pushes save to the
-Actions cache, and it validates that repository byte for byte against
+cache mount starts empty on a hosted runner. The image build resolves from a
+verified Maven-layout repository. Successful default-branch CI runs supply
+the shared artifacts, and the image validates their contents against
 `gradle/verification-metadata.xml` before using it as its only repository. [Gradle
 dependency verification](gradle-dependency-verification.md) describes the
-repository, its provenance rules and the metadata update procedure. The runner
-dependency cache of the ordinary Gradle jobs is still not copied into the image
-build.
+repository, its provenance rules and the metadata update procedure.
 
 `scripts/archival-gradle-install.sh` is the only place that sets the resolver retry
 properties for that invocation. On a transient repository failure, including HTTP

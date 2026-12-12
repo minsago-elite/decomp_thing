@@ -706,6 +706,18 @@ class ActionsProcess(unittest.TestCase):
 
 
 class Shell(unittest.TestCase):
+    def test_hosted_image_requires_the_verified_context_and_manifest(self):
+        original = (ROOT / "scripts/validate-archival-docker.sh").read_text()
+        block = original[original.index("# archival-image-build: begin"):original.index("# archival-image-build: end")]
+        for context, digest in (("", ""), ("build/verified", ""), ("", "a" * 64)):
+            with self.subTest(context=context, digest=digest):
+                result = subprocess.run(["bash", "-euc", block], cwd=ROOT, capture_output=True, timeout=5,
+                                        env={**os.environ, "GITHUB_ACTIONS": "true",
+                                             "DECOMP_ARCHIVAL_GRADLE_REPOSITORY": context,
+                                             "DECOMP_ARCHIVAL_REPOSITORY_MANIFEST_SHA256": digest})
+                self.assertEqual(2, result.returncode)
+                self.assertIn(b"requires the verified Gradle repository and its manifest digest", result.stderr)
+
     def test_C26_C27_actual_PIPESTATUS_block(self):
         original = (ROOT / "scripts/validate-archival-docker.sh").read_text()
         block = original[original.index("# archival-image-build: begin"):original.index("# archival-image-build: end")]

@@ -44,17 +44,27 @@ FROM scratch AS archival-gradle-repository
 FROM toolchain AS build
 
 WORKDIR /workspace
+RUN timeout --signal=KILL 10m sh -ec ' \
+    apt-get -oAcquire::Retries=2 -oAcquire::http::Timeout=30 -oAcquire::https::Timeout=30 update --error-on=any \
+    && apt-get -oAcquire::Retries=2 -oAcquire::http::Timeout=30 -oAcquire::https::Timeout=30 install -y --no-install-recommends gnupg \
+    && rm -rf /var/lib/apt/lists/* \
+    '
 COPY scripts/install-frontend-node.sh scripts/frontend-node-sha256.txt ./scripts/
 COPY .node-version ./
 COPY frontend/package.json ./frontend/package.json
 RUN bash scripts/install-frontend-node.sh /opt/frontend-node
 ENV PATH="/opt/frontend-node/bin:${PATH}"
 COPY . .
+ARG ARCHIVAL_GRADLE_REPOSITORY_SHA256
 # Gradle's native HTTP retry is intentionally limited to transient repository
 # failures; the script documents its jittered window and bounds the one complete
 # archival build invocation. Bind mounts are read-only unless marked rw.
 RUN --mount=type=cache,target=/root/.gradle \
     --mount=type=bind,from=archival-gradle-repository,target=/opt/archival-gradle-repository \
+    if [ -n "$ARCHIVAL_GRADLE_REPOSITORY_SHA256" ]; then \
+        printf '%s  %s\n' "$ARCHIVAL_GRADLE_REPOSITORY_SHA256" /opt/archival-gradle-repository/verified-repository.sha256 \
+            | sha256sum --strict --check || exit 1; \
+    fi; \
     ARCHIVAL_GRADLE_REPOSITORY=/opt/archival-gradle-repository sh scripts/archival-gradle-install.sh
 
 FROM toolchain AS runtime
