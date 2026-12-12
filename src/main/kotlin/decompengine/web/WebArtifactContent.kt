@@ -121,7 +121,10 @@ internal class WebArtifactContent(private val store: WebArtifactStore,
             }, cancellation)
         } catch (failure: Exception) {
             if (failure is WebAccessDenied || failure is CancellationException || failure is InterruptedException) throw failure
-            if (failure is StableFileChangedException && selection.family == WebArtifactFamily.RECEIPT) webArtifactChanged()
+            if (selection.family == WebArtifactFamily.RECEIPT) {
+                if (failure is decompengine.repair.StableHashTargetAbsentException) webArtifactUnavailable()
+                if (failure is StableFileChangedException) webArtifactChanged()
+            }
             if (failure is WebArtifactTooLarge) throw WebAccessDenied(413, "ARTIFACT_TOO_LARGE", "The artifact exceeds the download byte ceiling.")
             if (failure is WebArtifactProjectionTooLarge) webArtifactProjectionUnavailable()
             throw WebAccessDenied(503, "ARTIFACT_UNAVAILABLE", "The artifact could not be read consistently. Refresh the artifact catalog.")

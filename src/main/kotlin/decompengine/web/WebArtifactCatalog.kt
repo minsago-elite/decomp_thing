@@ -268,7 +268,10 @@ internal class WebArtifactCatalog(
                 { if (it > maximumArtifactBytes) throw WebArtifactTooLarge(); budget.reserve(it) }, { _, _ -> }, cancellationCheck)
         } catch (failure: Exception) {
             if (failure is WebAccessDenied || failure is java.util.concurrent.CancellationException || failure is InterruptedException) throw failure
-            if (failure is StableFileChangedException && selection.family == WebArtifactFamily.RECEIPT) webArtifactChanged()
+            if (selection.family == WebArtifactFamily.RECEIPT) {
+                if (failure is decompengine.repair.StableHashTargetAbsentException) webArtifactUnavailable()
+                if (failure is StableFileChangedException) webArtifactChanged()
+            }
             throw WebAccessDenied(503, "ARTIFACT_UNAVAILABLE", "The artifact could not be read within its limits.")
         }
         val digest = read.digest

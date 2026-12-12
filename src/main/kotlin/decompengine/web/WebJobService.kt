@@ -1512,12 +1512,14 @@ class WebJobService(
     }
 
     /** Validate the report namespace and attempt ownership before a bounded retained-descriptor read. */
-    @Synchronized
     internal fun readArtifact(jobId: String, relativePath: String, maximumBytes: Long,
         distinguishInitialAbsence: Boolean = false, cancellationCheck: () -> Unit = {}): decompengine.repair.StableRegularFile {
-        requireInitializedRead()
-        val segments = canonicalReportSegments(relativePath)
-        if (segments[1] == "runs") getAttempt(jobId, segments[2]) else presentation(jobId)
+        synchronized(this) {
+            requireInitializedRead()
+            val segments = canonicalReportSegments(relativePath)
+            if (segments[1] == "runs") getAttempt(jobId, segments[2]) else presentation(jobId)
+        }
+        // As in streamRunArtifact, the store pins and revalidates the path without blocking unrelated jobs.
         return store.readArtifact(jobId, relativePath, maximumBytes, distinguishInitialAbsence, cancellationCheck)
     }
 

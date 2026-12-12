@@ -156,7 +156,10 @@ data class RepairResourceBudget(
 class RepairBudgetExceededException(message: String) : IllegalArgumentException(message)
 
 /** A contained stable read found no admissible regular file (missing, linked, special or escaping). */
-internal class StableFileUnavailableException(message: String) : IllegalArgumentException(message)
+internal open class StableFileUnavailableException(message: String) : IllegalArgumentException(message)
+
+/** The initial descriptor-relative open of the hash target returned ENOENT. */
+internal class StableHashTargetAbsentException : StableFileUnavailableException("stable hash target is unavailable")
 
 /** A contained stable read observed its file or a path binding change; nothing read may be used. */
 internal class StableFileChangedException(message: String) : IllegalArgumentException(message)
@@ -7343,7 +7346,7 @@ internal fun hashStableRegularFile(
             directories += parent
         }
         authorized = LinuxFilesystemSyscalls.openRegularFileAtOrNull(parent.fd, parts.last())
-            ?: throw StableFileUnavailableException("stable hash target is unavailable")
+            ?: throw StableHashTargetAbsentException()
         readable = LinuxFilesystemSyscalls.openReadableFrom(authorized)
         requireUnchanged(readable.identity == authorized.identity) { "stable hash descriptor identity changed" }
         validateMetadata(readable)

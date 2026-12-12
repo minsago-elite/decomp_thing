@@ -310,6 +310,26 @@ class WebValidationReceiptHttpTest {
         } finally { server.stop() }
     }
 
+    @Test fun `receipt lost between presence and descriptor open is missing`() {
+        val run = complete()
+        val id = assertNotNull(run.acceptedRevision).artifactId
+        WebJobService(jobs, JobAnalyzer { _, _ -> error("unexpected analysis") },
+            JobReconstructor { _, _ -> error("unexpected reconstruction") }).use { service ->
+            service.initializeExistingStorage()
+            val store = WebJobArtifactStore(service)
+            val racing = object : WebArtifactStore by store {
+                override fun present(jobId: String, runId: String, path: String): Boolean {
+                    assertTrue(store.present(jobId, runId, path))
+                    Files.delete(file(run, digest))
+                    return true
+                }
+            }
+            val failure = assertFailsWith<WebAccessDenied> { WebArtifactCatalog(racing).detail(job, id, "/w/") }
+            assertEquals(404, failure.status)
+            assertEquals("NOT_FOUND", failure.code)
+        }
+    }
+
     @Test fun `cancellation while graph or primary descriptors are open unwinds the legacy read`() {
         val run = complete()
         val project = root.resolve(job).resolve("reports/runs/${run.runId}/source-tree")
@@ -335,7 +355,19 @@ class WebValidationReceiptHttpTest {
                 assertTrue(cancelled)
                 assertFalse(isOpen(target))
             }
-            assertContentEquals(stored, service.readPublishedValidationPrimary(job, relative, sourcePath) {})
+            val other = jobs.createFromUpload("independent.elf", elfFixture()).id
+            val reader = java.util.concurrent.Executors.newSingleThreadExecutor()
+            try {
+                var checked = false
+                assertContentEquals(stored, service.readPublishedValidationPrimary(job, relative, sourcePath) {
+                    if (!checked && isOpen(primary)) {
+                        checked = true
+                        val lookup = reader.submit<Boolean> { service.inspectDurableJob(other) is WorkflowJobInspection.Available }
+                        assertTrue(lookup.get(5, java.util.concurrent.TimeUnit.SECONDS))
+                    }
+                })
+                assertTrue(checked)
+            } finally { reader.shutdownNow() }
         }
     }
 
