@@ -204,7 +204,10 @@ internal class WebArtifactCatalog(
             cancellationCheck()
             val (attempt, family) = candidates[position]
             val path = webArtifactPath(jobId, attempt, family)
-            if (path == null || !store.present(jobId, attempt.runId, path)) { position++; continue }
+            if (path == null || (family != WebArtifactFamily.RECEIPT && !store.present(jobId, attempt.runId, path))) {
+                position++
+                continue
+            }
             var size = -1L
             val commitment = webCommittedSha256(jobId, attempt, family)
             val read = try {
@@ -218,7 +221,9 @@ internal class WebArtifactCatalog(
             catch (failure: Exception) {
                 if (failure is WebAccessDenied || failure is java.util.concurrent.CancellationException || failure is InterruptedException) throw failure
                 // The complete declared size remains reserved even when the read fails late.
-                unavailable++; position++; continue
+                if (family != WebArtifactFamily.RECEIPT || failure !is decompengine.repair.StableHashTargetAbsentException) unavailable++
+                position++
+                continue
             }
             val digest = read.digest
             check(digest.size == size)

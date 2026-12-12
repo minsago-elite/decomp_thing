@@ -338,24 +338,47 @@ class WebValidationReceiptHttpTest {
         }
     }
 
+    @Test fun `a missing leaf under a detached parent does not prove receipt absence`() {
+        val directory = Files.createDirectory(root.resolve("selected"))
+        var checks = 0
+        assertFailsWith<StableFileChangedException> {
+            hashStableRegularFile(root, "selected/receipt", {}, { _, _ -> }, {
+                if (++checks == 3) {
+                    Files.move(directory, root.resolve("detached"))
+                    Files.createDirectory(directory)
+                    Files.write(directory.resolve("receipt"), stored)
+                }
+            })
+        }
+    }
+
     @Test fun `receipt admission distinguishes disappearance from type replacement on both routes`() {
         val run = complete()
         val detail = "${artifacts(job)}/${assertNotNull(run.acceptedRevision).artifactId}"
         val target = file(run, digest)
         withBrowser { browser ->
+            val catalog = "${artifacts(job)}?include=validation-receipt&runId=${run.runId}"
+            fun changed() {
+                browser.assertArtifactError(detail, 409, "ARTIFACT_CHANGED")
+                assertEquals(1, browser.get(catalog).ok().getValue("unavailableFiles").jsonPrimitive.int)
+            }
+            val alias = Files.createLink(target.resolveSibling("alias"), target)
+            changed()
+            Files.delete(alias)
             Files.delete(target)
             browser.assertArtifactError(detail, 404, "NOT_FOUND")
+            assertEquals(0, browser.get(catalog).ok().getValue("unavailableFiles").jsonPrimitive.int)
             Files.delete(target.parent)
             browser.assertArtifactError(detail, 404, "NOT_FOUND")
             Files.createDirectories(target)
-            browser.assertArtifactError(detail, 409, "ARTIFACT_CHANGED")
+            changed()
             Files.delete(target)
             Files.createSymbolicLink(target, Path.of("missing"))
-            browser.assertArtifactError(detail, 409, "ARTIFACT_CHANGED")
+            changed()
             Files.delete(target)
             Files.delete(target.parent)
             Files.writeString(target.parent, "replaced")
-            browser.assertArtifactError(detail, 409, "ARTIFACT_CHANGED")
+            changed()
         }
     }
 

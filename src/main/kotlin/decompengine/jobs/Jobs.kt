@@ -479,7 +479,7 @@ class JobStore internal constructor(
                 // Descriptor pinning contains the path, not the inode: refuse a second name (hard link to bytes
                 // owned elsewhere) before any byte is declared or consumed, as the bounded readers do.
                 validateMetadata = { descriptor ->
-                    if (descriptor.identity.linkCount != 1) throw JobStoreException("artifact has more than one filesystem name")
+                    if (descriptor.identity.linkCount != 1) throw StableFileChangedException("artifact has more than one filesystem name")
                 },
                 consumeBytes = consume)
         } catch (_: IOException) {
