@@ -52,7 +52,7 @@ function limitProblem(key: LimitKey, value: string, ceiling: string, values: Rec
   return null;
 }
 
-function failureMessage(failure: unknown): { text: string; refresh: boolean; renew: boolean; recheck?: boolean; retryOriginal?: boolean } {
+function failureMessage(failure: unknown): { text: string; refresh: boolean; renew: boolean; recheck?: boolean; unconfirmed?: true } {
   const status = failure instanceof ApiClientError ? failure.status : undefined;
   const code = failure instanceof ApiClientError ? failure.serverCode : undefined;
   const result = (text: string, refresh = false, renew = false) => ({ text: withApiFailureReference(text, failure), refresh, renew });
@@ -72,7 +72,7 @@ function failureMessage(failure: unknown): { text: string; refresh: boolean; ren
       : result(copy.capabilityUnavailable, true, true);
   }
   // A lost or unknown answer may have been recorded; the unchanged intent resends its original key.
-  return { ...result(copy.uncertain), retryOriginal: true };
+  return { ...result(copy.uncertain), unconfirmed: true };
 }
 
 /** A started attempt must record exactly the submitted option; absent or null would mean it was not bound. */
@@ -89,7 +89,7 @@ function recordsRequest(run: Run, jobId: string, body: WorkflowStart): boolean {
 }
 
 interface Revision { id: string; label: string }
-interface StartIntent { jobId: string; settings: string; key: string; body: WorkflowStart; version: string }
+interface StartIntent { jobId: string; settings: string; key: string; body: WorkflowStart; version: string; unconfirmed?: true }
 
 /** The store retains at most 1024 attempts, so six 200-row pages always reach the oldest one. */
 const MAXIMUM_REVISION_PAGES = 6;
@@ -181,7 +181,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   /** A settled read withdrew the chosen input: only a new choice by the user clears this, so it is never restored. */
   const [chooseAgain, setChooseAgain] = useState(false);
   const [pending, setPending] = useState(false);
-  const [notice, setNotice] = useState<{ text: string; refresh: boolean; alert: boolean; retryOriginal?: boolean } | null>(null);
+  const [notice, setNotice] = useState<{ text: string; refresh: boolean; alert: boolean } | null>(null);
   /** The command as first sent: an unchanged resend repeats its key, body and `If-Match` even after a newer observation. */
   const [intent, setIntent] = useState<StartIntent | null>(null);
   const [startedPath, setStartedPath] = useState<string | null>(null);
@@ -267,7 +267,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
     if (active.current) return;
     if (!settledFrom.current) settle('heading');
     clearSelection();
-    if (!notice?.retryOriginal) { setNotice(null); setIntent(null); }
+    if (!intent?.unconfirmed) { setNotice(null); setIntent(null); }
     setStartedPath(null);
   }, [job.version]);
 
@@ -303,7 +303,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   } : null;
   // The chosen settings alone: a newer job version observed while a command was outstanding is not a new intent.
   const settings = body ? JSON.stringify([job.jobId, body]) : null;
-  const unconfirmed = notice?.retryOriginal && intent?.jobId === job.jobId ? intent : null;
+  const unconfirmed = !pending && intent?.unconfirmed && intent.jobId === job.jobId ? intent : null;
   const resendInForm = unconfirmed !== null && unconfirmed.settings === settings && !jobBusy && checked;
   const retryOriginal = resendInForm ? null : unconfirmed;
 
@@ -317,7 +317,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
 
   async function send(command: StartIntent) {
     if (pending || active.current || command.jobId !== job.jobId) return;
-    if (unconfirmed === command) settle('notice');
+    if (command.unconfirmed) settle('notice');
     const csrfToken = session.csrf();
     if (!csrfToken) { setNotice({ text: copy.sessionLost, refresh: false, alert: true }); return; }
     setIntent(command);
@@ -333,7 +333,8 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
       // The key is kept: a resend replays this same answer instead of starting another attempt.
       if (!recordsRequest(run, job.jobId, sent)) {
         settle('notice');
-        setNotice({ text: copy.recordedMismatch, refresh: false, alert: true, retryOriginal: true });
+        setIntent({ ...command, unconfirmed: true });
+        setNotice({ text: copy.recordedMismatch, refresh: false, alert: true });
         return;
       }
       const path = runPath(basePath, job.jobId, run.runId);
@@ -345,9 +346,9 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
       if (onDeleted && isDeletedJob(failure)) { setIntent(null); onDeleted(failure); return; }
       const result = failureMessage(failure);
       if (result.renew) setIntent(null);
+      else if (result.unconfirmed) setIntent({ ...command, unconfirmed: true });
       settle('notice');
-      setNotice({ text: result.text, refresh: result.refresh, alert: true,
-        ...(result.retryOriginal && { retryOriginal: true }) });
+      setNotice({ text: result.text, refresh: result.refresh, alert: true });
       if (result.recheck) {
         clearSelection();
         startControls?.retry();

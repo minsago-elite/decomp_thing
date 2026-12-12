@@ -355,6 +355,28 @@ it.each([false, true])('names and focuses the explicit resend through a delayed 
   expect(onStarted).not.toHaveBeenCalled();
 });
 
+it('keeps the original start labeled as a resend after switching workflows away and back', async () => {
+  transport.post.mockRejectedValueOnce(new ApiClientError('timeout')).mockImplementationOnce(recorded());
+  const { onStarted } = mount();
+  const explore = screen.getByLabelText('Exploration: local tools');
+  fireEvent.click(explore);
+  fireEvent.click(start());
+  await screen.findByText(/did not confirm/u);
+  fireEvent.click(screen.getByLabelText('Reconstruction: evidence only'));
+  expect(start(/Start Reconstruction/u)).toHaveProperty('disabled', false);
+  expect(transport.post).toHaveBeenCalledOnce();
+  fireEvent.click(explore);
+  expect(transport.post).toHaveBeenCalledOnce();
+  const resend = screen.getByRole('button', { name: 'Resend original start request' });
+  expect(resend.closest('form')).not.toBeNull();
+  fireEvent.click(resend);
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  const [first, second] = transport.post.mock.calls;
+  expect(second?.slice(0, 4)).toEqual(first?.slice(0, 4));
+  expect(second?.[4].idempotencyKey).toBe(first?.[4].idempotencyKey);
+  expect(second?.[4].ifMatch).toBe(first?.[4].ifMatch);
+});
+
 it('changing the configuration after an uncertain answer sends a fresh key', async () => {
   transport.post.mockRejectedValueOnce(new ApiClientError('timeout')).mockImplementationOnce(recorded());
   mount();
