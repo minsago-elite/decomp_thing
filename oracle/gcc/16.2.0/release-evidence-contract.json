@@ -106,6 +106,7 @@
     "referenceResult": "reference-only",
     "candidateComparison": "unavailable",
     "mandatoryWorkflowGaps": [
+      "real-metadata-and-diagnostic-observations",
       "real-preprocessing-and-dependency-observations",
       "real-compile-link-and-produced-program-observations"
     ]
