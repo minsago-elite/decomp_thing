@@ -945,23 +945,24 @@ class StableControlFileMutationDiagnosticsTest {
                 val errno = addErrors.pollFirst()
                 if (errno != null) {
                     Native.setLastError(errno)
-                    return -1
-                }
-                val path = args!![1] as String
-                val mask = args[2] as Int
-                val watch = reuseNextWatchId?.also { reuseNextWatchId = null }
-                    ?: if (uniqueWatchIds) nextWatch++ else pathWatches.getOrPut(path) { nextWatch++ }
-                watchAddCount++
-                if (mask and 0x01000000 != 0) {
-                    parentWatch = watch
+                    -1
                 } else {
-                    fileWatch = watch
+                    val path = args!![1] as String
+                    val mask = args[2] as Int
+                    val watch = reuseNextWatchId?.also { reuseNextWatchId = null }
+                        ?: if (uniqueWatchIds) nextWatch++ else pathWatches.getOrPut(path) { nextWatch++ }
+                    watchAddCount++
+                    if (mask and 0x01000000 != 0) {
+                        parentWatch = watch
+                    } else {
+                        fileWatch = watch
+                    }
+                    if (enqueueAfterSelectedWatch && watchAddCount % 2 == 0) {
+                        enqueueAfterSelectedWatch = false
+                        events += event(parentWatch, 0x100, "item.bin")
+                    }
+                    watch
                 }
-                if (enqueueAfterSelectedWatch && watchAddCount % 2 == 0) {
-                    enqueueAfterSelectedWatch = false
-                    events += event(parentWatch, 0x100, "item.bin")
-                }
-                watch
             }
             "inotify_rm_watch" -> {
                 val watch = args!![1] as Int
