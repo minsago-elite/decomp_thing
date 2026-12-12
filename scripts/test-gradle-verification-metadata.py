@@ -473,13 +473,15 @@ class Invocations(unittest.TestCase):
                 self.assertEqual(required[command], len(arguments), arguments)
         seen = {(source, command) for source, _, command, _ in found}
         # Guard against a lint that silently matches nothing.
-        for expected in ((".github/workflows/ci.yml", "validate-repository"),
-                         (".github/workflows/ci.yml", "build-repository"),
+        provision = ".github/actions/provision-gradle-verified-repository/action.yml"
+        consumer = ".github/actions/use-verified-gradle-repository/action.yml"
+        for expected in ((provision, "build-repository"),
                          ("scripts/archival-gradle-install.sh", "validate-repository"),
                          ("scripts/gradle-dependency-verification.sh", "finalize"),
                          ("scripts/gradle-dependency-verification.sh", "check")):
             self.assertIn(expected, seen)
-        self.assertEqual(3, sum(1 for s, _, c, _ in found if (s, c) == (".github/workflows/ci.yml", "validate-repository")))
+        for source in (provision, consumer, ".github/workflows/ci.yml"):
+            self.assertEqual(1, sum(1 for s, _, c, _ in found if (s, c) == (source, "validate-repository")), source)
 
     def test_the_lint_detects_a_missing_argument(self):
         lexer = shlex.shlex('gradle/verification-metadata.xml "$R"; echo done', posix=True, punctuation_chars=True)

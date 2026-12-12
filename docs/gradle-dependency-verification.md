@@ -176,12 +176,14 @@ the verified repository as its exclusive source. A genuine miss runs a bounded
 cold check against the declared repositories, builds the repository locally
 and replays it offline in a separate Gradle home before publication.
 
-Only default-branch pushes publish the shared artifact. A separate artifact
-for the current attempt transfers the verified repository to `archival-ghidra`
-and the Kotlin shards, including on a rerun of one consumer. Each consumer
-validates its contents and checks the manifest digest. The Kotlin shards use a
-private repository-local Gradle home with the verified repository as their
-exclusive dependency source.
+Only default-branch pushes of the CI workflow publish the shared artifact.
+The CI, ACP contract and built-in contract workflows each provision a repository
+and upload a separate artifact for their current attempt. Consumers download
+the artifact by its ID within the same run, including on a rerun of one consumer.
+They validate its contents and check the manifest digest. The Kotlin shards and
+both contract jobs use a private repository-local Gradle home with the verified
+repository as their exclusive dependency source. The built-in workflow runs its
+loopback resolver controls before it activates that repository for qualification.
 
 The archival validation script supplies the verified metadata as the read-only
 `archival-gradle-repository` BuildKit context and passes its manifest digest to
