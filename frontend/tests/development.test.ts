@@ -8,7 +8,11 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createServer } from 'vite';
 import type { ViteDevServer } from 'vite';
-import { jobPath } from '../src/app/paths';
+import { decodeResponse } from '../src/api/decode';
+import { apiPath, jobPath, sourceReadRoute } from '../src/app/paths';
+import { decodeProposalReview, proposalSnapshotHref } from '../src/review/proposalReviewModel';
+import { bindFile, sourceSnapshotSelection } from '../src/sources/navigation';
+import { bindSourceChunk, sourceChunkMaximum, sourceChunkRoute, sourcePosition } from '../src/sources/viewer';
 import { allowedDevelopmentRequest, developmentConfiguration, developmentSettings } from '../dev/configuration';
 
 const frontendRoot = fileURLToPath(new URL('../', import.meta.url));
@@ -25,14 +29,14 @@ async function listen(server: Server) {
   return (server.address() as AddressInfo).port;
 }
 
-async function dev(mode: 'development' | 'backend' | 'fixtures', backendOrigin?: string) {
+async function dev(mode: 'development' | 'backend' | 'fixtures', backendOrigin?: string, basePath = '/nested/') {
   const reservation = createHttpServer();
   const port = await listen(reservation);
   await new Promise<void>((resolve, reject) => reservation.close((error) => error ? reject(error) : resolve()));
-  const settings = developmentSettings(mode, { DECOMP_DEV_PORT: String(port), DECOMP_DEV_BASE_PATH: '/nested/',
+  const settings = developmentSettings(mode, { DECOMP_DEV_PORT: String(port), DECOMP_DEV_BASE_PATH: basePath,
     ...(backendOrigin ? { DECOMP_DEV_BACKEND_ORIGIN: backendOrigin } : {}) });
   const configuration = developmentConfiguration(settings);
-  const server: ViteDevServer = await createServer({ configFile: false, root: frontendRoot, base: '/nested/',
+  const server: ViteDevServer = await createServer({ configFile: false, root: frontendRoot, base: basePath,
     optimizeDeps: { noDiscovery: true, include: [] },
     plugins: [configuration.plugin], server: { ...configuration.server, watch: null }, logLevel: 'silent' });
   cleanups.push(async () => {
@@ -41,7 +45,7 @@ async function dev(mode: 'development' | 'backend' | 'fixtures', backendOrigin?:
     await server.close();
   });
   await server.listen();
-  return { server, settings, origin: settings.origin, api: `${settings.origin}/nested/api/v1` };
+  return { server, settings, origin: settings.origin, api: `${settings.origin}${basePath}api/v1` };
 }
 
 describe('explicit development configuration', () => {
@@ -114,6 +118,45 @@ describe('shared-schema deterministic fixtures', () => {
     expect(() => execFileSync('python3', [generator, '--schema', changedPath], { stdio: 'pipe' })).toThrow();
   // Three synchronous schema-validating generator runs exceed the default 5 s on a loaded runner.
   }, 20_000);
+
+  it.each(['/', '/nested/'])('opens both pinned shared.c snapshots from review links under %s', async basePath => {
+    const frontend = await dev('fixtures', undefined, basePath);
+    const fixtureResponse = await fetch(`${frontend.origin}${basePath}tests/fixtures/proposal-review/valid.json`);
+    expect(fixtureResponse.status).toBe(200);
+    const review = decodeProposalReview(await fixtureResponse.json());
+    const file = review.files.find(change => change.path === 'src/shared.c')!;
+    const preview = await fetch(`${frontend.origin}${basePath}proposal-review-preview.html`);
+    expect(preview.status).toBe(200);
+    for (const side of ['base', 'candidate'] as const) {
+      const href = proposalSnapshotHref(basePath, review.identity, side, side === 'base' ? file.baseFileId : file.candidateFileId)!;
+      const target = new URL(href, frontend.origin);
+      const page = await fetch(target);
+      expect(page.status).toBe(200);
+      expect(await page.text()).toContain('id="app"');
+      const { pin, search } = sourceSnapshotSelection(target.search);
+      expect(pin).toEqual({
+        sourceSha256: review.identity[side].sourceSha256, metadataVersion: review.identity[side].metadataVersion,
+      });
+      const [, jobId, runId, revisionId, fileId] = /\/jobs\/([^/]+)\/runs\/([^/]+)\/revisions\/([^/]+)\/source-files\/([^/]+)$/.exec(target.pathname)!;
+      const selected = { jobId: jobId!, runId: runId!, revisionId: revisionId!, fileId: fileId! };
+      const metadataPath = apiPath(basePath, sourceReadRoute(selected, 'file', selected.fileId));
+      const metadataResponse = await fetch(frontend.origin + metadataPath);
+      expect(metadataResponse.status).toBe(200);
+      const metadata = bindFile(decodeResponse(await metadataResponse.text(), 'revisionFile').data, selected, pin!);
+      expect(metadata.item.displayName).toBe('src/shared.c');
+      const maximum = sourceChunkMaximum('262144');
+      const position = sourcePosition(search);
+      const chunkPath = apiPath(basePath, sourceChunkRoute(selected, metadata, position, maximum));
+      const chunkResponse = await fetch(frontend.origin + chunkPath);
+      expect(chunkResponse.status).toBe(200);
+      const chunk = bindSourceChunk(decodeResponse(await chunkResponse.text(), 'sourceChunk').data, selected, metadata, position, maximum);
+      expect(chunk.text).toContain(`int shared_value = ${side === 'base' ? '0' : '1'};`);
+      const wrongPin = chunkPath.replace(metadata.metadataVersion, '0'.repeat(64));
+      expect((await fetch(frontend.origin + wrongPin)).status).not.toBe(200);
+    }
+    const bootstrap = decodeResponse(await fetch(`${frontend.api}/bootstrap`).then(response => response.text()), 'bootstrap', undefined, basePath);
+    expect(Date.parse(bootstrap.data.sessionExpiresAt)).toBeGreaterThan(Date.now());
+  });
 
   it('labels fixtures, provides poll/SSE/download records, and rejects mutations', async () => {
     const frontend = await dev('fixtures');

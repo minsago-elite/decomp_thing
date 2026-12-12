@@ -89,10 +89,11 @@ function serveFixture(request: IncomingMessage, response: ServerResponse, url: U
     json(response, 405, fixtures.errors.METHOD_NOT_ALLOWED);
     return;
   }
-  const document = fixtures.routes[url.pathname];
+  const queryDocument = url.search ? fixtures.routes[url.pathname + url.search] : undefined;
+  const document = queryDocument ?? fixtures.routes[url.pathname];
   // The generated job listing is one complete page recorded at the default limit, so only that exact query matches it.
   const defaultListing = document?.kind === 'jobs' && url.search === `?limit=${String(document.data?.page?.limit)}`;
-  if (url.search && !defaultListing && !(document?.kind === 'events' && url.search === '?transport=poll')) {
+  if (url.search && !queryDocument && !defaultListing && !(document?.kind === 'events' && url.search === '?transport=poll')) {
     json(response, 400, fixtures.errors.VALIDATION_FAILED, head);
   } else if (url.pathname === fixtures.download.path) {
     response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8',

@@ -116,6 +116,50 @@ def generate(base_path: str, schema_path: Path) -> dict:
     ids = [job["jobId"] for job in jobs]
     if len(set(ids)) != len(ids) or not all(re.fullmatch(r"[0-9a-f]{32}", i) for i in ids):
         raise ValueError("Fixture job IDs must be distinct canonical 32-hex identifiers")
+
+    # Exact read-only source snapshots for the separate proposal-review preview.
+    review = json.loads((Path(__file__).resolve().parents[1] / "tests/fixtures/proposal-review/valid.json").read_text())
+    identity = review["identity"]
+    for side in ("base", "candidate"):
+        pin = identity[side]
+        binding = dict(jobId=identity["jobId"], runId=identity["runId"], revisionId=pin["revisionId"])
+        revision_path = api + "/jobs/" + binding["jobId"] + "/runs/" + binding["runId"] + "/revisions/" + binding["revisionId"]
+        for change in review["files"]:
+            file_id = change[side + "FileId"]
+            if file_id is None:
+                continue
+            binary = change["kind"] == "binary"
+            if binary:
+                body = bytes([int(side == "candidate")]) * change["sizeBytes"]
+            else:
+                # Supply the displayed synthetic hunk with common surrounding lines.
+                hunk = change["hunks"][0]
+                start = 3 if change["path"] == "src/shared.c" else 12
+                lines = [line["text"] for line in hunk["lines"]
+                         if line["kind"] != ("deletion" if side == "candidate" else "addition")]
+                if change["path"] == "src/shared.c" and side == "base":
+                    lines = ["int shared_value = 0;"]
+                text = "/* SIMULATED fixture */\n" + "\n" * (start - 2) + "\n".join(lines) + "\n"
+                # Fill the remaining declared candidate size with a common comment.
+                extra = 4 if change["path"] == "src/module.c" and side == "base" else 0
+                padding = change["sizeBytes"] - len(text.encode()) - extra
+                body = (text + "/*" + " " * (padding - 5) + "*/\n").encode()
+            digest = hashlib.sha256(body).hexdigest()
+            size = str(len(body))
+            file_path = revision_path + "/source-files/" + file_id
+            metadata = source("revision-file-unicode")
+            metadata["data"].update(binding=binding, sourceSha256=pin["sourceSha256"], metadataVersion=pin["metadataVersion"],
+                                    parentDirectoryId="fixture_dir_" + change["path"].split("/")[0], implementationDeclaration="not-classified")
+            metadata["data"]["item"].update(fileId=file_id, displayName=change["path"], sizeBytes=size, sha256=digest,
+                                            declaredUtf8Text=not binary, declaredViewable=not binary, declaredArchivable=False)
+            record(file_path, metadata)
+            if not binary:
+                chunk = source("source-chunk-complete-BOM-CRLF")
+                chunk["data"].update(binding=binding, fileId=file_id, sourceSha256=pin["sourceSha256"],
+                                     metadataVersion=pin["metadataVersion"], sha256=digest, sizeBytes=size, lengthBytes=size,
+                                     text=body.decode(), downloadAvailable=False)
+                record(file_path + "/chunk?offset=0&maxBytes=65536&metadataVersion=" + pin["metadataVersion"], chunk)
+
     page = source("jobs-page")
     page["data"]["items"] = jobs
     record(api + "/jobs", page)
