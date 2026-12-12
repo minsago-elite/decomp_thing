@@ -306,7 +306,7 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
     const accept = event.request.headers.Accept ?? event.request.headers.accept ?? '';
     if (accept === 'text/event-stream') {
       activityStreams++;
-      lastStreamAfter = requestUrl.searchParams.get('after');
+      lastStreamAfter = Object.entries(event.request.headers).find(([name]) => name.toLowerCase() === 'last-event-id')?.[1];
     }
     if (requestUrl.searchParams.get('transport') === 'poll') {
       activityPolls++;
