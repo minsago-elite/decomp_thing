@@ -1,0 +1,67 @@
+{
+  "aggregate": {
+    "denominator": 2,
+    "excluded": 3,
+    "fabricated": 0,
+    "missing": 2,
+    "recallDenominator": 2,
+    "recallNumerator": 0,
+    "recovered": 0
+  },
+  "configurationSha256": "c29ef7047ba26e9165e78faffd5781711923f75c1fb265e5f615bfd1ffd21951",
+  "mismatches": [
+    {
+      "id": "missing-function-3437d63ecddff551892563ebab43ccc0",
+      "kind": "missing",
+      "shardId": "clang-lib-driver",
+      "truthId": "function-rva-0x1129"
+    },
+    {
+      "id": "missing-function-51099df70a502618057581595add1b8a",
+      "kind": "missing",
+      "shardId": "generated-tools-clang",
+      "truthId": "function-rva-0x1139"
+    }
+  ],
+  "reportSha256": "8f8f9e23f81c7def19b9f74ab6b5e8df45ca1bedba9505ccb6322ee5733feda6",
+  "schemaVersion": 1,
+  "shards": [
+    {
+      "id": "clang-lib-driver",
+      "metric": {
+        "denominator": 1,
+        "excluded": 0,
+        "fabricated": 0,
+        "missing": 1,
+        "recallDenominator": 1,
+        "recallNumerator": 0,
+        "recovered": 0
+      }
+    },
+    {
+      "id": "elf-only-exclusions",
+      "metric": {
+        "denominator": 0,
+        "excluded": 3,
+        "fabricated": 0,
+        "missing": 0,
+        "recallDenominator": 0,
+        "recallNumerator": 0,
+        "recovered": 0
+      }
+    },
+    {
+      "id": "generated-tools-clang",
+      "metric": {
+        "denominator": 1,
+        "excluded": 0,
+        "fabricated": 0,
+        "missing": 1,
+        "recallDenominator": 1,
+        "recallNumerator": 0,
+        "recovered": 0
+      }
+    }
+  ],
+  "truthIndexSha256": "184b25045d17802b46ce3c91daf834a13023aaf7931127dbe946ba388ece9316"
+}

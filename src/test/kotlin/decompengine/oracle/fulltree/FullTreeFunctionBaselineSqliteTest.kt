@@ -18,6 +18,16 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 class FullTreeFunctionBaselineSqliteTest {
+    internal fun generateRegressionFixture(root: Path): Path {
+        val strippedBytes = Base64.getMimeDecoder().decode(
+            checkNotNull(javaClass.getResourceAsStream("/oracle/elf-twin-v1/stripped.elf.b64")).use { it.readAllBytes() },
+        )
+        val fixture = createFunctionTruthFixture(root.resolve("inputs"), strippedBytesOverride = strippedBytes)
+        val truth = generateTruth(fixture, root.resolve("truth"), maximumWorkers = 2)
+        generateBaseline(fixture, truth.root, root.resolve("baseline"), 2)
+        return root.resolve("baseline/report.json")
+    }
+
     @Test
     fun `Kotlin accepts the inert historical Python v1 parity artifact without invoking Python`() =
         inControlTemporaryDirectory { root ->

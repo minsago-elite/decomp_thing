@@ -389,6 +389,28 @@ tasks.register<JavaExec>("generatedCRepairQualification") {
     }
 }
 
+tasks.register<JavaExec>("generateFullTreeBaselineRegressionFixtures") {
+    group = "verification"
+    description = "Regenerates all three current baseline reports from deterministic test inputs"
+    dependsOn("testClasses")
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass.set("decompengine.oracle.fulltree.FullTreeBaselineFixtureGeneratorCli")
+    jvmArgs("-XX:-UsePerfData")
+    doFirst {
+        val scratch = layout.buildDirectory.dir("baseline-fixture-jvm-tmp").get().asFile
+        scratch.mkdirs()
+        systemProperty("java.io.tmpdir", scratch.absolutePath)
+        systemProperty("jna.tmpdir", scratch.absolutePath)
+        environment("TMPDIR", scratch.absolutePath)
+    }
+}
+
+registerOracleJavaExecTask(
+    taskName = "verifyFullTreeBaselineRegression",
+    taskDescription = "Rejects unexplained full-tree function, data and call baseline regression",
+    entryPoint = "decompengine.oracle.fulltree.FullTreeBaselineRegressionCli",
+)
+
 registerOracleJavaExecTask(
     taskName = "verifyFullTreeScope",
     taskDescription = "Verifies the authenticated LLVM full-tree scope with Kotlin/JVM authority",
