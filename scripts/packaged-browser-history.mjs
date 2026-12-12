@@ -510,9 +510,15 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
     await evaluate(tab, `[...document.querySelectorAll('button')].find(b => b.textContent === 'Pause activity').click()`);
     await ready(tab, `document.body.innerText.includes('Activity paused.')`, 'pause appended stream');
     assert.deepEqual(await evaluate(tab, activityRows), expectedRows);
-    const snapshot = await evaluate(tab, `(async () => (await (await fetch('${progressEndpoint}/snapshot')).json()).data)()`);
-    assert.equal(snapshot.throughSequence, '208');
-    assert.ok(snapshot.throughCursor);
+    // Snapshot watermarks and individual event cursors are distinct opaque tokens.
+    const burstPage = await evaluate(tab, `(async () => {
+      const response = await fetch('${progressEndpoint}/events?limit=4&cursor=' + ${JSON.stringify(polling.snapshot.throughCursor)});
+      if (!response.ok) throw new Error('Cannot verify appended usage events');
+      return (await response.json()).data;
+    })()`);
+    assert.deepEqual(burstPage.items.map(event => event.sequence), ['205', '206', '207', '208']);
+    const finalCursor = burstPage.items.at(-1).cursor;
+    assert.ok(finalCursor);
     const beforeResume = activityStreams;
     await evaluate(tab, `[...document.querySelectorAll('button')].find(b => b.textContent === 'Resume activity').click()`);
     const burstDeadline = Date.now() + 10000;
@@ -521,8 +527,8 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
       await new Promise(resolve => setTimeout(resolve, 50));
     }
     assert.equal(activityPolls, pollingBeforeAppend + 1);
-    assert.equal(lastPollAfter, snapshot.throughCursor, 'Resume must acknowledge the final usage sample');
-    assert.equal(lastStreamAfter, snapshot.throughCursor, 'The next stream must start after the same sample');
+    assert.equal(lastPollAfter, finalCursor, 'Resume must acknowledge the final usage sample');
+    assert.equal(lastStreamAfter, finalCursor, 'The next stream must start after the same sample');
     assert.deepEqual(await evaluate(tab, activityRows), expectedRows);
     await evaluate(tab, `[...document.querySelectorAll('button')].find(b => b.textContent === 'Pause activity').click()`);
     await ready(tab, `document.body.innerText.includes('Activity paused.')`, 'pause resumed usage stream');
