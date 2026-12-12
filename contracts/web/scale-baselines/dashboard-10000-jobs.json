@@ -1,0 +1,59 @@
+{
+  "reference": {
+    "measurementVersion": "exact-requests-v1",
+    "reportSha256": "4d4c18b882e3fa8742b0eab5a2a5328b3f0c6c79c4661a3148d386465c27bcb7",
+    "driverCommit": "18781f5f65d6dcd8a703ede701fe74347fee5169",
+    "driverTree": "8c547fd35d8c9e9404277a438990a005f8f95598",
+    "archiveSha256": "feb2b8f9f1d98d1b8df6794968f876eafa39b8f1b6cad0ec28f9fec65c1d64fe",
+    "chrome": "Chrome/149.0.7827.55",
+    "node": "24.20.0",
+    "jvmOptions": "-Xmx512m",
+    "profile": "loopback"
+  },
+  "budgets": {
+    "fixture": "dashboard-10000-jobs",
+    "mode": "scale",
+    "comparisons": [
+      {
+        "metric": "listingPayloadBytesPerPage",
+        "unit": "bytes",
+        "measured": 99492
+      },
+      {
+        "metric": "listingPayloadBytesTotal",
+        "unit": "bytes",
+        "measured": 5427919
+      },
+      {
+        "metric": "peakBrowserHeapBytes",
+        "unit": "bytes",
+        "measured": 30355868
+      },
+      {
+        "metric": "maxPageLatencyMs",
+        "unit": "milliseconds",
+        "measured": 348
+      },
+      {
+        "metric": "peakDomNodes",
+        "unit": "count",
+        "measured": 4338
+      },
+      {
+        "metric": "serverPeakRssBytes",
+        "unit": "bytes",
+        "measured": 582639616
+      },
+      {
+        "metric": "serverThreads",
+        "unit": "count",
+        "measured": 53
+      },
+      {
+        "metric": "serverOpenFiles",
+        "unit": "count",
+        "measured": 51
+      }
+    ]
+  }
+}
