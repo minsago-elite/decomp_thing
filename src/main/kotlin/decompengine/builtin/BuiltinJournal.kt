@@ -264,47 +264,66 @@ internal class BuiltinJournal private constructor(
                 verifyFile(configuration.path, key)
                 BuiltinJournalLeases.acquire(configuration.path).use { _ -> FileChannel.open(configuration.path, READ, WRITE, NOFOLLOW_LINKS).use { channel ->
                     (channel.tryLock() ?: error("Active writer")).use {
-                        check(expected.bytes in 1..configuration.maximumBytes && expected.records in 1..configuration.maximumRecords)
-                        check(channel.size() == expected.bytes)
                         val records = mutableListOf<JsonObject>()
-                        var previous = "0".repeat(64)
-                        var pending: BuiltinJournalKind? = null
-                        var terminal = false
-                        val contentDigest = MessageDigest.getInstance("SHA-256")
-                        val input = java.io.BufferedInputStream(java.nio.channels.Channels.newInputStream(channel))
-                        val frame = java.io.ByteArrayOutputStream()
-                        while (true) {
-                            val next = input.read()
-                            if (next < 0) break
-                            check(!terminal && records.size < configuration.maximumRecords)
-                            if (next != 10) {
-                                check(frame.size() < configuration.maximumRecordBytes); frame.write(next); continue
-                            }
-                            val raw = frame.toByteArray(); frame.reset()
-                            contentDigest.update(raw); contentDigest.update(10.toByte())
-                            val record = parseProviderObject(raw.decodeToString(throwOnInvalidSequence = true), configuration.maximumRecordBytes)
-                            check(record.keys == setOf("version", "sequence", "previous", "kind", "payload", "sha256"))
-                            check(record["version"] == JsonPrimitive(1) && record["sequence"] == JsonPrimitive(records.size))
-                            check(record["previous"] == JsonPrimitive(previous))
-                            val checksum = hash(encode(JsonObject(record - "sha256"), configuration.maximumRecordBytes))
-                            check(record["sha256"] == JsonPrimitive(checksum))
-                            check(raw.contentEquals(encode(record, configuration.maximumRecordBytes)))
-                            val kind = BuiltinJournalKind.valueOf(record.getValue("kind").jsonPrimitive.content)
-                            pending = transition(pending, kind, records.size)
-                            record.getValue("payload").jsonObject
-                            if (records.isEmpty()) check(record["payload"] == identity(configuration.identity, binding))
-                            records += record; previous = checksum; terminal = kind == BuiltinJournalKind.TERMINAL
+                        val inspection = inspectChannel(configuration, binding, expected, channel) { _, _, record ->
+                            records += record
                         }
-                        check(frame.size() == 0 && records.size == expected.records && previous == expected.headSha256)
                         verifyFile(configuration.path, key)
-                        return BuiltinJournalInspection(records.toList(), terminal, pending != null,
-                            contentDigest.digest().joinToString("") { byte -> "%02x".format(byte) })
+                        return BuiltinJournalInspection(records.toList(), inspection.complete, inspection.indeterminate,
+                            inspection.contentSha256)
                     }
                 } }
             } catch (_: Exception) { throw BuiltinJournalException() }
         }
 
-        /** Revalidate the entire inspected file under a new exclusive lock before retaining append authority. */
+        private class ChannelInspection(val complete: Boolean, val indeterminate: Boolean, val contentSha256: String)
+
+        /**
+         * Verify each frame once on an already leased, exclusively locked channel. The caller decides
+         * which verified records to retain: archives need all records, but reopening needs only the tail.
+         * Does not close the channel (reopen retains append authority).
+         */
+        private fun inspectChannel(configuration: BuiltinJournalConfiguration, binding: AgentExecutionRequestBinding,
+            expected: BuiltinJournalCommitment, channel: FileChannel,
+            accept: (Int, BuiltinJournalKind, JsonObject) -> Unit): ChannelInspection {
+            check(expected.bytes in 1..configuration.maximumBytes && expected.records in 1..configuration.maximumRecords)
+            check(channel.position() == 0L && channel.size() == expected.bytes)
+            var count = 0
+            var bytes = 0L
+            var previous = "0".repeat(64)
+            var pending: BuiltinJournalKind? = null
+            var terminal = false
+            val contentDigest = MessageDigest.getInstance("SHA-256")
+            val input = java.io.BufferedInputStream(java.nio.channels.Channels.newInputStream(channel))
+            val frame = java.io.ByteArrayOutputStream()
+            while (true) {
+                val next = input.read()
+                if (next < 0) break
+                check(++bytes <= expected.bytes && !terminal && count < expected.records)
+                if (next != 10) {
+                    check(frame.size() < configuration.maximumRecordBytes); frame.write(next); continue
+                }
+                val raw = frame.toByteArray(); frame.reset()
+                contentDigest.update(raw); contentDigest.update(10.toByte())
+                val record = parseProviderObject(raw.decodeToString(throwOnInvalidSequence = true), configuration.maximumRecordBytes)
+                check(record.keys == setOf("version", "sequence", "previous", "kind", "payload", "sha256"))
+                check(record["version"] == JsonPrimitive(1) && record["sequence"] == JsonPrimitive(count))
+                check(record["previous"] == JsonPrimitive(previous))
+                val checksum = hash(encode(JsonObject(record - "sha256"), configuration.maximumRecordBytes))
+                check(record["sha256"] == JsonPrimitive(checksum))
+                check(raw.contentEquals(encode(record, configuration.maximumRecordBytes)))
+                val kind = BuiltinJournalKind.valueOf(record.getValue("kind").jsonPrimitive.content)
+                pending = transition(pending, kind, count)
+                record.getValue("payload").jsonObject
+                if (count == 0) check(record["payload"] == identity(configuration.identity, binding))
+                accept(count, kind, record)
+                count++; previous = checksum; terminal = kind == BuiltinJournalKind.TERMINAL
+            }
+            check(frame.size() == 0 && bytes == expected.bytes && count == expected.records && previous == expected.headSha256)
+            return ChannelInspection(terminal, pending != null, contentDigest.digest().joinToString("") { byte -> "%02x".format(byte) })
+        }
+
+        /** Verify the prefix and recheck its exact bytes under the exclusive lock retained for appends. */
         fun reopenCheckpoint(configuration: BuiltinJournalConfiguration, request: AgentExecutionRequest,
             expected: BuiltinJournalCommitment, secrets: List<String>): Pair<BuiltinJournal, JsonObject> {
             var lease: BuiltinJournalLeases.Lease? = null
@@ -312,19 +331,28 @@ internal class BuiltinJournal private constructor(
             var transferred = false
             var primary: Throwable? = null
             try {
-                val inspection = inspect(configuration, AgentExecutionRequestBinding.capture(request), expected)
-                check(inspection.endsAtCheckpoint)
+                verifyParent(configuration.path)
+                val key = Files.readAttributes(configuration.path, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey() ?: error("No identity")
+                verifyFile(configuration.path, key)
                 lease = BuiltinJournalLeases.acquire(configuration.path)
                 channel = FileChannel.open(configuration.path, READ, WRITE, NOFOLLOW_LINKS)
                 val lock = channel.tryLock() ?: error("Active writer")
-                // Sanitized admission, then continuation only when every committed record satisfies the active policy.
+                // Sanitized admission, then check the active policy on every parsed record without retaining history.
                 val redactor = BuiltinRedactor(secrets)
-                check(compliantRecords(inspection.records, redactor))
-                val key = Files.readAttributes(configuration.path, BasicFileAttributes::class.java, NOFOLLOW_LINKS).fileKey() ?: error("No identity")
+                var checkpoint: JsonObject? = null
+                val inspection = inspectChannel(configuration, AgentExecutionRequestBinding.capture(request), expected, channel) { index, kind, record ->
+                    check(redactor.compliant(record))
+                    if (index == expected.records - 1 && kind == BuiltinJournalKind.CHECKPOINT) {
+                        checkpoint = record.getValue("payload").jsonObject
+                    }
+                }
+                val payload = checkNotNull(checkpoint)
+                check(!inspection.complete && !inspection.indeterminate)
                 verifyParent(configuration.path); verifyFile(configuration.path, key)
                 check(channel.size() == expected.bytes)
                 // The tree check above cannot see serialization escapes; digest and scan the exact bytes in one
-                // streamed pass under this lock, keeping only a bounded carry.
+                // streamed pass under the same lock, keeping only a bounded carry.
+                channel.position(0)
                 val scanned = scanCommitted(channel, expected.bytes, redactor)
                 check(scanned.bytes == expected.bytes && scanned.sha256 == inspection.contentSha256)
                 check(scanned.clean)
@@ -332,7 +360,7 @@ internal class BuiltinJournal private constructor(
                 val journal = BuiltinJournal(configuration, lease, channel, lock, key, redactor)
                 journal.count = expected.records; journal.bytes = expected.bytes; journal.head = expected.headSha256
                 journal.tail = scanned.carry
-                val restored = journal to inspection.records.last().getValue("payload").jsonObject
+                val restored = journal to payload
                 transferred = true
                 return restored
             } catch (refused: BuiltinSecretAdmissionException) {
