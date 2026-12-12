@@ -83,6 +83,45 @@ const job = (overrides: Partial<Job> = {}): Job => ({
 });
 const client = () => transport as unknown as ReturnType<typeof createApiClient>;
 
+it('keeps the first explicit foreground PATCH and applies its one authoritative readback', async () => {
+  const changed = vi.fn();
+  render(<JobOrganization job={job()} client={client()} basePath="/nested/" session={session} onChanged={changed} />);
+  fireEvent.input(screen.getByLabelText(jobOrganizationCopy.displayLabel), { target: { value: 'Router firmware' } });
+  const save = button(jobOrganizationCopy.save);
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+  fireEvent(document, new Event('visibilitychange'));
+  await settle();
+  expect(save.disabled).toBe(true);
+
+  // Activate in the first enabled DOM commit, before passive cleanup of the hidden state.
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+  document.dispatchEvent(new Event('visibilitychange'));
+  await Promise.resolve();
+  expect(save.disabled).toBe(false);
+  expect(put.fn).not.toHaveBeenCalled();
+  save.click();
+  await settle();
+  expect(put.fn).toHaveBeenCalledOnce();
+  const patch = put.calls[0]!;
+  expect(patch.args[3]).toEqual({ label: 'Router firmware' });
+  expect(patch.args[5]).toBe('PATCH');
+  expect(patch.settings.signal?.aborted).toBe(false);
+  expect(status()).toBe(jobOrganizationCopy.saving);
+  expect(get.fn).not.toHaveBeenCalled();
+
+  patch.resolve({ data: job({ version: 'version_2' }) });
+  await settle();
+  expect(get.fn).toHaveBeenCalledOnce();
+  expect(get.calls[0]!.args.slice(0, 2)).toEqual(['job', `/jobs/${jobId}`]);
+  const fresh = job({ label: 'Router firmware', version: 'version_3' });
+  get.calls[0]!.resolve({ data: fresh });
+  await settle();
+  expect(changed).toHaveBeenCalledExactlyOnceWith(fresh);
+  expect(status()).toBe(jobOrganizationCopy.saved);
+  expect(put.fn).toHaveBeenCalledOnce();
+  expect(save.disabled).toBe(false);
+});
+
 it('sends one organization change for repeated activation and only an explicit, guarded save after reconnecting', async () => {
   const changed = vi.fn();
   render(<JobOrganization job={job()} client={client()} basePath="/nested/" session={session} onChanged={changed} />);
