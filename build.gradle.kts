@@ -33,6 +33,9 @@ import java.util.jar.Manifest
 import org.gradle.api.tasks.testing.Test
 
 buildscript {
+    check(file("buildscript-gradle.lockfile").isFile || gradle.startParameter.isWriteDependencyLocks) {
+        "Missing buildscript dependency lock for ${project.path}"
+    }
     configurations.classpath { resolutionStrategy.activateDependencyLocking() }
 }
 

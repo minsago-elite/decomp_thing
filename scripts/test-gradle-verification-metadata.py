@@ -223,6 +223,17 @@ class Tool(unittest.TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertIn("would be dropped", result.stderr)
 
+    def test_update_refuses_a_changed_detached_signature_for_an_existing_release(self):
+        self.finalized()
+        prior = self.signatures.read_text().replace(sha(SIGNATURE), sha(b"different publication"))
+        self.signatures.write_text(prior)
+        path = self.write("candidate.xml", metadata(
+            f'<trusted-key id="{KEY}" group="org.example"/>', COMPONENTS))
+        result = self.run_tool("finalize", path, self.supplement, self.cache(), self.signatures)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("published detached signature changed", result.stderr)
+        self.assertEqual(prior, self.signatures.read_text())
+
     def test_check_validates_the_whole_document_as_gradle_reads_it(self):
         committed = self.finalized()
         regenerated = self.write("regenerated.xml", metadata("", COMPONENTS))
@@ -321,10 +332,16 @@ class Tool(unittest.TestCase):
         listing = (repository / "org/example/lib/maven-metadata.xml").read_text()
         self.assertIn("<version>0.9</version><version>1.0</version>", listing)
         self.assertEqual(0, self.run_tool("validate-repository", committed, self.signatures, repository).returncode)
+        def add_unpinned_signed_version(root):
+            version = root / "org/example/lib/0.8"
+            version.mkdir()
+            (version / "lib-0.8.pom").write_bytes(OLD_POM)
+            (version / "lib-0.8.pom.asc").write_bytes(OLD_SIGNATURE)
+
         cases = {
             "pom": lambda r: (r / "org/other/tool/2.0/tool-2.0.pom").write_bytes(b"<project>evil</project>"),
             "listing": lambda r: (r / "org/example/lib/maven-metadata.xml").write_text(listing.replace("<version>1.0</version>", "")),
-            "extra version": lambda r: (r / "org/example/lib/0.8").mkdir() or (r / "org/example/lib/0.8/lib-0.8.pom").write_bytes(b"x"),
+            "unpinned version with a genuine signature": add_unpinned_signed_version,
             "metadata index": lambda r: (r / "modules-2/metadata-2.107").mkdir(parents=True) or (r / "modules-2/metadata-2.107/descriptors.bin").write_bytes(b"x"),
             "missing": lambda r: (r / "org/example/lib/1.0/lib-1.0.jar").unlink(),
             "dropped signature": lambda r: (r / "org/example/lib/1.0/lib-1.0.jar.asc").unlink(),

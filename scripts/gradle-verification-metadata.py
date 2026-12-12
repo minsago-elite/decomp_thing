@@ -369,11 +369,10 @@ def finalize(metadata, supplement_path, files, signatures_path):
         if not FINGERPRINT.fullmatch(fingerprint):
             fail(f"{':'.join(key)}: artifact-level key is not a full fingerprint: {fingerprint}")
         trust.setdefault(fingerprint, set()).add(key)
-    ignored_ids = {k.get("id", "") for k in ignored}
+    if ignored:
+        fail(f"{metadata}: ignored signing keys are not permitted; verify the full fingerprint independently")
     for key, (_, signer, _) in extra.items():
         if signer is not None:
-            if any(signer.endswith(i) for i in ignored_ids):
-                fail(f"supplement signer {signer} is an ignored key")
             trust.setdefault(signer, set()).add(key)
     # Keep trust only where the Gradle cache has the file's detached signature,
     # and pin that signature's bytes.
@@ -409,6 +408,10 @@ def finalize(metadata, supplement_path, files, signatures_path):
     if lost:
         fail(f"{len(lost)} committed signature requirement(s) would be dropped, for example {lost[:3]}; "
              f"restore the key or signature, or remove the entry from {signatures_path} deliberately")
+    replaced = sorted(key for key in prior.keys() & signed.keys() if prior[key] != signed[key])
+    if replaced:
+        fail(f"published detached signature changed for an already pinned file: {replaced[:3]}; "
+             f"check the repository origin and review the replacement independently")
     xml = render(configuration, ignored, trust, components)
     detached = SIGNATURES_HEADER + "".join(
         f"{g}:{n}:{v}\t{f}\t{d}\n" for (g, n, v, f), d in sorted(signed.items()))
@@ -446,17 +449,29 @@ def keyring_verifier(path):
         run(["--dearmor", "--output", str(binary), str(Path(path).resolve())])
         options = ["--no-default-keyring", "--keyring", str(binary),
                    "--allow-non-selfsigned-uid", "--trust-model", "always"]
-        known = {line.split(":")[9] for line in run(options + [
-            "--with-colons", "--with-fingerprint", "--with-subkey-fingerprint", "--list-keys"])
-                 if line.startswith("fpr:")}
+        packets = run(options + ["--with-colons", "--with-fingerprint", "--with-subkey-fingerprint", "--list-keys"])
+        known = {}
+        primary = None
+        for line in packets:
+            fields = line.split(":")
+            if fields[0] == "pub":
+                primary = None
+            if fields[0] == "fpr":
+                fingerprint = fields[9]
+                if primary is None:
+                    primary = fingerprint
+                if known.setdefault(fingerprint, primary) != primary:
+                    fail(f"{path}: ambiguous primary key for {fingerprint}")
 
         def verify(key, artifact, detached, fingerprint):
             signature = home / "artifact.asc"
             signature.write_bytes(detached)
             status = run(options + ["--status-fd", "1", "--verify", str(signature), "-"], artifact)
-            signers = [line.split()[2] for line in status if line.startswith("[GNUPG:] VALIDSIG ")]
-            if signers != [fingerprint]:
-                fail(f"{':'.join(key)}: expected signing fingerprint {fingerprint}, got {signers}")
+            valid = [line.split() for line in status if line.startswith("[GNUPG:] VALIDSIG ")]
+            signers = [(fields[2], fields[-1]) for fields in valid if len(fields) == 12]
+            if signers != [(fingerprint, known[fingerprint])] or len(valid) != 1:
+                fail(f"{':'.join(key)}: expected signing fingerprint {fingerprint} "
+                     f"under primary {known[fingerprint]}, got {signers}")
         yield known, verify
 
 
@@ -649,8 +664,8 @@ def cache_layout(metadata, signatures_path, files):
     # replace the signature that a trusted-key rule relies on.
     for relative, key in signature_paths(signed, published).items():
         url = relative.rsplit("/", 1)[1]
-        data = next((p.read_bytes() for p in candidates.get((*key[:3], url), [])
-                     if hashlib.sha256(p.read_bytes()).hexdigest() == signed[key]), None)
+        available = (p.read_bytes() for p in candidates.get((*key[:3], url), []))
+        data = next((d for d in available if hashlib.sha256(d).hexdigest() == signed[key]), None)
         if data is None:
             fail(f"{files}: the pinned signature {url} of {':'.join(key[:3])} is missing or altered")
         layout[relative] = data
@@ -703,17 +718,18 @@ def validate_repository(metadata, signatures_path, repository):
             if path.read_bytes() != expected[relative]:
                 fail(f"{root}: {relative} differs from the pinned content")
         elif relative in expected_signatures:
-            if hashlib.sha256(path.read_bytes()).hexdigest() != signed[expected_signatures[relative]]:
+            detached = path.read_bytes()
+            if hashlib.sha256(detached).hexdigest() != signed[expected_signatures[relative]]:
                 fail(f"{root}: signature {relative} differs from the pinned signature")
+            expected[relative] = detached
         else:
             fail(f"{root}: {relative} is neither a pinned file nor a pinned signature")
     absent = sorted((set(expected) | set(expected_signatures)) - set(present))
     if absent:
         fail(f"{root}: missing {absent[:3]}")
     manifest = root / MANIFEST
-    entries = {r: p.read_bytes() for r, p in present.items()}
-    verify_layout(metadata, signatures_path, entries, published)
-    expected_manifest = "".join(f"{hashlib.sha256(d).hexdigest()}  {p}\n" for p, d in sorted(entries.items()))
+    verify_layout(metadata, signatures_path, expected, published)
+    expected_manifest = "".join(f"{hashlib.sha256(d).hexdigest()}  {p}\n" for p, d in sorted(expected.items()))
     if not manifest.is_file() or manifest.read_text(encoding="ascii") != expected_manifest:
         fail(f"{root}: {MANIFEST} doesn't match the repository")
     print(f"verified repository matches {metadata}: {len(pinned)} pinned artifacts, "
