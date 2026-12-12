@@ -1,18 +1,23 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { promises as fs } from 'node:fs';
+import { createReadStream, promises as fs } from 'node:fs';
 import { join } from 'node:path';
 
 /** Click an attachment and check what the browser saved against independent fixture bytes. */
-export async function nativeDownloadByClick({ cdp, tab, evaluate, waitFor, directory, text, expected, expectedFilename, activation = 'pointer', timeout = 20_000 }) {
+export async function nativeDownloadByClick({ cdp, tab, evaluate, waitFor, directory, text, expected, expectedDigest, expectedFilename, activation = 'pointer', timeout = 20_000 }) {
   assert.ok(activation === 'pointer' || activation === 'keyboard');
-  const before = await evaluate(tab, `(() => {
+  await cdp.call('Page.bringToFront', {}, tab.sessionId);
+  const before = await evaluate(tab, `(async () => {
     const links = [...document.querySelectorAll('a[download]')].filter(a => a.textContent === ${JSON.stringify(text)});
     if (links.length !== 1) return { count: links.length };
     const link = links[0];
-    link.scrollIntoView({ block: 'center' });
+    link.scrollIntoView({ block: 'center', behavior: 'instant' });
     if (${activation === 'keyboard'}) link.focus();
+    await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
     const rect = link.getBoundingClientRect();
+    if (${activation === 'pointer'} && !link.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))) {
+      throw new Error('Download link is outside the pointer hit target');
+    }
     return { count: 1, href: link.href, focused: document.activeElement === link, x: rect.left + rect.width / 2, y: rect.top + rect.height / 2,
       url: location.href, history: history.length };
   })()`);
@@ -65,13 +70,16 @@ export async function nativeDownloadByClick({ cdp, tab, evaluate, waitFor, direc
     assert.match(done.guid, /^[a-zA-Z0-9_-]+$/);
     const path = join(folder, done.guid);
     const stat = await fs.lstat(path);
-    assert.ok(stat.isFile() && stat.size === expected.length, `Saved bytes of ${text} differ in size or file type`);
-    const bytes = await fs.readFile(path);
-    assert.ok(bytes.equals(expected), `Saved bytes of ${text} differ from the fixture`);
+    const truth = expectedDigest ?? { bytes: expected.length, sha256: createHash('sha256').update(expected).digest('hex') };
+    assert.ok(stat.isFile() && stat.size === truth.bytes, `Saved bytes of ${text} differ in size or file type`);
+    const hash = createHash('sha256');
+    for await (const chunk of createReadStream(path)) hash.update(chunk);
+    const sha256 = hash.digest('hex');
+    assert.equal(sha256, truth.sha256, `Saved bytes of ${text} differ from the fixture`);
     const after = await evaluate(tab, '({ url: location.href, history: history.length })');
     assert.deepEqual(after, { url: before.url, history: before.history }, `Clicking ${text} must keep the workbench URL and history`);
     return { activation, nativeDownload: 'completed', suggestedFilename: done.suggestedFilename,
-      bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex'), bytesMatch: true,
+      bytes: stat.size, sha256, bytesMatch: true,
       workbenchUrlKept: true, historyLengthKept: true };
   } finally {
     for (const stop of stopListening) stop();
