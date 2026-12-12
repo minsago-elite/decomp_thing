@@ -480,15 +480,41 @@ Reconstruction and repair record a candidate whenever a canonical source digest
 exists: the schema-3 build contract's `sourceRevisionSha256`, or the repair
 graph's published head. The revision identifier is derived from the digest, so
 one identifier can never name different sources. A candidate is never
-acceptance. Production repair acceptance publication is **disabled** pending a
-qualified workflow-owned, bounded, read-only attestation of installed canonical
-sources, retained blobs and receipt bodies, including binary/profile/corpus and
-invocation bindings (#478). The recorded repair-history reader is diagnostic
-metadata only and must never authorize acceptance, even for a recorded accepted
-head or baseline. The explicit test-only publication seam exercises service/store
-integration with inert graphs; it is not production acceptance evidence. The
-service publication infrastructure rechecks the persisted candidate, versions and
-that the attempt is still the latest before recording any trusted reference.
+acceptance. Production repair acceptance is published only by a bounded,
+read-only attestation (#2017). The attempt must carry the repair binding its own
+dispatch persisted with completion. Under one read allowance, the verifier checks
+that the graph bytes, every installed source, each source's retained blob and the
+validation receipt body hash to that binding. The receipt's source, profile,
+index and corpus, and the graph observation's invocation and candidate, must also
+match it. The receipt must pass the same bounded case checker as the recorded
+history view. That requires a successful build scope and a reference/candidate
+pair for every retained input with equal exit codes and outputs. The nested
+runtime, sandbox and quota records must be valid, and the reference outputs must
+reproduce the run's expected-observations digest. Only an accepted head in
+release mode, validated under strict containment, is published. A ROOT baseline
+or a test-only node is never published. The verifier decodes captured bytes and
+never opens the graph, takes its lock or runs recovery. Just before it returns,
+it captures the installed sources, graph and recovery binding again, and each
+must match its first digest, size, device/inode and nanosecond modification and
+change times. The digest identifies the accepted bytes. Metadata detects observable
+changes, and each read releases its descriptors before the next file.
+Publication assumes that the job's source tree and evidence are private to the
+service owner. Independent same-uid edits are outside this threat model. Production repair writes
+only its attempt's private copy. The service waits for that worker to exit and
+retains its per-job admission slot through the workflow-state commit. On startup,
+the service owns the store exclusively and completes reconciliation before admitting
+another writer. A later repair hashes the indexed sources of its own private copy
+against the accepted `sourceSha256`. A mismatch refuses the attempt (`REFUSED`)
+before the repair engine starts and logs `SOURCE_REVISION_CHANGED` with the run ID.
+During startup every attestation also charges one startup-wide evidence-entry
+allowance before opening each file. That allowance is separate from the root
+entry quota. A refusal, an exhausted allowance or an interruption leaves the
+attempt completed but unpublished, and startup reconciliation retries it. The recorded repair-history reader is diagnostic metadata only and must never
+authorize acceptance. The service publication infrastructure rechecks the
+persisted candidate, versions and that the attempt is still the latest before
+recording any trusted reference, so acceptance is recorded at most once. This
+attests retained evidence only. Live production qualification of the contained
+validator is tracked separately (#2019).
 
 No production option registers a checkpoint continuation, so `POST R/recover` and
 `GET R/controls` report resume as `RESUME_UNSUPPORTED`. Only agent reconstruction
@@ -529,11 +555,18 @@ attempts become `interrupted` with no `startedAt`: they never executed. Active
 attempts become `interrupted` with their `startedAt` and partial evidence. Neither
 is resumed or re-executed. Completed production repair candidates remain
 unpublished until qualified attestation exists; existing acceptances are never
-repeated or replaced. Registered trusted publication adapters (currently inert
-test controls) share the recovery operation's admitted inventory, aggregate read
-and retention allowances, and cancellation checkpoints, including final mutation
-rechecks. A limit or cancellation after recovery changes began retains outcome
-uncertainty; an earlier durable acceptance is not rolled back or repeated.
+repeated or replaced. The initial recovery scan counts the resulting dispositions and
+retains job IDs whose latest candidate is eligible for its registered publisher.
+The production repair publisher requires a persisted repair binding. Other publishers
+determine eligibility from their own evidence. Mandatory recovery, optional attestation
+and commit-time metadata checks share one 64 MiB read ceiling. Once mandatory recovery
+succeeds, exhausting the remaining read, retention or evidence-entry allowance before an
+acceptance write defers that candidate and all remaining publications. The library opens
+with their current dispositions. Earlier durable acceptances remain recorded. A later
+startup can retry eligible candidates within its budget. Mandatory recovery failures,
+cancellation and uncertain writes still fail startup. If an acceptance write fails
+before rename and storage cannot confirm cleanup of the pending file, startup
+also fails so the next open can reconcile the job under the storage lock.
 Reconciliation never executes a binary, model or adapter body.
 
 ### Admission and overload
@@ -869,7 +902,7 @@ sanitized derivatives have separate identity, digest and provenance.
 | `report.acceptance`, validation status | Existing canonical graph/validation strategy and receipt authority, exposed by #165. No inference from `Job.status == complete`, source-tree existence or a confidence threshold |
 | Source file provenance/digest/module acceptance | `SourceTree.kt: GeneratedFileEvidence`/module checkpoints, project `source_tree_manifest.json` and exact registered source snapshot; #165 obtains byte sizes from that snapshot. Manifest is a compatibility projection after canonical repair publication, see [revision authority](repair-revision-graph.md) |
 | `sourceCatalog.*` | Fixed selected-run manifest/input capture; host-profile-validated `GeneratedFileEvidence` metadata only. Manifest SHA-256 is an observation version; file IDs are scoped HMAC identities, labels are display text, flags/digests are unverified declarations, and revision binding is null |
-| `revisionSources.*` | Actual selected `WorkflowAttempt.candidate` plus schema-3 build-contract source inputs, cross-checked against the host-profile-validated manifest and canonical build/repair digest preimage. Sizes are exact descriptor commitments; source bodies and acceptance are not verified by this listing |
+| `revisionSources.*` | Actual selected `WorkflowAttempt.candidate` plus source inputs from the schema-3 build contract or the bound accepted repair graph, cross-checked against the host-profile-validated manifest and canonical build/repair digest preimage. Sizes are exact descriptor commitments; source bodies and acceptance are not verified by this listing |
 | `revisionDirectory.*` | Immediate-child grouping of those same canonical input commitments. Counts describe recorded input files; empty physical directories are not recorded, and directory IDs are opaque selectors within the selected candidate |
 | `revisionFile.*` | One exact committed input declaration and server-derived parent selector. `contentVerification: "not-performed"` explicitly excludes selected-file body verification by this metadata read |
 | `sourceChunk.*` | Captured input bytes match the selected candidate's canonical path/size/digest commitment and configured host declaration. Range and line fields describe those exact bytes; compiler results, graph acceptance and release authority remain separate |
@@ -1520,11 +1553,17 @@ never creates a revision ID from a manifest digest. Conflicting reuse of a revis
 ID with a different source digest in another retained attempt returns a conflict.
 Other attempts containing the same revision/digest retain their explicit run namespace.
 
-The common metadata capture reads the fixed manifest, uploaded input and
-`source-tree/reports/build_contract.json` through the retained-descriptor boundary.
-Only build-contract schema 3 is supported. Its unique, sorted `sourceInputs`
-must exactly match the manifest's host-declared `BUILD_INPUT` paths and file digests,
-include a build definition, and reproduce the persisted candidate's source digest
+The common metadata capture reads the fixed manifest, uploaded input and selected
+source descriptor through the retained-descriptor boundary. Reconstruction uses the
+schema-3 `source-tree/reports/build_contract.json`. A repair with durable acceptance
+bound to its graph uses the canonical source inventory from that graph and its
+recovery binding. The response commits to both repair records in `descriptorSha256`.
+The copied reconstruction contract remains historical evidence. It cannot support
+a recorded-build or verified-archive claim for the repaired revision.
+
+The selected descriptor's unique, sorted inputs must exactly match the manifest's
+host-declared `BUILD_INPUT` paths and file digests, include a build definition, and
+reproduce the persisted candidate's source digest
 using the existing `path.length:path:byteLength:fileSha256` plus newline preimage.
 The build and repair producers use UTF-16 path length and exact decimal byte counts;
 wire `sizeBytes` values remain decimal strings. The reader does not use the legacy
@@ -1533,8 +1572,10 @@ are rechecked, followed by the selected candidate/version and revision conflict 
 
 Both metadata producers share one capture admission in the service. Parsing runs
 outside the global job monitor; each read unit still checks service lifecycle and
-namespace ownership. Each metadata document has a 16 MiB ceiling and the manifest
-and canonical input set admit at most 25,000 records. Pages default to 50, admit at
+namespace ownership. Manifests and reconstruction build contracts have a 16 MiB
+ceiling. Each accepted repair graph and recovery binding uses the publication
+verifier's 64 MiB ceiling. The manifest and canonical input set admit at most
+25,000 records. Pages default to 50, admit at
 most 200 rows and retain the separate 1,000,000-byte item ceiling. Signed continuations
 bind the session, job, run, revision, page size and captured metadata version. A changed
 version expires the cursor explicitly. No page cache or source body is retained.
