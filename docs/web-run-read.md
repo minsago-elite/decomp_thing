@@ -202,6 +202,61 @@ catalog read for artifacts bound to the job and attempt. When a result revision
 is available, the reader can filter the catalog to that revision. The Evidence
 view also links the exploration and validation reports.
 
+Each history row also links its attempt's artifacts. The Evidence view opens with
+`?artifacts=run` and reads the catalog bound to that `runId`. When a read started by
+the link succeeds, the catalog requests focus for its heading if focus is free or
+still belongs to the route heading, the catalog heading, or the control that started
+the read. This allows the browser to scroll the heading into view. On Back, Forward,
+and reload, the catalog leaves scroll restoration to the browser. A page whose binding
+names another attempt is withheld. The row shows the attempt's recorded acceptance as
+readable copy beside its recorded value (#502).
+
+Every attempt view has a **This attempt and the job** section. It states that the page's
+evidence, report snapshots and artifacts belong to that attempt, and that its sources and
+revision-bound artifacts belong to its own result revision. Progress journals and
+exploration reports have no revision binding. The section links to the job overview, which
+owns the accepted reconstruction. On request it reads `GET /jobs/{jobId}` once and states
+the attempt's position: the job's `latestRunId`, or an earlier attempt (which links the
+latest). It then compares two separate facts with the job's `acceptedRevisionId`: the
+attempt's own `resultRevisionId` and its recorded acceptance. If the browser blurs
+a focused Compare button when it becomes disabled, focus returns to the button
+when it is enabled again, provided focus is still available.
+
+- A match means both records name the same revision ID. Source-byte equality requires
+  a separate check of the source commitment.
+- The job record does not name the attempt its acceptance refers to, so no outcome
+  attributes the job's acceptance to the viewed attempt:
+  - recorded acceptance of the same revision, and the same revision without recorded
+    acceptance, both point to the job overview to look for the attempt that recorded
+    acceptance. They make no promise that it will be named: the overview's lookup reads
+    at most two history pages.
+  - the same revision without recorded acceptance is a neutral outcome with no refresh
+    prompt, since refreshing cannot change a shared revision.
+- A different recorded acceptance is reported as superseded, but only for an earlier
+  attempt with a result revision. `recordAcceptedRevision` binds only the latest
+  completed candidate, updates the job record atomically and nothing clears it. So
+  the comparison reports a disagreement if the latest attempt recorded acceptance of a
+  different revision than the job names, if an attempt recorded acceptance without a
+  result revision, or if it recorded acceptance while the job names none. Each asks the
+  reader to refresh the attempt and compare again.
+- Only a final attempt record (completed, failed, cancelled or interrupted) can rule itself
+  out and report that another attempt recorded the job's acceptance. In that comparison,
+  a nonfinal attempt names the accepted revision and leaves the accepting attempt unresolved.
+
+Each comparison is bound to the attempt version shown when it was requested. Refreshing the
+attempt to another version discards the comparison, settled or in flight, and asks for a
+new one. An attempt version that recurs later does not revive a discarded comparison. The settled result is also announced through a polite status summary, and the
+section is `aria-busy` while it reads. The read settles in one render. The control
+offers **Compare again** only after a job record has been compared. A job record
+that lists no latest attempt shows no standing. A response for another job is
+refused, and a confirmed deletion ends the attempt route. This is covered by
+`frontend/tests/attempt-standing.test.tsx`. The real-listener test
+`WebRevisionSourceRoutesTest` covers the earlier attempt's artifact catalog. It checks
+that the attempt keeps its own run and revision binding and opaque identities after a
+later candidate is accepted. It also checks that cross-run revision filters and replayed
+continuations are refused, that downloads are authorized, and that changed bytes return
+409.
+
 ## Recorded harness identity
 
 The attempt metadata includes its persisted `harnessCapabilityId` beside the
