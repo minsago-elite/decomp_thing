@@ -19,6 +19,8 @@ import { forgetAttemptCommandForDeletedJob } from '../jobs/attemptCommandRecover
 import { ExplorationEvidence } from '../jobs/ExplorationEvidence';
 import { RecordedValidationEvidence } from '../jobs/RecordedValidationEvidence';
 import { ArtifactCatalog } from '../jobs/ArtifactCatalog';
+import { AttemptStanding } from '../jobs/AttemptStanding';
+import { RecordedAcceptance } from '../jobs/RecordedAcceptance';
 import type { ValidationNavigation } from '../jobs/validationNavigation';
 import { useSession } from '../session/useSession';
 import { receive } from '../shared/receiptTime';
@@ -104,7 +106,7 @@ function Details({ jobId, runId, basePath, session, view, navigation, onDeleted,
       {view !== 'overview' && <dl class="job-facts">
         <dt>{copy.attemptIdentity}</dt><dd><code>{run.runId}</code></dd>
         <dt>{copy.attemptState}</dt><dd>{run.state}</dd>
-        <dt>{copy.acceptance}</dt><dd>{run.acceptance}</dd>
+        <dt>{copy.acceptance}</dt><dd><RecordedAcceptance acceptance={run.acceptance} /></dd>
         <dt>{copy.resultRevision}</dt><dd>{run.resultRevisionId ?? copy.noResultRevisionRecorded}</dd>
       </dl>}
       {view === 'overview' && <>
@@ -115,7 +117,7 @@ function Details({ jobId, runId, basePath, session, view, navigation, onDeleted,
         <dt>{copy.recordedLaunchOption}</dt><dd>{run.launchSelection ? <code>{run.launchSelection.capabilityId}</code> : copy.launchSelectionNotRecorded}</dd>
         <dt>{copy.recordedLaunchMode}</dt><dd>{run.launchSelection ? displayMessage(launchModeCopy[run.launchSelection.mode], {
           mode: <code>{run.launchSelection.mode}</code> }) : copy.launchSelectionNotRecorded}</dd>
-        <dt>{copy.acceptance}</dt><dd>{run.acceptance}</dd>
+        <dt>{copy.acceptance}</dt><dd><RecordedAcceptance acceptance={run.acceptance} /></dd>
         <dt>{copy.created}</dt><dd><time dateTime={run.createdAt} title={run.createdAt}>{formatExactTimestamp(run.createdAt)}</time></dd>
         <dt>{copy.started}</dt><dd>{run.startedAt ? <time dateTime={run.startedAt} title={run.startedAt}>{formatExactTimestamp(run.startedAt)}</time> : copy.notRecorded}</dd>
         <dt>{copy.ended}</dt><dd>{run.endedAt ? <time dateTime={run.endedAt} title={run.endedAt}>{formatExactTimestamp(run.endedAt)}</time> : copy.notRecorded}</dd>
@@ -133,6 +135,12 @@ function Details({ jobId, runId, basePath, session, view, navigation, onDeleted,
       {run.launchSelection?.mode === 'evidence-only' && <p role="note">{copy.recordedEvidenceOnlyLimitations}</p>}
       {run.previousRunId && <a href={runPath(basePath, jobId, run.previousRunId)}>{copy.openPreviousAttempt}</a>}
       {run.state === 'queued' && <QueuePosition key={`queue/${jobId}/${runId}/${run.version}`} jobId={jobId} runId={runId} basePath={basePath} observation={queueObservation} controlRef={queueControl} />}
+      </>}
+      {/* Every view of an attempt, earlier ones included, states that its evidence never stands in for the job's accepted reconstruction (#502). */}
+      <PanelBoundary name={panelBoundaryCopy.names.attemptStanding}>
+        <AttemptStanding key={`standing/${jobId}/${runId}`} jobId={jobId} run={run} basePath={basePath} onDeleted={onDeleted} departingFocus={departingFocus} />
+      </PanelBoundary>
+      {view === 'overview' && <>
       <h2>{copy.recordedLimits}</h2>
       <p>{displayMessage(outcomeCopy.limitsSource, { time: <time dateTime={run.createdAt} title={run.createdAt}>{formatExactTimestamp(run.createdAt)}</time> })}</p>
       <dl class="job-facts">
@@ -175,7 +183,7 @@ function Details({ jobId, runId, basePath, session, view, navigation, onDeleted,
           <RecordedValidationEvidence key={`${jobId}/${runId}`} jobId={jobId} runId={runId} basePath={basePath} onDeleted={onDeleted} {...(navigation === undefined ? {} : { navigation })} />
         </PanelBoundary>
         <PanelBoundary name={panelBoundaryCopy.names.artifacts}>
-          <ArtifactCatalog key={`artifacts/${jobId}/${runId}`} jobId={jobId} runId={runId} revisionId={run.resultRevisionId} basePath={basePath} onDeleted={onDeleted} />
+          <ArtifactCatalog key={`artifacts/${jobId}/${runId}`} jobId={jobId} runId={runId} revisionId={run.resultRevisionId} basePath={basePath} onDeleted={onDeleted} departingFocus={departingFocus} />
         </PanelBoundary>
       </>}
       {run.resultRevisionId ? <ul class="job-actions" aria-label={structureCopy.revisionViews}>
