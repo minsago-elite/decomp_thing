@@ -276,8 +276,9 @@ reconstruction, evidence-only reconstruction and repair; see
 [production workflow adapters](#production-workflow-adapters-and-restart-reconciliation).
 Admission rechecks the selected option's runtime prerequisites against a fresh
 readiness snapshot after any keyed replay: a missing or undetermined
-prerequisite returns `503 CAPABILITY_UNAVAILABLE` with its fixed reason message
-and records nothing. The harness is an explicit choice: `harnessCapabilityId`
+prerequisite returns `503 CAPABILITY_UNAVAILABLE` and records no attempt. Its
+single `error.details` entry at pointer `/workflow` carries the server-owned
+prerequisite code and explanation. The harness is an explicit choice: `harnessCapabilityId`
 must name one registered option for the workflow (or null where the option has
 none) and never falls back to another option. Limits must equal the advertised
 defaults or, for options whose launch facts set `limitsAdjustable`, lower one or
@@ -394,11 +395,14 @@ expired one, `readinessObserved` is false: build qualification gates (exploratio
 helpers, module compilation, repair validator) are still judged and reported,
 while runtime prerequisites are neither refused nor claimed current. Options that
 need them report `checkedAtStart`, and the start refreshes readiness and refuses
-or admits them itself. A current failed or timed-out observation instead reports
-`readinessObserved: true` and `PREREQUISITES_UNKNOWN` for options whose prerequisites
-cannot be established, matching admission. It is not a
-reservation, and job version, key, limits, launch selection and the chosen
-revision are still checked by the command. It has no ETag: its reasons also
+or admits them itself. Build qualification gates take precedence when an
+observation fails or times out. For remaining options that depend on the runtime,
+a current failed observation reports `readinessObserved: true` and
+`PREREQUISITES_UNKNOWN`. If a start's sandbox check reports missing helpers,
+failure, or timeout, later reads report that refusal while its passive observation
+is current. A successful start-time check applies to the command that ran it.
+The read reserves no capacity. The start checks the job version, key, limits,
+launch selection and chosen revision. The read has no ETag because its reasons
 change with other jobs' work, uploads and readiness, which the job version does
 not track. An uncertain workflow publication refuses the read with
 `RECOVERY_REQUIRED`, as it refuses every start, until storage is reopened.
@@ -2041,7 +2045,9 @@ body) keeps one key, so pressing start again after a lost answer, a timeout, a 4
 uncertain 503 replays the same request instead of starting twice; a changed configuration,
 a stale job (412), an active or conflicting attempt (409) or an unavailable option or
 input (503 `CAPABILITY_UNAVAILABLE`, 422) uses a fresh key after review. Double activation
-is ignored while a request is pending. A busy job (`queued` or `running`) disables the
+is ignored while a request is pending. A recognized prerequisite refusal explains why
+the option is blocked and triggers one read of start controls. A busy job
+(`queued` or `running`) disables the
 form and links its active attempt. A successful answer must name the same job and workflow;
 the form then opens the attempt, whose overview shows the recorded workflow, harness
 capability, input revision and limits. The form never retries automatically.
