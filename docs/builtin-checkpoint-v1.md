@@ -19,7 +19,12 @@ source/context hashes, original journal identities, loop-limit fingerprint, usag
 wall-clock allowance and absolute expiry, event sequence, prior state trace, used call IDs and
 canonical-action repetition counts. A digest of
 the original checkpoint state detects redaction: altered text remains evidence and cannot silently
-become restored model context. Remaining turns/tools/tokens/output bytes are derived from the bound
+become restored model context. When redaction or identifier aliasing changes the persisted state, the
+CHECKPOINT record carries `"resumable": false`, no resume reference is published, and the live run
+continues instead of suspending; restore still rejects such a record. Reopening also refuses any
+committed prefix that does not satisfy the active redaction policy, so a journal written under weaker
+rules cannot be extended. A resumed run reuses the validated restored context-entry digests for
+evidence retrieval. Remaining turns/tools/tokens/output bytes are derived from the bound
 request/loop limits and restored usage; they do not reset.
 
 After forcing a checkpoint record, the loop publishes an immutable commitment in a separate private

@@ -15,8 +15,9 @@ import kotlin.test.*
 class BuiltinCapturedResumeTest {
     @TempDir lateinit var directory: Path
     private fun initial() = mapOf("source.c" to "old".toByteArray(), "other.c" to "unchanged".toByteArray(), "oracle.txt" to "immutable".toByteArray())
-    private fun request(root: AgentWorkspaceRoot, files: Map<String, ByteArray>, cancellation: AgentCancellation = AgentCancellation.NONE) =
-        AgentExecutionRequest("repair captured source", listOf(root), accessPolicy = AgentAccessPolicy(files.keys.map { path ->
+    private fun request(root: AgentWorkspaceRoot, files: Map<String, ByteArray>, cancellation: AgentCancellation = AgentCancellation.NONE,
+        context: List<AgentContextInput> = emptyList()) =
+        AgentExecutionRequest("repair captured source", listOf(root), context, accessPolicy = AgentAccessPolicy(files.keys.map { path ->
             AgentPathRule(AgentWorkspacePath(root.id, path), if (path == "oracle.txt") setOf(AgentOperation.READ_FILE)
                 else setOf(AgentOperation.READ_FILE, AgentOperation.WRITE_FILE))
         }), cancellation = cancellation)
@@ -39,11 +40,11 @@ class BuiltinCapturedResumeTest {
     private fun execute(config: Pair<BuiltinJournalConfiguration, BuiltinCheckpointConfiguration>, provider: ModelProvider,
         initial: Map<String, ByteArray> = initial(), budget: RepairResourceBudget = RepairResourceBudget(),
         resume: BuiltinCapturedResume? = null, cancellation: AgentCancellation = AgentCancellation.NONE,
-        writablePaths: Set<String> = initial.keys - "oracle.txt",
+        writablePaths: Set<String> = initial.keys - "oracle.txt", context: List<AgentContextInput> = emptyList(),
         expectedAcceptedRevisionSha256: String = config.first.identity.acceptedRevisionSha256): RepairStagingExecution =
         CapturedRepairStagingAuthority.executeReceipt(BuiltinCapturedRepairHarness(provider.withBuiltinTestIdentity(), journalConfiguration = config.first,
             checkpointConfiguration = config.second, resume = resume, expectedAcceptedRevisionSha256 = expectedAcceptedRevisionSha256), initial, writablePaths, budget,
-            { root -> request(root, initial, cancellation) }) {}
+            { root -> request(root, initial, cancellation, context) }) {}
     private fun evidence(execution: RepairStagingExecution) = assertIs<BuiltinCapturedExecutionEvidence>(execution.receipt.providerEvidence)
     private fun paused(config: Pair<BuiltinJournalConfiguration, BuiltinCheckpointConfiguration>, initial: Map<String, ByteArray> = initial(),
         budget: RepairResourceBudget = RepairResourceBudget(), calls: List<ModelToolCall> = listOf(call("write1"))): RepairStagingExecution =
@@ -73,8 +74,10 @@ class BuiltinCapturedResumeTest {
         val req = request(AgentWorkspaceRoot("project", ACP_CAPTURED_REPAIR_WORKSPACE), initial())
         val identity = BuiltinInvocationArchiveIdentity("repair", "resumed-attempt", "d".repeat(64),
             AgentExecutionRequestBinding.capture(req), config.first.identity)
-        val archived = BuiltinInvocationArchiveDocument.capture(identity, req, continued.receipt, config.first)
+        val archived = BuiltinInvocationArchiveDocument.capture(identity, req, continued.receipt, config.first, emptyList())
         assertTrue(archived.verified.candidateEvidenceComplete)
+        // Checkpoint, resume and built-in tool schema output use only registered fixed vocabulary.
+        assertBuiltinFixedVocabulary(Json.parseToJsonElement(archived.bytes.decodeToString()))
         val records = Json.parseToJsonElement(archived.bytes.decodeToString()).jsonObject.getValue("records").jsonArray
         assertTrue(records.filter { it.jsonObject["kind"] == JsonPrimitive("CHECKPOINT") }.any {
             it.jsonObject.getValue("payload").jsonObject["resumeState"]?.jsonObject?.get("toolAudit")?.jsonObject
@@ -196,5 +199,32 @@ class BuiltinCapturedResumeTest {
         assertTrue(evidence(expanded).restorationAudit.isEmpty())
         val corrected = execute(config, ModelProvider { _, _ -> calls++; response() }, resume = resume(first), writablePaths = setOf("source.c"))
         assertEquals(BuiltinStop.VALIDATION_REQUIRED, evidence(corrected).loop.stop); assertEquals(1, calls)
+    }
+
+    @Test fun `resumed evidence retrieval reuses the restored digest instead of hashing the body`() {
+        val body = "e".repeat(32 * 1024 * 1024)
+        val context = listOf(AgentContextInput("trace", body))
+        val config = configurations("digest")
+        val first = execute(config, ModelProvider { _, _ -> response(listOf(call("read1", text = null))) }, context = context)
+        assertEquals(BuiltinStop.SUSPENDED, evidence(first).loop.stop)
+        val threads = java.lang.management.ManagementFactory.getThreadMXBean() as com.sun.management.ThreadMXBean
+        var allocatedBefore = 0L
+        var allocated = -1L
+        var page: JsonObject? = null
+        var turn = 0
+        val continued = execute(config, ModelProvider { request, _ ->
+            if (turn++ == 0) response(listOf(ModelToolCall("page1", "read_evidence", buildJsonObject {
+                put("id", "trace"); put("offset", 16 * 1024 * 1024)
+            }))).also { allocatedBefore = threads.currentThreadAllocatedBytes }
+            else {
+                allocated = threads.currentThreadAllocatedBytes - allocatedBefore
+                page = Json.parseToJsonElement(request.messages.last().content).jsonObject
+                response()
+            }
+        }, resume = resume(first), context = context)
+        assertEquals(BuiltinStop.VALIDATION_REQUIRED, evidence(continued).loop.stop)
+        assertEquals(decompengine.project.sha256(body.toByteArray()), assertNotNull(page).getValue("sha256").jsonPrimitive.content)
+        // Hashing the body after resume would allocate its 32 MiB UTF-8 encoding.
+        assertTrue(allocated in 0 until 8L * 1024 * 1024, "resumed page read allocated $allocated bytes")
     }
 }
