@@ -1096,6 +1096,9 @@ internal class StableControlFile private constructor(
         )
 
         private fun record(watch: Int, transition: Transition, kind: WatchKind, generation: Long, errno: Int = 0) {
+            // Failed add calls return -1, which is not a registered watch identity. Keep their
+            // errno in the thrown add-failure summary, but never put the sentinel in watch history.
+            if (watch < 0 && transition == Transition.ADD_ERROR) return
             if (transitions.size == MAX_RECENT_TRANSITIONS) {
                 transitions.removeFirst()
                 transitionWindowTruncated = true
