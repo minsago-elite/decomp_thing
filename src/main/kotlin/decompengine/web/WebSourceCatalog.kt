@@ -195,10 +195,12 @@ internal class WebSourceCatalogEvidence(
     /** The stored acceptance selects the authority before any descriptor is opened. */
     private fun captureDescriptor(reference: WebRevisionSourceReference): RevisionDescriptor {
         val root = "reports/runs/${reference.runId}/source-tree"
-        fun read(relative: String) = readArtifact(reference.jobId, "$root/$relative", MAXIMUM_MANIFEST_BYTES).also {
-            require(it.bytes.size.toLong() <= MAXIMUM_MANIFEST_BYTES)
-        }
         val binding = reference.acceptedRepair
+        // Publication and later readback must admit the same bounded repair graph and recovery records.
+        val ceiling = if (binding == null) MAXIMUM_MANIFEST_BYTES else MAXIMUM_ATTESTED_EVIDENCE_BYTES
+        fun read(relative: String) = readArtifact(reference.jobId, "$root/$relative", ceiling).also {
+            require(it.bytes.size.toLong() <= ceiling)
+        }
         if (binding == null) {
             val path = "reports/build_contract.json"
             val contract = read(path)

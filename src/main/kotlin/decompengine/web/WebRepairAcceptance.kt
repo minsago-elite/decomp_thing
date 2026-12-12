@@ -248,7 +248,7 @@ internal const val ATTESTED_GRAPH = "reports/repair-revisions/graph.json"
 internal const val ATTESTED_RECOVERY_BINDING = "reports/repair-revisions/recovery-binding.json"
 private const val ATTESTED_PROVIDER = "generated-c-linux-bubblewrap-cgroup-v1"
 /** Matches the graph reader's canonical capture ceiling and the retained receipt bound. */
-private const val MAXIMUM_ATTESTED_EVIDENCE_BYTES = 64L * 1024 * 1024
+internal const val MAXIMUM_ATTESTED_EVIDENCE_BYTES = 64L * 1024 * 1024
 /** The bounds [copyWebSourceTree] applies to the tree a repair attempt starts from. */
 private const val MAXIMUM_ATTESTED_SOURCE_BYTES = 4L * 1024 * 1024 * 1024
 private const val MAXIMUM_ATTESTED_SOURCE_ENTRIES = 200_000

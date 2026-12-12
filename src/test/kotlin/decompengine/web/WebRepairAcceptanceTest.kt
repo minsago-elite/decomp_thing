@@ -29,6 +29,7 @@ import decompengine.repair.RepairPublicationCommitment
 import decompengine.repair.RepairPublicationMode
 import decompengine.repair.RepairPublicationOwner
 import decompengine.repair.RepairResourceBudget
+import decompengine.repair.RepairRunStatus
 import decompengine.repair.RepairValidationAssurance
 import decompengine.repair.RepairValidationInvocation
 import decompengine.repair.RepairValidationObservedOutcome
@@ -134,12 +135,17 @@ internal object ReleaseAcceptanceFixture {
     fun commit(project: Path, owner: RepairPublicationOwner?, mode: RepairPublicationMode = RepairPublicationMode.ACP_RELEASE,
         editReceipt: (Map<String, JsonElement>) -> Map<String, JsonElement> = { it },
         expectedObservations: String = expectedObservations(INPUTS),
-        acceptedSources: Map<String, ByteArray> = mapOf("code.c" to REPAIRED), editablePath: String = "code.c"): Committed =
+        acceptedSources: Map<String, ByteArray> = mapOf("code.c" to REPAIRED), editablePath: String = "code.c",
+        previousRunEvidence: List<RepairEvidence> = emptyList()): Committed =
         ModuleRevisionGraph.open(project, profile(acceptedSources.keys.sorted(), editablePath)).use { graph ->
             val original = project.resolve(editablePath).readBytes()
             val repaired = acceptedSources.getValue(editablePath)
             graph.enableRunContract()
             graph.retainRegressionInputs(INPUTS)
+            previousRunEvidence.forEach { evidence ->
+                graph.beginRun(1, 60_000)
+                graph.finishRun(RepairRunStatus.REJECTED, evidence)
+            }
             val run = graph.beginRun(2, 60_000, owner)
             graph.bindOriginalBinary(ORIGINAL)
             graph.bindExpectedObservations(expectedObservations)

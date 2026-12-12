@@ -2,6 +2,7 @@ package decompengine.web
 
 import decompengine.jobs.*
 import decompengine.project.*
+import decompengine.repair.RepairEvidence
 import decompengine.repair.RepairPublicationOwner
 import kotlinx.serialization.json.*
 import java.net.URI
@@ -286,9 +287,13 @@ class WebRevisionSourceRoutesTest {
             val reports = store.runReportsDirectory(fixture.jobId, started.runId, create = true)
             val tree = reports.resolve("source-tree")
             copyWebSourceTree(original.tree, tree)
+            // Retained run evidence crosses the manifest ceiling without changing the repaired input set.
+            val summary = "x".repeat(4 * 1024 * 1024)
             val committed = ReleaseAcceptanceFixture.commit(tree,
                 RepairPublicationOwner(fixture.jobId, started.runId, assertNotNull(started.repairPublicationNonce)),
-                acceptedSources = inputs + (editable to newBytes), editablePath = editable)
+                acceptedSources = inputs + (editable to newBytes), editablePath = editable,
+                previousRunEvidence = List(4) { RepairEvidence("rejected", summary) })
+            assertTrue(Files.size(tree.resolve(ATTESTED_GRAPH)) in (16L * 1024 * 1024 + 1)..(17L * 1024 * 1024))
             val binding = assertNotNull(WorkflowRepairBinding.from(started, assertNotNull(committed.publication)))
             val revisionId = webSourceRevisionId(binding.sourceSha256)
             assertNotEquals(expected.sourceSha256, binding.sourceSha256)
@@ -300,14 +305,28 @@ class WebRevisionSourceRoutesTest {
             owner.recordAcceptedRevision(fixture.jobId, finished.runId, snapshot().version, finished.version, accepted)
             repair = Attempt(finished.runId, revisionId, tree)
         }
-        assertEquals(JsonPrimitive(repair.revisionId), data(get(fixture, fixture.api), "job").getValue("acceptedRevisionId"))
+        fun acceptedAttempt(): Attempt {
+            val job = data(get(fixture, fixture.api), "job")
+            val revisionId = job.getValue("acceptedRevisionId").jsonPrimitive.content
+            val history = data(get(fixture, "${fixture.api}/runs?limit=10"), "runs")
+            assertEquals(JsonPrimitive(fixture.jobId), history.getValue("jobId"))
+            val accepted = history.getValue("items").jsonArray.map { it.jsonObject }.single { run ->
+                run.getValue("resultRevisionId") == JsonPrimitive(revisionId) &&
+                    run.getValue("acceptance") == JsonPrimitive("accepted")
+            }
+            val runId = accepted.getValue("runId").jsonPrimitive.content
+            assertEquals(repair.runId, runId)
+            assertEquals(repair.revisionId, revisionId)
+            return Attempt(runId, revisionId, repair.tree)
+        }
+        val selected = acceptedAttempt()
         assertContentEquals(inheritedContract, Files.readAllBytes(repair.tree.resolve("reports/build_contract.json")))
         assertEquals(sha256(newBytes), manifest(repair)[editable])
-        val listed = flat(fixture, repair).single { it.getValue("displayName").jsonPrimitive.content == editable }
+        val listed = flat(fixture, selected).single { it.getValue("displayName").jsonPrimitive.content == editable }
         assertEquals(sha256(newBytes), listed.getValue("sha256").jsonPrimitive.content)
         val fileId = listed.getValue("fileId").jsonPrimitive.content
         assertNotEquals(originalFileId, fileId)
-        val revision = fixture.revision(repair)
+        val revision = fixture.revision(selected)
         val metadata = data(get(fixture, "$revision/source-files/$fileId"), "revisionFile")
         assertEquals(JsonPrimitive(repair.revisionId), metadata.getValue("binding").jsonObject.getValue("revisionId"))
         val inventory = data(get(fixture, "$revision/sources?limit=200"), "revisionSources")
@@ -328,9 +347,25 @@ class WebRevisionSourceRoutesTest {
         assertContentEquals(inputs.getValue(editable), historical.body())
         assertEquals(404, get(fixture, "$revision/source-files/$originalFileId").statusCode())
         fixture.restart { }
-        val reopened = get(fixture, "$revision/source-files/$fileId/content", "application/octet-stream")
+        val restored = acceptedAttempt()
+        val restoredRevision = fixture.revision(restored)
+        val restoredInventory = data(get(fixture, "$restoredRevision/sources?limit=200"), "revisionSources")
+        val restoredFile = restoredInventory.getValue("items").jsonArray.map { it.jsonObject }
+            .single { it.getValue("displayName").jsonPrimitive.content == editable }
+        assertEquals(listed, restoredFile)
+        assertEquals(JsonPrimitive(version), restoredInventory.getValue("metadataVersion"))
+        val reopened = get(fixture, "$restoredRevision/source-files/$fileId/content?metadataVersion=$version", "application/octet-stream")
         assertEquals(200, reopened.statusCode())
         assertContentEquals(newBytes, reopened.body())
+        val recovery = repair.tree.resolve(ATTESTED_RECOVERY_BINDING)
+        val retainedRecovery = Files.readString(recovery)
+        val indexDigest = Json.parseToJsonElement(retainedRecovery).jsonObject.getValue("indexSha256").jsonPrimitive.content
+        val foreignDigest = if (indexDigest.startsWith("0")) "1".repeat(64) else "0".repeat(64)
+        val otherRecovery = retainedRecovery.replaceFirst(indexDigest, foreignDigest)
+        assertNotEquals(retainedRecovery, otherRecovery)
+        Files.writeString(recovery, otherRecovery)
+        assertEquals(409, get(fixture, "$revision/sources").statusCode())
+        Files.writeString(recovery, retainedRecovery)
         val graph = repair.tree.resolve(ATTESTED_GRAPH)
         val graphBytes = Files.readAllBytes(graph)
         Files.write(graph, graphBytes + "\n".toByteArray())

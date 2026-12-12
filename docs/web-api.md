@@ -1554,8 +1554,10 @@ are rechecked, followed by the selected candidate/version and revision conflict 
 
 Both metadata producers share one capture admission in the service. Parsing runs
 outside the global job monitor; each read unit still checks service lifecycle and
-namespace ownership. Each metadata document has a 16 MiB ceiling and the manifest
-and canonical input set admit at most 25,000 records. Pages default to 50, admit at
+namespace ownership. Manifests and reconstruction build contracts have a 16 MiB
+ceiling. Each accepted repair graph and recovery binding uses the publication
+verifier's 64 MiB ceiling. The manifest and canonical input set admit at most
+25,000 records. Pages default to 50, admit at
 most 200 rows and retain the separate 1,000,000-byte item ceiling. Signed continuations
 bind the session, job, run, revision, page size and captured metadata version. A changed
 version expires the cursor explicitly. No page cache or source body is retained.
