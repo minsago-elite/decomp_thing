@@ -928,7 +928,7 @@ try {
   const { manifest, data } = installation;
   const legacyFixture = values.mode === 'legacy' ? await seedLegacy(data) : null;
   const logFixture = values.mode === 'logs' ? await seedLogs(data) : null;
-  const historyFixture = values.mode === 'history' ? await seedHistory(data, { includeAccepted: true }) : null;
+  const historyFixture = values.mode === 'history' ? await seedHistory(data, { includeAccepted: true, includeNavigation: true }) : null;
   const artifactFixture = values.mode === 'artifacts' ? await seedArtifacts(data, values.python, fileHash) : null;
   if (artifactFixture) installation.environment.JAVA_OPTS = `-Xmx${artifactHeapBytes} -XX:+PrintCommandLineFlags`;
   const sourcesFixture = values.mode === 'sources' ? await seedSources(data) : null;

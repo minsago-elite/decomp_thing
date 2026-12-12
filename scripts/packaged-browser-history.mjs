@@ -49,7 +49,7 @@ function historyUsage(index, time) {
 }
 
 /** Test-only persisted data, written before server ownership; never invokes a workflow. */
-export async function seedHistory(root, { includeAccepted = false } = {}) {
+export async function seedHistory(root, { includeAccepted = false, includeNavigation = false } = {}) {
   await fs.mkdir(root, { mode: 0o700 }); // Refuse any existing root, including links.
   const jobId = 'd'.repeat(32);
   const directory = join(root, jobId);
@@ -108,7 +108,294 @@ export async function seedHistory(root, { includeAccepted = false } = {}) {
       ...(sequence !== 1 && sequence !== 2 ? { phase: 'planning', path: '/Synthetic-private-root/input', text: `Synthetic private content ${sequence}` } : {}),
       inputTokens: '18446744073709551615' })) });
   await fs.writeFile(progressPath, progress, { flag: 'wx', mode: 0o600 });
-  return { jobId, directory, retained, count: attempts.length, reportPath, exploration, progressPath, progress, acceptedRevision, acceptedSources };
+  const navigation = includeNavigation ? await seedNavigation(directory) : null;
+  return { jobId, directory, retained, count: attempts.length, reportPath, exploration, progressPath, progress, acceptedRevision, acceptedSources, navigation };
+}
+
+/**
+ * A second completed attempt for the workspace URL-state journey (#495): an exploration report with 23 retained cases
+ * from two sources, and a 1,000-line build log with two searchable lines. Only the history mode seeds it.
+ */
+async function seedNavigation(directory) {
+  const runId = 'run_fixture_6';
+  const reports = join(directory, 'reports', 'runs', runId);
+  await fs.mkdir(join(reports, 'source-tree', 'reports'), { recursive: true, mode: 0o700 });
+  const candidates = Array.from({ length: 23 }, (_, index) => ({ id: `case_${index}`, source: index < 3 ? 'SEED' : 'MUTATION',
+    args: ['--synthetic'], stdinHex: '' }));
+  const exploration = JSON.stringify({ candidateCount: candidates.length, coverageIncreased: true, baselineOutputSignatures: 1,
+    expandedOutputSignatures: 1, newOutputSignatures: [], angr: null,
+    confidence: { score: 0.5, inputCount: candidates.length, sourceCount: 2, outputSignatureCount: 1, newOutputSignatureCount: 0,
+      sandboxed: true, networkIsolated: true },
+    candidates, observations: candidates.map(candidate => ({ candidateId: candidate.id, signature: '0::', exitCode: 0,
+      stdoutHex: '', stderrHex: '', networkIsolated: true })) });
+  await fs.writeFile(join(reports, 'exploration.json'), exploration, { flag: 'wx', mode: 0o600 });
+  const log = Array.from({ length: 1000 }, (_, index) => `synthetic build line ${index + 1}${index + 1 === 5 || index + 1 === 42 ? ' needle' : ''}`).join('\n') + '\n';
+  await fs.writeFile(join(reports, 'source-tree', 'reports', 'build.log'), log, { flag: 'wx', mode: 0o600 });
+  return { runId, exploration, log };
+}
+
+const navigationKeys = {
+  Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' },
+  p: { key: 'p', code: 'KeyP', windowsVirtualKeyCode: 80, text: 'p' },
+  End: { key: 'End', code: 'End', windowsVirtualKeyCode: 35 },
+};
+
+/**
+ * The driver focuses controls, activates them with key events, and traverses real browser history through CDP (#495).
+ * It covers the exploration case list, its source filter, page and inspected case, the Activity category and the build-log position. After every
+ * Back and Forward it checks the address, the restored content and where focus landed, including that a control
+ * focused by the page is in view.
+ */
+async function qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, browserOrigin }) {
+  const { runId } = fixture.navigation;
+  const attempt = `/nested/jobs/${fixture.jobId}/runs/${runId}`;
+  const api = `/nested/api/v1/jobs/${fixture.jobId}/runs/${runId}`;
+  const firstRequest = tab.requests.length;
+  const press = async name => {
+    const { text, ...up } = navigationKeys[name];
+    await cdp.call('Input.dispatchKeyEvent', { type: 'keyDown', ...navigationKeys[name] }, tab.sessionId);
+    await cdp.call('Input.dispatchKeyEvent', { type: 'keyUp', ...up }, tab.sessionId);
+  };
+  const activate = async (control, name = 'Enter') => {
+    await evaluate(tab, `(${control}).focus()`);
+    assert.equal(await evaluate(tab, `document.activeElement === (${control})`), true, 'Keyboard target must take focus');
+    await press(name);
+  };
+  // Browser Back/Forward through the tab's own session history, as the toolbar does.
+  const traverse = async delta => {
+    const { currentIndex, entries } = await cdp.call('Page.getNavigationHistory', {}, tab.sessionId);
+    await cdp.call('Page.navigateToHistoryEntry', { entryId: entries[currentIndex + delta].id }, tab.sessionId);
+  };
+  const address = () => evaluate(tab, 'location.pathname + location.search');
+  const at = (path, search = '') => `location.pathname + location.search === ${JSON.stringify(path + search)}`;
+  const button = text => `[...document.querySelectorAll('button')].find(b => b.textContent === ${JSON.stringify(text)})`;
+  const focused = (control, inView = true) => `(() => { const target = ${control}; if (!target || document.activeElement !== target) return false;
+    ${inView ? 'const r = target.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight;' : 'return true;'} })()`;
+  const entries = () => evaluate(tab, 'history.length');
+  // On a focus timeout, report only where focus is and the viewport, never page text beyond the control's own label.
+  const expectFocus = async (control, label, inView = true) => {
+    try { await ready(tab, focused(control, inView), label); }
+    catch (error) {
+      const where = await evaluate(tab, `(() => { const a = document.activeElement, r = a?.getBoundingClientRect(), t = ${control};
+        return JSON.stringify({ active: a ? a.tagName + ':' + (a.textContent ?? '').trim().slice(0, 40) : null, target: !!t,
+          targetDisabled: !!t?.disabled, rect: r ? [Math.round(r.top), Math.round(r.bottom)] : null, viewport: innerHeight, scrollY: Math.round(scrollY) }); })()`);
+      throw new Error(`${error.message}; focus ${where}`);
+    }
+  };
+  const reads = path => tab.requests.slice(firstRequest).filter(request => new URL(request.url).pathname === path).length;
+  const heading = `document.querySelector('main h1')`;
+  const pageText = (count, total, page) => `Showing ${count} of ${total} matching retained cases, page ${page}. Filters cover this artifact only.`;
+  const showing = text => `document.body.innerText.includes(${JSON.stringify(text)})`;
+
+  // Exploration case list on the Evidence tab.
+  const evidence = `${attempt}/evidence`;
+  await cdp.call('Page.navigate', { url: browserOrigin + evidence }, tab.sessionId);
+  await ready(tab, `${at(evidence)} && document.querySelector('h1')?.textContent === 'Attempt evidence' && !!(${button('Read exploration evidence')})`, 'navigation attempt evidence');
+  await activate(button('Read exploration evidence'));
+  await ready(tab, `${at(evidence, '?exploration=report')} && !!(${button('Read retained case details')})`, 'keyboard read of the exploration report');
+  // The read control was disabled for its read; focus returns to it once the report settles.
+  await expectFocus(button('Refresh exploration evidence'), 'focus back on the exploration read control');
+  await activate(button('Read retained case details'));
+  await ready(tab, showing(pageText(20, 23, 1)), 'keyboard-opened case list');
+  const opened = (await evaluate(tab, 'location.search')).match(/^\?exploration=cases&explorationArtifact=([a-f0-9]{64})$/);
+  assert.ok(opened, 'Opening the case list saves only its artifact digest');
+  const cases = `?exploration=cases&explorationArtifact=${opened[1]}`;
+  await expectFocus(button('Refresh retained case details'), 'focus back on the case read control');
+  const artifactReads = tab.requests.slice(firstRequest).filter(request => new URL(request.url).pathname.includes('/artifacts/')).length;
+  await activate(button('Next cases'));
+  await ready(tab, `${at(evidence, cases + '&explorationPage=2')} && ${showing(pageText(3, 23, 2))}`, 'keyboard next case page');
+  // Next is disabled on the last page; focus moves to the case-list heading instead of the document.
+  await expectFocus(`document.getElementById('retained-cases-title')`, 'focus on the case-list heading after the last page');
+  const beforeInspect = await entries();
+  await activate(button('Inspect case "case_21"'));
+  await ready(tab, `${at(evidence, cases + '&explorationPage=2&explorationCase=21')} && document.body.innerText.includes('Retained case details')`, 'keyboard case inspection');
+  assert.equal(await entries(), beforeInspect, 'Inspecting a case on the same page replaces the entry');
+  await traverse(-1);
+  await ready(tab, `${at(evidence, cases)} && ${showing(pageText(20, 23, 1))}`, 'Back restores the first case page');
+  await expectFocus(button('Next cases'), 'Back moves removed focus to Next cases, in view');
+  await traverse(1);
+  await ready(tab, `${at(evidence, cases + '&explorationPage=2&explorationCase=21')} && document.body.innerText.includes('Retained case details')`, 'Forward restores the inspected case');
+  await expectFocus(button('Inspect case "case_21"'), 'Forward moves disabled focus to the inspected case, in view');
+  // Reported sources are shown quoted; End selects the last one, SEED, in a single change.
+  await activate(`document.querySelector('.retained-cases select')`, 'End');
+  await ready(tab, `${at(evidence, cases + '&explorationSource=1')} && ${showing(pageText(3, 3, 1))}`, 'keyboard source filter');
+  await traverse(-1);
+  await ready(tab, `${at(evidence, cases + '&explorationPage=2&explorationCase=21')} && document.querySelector('.retained-cases select').value === ''`, 'Back restores the unfiltered inspected case');
+  await expectFocus(`document.querySelector('.retained-cases select')`, 'focus stays on the surviving filter');
+  await traverse(1);
+  await ready(tab, `${at(evidence, cases + '&explorationSource=1')} && document.querySelector('.retained-cases select').value === '1'`, 'Forward restores the source filter');
+  await expectFocus(`document.querySelector('.retained-cases select')`, 'Forward keeps focus on the surviving filter, in view');
+  assert.equal(tab.requests.slice(firstRequest).filter(request => new URL(request.url).pathname.includes('/artifacts/')).length, artifactReads,
+    'Paging, filtering, inspecting and their history read no more case bytes');
+  await traverse(-3);
+  await ready(tab, `${at(evidence, '?exploration=report')} && !document.querySelector('.retained-cases table')`, 'Back to the read report closes the case list');
+  await expectFocus(button('Read retained case details'), 'Back moves removed focus to Read retained case details, in view');
+  await traverse(1);
+  await ready(tab, `${at(evidence, cases)} && ${showing(pageText(20, 23, 1))}`, 'Forward reopens the case list');
+  // The read control was disabled for the re-read; it keeps focus once the restored list settles.
+  await expectFocus(button('Refresh retained case details'), 'Forward keeps focus on the case read control, in view');
+  await cdp.call('Page.reload', {}, tab.sessionId);
+  await ready(tab, `${at(evidence, cases)} && ${showing(pageText(20, 23, 1))}`, 'reload restores the case list');
+
+  // Activity category on the combined Overview, kept in its own address.
+  await cdp.call('Page.navigate', { url: browserOrigin + attempt }, tab.sessionId);
+  await ready(tab, `${at(attempt)} && !!document.querySelector('.activity-filters select')`, 'navigation attempt overview');
+  const catalogLink = `document.querySelector('.artifact-catalog a[download="exploration.json"]')`;
+  const activityCategory = `document.querySelector('.activity-filters select')`;
+  await activate(button('List retained artifacts'));
+  await ready(tab, `${at(attempt, '?artifacts=run')} && !!(${catalogLink})`, 'open the retained artifact list');
+  await evaluate(tab, `(${catalogLink}).focus()`);
+  await expectFocus(catalogLink, 'catalog download has focus before Back');
+  await traverse(-1);
+  await ready(tab, `${at(attempt)} && !(${catalogLink})`, 'Back closes the retained list');
+  await expectFocus(button('List retained artifacts'), 'Back returns focus to the list opener');
+  await evaluate(tab, `(${activityCategory}).focus()`);
+  await traverse(1);
+  await ready(tab, `${at(attempt, '?artifacts=run')} && !!(${catalogLink})`, 'Forward restores the retained list');
+  await expectFocus(activityCategory, 'Forward preserves focus on Activity through catalog readback');
+  await traverse(-1);
+  await ready(tab, `${at(attempt)} && !(${catalogLink})`, 'Back restores the unopened list');
+  await expectFocus(activityCategory, 'Back keeps Activity focus outside the catalog');
+  const beforeCategory = await entries();
+  await activate(`document.querySelector('.activity-filters select')`, 'p');
+  await ready(tab, `${at(attempt, '?activityCategory=plans')} && document.querySelector('.activity-filters select').value === 'plans'`, 'keyboard Activity category');
+  assert.equal(await entries(), beforeCategory, 'Refining the category replaces the entry');
+  await activate(`document.querySelector('nav[aria-label="Attempt views"] a[href="${evidence}"]')`);
+  await ready(tab, `${at(evidence)} && document.querySelector('h1')?.textContent === 'Attempt evidence'`, 'keyboard Evidence tab');
+  await traverse(-1);
+  await ready(tab, `${at(attempt, '?activityCategory=plans')} && document.querySelector('.activity-filters select')?.value === 'plans'`, 'Back restores the Overview category');
+  // A pathname traversal announces the route heading without scrolling over the browser's restored viewport.
+  await expectFocus(heading, 'Back focuses the Overview heading, in view');
+  await traverse(1);
+  await ready(tab, `${at(evidence)} && document.querySelector('h1')?.textContent === 'Attempt evidence'`, 'Forward restores the Evidence tab');
+  await expectFocus(heading, 'Forward focuses the Evidence heading, in view');
+  await traverse(-1);
+  await ready(tab, `${at(attempt, '?activityCategory=plans')} && document.querySelector('.activity-filters select')?.value === 'plans'`, 'Back again restores the category');
+  await expectFocus(heading, 'Back again focuses the Overview heading, in view');
+  await cdp.call('Page.reload', {}, tab.sessionId);
+  await ready(tab, `${at(attempt, '?activityCategory=plans')} && document.querySelector('.activity-filters select')?.value === 'plans'`, 'reload restores the category');
+  // Leave the Overview through a link far below its heading, so the browser saves that entry scrolled past it. Back
+  // focuses the heading without scrolling over the restored viewport, then reveals it because it is off screen.
+  const lowest = `[...document.querySelectorAll('main a[href^="/nested/jobs/"]')].at(-1)`;
+  await ready(tab, `!!(${lowest})`, 'a link low on the Overview');
+  await evaluate(tab, `(${lowest}).focus()`);
+  assert.equal(await evaluate(tab, `(() => { const r = ${heading}.getBoundingClientRect(); return r.bottom <= 0 || r.top >= innerHeight; })()`), true,
+    'The Overview entry must be left scrolled below its heading');
+  const lowLink = await evaluate(tab, `(${lowest}).getAttribute('href')`);
+  await press('Enter');
+  // Wait for the linked route to render and focus its own heading, as a reader would before going Back.
+  await ready(tab, `location.pathname === ${JSON.stringify(lowLink.split('?')[0])} && !!document.querySelector('main h1')
+    && document.querySelector('main h1')?.textContent !== 'Workflow attempt' && document.activeElement === document.querySelector('main h1')`,
+    'keyboard link from low on the Overview, with its heading focused');
+  await traverse(-1);
+  await ready(tab, `${at(attempt, '?activityCategory=plans')} && document.querySelector('h1')?.textContent === 'Workflow attempt'`, 'Back to the scrolled Overview entry');
+  await expectFocus(heading, 'Back to a scrolled entry focuses and reveals the Overview heading, in view');
+
+  // Build-log position on the Build log tab, bound to the recording digest.
+  const logs = `${attempt}/logs`;
+  const lines = (first, last) => showing(`Showing lines ${first}–${last} of 1000.`);
+  await cdp.call('Page.navigate', { url: browserOrigin + logs }, tab.sessionId);
+  await ready(tab, `${at(logs)} && ${lines(801, 1000)}`, 'newest build-log lines');
+  await activate(button('Load earlier lines'));
+  await ready(tab, lines(301, 1000), 'keyboard earlier log range');
+  const saved = (await evaluate(tab, 'location.search')).match(/^\?log=([a-f0-9]{64})&logLine=301$/);
+  assert.ok(saved, 'The earlier range saves only the log digest and its first line');
+  const position = line => `?log=${saved[1]}&logLine=${line}`;
+  await evaluate(tab, `document.querySelector('.log-search form input').focus()`);
+  await cdp.call('Input.insertText', { text: 'needle' }, tab.sessionId);
+  await press('Enter');
+  await ready(tab, `!!(${button('Go to line 42')}) && !!(${button('Go to line 5')})`, 'keyboard whole-log search');
+  await activate(button('Go to line 42'));
+  await ready(tab, `${at(logs, position(42))} && ${lines(32, 531)}`, 'keyboard jump to a search result');
+  await activate(button('Go to line 5'));
+  await ready(tab, `${at(logs, position(5))} && ${lines(1, 500)}`, 'keyboard jump to another search result');
+  assert.ok(!(await address()).includes('needle'), 'Search text never enters the address');
+  await activate(`document.querySelector('nav[aria-label="Attempt views"] a[href="${evidence}"]')`);
+  await ready(tab, `${at(evidence)} && document.querySelector('h1')?.textContent === 'Attempt evidence'`, 'keyboard Evidence tab from the log');
+  const logEndpoint = `${api}/logs/build`;
+  const beforeBack = reads(logEndpoint);
+  const rowInView = line => `(() => { const row = [...document.querySelectorAll('.log-row')].find(r => r.querySelector('.log-number')?.textContent === '${line}');
+    const viewport = document.querySelector('.log-viewport'); if (!row || !viewport) return false;
+    const r = row.getBoundingClientRect(), v = viewport.getBoundingClientRect(); return r.top >= v.top - 1 && r.bottom <= v.bottom + 1; })()`;
+  await traverse(-1);
+  await ready(tab, `${at(logs, position(5))} && ${lines(1, 500)} && ${rowInView(5)}`, 'Back reopens the saved log line in view');
+  await expectFocus(heading, 'Back focuses the Build log heading, in view');
+  assert.equal(reads(logEndpoint), beforeBack + 1, 'Back reads only the saved log range');
+  await traverse(-1);
+  await ready(tab, `${at(logs, position(42))} && ${lines(32, 531)} && ${rowInView(42)}`, 'Back restores the earlier search result');
+  await expectFocus(heading, 'the Build log heading keeps focus through Back, in view');
+  await traverse(-1);
+  await ready(tab, `${at(logs, position(301))} && ${lines(291, 790)}`, 'Back restores the earlier range');
+  await expectFocus(heading, 'the Build log heading keeps focus through a second Back, in view');
+  await traverse(1);
+  await ready(tab, `${at(logs, position(42))} && ${lines(32, 531)}`, 'Forward restores the search result');
+  await expectFocus(heading, 'the Build log heading keeps focus through Forward, in view');
+  // Load earlier lines is disabled at the start of the log; a Forward that disables it moves focus to the log lines.
+  await evaluate(tab, `(${button('Load earlier lines')}).focus()`);
+  await traverse(1);
+  await ready(tab, `${at(logs, position(5))} && ${lines(1, 500)}`, 'Forward restores the start of the log');
+  await expectFocus(`document.querySelector('.log-viewport')`, 'Forward moves disabled focus to the log lines, in view');
+  await cdp.call('Page.reload', {}, tab.sessionId);
+  await ready(tab, `${at(logs, position(5))} && ${lines(1, 500)} && ${rowInView(5)}`, 'reload restores the saved log line');
+
+  // Seed two entries with the same address and different scroll positions. The focused
+  // search input and the loaded window must survive Back, including native scroll restoration.
+  const searchInput = "document.querySelector('.log-search form input')";
+  await cdp.call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 360, deviceScaleFactor: 1, mobile: false }, tab.sessionId);
+  await evaluate(tab, `window.scrollTo(0, 0); (${searchInput}).focus({ preventScroll: true })`);
+  assert.equal(await evaluate(tab, focused(searchInput, false)), true);
+  assert.equal(await evaluate(tab, focused(searchInput)), false, 'The first entry has the focused input outside the viewport');
+  await evaluate(tab, `history.pushState({ duplicateLog: true }, '', location.href); (${searchInput}).scrollIntoView({ block: 'center' })`);
+  await cdp.call('Input.insertText', { text: 'keep my search' }, tab.sessionId);
+  const duplicateReads = reads(logEndpoint);
+  await traverse(-1);
+  await ready(tab, `!history.state?.duplicateLog && ${at(logs, position(5))} && ${lines(1, 500)} && (${searchInput})?.value === 'keep my search'`,
+    'Back between duplicate log entries keeps the loaded window and draft');
+  await expectFocus(searchInput, 'Back reveals the surviving search input after duplicate-entry scroll restoration');
+  await traverse(1);
+  await ready(tab, 'history.state?.duplicateLog', 'Forward restores the duplicate entry');
+  await expectFocus(searchInput, 'Forward keeps the surviving search input visible');
+  assert.equal(reads(logEndpoint), duplicateReads, 'Traversing duplicate log entries reuses the loaded window');
+  await cdp.call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false }, tab.sessionId);
+
+  // A saved Activity window and live activity swap the whole panel; focus follows into the restored panel.
+  const activity = `/nested/jobs/${fixture.jobId}/runs/run_fixture_3/activity`;
+  const context = '?activityCategory=plans&other=%7e%5Cabc';
+  const link = text => `[...document.querySelectorAll('a')].find(a => a.textContent === ${JSON.stringify(text)})`;
+  await cdp.call('Page.navigate', { url: browserOrigin + activity + context }, tab.sessionId);
+  await ready(tab, `${at(activity, context)} && !!(${button('Follow activity')})`, 'live Activity tab');
+  await activate(button('Follow activity'));
+  await ready(tab, `!!(${link('Open this paused activity window')})`, 'a bounded activity page with its saved-window link');
+  await activate(link('Open this paused activity window'));
+  await ready(tab, `location.pathname === ${JSON.stringify(activity)} && location.search.startsWith(${JSON.stringify(context)}) && /^&after=[A-Za-z0-9_-]+&through=[A-Za-z0-9_-]+$/.test(location.search.slice(${context.length}))
+    && !!(${link('Open live activity explicitly')})`, 'keyboard-opened saved activity window');
+  const window = await evaluate(tab, 'location.search');
+  const inspect = "[...document.links].find(a => a.textContent.startsWith('Inspect observation '))";
+  await ready(tab, `!!(${inspect})`, 'saved Activity observations');
+  const eventSearch = new URL(await evaluate(tab, `(${inspect}).href`)).search;
+  assert.ok(eventSearch.startsWith(window) && /^&event=[A-Za-z0-9_-]+$/.test(eventSearch.slice(window.length)));
+  await activate(inspect);
+  await ready(tab, `${at(activity, eventSearch)} && !!document.querySelector('.activity-row[aria-current="true"]')`, 'saved Activity event with the original address fields');
+  await traverse(-1);
+  await ready(tab, `${at(activity, window)} && !!(${link('Open live activity explicitly')})`, 'saved Activity window before event selection');
+  await activate(link('Open live activity explicitly'));
+  await ready(tab, `${at(activity, context)} && !!(${button('Follow activity')})`, 'keyboard return to live activity');
+  await evaluate(tab, `(${button('Follow activity')}).focus()`);
+  await traverse(-1);
+  await ready(tab, `${at(activity, window)} && !!(${link('Open live activity explicitly')})`, 'Back restores the saved activity window');
+  await expectFocus(link('Open live activity explicitly'), 'Back moves removed focus into the saved window, in view');
+  await traverse(1);
+  await ready(tab, `${at(activity, context)} && !!(${button('Follow activity')})`, 'Forward restores live activity');
+  await expectFocus(button('Follow activity'), 'Forward moves removed focus into live activity, in view');
+
+  const issued = tab.requests.slice(firstRequest);
+  assert.ok(issued.every(request => ['GET', 'HEAD'].includes(request.method)), 'URL-state navigation only reads');
+  assert.deepEqual(tab.exceptions, []);
+  return { focusedControlsReceiveKeyboardActivation: true, cdpHistoryTraversal: true, browserHistoryEntries: true, caseListPageFilterInspect: true, inspectReplaces: true,
+    pagingFocusHeading: true, removedFocusToSurvivingControl: true, focusedControlInView: true, settledReadFocus: true,
+    artifactListBackForwardFocus: true, overviewCategoryBackForwardReload: true, logRangeAndSearchLineBackForwardReload: true, logLineInViewport: true,
+    searchTextNotInAddress: true, savedAndLiveActivityFocus: true, focusCheckedAfterEveryTraversal: true,
+    scrolledPathnameEntryHeadingRevealed: true, duplicateLogFocusInView: true, readOnly: true };
 }
 
 /** Read the installed, authenticated run endpoint and its rendered overview for the same persisted attempt. */
@@ -189,6 +476,9 @@ async function checkTerminalUsage({ fixture, tab, cdp, evaluate, ready, browserO
 
 export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready, waitFor, browserOrigin }) {
   const tab = await makeTarget();
+  // After a pathname Back or Forward the shell focuses the route heading; it must also be in view (#495).
+  const headingFocused = `(() => { const h = document.querySelector('main h1'); if (!h || document.activeElement !== h) return false;
+    const r = h.getBoundingClientRect(); return r.height > 0 && r.bottom > 0 && r.top < innerHeight; })()`;
   const path = `/nested/jobs/${fixture.jobId}/runs`;
   await checkTerminalUsage({ fixture, tab, cdp, evaluate, ready, browserOrigin, path });
   const { runId, revisionId, sourceSha256 } = fixture.acceptedRevision;
@@ -245,6 +535,7 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   const secondPage = Array.from({ length: 5 }, (_, i) => `reconstruct: run_fixture_${4 - i}`);
   await evaluate(tab, 'history.back()');
   await ready(tab, `location.pathname === '${path}' && location.search.startsWith('?cursor=') && (${rows}).length === 5`, 'Back restores the saved attempt-history page');
+  await ready(tab, headingFocused, 'Back focuses the attempt-history heading, in view');
   assert.deepEqual(await evaluate(tab, rows), secondPage);
   assert.equal(await evaluate(tab, `document.querySelector('a[aria-label="Result revision sources of revision revision_fixture_3 from attempt run_fixture_3"]')?.getAttribute('href')`),
     `${path}/run_fixture_3/revisions/revision_fixture_3/sources/root`);
@@ -288,9 +579,29 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   await ready(tab, `location.pathname === '${path}/run_fixture_3/evidence' && document.querySelector('h1')?.textContent === 'Attempt evidence' && document.body.innerText.includes('revision_fixture_3')`, 'earlier attempt evidence view from history');
   await evaluate(tab, 'history.back()');
   await ready(tab, `location.pathname === '${path}' && (${rows}).length === 5`, 'Back from evidence restores the saved attempt-history page');
+  await ready(tab, headingFocused, 'Back from evidence focuses the attempt-history heading, in view');
   assert.deepEqual(await evaluate(tab, rows), secondPage);
   await evaluate(tab, 'history.forward()');
   await ready(tab, `location.pathname === '${path}/run_fixture_3/evidence' && document.querySelector('h1')?.textContent === 'Attempt evidence'`, 'Forward restores the earlier attempt evidence view');
+  await ready(tab, headingFocused, 'Forward focuses the attempt evidence heading, in view');
+  // Every attempt tab is a path segment, so Back, Forward and reload keep the tab and the exact attempt (#495).
+  const attemptTab = (suffix, heading) => `location.pathname === '${path}/run_fixture_3${suffix}' && document.querySelector('h1')?.textContent === '${heading}'
+    && document.querySelector('nav[aria-label="Attempt views"] a[aria-current="page"]')?.getAttribute('href') === '${path}/run_fixture_3${suffix}'`;
+  for (const [suffix, heading] of [['/activity', 'Attempt activity'], ['/logs', 'Attempt build log']]) {
+    await evaluate(tab, `document.querySelector('nav[aria-label="Attempt views"] a[href="${path}/run_fixture_3${suffix}"]').click()`);
+    await ready(tab, attemptTab(suffix, heading), `${heading} tab`);
+  }
+  await evaluate(tab, 'history.back()');
+  await ready(tab, attemptTab('/activity', 'Attempt activity'), 'Back restores the Activity tab');
+  await ready(tab, headingFocused, 'Back focuses the Activity tab heading, in view');
+  await evaluate(tab, 'history.back()');
+  await ready(tab, attemptTab('/evidence', 'Attempt evidence'), 'Back restores the Evidence tab');
+  await ready(tab, headingFocused, 'Back focuses the Evidence tab heading, in view');
+  await evaluate(tab, 'history.forward()');
+  await ready(tab, attemptTab('/activity', 'Attempt activity'), 'Forward restores the Activity tab');
+  await ready(tab, headingFocused, 'Forward focuses the Activity tab heading, in view');
+  await cdp.call('Page.reload', {}, tab.sessionId);
+  await ready(tab, `${attemptTab('/activity', 'Attempt activity')} && document.body.innerText.includes('revision_fixture_3')`, 'reloaded Activity tab');
   await evaluate(tab, `document.querySelector('nav[aria-label="Attempt views"] a[href="${path}/run_fixture_3"]').click()`);
   await ready(tab, `location.pathname === '${path}/run_fixture_3' && document.querySelector('h1')?.textContent === 'Workflow attempt' && document.body.innerText.includes('revision_fixture_3')`, 'earlier attempt overview view');
   await cdp.call('Page.reload', {}, tab.sessionId);
@@ -642,6 +953,18 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   });
   assert.equal(await fs.readFile(fixture.reportPath, 'utf8'), fixture.exploration);
   assert.equal(await evaluate(tab, 'location.pathname'), `${path}/run_fixture_3`);
+  // The read report is attempt URL state (#495): leaving for another tab and going Back restores it with one report read.
+  assert.equal(await evaluate(tab, 'location.search'), '?exploration=report');
+  const explorationReads = () => tab.requests.filter(request => new URL(request.url).pathname === `${progressEndpoint}/reports/exploration`).length;
+  const explorationReadsBeforeTab = explorationReads();
+  await evaluate(tab, `document.querySelector('nav[aria-label="Attempt views"] a[href="${path}/run_fixture_3/activity"]').click()`);
+  await ready(tab, attemptTab('/activity', 'Attempt activity'), 'Activity tab after reading exploration evidence');
+  await evaluate(tab, 'history.back()');
+  await ready(tab, `location.pathname === '${path}/run_fixture_3' && location.search === '?exploration=report'
+    && document.body.innerText.includes('Report state: available. Authority: observations.')
+    && [...document.querySelectorAll('button')].some(b => b.textContent === 'Refresh exploration evidence')`, 'Back restores the read exploration report');
+  await ready(tab, headingFocused, 'Back to the read report focuses the attempt heading, in view');
+  assert.equal(explorationReads(), explorationReadsBeforeTab + 1);
   await evaluate(tab, `[...document.querySelectorAll('a')].find(a => a.textContent === 'Open previous attempt').click()`);
   await ready(tab, `document.body.innerText.includes('PROCESS_INTERRUPTED')`, 'previous interrupted attempt');
   assert.equal(await evaluate(tab, 'location.pathname'), `${path}/run_fixture_2`);
@@ -680,7 +1003,8 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
   });
   for (const name of ['input.elf', 'job.json']) assert.deepEqual(await fs.readFile(join(fixture.directory, name)), Buffer.from(fixture.retained[name]));
   assert.deepEqual(tab.exceptions, []);
-  return { activityUi: { emptyCutoverSnapshotAndSseResume: true, emptyCutoverFixtureRestored: true, expiredCursorShowsGap: true, explicitGapRecovery: true, appendedObservationViaSseWithoutPolling: true, usageBurstRows: usageBurst.length, usageBurstCursorResumed: true, usageBurstBytesPreserved: true, appendedFixtureRestored: true, pausedReceiptAgeAdvances: true, receiptAgeIsNotSourceAge: true, exactObservedUsage: true, explicitUsageUnitsAndProvenance: true, durationWithoutRounding: true, missingPricingBasis: true, backgroundSuspendsReads: true, offlineSuspendsReads: true, recoveryReconcilesSnapshot: true, recoveryPreservesRows: true, lastReceivedTime: true, categoryAndTaskFilters: true, filtersPreserveCursor: true, exactAttemptLinks: true, correlationReferences: true, narrowViewport: 320, firstPage: 200, continuationPage: 5, keyboardStart: true, focusPreserved: true, pauseStopsPolling: true, resumeWithoutDuplicates: true, navigationStopsPolling: true, privateTextWithheld: true, politeStatusOnly: true }, progressPolling: true, nativeEventSourceMatchesPolling: true, targetPollingQuery: true, cursorAliasPreservesPage: true, privateProseAbsentFromResponses: true, privatePathsAbsentFromResponses: true, presentationOmissionsCounted: true, progressBytesRestoredAfterControlledAppend: true, fixtureAttempts: 55, firstPage: 50, secondPage: 5, exactOrder: true, cursorReload: true, historyPageAndAttemptViewBackForward: true,
+  const workspaceUrlState = fixture.navigation ? await qualifyWorkspaceHistory({ fixture, tab, cdp, evaluate, ready, browserOrigin }) : null;
+  return { workspaceUrlState, activityUi: { emptyCutoverSnapshotAndSseResume: true, emptyCutoverFixtureRestored: true, expiredCursorShowsGap: true, explicitGapRecovery: true, appendedObservationViaSseWithoutPolling: true, usageBurstRows: usageBurst.length, usageBurstCursorResumed: true, usageBurstBytesPreserved: true, appendedFixtureRestored: true, pausedReceiptAgeAdvances: true, receiptAgeIsNotSourceAge: true, exactObservedUsage: true, explicitUsageUnitsAndProvenance: true, durationWithoutRounding: true, missingPricingBasis: true, backgroundSuspendsReads: true, offlineSuspendsReads: true, recoveryReconcilesSnapshot: true, recoveryPreservesRows: true, lastReceivedTime: true, categoryAndTaskFilters: true, filtersPreserveCursor: true, exactAttemptLinks: true, correlationReferences: true, narrowViewport: 320, firstPage: 200, continuationPage: 5, keyboardStart: true, focusPreserved: true, pauseStopsPolling: true, resumeWithoutDuplicates: true, navigationStopsPolling: true, privateTextWithheld: true, politeStatusOnly: true }, progressPolling: true, nativeEventSourceMatchesPolling: true, targetPollingQuery: true, cursorAliasPreservesPage: true, privateProseAbsentFromResponses: true, privatePathsAbsentFromResponses: true, presentationOmissionsCounted: true, progressBytesRestoredAfterControlledAppend: true, fixtureAttempts: 55, firstPage: 50, secondPage: 5, exactOrder: true, cursorReload: true, historyPageAndAttemptViewBackForward: true, attemptTabsBackForwardReload: true, explorationReportRestoredByBack: true,
     acceptedEvidenceToSources: { jobId: fixture.jobId, runId, revisionId, sourceSha256, sourcesEndpoint, populatedDirectory: true },
     earlierAttemptReload: true, previousInterruptedAttempt: true, exactUnsignedUsage: true, terminalUsageCases: ['absent', 'partial', 'large', 'legacy', 'legacy-evidence-only', 'legacy-expanded-year'],
     earlierAttemptCatalog: { runId: 'run_fixture_3', endpoint: catalogEndpoint, requests: catalogReads },
