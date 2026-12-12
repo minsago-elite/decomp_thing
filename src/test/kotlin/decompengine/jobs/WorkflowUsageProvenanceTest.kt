@@ -120,7 +120,8 @@ class WorkflowUsageProvenanceTest {
             val zeroUsage = JsonObject(legacyUsage + ("toolCalls" to JsonPrimitive("0")))
             val selection = WorkflowLaunchSelection("workflow-reconstruct-evidence", "evidence-only").encode()
             for ((identity, expected) in listOf(
-                emptyMap<String, JsonElement>() to JsonPrimitive("0"),
+                emptyMap<String, JsonElement>() to JsonNull,
+                mapOf("harnessCapabilityId" to JsonPrimitive("agent-acp")) to JsonNull,
                 mapOf("harnessCapabilityId" to JsonPrimitive("evidence-only")) to JsonNull,
                 mapOf("launchSelection" to selection) to JsonNull,
             )) {

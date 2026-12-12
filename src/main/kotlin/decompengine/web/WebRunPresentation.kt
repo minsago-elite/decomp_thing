@@ -32,9 +32,9 @@ internal fun webRun(run: WorkflowAttempt): JsonObject = buildJsonObject {
         fun count(name: String, value: ULong?) { put(name, value?.let { JsonPrimitive(it.toString()) } ?: JsonNull) }
         count("inputTokens", usage.inputTokens); count("outputTokens", usage.outputTokens)
         val measurement = usage.localMeasurement
-        val evidenceOnly = run.workflow == WorkflowKind.RECONSTRUCT &&
-            (run.launchSelection?.mode?.let { it == "evidence-only" } ?: (run.harnessCapabilityId == EVIDENCE_ONLY_CAPABILITY))
-        val unobservedZero = evidenceOnly && usage.toolCalls == 0uL && measurement?.fields?.contains("toolCalls") != true
+        // The old reconstruction meter started both modes at zero before observing any invocation.
+        val unobservedZero = run.workflow == WorkflowKind.RECONSTRUCT && usage.toolCalls == 0uL &&
+            measurement?.fields?.contains("toolCalls") != true
         measurement?.takeIf { it.hasWireTimestamp }?.let { put("localMeasurement", localMeasurementJson(it)) }
         count("cachedInputTokens", usage.cachedInputTokens); count("toolCalls", if (unobservedZero) null else usage.toolCalls); count("wallClockMs", usage.wallClockMs)
     } } ?: JsonNull)

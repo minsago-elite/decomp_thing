@@ -74,7 +74,7 @@ internal class WorkflowExecutionMeter(
      */
     inner class Invocation internal constructor() {
         private val identities = HashSet<String>()
-        private var counted = 0L
+        private var counted = 0
 
         fun observe(event: AgentExecutionEvent) {
             activity()
@@ -91,14 +91,15 @@ internal class WorkflowExecutionMeter(
         fun receipt(receipt: AgentExecutionReceipt) {
             activity()
             val usage = (receipt.outcome as? AgentExecutionOutcome.Returned)?.result?.usage ?: return
-            synchronized(this) { usage.toolCalls?.toLong()?.let { reported -> count((reported - counted).coerceAtLeast(0)) } }
+            synchronized(this) { usage.toolCalls?.let { reported -> count((reported - counted).coerceAtLeast(0)) } }
             usage.inputTokens?.let { inputTokens.add(it.toULong()) }
             usage.outputTokens?.let { outputTokens.add(it.toULong()) }
             usage.cachedInputTokens?.let { cachedInputTokens.add(it.toULong()) }
         }
 
-        private fun count(calls: Long, exactDelta: Boolean = true) {
-            counted += calls
+        private fun count(calls: Int, exactDelta: Boolean = true) {
+            // Receipts report at most Int.MAX_VALUE. Keep the full delta for attempt-level enforcement.
+            counted += calls.coerceAtMost(Int.MAX_VALUE - counted)
             toolCalls.add(calls.toULong(), exactDelta)
         }
     }

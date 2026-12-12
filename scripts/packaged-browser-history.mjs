@@ -75,7 +75,7 @@ export async function seedHistory(root, { includeAccepted = false } = {}) {
     return { runId, jobId, workflow: 'reconstruct', state,
       version: `version_${createHash('sha256').update(`fixture-attempt-${index}`).digest('hex').slice(0, 32)}`,
       createdAt: time, startedAt: time, endedAt: new Date(Date.parse(time) + 1000).toISOString(),
-      previousRunId: index ? `run_fixture_${index - 1}` : null, inputRevisionId: null, harnessCapabilityId: index === 5 ? 'evidence-only' : null,
+      previousRunId: index ? `run_fixture_${index - 1}` : null, inputRevisionId: null, harnessCapabilityId: index === 5 ? 'evidence-only' : index === 4 ? 'agent-acp' : null,
       limits: { wallClockMs: '60000', idleMs: '15000', maxOutputBytes: '1048576', maxToolCalls: '16' },
       terminalReason: { completed: 'COMPLETED', failed: 'FAILED', interrupted: 'PROCESS_INTERRUPTED' }[state],
       usage: historyUsage(index, time),
@@ -144,7 +144,7 @@ async function checkTerminalUsage({ fixture, tab, cdp, evaluate, ready, browserO
     assert.equal(observed.runId, attempt.runId);
     assert.equal(observed.jobId, fixture.jobId);
     const usage = structuredClone(attempt.usage);
-    if (attempt.runId === 'run_fixture_5') usage.toolCalls = null;
+    if (['run_fixture_4', 'run_fixture_5'].includes(attempt.runId)) usage.toolCalls = null;
     if (attempt.runId === 'run_fixture_6') delete usage.localMeasurement;
     assert.deepEqual(observed.usage, usage);
     assert.equal(Date.parse(observed.endedAt), Date.parse(attempt.endedAt));

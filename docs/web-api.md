@@ -1400,7 +1400,7 @@ the source (`workflow-execution-meter`), the UTC sample time (`sampledAt`), and 
 `fields` measured at that time. The meter samples `wallClockMs` for every execution and includes `toolCalls`
 when agent tool events or an explicit receipt count are available. The observed count sums the calls available
 for each invocation, reconciling streamed events with its receipt count. Invocations without either source contribute no observation. An explicit zero
-is retained. On legacy evidence-only reconstruction attempts, an undesignated zero tool count
+is retained. On legacy reconstruction attempts in either mode, an undesignated zero tool count
 projects as unknown. Other undesignated counts retain their recorded values and legacy labels.
 The store preserves the original receipt.
 

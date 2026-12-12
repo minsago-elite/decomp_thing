@@ -407,6 +407,23 @@ class WebProductionWorkflowsTest {
     }
 
     @Test
+    fun `agent reconstruction retains an explicit zero from a receipt without tool events`() = withRoot { root ->
+        val engines = FakeEngines()
+        engines.reconstructBody = { reports, _, progress ->
+            Files.createDirectories(reports)
+            progress.beginTask("module", request(root)).complete(decompengine.agent.AgentExecutionReceipt(
+                decompengine.agent.AgentExecutionRequestBinding(decompengine.agent.AGENT_EXECUTION_CONTRACT_VERSION, "a".repeat(64), "b".repeat(64)),
+                decompengine.agent.AgentExecutionOutcome.Returned(decompengine.agent.AgentExecutionResult(
+                    decompengine.agent.AgentStopReason.COMPLETED, usage = decompengine.agent.AgentUsage(toolCalls = 0)))))
+        }
+        val agent = ReconstructWorkflowAdapter(engines, FAST, WebReconstructionMode.AGENT, "agent-acp", emptyList(), allowTestOnlyExecution = true)
+        val outcome = assertIs<DurableWebWorkflowOutcome.Completed>(agent.execute(
+            context(root, root.resolve("receipt-zero"), WebWorkflowDefaults.RECONSTRUCT_AGENT)))
+        assertEquals(0uL, outcome.usage?.toolCalls)
+        assertEquals(listOf("wallClockMs", "toolCalls"), outcome.usage?.localMeasurement?.fields)
+    }
+
+    @Test
     fun `agent reconstruction meters distinct tool calls and records only a canonical candidate`() = withRoot { root ->
         val engines = FakeEngines()
         val modes = mutableListOf<WebReconstructionMode>()

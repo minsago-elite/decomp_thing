@@ -35,6 +35,19 @@ class WorkflowExecutionMeterTest {
         assertNull(meter.usage(3).toolCalls)
     }
 
+    @Test fun receiptCeilingDoesNotTruncateLaterCallsOrDoubleCountAnotherReceipt() {
+        val meter = WorkflowExecutionMeter(Path.of("reports"), true)
+        val invocation = meter.invocation()
+        val binding = AgentExecutionRequestBinding(AGENT_EXECUTION_CONTRACT_VERSION, "a".repeat(64), "b".repeat(64))
+        val receipt = AgentExecutionReceipt(binding, AgentExecutionOutcome.Returned(
+            AgentExecutionResult(AgentStopReason.COMPLETED, usage = AgentUsage(toolCalls = Int.MAX_VALUE))))
+        invocation.receipt(receipt)
+        invocation.observe(AgentToolEvent(0, "later", "inert", AgentToolStatus.SUCCEEDED))
+        invocation.receipt(receipt)
+        assertEquals(Int.MAX_VALUE.toULong() + 1uL, meter.usage(1).toolCalls)
+        assertTrue(meter.exceedsToolLimit(Int.MAX_VALUE.toULong()))
+    }
+
     @Test fun measurementCarriesOnlyApplicableLocalFields() {
         val time = Instant.parse("2026-09-05T00:00:02Z")
         val meter = WorkflowExecutionMeter(Path.of("reports"), true, clock = Clock.fixed(time, ZoneOffset.UTC))
