@@ -2,9 +2,10 @@
 
 export const runHistoryCopy = {
   thisJobWasDeleted: "This job was deleted from the library. Its attempt history cannot be recovered.",
-  "state": "Attempt state: {state}. Acceptance: {acceptance}.",
+  "state": "Attempt state: {state}. Recorded acceptance: {acceptance}.",
   "pageCount": "{count} attempts on this page.",
   "newestRecordedAttemptsFirstThisListIsNotACount": "Newest recorded attempts first. This list is not a count of accepted reconstructions.",
+  "acceptanceBelongsToEachAttempt": "Recorded acceptance belongs to each attempt. Only the job overview names the job’s accepted reconstruction; opening an earlier attempt does not replace it.",
   "refreshHistory": "Refresh history",
   "recordedAttempts": "Recorded attempts",
   "noDurableAttemptsAreRecordedForThisJobLegacyActivity": "No durable attempts are recorded for this job. Legacy activity does not have invented attempt identities.",
@@ -14,6 +15,8 @@ export const runHistoryCopy = {
   "activityFor": "Activity for attempt {runId}",
   "evidence": "Evidence and report snapshots",
   "evidenceFor": "Evidence and report snapshots for attempt {runId}",
+  "artifacts": "Artifacts",
+  "artifactsFor": "Artifacts for attempt {runId}",
   "sources": "Result revision sources",
   "sourcesFor": "Result revision sources of revision {revisionId} from attempt {runId}",
   "noResultRevision": "No result revision recorded",
