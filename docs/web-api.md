@@ -493,9 +493,9 @@ revision's retained source tree into the new attempt and runs the secure repair
 runtime there, so the selected revision's evidence is never modified.
 
 The start controls list recorded inputs with retained source. The current accepted
-revision comes first, followed by other revisions in newest recorded order. If a
-later unpublished candidate has the same revision ID as an accepted run, the
-revision keeps its list position and the accepted run supplies the source tree.
+revision comes first. The remaining revisions are ordered by their most recent
+completed attempt, newest first. If a later unpublished candidate has the same
+revision ID as an accepted run, the accepted run supplies the source tree.
 For an accepted input, repair verifies the private copy against the recorded
 source SHA-256 before invoking the engine.
 

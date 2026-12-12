@@ -104,8 +104,8 @@ class WebWorkflowStartControlsTest {
             val historicalTree = retainSource(complete(historical, accept = true))
             retainSource(complete(current, accept = true))
             retainSource(complete(olderCandidate, accept = false))
-            // Only the accepted owner retains a source tree for this revision.
-            complete(historical, accept = false)
+            // Both runs retain source so dispatch must choose the accepted owner's tree.
+            retainSource(complete(historical, accept = false))
             retainSource(complete(newestCandidate, accept = false))
             historicalTree
         }
