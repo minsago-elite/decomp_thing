@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -129,9 +130,19 @@ def install_constants():
 def archival_command():
     # The image build runs this script as its one installDist step; check that wiring first.
     dockerfile = re.sub(r"\s*\\\n\s*", " ", (ROOT / "Dockerfile").read_text())
-    run = "RUN --mount=type=cache,target=/root/.gradle sh scripts/archival-gradle-install.sh"
-    if not re.search(re.escape(run) + r"\s*\n", dockerfile):
-        raise ValueError("Dockerfile no longer runs the archival install script")
+    mounts = ("RUN --mount=type=cache,target=/root/.gradle"
+              " --mount=type=bind,from=archival-gradle-repository,target=/opt/archival-gradle-repository ")
+    runs = [line[len(mounts):] for line in dockerfile.splitlines() if line.startswith(mounts)]
+    if len(runs) != 1:
+        raise ValueError("Dockerfile needs one RUN instruction with the read-only Gradle repository")
+    shell = shlex.shlex(runs[0], posix=True, punctuation_chars=True)
+    shell.whitespace_split = True
+    # The installation is a command following the guard, not text inside a shell comment.
+    tokens = list(shell)
+    script = "scripts/archival-gradle-install.sh"
+    install = ["ARCHIVAL_GRADLE_REPOSITORY=/opt/archival-gradle-repository", "sh", script]
+    if tokens[-5:] != ["fi", ";", *install] or tokens.count(script) != 1:
+        raise ValueError("Dockerfile no longer runs the archival install script after the manifest guard")
     return ["sh", str(INSTALL)]
 
 

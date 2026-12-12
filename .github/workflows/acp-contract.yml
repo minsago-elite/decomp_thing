@@ -12,8 +12,28 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  gradle-dependency-verification:
+    name: Verify Gradle dependencies for the ACP contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      repository-artifact-id: ${{ steps.verified-repository.outputs.artifact-id }}
+      repository-manifest-sha256: ${{ steps.verified-repository.outputs.manifest-sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/provision-gradle-verified-repository
+        id: verified-repository
+
   required-contract:
+    needs: gradle-dependency-verification
+    if: ${{ always() && !cancelled() }}
     env:
+      GRADLE_USER_HOME: ${{ github.workspace }}/build/contract-gradle-home
       NPM_CONFIG_CACHE: ${{ github.workspace }}/build/npm-download-cache
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -21,6 +41,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
+      - name: Require successful Gradle dependency verification
+        if: needs.gradle-dependency-verification.result != 'success'
+        run: |
+          echo 'Verified Gradle repository provisioning did not succeed' >&2
+          exit 1
       - name: Cache reviewed frontend Node downloads
         uses: actions/cache@v6
         with:
@@ -38,7 +63,11 @@ jobs:
           java-version: "21"
       - uses: ./.github/actions/setup-gradle-compiler-cache
         with:
-          cache-read-only: ${{ github.ref != 'refs/heads/master' }}
+          configure-dependency-cache: 'false'
+      - uses: ./.github/actions/use-verified-gradle-repository
+        with:
+          artifact-id: ${{ needs.gradle-dependency-verification.outputs.repository-artifact-id }}
+          manifest-sha256: ${{ needs.gradle-dependency-verification.outputs.repository-manifest-sha256 }}
       - name: Cache locked frontend package downloads
         uses: actions/cache@v6
         with:

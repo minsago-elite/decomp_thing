@@ -30,10 +30,35 @@ esac
 echo "archival Gradle retry: $MAX_TENTATIVES tentatives, initial backoff $initial_backoff_ms ms," \
   "at most $((initial_backoff_ms * ((1 << (MAX_TENTATIVES - 1)) - 1) / 1000)) s of backoff per resource"
 
+# Optional verified repository that the archival CI job builds (#2044). It must
+# match gradle/verification-metadata.xml byte for byte, including every version
+# listing, so the dependency graph comes only from pinned bytes. The init script
+# then makes it the only plugin and dependency repository, and strict dependency
+# verification checks every artifact again as Gradle uses it. The build isn't
+# --offline, because fetchGhidra downloads its hash-locked archive; no other
+# repository is left for dependency resolution. Without the repository, Gradle
+# resolves from the declared repositories.
+unset GRADLE_RO_DEP_CACHE DECOMP_GRADLE_VERIFIED_REPOSITORY
+set --
+if [ -n "${ARCHIVAL_GRADLE_REPOSITORY:-}" ] && [ -f "$ARCHIVAL_GRADLE_REPOSITORY/verified-repository.sha256" ]; then
+  if [ ! -s gradle/verification-metadata.xml ]; then
+    echo "archival Gradle dependencies: refusing a repository without verification metadata" >&2
+    exit 2
+  fi
+  python3 -I -B scripts/gradle-verification-metadata.py validate-repository \
+    gradle/verification-metadata.xml gradle/verification-signatures.tsv "$ARCHIVAL_GRADLE_REPOSITORY"
+  export DECOMP_GRADLE_VERIFIED_REPOSITORY="$ARCHIVAL_GRADLE_REPOSITORY"
+  set -- --init-script scripts/gradle-verified-repository.init.gradle.kts
+  echo "archival Gradle dependencies: only from the verified repository $ARCHIVAL_GRADLE_REPOSITORY"
+else
+  echo "archival Gradle dependencies: no verified repository; resolving from the declared repositories"
+fi
+
 exec timeout --signal=TERM --kill-after=30s 45m \
   "${ARCHIVAL_GRADLEW:-./gradlew}" --no-daemon \
+  --dependency-verification=strict \
   -Dorg.gradle.internal.repository.max.tentatives="$MAX_TENTATIVES" \
   -Dorg.gradle.internal.repository.initial.backoff="$initial_backoff_ms" \
   -Dorg.gradle.internal.http.connectionTimeout=30000 \
   -Dorg.gradle.internal.http.socketTimeout=60000 \
-  installDist
+  "$@" installDist
