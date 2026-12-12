@@ -203,6 +203,7 @@ class WebJobServiceException(
     message: String,
     cause: Throwable? = null,
     val recoveryMayHaveChanged: Boolean = false,
+    val prerequisiteCode: String? = null,
 ) : RuntimeException(message, cause)
 
 /** Parse once before namespace selection; normalization must never change the selected authority. */

@@ -41,8 +41,7 @@ internal class WebWorkflowStartController(
             throw WebAccessDenied(400, "UNSUPPORTED_HEADER", "Only If-Match is supported for workflow starts.")
         }
         val request = readStart(exchange)
-        val readiness = prerequisites(request)
-        val result = try { mutation.request(jobId, match.removeSurrounding("\""), request, key, readiness) }
+        val result = try { mutation.request(jobId, match.removeSurrounding("\""), request, key) { prerequisites(request) } }
         catch (failure: WebJobServiceException) {
             when (failure.code) {
                 "VERSION_CONFLICT" -> throw WebAccessDenied(412, failure.code, "The job version changed. Refresh before starting new work.")
@@ -52,8 +51,11 @@ internal class WebWorkflowStartController(
                 "WORKFLOW_UNAVAILABLE", "WORKFLOW_LIMITS_UNAVAILABLE", "HARNESS_UNAVAILABLE", "LAUNCH_SELECTION_UNAVAILABLE" ->
                     throw WebAccessDenied(503, "CAPABILITY_UNAVAILABLE", "The requested workflow, harness or limits are unavailable.")
                 // Prerequisite messages are fixed server vocabulary, never probe or exception text.
-                "WORKFLOW_PREREQUISITE_UNAVAILABLE" -> throw WebAccessDenied(503, "CAPABILITY_UNAVAILABLE",
-                    "A runtime prerequisite for this workflow is unavailable. ${failure.message}")
+                "WORKFLOW_PREREQUISITE_UNAVAILABLE" -> {
+                    val reason = WebPrerequisite.refusal(failure.prerequisiteCode)
+                    throw WebAccessDenied(503, "CAPABILITY_UNAVAILABLE", "A runtime prerequisite for this workflow is unavailable. ${reason.message}",
+                        details = listOf(WebErrorDetail("/workflow", checkNotNull(reason.reasonCode), reason.message)))
+                }
                 "INPUT_REVISION_UNAVAILABLE" -> throw WebAccessDenied(422, failure.code, "The selected input revision is unavailable for this job.")
                 "INPUT_REVISION_REQUIRED" -> throw WebAccessDenied(422, failure.code, "This workflow starts from a revision recorded by this job. Select one before starting.")
                 "SCHEDULING_FAILED" -> throw WebAccessDenied(503, failure.code, "Scheduling did not finish. Inspect the retained run before retrying.")

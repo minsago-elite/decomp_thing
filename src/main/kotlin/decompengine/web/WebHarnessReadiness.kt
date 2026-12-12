@@ -3,6 +3,7 @@ package decompengine.web
 import decompengine.acp.AcpHarnessFactory
 import decompengine.acp.AcpHarnessSelection
 import decompengine.analysis.BundledGhidra
+import decompengine.jobs.WorkflowKind
 import decompengine.validation.BwrapCapability
 import java.nio.file.Files
 import java.nio.file.Path
@@ -23,62 +24,90 @@ import java.util.concurrent.atomic.AtomicReference
 internal data class WebPrerequisite(val available: Boolean, val reasonCode: String?, val message: String,
     val unknown: Boolean = false) {
     init { require(available == (reasonCode == null) && !(available && unknown)) }
-    companion object { val AVAILABLE = WebPrerequisite(true, null, "Available.") }
+    val uncheckedSandbox: Boolean get() = unknown && reasonCode == "SANDBOX_HELPER_UNCHECKED"
+
+    companion object {
+        val AVAILABLE = WebPrerequisite(true, null, "Available.")
+        val UNKNOWN = WebPrerequisite(false, "PREREQUISITES_UNKNOWN",
+            "Runtime prerequisites could not be determined. Refresh runtime readiness before retrying.", unknown = true)
+        val EXPLORATION_OWNERSHIP = WebPrerequisite(false, "EXPLORATION_HELPERS_UNQUALIFIED",
+            "Exploration helper ownership and cancellation are not yet qualified for production use, so exploration cannot run on this server.")
+        val MODULE_COMPILATION = WebPrerequisite(false, "MODULE_COMPILATION_UNQUALIFIED",
+            "Generated-C compilation is not yet contained and qualified for production agent reconstruction.")
+        val REPAIR_VALIDATOR = WebPrerequisite(false, "REPAIR_VALIDATOR_UNQUALIFIED",
+            "The contained repair validator is not yet qualified for production use, so repair cannot run on this server.")
+        val SANDBOX_UNCHECKED = WebPrerequisite(false, "SANDBOX_HELPER_UNCHECKED",
+            "Sandbox helpers are checked when this workflow starts; loading a page never runs them.", unknown = true)
+        val SANDBOX_MISSING = WebPrerequisite(false, "SANDBOX_HELPER_MISSING",
+            "The sandbox helpers required to run analyzed binaries are not available.")
+        val SANDBOX_FAILED = WebPrerequisite(false, "PROBE_FAILED",
+            "The sandbox helper check could not finish. Retry the start.")
+        val SANDBOX_TIMEOUT = WebPrerequisite(false, "PROBE_TIMEOUT",
+            "The sandbox helper check did not finish in time. Retry the start.")
+        val GHIDRA_MISSING = WebPrerequisite(false, "GHIDRA_MISSING",
+            "The bundled Ghidra distribution is not present; reinstall the complete application.")
+        val HARNESS_UNSUPPORTED = WebPrerequisite(false, "HARNESS_UNSUPPORTED", "The configured harness selection is not supported.")
+        val HARNESS_MISSING = WebPrerequisite(false, "HARNESS_NOT_CONFIGURED", "No agent harness is configured.")
+        val HARNESS_INVALID = WebPrerequisite(false, "HARNESS_CONFIGURATION_INVALID", "The agent harness configuration is invalid.")
+        val AGENT_FAILED = WebPrerequisite(false, WebAgentPreflight.REASON_FAILED, "The last operator inspection could not start the configured agent.")
+
+        private val refusals = listOf(UNKNOWN, EXPLORATION_OWNERSHIP, MODULE_COMPILATION, REPAIR_VALIDATOR,
+            SANDBOX_UNCHECKED, SANDBOX_MISSING, SANDBOX_FAILED, SANDBOX_TIMEOUT, GHIDRA_MISSING,
+            HARNESS_UNSUPPORTED, HARNESS_MISSING, HARNESS_INVALID, AGENT_FAILED).associateBy { it.reasonCode }
+
+        /** Only server-defined codes and copy cross the HTTP boundary. */
+        fun refusal(code: String?): WebPrerequisite = refusals[code] ?: UNKNOWN
+    }
 }
 
-/**
- * Independent workflow prerequisites from the same passive or explicitly inspected observation as
- * harness readiness. Admission refuses an unavailable or unchecked prerequisite; a probe that did
- * not finish yields no snapshot, never a supported one.
- */
 internal data class WebWorkflowPrerequisites(
     val agent: WebPrerequisite,
     val sandbox: WebPrerequisite,
     val ghidra: WebPrerequisite,
-    /** The secure repair runtime's contained candidate validator; part of no harness readiness. */
     val repairValidator: WebPrerequisite = WebPrerequisite.AVAILABLE,
 ) {
-    /**
-     * Static build qualification gates precede runtime checks: probing or configuration cannot establish process
-     * ownership, contained compilation or a qualified repair validator, so they are named first. Admission, the
-     * capability report and the start-controls read all judge prerequisites through this one ordering.
-     */
-    fun unmet(requirements: Set<WebWorkflowRequirement>): WebPrerequisite? = listOf(
-        WebWorkflowRequirement.EXPLORATION_HELPER_OWNERSHIP to EXPLORATION_HELPERS_UNQUALIFIED,
-        WebWorkflowRequirement.MODULE_COMPILATION_CONTAINMENT to MODULE_COMPILATION_UNQUALIFIED,
-        WebWorkflowRequirement.REPAIR_VALIDATOR to repairValidator,
-        WebWorkflowRequirement.AGENT_HARNESS to agent, WebWorkflowRequirement.SANDBOX to sandbox,
-        WebWorkflowRequirement.GHIDRA to ghidra,
-    ).firstOrNull { (requirement, fact) -> requirement in requirements && !fact.available }?.second
-
     companion object {
-        // Descendant sampling loses fast-exiting leaders' reparented pipe writers (#71). No runtime
-        // readiness result or environment flag can qualify this production execution option.
-        private val EXPLORATION_HELPERS_UNQUALIFIED = WebPrerequisite(false, "EXPLORATION_HELPERS_UNQUALIFIED",
-            "Exploration helper ownership and cancellation are not yet qualified for production use, so exploration cannot run on this server.")
-        private val MODULE_COMPILATION_UNQUALIFIED = WebPrerequisite(false, "MODULE_COMPILATION_UNQUALIFIED",
-            "Generated-C compilation is not yet contained and qualified for production agent reconstruction.")
-        /** In-process callers without a runtime probe (inert fixtures). The HTTP path always supplies a snapshot. */
+        /** In-process callers without a runtime probe (inert fixtures). */
         val UNCHECKED = WebWorkflowPrerequisites(WebPrerequisite.AVAILABLE, WebPrerequisite.AVAILABLE, WebPrerequisite.AVAILABLE)
     }
 }
 
-/** The repair validator is a static build qualification, not a runtime observation. */
-internal fun repairValidatorPrerequisite(qualified: Boolean): WebPrerequisite = if (qualified) WebPrerequisite.AVAILABLE
-    else WebPrerequisite(false, "REPAIR_VALIDATOR_UNQUALIFIED",
-        "The contained repair validator is not yet qualified for production use, so repair cannot run on this server.")
+internal fun repairValidatorPrerequisite(qualified: Boolean): WebPrerequisite =
+    if (qualified) WebPrerequisite.AVAILABLE else WebPrerequisite.REPAIR_VALIDATOR
 
-/**
- * The build qualification gates alone, with every runtime prerequisite treated as present. Without a current readiness
- * observation, only these gates can be judged; the start refreshes readiness and judges the runtime ones itself.
- */
 internal fun webBuildGatePrerequisites(
     repairValidatorQualified: () -> Boolean = decompengine.project.LinuxGeneratedCRepairValidationBoundary::productionQualified,
-): WebWorkflowPrerequisites = WebWorkflowPrerequisites(WebPrerequisite.AVAILABLE, WebPrerequisite.AVAILABLE, WebPrerequisite.AVAILABLE,
-    repairValidatorPrerequisite(repairValidatorQualified()))
+): WebWorkflowPrerequisites = WebWorkflowPrerequisites.UNCHECKED.copy(repairValidator = repairValidatorPrerequisite(repairValidatorQualified()))
 
-/** Requirements only a readiness observation can establish. */
-internal val WEB_RUNTIME_REQUIREMENTS = setOf(WebWorkflowRequirement.AGENT_HARNESS, WebWorkflowRequirement.SANDBOX, WebWorkflowRequirement.GHIDRA)
+/** One ordered prerequisite verdict for capability reporting, start controls, and admission. */
+internal data class WebPrerequisiteDecision(val unmet: WebPrerequisite? = null, val checkedAtStart: Boolean = false)
+
+internal fun webPrerequisiteDecision(
+    requirements: Set<WebWorkflowRequirement>, passive: WebWorkflowPrerequisites?, observed: Boolean = true,
+    buildGates: WebWorkflowPrerequisites = passive ?: webBuildGatePrerequisites(),
+): WebPrerequisiteDecision {
+    val buildGate = when {
+        WebWorkflowRequirement.EXPLORATION_HELPER_OWNERSHIP in requirements -> WebPrerequisite.EXPLORATION_OWNERSHIP
+        WebWorkflowRequirement.MODULE_COMPILATION_CONTAINMENT in requirements -> WebPrerequisite.MODULE_COMPILATION
+        WebWorkflowRequirement.REPAIR_VALIDATOR in requirements && !buildGates.repairValidator.available -> WebPrerequisite.REPAIR_VALIDATOR
+        else -> null
+    }
+    if (buildGate != null) return WebPrerequisiteDecision(buildGate)
+    val agent = WebWorkflowRequirement.AGENT_HARNESS in requirements
+    val sandbox = WebWorkflowRequirement.SANDBOX in requirements
+    val ghidra = WebWorkflowRequirement.GHIDRA in requirements
+    if (!agent && !sandbox && !ghidra) return WebPrerequisiteDecision()
+    if (passive == null) return WebPrerequisiteDecision(WebPrerequisite.UNKNOWN, checkedAtStart = !observed)
+
+    val unmet = when {
+        agent && !passive.agent.available -> passive.agent
+        sandbox && !passive.sandbox.available && !passive.sandbox.uncheckedSandbox -> passive.sandbox
+        ghidra && !passive.ghidra.available -> passive.ghidra
+        sandbox && passive.sandbox.uncheckedSandbox -> return WebPrerequisiteDecision(WebPrerequisite.SANDBOX_UNCHECKED, checkedAtStart = true)
+        else -> return WebPrerequisiteDecision()
+    }
+    return WebPrerequisiteDecision(WebPrerequisite.refusal(unmet.reasonCode))
+}
 
 /** Public harness availability; [state] uses the contract's capability state vocabulary. */
 internal data class WebHarnessReadiness(
@@ -102,7 +131,7 @@ internal data class WebHarnessReadiness(
     }
 
     private fun withFailedAgentFact(): WebHarnessReadiness = prerequisites?.takeIf { it.agent.available }?.let { facts ->
-        copy(prerequisites = facts.copy(agent = FAILED_AGENT))
+        copy(prerequisites = facts.copy(agent = WebPrerequisite.AGENT_FAILED))
     } ?: this
 
     /**
@@ -118,11 +147,7 @@ internal data class WebHarnessReadiness(
 
     private fun failedInspection() = WebHarnessReadiness("unavailable", WebAgentPreflight.REASON_FAILED,
         "The last operator inspection could not start the configured agent. Inspect the agent configuration and retry.",
-        prerequisites = prerequisites?.copy(agent = FAILED_AGENT))
-
-    private companion object {
-        val FAILED_AGENT = WebPrerequisite(false, WebAgentPreflight.REASON_FAILED, "The last operator inspection could not start the configured agent.")
-    }
+        prerequisites = prerequisites?.copy(agent = WebPrerequisite.AGENT_FAILED))
 }
 
 /** Atomically expires queued work or retains an admitted callback until its final exit. */
@@ -160,14 +185,16 @@ internal class WebHarnessReadinessProjector(
     private var closed = false
     private var cached: WebHarnessReadiness? = null
     private var cachedAt = 0L
+    private var sandboxRefusal: WebPrerequisite? = null
     private var abandoned: WebHarnessProbeAdmission? = null
     private var inspected: WebHarnessReadiness? = null
     private var inspectedAt = 0L
 
     @Synchronized
     fun current(): WebHarnessReadiness {
+        if (closed) return FAILED
+        cachedObservation()?.let { return it }
         val now = nanoTime()
-        cached?.let { if (now - cachedAt < ttlNanos) return withObservation(it, now) }
         val result = refresh(probe)
         cached = result
         cachedAt = now
@@ -183,7 +210,10 @@ internal class WebHarnessReadinessProjector(
     fun cachedObservation(): WebHarnessReadiness? {
         val now = nanoTime()
         val observation = cached ?: return null
-        return if (now - cachedAt < ttlNanos) withObservation(observation, now) else null
+        if (now - cachedAt < ttlNanos) return withObservation(observation, now)
+        cached = null
+        sandboxRefusal = null
+        return null
     }
 
     /** Only an explicit operator inspection may run the existing execution-capable helper check. */
@@ -192,6 +222,9 @@ internal class WebHarnessReadinessProjector(
         val result = refresh(inspectionProbe)
         inspected = result
         inspectedAt = nanoTime()
+        if (cached?.let { matchesInspection(it, result) } == true) {
+            result.prerequisites?.sandbox?.let { rememberSandboxResult(it) }
+        }
         return result
     }
 
@@ -204,17 +237,48 @@ internal class WebHarnessReadinessProjector(
     fun inspectSandbox(): WebPrerequisite {
         val result = refresh { WebHarnessReadiness("supported", null, "", prerequisites =
             WebWorkflowPrerequisites(WebPrerequisite.AVAILABLE, sandboxProbe(), WebPrerequisite.AVAILABLE)) }
-        return result.prerequisites?.sandbox ?: WebPrerequisite(false, result.reasonCode ?: "PROBE_FAILED",
-            "The sandbox helper check did not finish in time. Nothing was started; retry the start.")
+        val checked = result.prerequisites?.sandbox ?: WebPrerequisite.refusal(result.reasonCode)
+        return rememberSandboxResult(checked)
     }
 
+    private fun rememberSandboxResult(checked: WebPrerequisite): WebPrerequisite {
+        val fact = when {
+            checked.available -> WebPrerequisite.AVAILABLE
+            checked.unknown -> WebPrerequisite.UNKNOWN
+            checked.reasonCode in SANDBOX_FAILURE_CODES -> WebPrerequisite.refusal(checked.reasonCode)
+            else -> WebPrerequisite.UNKNOWN
+        }
+        // The monitor pins the passive generation throughout admission. A slow inspection cannot
+        // extend its life, and a successful check authorizes only the command that ran it.
+        sandboxRefusal = fact.takeIf { it.reasonCode in SANDBOX_FAILURE_CODES &&
+            cached?.prerequisites?.sandbox?.uncheckedSandbox == true && nanoTime() - cachedAt < ttlNanos }
+        return fact
+    }
+
+    /** Select and inspect against one passive generation, outside the job-service monitor. */
+    @Synchronized
+    fun admissionPrerequisites(adapters: List<DurableWebWorkflowAdapter>, workflow: WorkflowKind,
+        harness: String?, agent: () -> WebAgentPreflightSnapshot): WebWorkflowPrerequisites? {
+        val passive = current().withAgentInspection(agent())
+        return webAdmissionPrerequisites(adapters, workflow, harness, passive.prerequisites, ::inspectSandbox)
+    }
+
+    private fun matchesInspection(base: WebHarnessReadiness, inspection: WebHarnessReadiness): Boolean =
+        base.state == "unknown" && base.reasonCode == "SANDBOX_HELPER_UNCHECKED" && base.configurationIdentity != null &&
+            base.configurationIdentity == inspection.configurationIdentity && base.observationKey != null &&
+            base.observationKey == inspection.observationKey
+
     private fun withObservation(base: WebHarnessReadiness, now: Long): WebHarnessReadiness {
-        if (base.state != "unknown" || base.reasonCode != "SANDBOX_HELPER_UNCHECKED") return base
-        val observation = inspected ?: return base
-        if (base.configurationIdentity == null || base.configurationIdentity != observation.configurationIdentity ||
-            base.observationKey == null || base.observationKey != observation.observationKey ||
-            now - inspectedAt >= ttlNanos) return base
-        return observation
+        val inspection = inspected?.takeIf { now - inspectedAt < ttlNanos && matchesInspection(base, it) }
+        val passive = base.prerequisites
+        // A matching full inspection may describe the harness. Its success never supplies workflow admission facts.
+        val harness = inspection?.copy(prerequisites = passive) ?: base
+        if (passive?.sandbox?.uncheckedSandbox != true) return harness
+        val refusal = sandboxRefusal ?: return harness
+        val facts = passive.copy(sandbox = refusal)
+        return if (base.reasonCode == "SANDBOX_HELPER_UNCHECKED")
+            harness.copy(state = "unavailable", reasonCode = refusal.reasonCode, message = refusal.message, prerequisites = facts)
+        else harness.copy(prerequisites = facts)
     }
 
     private fun refresh(callback: () -> WebHarnessReadiness): WebHarnessReadiness {
@@ -249,6 +313,9 @@ internal class WebHarnessReadinessProjector(
     @Synchronized
     fun close() {
         closed = true
+        cached = null
+        sandboxRefusal = null
+        inspected = null
         executor.shutdownNow()
     }
 
@@ -257,6 +324,7 @@ internal class WebHarnessReadinessProjector(
     }
 
     companion object {
+        private val SANDBOX_FAILURE_CODES = setOf("SANDBOX_HELPER_MISSING", "PROBE_FAILED", "PROBE_TIMEOUT")
         private val TIMED_OUT = WebHarnessReadiness("unavailable", "PROBE_TIMEOUT", "Harness readiness could not be determined in time.")
         private val FAILED = WebHarnessReadiness("unavailable", "PROBE_FAILED", "Harness readiness could not be determined.")
 
@@ -285,12 +353,9 @@ internal class WebHarnessReadinessProjector(
         private fun passiveEnvironment(): WebHarnessReadiness = environmentReadiness(
             System.getenv(), BUBBLEWRAP, TIMEOUT, { null }, ::bundledGhidraPresent, bindObservation = true)
 
-        private val SANDBOX_MISSING = WebPrerequisite(false, "SANDBOX_HELPER_MISSING",
-            "The sandbox helpers required to run analyzed binaries are not available.")
-
         private fun inspectSandboxHelpers(): WebPrerequisite =
             if (Files.isExecutable(BUBBLEWRAP) && Files.isExecutable(TIMEOUT) && BwrapCapability.inspectJsonStatusSupported(BUBBLEWRAP))
-                WebPrerequisite.AVAILABLE else SANDBOX_MISSING
+                WebPrerequisite.AVAILABLE else WebPrerequisite.SANDBOX_MISSING
 
         private fun inspectEnvironment(): WebHarnessReadiness = environmentReadiness(
             System.getenv(), BUBBLEWRAP, TIMEOUT, BwrapCapability::inspectJsonStatusSupported,
@@ -310,25 +375,21 @@ internal class WebHarnessReadinessProjector(
             // from an explicit inspection, which runs after a configured agent starts.
             val helpersPresent = Files.isExecutable(bubblewrap) && Files.isExecutable(timeoutHelper)
             val ghidra = if (ghidraPresent()) WebPrerequisite.AVAILABLE
-                else WebPrerequisite(false, "GHIDRA_MISSING", "The bundled Ghidra distribution is not present; reinstall the complete application.")
+                else WebPrerequisite.GHIDRA_MISSING
             val repairValidator = repairValidatorPrerequisite(repairValidatorQualified())
             fun facts(agent: WebPrerequisite, helperStatus: Boolean?): WebWorkflowPrerequisites = WebWorkflowPrerequisites(agent, when {
-                !helpersPresent || helperStatus == false -> WebPrerequisite(false, "SANDBOX_HELPER_MISSING",
-                    "The sandbox helpers required to run analyzed binaries are not available.")
-                helperStatus == null -> WebPrerequisite(false, "SANDBOX_HELPER_UNCHECKED",
-                    "Sandbox helpers are checked when this workflow starts; loading a page never runs them.",
-                    unknown = true)
+                !helpersPresent || helperStatus == false -> WebPrerequisite.SANDBOX_MISSING
+                helperStatus == null -> WebPrerequisite.SANDBOX_UNCHECKED
                 else -> WebPrerequisite.AVAILABLE
             }, ghidra, repairValidator)
-            fun agentMissing(reason: String, message: String) = WebPrerequisite(false, reason, message)
             val selected = environment["ACP_HARNESS"]
             if (selected != null && selected != "acp" && selected != "legacy-openai") {
                 return WebHarnessReadiness("unsupported", "HARNESS_UNSUPPORTED", "The configured harness selection is not supported.",
-                    prerequisites = facts(agentMissing("HARNESS_UNSUPPORTED", "The configured harness selection is not supported."), null))
+                    prerequisites = facts(WebPrerequisite.HARNESS_UNSUPPORTED, null))
             }
             if ((selected == null || selected == "acp") && environment["ACP_CONFIG_FILE"].isNullOrBlank()) {
                 return WebHarnessReadiness("unavailable", "HARNESS_NOT_CONFIGURED", "No agent harness is configured.",
-                    prerequisites = facts(agentMissing("HARNESS_NOT_CONFIGURED", "No agent harness is configured."), null))
+                    prerequisites = facts(WebPrerequisite.HARNESS_MISSING, null))
             }
             val selection = try {
                 val configured = AcpHarnessFactory.fromEnvironment(environment)
@@ -336,7 +397,7 @@ internal class WebHarnessReadinessProjector(
                 configured
             } catch (_: Exception) {
                 return WebHarnessReadiness("unavailable", "HARNESS_CONFIGURATION_INVALID", "The agent harness configuration is invalid.",
-                    prerequisites = facts(agentMissing("HARNESS_CONFIGURATION_INVALID", "The agent harness configuration is invalid."), null))
+                    prerequisites = facts(WebPrerequisite.HARNESS_INVALID, null))
             }
             val identity = if (bindObservation) selection.provenance.stableDescriptor else null
             if (!helpersPresent) {
@@ -349,7 +410,7 @@ internal class WebHarnessReadinessProjector(
                 return WebHarnessReadiness("unavailable", "SANDBOX_HELPER_MISSING", "The sandbox helpers required to run analyzed binaries are not available.", identity, key,
                     facts(WebPrerequisite.AVAILABLE, false))
             }
-            if (!ghidraPresent()) {
+            if (!ghidra.available) {
                 return WebHarnessReadiness("unavailable", "GHIDRA_MISSING", "The bundled Ghidra distribution is not present; reinstall the complete application.",
                     prerequisites = facts(WebPrerequisite.AVAILABLE, jsonStatus))
             }

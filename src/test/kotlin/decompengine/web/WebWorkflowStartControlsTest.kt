@@ -9,6 +9,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.*
 
 /**
@@ -126,6 +127,12 @@ class WebWorkflowStartControlsTest {
             assertEquals(1, probes)
             service.requestDurableStart(job.id, version(service, job.id), REQUEST, "sandbox_passed_00000", admitted(WebPrerequisite.AVAILABLE))
             assertEquals(2, probes)
+            // Only the named unchecked helper can be deferred, even when another unknown fact has the same flag.
+            val failed = unchecked.copy(sandbox = WebPrerequisite(false, "private-unknown", "private-detail", unknown = true))
+            val refused = option(service, job.id, REQUEST, failed)
+            assertFalse(refused.checkedAtStart)
+            assertEquals(WebPrerequisite.UNKNOWN, refused.prerequisite)
+            assertEquals(failed, webAdmissionPrerequisites(service.durableRegistrations(), REQUEST, failed) { error("unexpected inspection") })
         }
     }
 
@@ -266,6 +273,142 @@ class WebWorkflowStartControlsTest {
     }
 
     @Test
+    fun `sandbox inspection refusals survive read-only requests until the passive generation expires`() = withRoot { root ->
+        val ttl = TimeUnit.SECONDS.toNanos(10)
+        for (code in listOf("SANDBOX_HELPER_MISSING", "PROBE_FAILED", "PROBE_TIMEOUT")) {
+            val store = JobStore(root.resolve(code)); val job = store.createFromUpload("sandbox.elf", elfFixture())
+            val now = AtomicLong(); val probes = AtomicInteger(); val inspections = AtomicInteger(); val dispatches = AtomicInteger()
+            val interrupted = CountDownLatch(1)
+            lateinit var serviceMonitor: WebJobService
+            val passive = WebHarnessReadiness("unavailable", "HARNESS_NOT_CONFIGURED", "No agent harness is configured.",
+                prerequisites = WebWorkflowPrerequisites(WebPrerequisite.HARNESS_MISSING, WebPrerequisite.SANDBOX_UNCHECKED,
+                    WebPrerequisite.GHIDRA_MISSING, WebPrerequisite.REPAIR_VALIDATOR))
+            val projector = WebHarnessReadinessProjector(probe = { probes.incrementAndGet(); passive }, nanoTime = now::get,
+                timeoutMillis = 1000, sandboxProbe = {
+                    // This callback runs on the projector thread. It must be able to enter the service during a POST.
+                    synchronized(serviceMonitor) { inspections.incrementAndGet() }
+                    when (inspections.get()) {
+                        1 -> when (code) {
+                            "SANDBOX_HELPER_MISSING" -> WebPrerequisite(false, code, "private-sandbox-diagnostic")
+                            "PROBE_FAILED" -> error("private-sandbox-diagnostic")
+                            else -> try { CountDownLatch(1).await(); error("unexpected release") } finally { interrupted.countDown() }
+                        }
+                        2 -> WebPrerequisite.AVAILABLE
+                        else -> WebPrerequisite.SANDBOX_MISSING
+                    }
+                })
+            val sandbox = adapter(harness = null, requirements = setOf(WebWorkflowRequirement.SANDBOX)) {
+                dispatches.incrementAndGet(); DurableWebWorkflowOutcome.Completed()
+            }
+            service(store, listOf(sandbox)).use { service ->
+                serviceMonitor = service
+                service.initializeExistingStorage()
+                val before = version(service, job.id)
+                HttpFixture(service, projector).use { http ->
+                    fun option() = http.startControls(job.id).getValue("options").jsonArray.single().jsonObject
+                    fun counts() = listOf(probes.get(), inspections.get(), dispatches.get())
+                    fun attempts() = (service.inspectDurableJob(job.id) as WorkflowJobInspection.Available).snapshot.attempts.size
+                    assertTrue(option().getValue("checkedAtStart").jsonPrimitive.boolean)
+                    assertEquals(listOf(0, 0, 0), counts())
+                    assertEquals("SANDBOX_HELPER_UNCHECKED", http.capabilities().getValue("workflow-reconstruct-tools").text("reasonCode"))
+                    now.set(ttl - 1)
+                    assertRefusal(http.start(job.id, before, "sandbox_refused_start", harness = null), code)
+                    if (code == "PROBE_TIMEOUT") assertTrue(interrupted.await(5, TimeUnit.SECONDS))
+                    repeat(2) {
+                        val read = option()
+                        assertFalse(read.getValue("available").jsonPrimitive.boolean)
+                        assertFalse(read.getValue("checkedAtStart").jsonPrimitive.boolean)
+                        assertEquals(code, read.getValue("prerequisite").jsonObject.text("reasonCode"))
+                        assertFalse(read.toString().contains("private-sandbox-diagnostic"))
+                    }
+                    assertEquals(code, http.capabilities().getValue("workflow-reconstruct-tools").text("reasonCode"))
+                    assertEquals(passive.prerequisites!!.copy(sandbox = WebPrerequisite.refusal(code)), projector.cachedObservation()?.prerequisites)
+                    assertEquals(listOf(1, 1, 0), counts())
+                    assertEquals(before, version(service, job.id)); assertEquals(0, attempts())
+
+                    now.set(ttl)
+                    val expired = option()
+                    assertEquals(JsonNull, expired["prerequisite"]); assertTrue(expired.getValue("checkedAtStart").jsonPrimitive.boolean)
+                    assertEquals(listOf(1, 1, 0), counts())
+                    val key = "sandbox_success_start"
+                    val admitted = http.start(job.id, before, key, harness = null)
+                    assertEquals(202, admitted.statusCode(), admitted.body())
+                    assertTrue(option().getValue("checkedAtStart").jsonPrimitive.boolean)
+                    assertEquals(listOf(2, 2, 1), counts())
+                    val after = version(service, job.id)
+                    assertRefusal(http.start(job.id, after, "sandbox_next_new_start", harness = null), "SANDBOX_HELPER_MISSING")
+                    assertEquals(1, attempts()); assertEquals(after, version(service, job.id))
+                    now.addAndGet(ttl)
+                    val replay = http.start(job.id, before, key, harness = null)
+                    assertEquals(202, replay.statusCode(), replay.body())
+                    assertEquals("true", replay.headers().firstValue("Idempotency-Replayed").orElseThrow())
+                    assertEquals(listOf(2, 3, 1), counts())
+                }
+                assertNull(projector.cachedObservation())
+            }
+        }
+    }
+
+    @Test
+    fun `bootstrap controls and start choose the same fixed gate before failed or unchecked runtime facts`() = withRoot { root ->
+        val store = JobStore(root); val job = store.createFromUpload("precedence.elf", elfFixture())
+        val now = AtomicLong(); val probes = AtomicInteger(); val inspections = AtomicInteger(); val dispatches = AtomicInteger()
+        val runtime = setOf(WebWorkflowRequirement.SANDBOX, WebWorkflowRequirement.GHIDRA)
+        val options = listOf(
+            WorkflowKind.EXPLORE to (runtime + WebWorkflowRequirement.EXPLORATION_HELPER_OWNERSHIP),
+            WorkflowKind.RECONSTRUCT to (runtime + WebWorkflowRequirement.MODULE_COMPILATION_CONTAINMENT),
+            WorkflowKind.REPAIR to (runtime + WebWorkflowRequirement.REPAIR_VALIDATOR),
+            WorkflowKind.BUILD to runtime,
+        ).map { (kind, requirements) -> adapter(kind, requirements = requirements) {
+            dispatches.incrementAndGet(); DurableWebWorkflowOutcome.Completed()
+        } }
+        val projector = WebHarnessReadinessProjector(probe = {
+            if (probes.incrementAndGet() == 1) error("private-passive-diagnostic")
+            WebHarnessReadiness("unavailable", "GHIDRA_MISSING", "Ghidra is missing.",
+                prerequisites = WebWorkflowPrerequisites(WebPrerequisite.AVAILABLE, WebPrerequisite.SANDBOX_UNCHECKED,
+                    WebPrerequisite.GHIDRA_MISSING, WebPrerequisite.REPAIR_VALIDATOR))
+        }, nanoTime = now::get, sandboxProbe = { inspections.incrementAndGet(); WebPrerequisite.AVAILABLE })
+        service(store, options).use { service ->
+            service.initializeExistingStorage()
+            val before = version(service, job.id)
+            HttpFixture(service, projector).use { http ->
+                for ((generation, runtimeCode) in listOf("PREREQUISITES_UNKNOWN", "GHIDRA_MISSING").withIndex()) {
+                    now.set(TimeUnit.SECONDS.toNanos(10L * generation))
+                    val bootstrap = http.capabilities()
+                    val controls = http.startControls(job.id).getValue("options").jsonArray.map { it.jsonObject }.associateBy { it.text("capabilityId") }
+                    for ((option, code) in options.zip(listOf("EXPLORATION_HELPERS_UNQUALIFIED", "MODULE_COMPILATION_UNQUALIFIED",
+                        "REPAIR_VALIDATOR_UNQUALIFIED", runtimeCode))) {
+                        val id = webWorkflowCapabilityId(option)
+                        assertEquals(code, bootstrap.getValue(id).text("reasonCode"))
+                        assertEquals(if (code == "PREREQUISITES_UNKNOWN") "unknown" else "unavailable", bootstrap.getValue(id).text("state"))
+                        val read = controls.getValue(id)
+                        assertFalse(read.getValue("checkedAtStart").jsonPrimitive.boolean)
+                        assertEquals(code, read.getValue("prerequisite").jsonObject.text("reasonCode"))
+                        assertRefusal(http.start(job.id, before, "gate_${id}_${generation}", option.workflow), code)
+                    }
+                    assertEquals(generation + 1, probes.get())
+                    assertEquals(0, inspections.get()); assertEquals(0, dispatches.get())
+                    assertEquals(before, version(service, job.id))
+                    assertTrue((service.inspectDurableJob(job.id) as WorkflowJobInspection.Available).snapshot.attempts.isEmpty())
+                }
+            }
+        }
+    }
+
+    private fun JsonObject.text(name: String): String = getValue(name).jsonPrimitive.content
+
+    private fun assertRefusal(response: java.net.http.HttpResponse<String>, code: String) {
+        assertEquals(503, response.statusCode(), response.body())
+        val error = Json.parseToJsonElement(response.body()).jsonObject.getValue("error").jsonObject
+        assertEquals("CAPABILITY_UNAVAILABLE", error.text("code"))
+        val detail = error.getValue("details").jsonArray.single().jsonObject
+        assertEquals("/workflow", detail.text("pointer"))
+        assertEquals(code, detail.text("code"))
+        assertEquals(WebPrerequisite.refusal(code).message, detail.text("message"))
+        assertFalse(response.body().contains("private-"))
+    }
+
+    @Test
     fun `an unqualified repair validator is named before an unchecked sandbox, in the read and the start`() = withRoot { root ->
         val store = JobStore(root); val job = store.createFromUpload("repair.elf", elfFixture())
         // An agent configured and no operator inspection: the sandbox helpers are unchecked, and this build's
@@ -275,7 +418,7 @@ class WebWorkflowStartControlsTest {
             WebPrerequisite.AVAILABLE, WebPrerequisite(false, "REPAIR_VALIDATOR_UNQUALIFIED", "The repair validator is unqualified."))
         val repair = adapter(WorkflowKind.REPAIR, requirements = setOf(WebWorkflowRequirement.SANDBOX, WebWorkflowRequirement.AGENT_HARNESS,
             WebWorkflowRequirement.REPAIR_VALIDATOR))
-        assertEquals("REPAIR_VALIDATOR_UNQUALIFIED", facts.unmet(repair.requirements)?.reasonCode)
+        assertEquals("REPAIR_VALIDATOR_UNQUALIFIED", webPrerequisiteDecision(repair.requirements, facts).unmet?.reasonCode)
         service(store, listOf(repair)).use { service ->
             service.initializeExistingStorage()
             val request = NewWorkflowAttempt(WorkflowKind.REPAIR, LIMITS, harnessCapabilityId = CAPABILITY)
@@ -323,7 +466,7 @@ class WebWorkflowStartControlsTest {
     }
 
     /** One authenticated listener over the real API controller, with the given readiness projector. */
-    private class HttpFixture(service: WebJobService, projector: WebHarnessReadinessProjector) : AutoCloseable {
+    private class HttpFixture(service: WebJobService, private val projector: WebHarnessReadinessProjector) : AutoCloseable {
         val server: com.sun.net.httpserver.HttpServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
         val origin = "http://127.0.0.1:${server.address.port}"
         val access = LocalWebAccess(LocalWebAccessConfiguration(origin))
@@ -342,8 +485,9 @@ class WebWorkflowStartControlsTest {
             cookie = session.headers().firstValue("Set-Cookie").orElseThrow().substringBefore(';')
             csrf = Json.parseToJsonElement(session.body()).jsonObject.getValue("data").jsonObject.getValue("csrfToken").jsonPrimitive.content
         }
-        fun start(jobId: String, version: String, key: String) = send("POST", "/workbench/api/v1/jobs/$jobId/runs", buildJsonObject {
-            put("workflow", "reconstruct"); put("inputRevisionId", JsonNull); put("harnessCapabilityId", CAPABILITY)
+        fun start(jobId: String, version: String, key: String, workflow: WorkflowKind = WorkflowKind.RECONSTRUCT,
+            harness: String? = CAPABILITY) = send("POST", "/workbench/api/v1/jobs/$jobId/runs", buildJsonObject {
+            put("workflow", workflow.wireName); put("inputRevisionId", JsonNull); put("harnessCapabilityId", harness?.let(::JsonPrimitive) ?: JsonNull)
             put("limits", buildJsonObject {
                 put("wallClockMs", LIMITS.wallClockMs.toString()); put("idleMs", LIMITS.idleMs.toString())
                 put("maxOutputBytes", LIMITS.maxOutputBytes.toString()); put("maxToolCalls", LIMITS.maxToolCalls.toString())
@@ -357,6 +501,12 @@ class WebWorkflowStartControlsTest {
             headers.forEach { (name, value) -> request.header(name, value) }
             return client.send(request.build(), java.net.http.HttpResponse.BodyHandlers.ofString())
         }
+        fun capabilities(): Map<String, JsonObject> {
+            val response = send("GET", "/workbench/api/v1/bootstrap", null, mapOf("Cookie" to cookie))
+            assertEquals(200, response.statusCode(), response.body())
+            return Json.parseToJsonElement(response.body()).jsonObject.getValue("data").jsonObject.getValue("capabilities").jsonArray
+                .map { it.jsonObject }.associateBy { it.getValue("id").jsonPrimitive.content }
+        }
         fun startControls(jobId: String): JsonObject {
             val response = send("GET", "/workbench/api/v1/jobs/$jobId/start-controls", null, mapOf("Cookie" to cookie))
             assertEquals(200, response.statusCode(), response.body())
@@ -364,7 +514,7 @@ class WebWorkflowStartControlsTest {
             return Json.parseToJsonElement(response.body()).jsonObject.getValue("data").jsonObject
         }
         override fun close() {
-            server.stop(0); resources.close(); workers.shutdownNow(); client.close(); access.close()
+            server.stop(0); api.close(); resources.close(); workers.shutdownNow(); client.close(); projector.close(); access.close()
         }
     }
 

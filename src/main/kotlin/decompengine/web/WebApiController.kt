@@ -39,12 +39,12 @@ internal class WebApiController(
     private val uploadProgress = WebUploadProgress()
     private val progressPins = WebProgressPinController(access, jobs, jobMutations)
     private val workflowStarts = WebWorkflowStartController(jobs, jobMutations, assets.basePath) { request ->
-        webAdmissionPrerequisites(jobs.durableRegistrations(), request, readiness().prerequisites, harnessReadiness::inspectSandbox)
+        harnessReadiness.admissionPrerequisites(jobs.durableRegistrations(), request.workflow, request.harnessCapabilityId, agentPreflight::snapshot)
     }
     private val cancellations = WebCancellationController(jobMutations, assets.basePath)
     private val runLogs = WebRunLogs(WebLogRedaction.forHost(jobs.redactionStorageRoot))
     private val recoveries = WebRecoveryController(jobs, jobMutations, assets.basePath) { workflow, harness ->
-        webAdmissionPrerequisites(jobs.durableRegistrations(), workflow, harness, readiness().prerequisites, harnessReadiness::inspectSandbox)
+        harnessReadiness.admissionPrerequisites(jobs.durableRegistrations(), workflow, harness, agentPreflight::snapshot)
     }
     private val agentPreflights = WebAgentPreflightController(access, agentPreflight, assets.basePath)
     private val gitRoutes = WebGitController(access, jobs, jobMutations, git, assets.basePath)

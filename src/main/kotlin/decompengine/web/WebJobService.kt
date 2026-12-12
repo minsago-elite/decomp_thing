@@ -1657,33 +1657,9 @@ class WebJobService(
     @Synchronized
     internal fun requestDurableStart(jobId: String, expectedJobVersion: String, request: NewWorkflowAttempt,
         requestKey: String, prerequisites: WebWorkflowPrerequisites? = WebWorkflowPrerequisites.UNCHECKED): DurableWebWorkflowStartResult {
-        requireInitializedRead()
-        requirePublicationAvailable()
-        if (!jobId.matches(Regex("[0-9a-f]{32}"))) throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
-        if (!requestKey.matches(Regex("[A-Za-z0-9_-]{16,128}"))) throw WebJobServiceException("INVALID_IDEMPOTENCY_KEY", "The workflow start key is invalid.")
-        if (!expectedJobVersion.matches(Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")) || request.previousRunId != null) {
-            throw WebJobServiceException("INVALID_WORKFLOW_REQUEST", "The workflow start request is invalid; explicit recovery requires a separate operation.")
-        }
+        replayStart(jobId, expectedJobVersion, request, requestKey)?.let { return it }
+        val registration = startRegistration(request)
         val owner = attempts
-        val replay = try { owner?.replayStart(jobId, request, requestKey, expectedJobVersion) }
-        catch (failure: WorkflowStoreException) {
-            throw WebJobServiceException(failure.code, "The recorded workflow start is unavailable. Refresh its state before retrying.", failure)
-        }
-        if (replay != null) return DurableWebWorkflowStartResult(replay.attempt, replayed = true)
-        serviceStartRefusals().firstOrNull()?.let(::refuseStart)
-        if (registrations.keys.none { it.first == request.workflow })
-            throw WebJobServiceException("WORKFLOW_UNAVAILABLE", "The requested workflow is unavailable.")
-        // The harness is an explicit choice: an unnamed or unknown option never falls back to another one.
-        val registration = registrations[request.workflow to request.harnessCapabilityId]
-            ?: throw WebJobServiceException("HARNESS_UNAVAILABLE", "The requested harness capability is unavailable.")
-        request.launchSelection?.let { selected ->
-            val launch = registration.adapter.launch
-            if (launch == null || selected.capabilityId != webWorkflowCapabilityId(registration.adapter) ||
-                selected.mode != launch.mode.wireName) {
-                throw WebJobServiceException("LAUNCH_SELECTION_UNAVAILABLE", "The selected workflow capability is unavailable.")
-            }
-        }
-        if (!registration.admits(request.limits)) throw WebJobServiceException("WORKFLOW_LIMITS_UNAVAILABLE", "The requested workflow limits are unavailable.")
         requirePrerequisites(registration.adapter, prerequisites)
         if (owner == null) throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
         val view = inspectStoredJob(owner, jobId) as? WorkflowJobInspection.Available
@@ -1698,6 +1674,51 @@ class WebJobService(
         }
         if (admitted.replayed) return DurableWebWorkflowStartResult(admitted.attempt, replayed = true)
         return dispatchAdmitted(DurableTask(job, admitted.attempt, registration.adapter, inputSourceTree = inputSourceTree))
+    }
+
+    /** Avoid probing for a replay or an invalid selection. Recheck under the monitor after inspection,
+     * since a concurrent start, shutdown or publication failure may have intervened. */
+    internal fun requestDurableStart(jobId: String, expectedJobVersion: String, request: NewWorkflowAttempt,
+        requestKey: String, inspect: () -> WebWorkflowPrerequisites?): DurableWebWorkflowStartResult {
+        synchronized(this) {
+            replayStart(jobId, expectedJobVersion, request, requestKey)?.let { return it }
+            startRegistration(request)
+        }
+        return requestDurableStart(jobId, expectedJobVersion, request, requestKey, inspect())
+    }
+
+    private fun replayStart(jobId: String, expectedJobVersion: String, request: NewWorkflowAttempt,
+        requestKey: String): DurableWebWorkflowStartResult? {
+        requireInitializedRead()
+        requirePublicationAvailable()
+        if (!jobId.matches(Regex("[0-9a-f]{32}"))) throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
+        if (!requestKey.matches(Regex("[A-Za-z0-9_-]{16,128}"))) throw WebJobServiceException("INVALID_IDEMPOTENCY_KEY", "The workflow start key is invalid.")
+        if (!expectedJobVersion.matches(Regex("[A-Za-z0-9][A-Za-z0-9_-]{0,127}")) || request.previousRunId != null) {
+            throw WebJobServiceException("INVALID_WORKFLOW_REQUEST", "The workflow start request is invalid; explicit recovery requires a separate operation.")
+        }
+        val replay = try { attempts?.replayStart(jobId, request, requestKey, expectedJobVersion) }
+        catch (failure: WorkflowStoreException) {
+            throw WebJobServiceException(failure.code, "The recorded workflow start is unavailable. Refresh its state before retrying.", failure)
+        }
+        return replay?.let { DurableWebWorkflowStartResult(it.attempt, replayed = true) }
+    }
+
+    private fun startRegistration(request: NewWorkflowAttempt): Registration {
+        serviceStartRefusals().firstOrNull()?.let(::refuseStart)
+        if (registrations.keys.none { it.first == request.workflow })
+            throw WebJobServiceException("WORKFLOW_UNAVAILABLE", "The requested workflow is unavailable.")
+        // The harness is an explicit choice: an unnamed or unknown option never falls back to another one.
+        val registration = registrations[request.workflow to request.harnessCapabilityId]
+            ?: throw WebJobServiceException("HARNESS_UNAVAILABLE", "The requested harness capability is unavailable.")
+        request.launchSelection?.let { selected ->
+            val launch = registration.adapter.launch
+            if (launch == null || selected.capabilityId != webWorkflowCapabilityId(registration.adapter) ||
+                selected.mode != launch.mode.wireName) {
+                throw WebJobServiceException("LAUNCH_SELECTION_UNAVAILABLE", "The selected workflow capability is unavailable.")
+            }
+        }
+        if (!registration.admits(request.limits)) throw WebJobServiceException("WORKFLOW_LIMITS_UNAVAILABLE", "The requested workflow limits are unavailable.")
+        return registration
     }
 
     /** Once admitted durably, a scheduler refusal retains that run rather than inviting re-execution. */
@@ -1896,7 +1917,7 @@ class WebJobService(
      */
     @Synchronized
     internal fun workflowStartControls(jobId: String, passive: WebWorkflowPrerequisites?,
-        buildGates: WebWorkflowPrerequisites = webBuildGatePrerequisites(),
+        buildGates: WebWorkflowPrerequisites = passive ?: webBuildGatePrerequisites(),
         readinessObserved: Boolean = passive != null): WebWorkflowStartControls {
         requireInitializedRead()
         requirePublicationAvailable()
@@ -1918,25 +1939,14 @@ class WebJobService(
         val job = jobStartRefusals(jobId, view.snapshot)
         val limit = listOfNotNull("STORE_LIMIT".takeIf { stored.attemptLimitReached })
         val options = registeredAdapters.filter { it.launch != null }.map { adapter ->
-            var checkedAtStart = false
-            val unmet = if (!readinessObserved) {
-                // No current readiness observation: only build gates are definite. Runtime prerequisites are neither
-                // refused nor claimed; the start refreshes readiness and judges them itself.
-                unmetPrerequisite(adapter, buildGates).also { gate ->
-                    checkedAtStart = gate == null && adapter.requirements.any { it in WEB_RUNTIME_REQUIREMENTS }
-                }
-            } else {
-                val facts = webAdmissionPrerequisites(registeredAdapters, adapter.workflow, adapter.harnessCapabilityId, passive) {
-                    checkedAtStart = true; WebPrerequisite.AVAILABLE
-                }
-                unmetPrerequisite(adapter, facts)
-            }
+            val verdict = webPrerequisiteDecision(adapter.requirements, passive, readinessObserved, buildGates)
+            val unmet = verdict.unmet.takeUnless { verdict.checkedAtStart }
             val (inputs, recorded) = admissibleInputRevisions(jobId, view.snapshot, adapter.input)
             val input = if (adapter.input != DurableWebWorkflowInput.RECORDED_REQUIRED || inputs.isNotEmpty()) emptyList()
                 else listOf(if (recorded) "INPUT_REVISION_UNAVAILABLE" else "INPUT_REVISION_REQUIRED")
             WebWorkflowStartOption(webWorkflowCapabilityId(adapter), adapter.workflow, adapter.harnessCapabilityId,
                 service + listOfNotNull(unmet?.let { "WORKFLOW_PREREQUISITE_UNAVAILABLE" }) + job + input + limit,
-                unmet, checkedAtStart && unmet == null, inputs)
+                unmet, verdict.checkedAtStart, inputs)
         }
         return WebWorkflowStartControls(jobId, jobVersion, readinessObserved, options)
     }
@@ -2126,15 +2136,8 @@ class WebJobService(
 
     /** Shared by starts and recovery commands: a declared prerequisite must hold in the supplied snapshot. */
     private fun requirePrerequisites(adapter: DurableWebWorkflowAdapter, prerequisites: WebWorkflowPrerequisites?) {
-        val unmet = unmetPrerequisite(adapter, prerequisites)
-        if (unmet != null) throw WebJobServiceException("WORKFLOW_PREREQUISITE_UNAVAILABLE", unmet.message)
-    }
-
-    /** The first unmet declared prerequisite, as admission and the start controls both judge it. */
-    private fun unmetPrerequisite(adapter: DurableWebWorkflowAdapter, prerequisites: WebWorkflowPrerequisites?): WebPrerequisite? {
-        val requirements = adapter.requirements
-        return if (requirements.isEmpty()) null
-            else prerequisites?.unmet(requirements) ?: if (prerequisites == null) PREREQUISITES_UNKNOWN else null
+        val unmet = webPrerequisiteDecision(adapter.requirements, prerequisites).unmet ?: return
+        throw WebJobServiceException("WORKFLOW_PREREQUISITE_UNAVAILABLE", unmet.message, prerequisiteCode = unmet.reasonCode)
     }
 
     private fun <T> publishStart(jobId: String, command: () -> T): T = try { command() }
@@ -2715,7 +2718,3 @@ class WebJobService(
         else -> "failed"
     }
 }
-
-/** No usable prerequisite snapshot: the prerequisites are unknown, not established as missing. */
-private val PREREQUISITES_UNKNOWN = WebPrerequisite(false, "PREREQUISITES_UNKNOWN",
-    "Runtime prerequisites could not be determined. Refresh runtime readiness before retrying.", unknown = true)
