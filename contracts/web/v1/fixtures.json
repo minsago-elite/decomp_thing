@@ -1092,6 +1092,10 @@
       "valid": true
     },
     {
+      "file": "fixtures/artifacts-ordinary-revision.json",
+      "valid": true
+    },
+    {
       "file": "fixtures/artifacts-revision.json",
       "valid": true
     },
@@ -1102,6 +1106,30 @@
     {
       "file": "fixtures/artifact-catalog-entry.json",
       "valid": true
+    },
+    {
+      "file": "fixtures/artifact-validation-receipt.json",
+      "valid": true
+    },
+    {
+      "file": "fixtures/invalid-artifact-receipt-unverified.json",
+      "valid": false
+    },
+    {
+      "file": "fixtures/invalid-artifact-receipt-verbatim.json",
+      "valid": false
+    },
+    {
+      "file": "fixtures/invalid-artifact-receipt-without-run.json",
+      "valid": false
+    },
+    {
+      "file": "fixtures/invalid-artifact-receipt-without-revision.json",
+      "valid": false
+    },
+    {
+      "file": "fixtures/invalid-artifact-commitment-on-contract.json",
+      "valid": false
     },
     {
       "file": "fixtures/invalid-artifacts-foreign-job.json",

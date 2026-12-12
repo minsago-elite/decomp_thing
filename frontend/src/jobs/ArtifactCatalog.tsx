@@ -14,6 +14,7 @@ const ARTIFACT_PAGE_LIMIT = 50;
 export function artifactCatalogRoute(jobId: string, runId: string, revisionId: string | null, cursor: string | null): string {
   const query = new URLSearchParams({ runId });
   if (revisionId !== null) query.set('revisionId', revisionId);
+  query.set('include', 'validation-receipt');
   query.set('limit', String(ARTIFACT_PAGE_LIMIT));
   if (cursor !== null) query.set('cursor', cursor);
   return `/jobs/${jobId}/artifacts?${query.toString()}`;
@@ -183,8 +184,9 @@ export function ArtifactCatalog({ jobId, runId, revisionId, basePath, onDeleted,
       <ul class="job-list" aria-label={copy.title}>
         {data.items.map(item => <li key={item.artifactId}>
           <h3>{copy.family[item.family!]}</h3>
-          <p class={item.verification === 'source-inventory-checked' ? 'artifact-inventory-checked' : 'artifact-unverified'}>
-            <strong>{item.verification === 'source-inventory-checked' ? copy.inventoryChecked : copy.available}</strong></p>
+          <p class={item.verification === 'not-verified' ? 'artifact-unverified' : 'artifact-inventory-checked'}>
+            <strong>{item.verification === 'source-inventory-checked' ? copy.inventoryChecked
+              : item.verification === 'attempt-commitment-checked' ? copy.commitmentChecked : copy.available}</strong></p>
           <dl class="job-facts">
             <dt>{copy.size}</dt><dd>{formatExactBytes(item.sizeBytes)}</dd>
             <dt>{copy.digest}</dt><dd><code>{item.sha256}</code></dd>
@@ -193,9 +195,9 @@ export function ArtifactCatalog({ jobId, runId, revisionId, basePath, onDeleted,
             <dt>{copy.revision}</dt><dd>{item.binding.revisionId === null ? copy.noRevision : <code>{item.binding.revisionId}</code>}</dd>
           </dl>
           {item.content?.projection === 'unavailable'
-            ? <p class="artifact-projection-unavailable"><strong>{copy.projectionUnavailable}</strong></p>
+            ? <p class="artifact-projection-unavailable"><strong>{item.family === 'validation-receipt' ? copy.receiptUnavailable : copy.projectionUnavailable}</strong></p>
             : <>
-              <p>{item.content?.projection === 'redacted' ? copy.projectionRedacted : copy.downloadCheck}</p>
+              <p>{item.family === 'validation-receipt' ? copy.receiptSummary : item.content?.projection === 'redacted' ? copy.projectionRedacted : copy.downloadCheck}</p>
               <a href={item.contentHref} download={item.displayName}
                 aria-label={textMessage(copy.download, { name: item.displayName })}>{message(copy.download, { name: <bdi>{item.displayName}</bdi> })}</a>
             </>}

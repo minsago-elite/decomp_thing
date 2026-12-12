@@ -14,8 +14,8 @@ function response(document: { requestId: string }) {
 }
 
 it('builds canonical catalog routes and withholds pages for another selection', () => {
-  expect(artifactCatalogRoute(jobId, runId, null, null)).toBe(`/jobs/${jobId}/artifacts?runId=${runId}&limit=50`);
-  expect(artifactCatalogRoute(jobId, runId, revisionId, 'cursor_1')).toBe(`/jobs/${jobId}/artifacts?runId=${runId}&revisionId=${revisionId}&limit=50&cursor=cursor_1`);
+  expect(artifactCatalogRoute(jobId, runId, null, null)).toBe(`/jobs/${jobId}/artifacts?runId=${runId}&include=validation-receipt&limit=50`);
+  expect(artifactCatalogRoute(jobId, runId, revisionId, 'cursor_1')).toBe(`/jobs/${jobId}/artifacts?runId=${runId}&revisionId=${revisionId}&include=validation-receipt&limit=50&cursor=cursor_1`);
   const page = fixture('artifacts-run').data;
   expect(bindArtifactCatalog(page, jobId, runId, null)).toBe(page);
   expect(() => bindArtifactCatalog(page, jobId, 'run_other', null)).toThrow(ApiClientError);
@@ -35,7 +35,7 @@ it('labels redacted report downloads and withholds unavailable report projection
   vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValueOnce(response(partial)));
   render(<ArtifactCatalog jobId={jobId} runId={runId} revisionId={null} basePath="/" />);
   fireEvent.click(screen.getByRole('button', { name: 'List retained artifacts' }));
-  expect(await screen.findByText(/^This server-produced report downloads as a redacted copy/u)).toBeTruthy();
+  expect(await screen.findByText(/downloads as a redacted copy/u)).toBeTruthy();
   const withheld = screen.getByText(/^Download withheld:/u);
   expect(withheld.textContent).toContain('never served unredacted');
   const links = screen.getAllByRole('link', { name: /^Download /u });
@@ -54,7 +54,7 @@ it('lists artifacts explicitly and distinguishes checked inventories from unvali
   expect(fetcher).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: 'List retained artifacts' }));
   expect(await screen.findByText('Showing 3 artifacts on this page.')).toBeTruthy();
-  expect(fetcher.mock.calls[0]![0] as string).toBe(`/api/v1/jobs/${jobId}/artifacts?runId=${runId}&limit=50`);
+  expect(fetcher.mock.calls[0]![0] as string).toBe(`/api/v1/jobs/${jobId}/artifacts?runId=${runId}&include=validation-receipt&limit=50`);
   expect(screen.getAllByText(/^Digest not validated; source inventory checked:/u)).toHaveLength(1);
   expect(screen.getAllByText(/^Available file, digest not validated:/u)).toHaveLength(2);
   expect(screen.queryByText(/^Verified/u)).toBeNull();
@@ -64,16 +64,33 @@ it('lists artifacts explicitly and distinguishes checked inventories from unvali
   expect(screen.getByText(/^26214400 /u)).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Next artifact page' }));
   const unavailable = await screen.findByText(/2 retained files could not be read consistently/u);
-  expect(unavailable.textContent).toContain('512 MiB per-file catalog ceiling');
-  expect(unavailable.textContent).toContain('Detail reads and downloads have a separate 4 GiB ceiling');
+  expect(unavailable.textContent).toContain('up to and including 64 MiB');
+  expect(unavailable.textContent).toContain('up to 512 MiB for listing and 4 GiB for detail reads and downloads');
   expect(unavailable.textContent).not.toContain('4 GiB catalog limit');
   expect(fetcher.mock.calls[1]![0] as string).toContain('cursor=cursor_artifacts_2');
   fireEvent.click(screen.getByRole('checkbox', { name: 'Show only files bound to the result revision' }));
   await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3));
-  expect(fetcher.mock.calls[2]![0] as string).toBe(`/api/v1/jobs/${jobId}/artifacts?runId=${runId}&revisionId=${revisionId}&limit=50`);
+  expect(fetcher.mock.calls[2]![0] as string).toBe(`/api/v1/jobs/${jobId}/artifacts?runId=${runId}&revisionId=${revisionId}&include=validation-receipt&limit=50`);
   expect(await screen.findByText('Build contract')).toBeTruthy();
+  expect(screen.getByText('Validation receipt')).toBeTruthy();
+  expect(screen.getByText(/It omits process inputs, outputs, commands and host details/u)).toBeTruthy();
+  expect(screen.getByText(/^Digest matches the attempt record/u)).toBeTruthy();
+  expect(screen.getByRole('link', { name: 'Download validation_receipt.json' }).getAttribute('href'))
+    .toBe(fixture('artifacts-revision').data.items[1]!.contentHref);
   // Only catalog JSON was requested: no download or blob read happens in the page.
   expect(fetcher.mock.calls.every(([url]) => !(url as string).includes('/content'))).toBe(true);
+});
+
+it('withholds the receipt link when a committed receipt cannot be summarized', async () => {
+  const page = fixture('artifacts-revision');
+  page.data.binding.revisionId = null;
+  const receipt = page.data.items.find(item => item.family === 'validation-receipt')!;
+  receipt.content = { projection: 'unavailable' };
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValueOnce(response(page)));
+  render(<ArtifactCatalog jobId={jobId} runId={runId} revisionId={revisionId} basePath="/" />);
+  fireEvent.click(screen.getByRole('button', { name: 'List retained artifacts' }));
+  expect(await screen.findByText(/^Receipt summary unavailable/u)).toBeTruthy();
+  expect(screen.queryByRole('link', { name: 'Download validation_receipt.json' })).toBeNull();
 });
 
 it('reports expired continuations and empty catalogs explicitly', async () => {

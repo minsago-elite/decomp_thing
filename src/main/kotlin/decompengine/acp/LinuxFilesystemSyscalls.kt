@@ -1401,21 +1401,25 @@ internal object LinuxFilesystemSyscalls {
     }
 
     /** Authenticates that a named open still denotes the regular file returned to the caller. */
-    private fun authenticateNamedRegularFile(
+    internal fun authenticateNamedRegularFile(
         parentFd: Int,
         name: String,
         opened: LinuxDescriptor,
         description: String,
     ): LinuxDescriptor = try {
+        requireDescriptorRelativeName(name)
         val openedBefore = identity(opened.fd)
+        if (!openedBefore.isRegularFile || openedBefore.isDirectory || openedBefore.isSymbolicLink) {
+            throw LinuxNamedFileNotRegularException()
+        }
         requireRegularIdentity(opened.identity, openedBefore, "authenticate $description")
         val named = openPathAtOrNull(parentFd, name)
-            ?: throw IOException("$description disappeared while it was authenticated")
+            ?: throw LinuxNamedRegularFileDisappearedException(description)
         named.use {
             val namedIdentity = identity(named.fd)
             val openedAfter = identity(opened.fd)
             if (!namedIdentity.isRegularFile || namedIdentity.isDirectory || namedIdentity.isSymbolicLink) {
-                throw IOException("authenticate $description requires an authenticated regular file")
+                throw LinuxNamedRegularFileReplacedException()
             }
             if (!sameDescriptorObject(openedBefore, namedIdentity)) {
                 throw LinuxNamedRegularFileReplacedException()
@@ -1793,6 +1797,11 @@ internal class LinuxSyscallException(
 ) : IOException("$operation failed with errno $errno")
 
 internal class LinuxResourceLimitException : IOException("filesystem read exceeds configured size limit")
+
+internal class LinuxNamedFileNotRegularException : IOException("named file is not a regular file")
+
+internal class LinuxNamedRegularFileDisappearedException(description: String) :
+    IOException("$description disappeared while it was authenticated")
 
 /** A regular name changed between two authenticated opens; callers may retry live observations. */
 internal class LinuxNamedRegularFileReplacedException : IOException("named regular file changed during authentication")

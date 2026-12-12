@@ -397,7 +397,7 @@ it('scrolls only the first catalog read at a pushed address, not a later re-read
   const auth = await session();
   let shown = earlier;
   serve({ run: id => id === earlier.runId ? Promise.resolve({ data: shown }) : undefined,
-    artifacts: path => path === `/jobs/${jobId}/artifacts?runId=${earlier.runId}&revisionId=${shown.resultRevisionId!}&limit=50`
+    artifacts: path => path === `/jobs/${jobId}/artifacts?runId=${earlier.runId}&revisionId=${shown.resultRevisionId!}&include=validation-receipt&limit=50`
       ? Promise.resolve({ data: catalogFor(shown, { revisionId: shown.resultRevisionId }) }) : Promise.reject(new Error(`Unexpected artifacts ${path}`)) });
   history.replaceState(null, '', runPath('/nested', jobId, earlier.runId));
   const focus = vi.spyOn(HTMLElement.prototype, 'focus');
@@ -414,8 +414,8 @@ it('scrolls only the first catalog read at a pushed address, not a later re-read
     shown = { ...earlier, version: v('earlier-2'), resultRevisionId: 'revision_second' };
     fireEvent.click(screen.getByRole('button', { name: runCopy.refreshAttempt }));
     await waitFor(() => expect(headingFocus()).toEqual([undefined, { preventScroll: true }]));
-    expect(reads('artifacts')).toEqual([`/jobs/${jobId}/artifacts?runId=${earlier.runId}&revisionId=revision_of_run_earlier&limit=50`,
-      `/jobs/${jobId}/artifacts?runId=${earlier.runId}&revisionId=revision_second&limit=50`]);
+    expect(reads('artifacts')).toEqual([`/jobs/${jobId}/artifacts?runId=${earlier.runId}&revisionId=revision_of_run_earlier&include=validation-receipt&limit=50`,
+      `/jobs/${jobId}/artifacts?runId=${earlier.runId}&revisionId=revision_second&include=validation-receipt&limit=50`]);
   } finally { focus.mockRestore(); auth.dispose(); }
 });
 
@@ -498,7 +498,7 @@ it.each([false, true])('keeps focus with Compare when the earlier catalog settle
 it('opens an earlier attempt’s own artifact catalog from history and refuses a page bound to another attempt', async () => {
   const auth = await session();
   let bound: Run = earlier;
-  serve({ artifacts: path => path === `/jobs/${jobId}/artifacts?runId=${earlier.runId}&limit=50`
+  serve({ artifacts: path => path === `/jobs/${jobId}/artifacts?runId=${earlier.runId}&include=validation-receipt&limit=50`
     ? Promise.resolve({ data: catalogFor(bound) }) : Promise.reject(new Error(`Unexpected artifacts ${path}`)) });
   history.replaceState(null, '', `${jobPath('/nested', jobId)}/runs`);
   try {
@@ -521,7 +521,7 @@ it('opens an earlier attempt’s own artifact catalog from history and refuses a
     expect(`${location.pathname}${location.search}`).toBe(`${runViewPath('/nested', jobId, earlier.runId, 'evidence')}?artifacts=run`);
     const catalog = within(screen.getByRole('heading', { name: artifactCopy.title }).closest('section')!);
     await waitFor(() => expect(catalog.getAllByText(`revision_of_${earlier.runId}`).length).toBeGreaterThan(0));
-    expect(reads('artifacts')).toEqual([`/jobs/${jobId}/artifacts?runId=${earlier.runId}&limit=50`]);
+    expect(reads('artifacts')).toEqual([`/jobs/${jobId}/artifacts?runId=${earlier.runId}&include=validation-receipt&limit=50`]);
     expect(catalog.queryByText('revision_accepted')).toBeNull();
     // A page the server bound to another attempt is withheld rather than shown under this attempt.
     bound = accepted;

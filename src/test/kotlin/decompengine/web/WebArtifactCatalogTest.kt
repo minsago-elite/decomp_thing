@@ -71,6 +71,8 @@ class WebArtifactCatalogTest {
         val catalog = WebArtifactCatalog(store)
         val page = catalog.page("session", jobId, null, "/nested/")
         val listed = items(page)
+        assertEquals(listOf("exploration-report", "progress-journal", "source-manifest", "build-contract", "source-archive"),
+            page.getValue("catalogedFamilies").jsonArray.map { it.jsonPrimitive.content })
         // Attempts in creation order, then fixed family order; the stray path is never considered.
         assertEquals(listOf("exploration-report", "progress-journal", "source-manifest", "build-contract", "source-archive"), listed.map { field(it, "family") })
         assertEquals(listOf("run_a", "run_a", "run_b", "run_b", "run_b"), listed.map { it.getValue("binding").jsonObject.getValue("runId").jsonPrimitive.content })
@@ -99,7 +101,8 @@ class WebArtifactCatalogTest {
         assertEquals("VALIDATION_FAILED", assertFailsWith<WebAccessDenied> { catalog.page("s", jobId, "revisionId=revision_b", "/") }.code)
         assertEquals("REVISION_NOT_FOUND", assertFailsWith<WebAccessDenied> { catalog.page("s", jobId, "runId=run_a&revisionId=revision_b", "/") }.code)
         assertEquals("RUN_NOT_FOUND", assertFailsWith<WebAccessDenied> { catalog.page("s", jobId, "runId=run_other", "/") }.code)
-        for (query in listOf("path=reports/x", "runId=../x", "runId=a&runId=b", "limit=0", "limit=201", "limit=01", "runId=", "cursor"))
+        for (query in listOf("path=reports/x", "runId=../x", "runId=a&runId=b", "limit=0", "limit=201", "limit=01", "runId=", "cursor",
+            "include=other", "include=", "include=validation-receipt&include=validation-receipt"))
             assertEquals(422, assertFailsWith<WebAccessDenied>(query) { catalog.page("s", jobId, query, "/") }.status, query)
     }
 

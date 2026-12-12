@@ -25,7 +25,7 @@ firstPage.page.nextCursor = 'cursor_artifacts_2';
 const secondPage = fixture<Artifacts>('artifacts-run');
 secondPage.items = secondPage.items.slice(0, 1);
 const revisionPage = fixture<Artifacts>('artifacts-revision');
-const catalog = (query: string) => `/jobs/${run.jobId}/artifacts?runId=${run.runId}${query}&limit=50`;
+const catalog = (query: string) => `/jobs/${run.jobId}/artifacts?runId=${run.runId}${query}&include=validation-receipt&limit=50`;
 const artifactReads = () => transport.get.mock.calls.filter(([kind]) => kind === 'artifacts').map(([, path]) => path);
 beforeEach(() => {
   transport.get.mockReset();
@@ -87,7 +87,7 @@ it('keeps the catalog scope and page in the attempt URL so Back, Forward, tab ch
     await traverse('back', `${overview}?${validation}&artifacts=revision`);
     await screen.findByRole('heading', { level: 1, name: 'Workflow attempt' });
     await waitFor(() => expect(revisionFilter()).toHaveProperty('checked', true));
-    expect(await screen.findByText('Showing 1 artifacts on this page.')).toBeTruthy();
+    expect(await screen.findByText('Validation receipt')).toBeTruthy();
     expect(artifactReads().at(-1)).toBe(catalog(`&revisionId=${run.resultRevisionId!}`));
 
     await traverse('back', `${overview}?${validation}&artifacts=run&artifactCursor=cursor_artifacts_2`);

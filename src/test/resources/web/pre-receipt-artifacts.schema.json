@@ -1,0 +1,393 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$comment": "Unmodified artifacts response branch and transitive definitions from ab8f931b9:contracts/web/v1/contract.schema.json.",
+  "definitions": {
+    "requestId": {
+      "$ref": "#/definitions/id"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+    },
+    "artifacts": {
+      "type": "object",
+      "properties": {
+        "binding": {
+          "$ref": "#/definitions/binding"
+        },
+        "catalogedFamilies": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "exploration-report",
+              "progress-journal",
+              "source-manifest",
+              "build-contract",
+              "source-archive"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 5,
+          "uniqueItems": true
+        },
+        "unavailableFiles": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 200
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/artifact"
+          },
+          "maxItems": 200
+        },
+        "page": {
+          "$ref": "#/definitions/page"
+        }
+      },
+      "required": [
+        "binding",
+        "catalogedFamilies",
+        "unavailableFiles",
+        "items",
+        "page"
+      ],
+      "additionalProperties": false
+    },
+    "binding": {
+      "type": "object",
+      "properties": {
+        "jobId": {
+          "$ref": "#/definitions/id"
+        },
+        "runId": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "revisionId": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "jobId",
+        "runId",
+        "revisionId"
+      ],
+      "additionalProperties": false
+    },
+    "artifact": {
+      "type": "object",
+      "properties": {
+        "artifactId": {
+          "$ref": "#/definitions/id"
+        },
+        "binding": {
+          "$ref": "#/definitions/binding"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 255
+        },
+        "mediaType": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "sizeBytes": {
+          "$ref": "#/definitions/uint64"
+        },
+        "sha256": {
+          "$ref": "#/definitions/sha256"
+        },
+        "contentHref": {
+          "type": "string",
+          "pattern": "^/[^?#]*api/v1/jobs/[A-Za-z0-9_-]+/artifacts/[A-Za-z0-9_-]+/content$",
+          "maxLength": 1024
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "raw-evidence",
+            "sanitized-derivative",
+            "source",
+            "archive"
+          ]
+        },
+        "derivedFromArtifactId": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "family": {
+          "enum": [
+            "exploration-report",
+            "progress-journal",
+            "source-manifest",
+            "build-contract",
+            "source-archive"
+          ]
+        },
+        "verification": {
+          "enum": [
+            "not-verified",
+            "source-inventory-checked"
+          ]
+        },
+        "content": {
+          "type": "object",
+          "description": "Representation served by contentHref. sha256 and sizeBytes remain the stored-artifact commitment; for redacted report content the content route's ETag, Content-Length and X-Decomp-Content-SHA256 describe the served projection and X-Decomp-Artifact-SHA256 repeats the stored digest. unavailable: the report exceeds its projection limit and content is refused with ARTIFACT_PROJECTION_UNAVAILABLE.",
+          "properties": {
+            "projection": {
+              "enum": [
+                "verbatim",
+                "redacted",
+                "unavailable"
+              ]
+            }
+          },
+          "required": [
+            "projection"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "artifactId",
+        "binding",
+        "displayName",
+        "mediaType",
+        "sizeBytes",
+        "sha256",
+        "contentHref",
+        "role",
+        "derivedFromArtifactId"
+      ],
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "role": {
+                "const": "sanitized-derivative"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "derivedFromArtifactId": {
+                "$ref": "#/definitions/id"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "family": {
+                "enum": [
+                  "exploration-report",
+                  "progress-journal"
+                ]
+              }
+            },
+            "required": [
+              "family"
+            ]
+          },
+          "then": {
+            "required": [
+              "content"
+            ],
+            "properties": {
+              "role": {
+                "const": "raw-evidence"
+              },
+              "content": {
+                "properties": {
+                  "projection": {
+                    "enum": [
+                      "redacted",
+                      "unavailable"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "family": {
+                "enum": [
+                  "source-manifest",
+                  "build-contract"
+                ]
+              }
+            },
+            "required": [
+              "family"
+            ]
+          },
+          "then": {
+            "required": [
+              "content"
+            ],
+            "properties": {
+              "role": {
+                "const": "source"
+              },
+              "content": {
+                "properties": {
+                  "projection": {
+                    "const": "verbatim"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "family": {
+                "enum": [
+                  "source-archive"
+                ]
+              }
+            },
+            "required": [
+              "family"
+            ]
+          },
+          "then": {
+            "required": [
+              "content"
+            ],
+            "properties": {
+              "role": {
+                "const": "archive"
+              },
+              "content": {
+                "properties": {
+                  "projection": {
+                    "const": "verbatim"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "uint64": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,18}|1[0-7][0-9]{18}|18[0-3][0-9]{17}|184[0-3][0-9]{16}|1844[0-5][0-9]{15}|18446[0-6][0-9]{14}|184467[0-3][0-9]{13}|1844674[0-3][0-9]{12}|184467440[0-6][0-9]{10}|1844674407[0-2][0-9]{9}|18446744073[0-6][0-9]{8}|1844674407370[0-8][0-9]{6}|18446744073709[0-4][0-9]{5}|184467440737095[0-4][0-9]{4}|18446744073709550[0-9]{3}|18446744073709551[0-5][0-9]{2}|1844674407370955160[0-9]{1}|1844674407370955161[0-4]|18446744073709551615)$",
+      "description": "Canonical unsigned decimal string in [0, 18446744073709551615]."
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "page": {
+      "type": "object",
+      "properties": {
+        "nextCursor": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/cursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "snapshotVersion": {
+          "$ref": "#/definitions/version"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        },
+        "currentCursor": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/cursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "previousCursor": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/cursor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pageNumber": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000
+        }
+      },
+      "required": [
+        "nextCursor",
+        "snapshotVersion",
+        "limit"
+      ],
+      "additionalProperties": false
+    },
+    "cursor": {
+      "$ref": "#/definitions/id"
+    },
+    "version": {
+      "$ref": "#/definitions/id"
+    }
+  },
+  "type": "object",
+  "properties": {
+    "apiVersion": {
+      "const": 1
+    },
+    "kind": {
+      "const": "artifacts"
+    },
+    "requestId": {
+      "$ref": "#/definitions/requestId"
+    },
+    "data": {
+      "$ref": "#/definitions/artifacts"
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "requestId",
+    "data"
+  ],
+  "additionalProperties": false
+}

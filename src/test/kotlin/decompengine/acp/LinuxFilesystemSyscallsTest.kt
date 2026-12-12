@@ -994,6 +994,27 @@ class LinuxFilesystemSyscallsTest {
     }
 
     @Test
+    fun `a pinned regular file replaced before authentication is distinct from initial absence`() {
+        withLinuxDirectory("linux-authenticate-replacement-") { path, directory ->
+            for (replacement in listOf("missing", "regular", "directory", "symlink")) {
+                val target = Files.writeString(path.resolve(replacement), "original")
+                val pinned = LinuxFilesystemSyscalls.openPathAtOrNull(directory.fd, replacement)!!
+                Files.delete(target)
+                when (replacement) {
+                    "regular" -> Files.writeString(target, "replacement")
+                    "directory" -> Files.createDirectory(target)
+                    "symlink" -> Files.createSymbolicLink(target, Path.of("regular"))
+                }
+                val failure = assertFailsWith<IOException> {
+                    LinuxFilesystemSyscalls.authenticateNamedRegularFile(directory.fd, replacement, pinned, "fixture").close()
+                }
+                if (replacement == "missing") assertTrue(failure is LinuxNamedRegularFileDisappearedException)
+                else assertTrue(failure is LinuxNamedRegularFileReplacedException)
+            }
+        }
+    }
+
+    @Test
     fun `symbolic links fifos and directories are rejected without blocking`() {
         withLinuxDirectory("linux-syscall-special-") { path, directory ->
             Files.writeString(path.resolve("target"), "regular")

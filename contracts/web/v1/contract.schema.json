@@ -1016,18 +1016,21 @@
             "progress-journal",
             "source-manifest",
             "build-contract",
-            "source-archive"
+            "source-archive",
+            "validation-receipt"
           ]
         },
         "verification": {
+          "description": "not-verified: the digest is observed from the current bytes. source-inventory-checked: revision-bound source metadata whose recorded inputs reproduce the revision source commitment. attempt-commitment-checked: the validation receipt whose current bytes equal the digest the repair attempt recorded when it finished. None of them validates contents, compilation, behavior or acceptance.",
           "enum": [
             "not-verified",
-            "source-inventory-checked"
+            "source-inventory-checked",
+            "attempt-commitment-checked"
           ]
         },
         "content": {
           "type": "object",
-          "description": "Representation served by contentHref. sha256 and sizeBytes remain the stored-artifact commitment; for redacted report content the content route's ETag, Content-Length and X-Decomp-Content-SHA256 describe the served projection and X-Decomp-Artifact-SHA256 repeats the stored digest. unavailable: the report exceeds its projection limit and content is refused with ARTIFACT_PROJECTION_UNAVAILABLE.",
+          "description": "Representation served by contentHref. sha256 and sizeBytes remain the stored-artifact commitment; for redacted report content the content route's ETag, Content-Length and X-Decomp-Content-SHA256 describe the served projection and X-Decomp-Artifact-SHA256 repeats the stored digest. unavailable: the report exceeds its projection limit and content is refused with ARTIFACT_PROJECTION_UNAVAILABLE. A validation receipt download contains only recorded summary fields. Within the inclusive 64 MiB stored receipt ceiling, an unsupported summary or one exceeding parser limits is unavailable. Larger replacements fail the commitment check before a descriptor is returned.",
           "properties": {
             "projection": {
               "enum": [
@@ -1078,7 +1081,8 @@
               "family": {
                 "enum": [
                   "exploration-report",
-                  "progress-journal"
+                  "progress-journal",
+                  "validation-receipt"
                 ]
               }
             },
@@ -1135,6 +1139,48 @@
                     "const": "verbatim"
                   }
                 }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "family": {
+                "const": "validation-receipt"
+              }
+            },
+            "required": [
+              "family"
+            ]
+          },
+          "then": {
+            "required": [
+              "verification"
+            ],
+            "properties": {
+              "verification": {
+                "const": "attempt-commitment-checked"
+              },
+              "binding": {
+                "properties": {
+                  "runId": {
+                    "$ref": "#/definitions/id"
+                  },
+                  "revisionId": {
+                    "$ref": "#/definitions/id"
+                  }
+                }
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "verification": {
+                "enum": [
+                  "not-verified",
+                  "source-inventory-checked"
+                ]
               }
             }
           }
@@ -8551,6 +8597,7 @@
           "$ref": "#/definitions/binding"
         },
         "catalogedFamilies": {
+          "description": "Families inspected for this selection. Includes validation-receipt only with include=validation-receipt and when at least one selected repair has a durable binding to its own job, run and candidate revision.",
           "type": "array",
           "items": {
             "enum": [
@@ -8558,11 +8605,12 @@
               "progress-journal",
               "source-manifest",
               "build-contract",
-              "source-archive"
+              "source-archive",
+              "validation-receipt"
             ]
           },
           "minItems": 1,
-          "maxItems": 5,
+          "maxItems": 6,
           "uniqueItems": true
         },
         "unavailableFiles": {

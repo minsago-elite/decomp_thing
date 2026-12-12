@@ -1494,14 +1494,49 @@ class WebJobService(
         }
     }
 
-    /** Validate the report namespace and attempt ownership before a bounded retained-descriptor read. */
-    @Synchronized
-    internal fun readArtifact(jobId: String, relativePath: String, maximumBytes: Long,
-        distinguishInitialAbsence: Boolean = false): decompengine.repair.StableRegularFile {
-        requireInitializedRead()
+    /** A legacy attachment names its report directory explicitly. Never select the latest attempt as a fallback. */
+    internal fun readPublishedValidationPrimary(jobId: String, relativePath: String, sourcePath: String,
+        cancellationCheck: () -> Unit): ByteArray {
         val segments = canonicalReportSegments(relativePath)
-        if (segments[1] == "runs") getAttempt(jobId, segments[2]) else presentation(jobId)
-        return store.readArtifact(jobId, relativePath, maximumBytes, distinguishInitialAbsence)
+        val runId = segments[2].takeIf { segments[1] == "runs" }
+        val prefix = if (runId == null) "reports" else "reports/runs/$runId"
+        if (relativePath != "$prefix/source-tree/$sourcePath") webArtifactUnavailable()
+        synchronized(this) {
+            requireInitializedRead()
+            if (runId == null) presentation(jobId) else getAttempt(jobId, runId)
+        }
+        val history = store.readRecordedRepairHistory(jobId, runId, cancellationCheck)
+        // The diagnostic reader maps failed captures to unavailable. Preserve a latched request deadline.
+        cancellationCheck()
+        val graph = history.snapshot ?: webArtifactUnavailable()
+        val reference = decompengine.repair.recordedRepairArtifactReference(graph.corpusSha256, sourcePath)
+        val observations = graph.runs.asSequence().mapNotNull { it.baselineValidationObservation } +
+            graph.attempts.asSequence().mapNotNull { it.validationObservation } +
+            sequenceOf(graph.pending?.validationObservation).filterNotNull()
+        val diagnostics = graph.runs.asSequence().mapNotNull { it.validationDiagnostic }.map {
+            decompengine.repair.RepairRecordedValidationObservedArtifact(it.receipt, it.receiptSha256, it.receiptBytes)
+        }
+        val primary = (observations.map { it.primary } + diagnostics).firstOrNull { it.artifact == reference }
+            ?: webArtifactUnavailable()
+        val captured = try {
+            readArtifact(jobId, relativePath, primary.bytes, cancellationCheck = cancellationCheck)
+        } catch (_: decompengine.repair.RepairBudgetExceededException) {
+            webArtifactChanged()
+        }
+        if (captured.bytes.size.toLong() != primary.bytes || captured.sha256 != primary.sha256) webArtifactChanged()
+        return captured.bytes
+    }
+
+    /** Validate the report namespace and attempt ownership before a bounded retained-descriptor read. */
+    internal fun readArtifact(jobId: String, relativePath: String, maximumBytes: Long,
+        distinguishInitialAbsence: Boolean = false, cancellationCheck: () -> Unit = {}): decompengine.repair.StableRegularFile {
+        synchronized(this) {
+            requireInitializedRead()
+            val segments = canonicalReportSegments(relativePath)
+            if (segments[1] == "runs") getAttempt(jobId, segments[2]) else presentation(jobId)
+        }
+        // As in streamRunArtifact, the store pins and revalidates the path without blocking unrelated jobs.
+        return store.readArtifact(jobId, relativePath, maximumBytes, distinguishInitialAbsence, cancellationCheck)
     }
 
     @Synchronized

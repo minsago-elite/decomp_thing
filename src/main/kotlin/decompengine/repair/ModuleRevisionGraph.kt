@@ -157,7 +157,10 @@ data class RepairResourceBudget(
 class RepairBudgetExceededException(message: String) : IllegalArgumentException(message)
 
 /** A contained stable read found no admissible regular file (missing, linked, special or escaping). */
-internal class StableFileUnavailableException(message: String) : IllegalArgumentException(message)
+internal open class StableFileUnavailableException(message: String) : IllegalArgumentException(message)
+
+/** The initial descriptor-relative open of the hash target returned ENOENT. */
+internal class StableHashTargetAbsentException : StableFileUnavailableException("stable hash target is unavailable")
 
 /** A contained stable read observed its file or a path binding change; nothing read may be used. */
 internal class StableFileChangedException(message: String) : IllegalArgumentException(message)
@@ -7442,16 +7445,56 @@ internal fun hashStableRegularFile(
     val directories = mutableListOf<decompengine.acp.LinuxDescriptor>()
     var authorized: decompengine.acp.LinuxDescriptor? = null
     var readable: decompengine.acp.LinuxDescriptor? = null
+    // ENOENT only proves absence if the selected path still names the pinned prefix.
+    fun confirmAbsence(): Nothing {
+        cancellationCheck()
+        val reopened = mutableListOf<LinuxDescriptor>()
+        try {
+            var parent = openRepairRootDirectory(base)
+            reopened += parent
+            requireUnchanged(parent.identity == directories.first().identity) { "stable hash root changed" }
+            for (index in 1 until directories.size) {
+                parent = LinuxFilesystemSyscalls.openDirectoryAt(parent.fd, parts[index - 1])
+                reopened += parent
+                requireUnchanged(parent.identity == directories[index].identity) { "stable hash directory changed" }
+            }
+            LinuxFilesystemSyscalls.openPathAtOrNull(parent.fd, parts[directories.size - 1])?.use {
+                throw StableFileChangedException("stable hash target appeared during revalidation")
+            }
+        } catch (failure: decompengine.acp.LinuxSyscallException) {
+            if (failure.errno !in setOf(LinuxFilesystemSyscalls.ENOENT, LinuxFilesystemSyscalls.ENOTDIR, LinuxFilesystemSyscalls.ELOOP)) throw failure
+            throw StableFileChangedException("stable hash prefix changed").apply { initCause(failure) }
+        } finally {
+            reopened.asReversed().forEach { it.close() }
+        }
+        cancellationCheck()
+        throw StableHashTargetAbsentException()
+    }
     try {
         var parent = openRepairRootDirectory(base)
         directories += parent
         parts.dropLast(1).forEach { segment ->
             cancellationCheck()
-            parent = LinuxFilesystemSyscalls.openDirectoryAt(parent.fd, segment)
+            parent = try {
+                LinuxFilesystemSyscalls.openDirectoryAt(parent.fd, segment)
+            } catch (failure: decompengine.acp.LinuxSyscallException) {
+                if (failure.errno == LinuxFilesystemSyscalls.ENOENT) confirmAbsence()
+                if (failure.errno == LinuxFilesystemSyscalls.ENOTDIR || failure.errno == LinuxFilesystemSyscalls.ELOOP) {
+                    throw StableFileChangedException("stable hash path no longer names a directory").apply { initCause(failure) }
+                }
+                throw failure
+            }
             directories += parent
         }
-        authorized = LinuxFilesystemSyscalls.openRegularFileAtOrNull(parent.fd, parts.last())
-            ?: throw StableFileUnavailableException("stable hash target is unavailable")
+        authorized = try {
+            LinuxFilesystemSyscalls.openRegularFileAtOrNull(parent.fd, parts.last())
+                ?: confirmAbsence()
+        } catch (failure: java.io.IOException) {
+            if (failure !is decompengine.acp.LinuxNamedRegularFileReplacedException &&
+                failure !is decompengine.acp.LinuxNamedFileNotRegularException &&
+                failure !is decompengine.acp.LinuxNamedRegularFileDisappearedException) throw failure
+            throw StableFileChangedException("stable hash target changed during authentication").apply { initCause(failure) }
+        }
         readable = LinuxFilesystemSyscalls.openReadableFrom(authorized)
         requireUnchanged(readable.identity == authorized.identity) { "stable hash descriptor identity changed" }
         validateMetadata(readable)

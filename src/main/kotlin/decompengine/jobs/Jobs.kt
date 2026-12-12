@@ -10,6 +10,7 @@ import decompengine.oracle.core.OracleJson
 import decompengine.oracle.core.StrictJsonLimits
 import decompengine.oracle.core.StrictJsonException
 import decompengine.project.ArchiveTransportLayout
+import decompengine.repair.StableFileChangedException
 import decompengine.repair.StableRegularFile
 import decompengine.repair.readStableJobMetadataFile
 import decompengine.repair.readStableRegularFile
@@ -306,6 +307,7 @@ class JobStore internal constructor(
         relativePath: String,
         maximumBytes: Long,
         distinguishInitialAbsence: Boolean = false,
+        cancellationCheck: () -> Unit = {},
     ): StableRegularFile {
         jobDirectory(jobId)
         require(relativePath.startsWith("reports/") && relativePath.length <= 4096 &&
@@ -315,7 +317,7 @@ class JobStore internal constructor(
             }
         ) { "artifact path must be a canonical report path" }
         return contained("artifact", preserveInitialAbsence = distinguishInitialAbsence) {
-            readStableRegularFile(root, "$jobId/$relativePath", maximumBytes).requireSingleName("artifact")
+            readStableRegularFile(root, "$jobId/$relativePath", maximumBytes, cancellationCheck = cancellationCheck).requireSingleName("artifact")
         }
     }
 
@@ -472,12 +474,12 @@ class JobStore internal constructor(
             // Refuse growth before a chunk past the initially authorized size is hashed or consumed, so byte ceilings
             // and page budgets cannot be exceeded while waiting for the final size revalidation.
             decompengine.repair.hashStableRegularFile(root, "$jobId/$relativePath", { size -> authorized = size; declaredSize(size) },
-                { _, total -> require(total <= authorized) { "artifact grew while it was read" } },
+                { _, total -> if (total > authorized) throw StableFileChangedException("artifact grew while it was read") },
                 cancellationCheck,
                 // Descriptor pinning contains the path, not the inode: refuse a second name (hard link to bytes
                 // owned elsewhere) before any byte is declared or consumed, as the bounded readers do.
                 validateMetadata = { descriptor ->
-                    if (descriptor.identity.linkCount != 1) throw JobStoreException("artifact has more than one filesystem name")
+                    if (descriptor.identity.linkCount != 1) throw StableFileChangedException("artifact has more than one filesystem name")
                 },
                 consumeBytes = consume)
         } catch (_: IOException) {

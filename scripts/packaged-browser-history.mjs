@@ -259,7 +259,8 @@ export async function qualifyHistory({ fixture, makeTarget, cdp, evaluate, ready
     if (!url.pathname.endsWith('/artifacts')) return;
     catalogReads++;
     if (request.method === 'GET' && url.origin === browserOrigin && url.pathname === catalogEndpoint &&
-        url.searchParams.size === 2 && url.searchParams.get('runId') === 'run_fixture_3' && url.searchParams.get('limit') === '50') matchingCatalogReads++;
+        url.searchParams.size === 3 && url.searchParams.get('include') === 'validation-receipt' &&
+        url.searchParams.get('runId') === 'run_fixture_3' && url.searchParams.get('limit') === '50') matchingCatalogReads++;
   }, tab.sessionId);
   try {
     await evaluate(tab, `(${artifactLink}).click()`);
