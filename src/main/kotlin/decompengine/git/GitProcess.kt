@@ -214,6 +214,10 @@ data class GitInvocation(
             require(arguments == listOf("exists", "refs/stash")) { "Only stash reflog existence checks are allowlisted" }
             require(allowedExitCodes == setOf(0, 1) && !truncateStdout) { "Stash reflog checks must use closed exits and complete output" }
         }
+        if (subcommand == "worktree") {
+            require(arguments.firstOrNull() in setOf("add", "remove")) { "Only managed work-tree operations are allowlisted" }
+            require(gitDir != null && workTree == null && !truncateStdout) { "Work-tree operations require a common Git directory and complete output" }
+        }
     }
 
     companion object {
@@ -221,7 +225,7 @@ data class GitInvocation(
         val SUBCOMMANDS = setOf(
             "version", "init", "config", "check-ref-format", "rev-parse", "symbolic-ref", "for-each-ref",
             "status", "read-tree", "fsck", "cat-file", "ls-files", "ls-tree", "check-ignore", "update-ref", "reflog",
-            "log", "diff", "diff-tree", "rm", "reset", "write-tree", "commit-tree", "hash-object", "update-index",
+            "log", "diff", "diff-tree", "rm", "reset", "write-tree", "commit-tree", "hash-object", "update-index", "switch", "worktree", "rev-list",
         )
         val VARIABLES = setOf("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE",
             "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE", "GIT_INDEX_FILE")

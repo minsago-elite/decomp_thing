@@ -110,6 +110,8 @@ internal class WebApiController(
         "jobs/[^/]+/runs/[^/]+/queue-position",
         "jobs/[^/]+/repositories(?:/[^/]+(?:/operations(?:/[^/]+)?)?)?",
         "jobs/[^/]+/repositories/[^/]+/(?:status|history|diff|refs)",
+        "jobs/[^/]+/repositories/[^/]+/worktrees(?:/[^/]+)?",
+        "jobs/[^/]+/repositories/[^/]+/(?:provenance|exports)/[^/]+",
         "jobs/[^/]+/(?:deletion-preview|operations/[^/]+)",
         "jobs/[^/]+/runs/[^/]+/revisions/[^/]+/source-search",
         "jobs/[^/]+/runs/[^/]+/revisions/[^/]+/source-diff(?:/(?:file|patch))?",
@@ -223,7 +225,7 @@ internal class WebApiController(
                     }
                 }
                 resource == "agent/preflight" -> agentPreflights.handle(exchange)
-                resource.matches(Regex("jobs/[^/]+/repositories(?:/[^/]+(?:/operations(?:/[^/]+)?|/(?:status|history|diff|refs))?)?")) -> gitRoutes.handle(exchange, resource.split('/'))
+                resource.matches(Regex("jobs/[^/]+/repositories(?:/[^/]+(?:/operations(?:/[^/]+)?|/(?:status|history|diff|refs)|/worktrees(?:/[^/]+)?|/(?:provenance|exports)/[^/]+)?)?")) -> gitRoutes.handle(exchange, resource.split('/'))
                 resource == "storage" || resource == "storage/maintenance-preview" -> lifecycle.storage(exchange, resource != "storage")
                 resource.matches(Regex("jobs/[^/]+/deletion-preview")) -> lifecycle.deletionPreview(exchange, resource.split('/')[1])
                 resource.matches(Regex("jobs/[^/]+/operations/[^/]+")) -> {

@@ -354,6 +354,7 @@ class WebJobService(
     } else null
     private val configuredQueueCapacity = queueCapacity
     private val workflowExecutor = executor ?: ownedExecutor!!
+    internal val gitWorkspaceLeases = decompengine.git.GitWorkspaceLeases()
     private val active = mutableMapOf<String, OwnedTask>()
     // Identity token, not a counter: detects even a legacy start/finish wholly inside a row read.
     // Conservatively invalidate in-flight rows on any legacy admission; retain no per-job history.
@@ -1367,6 +1368,15 @@ class WebJobService(
             is WorkflowJobInspection.Unavailable -> "unknown" to null
         }
 
+    /** Every attempt of a job and whether it is still active, for Git work-tree leases. */
+    @Synchronized
+    internal fun gitRunActivity(jobId: String): Map<String, Boolean> = when (val inspected = inspectDurableJob(jobId)) {
+        is WorkflowJobInspection.Available -> inspected.snapshot.attempts.associate { it.runId to !it.state.terminal } +
+            (active[jobId]?.let { task -> mapOf((if (task is DurableTask) task.attempt.runId else "legacy-task") to true) } ?: emptyMap())
+        is WorkflowJobInspection.Unavailable -> throw decompengine.git.ManagedGitException("WORKTREE_BUSY",
+            "Workflow ownership could not be inspected. Nothing was changed; restore job storage before retrying.")
+    }
+
     /** Shared fixed-path journal read for both HTTP adapters; absence is not empty history. */
     @Synchronized
     internal fun readProgressJournal(jobId: String, runId: String? = null): ByteArray {
@@ -1587,63 +1597,69 @@ class WebJobService(
 
     @Synchronized
     fun start(jobId: String, workflow: WebWorkflow): WebWorkflowAdmission {
-        if (closed || stopping || uploads.isNotEmpty()) return WebWorkflowAdmission.Unavailable
-        if (publicationFailures.isNotEmpty()) return WebWorkflowAdmission.Unavailable
-        val owner = writableStore()
-        val record = inspectStoredJob(owner, jobId) as? WorkflowJobInspection.Available ?: return WebWorkflowAdmission.Unavailable
-        if (active.containsKey(jobId)) return WebWorkflowAdmission.AlreadyRunning
-        // Legacy shared report locations cannot be used to write into a job with durable history.
-        if (record.snapshot.attempts.isNotEmpty()) return WebWorkflowAdmission.Unavailable
-        store.get(jobId)
-        val task = LegacyTask(jobId, workflow)
-        legacyListingEpoch = Any()
-        invalidateDashboardCollection()
-        active[jobId] = task
+        val lease = gitWorkspaceLeases.tryWorkflowAdmission(jobId) ?: return WebWorkflowAdmission.Unavailable
         try {
-            store.updateStatus(jobId, "queued", "Waiting for a legacy workflow worker; attempt provenance is unavailable")
-            workflowExecutor.execute(task)
-        } catch (_: RejectedExecutionException) {
-            task.finish("failed", "Workflow capacity is unavailable; retry when a worker is available")
-            return WebWorkflowAdmission.Unavailable
-        } catch (failure: Throwable) {
-            try { task.finish("failed", "Workflow could not be scheduled; retry when a worker is available") }
-            catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
-            throw failure
-        }
-        return WebWorkflowAdmission.Started(jobId)
+            if (closed || stopping || uploads.isNotEmpty()) return WebWorkflowAdmission.Unavailable
+            if (publicationFailures.isNotEmpty()) return WebWorkflowAdmission.Unavailable
+            val owner = writableStore()
+            val record = inspectStoredJob(owner, jobId) as? WorkflowJobInspection.Available ?: return WebWorkflowAdmission.Unavailable
+            if (active.containsKey(jobId)) return WebWorkflowAdmission.AlreadyRunning
+            // Legacy shared report locations cannot be used to write into a job with durable history.
+            if (record.snapshot.attempts.isNotEmpty()) return WebWorkflowAdmission.Unavailable
+            store.get(jobId)
+            val task = LegacyTask(jobId, workflow)
+            legacyListingEpoch = Any()
+            invalidateDashboardCollection()
+            active[jobId] = task
+            try {
+                store.updateStatus(jobId, "queued", "Waiting for a legacy workflow worker; attempt provenance is unavailable")
+                workflowExecutor.execute(task)
+            } catch (_: RejectedExecutionException) {
+                task.finish("failed", "Workflow capacity is unavailable; retry when a worker is available")
+                return WebWorkflowAdmission.Unavailable
+            } catch (failure: Throwable) {
+                try { task.finish("failed", "Workflow could not be scheduled; retry when a worker is available") }
+                catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
+                throw failure
+            }
+            return WebWorkflowAdmission.Started(jobId)
+        } finally { lease.close() }
     }
 
     @Synchronized
     fun startDurable(jobId: String, expectedJobVersion: String, request: DurableWebWorkflowRequest): DurableWebWorkflowAdmission {
-        if (uploads.isNotEmpty()) return DurableWebWorkflowAdmission.Unavailable("UPLOAD_CAPACITY")
-        if (closed || stopping) return DurableWebWorkflowAdmission.Unavailable("SERVICE_STOPPED")
-        if (publicationFailures.isNotEmpty()) return DurableWebWorkflowAdmission.Unavailable("RECOVERY_REQUIRED")
-        val registration = registrationFor(request.workflow, request.harnessCapabilityId)
-            ?: return DurableWebWorkflowAdmission.Unsupported(request.workflow)
-        val owner = writableStore()
-        val view = inspectStoredJob(owner, jobId) as? WorkflowJobInspection.Available
-            ?: throw WebJobServiceException("JOB_RECORD_UNAVAILABLE", "The job record is unavailable; inspect its storage diagnostic.")
-        val publicVersion = webJob(presentation(jobId)).getValue("version").jsonPrimitive.content
-        if (publicVersion != expectedJobVersion) throw WorkflowStoreException("VERSION_CONFLICT", "The workflow version changed; refresh before starting another attempt.")
-        if (active.containsKey(jobId) || view.snapshot.attempts.any { !it.state.terminal }) return DurableWebWorkflowAdmission.AlreadyRunning
-        val inputSourceTree = selectInput(jobId, view.snapshot, registration.adapter.input, request.inputRevisionId)
-        val job = store.get(jobId)
-        val queued = owner.create(jobId, view.snapshot.version,
-            NewWorkflowAttempt(request.workflow, registration.limits, request.inputRevisionId,
-                harnessCapabilityId = registration.harnessCapabilityId, previousRunId = request.previousRunId))
-        val task = DurableTask(job, queued.attempt, registration.adapter, inputSourceTree = inputSourceTree)
-        invalidateDashboardCollection()
-        active[jobId] = task
-        try { workflowExecutor.execute(task) }
-        catch (_: RejectedExecutionException) {
-            task.finish(WorkflowTransition.Finish(WorkflowRunState.FAILED, WorkflowTerminalReason.REFUSED))
-            return DurableWebWorkflowAdmission.Unavailable("CAPACITY_UNAVAILABLE")
-        } catch (failure: Throwable) {
-            try { task.finish(WorkflowTransition.Finish(WorkflowRunState.FAILED, WorkflowTerminalReason.INFRASTRUCTURE_FAILED)) }
-            catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
-            throw failure
-        }
-        return DurableWebWorkflowAdmission.Started(jobId, queued.attempt.runId)
+        val lease = gitWorkspaceLeases.tryWorkflowAdmission(jobId) ?: return DurableWebWorkflowAdmission.Unavailable("WORKTREE_BUSY")
+        try {
+            if (uploads.isNotEmpty()) return DurableWebWorkflowAdmission.Unavailable("UPLOAD_CAPACITY")
+            if (closed || stopping) return DurableWebWorkflowAdmission.Unavailable("SERVICE_STOPPED")
+            if (publicationFailures.isNotEmpty()) return DurableWebWorkflowAdmission.Unavailable("RECOVERY_REQUIRED")
+            val registration = registrationFor(request.workflow, request.harnessCapabilityId)
+                ?: return DurableWebWorkflowAdmission.Unsupported(request.workflow)
+            val owner = writableStore()
+            val view = inspectStoredJob(owner, jobId) as? WorkflowJobInspection.Available
+                ?: throw WebJobServiceException("JOB_RECORD_UNAVAILABLE", "The job record is unavailable; inspect its storage diagnostic.")
+            val publicVersion = webJob(presentation(jobId)).getValue("version").jsonPrimitive.content
+            if (publicVersion != expectedJobVersion) throw WorkflowStoreException("VERSION_CONFLICT", "The workflow version changed; refresh before starting another attempt.")
+            if (active.containsKey(jobId) || view.snapshot.attempts.any { !it.state.terminal }) return DurableWebWorkflowAdmission.AlreadyRunning
+            val inputSourceTree = selectInput(jobId, view.snapshot, registration.adapter.input, request.inputRevisionId)
+            val job = store.get(jobId)
+            val queued = owner.create(jobId, view.snapshot.version,
+                NewWorkflowAttempt(request.workflow, registration.limits, request.inputRevisionId,
+                    harnessCapabilityId = registration.harnessCapabilityId, previousRunId = request.previousRunId))
+            val task = DurableTask(job, queued.attempt, registration.adapter, inputSourceTree = inputSourceTree)
+            invalidateDashboardCollection()
+            active[jobId] = task
+            try { workflowExecutor.execute(task) }
+            catch (_: RejectedExecutionException) {
+                task.finish(WorkflowTransition.Finish(WorkflowRunState.FAILED, WorkflowTerminalReason.REFUSED))
+                return DurableWebWorkflowAdmission.Unavailable("CAPACITY_UNAVAILABLE")
+            } catch (failure: Throwable) {
+                try { task.finish(WorkflowTransition.Finish(WorkflowRunState.FAILED, WorkflowTerminalReason.INFRASTRUCTURE_FAILED)) }
+                catch (cleanup: Throwable) { if (cleanup !== failure) failure.addSuppressed(cleanup) }
+                throw failure
+            }
+            return DurableWebWorkflowAdmission.Started(jobId, queued.attempt.runId)
+        } finally { lease.close() }
     }
 
     /** Transport availability is not runtime readiness. Existing receipts remain replayable
@@ -1682,39 +1698,43 @@ class WebJobService(
             throw WebJobServiceException(failure.code, "The recorded workflow start is unavailable. Refresh its state before retrying.", failure)
         }
         if (replay != null) return DurableWebWorkflowStartResult(replay.attempt, replayed = true)
-        if (stopping) throw WebJobServiceException("SERVICE_STOPPED", "The job service is stopping.")
-        if (uploads.isNotEmpty()) throw WebJobServiceException("UPLOAD_CAPACITY", "Upload capacity is currently in use.")
-        if (registrations.keys.none { it.first == request.workflow })
-            throw WebJobServiceException("WORKFLOW_UNAVAILABLE", "The requested workflow is unavailable.")
-        // The harness is an explicit choice: an unnamed or unknown option never falls back to another one.
-        val registration = registrations[request.workflow to request.harnessCapabilityId]
-            ?: throw WebJobServiceException("HARNESS_UNAVAILABLE", "The requested harness capability is unavailable.")
-        request.launchSelection?.let { selected ->
-            val launch = registration.adapter.launch
-            if (launch == null || selected.capabilityId != webWorkflowCapabilityId(registration.adapter) ||
-                selected.mode != launch.mode.wireName) {
-                throw WebJobServiceException("LAUNCH_SELECTION_UNAVAILABLE", "The selected workflow capability is unavailable.")
+        val lease = gitWorkspaceLeases.tryWorkflowAdmission(jobId) ?: throw WebJobServiceException("WORKTREE_BUSY",
+            "A Git checkout or work-tree removal owns this job. Wait for it to finish before starting a workflow.")
+        try {
+            if (stopping) throw WebJobServiceException("SERVICE_STOPPED", "The job service is stopping.")
+            if (uploads.isNotEmpty()) throw WebJobServiceException("UPLOAD_CAPACITY", "Upload capacity is currently in use.")
+            if (registrations.keys.none { it.first == request.workflow })
+                throw WebJobServiceException("WORKFLOW_UNAVAILABLE", "The requested workflow is unavailable.")
+            // The harness is an explicit choice: an unnamed or unknown option never falls back to another one.
+            val registration = registrations[request.workflow to request.harnessCapabilityId]
+                ?: throw WebJobServiceException("HARNESS_UNAVAILABLE", "The requested harness capability is unavailable.")
+            request.launchSelection?.let { selected ->
+                val launch = registration.adapter.launch
+                if (launch == null || selected.capabilityId != webWorkflowCapabilityId(registration.adapter) ||
+                    selected.mode != launch.mode.wireName) {
+                    throw WebJobServiceException("LAUNCH_SELECTION_UNAVAILABLE", "The selected workflow capability is unavailable.")
+                }
             }
-        }
-        if (!registration.admits(request.limits)) throw WebJobServiceException("WORKFLOW_LIMITS_UNAVAILABLE", "The requested workflow limits are unavailable.")
-        requirePrerequisites(registration.adapter, prerequisites)
-        if (owner == null) throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
-        val view = inspectStoredJob(owner, jobId) as? WorkflowJobInspection.Available
-            ?: throw WebJobServiceException("JOB_RECORD_UNAVAILABLE", "The job record is unavailable; inspect its storage diagnostic.")
-        val publicVersion = webJob(presentation(jobId)).getValue("version").jsonPrimitive.content
-        if (publicVersion != expectedJobVersion) throw WebJobServiceException("VERSION_CONFLICT", "The job version changed. Refresh before starting new work.")
-        if (active.containsKey(jobId) || view.snapshot.attempts.any { !it.state.terminal }) {
-            throw WebJobServiceException("ACTIVE_RUN", "This job already has an active workflow attempt.")
-        }
-        // Admission uses owned task accounting, never sampled executor telemetry.
-        if (active.size >= maximumInFlight) throw WebJobServiceException("CAPACITY_UNAVAILABLE", "Workflow capacity is currently full.")
-        val inputSourceTree = selectInput(jobId, view.snapshot, registration.adapter.input, request.inputRevisionId)
-        val job = store.get(jobId)
-        val admitted = publishStart(jobId) {
-            owner.createIdempotent(jobId, view.snapshot.version, request, requestKey, expectedJobVersion)
-        }
-        if (admitted.replayed) return DurableWebWorkflowStartResult(admitted.attempt, replayed = true)
-        return dispatchAdmitted(DurableTask(job, admitted.attempt, registration.adapter, inputSourceTree = inputSourceTree))
+            if (!registration.admits(request.limits)) throw WebJobServiceException("WORKFLOW_LIMITS_UNAVAILABLE", "The requested workflow limits are unavailable.")
+            requirePrerequisites(registration.adapter, prerequisites)
+            if (owner == null) throw WebJobServiceException("JOB_NOT_FOUND", "The requested job is unavailable.")
+            val view = inspectStoredJob(owner, jobId) as? WorkflowJobInspection.Available
+                ?: throw WebJobServiceException("JOB_RECORD_UNAVAILABLE", "The job record is unavailable; inspect its storage diagnostic.")
+            val publicVersion = webJob(presentation(jobId)).getValue("version").jsonPrimitive.content
+            if (publicVersion != expectedJobVersion) throw WebJobServiceException("VERSION_CONFLICT", "The job version changed. Refresh before starting new work.")
+            if (active.containsKey(jobId) || view.snapshot.attempts.any { !it.state.terminal }) {
+                throw WebJobServiceException("ACTIVE_RUN", "This job already has an active workflow attempt.")
+            }
+            // Admission uses owned task accounting, never sampled executor telemetry.
+            if (active.size >= maximumInFlight) throw WebJobServiceException("CAPACITY_UNAVAILABLE", "Workflow capacity is currently full.")
+            val inputSourceTree = selectInput(jobId, view.snapshot, registration.adapter.input, request.inputRevisionId)
+            val job = store.get(jobId)
+            val admitted = publishStart(jobId) {
+                owner.createIdempotent(jobId, view.snapshot.version, request, requestKey, expectedJobVersion)
+            }
+            if (admitted.replayed) return DurableWebWorkflowStartResult(admitted.attempt, replayed = true)
+            return dispatchAdmitted(DurableTask(job, admitted.attempt, registration.adapter, inputSourceTree = inputSourceTree))
+        } finally { lease.close() }
     }
 
     /** Once admitted durably, a scheduler refusal retains that run rather than inviting re-execution. */
@@ -2004,35 +2024,39 @@ class WebJobService(
             throw WebJobServiceException(failure.code, "The recorded recovery is unavailable. Refresh its state before retrying.", failure)
         }
         if (replay != null) return@withRecoveryInspection RecoveryStep.Done(DurableWebWorkflowStartResult(replay.attempt, replayed = true))
-        if (stopping) throw WebJobServiceException("SERVICE_STOPPED", "The job service is stopping.")
-        val view = inspectStoredJob(owner, jobId) as? WorkflowJobInspection.Available
-            ?: throw WebJobServiceException("JOB_RECORD_UNAVAILABLE", "The job record is unavailable; inspect its storage diagnostic.")
-        val predecessor = view.snapshot.attempts.singleOrNull { it.runId == runId }
-            ?: throw WebJobServiceException("RUN_NOT_FOUND", "The requested attempt does not belong to this job.")
-        if (predecessor.version != expectedRunVersion) throw WebJobServiceException("VERSION_CONFLICT", "The attempt changed. Read its current state before recovering it.")
-        if (predecessor.inputRevisionId != expectedInputRevisionId) {
-            throw WebJobServiceException("INPUT_REVISION_CONFLICT", "The attempt's recorded input differs from the expected input revision.")
-        }
-        val decision = when (val selected = recoveryDecision(jobId, view, predecessor, mode, observed)) {
-            is PendingInspection -> return@withRecoveryInspection selected
-            is RecoveryDecision.Refused -> throw WebJobServiceException(selected.code, "This attempt cannot be recovered in the requested mode.")
-            is RecoveryDecision.Admissible -> selected
-        }
-        // A new execution needs the same runtime prerequisites as a fresh start; replay above stays read-only.
-        requirePrerequisites(decision.registration.adapter, prerequisites)
-        // The successor keeps the predecessor's recorded (possibly lowered) limits; recovery never raises them.
-        if (!decision.registration.admits(predecessor.limits)) {
-            throw WebJobServiceException("WORKFLOW_LIMITS_UNAVAILABLE", "The attempt's recorded limits are no longer server-approved.")
-        }
-        val request = NewWorkflowAttempt(predecessor.workflow, predecessor.limits, predecessor.inputRevisionId,
-            decision.registration.harnessCapabilityId, predecessor.runId, decision.recovery, predecessor.launchSelection)
-        val job = store.get(jobId)
-        val admitted = publishStart(jobId) {
-            owner.createIdempotent(jobId, view.snapshot.version, request, requestKey, expectedRunVersion)
-        }
-        if (admitted.replayed) return@withRecoveryInspection RecoveryStep.Done(DurableWebWorkflowStartResult(admitted.attempt, replayed = true))
-        RecoveryStep.Done(dispatchAdmitted(DurableTask(job, admitted.attempt, decision.registration.adapter,
-            decision.inputSourceTree, predecessor)))
+        val lease = gitWorkspaceLeases.tryWorkflowAdmission(jobId) ?: throw WebJobServiceException("WORKTREE_BUSY",
+            "A Git checkout or work-tree removal owns this job. Wait for it to finish before recovering a workflow.")
+        try {
+            if (stopping) throw WebJobServiceException("SERVICE_STOPPED", "The job service is stopping.")
+            val view = inspectStoredJob(owner, jobId) as? WorkflowJobInspection.Available
+                ?: throw WebJobServiceException("JOB_RECORD_UNAVAILABLE", "The job record is unavailable; inspect its storage diagnostic.")
+            val predecessor = view.snapshot.attempts.singleOrNull { it.runId == runId }
+                ?: throw WebJobServiceException("RUN_NOT_FOUND", "The requested attempt does not belong to this job.")
+            if (predecessor.version != expectedRunVersion) throw WebJobServiceException("VERSION_CONFLICT", "The attempt changed. Read its current state before recovering it.")
+            if (predecessor.inputRevisionId != expectedInputRevisionId) {
+                throw WebJobServiceException("INPUT_REVISION_CONFLICT", "The attempt's recorded input differs from the expected input revision.")
+            }
+            val decision = when (val selected = recoveryDecision(jobId, view, predecessor, mode, observed)) {
+                is PendingInspection -> return@withRecoveryInspection selected
+                is RecoveryDecision.Refused -> throw WebJobServiceException(selected.code, "This attempt cannot be recovered in the requested mode.")
+                is RecoveryDecision.Admissible -> selected
+            }
+            // A new execution needs the same runtime prerequisites as a fresh start; replay above stays read-only.
+            requirePrerequisites(decision.registration.adapter, prerequisites)
+            // The successor keeps the predecessor's recorded (possibly lowered) limits; recovery never raises them.
+            if (!decision.registration.admits(predecessor.limits)) {
+                throw WebJobServiceException("WORKFLOW_LIMITS_UNAVAILABLE", "The attempt's recorded limits are no longer server-approved.")
+            }
+            val request = NewWorkflowAttempt(predecessor.workflow, predecessor.limits, predecessor.inputRevisionId,
+                decision.registration.harnessCapabilityId, predecessor.runId, decision.recovery, predecessor.launchSelection)
+            val job = store.get(jobId)
+            val admitted = publishStart(jobId) {
+                owner.createIdempotent(jobId, view.snapshot.version, request, requestKey, expectedRunVersion)
+            }
+            if (admitted.replayed) return@withRecoveryInspection RecoveryStep.Done(DurableWebWorkflowStartResult(admitted.attempt, replayed = true))
+            RecoveryStep.Done(dispatchAdmitted(DurableTask(job, admitted.attempt, decision.registration.adapter,
+                decision.inputSourceTree, predecessor)))
+        } finally { lease.close() }
     }
 
     /** Shared by starts and recovery commands: a declared prerequisite must hold in the supplied snapshot. */

@@ -451,6 +451,17 @@ object GitReads {
             cut, binary = false)
     }
 
+    /** Every branch and tag, page by page, up to [maximum]; identity lookups must not stop at one page. */
+    fun allRefs(runner: GitCommandRunner, gitDir: Path, format: GitObjectFormat, maximum: Int = 10_000): List<GitRefEntry> {
+        val refs = mutableListOf<GitRefEntry>()
+        while (refs.size < maximum) {
+            val (page, more) = refs(runner, gitDir, format, refs.size, 200)
+            refs += page
+            if (!more) return refs
+        }
+        throw GitRepositoryException("REPOSITORY_UNSUPPORTED", "The repository has more refs than the workbench resolves.")
+    }
+
     /**
      * The longest prefix of `bytes[0 until limit]` that does not end inside a UTF-8 sequence. Only a final
      * sequence the cut left incomplete is dropped; earlier bytes, including genuine U+FFFD, are kept as they are.
