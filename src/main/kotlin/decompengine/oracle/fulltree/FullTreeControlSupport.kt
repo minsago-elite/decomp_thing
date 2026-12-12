@@ -255,6 +255,7 @@ private data class MutationInvalidation(
     val readCount: Long = 0,
     val readOffset: Int = 0,
     val counterSaturated: Boolean = false,
+    val watchHistory: String? = null,
 )
 
 private class MutationDiagnostic(message: String) : RuntimeException(message, null, false, false)
@@ -299,6 +300,7 @@ private fun attachMutationDiagnostic(
         append(", readCount=").append(event.readCount)
         append(", readOffset=").append(event.readOffset)
         append(", counterSaturated=").append(event.counterSaturated)
+        event.watchHistory?.let { append(it) }
     }
     var bounded = message
     while (bounded.toByteArray(Charsets.UTF_8).size > MUTATION_DIAGNOSTIC_MAX_BYTES) {
@@ -992,6 +994,8 @@ internal class StableControlFile private constructor(
             }
 
             private const val INOTIFY_READ_BYTES = 64 * 1024
+            private const val MAX_RECENT_TRANSITIONS = 256
+            private const val MAX_REPORTED_TRANSITIONS = 8
             private const val MAX_RETIRED_WATCHES = 256
             private const val INOTIFY_EVENT_HEADER_BYTES = 4 * Int.SIZE_BYTES
             private const val INOTIFY_QUEUE_WATCH = -1
@@ -1030,6 +1034,8 @@ internal class StableControlFile private constructor(
         private val registrations = HashMap<Long, Registration>()
         private val watches = HashMap<Int, WatchBinding>()
         private val retiredWatches = HashMap<Int, RetiredWatch>()
+        private val transitions = ArrayDeque<WatchTransition>(MAX_RECENT_TRANSITIONS)
+        private var transitionWindowTruncated = false
 
         private class Registration(
             private val owner: MutationMonitor,
@@ -1076,6 +1082,39 @@ internal class StableControlFile private constructor(
             val counterSaturated: Boolean,
         )
 
+        private enum class Transition {
+            BOUND, SHARED, ADD_ERROR, REFUSED_ALIAS, REFUSED_RETIRED, REFUSED_INCOMPATIBLE,
+            RETIRED, RETIRE_CAPACITY, REMOVE_OK, REMOVE_ERROR, IGNORED_LIVE, IGNORED_RETIRED,
+        }
+
+        private data class WatchTransition(
+            val watch: Int,
+            val transition: Transition,
+            val kind: WatchKind,
+            val generation: Long,
+            val errno: Int,
+        )
+
+        private fun record(watch: Int, transition: Transition, kind: WatchKind, generation: Long, errno: Int = 0) {
+            if (transitions.size == MAX_RECENT_TRANSITIONS) {
+                transitions.removeFirst()
+                transitionWindowTruncated = true
+            }
+            transitions.addLast(WatchTransition(watch, transition, kind, generation, errno))
+        }
+
+        // A miss after global window eviction cannot establish that a descriptor was never
+        // registered. Within the window, report the most recent matches oldest to newest.
+        private fun watchHistory(watch: Int): String {
+            val recent = transitions.asReversed().asSequence().filter { it.watch == watch }
+                .take(MAX_REPORTED_TRANSITIONS + 1).toList()
+            val entries = recent.take(MAX_REPORTED_TRANSITIONS).asReversed().joinToString(",") {
+                "${it.transition}:${it.kind}@${it.generation}:${it.errno}"
+            }
+            return ", transitionWindowTruncated=$transitionWindowTruncated" +
+                ", matchingTransitionsOmitted=${recent.size > MAX_REPORTED_TRANSITIONS}, watchHistory=[$entries]"
+        }
+
         private enum class WatchKind { PARENT, FILE }
 
         @Synchronized
@@ -1117,8 +1156,10 @@ internal class StableControlFile private constructor(
                     )
                 }
                 if (parentWatch < 0) {
+                    val error = Native.getLastError()
+                    record(parentWatch, Transition.ADD_ERROR, WatchKind.PARENT, 0, error)
                     throw FullTreeControlException(
-                        "cannot register $label parent mutation watch (errno=${Native.getLastError()})",
+                        "cannot register $label parent mutation watch (errno=$error)",
                     )
                 }
                 val parentBinding = bind(parentWatch, WatchKind.PARENT, opened.id, label)
@@ -1133,8 +1174,14 @@ internal class StableControlFile private constructor(
                     )
                 }
                 if (fileWatch < 0 || fileWatch == parentWatch) {
+                    val error = Native.getLastError()
+                    if (fileWatch < 0) {
+                        record(fileWatch, Transition.ADD_ERROR, WatchKind.FILE, 0, error)
+                    } else {
+                        record(fileWatch, Transition.REFUSED_ALIAS, WatchKind.FILE, 0)
+                    }
                     throw FullTreeControlException(
-                        "cannot register $label file mutation watch (errno=${Native.getLastError()})",
+                        "cannot register $label file mutation watch (errno=$error)",
                     )
                 }
                 val fileBinding = bind(fileWatch, WatchKind.FILE, opened.id, label)
@@ -1201,6 +1248,7 @@ internal class StableControlFile private constructor(
         private fun bind(watch: Int, kind: WatchKind, registrationId: Long, label: String): WatchBinding {
             val retired = retiredWatches[watch]
             if (retired != null) {
+                record(watch, Transition.REFUSED_RETIRED, kind, 0)
                 val observation = observeEvent(watch, 0, 0, retired.kind.name, retired.generation)
                 markAllChanged(
                     observation,
@@ -1211,23 +1259,12 @@ internal class StableControlFile private constructor(
                 // be represented safely while queued records for the retired generation remain.
                 // Remove the newly returned watch best-effort; refusal remains authoritative even
                 // if this cleanup itself fails.
-                val removed = libc.inotify_rm_watch(descriptor, watch)
-                if (removed != 0) {
-                    val error = Native.getLastError()
-                    if (error != EINVAL) {
-                        val cleanupObservation = observeEvent(watch, 0, 0, "${kind.name}_REMOVE", 0L)
-                        markAllChanged(
-                            cleanupObservation,
-                            MutationInvalidationReason.REMOVE_WATCH_ERROR,
-                            MutationInvalidationScope.GLOBAL,
-                            error,
-                        )
-                    }
-                }
+                removeWatch(watch, kind, 0)
                 throw FullTreeControlException("$label mutation monitor reused a retired watch")
             }
             val binding = watches[watch]
             if (binding != null && binding.kind != kind) {
+                record(watch, Transition.REFUSED_INCOMPATIBLE, kind, 0)
                 val event = observeEvent(watch, 0, 0, binding.kind.name, binding.generation)
                 markAllChanged(
                     event,
@@ -1238,7 +1275,10 @@ internal class StableControlFile private constructor(
             }
             return watches.getOrPut(watch) {
                 WatchBinding(kind, allocateBindingGeneration())
-            }.also { it.registrations.add(registrationId) }
+            }.also {
+                it.registrations.add(registrationId)
+                record(watch, if (binding == null) Transition.BOUND else Transition.SHARED, kind, it.generation)
+            }
         }
 
         private fun allocateBindingGeneration(): Long {
@@ -1255,7 +1295,9 @@ internal class StableControlFile private constructor(
             watches.remove(watch)
             if (retiredWatches.size < MAX_RETIRED_WATCHES) {
                 retiredWatches[watch] = RetiredWatch(binding.kind, binding.generation)
+                record(watch, Transition.RETIRED, binding.kind, binding.generation)
             } else {
+                record(watch, Transition.RETIRE_CAPACITY, binding.kind, binding.generation)
                 retiredCapacityExceeded = true
                 val observation = observeEvent(watch, 0, 0, binding.kind.name, binding.generation)
                 markAllChanged(
@@ -1264,20 +1306,27 @@ internal class StableControlFile private constructor(
                     MutationInvalidationScope.GLOBAL,
                 )
             }
-            val result = libc.inotify_rm_watch(descriptor, watch)
-            if (result != 0) {
-                val error = Native.getLastError()
-                if (error != EINVAL) {
-                    val observation = observeEvent(watch, 0, 0, "${binding.kind.name}_REMOVE", binding.generation)
-                    markAllChanged(
-                        observation,
-                        MutationInvalidationReason.REMOVE_WATCH_ERROR,
-                        MutationInvalidationScope.GLOBAL,
-                        error,
-                    )
-                }
-            }
+            removeWatch(watch, binding.kind, binding.generation)
             runCatching { drain("stable control file") }
+        }
+
+        private fun removeWatch(watch: Int, kind: WatchKind, generation: Long) {
+            val result = libc.inotify_rm_watch(descriptor, watch)
+            if (result == 0) {
+                record(watch, Transition.REMOVE_OK, kind, generation)
+                return
+            }
+            val error = Native.getLastError()
+            record(watch, Transition.REMOVE_ERROR, kind, generation, error)
+            if (error != EINVAL) {
+                val observation = observeEvent(watch, 0, 0, "${kind.name}_REMOVE", generation)
+                markAllChanged(
+                    observation,
+                    MutationInvalidationReason.REMOVE_WATCH_ERROR,
+                    MutationInvalidationScope.GLOBAL,
+                    error,
+                )
+            }
         }
 
         private fun drain(label: String) {
@@ -1370,7 +1419,8 @@ internal class StableControlFile private constructor(
         ) {
             val binding = watches[watch]
             if (binding == null) {
-                if (watch in retiredWatches) {
+                val retired = retiredWatches[watch]
+                if (retired != null) {
                     if (nameLength > 0) {
                         val retiredName = buffer.getByteArray(
                             (offset + INOTIFY_EVENT_HEADER_BYTES).toLong(),
@@ -1386,17 +1436,22 @@ internal class StableControlFile private constructor(
                             )
                         }
                     }
-                    if (mask and IN_IGNORED != 0) retiredWatches.remove(watch)
+                    if (mask and IN_IGNORED != 0) {
+                        retiredWatches.remove(watch)
+                        record(watch, Transition.IGNORED_RETIRED, retired.kind, retired.generation)
+                    }
                     return
                 }
                 markAllChanged(
                     observation,
                     MutationInvalidationReason.UNKNOWN_WATCH,
                     MutationInvalidationScope.GLOBAL,
+                    watchHistory = watchHistory(watch),
                 )
                 return
             }
             if (mask and IN_IGNORED != 0) {
+                record(watch, Transition.IGNORED_LIVE, binding.kind, binding.generation)
                 binding.registrations.forEach {
                     markChanged(
                         registrations[it], observation, MutationInvalidationReason.BOUND_IGNORED,
@@ -1477,9 +1532,10 @@ internal class StableControlFile private constructor(
             errno: Int = 0,
             readCount: Long = 0,
             readOffset: Int = 0,
+            watchHistory: String? = null,
         ) {
             registrations.values.forEach {
-                markChanged(it, observation, reason, scope, "UNKNOWN", errno, readCount, readOffset)
+                markChanged(it, observation, reason, scope, "UNKNOWN", errno, readCount, readOffset, watchHistory)
             }
         }
 
@@ -1492,6 +1548,7 @@ internal class StableControlFile private constructor(
             errno: Int = 0,
             readCount: Long = 0,
             readOffset: Int = 0,
+            watchHistory: String? = null,
         ) {
             if (registration == null) return
             registration.changed = true
@@ -1533,6 +1590,7 @@ internal class StableControlFile private constructor(
                 readCount,
                 readOffset,
                 observation.counterSaturated,
+                watchHistory,
             )
         }
 

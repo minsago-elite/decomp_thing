@@ -15,7 +15,13 @@ export const stopOutcomeCopy = {
   PROCESS_INTERRUPTED: { label: 'Interrupted by a service stop', detail: 'The application stopped or restarted before the attempt reported an outcome.' },
 } as const satisfies Record<Reason, { label: string; detail: string }>;
 
+/** Readable recorded acceptance; the protocol value stays visible beside it as its recorded code. */
+export const acceptanceOutcomeCopy = {
+  'not-evaluated': 'Not evaluated', accepted: 'Accepted', rejected: 'Rejected', unknown: 'Unknown',
+} as const satisfies Record<Run['acceptance'], string>;
+
 export const attemptOutcomeCopy = {
+  acceptanceValue: '{label} ({code})',
   stopReason: 'Stop reason',
   stopDescription: '{label}. {detail} {recordedCode}',
   recordedCode: 'Recorded code {code}.',

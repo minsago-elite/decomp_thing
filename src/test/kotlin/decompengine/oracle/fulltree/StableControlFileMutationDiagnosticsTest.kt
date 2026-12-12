@@ -98,9 +98,88 @@ class StableControlFileMutationDiagnosticsTest {
                 fixture.adapter.events += payload
                 val failure = assertFailure { registration.call("requireQuiet", "fixture") }
                 assertTrue(diagnostic(failure).contains(reason), diagnostic(failure))
-                assertTrue(diagnostic(failure).contains(scope), diagnostic(failure))
+                val text = diagnostic(failure)
+                assertTrue(text.contains(scope), text)
+                assertEquals(reason == "reason=UNKNOWN_WATCH", text.contains("watchHistory="))
+                if (reason == "reason=UNKNOWN_WATCH") {
+                    assertTrue(text.endsWith("transitionWindowTruncated=false, matchingTransitionsOmitted=false, watchHistory=[]"), text)
+                }
                 registration.call("release")
             }
+        }
+    }
+
+    @Test
+    fun `unknown watch retains ordered retirement and refused reuse history for only its descriptor`() {
+        withMonitor { monitor, fixture ->
+            val original = monitor.register(fixture.parent, fixture.selected, "item.bin", 0, 1)
+            val shared = monitor.register(fixture.parent, fixture.selected, "item.bin", 0, 1)
+            val watch = fieldInt(original.value, "parentWatch")
+            val generation = fieldLong(original.value, "parentGeneration")
+            original.call("release")
+            fixture.adapter.removeErrors += 22
+            shared.call("release")
+
+            fixture.adapter.reuseNextWatchId = watch
+            val refused = assertFailure { monitor.register(fixture.parent, fixture.selected, "item.bin", 0, 1) }
+            assertTrue(diagnostic(refused).contains("reason=RETIRED_WATCH_REUSE"))
+            assertEquals(2, fixture.adapter.removeCalls.count { it == watch })
+            fixture.adapter.events += event(watch, 0x8000)
+            val guard = monitor.register(fixture.parent, fixture.selected, "item.bin", 0, 1)
+            fixture.adapter.events += event(watch, 0x40, "private-name")
+            val failure = assertFailure { guard.call("requireQuiet", "fixture") }
+            val text = diagnostic(failure)
+            assertEquals("fixture mutated while descriptor-bound bytes were in use", failure.message)
+            assertTrue(text.contains("reason=UNKNOWN_WATCH, scope=GLOBAL, mask=40, watch=$watch"), text)
+            assertTrue(text.contains("sequence=3,"), text)
+            assertTrue(text.endsWith("watchHistory=[BOUND:PARENT@$generation:0,SHARED:PARENT@$generation:0," +
+                "RETIRED:PARENT@$generation:0,REMOVE_ERROR:PARENT@$generation:22,REFUSED_RETIRED:PARENT@0:0," +
+                "REMOVE_OK:PARENT@0:0,IGNORED_RETIRED:PARENT@$generation:0]"), text)
+            assertTrue(!text.contains("private-name") && !text.contains("item.bin"))
+            assertTrue(text.toByteArray().size <= 2048)
+            guard.call("release")
+        }
+    }
+
+    @Test
+    fun `recent matches are capped and live ignored is distinct from retired ignored`() {
+        withMonitor { monitor, fixture ->
+            val shared = List(12) { monitor.register(fixture.parent, fixture.selected, "item.bin", 0, 1) }
+            val watch = fieldInt(shared.first().value, "fileWatch")
+            val generation = fieldLong(shared.first().value, "fileGeneration")
+            fixture.adapter.events += event(watch, 0x8000)
+            val ignored = assertFailure { shared.first().call("requireQuiet", "fixture") }
+            assertTrue(diagnostic(ignored).contains("reason=BOUND_IGNORED"))
+            assertTrue(!diagnostic(ignored).contains("watchHistory="))
+            fixture.adapter.uniqueWatchIds = true
+            val guard = monitor.register(fixture.parent, fixture.selected, "item.bin", 0, 1)
+            fixture.adapter.events += event(watch, 0x40)
+            val text = diagnostic(assertFailure { guard.call("requireQuiet", "fixture") })
+            val expected = List(7) { "SHARED:FILE@$generation:0" } + "IGNORED_LIVE:FILE@$generation:0"
+            assertTrue(text.contains("reason=UNKNOWN_WATCH, scope=GLOBAL"), text)
+            assertTrue(text.endsWith("transitionWindowTruncated=false, matchingTransitionsOmitted=true, " +
+                "watchHistory=[${expected.joinToString(",")}]"), text)
+            shared.forEach { it.call("release") }
+            guard.call("release")
+        }
+    }
+
+    @Test
+    fun `evicted descriptor history is reported as incomplete and still refuses globally`() {
+        withMonitor { monitor, fixture ->
+            fixture.adapter.uniqueWatchIds = true
+            fixture.adapter.beforeRemoveWatch = { watch -> fixture.adapter.events += event(watch, 0x8000) }
+            val original = monitor.register(fixture.parent, fixture.selected, "item.bin", 0, 1)
+            val watch = fieldInt(original.value, "parentWatch")
+            original.call("release")
+            // Each pair contributes eight transitions, including removal and retired IGNORED.
+            repeat(32) { monitor.register(fixture.parent, fixture.selected, "item.bin", 0, 1).call("release") }
+            val guard = monitor.register(fixture.parent, fixture.selected, "item.bin", 0, 1)
+            fixture.adapter.events += event(watch, 0x40)
+            val text = diagnostic(assertFailure { guard.call("requireQuiet", "fixture") })
+            assertTrue(text.contains("reason=UNKNOWN_WATCH, scope=GLOBAL"), text)
+            assertTrue(text.endsWith("transitionWindowTruncated=true, matchingTransitionsOmitted=false, watchHistory=[]"), text)
+            guard.call("release")
         }
     }
 
