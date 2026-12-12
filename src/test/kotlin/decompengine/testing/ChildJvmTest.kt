@@ -194,6 +194,9 @@ class ChildJvmTest {
             "oracle/behavior/LlvmBehaviorNativeRuntimeMeasurementV2Test.kt :: run :: command" to (1 to PRIVATE_ROOT),
             "oracle/behavior/LlvmBehaviorNativeRuntimeMeasurementV2Test.kt :: runChild :: command" to (1 to PRIVATE_ROOT),
             "oracle/externalcalls/IndependentExternalCallWorkerV1Test.kt :: freshWorker :: Path.of(System.getProperty(\"java.home\"),\"bin/java\").toString()" to (1 to PRIVATE_ROOT),
+            // Both calls launch Bubblewrap with /bin/true or the fixed Python visibility canary.
+            // The separate protocol fixture serializes a Java command without launching it.
+            "oracle/fulltree/ContainedCommandRetainedInputVisibilityTest.kt :: run :: command" to (1 to NON_JDK),
             "oracle/fulltree/FullTreeFunctionObservationIsolatedRunnerTest.kt :: `fresh JNA bootstrap stays inside exact temporary directory without creating home caches` :: listOf(javaExecutable.toString(), ChildJvm.NO_PERF_DATA,\"-Duser.home=\$run\") + arguments + listOf(\"-classpath\", jnaJar.toString(),\"com.sun.jna.Native\")" to (1 to PRIVATE_ROOT),
             "oracle/fulltree/FullTreeFunctionObservationIsolatedRunnerTest.kt :: availableConfiguration :: systemctl.toString()" to (1 to NON_JDK),
             "oracle/fulltree/FullTreeFunctionObservationIsolatedRunnerTest.kt :: runTestSystemctl :: listOf(configuration.scopeInspectorExecutable.toString(),\"--user\") + arguments" to (1 to NON_JDK),
