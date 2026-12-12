@@ -1641,11 +1641,34 @@ without a body. Range and conditional HTTP headers are explicitly unsupported on
 routes; bounded JSON offsets provide the chunk operation.
 
 Each chunk currently verifies a complete bounded file before returning its range.
-No timing, RSS, physical deep-path or actual HTTP/browser qualification is inferred
-from captured-byte controls. General viewer qualification, all-manifest/log/report
-families, local highlighting and full D0 physical budgets remain open. Bootstrap
-source chunk advertising reports the enforced 131,072-byte range ceiling; it does not
-qualify those gates.
+Bootstrap advertises the enforced 131,072-byte range ceiling. The packaged source
+journey exercises the served file families, attempt logs, historical clipboard
+ranges and local highlighting. Physical D0 timing, RSS and deep-path workload
+qualification remains open.
+
+### Served source file families
+
+The server serves source files only for the families declared by its built-in
+generated-C profiles (`generated-c-make-v1` and `generated-c-ninja-v1`, plus their
+evidence-only variants). Every family is declared UTF-8 text, `VIEWABLE` and
+`ARCHIVE_PAYLOAD`, so each has bounded previews and a complete download:
+
+| Family | Recorded paths | Commitment |
+| --- | --- | --- |
+| C implementation | `src/main.c`, `src/modules/{module}.c` | source input |
+| C headers | `include/decomp_types.h`, `include/modules/{module}.h`, `src/modules/{module}_internal.h` | source input |
+| Build definition | `Makefile` (Make) or `build.ninja` (Ninja) | source input |
+| JSON reports | `reports/modules/{module}.json`, `reports/agent-executions/{module}.json`, `reports/program_model.json`, `reports/module_plan.json`, `reports/confidence.json`, `reports/toolchain.json` | manifest digest |
+| Markdown note | `UNRESOLVED.md`, shown as plain text | manifest digest |
+
+No profile declares C++ sources or a binary family, so `declared-binary` is unreachable
+for served generated trees. Malformed UTF-8 in a declared text file selects
+`invalid-utf8`. Valid UTF-8 containing controls such as NUL stays in text view with
+visible control markers. A line over 256 KiB selects `line-too-long`. Build logs
+are not source files. They are attempt artifacts, read through the attempt build-log
+range and content routes described in [Attempt build log ranges](#attempt-build-log-ranges).
+`WebRevisionSourceContentTest` pins this family list. Adding a family must change
+that test and this table together.
 
 ### Explicit source download digest observation
 
@@ -2074,14 +2097,27 @@ through directories, previews, line links with reload, inert markup, the invalid
 fallback, JSON and Markdown manifest entries, the bundled highlight worker (its URL must be
 the packaged `assets/highlight.worker-*.js`; it exits after one answer and is terminated
 when the viewer is left while it is pending) and the parent comparison with its patch at
-320 px. Physical D0 timing/memory/workload budgets remain open.
+320 px. It also opens one file of every served family. The journey reloads a historical link to line 20, then reads the
+native clipboard after copying lines 20–219 and again after advancing to lines 220–245
+in the same loaded range. Each copy must match the corresponding fixture bytes,
+including LF line endings, tabs and zero-width characters where present. On the
+header fixture, the 64 KiB boundary falls inside `é`. The next UTF-8 range begins
+at byte 65,535, continues line 3 and includes line 4. The complete header
+download preserves the original bytes. The journey also downloads a C
+file with its committed-digest headers, a binary file, and a file with a line over 256 KiB.
+It reads the binary file through the complete-range `invalid-utf8` hex view and the long
+line through bounded `line-too-long` hex ranges, neither of which offers a text copy. The
+attempt's build log is read through the attempt log view and its content attachment. It
+never appears in the source manifest listing. Physical D0 timing/memory/workload budgets
+remain open.
 
 ### Bounded source preview consumer
 
 When a runtime reports at least four source-chunk bytes, a viewable input within the
 8 MiB file ceiling offers an explicit preview button. Plain metadata navigation does
-not start a body read. Direct range links use the closed document query
-`?byte=O` or `?byte=O&line=L` on the exact job/run/revision/file route. Offsets are
+not start a body read. On the exact job/run/revision/file route, a pinned line
+link emits `?sourceSha256=S&metadataVersion=M&byte=O&line=L`. Byte-range links
+omit `line`. Unpinned links use `?byte=O` or `?byte=O&line=L`. Offsets are
 canonical decimal bytes, not character indices; a linked line must match the
 server's first LF-based line at that offset. Display labels never construct paths.
 The private file-metadata endpoint still receives no query.
@@ -2133,10 +2169,9 @@ No external rendering asset or new package is used.
 
 Pure Node DTO/string controls cover the range, identity, representation, Unicode,
 row and copy-span decisions, plus lexer/response and memory-only worker-owner
-lifetime controls. Actual source HTTP/browser/clipboard/focus/keyboard,
-packaged worker loading/termination and physical D0 workload/time/memory qualification remain
-outstanding. The current zero bootstrap limit remains unchanged, so this consumer
-does not activate previews against that report.
+lifetime controls. The packaged source journey above also exercises keyboard
+navigation and focus, clipboard writes, and worker loading and termination.
+Physical D0 workload, time and memory qualification remains open.
 
 ## Legacy session migration
 
