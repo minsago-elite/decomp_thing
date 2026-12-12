@@ -47,105 +47,82 @@ dependencies. Their own SHA-256 pins in `ghidra-bridge/build.gradle.kts` and
   Each file also gets exact-file trust for its signer. The Jackson and JUnit
   keys, and the Kotlin Libraries Release signing subkey, are in the committed
   keyring.
-- **Signatures where a key is available.** `verify-signatures` is on. When an
-  artifact's signing key is in
-  [`gradle/verification-keyring.keys`](../gradle/verification-keyring.keys), Gradle
-  verifies the signature as well as the checksum.
-- **Trusted keys scoped to exact files, with pinned signatures.** Gradle's
-  generator groups trusted keys by group or by regular expression, for example
-  `^org[.]junit($|([.].*))`. Under such a rule, a correctly signed but unpinned
-  version, classifier or metadata file would pass on its signature alone.
-  `scripts/gradle-verification-metadata.py finalize` rewrites every trusted key as
-  exact group, name, version and file entries for pinned files that have a
-  detached signature. It also turns each artifact-level `<pgp>` entry that Gradle
-  writes, such as those for `airbase-112.pom` and `apache-35.pom`, into an
-  exact-file trusted-key rule, and committed metadata may not keep one. `finalize`
-  fails rather than drop a signature that Gradle recorded for an artifact, or one
-  that the committed list already requires. [`gradle/verification-signatures.tsv`](../gradle/verification-signatures.tsv)
-  pins the SHA-256 of each of those `.asc` files, so a repository can't drop or
-  replace a signature that a rule relies on. The file has no `<trust>` entries and
-  no wildcard or regular-expression trust.
-- **Unavailable keys are ignored, not trusted.** An `ignored-key` entry is a
-  signing key that Gradle's default key servers couldn't supply when the metadata
-  was generated. Gradle then doesn't check that signature, and the artifact still
-  needs its SHA-256 pin. Key-server availability varies between runs, so `update`
-  can move keys between the keyring and the ignored list.
-- **No key-server or repository traffic for verification.** `key-servers` is
-  disabled and `keyring-format` is `armored`, so verification only reads the
-  committed keyring. The build's declared repositories are unchanged: the Gradle
-  Plugin Portal for plugins, and Maven Central.
+- **Exact signer and signature bytes.** Each signed file has an exact group,
+  name, version, filename and signing fingerprint in the verification XML.
+  `gradle/verification-signatures.tsv` pins the detached signature's SHA-256.
+  During admission, GnuPG reads the key packets in the committed armored ring,
+  verifies the detached signature over the checksum-pinned bytes and reports
+  both the full signing fingerprint and its primary key. A missing signature, an unknown signer, or a
+  different trusted key signing this file fails admission.
+- **Checksum-only exception.** `gradle/verification-unsigned.tsv` records
+  the exact checksum and reason for the Kotlin JVM Gradle plugin marker POM.
+  Removing both a trusted-key rule and its signature entry still fails unless
+  the file's identity and checksum match a reviewed exception.
+- **Configuration-specific versions.** The root and Ghidra bridge each have
+  a project and a buildscript lockfile. The root compiler classpath selects
+  Kotlin build tools 2.4.0 and ABI validation selects 2.4.21. Gradle's normal
+  online repository order remains Plugin Portal then Maven Central for plugins,
+  and Maven Central for project dependencies.
 
 ## Updating the metadata
 
-Update the metadata whenever a change adds, removes or upgrades a plugin or
-dependency, or changes how a configuration resolves. A build that resolves an
-unpinned artifact fails with `Dependency verification failed`.
+Use Java 21, GnuPG and the repository wrapper. Change the dependency declarations
+and authenticate the upstream release checksum and signing fingerprint. For a
+new signer, compare the full fingerprint with an independent publisher record
+before adding the public key to `gradle/verification-keyring.keys`. Record the
+evidence alongside the dependency change. Add a checksum-only exception only
+when the publisher supplies no detached signature.
 
-1. Make the dependency change.
-2. Regenerate the metadata from scratch, with an empty Gradle home beneath
-   `build/`:
+For each changed pin, download the published file and its detached signature
+independently of Gradle, using the repository that served the coordinate and
+the URL named in its Gradle Module metadata when one is present. Check the
+HTTPS redirect destination, byte length, SHA-256 and full signing fingerprint.
+The Plugin Portal's Kotlin JVM 2.4.0 marker has SHA-256 prefix
+`28c2750437b41957` and returns HTTP 404 for its signature. Maven Central serves
+a different signed marker at that coordinate, with prefix `d0bdc80cf58cfe20`.
+The plugin implementation's module bytes match across both repositories, but
+the Portal signature starts with `ed17323ffc5d8da7` and Central's starts with
+`7ef60661c2748f16`. Refreshing an existing release refuses a changed detached
+signature until its provenance is reviewed. For an unchanged artifact whose
+signer the generator omits, the updater carries forward its exact reviewed
+signer and rechecks the artifact checksum, signature checksum and signature.
 
-   ```sh
-   GRADLE_USER_HOME="$PWD/build/gradle-verification-home" \
-     scripts/gradle-dependency-verification.sh update
-   ```
+Run the update and review its diff.
 
-   This runs two passes, `--write-verification-metadata sha256,pgp --export-keys`
-   and then `--write-verification-metadata sha256`. Each resolves every resolvable
-   configuration of every project, including the plugin classpath. The first pass
-   fetches signing keys that the committed keyring doesn't have from Gradle's
-   default key servers and re-exports the keyring. Key discovery happens only in
-   this mode. `finalize` then merges the supplement, scopes the trusted keys to
-   exact files, pins their detached signatures from the Gradle home and disables
-   key servers. Finally, `update` runs `check` in a fresh, empty Gradle home, as CI
-   does after a cache miss.
-3. If that check's strict resolution fails because a file has no entry, the
-   generator missed a file that Gradle reads. To list every such file at once, run
-   `./gradlew --no-daemon --dependency-verification=lenient --init-script
-   scripts/gradle-resolve-all.init.gradle.kts help resolveAllConfigurations` with an
-   empty Gradle home. Verify each file independently, as for the existing entries.
-   Add it to `gradle/verification-supplement.tsv` with its signer and evidence,
-   and run `update` again.
-4. Review the diff of `gradle/verification-metadata.xml`,
-   `gradle/verification-keyring.keys`, `gradle/verification-signatures.tsv` and
-   the supplement. Check each new
-   coordinate and checksum against the upstream release, and each new key
-   fingerprint against the publisher's documented signing key.
-5. Commit the metadata, keyring, signature list, supplement and dependency change
-   together, and reference the issue.
+```sh
+scripts/gradle-dependency-verification.sh update
+git diff -- '*gradle.lockfile' 'gradle/verification-*' gradle/resolution-graphs.sha256
+```
 
-Both modes use `./gradlew --no-daemon` and honor `GRADLE_USER_HOME`. Extra
-arguments, such as resolver retry properties, go to every Gradle invocation.
-
-Don't run `--write-verification-metadata` by hand on the committed file. Gradle
-updates it incrementally, keeps entries the build no longer uses, and brings back
-group-wide trusted keys, which the check rejects.
+The script stages the working source under `build/` and obtains candidate bytes
+in a new Gradle home. It refreshes the project and plugin locks, generates
+SHA-256 and PGP metadata offline, and verifies every proposed
+signature against the pre-existing keyring. A second clean resolution checks
+the candidate policy before the script copies it back. Compare each changed
+coordinate, checksum, signer and graph with the intended release. If Gradle
+reads a parent POM or BOM that its generator omits, independently verify that
+file and record its identity and evidence in `gradle/verification-supplement.tsv`.
 
 ## Staleness check in CI
 
-The `gradle-dependency-verification` job in `.github/workflows/ci.yml` runs
-`scripts/gradle-dependency-verification.sh check` on every pull request and every
-master push, with an empty Gradle home. `check` doesn't contact key servers, and it
-fails on any of these:
+`scripts/gradle-dependency-verification.sh check` strictly resolves every
+resolvable configuration in each project and both buildscript classpaths. The
+per-configuration reports include component identities, requested and selected
+dependency edges, selected variants and SHA-256 values of external files.
+`gradle/resolution-graphs.sha256` pins the digest of each complete report.
+The online and exclusive-offline paths use the same expected reports.
 
-1. **Strict resolution.** `scripts/gradle-resolve-all.init.gradle.kts` resolves
-   every resolvable configuration of every project with
-   `--dependency-verification=strict`, and `help` resolves the plugin classpath.
-   Gradle's metadata generator resolves through lenient artifact views, so this
-   pass is what makes a resolution failure, or a file the generator missed, fail
-   the check. In an empty home it also catches files that Gradle reads only on a
-   cold resolution, such as the evicted BOM above.
-2. **Artifact pins.** A SHA-256-only regeneration from a configuration-only seed,
-   plus the supplement, must contain exactly the committed artifact names and
-   checksums. Signature metadata isn't compared, because which keys can be fetched
-   varies between runs. The check reports each missing, extra or changed pin.
-3. **Settings and trust rules.** `verify-metadata` and `verify-signatures` must be
-   on, key servers off and the keyring armored. The whole document must pass the
-   allowlist above, so it has no `<trust>`, `<also-trust>` or artifact-level
-   `<pgp>` entries. Every trusted-key rule must name exactly a group,
-   name, version and file that the metadata pins by SHA-256. Every trusted key must
-   be in the committed keyring, and `gradle/verification-signatures.tsv` must list
-   exactly the trusted files.
+The check verifies all artifact and signature bytes and compares a freshly
+generated SHA-256 inventory plus the supplemental pins to the committed
+inventory. A missing, extra or changed pin fails. The metadata generator runs
+in a repository-local copy so ordinary builds keep using the checked-in policy.
+To retain the complete graph reports from an individual strict resolution, run
+
+```sh
+DECOMP_GRADLE_RESOLUTION_REPORT="$PWD/build/resolution-reports" \
+  ./gradlew --no-daemon --dependency-verification=strict \
+    --init-script scripts/gradle-resolve-all.init.gradle.kts help resolveAllConfigurations
+```
 
 ## Archival image dependency repository
 
@@ -156,10 +133,12 @@ HTTP 429 throttling (#2013). It now resolves from a verified repository instead.
 A copy of Gradle's own dependency cache isn't safe to reuse. Gradle verifies the
 POM, Gradle Module and jar files it reads, but its serialized resolution metadata
 (`modules-2/metadata-*`) supplies parts of the dependency graph without an
-independent checksum. Version listings carry the same risk. The build resolves
-`kotlin-build-tools-impl` through a version range. Because 2.4.0 and 2.4.21 are
-both pinned, an altered version listing can change the selected version while
-strict verification still passes. The local controls below demonstrate this.
+independent checksum. Version listings carry the same risk. An altered version listing previously changed which signed
+`kotlin-build-tools-impl` release Gradle selected. The repository validator now
+rejects that listing and configuration-specific locks retain the selected
+version even when the listing omits 2.4.21. Run
+`scripts/test-gradle-locked-resolution.sh <verified-repository>` to exercise
+both checks with the actual pinned Kotlin artifacts.
 
 The verified repository holds only bytes that the committed metadata determines:
 
@@ -224,8 +203,17 @@ every Gradle output stay beneath the workspace `build/` directory.
 
 ## Local controls
 
-These checks ran in scratch copies of the repository beneath `build/`, each with
-its own Gradle home there:
+With project and buildscript locking enabled, the online and exclusive-offline
+runs produced 39 byte-identical reports. The locked repository admitted 206
+artifacts and 205 verified detached signatures, with manifest SHA-256
+`0313d4ae4d4418407dcdabfd69173b1429c0d3f23444f9810a281cae9870ece1`.
+The locked generator and a clean strict build both dropped four previously
+read Kotlin serialization 1.9.0 metadata files. Independent HTTPS downloads
+from the declared publication endpoints matched all 206 artifact digests and
+all 205 detached signature digests.
+
+The following results were recorded during development before dependency
+locking. Each scratch checkout and its Gradle home were beneath `build/`.
 
 | Control | Result |
 |---|---|
@@ -237,7 +225,7 @@ its own Gradle home there:
 | Adding the signed but unpinned `commons-compress-1.28.0-sources.jar` at a pinned coordinate | Failed with these exact-file rules; passed with the earlier coordinate-only rules |
 | Exclusive, offline `help resolveAllConfigurations` from the verified repository in an empty home | Passed. The module graph of every configuration matched the online resolution. |
 | Repository with an altered POM or `.module` | `validate-repository` failed, and strict Gradle failed |
-| Repository whose `kotlin-build-tools-impl` listing drops 2.4.21 | `validate-repository` failed. Without it, strict Gradle passed but selected 2.4.0, a different graph. |
+| Repository whose `kotlin-build-tools-impl` listing drops 2.4.21 (before configuration locking) | `validate-repository` failed. Without it, strict Gradle passed but selected 2.4.0, a different graph. |
 | Repository with an unpinned version directory, or a planted `modules-2/metadata-2.107` index | `validate-repository` failed. Gradle ignored both. |
 | `archival-gradle-install.sh` with the verified repository and a fresh Gradle home | `installDist` passed. The writable cache gained only Gradle's own copies of the two files whose `.module` URL differs from their name. |
 | `check --offline` from the validated repository in an empty Gradle home, the CI cache-hit path | Passed |

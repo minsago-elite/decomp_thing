@@ -69,6 +69,8 @@ class Tool(unittest.TestCase):
         self.signatures = self.root / "signatures.tsv"
 
     def run_tool(self, *args):
+        if args[0] == "finalize":
+            args = (*args, self.root / "metadata.xml")
         return subprocess.run([sys.executable, "-I", "-B", str(TOOL), *map(str, args)],
                               capture_output=True, text=True, timeout=30)
 
@@ -109,6 +111,11 @@ class Tool(unittest.TestCase):
         self.assertIn('name="bom" version="1.0" file="bom-1.0.pom"', text)
         self.assertNotIn('file="parent-1.pom"', text)
         self.assertIn(f"org.other:bom:1.0\tbom-1.0.pom\t{sha(EVICTED_SIGNATURE)}", self.signatures.read_text())
+        same = self.write("same.xml", metadata("", COMPONENTS + component(
+            "org.other", "bom", "1.0", [("bom-1.0.pom", EVICTED)])))
+        result = self.run_tool("finalize", same, self.supplement, self.cache(), self.signatures)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn('origin="Independently verified" reason="evidence"', same.read_text())
         path = self.write("conflict.xml", metadata("", COMPONENTS + component(
             "org.other", "bom", "1.0", [("bom-1.0.pom", b"other")])))
         result = self.run_tool("finalize", path, self.supplement, self.cache(), self.signatures)
@@ -222,6 +229,22 @@ class Tool(unittest.TestCase):
         result = self.run_tool("finalize", path, self.supplement, files, self.signatures)
         self.assertNotEqual(0, result.returncode)
         self.assertIn("would be dropped", result.stderr)
+
+    def test_update_retains_exact_reviewed_rules_omitted_by_offline_generation(self):
+        original = self.finalized()
+        candidate = self.write("candidate.xml", metadata("", COMPONENTS))
+        result = self.run_tool("finalize", candidate, self.supplement, self.cache(), self.signatures)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(original.read_text(), candidate.read_text())
+
+    def test_update_checks_new_unsigned_exception_against_candidate_files(self):
+        self.finalized()
+        with self.unsigned.open("a") as out:
+            out.write(f"org.other:parent:1\tparent-1.pom\t{sha(b'parent')}\tfixture\n")
+        new = component("org.other", "parent", "1", [("parent-1.pom", b"parent")])
+        candidate = self.write("candidate.xml", metadata("", COMPONENTS + new))
+        result = self.run_tool("finalize", candidate, self.supplement, self.cache(), self.signatures)
+        self.assertEqual(0, result.returncode, result.stderr)
 
     def test_update_refuses_a_changed_detached_signature_for_an_existing_release(self):
         self.finalized()
