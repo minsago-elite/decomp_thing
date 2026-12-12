@@ -1402,8 +1402,9 @@ when agent tool events or an explicit receipt count are available. For each invo
 its event count. It counts each retained tool ID once. After retaining 100,000 IDs, it counts each
 event for an untracked ID toward the limit and withholds the public total as inexact. Invocations without either source contribute no observation. An explicit zero
 is retained. On legacy reconstruction attempts in either mode, an undesignated zero tool count
-projects as unknown. Other undesignated counts retain their recorded values. The overview labels them as receipt values because the response does not establish their age.
-The store preserves the original receipt.
+projects as unknown. Other undesignated counts retain their recorded values. The overview
+states when the source and time of a local measurement are unavailable. The store preserves
+the original receipt.
 
 Each token counter sums just the receipts reporting that field. A total through the unsigned
 64-bit maximum is exact. A larger sum is unavailable. Provider measurement time is unknown.
