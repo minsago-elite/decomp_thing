@@ -41,6 +41,24 @@ def reference(path: str, data: bytes) -> dict:
 
 
 class MachineCallComponentEvidenceTest(unittest.TestCase):
+    def test_v2_runtime_snapshots_bind_fixed_source_roles_and_exact_control_root(self) -> None:
+        request = copy.deepcopy(self.request)
+        root = "/unavailable/owned-control"
+        request.update(schemaVersion=2, kind="independent-machine-call-request-v2", controlRoot=root,
+                       outputPath=root + "/reports/independent-machine-call-observations.json")
+        request["runtime"].update(
+            bridgeSnapshot={"path": root + "/runtime/ghidra-bridge.runtime", "bytes": 128, "sha256": "a" * 64},
+            bundleManifestSnapshot={"path": root + "/runtime/ghidra-bundle-manifest.runtime", "bytes": 32, "sha256": "b" * 64})
+        VERIFY.verify_runtime_snapshots(request, request["runtime"], "independent-machine-call-observations.json")
+        tampered = copy.deepcopy(request)
+        tampered["runtime"]["bridgeSnapshot"]["path"] = root + "/elsewhere.runtime"
+        with self.assertRaises(VERIFY.VerificationError):
+            VERIFY.verify_runtime_snapshots(tampered, tampered["runtime"], "independent-machine-call-observations.json")
+        tampered = copy.deepcopy(request)
+        tampered["outputPath"] = root + "/state/redirect.json"
+        with self.assertRaises(VERIFY.VerificationError):
+            VERIFY.verify_runtime_snapshots(tampered, tampered["runtime"], "independent-machine-call-observations.json")
+
     def setUp(self) -> None:
         temporary_root = ROOT / "build/machine-call-evidence-controls"
         temporary_root.mkdir(parents=True, exist_ok=True)
@@ -443,6 +461,20 @@ class ExternalCallComponentEvidenceTest(unittest.TestCase):
     root: Path
     git: Callable[..., str]
 
+    def test_v2_external_runtime_snapshot_bindings_are_fixed_and_report_scoped(self) -> None:
+        control = "/unavailable/external-control"
+        request = {"controlRoot": control, "outputPath": control + "/reports/independent-external-call-observations.json",
+            "runtime": {"bridgeSha256": "a" * 64, "bundleManifestSha256": "b" * 64,
+                "bridgeSnapshot": {"path": control + "/runtime/ghidra-bridge.runtime", "bytes": 64, "sha256": "a" * 64},
+                "bundleManifestSnapshot": {"path": control + "/runtime/ghidra-bundle-manifest.runtime", "bytes": 16, "sha256": "b" * 64}}}
+        VERIFY.verify_runtime_snapshots(request, request["runtime"], "independent-external-call-observations.json")
+        for key, field, value in (("bridgeSnapshot", "sha256", "c" * 64),
+                                  ("bundleManifestSnapshot", "path", control + "/runtime/other.runtime")):
+            tampered = copy.deepcopy(request)
+            tampered["runtime"][key][field] = value
+            with self.assertRaises(VERIFY.VerificationError):
+                VERIFY.verify_runtime_snapshots(tampered, tampered["runtime"], "independent-external-call-observations.json")
+
     # Reuse the tiny authored Git fixture without inheriting/re-running the eight machine controls.
     write_manifest = MachineCallComponentEvidenceTest.write_manifest
     write_payloads = MachineCallComponentEvidenceTest.write_payloads
@@ -594,8 +626,10 @@ class ExternalCallComponentEvidenceTest(unittest.TestCase):
             "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", message)
 
     def source_provenance(self) -> dict:
+        expected_paths = (VERIFY.EXTERNAL_SOURCE_PATHS_V1 if self.request["schemaVersion"] == 1
+                          else VERIFY.EXTERNAL_SOURCE_PATHS_V2)
         return {"commit": self.git("rev-parse", "HEAD"), "tree": self.git("rev-parse", "HEAD^{tree}"),
-            "files": [reference(path, (self.root / path).read_bytes()) for path in sorted(VERIFY.EXTERNAL_SOURCE_PATHS)]}
+            "files": [reference(path, (self.root / path).read_bytes()) for path in sorted(expected_paths)]}
 
     def commit_changed_source_manifest(self, value: dict) -> None:
         data = VERIFY.canonical_bytes(value)
@@ -622,6 +656,30 @@ class ExternalCallComponentEvidenceTest(unittest.TestCase):
         self.assertEqual(raw, (self.root / "recovered-external.json").read_bytes())
         self.assertIn("1 static import requests", output.getvalue())
         self.assertIn("no production qualification", output.getvalue())
+
+    def test_v2_external_evidence_uses_expanded_source_inventory_and_snapshot_bindings(self) -> None:
+        control = "/unavailable/external-control"
+        self.request.update(schemaVersion=2, kind="independent-external-call-request-v2", controlRoot=control,
+            outputPath=control + "/reports/independent-external-call-observations.json")
+        self.request["runtime"].update(
+            bridgeSnapshot={"path": control + "/runtime/ghidra-bridge.runtime", "bytes": 128,
+                "sha256": self.request["runtime"]["bridgeSha256"]},
+            bundleManifestSnapshot={"path": control + "/runtime/ghidra-bundle-manifest.runtime", "bytes": 32,
+                "sha256": self.request["runtime"]["bundleManifestSha256"]})
+        self.report["runtime"] = {key: self.request["runtime"][key]
+            for key in VERIFY.RUNTIME | VERIFY.RUNTIME_PATHS}
+        self.evidence["source"] = self.source_provenance()
+        self.assertEqual(16, len(self.evidence["source"]["files"]))
+        self.write_payloads()
+        raw, _ = self.verify()
+        self.assertEqual(VERIFY.canonical_bytes(self.report), raw)
+        original = copy.deepcopy(self.request["runtime"]["bridgeSnapshot"])
+        self.request["runtime"]["bridgeSnapshot"]["path"] = control + "/runtime/other.runtime"
+        self.write_payloads()
+        with self.assertRaises(VERIFY.VerificationError):
+            self.verify()
+        self.request["runtime"]["bridgeSnapshot"] = original
+        self.write_payloads()
 
     def test_external_source_reference_hash_commit_exact_inventory_and_recursion_are_required(self) -> None:
         original = copy.deepcopy(self.evidence)

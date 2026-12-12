@@ -38,12 +38,21 @@ SOURCE_PATHS = {
     "src/main/kotlin/decompengine/oracle/machinecalls/IndependentMachineCallWorkerV1.kt",
     "src/main/kotlin/decompengine/oracle/machinecalls/IndependentMachineCallsV1.kt",
 }
-EXTERNAL_SOURCE_PATHS = SOURCE_PATHS | {
+EXTERNAL_SOURCE_PATHS_V1 = SOURCE_PATHS | {
     "ghidra-bridge/src/main/java/decompengine/ghidra/ByteStaticMemoryTransferDecoderV1.java",
     *{"src/main/kotlin/decompengine/oracle/externalcalls/" + name + ".kt" for name in (
         "BoundedElfDynamicBindingsV1", "ElfRelocationWriteCoverageV1", "IndependentExternalCallsV1",
         "IndependentExternalCallReportV1", "IndependentExternalCallWorkerV1")},
 }
+EXTERNAL_SOURCE_PATHS_V2 = EXTERNAL_SOURCE_PATHS_V1 | {
+    "src/main/kotlin/decompengine/oracle/externalcalls/RecoveredExternalNamespaceV1.kt",
+    "src/main/kotlin/decompengine/oracle/externalcalls/RecoveredExternalNamespaceWorkerV1.kt",
+    "src/main/kotlin/decompengine/oracle/externalcalls/FrozenNativeExternalClaimsV1.kt",
+    "src/main/kotlin/decompengine/oracle/externalcalls/ElfExternalNamespacePairV1.kt",
+    "src/main/kotlin/decompengine/oracle/externalcalls/ExternalRuntimeSnapshotV2.kt",
+}
+# Current external evidence inventory; live verification selects this only for request schema 2.
+EXTERNAL_SOURCE_PATHS = EXTERNAL_SOURCE_PATHS_V2
 MACHINE_KIND = "retained-machine-call-component-evidence"
 EXTERNAL_KIND = "retained-external-call-component-evidence"
 EXTERNAL_LIMITS = {key: value for key, value in LIMIT_CEILINGS.items()
@@ -288,16 +297,42 @@ def false_authority(record: dict) -> None:
         require(record[key] is False, f"{key} cannot grant authority")
 
 
+def verify_runtime_snapshots(request: dict, runtime: dict, report_name: str) -> None:
+    root_text = request.get("controlRoot")
+    informational_path(root_text)
+    root = PurePosixPath(root_text)
+    require(str(root) == root_text and root.is_absolute() and ".." not in root.parts, "invalid owned control root")
+    require(request.get("outputPath") == str(root / "reports" / report_name), "request output differs from fixed control-root destination")
+    roles = (("bridgeSnapshot", "ghidra-bridge.runtime", "bridgeSha256", 128 * 1024 * 1024),
+             ("bundleManifestSnapshot", "ghidra-bundle-manifest.runtime", "bundleManifestSha256", 4 * 1024 * 1024))
+    for key, name, digest_key, maximum in roles:
+        snapshot = fields(runtime[key], {"path", "bytes", "sha256"}, "runtime snapshot")
+        require(snapshot["path"] == str(root / "runtime" / name), "runtime snapshot path differs from fixed control-root layout")
+        informational_path(snapshot["path"])
+        integer(snapshot["bytes"], 1, maximum)
+        require(snapshot["sha256"] == runtime[digest_key], "runtime snapshot digest differs from source commitment")
+
+
 def verify_report_bindings(evidence: dict, request: dict, report: dict) -> None:
-    fields(request, {"schemaVersion", "kind", "canonicalOracle", "richFile", "manifestSha256", "runtime", "limits", "outputPath"}, "request")
-    require(type(request["schemaVersion"]) is int and request["schemaVersion"] == 1 and request["kind"] == "independent-machine-call-request-v1", "request schema differs")
+    version = request.get("schemaVersion")
+    expected_request_fields = {"schemaVersion", "kind", "canonicalOracle", "richFile", "manifestSha256", "runtime", "limits", "outputPath"}
+    if version == 2:
+        expected_request_fields |= {"controlRoot"}
+    fields(request, expected_request_fields, "request")
+    require(type(version) is int and ((version == 1 and request["kind"] == "independent-machine-call-request-v1") or
+        (version == 2 and request["kind"] == "independent-machine-call-request-v2")), "request schema differs")
     informational_path(request["outputPath"])
     limits = fields(request["limits"], set(LIMIT_CEILINGS), "request limits")
     for key, ceiling in LIMIT_CEILINGS.items():
         integer(limits[key], 1, ceiling)
-    runtime = fields(request["runtime"], RUNTIME | RUNTIME_PATHS, "request runtime")
+    runtime_fields = RUNTIME | RUNTIME_PATHS
+    if version == 2:
+        runtime_fields |= {"bridgeSnapshot", "bundleManifestSnapshot"}
+    runtime = fields(request["runtime"], runtime_fields, "request runtime")
     for key in RUNTIME_PATHS:
         informational_path(runtime[key])
+    if version == 2:
+        verify_runtime_snapshots(request, runtime, "independent-machine-call-observations.json")
     require({key: runtime[key] for key in RUNTIME} == evidence["runtime"], "request runtime commitment differs")
     for input_key, request_key in (("rich", "richFile"), ("canonicalOracle", "canonicalOracle")):
         reference = fields(request[request_key], {"path", "bytes", "sha256"}, "request input")
@@ -314,7 +349,8 @@ def verify_report_bindings(evidence: dict, request: dict, report: dict) -> None:
     false_authority(report)
     require(report["canonicalPopulationComplete"] is True and report["rawSymbolPopulationComplete"] is True, "report input inventory is incomplete")
     require(report["containmentStatus"] == "external-owner-required" and report["decoderAuthentication"] == "authenticated-bundled-worker-v1", "report boundary differs")
-    require(report["requestSha256"] == evidence["payloads"]["request"]["sha256"] and report["runtime"] == runtime and
+    report_runtime = {key: runtime[key] for key in RUNTIME | RUNTIME_PATHS}
+    require(report["requestSha256"] == evidence["payloads"]["request"]["sha256"] and report["runtime"] == report_runtime and
             report["limits"] == limits, "report request/runtime/limit commitment differs")
     fields(report["limits"], set(LIMIT_CEILINGS), "report limits")
     for key, ceiling in LIMIT_CEILINGS.items():
@@ -1168,8 +1204,13 @@ class RetainedRelocationIndex:
 
 def verify_external_bindings(evidence: dict, request: dict, report: dict, source: dict,
         source_request_bytes: bytes, source_report_bytes: bytes, source_request: dict, source_report: dict) -> None:
-    fields(request, {"schemaVersion", "kind", "richFile", "sourceReport", "sourceRequest", "runtime", "outputPath", "limits", "metadataPolicy"}, "external request")
-    require(type(request["schemaVersion"]) is int and request["schemaVersion"] == 1 and request["kind"] == "independent-external-call-request-v1",
+    version = request.get("schemaVersion")
+    expected_fields = {"schemaVersion", "kind", "richFile", "sourceReport", "sourceRequest", "runtime", "outputPath", "limits", "metadataPolicy"}
+    if version == 2:
+        expected_fields.add("controlRoot")
+    fields(request, expected_fields, "external request")
+    require(type(version) is int and ((version == 1 and request["kind"] == "independent-external-call-request-v1") or
+            (version == 2 and request["kind"] == "independent-external-call-request-v2")),
             "external request schema differs")
     informational_path(request["outputPath"])
     runtime = fields(request["runtime"], RUNTIME | RUNTIME_PATHS | RUNTIME_SNAPSHOTS, "external request runtime")
@@ -1181,6 +1222,8 @@ def verify_external_bindings(evidence: dict, request: dict, report: dict, source
         integer(snapshot["bytes"], 1, MAX_BYTES)
         digest(snapshot["sha256"])
         require(snapshot["sha256"] == runtime[digest_key], f"external runtime {key} digest differs")
+    if version == 2:
+        verify_runtime_snapshots(request, runtime, "independent-external-call-observations.json")
     require({key: runtime[key] for key in RUNTIME} == evidence["runtime"], "external request runtime commitment differs")
     limits = fields(request["limits"], set(EXTERNAL_LIMITS), "external request limits")
     for key, ceiling in EXTERNAL_LIMITS.items():
@@ -1491,7 +1534,13 @@ def verify_evidence(evidence_path: Path) -> tuple[bytes, dict]:
         _, report_bytes, _, _ = verify_machine_evidence(evidence, load)
     else:
         verify_envelope(evidence, EXTERNAL_KIND)
-        commit = verify_source(evidence, EXTERNAL_SOURCE_PATHS)
+        payloads = read_payloads(evidence, load)
+        external_request = payloads[2]
+        external_request_version = external_request.get("schemaVersion")
+        require(type(external_request_version) is int and external_request_version in (1, 2),
+                "unsupported external request source inventory version")
+        expected_source_paths = EXTERNAL_SOURCE_PATHS_V1 if external_request_version == 1 else EXTERNAL_SOURCE_PATHS_V2
+        commit = verify_source(evidence, expected_source_paths)
         source_reference = file_reference(evidence["sourceEvidence"])
         source = parse_canonical(read_git_blob(commit, source_reference, MAX_CONTROL_BYTES), MAX_CONTROL_BYTES)
         parent = PurePosixPath(source_reference["path"]).parent
@@ -1501,7 +1550,7 @@ def verify_evidence(evidence_path: Path) -> tuple[bytes, dict]:
             return read_git_blob(commit, reference | {"path": path}, maximum)
 
         source_request_bytes, source_report_bytes, source_request, source_report = verify_machine_evidence(source, load_source)
-        _, report_bytes, request, report = read_payloads(evidence, load)
+        _, report_bytes, request, report = payloads
         verify_external_bindings(evidence, request, report, source, source_request_bytes, source_report_bytes, source_request, source_report)
         require(len(report_bytes) <= request["limits"]["maximumOutputBytes"], "report exceeds committed output limit")
     return report_bytes, evidence["counts"]

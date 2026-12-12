@@ -255,25 +255,7 @@ internal data class IndependentMachineCallRequestV2(
         expectedControlRoot: Path,
     ) {
         require(controlRoot == expectedControlRoot) { "machine-call request control root differs from the owned run root" }
-        val artifacts = configuration.runtimeArtifacts.associateBy { it.role }
-        require(artifacts.keys == setOf(
-            FullTreeFunctionObservationRuntimeArtifactRole.GHIDRA_BRIDGE,
-            FullTreeFunctionObservationRuntimeArtifactRole.GHIDRA_BUNDLE_MANIFEST,
-        )) { "machine-call runtime artifact roles differ from the authenticated materializer" }
-        fun requireArtifact(
-            role: FullTreeFunctionObservationRuntimeArtifactRole,
-            file: MachineCallFileV1,
-        ) {
-            val declared = artifacts.getValue(role)
-            require(declared.path == runtime.bundleRoot.resolve(role.sourceName) &&
-                declared.bytes == file.bytes && declared.expectedSha256 == file.sha256 &&
-                file.path == controlRoot.resolve("runtime").resolve(role.snapshotName)) {
-                "machine-call runtime snapshot identity differs from the authenticated materializer: $role"
-            }
-        }
-        requireArtifact(FullTreeFunctionObservationRuntimeArtifactRole.GHIDRA_BRIDGE, runtime.bridgeSnapshot)
-        requireArtifact(FullTreeFunctionObservationRuntimeArtifactRole.GHIDRA_BUNDLE_MANIFEST,
-            runtime.bundleManifestSnapshot)
+        decompengine.oracle.externalcalls.requireExternalRuntimeSnapshotBindings(runtime, controlRoot, configuration)
     }
 
     companion object {
@@ -724,7 +706,6 @@ private fun JsonObject.number(key: String): Long = (getValue(key) as? JsonPrimit
 private const val REQUEST_KIND = "independent-machine-call-request-v1"
 private const val REQUEST_KIND_V2 = "independent-machine-call-request-v2"
 private const val MACHINE_CALL_REPORT_NAME = "independent-machine-call-observations.json"
-private const val BRIDGE_FILE = "decomp-ghidra-bridge.jar"
 private const val GHIDRA_ARCHIVE_BYTES = 569445154L
 private const val MAXIMUM_INPUT_BYTES = 2L * 1024 * 1024 * 1024
 private val REQUEST_LIMITS = StrictJsonLimits(maximumInputBytes = 65536, maximumCanonicalBytes = 65536,
