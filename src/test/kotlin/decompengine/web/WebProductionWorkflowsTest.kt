@@ -407,6 +407,23 @@ class WebProductionWorkflowsTest {
     }
 
     @Test
+    fun `agent reconstruction retains an explicit zero from a receipt without tool events`() = withRoot { root ->
+        val engines = FakeEngines()
+        engines.reconstructBody = { reports, _, progress ->
+            Files.createDirectories(reports)
+            progress.beginTask("module", request(root)).complete(decompengine.agent.AgentExecutionReceipt(
+                decompengine.agent.AgentExecutionRequestBinding(decompengine.agent.AGENT_EXECUTION_CONTRACT_VERSION, "a".repeat(64), "b".repeat(64)),
+                decompengine.agent.AgentExecutionOutcome.Returned(decompengine.agent.AgentExecutionResult(
+                    decompengine.agent.AgentStopReason.COMPLETED, usage = decompengine.agent.AgentUsage(toolCalls = 0)))))
+        }
+        val agent = ReconstructWorkflowAdapter(engines, FAST, WebReconstructionMode.AGENT, "agent-acp", emptyList(), allowTestOnlyExecution = true)
+        val outcome = assertIs<DurableWebWorkflowOutcome.Completed>(agent.execute(
+            context(root, root.resolve("receipt-zero"), WebWorkflowDefaults.RECONSTRUCT_AGENT)))
+        assertEquals(0uL, outcome.usage?.toolCalls)
+        assertEquals(listOf("wallClockMs", "toolCalls"), outcome.usage?.localMeasurement?.fields)
+    }
+
+    @Test
     fun `agent reconstruction meters distinct tool calls and records only a canonical candidate`() = withRoot { root ->
         val engines = FakeEngines()
         val modes = mutableListOf<WebReconstructionMode>()
@@ -428,8 +445,26 @@ class WebProductionWorkflowsTest {
         assertFalse(checkNotNull(evidence.launch).contactsAgent); assertTrue(checkNotNull(agent.launch).contactsAgent)
         engines.reconstructBody = { reports, mode, _ -> modes += mode; Files.createDirectories(reports) }
         val missing = assertIs<DurableWebWorkflowOutcome.Completed>(evidence.execute(context(root, root.resolve("evidence"), WebWorkflowDefaults.RECONSTRUCT_EVIDENCE)))
+        assertNull(missing.usage!!.toolCalls)
+        assertEquals(listOf("wallClockMs"), missing.usage!!.localMeasurement!!.fields)
         assertNull(missing.candidate, "no build contract, no candidate identity")
         assertEquals(listOf(WebReconstructionMode.AGENT, WebReconstructionMode.AGENT, WebReconstructionMode.EVIDENCE_ONLY), modes)
+    }
+
+    @Test
+    fun `evidence-only reconstruction exhausts its zero tool call limit on an observed call`() = withRoot { root ->
+        val engines = FakeEngines().apply {
+            reconstructBody = { _, mode, progress ->
+                assertEquals(WebReconstructionMode.EVIDENCE_ONLY, mode)
+                progress.beginTask("module", request(root))
+                    .event(AgentToolEvent(0, "call-1", "inert tool", AgentToolStatus.SUCCEEDED))
+            }
+        }
+        val evidence = ReconstructWorkflowAdapter(engines, FAST, WebReconstructionMode.EVIDENCE_ONLY, EVIDENCE_ONLY_CAPABILITY, emptyList())
+        val outcome = evidence.execute(context(root, root.resolve("tools"), WebWorkflowDefaults.RECONSTRUCT_EVIDENCE))
+        assertLimitExhausted(outcome)
+        assertEquals(1uL, (outcome as DurableWebWorkflowOutcome.Failed).usage?.toolCalls)
+        assertEquals(listOf("wallClockMs", "toolCalls"), outcome.usage?.localMeasurement?.fields)
     }
 
     @Test
