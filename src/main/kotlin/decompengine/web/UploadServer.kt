@@ -220,6 +220,8 @@ class UploadServer(
     durableAdapters: List<DurableWebWorkflowAdapter>? = null,
     // Worker/queue/deadline/header defaults; tests shorten deadlines to exercise slow clients.
     admissionLimits: WebAdmissionLimits = WebAdmissionLimits(),
+    // Disposable packaged fixtures may override the filesystem free-space observation.
+    uploadAvailableBytes: (() -> Long)? = null,
 ) {
     init {
         require(listenBacklog in 1..4096) { "HTTP listen backlog must be between 1 and 4096" }
@@ -281,7 +283,8 @@ class UploadServer(
         progressRetentionIntervalMs = if (uiMode == WebUiMode.SPA) 1000 else null,
         durableAdapters = durableAdapters ?: if (uiMode == WebUiMode.SPA) productionDurableWebWorkflows(sensitiveValues = sensitiveValues) else emptyList(),
         shutdownTimeoutMs = 5000, failureDiagnostic = { diagnostic(it, "Background operation failed") },
-        sourceProfiles = admittedSourceProfiles, listingRefusalDiagnosticOutput = requestDiagnosticOutput)
+        sourceProfiles = admittedSourceProfiles, listingRefusalDiagnosticOutput = requestDiagnosticOutput,
+        uploadAvailableBytes = uploadAvailableBytes)
     /** Test seam for holding a physical dashboard metadata read while exercising the HTTP routes. */
     @Volatile internal var listingReadObserver: (String) -> Unit = {}
         set(value) {
