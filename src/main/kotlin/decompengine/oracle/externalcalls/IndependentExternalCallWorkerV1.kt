@@ -28,7 +28,8 @@ internal data class IndependentExternalCallRequestV1(
             "external-call inputs exceed their producer bounds"
         }
         val inputs = listOf(richFile.path, sourceReport.path, sourceRequest.path)
-        require(inputs.distinct().size == inputs.size && outputPath !in inputs && outputPath !in listOf(
+        require(inputs.distinct().size == inputs.size) { "external-call input paths overlap" }
+        require(outputPath !in inputs && outputPath !in listOf(
             runtime.ghidraArchivePath, runtime.bridgeSnapshot.path, runtime.bundleManifestSnapshot.path,
         ) && !outputPath.startsWith(runtime.bundleRoot)) { "external-call output path overlaps an input or runtime path" }
         require(limits.metadata == ElfDynamicBindingLimitsV1()) { "external-call worker supports only the pinned default metadata policy" }
