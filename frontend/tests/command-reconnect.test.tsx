@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/preact';
+import { useState } from 'preact/hooks';
 import { LocationProvider } from 'preact-iso/router';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type * as ClientModule from '../src/api/client';
@@ -82,6 +83,76 @@ const job = (overrides: Partial<Job> = {}): Job => ({
   version: 'version_1', latestRunId: null, acceptedRevisionId: null, label: null, archived: false, ...overrides,
 });
 const client = () => transport as unknown as ReturnType<typeof createApiClient>;
+
+it('keeps the first explicit foreground PATCH and applies its one authoritative readback', async () => {
+  const changed = vi.fn();
+  const transport = client();
+  function Owner() {
+    const [current, setCurrent] = useState(job());
+    return <JobOrganization job={current} client={transport} basePath="/nested/" session={session}
+      onChanged={next => { changed(next); setCurrent(next); }} />;
+  }
+  render(<Owner />);
+  fireEvent.input(screen.getByLabelText(jobOrganizationCopy.displayLabel), { target: { value: 'Router firmware' } });
+  const save = button(jobOrganizationCopy.save);
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+  fireEvent(document, new Event('visibilitychange'));
+  await settle();
+  expect(save.disabled).toBe(true);
+
+  // Activate in the first enabled DOM commit, before passive cleanup of the hidden state.
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+  document.dispatchEvent(new Event('visibilitychange'));
+  await Promise.resolve();
+  expect(save.disabled).toBe(false);
+  expect(put.fn).not.toHaveBeenCalled();
+  save.click();
+  await settle();
+  expect(put.fn).toHaveBeenCalledOnce();
+  const patch = put.calls[0]!;
+  expect(patch.args[3]).toEqual({ label: 'Router firmware' });
+  expect(patch.args[5]).toBe('PATCH');
+  expect(patch.settings.ifMatch).toBe('"version_1"');
+  expect(patch.settings.idempotencyKey).toMatch(/^[a-f0-9-]{36}$/);
+  expect(patch.settings.signal?.aborted).toBe(false);
+  expect(status()).toBe(jobOrganizationCopy.saving);
+  expect(get.fn).not.toHaveBeenCalled();
+
+  patch.resolve({ data: job({ version: 'version_2' }) });
+  await settle();
+  expect(get.fn).toHaveBeenCalledOnce();
+  expect(get.calls[0]!.args.slice(0, 2)).toEqual(['job', `/jobs/${jobId}`]);
+  const fresh = job({ label: 'Updated router', version: 'version_3' });
+  get.calls[0]!.resolve({ data: fresh });
+  await settle();
+  expect(changed).toHaveBeenCalledExactlyOnceWith(fresh);
+  expect(screen.getByLabelText<HTMLInputElement>(jobOrganizationCopy.displayLabel).value).toBe('Updated router');
+  expect(patch.settings.signal?.aborted).toBe(false);
+  expect(get.fn).toHaveBeenCalledOnce();
+  expect(status()).toBe(jobOrganizationCopy.saved);
+  expect(put.fn).toHaveBeenCalledOnce();
+  expect(save.disabled).toBe(false);
+});
+
+it('marks a save interrupted by hiding the tab unconfirmed and never replays it on return', async () => {
+  const changed = vi.fn();
+  render(<JobOrganization job={job()} client={client()} basePath="/nested/" session={session} onChanged={changed} />);
+  fireEvent.input(screen.getByLabelText(jobOrganizationCopy.displayLabel), { target: { value: 'Pending change' } });
+  fireEvent.click(button(jobOrganizationCopy.save));
+  await settle();
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+  fireEvent(document, new Event('visibilitychange'));
+  await settle();
+  expect(put.calls[0]!.settings.signal?.aborted).toBe(true);
+  expect(status()).toBe(jobOrganizationCopy.paused);
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+  fireEvent(document, new Event('visibilitychange'));
+  await settle();
+  expect(status()).toBe(jobOrganizationCopy.unconfirmed);
+  expect(put.fn).toHaveBeenCalledOnce();
+  expect(get.fn).not.toHaveBeenCalled();
+  expect(changed).not.toHaveBeenCalled();
+});
 
 it('sends one organization change for repeated activation and only an explicit, guarded save after reconnecting', async () => {
   const changed = vi.fn();
