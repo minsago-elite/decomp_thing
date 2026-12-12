@@ -1285,7 +1285,8 @@ class UploadServer(
             (name.toString().startsWith(".") && name.toString().contains(".validation.json")) ||
             (sourcePath.startsWith(decompengine.repair.REPAIR_VALIDATION_RECEIPT_PREFIX) &&
                 !decompengine.repair.validationObservationReceiptPath(sourcePath))) webArtifactUnavailable()
-        if (decompengine.repair.validationObservationReceiptPath(sourcePath)) {
+        if (decompengine.repair.validationObservationReceiptPath(sourcePath) ||
+            sourcePath.matches(Regex("""reports/validation_[0-9a-f]{32}\.validation\.json"""))) {
             artifactDownloads.admit(sessionId) {
                 val cancel = webExchangeCancellation(exchange)
                 val bytes = jobs.readPublishedValidationPrimary(jobId, relativePath, sourcePath, cancel)

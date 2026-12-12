@@ -1401,12 +1401,13 @@ internal object LinuxFilesystemSyscalls {
     }
 
     /** Authenticates that a named open still denotes the regular file returned to the caller. */
-    private fun authenticateNamedRegularFile(
+    internal fun authenticateNamedRegularFile(
         parentFd: Int,
         name: String,
         opened: LinuxDescriptor,
         description: String,
     ): LinuxDescriptor = try {
+        requireDescriptorRelativeName(name)
         val openedBefore = identity(opened.fd)
         requireRegularIdentity(opened.identity, openedBefore, "authenticate $description")
         val named = openPathAtOrNull(parentFd, name)
@@ -1415,7 +1416,7 @@ internal object LinuxFilesystemSyscalls {
             val namedIdentity = identity(named.fd)
             val openedAfter = identity(opened.fd)
             if (!namedIdentity.isRegularFile || namedIdentity.isDirectory || namedIdentity.isSymbolicLink) {
-                throw IOException("authenticate $description requires an authenticated regular file")
+                throw LinuxNamedRegularFileReplacedException()
             }
             if (!sameDescriptorObject(openedBefore, namedIdentity)) {
                 throw LinuxNamedRegularFileReplacedException()

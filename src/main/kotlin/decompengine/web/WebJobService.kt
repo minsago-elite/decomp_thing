@@ -1501,7 +1501,11 @@ class WebJobService(
         val observations = graph.runs.asSequence().mapNotNull { it.baselineValidationObservation } +
             graph.attempts.asSequence().mapNotNull { it.validationObservation } +
             sequenceOf(graph.pending?.validationObservation).filterNotNull()
-        val primary = observations.map { it.primary }.firstOrNull { it.artifact == reference } ?: webArtifactUnavailable()
+        val diagnostics = graph.runs.asSequence().mapNotNull { it.validationDiagnostic }.map {
+            decompengine.repair.RepairRecordedValidationObservedArtifact(it.receipt, it.receiptSha256, it.receiptBytes)
+        }
+        val primary = (observations.map { it.primary } + diagnostics).firstOrNull { it.artifact == reference }
+            ?: webArtifactUnavailable()
         val captured = try {
             readArtifact(jobId, relativePath, primary.bytes, cancellationCheck = cancellationCheck)
         } catch (_: decompengine.repair.RepairBudgetExceededException) {

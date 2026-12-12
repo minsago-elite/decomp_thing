@@ -218,7 +218,7 @@ class WebValidationReceiptHttpTest {
     }
 
     /** Publish the retained primary through the real graph writer using only authored fixture bytes. */
-    private fun publishBaseline(project: Path, alias: Path): Path {
+    private fun publishBaseline(project: Path, alias: Path, failure: Boolean = false): Path {
         Files.writeString(project.resolve("code.c"), "base")
         val profile = DeclarativeRepairIndexProfile("receipt-http-fixture", RepairIndexLayout(listOf("code.c"), listOf("code.c"),
             modules = listOf(RepairModuleEvidence("fixture-module", listOf("code.c")))))
@@ -229,6 +229,15 @@ class WebValidationReceiptHttpTest {
             graph.bindOriginalBinary(source)
             graph.bindExpectedObservations(source)
             val selected = graph.validationInvocation(null)
+            if (failure) {
+                val diagnostic = alias.resolveSibling("failure.validation-failure.json")
+                val bytes = "{}".toByteArray()
+                Files.write(diagnostic, bytes)
+                graph.recordValidationDiagnostic(selected, RepairValidationDiagnosticPublication(
+                    selected, source, alias, digest, stored.size.toLong(), diagnostic,
+                    WebExplorationArtifact.sha256(bytes), bytes.size, RepairValidationFailureKind.RESOURCE_EXHAUSTED, true))
+                return@use project.resolve("reports/${selected.id}.validation.json")
+            }
             val proof = RepairValidationProof(selected.sourceRevisionSha256, selected.profileSha256, selected.indexSha256,
                 selected.regressionCorpusSha256, source, source, source, digest, true, RepairValidationAssurance.STRICT_CONTAINED)
             graph.recordValidationObservation(selected, proof, RepairValidationObservedOutcome.BEHAVIOR_CHECKED,
@@ -248,6 +257,9 @@ class WebValidationReceiptHttpTest {
         val other = complete()
         val foreign = file(other, digest).resolveSibling(primary.fileName)
         Files.write(foreign, stored)
+        val failureAlias = foreign.parent.parent.parent.resolve("failure.validation.json")
+        Files.write(failureAlias, stored)
+        val failureReceipt = publishBaseline(failureAlias.parent.parent, failureAlias, failure = true)
         val rootCopy = root.resolve(job).resolve("reports/source-tree").resolve(
             alias.parent.parent.relativize(primary))
         Files.createDirectories(rootCopy.parent)
@@ -302,6 +314,9 @@ class WebValidationReceiptHttpTest {
                 val changed = stored.decodeToString().replace("\"caseCount\":1", "\"caseCount\":2").toByteArray()
                 assertNotEquals(digest, WebExplorationArtifact.sha256(changed))
                 assertEquals(stored.size, changed.size)
+                assertEquals(summary, get(failureReceipt).json())
+                Files.write(failureReceipt, changed)
+                assertEquals(409, get(failureReceipt).statusCode())
                 Files.write(primary, changed)
                 assertEquals(409, get(primary).statusCode())
                 Files.write(primary, stored + 0)
