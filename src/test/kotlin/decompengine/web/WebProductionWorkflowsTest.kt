@@ -610,7 +610,11 @@ class WebProductionWorkflowsTest {
         assertEquals("true", reported.getValue("workflow-explore-tools").getValue("launch").jsonObject.getValue("executesBinary").jsonPrimitive.content)
         assertEquals(JsonNull, reported.getValue("workflow-build").getValue("launch"))
         val unknown = webWorkflowCapabilities(adapters, WebHarnessReadiness("unavailable", "PROBE_TIMEOUT", "timed out"))
-        assertTrue(unknown.filter { it["launch"] != JsonNull }.all { it.getValue("state").jsonPrimitive.content == "unknown" })
+        val described = unknown.filter { it["launch"] != JsonNull }.associateBy { it.getValue("id").jsonPrimitive.content }
+        assertEquals("REPAIR_VALIDATOR_UNQUALIFIED", described.getValue("workflow-repair-agent").getValue("reasonCode").jsonPrimitive.content)
+        assertTrue(described.filterKeys { it != "workflow-repair-agent" }.values.all {
+            it.getValue("state").jsonPrimitive.content == "unknown" && it.getValue("reasonCode").jsonPrimitive.content == "PREREQUISITES_UNKNOWN"
+        })
         val text = reported.values.joinToString()
         assertFalse(text.contains("/tmp") || text.contains(Path.of("").toAbsolutePath().toString()), "a capability exposed a host path")
         // Inert test registrations keep the general preview refusal rather than claiming production launch facts.

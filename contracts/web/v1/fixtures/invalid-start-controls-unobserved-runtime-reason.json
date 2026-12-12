@@ -1,0 +1,29 @@
+{
+  "apiVersion": 1,
+  "kind": "workflowStartControls",
+  "requestId": "request_start_controls_14",
+  "data": {
+    "jobId": "1234567890abcdef1234567890abcdef",
+    "jobVersion": "job_version_1",
+    "readinessObserved": false,
+    "options": [
+      {
+        "capabilityId": "workflow-reconstruct-agent",
+        "workflow": "reconstruct",
+        "harnessCapabilityId": "agent-acp",
+        "available": false,
+        "reasons": [
+          "WORKFLOW_PREREQUISITE_UNAVAILABLE",
+          "CAPACITY_UNAVAILABLE"
+        ],
+        "prerequisite": {
+          "reasonCode": "HARNESS_NOT_CONFIGURED",
+          "unknown": false,
+          "message": "No agent harness is configured."
+        },
+        "checkedAtStart": false,
+        "inputRevisionIds": []
+      }
+    ]
+  }
+}

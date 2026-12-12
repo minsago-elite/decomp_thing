@@ -1,4 +1,4 @@
-import type { Artifact, AttemptControls, ContractDocument, Page, RevisionDirectory, Run, SourceArchive, SourceChunk, SourceDiff, SourceFileDiff, SourceSearch, ValidationBytePreview, ValidationCases, ValidationFailure, ValidationHistory, ValidationSummary } from './generated';
+import type { Artifact, AttemptControls, WorkflowStartControls, ContractDocument, Page, RevisionDirectory, Run, SourceArchive, SourceChunk, SourceDiff, SourceFileDiff, SourceSearch, ValidationBytePreview, ValidationCases, ValidationFailure, ValidationHistory, ValidationSummary } from './generated';
 import { ApiClientError } from './errors';
 import { normalizeBasePath, validateResourceHref } from '../app/paths';
 import type { ApiResource } from '../app/paths';
@@ -186,6 +186,28 @@ function checkAttemptControls(value: AttemptControls): void {
   const recoverable = ['failed', 'cancelled', 'interrupted'].includes(value.state);
   if (value.retry.available || value.resume.available) requireValue(recoverable && value.successorRunId === null);
   requireValue(value.successorRunId !== value.runId);
+}
+
+const START_REASON_ORDER = ['RECOVERY_REQUIRED', 'SERVICE_STOPPED', 'UPLOAD_CAPACITY', 'WORKFLOW_PREREQUISITE_UNAVAILABLE',
+  'ACTIVE_RUN', 'CAPACITY_UNAVAILABLE', 'INPUT_REVISION_REQUIRED', 'INPUT_REVISION_UNAVAILABLE', 'STORE_LIMIT'] as const;
+
+/** Start eligibility per option, in admission order; never a reservation or authorization. */
+function checkWorkflowStartControls(value: WorkflowStartControls): void {
+  const buildGates = ['EXPLORATION_HELPERS_UNQUALIFIED', 'MODULE_COMPILATION_UNQUALIFIED', 'REPAIR_VALIDATOR_UNQUALIFIED'];
+  // Without a readiness observation, only build gates are judged; runtime prerequisites are checked at start. An older
+  // v1 producer omits the field: its facts are definite, so only an explicit false restricts them.
+  if (value.readinessObserved === false) requireValue(value.options.every(option => option.prerequisite === null || buildGates.includes(option.prerequisite.reasonCode)));
+  requireValue(new Set(value.options.map(option => option.capabilityId)).size === value.options.length);
+  for (const option of value.options) {
+    const order = option.reasons.map(reason => START_REASON_ORDER.indexOf(reason));
+    requireValue(option.available === (option.reasons.length === 0) && order.every((index, at) => at === 0 || index > order[at - 1]!));
+    requireValue((option.prerequisite !== null) === option.reasons.includes('WORKFLOW_PREREQUISITE_UNAVAILABLE'));
+    requireValue(!(option.checkedAtStart && option.prerequisite !== null));
+    requireValue(new Set(option.inputRevisionIds).size === option.inputRevisionIds.length);
+    requireValue(!(option.reasons.includes('INPUT_REVISION_REQUIRED') && option.reasons.includes('INPUT_REVISION_UNAVAILABLE')));
+    if (option.reasons.some(reason => reason.startsWith('INPUT_REVISION_'))) requireValue(option.inputRevisionIds.length === 0);
+    requireValue(option.capabilityId.startsWith(`workflow-${option.workflow}-`));
+  }
 }
 
 function checkSourcePage(items: ReadonlyArray<{ fileId: string; displayName: string }>, totalFiles: number, page: Page, version: string): void {
@@ -383,6 +405,9 @@ export function checkSemantics(document: ContractDocument, basePath = '/'): void
       break;
     case 'attemptControls':
       checkAttemptControls(document.data);
+      break;
+    case 'workflowStartControls':
+      checkWorkflowStartControls(document.data);
       break;
     case 'runs': {
       const { items, page, jobId } = document.data;

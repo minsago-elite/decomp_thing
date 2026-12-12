@@ -79,6 +79,10 @@ def generate(base_path: str, schema_path: Path) -> dict:
         run_path = job_path + "/runs/" + run_id
         record(job_path, job)
         record(run_path, run)
+        # Read-only simulated start checks: the fixture server registers no workflow option.
+        start_controls = source("start-controls-preview")
+        start_controls["data"].update(jobId=job_id, jobVersion=job["data"]["version"])
+        record(job_path + "/start-controls", start_controls)
         jobs.append(deepcopy(job["data"]))
         events = source("events-poll")
         event = events["data"]["items"][0]

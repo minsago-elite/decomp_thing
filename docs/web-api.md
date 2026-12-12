@@ -160,6 +160,7 @@ internal storage optimization and must not merge identity, permissions or histor
 | `POST J/runs` | `202 run`, `Location: R` | `workflowStart` request, explicit option, server-approved limits, input policy and fresh readiness checks, job If-Match; #163/#478 |
 | `POST R/cancel` | `202 run` or `200 run` if already terminal | Closed `workflowCancel` request, idempotent recorded intent, run If-Match; #163 |
 | `POST R/recover` | `202 run`, `Location` of a new attempt | Closed `recover` request; explicit `retry` or capability-gated `resume`; run If-Match and idempotency; #486 |
+| `GET J/start-controls` | `200 workflowStartControls`, no ETag | Read-only per-option start eligibility for this job with closed reasons in admission order; cached readiness observation only (absent or expired: runtime prerequisites checked at start), never probes; reserves nothing; #503 |
 | `GET R/controls` | `200 attemptControls`, strong run ETag | Read-only cancel/retry/resume eligibility with closed reasons; reserves nothing; #528/#529 |
 | `GET R/snapshot` | `200 snapshot`, ETag | Run state and consistent event watermark; #174 |
 | `GET R/queue-position` | `200 queuePosition` | Approximate sampled position of one queued attempt; no query, counts only; #530 |
@@ -275,8 +276,9 @@ reconstruction, evidence-only reconstruction and repair; see
 [production workflow adapters](#production-workflow-adapters-and-restart-reconciliation).
 Admission rechecks the selected option's runtime prerequisites against a fresh
 readiness snapshot after any keyed replay: a missing or undetermined
-prerequisite returns `503 CAPABILITY_UNAVAILABLE` with its fixed reason message
-and records nothing. The harness is an explicit choice: `harnessCapabilityId`
+prerequisite returns `503 CAPABILITY_UNAVAILABLE` and records no attempt. Its
+single `error.details` entry at pointer `/workflow` carries the server-owned
+prerequisite code and explanation. The harness is an explicit choice: `harnessCapabilityId`
 must name one registered option for the workflow (or null where the option has
 none) and never falls back to another option. Limits must equal the advertised
 defaults or, for options whose launch facts set `limitsAdjustable`, lower one or
@@ -368,6 +370,42 @@ reconstruction option declares the read-only `AgentSessionJournal` checkpoint
 policy (#2018) but registers no continuation, so its resume is still
 `RESUME_UNSUPPORTED`; live agent-session resume is pending B2 in
 [#2020](https://github.com/minsago-elite/decomp_thing/issues/2020) (#68).
+
+`GET J/start-controls` returns `workflowStartControls`: the public job version it
+was computed for and, for each described workflow option, `available`, every
+unmet start guard as a closed `reasons` list in the order `POST J/runs` checks
+them (`RECOVERY_REQUIRED` for job-local startup recovery, `SERVICE_STOPPED`,
+`UPLOAD_CAPACITY`, `WORKFLOW_PREREQUISITE_UNAVAILABLE`, `ACTIVE_RUN`,
+`CAPACITY_UNAVAILABLE`, `INPUT_REVISION_REQUIRED` or `INPUT_REVISION_UNAVAILABLE`,
+`STORE_LIMIT`), the first unmet prerequisite's reason code with its fixed server
+message, whether the sandbox helper check runs at start, and the input revisions
+the start would accept now. It shares the service's and store's admission
+predicates, so for the same readiness observation the first reason is the
+refusal a start with valid request fields would receive; the start refreshes
+readiness itself, so its prerequisite verdict can differ. Reasons are service codes: `POST J/runs` maps some of them to a
+different public error (for example `CAPACITY_UNAVAILABLE` and `UPLOAD_CAPACITY`
+to `429 QUOTA_EXCEEDED`, `WORKFLOW_PREREQUISITE_UNAVAILABLE` to
+`503 CAPABILITY_UNAVAILABLE`). `checkedAtStart` means the start checks a
+prerequisite itself (the bounded sandbox helper check, or every runtime
+prerequisite when `readinessObserved` is false), which can still refuse it.
+
+The read uses only a cached readiness observation within the same TTL as the
+bootstrap's and never starts a probe or agent. With no observation, or an
+expired one, `readinessObserved` is false: build qualification gates (exploration
+helpers, module compilation, repair validator) are still judged and reported,
+while runtime prerequisites are neither refused nor claimed current. Options that
+need them report `checkedAtStart`, and the start refreshes readiness and refuses
+or admits them itself. Build qualification gates take precedence when an
+observation fails or times out. For remaining options that depend on the runtime,
+a current failed observation reports `readinessObserved: true` and
+`PREREQUISITES_UNKNOWN`. If a start's sandbox check reports missing helpers,
+failure, or timeout, later reads report that refusal while its passive observation
+is current. A successful start-time check applies to the command that ran it.
+The read reserves no capacity. The start checks the job version, key, limits,
+launch selection and chosen revision. The read has no ETag because its reasons
+change with other jobs' work, uploads and readiness, which the job version does
+not track. An uncertain workflow publication refuses the read with
+`RECOVERY_REQUIRED`, as it refuses every start, until storage is reopened.
 
 `GET R/controls` returns `attemptControls`: the run version and state, the
 recorded input revision, `cancel`, `retry` and `resume` each with `available`
@@ -2076,8 +2114,12 @@ body) keeps one key, so pressing start again after a lost answer, a timeout, a 4
 uncertain 503 replays the same request instead of starting twice; a changed configuration,
 a stale job (412), an active or conflicting attempt (409) or an unavailable option or
 input (503 `CAPABILITY_UNAVAILABLE`, 422) uses a fresh key after review. Double activation
-is ignored while a request is pending. A busy job (`queued` or `running`) disables the
-form and links its active attempt. A successful answer must name the same job and workflow;
+is ignored while a request is pending. A recognized prerequisite refusal explains why
+the option was blocked, clears the choice, and triggers one read of start controls.
+A busy job (`queued` or `running`) disables fresh starts and links its active attempt.
+An unconfirmed request can still be resent explicitly with its original body, key,
+and version. The server checks for a keyed replay before it admits fresh work.
+A successful answer must name the same job and workflow;
 the form then opens the attempt, whose overview shows the recorded workflow, harness
 capability, input revision and limits. The form never retries automatically.
 

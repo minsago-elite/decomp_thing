@@ -91,6 +91,25 @@ class WebPassiveHarnessReadinessTest {
     }
 
     @Test
+    fun `matching full inspection clears a sandbox refusal without promoting the next start`() {
+        val passive = unchecked().copy(prerequisites = WebWorkflowPrerequisites.UNCHECKED.copy(sandbox = WebPrerequisite.SANDBOX_UNCHECKED))
+        var sandbox = WebPrerequisite.SANDBOX_MISSING
+        val projector = WebHarnessReadinessProjector(probe = { passive }, nanoTime = { 0L },
+            inspectionProbe = { observed().copy(prerequisites = WebWorkflowPrerequisites.UNCHECKED) }, sandboxProbe = { sandbox })
+        try {
+            projector.current()
+            assertEquals(WebPrerequisite.SANDBOX_MISSING, projector.inspectSandbox())
+            assertEquals(WebPrerequisite.SANDBOX_MISSING, projector.cachedObservation()?.prerequisites?.sandbox)
+            projector.inspect()
+            assertEquals("supported", projector.current().state)
+            assertEquals(WebPrerequisite.SANDBOX_UNCHECKED, projector.cachedObservation()?.prerequisites?.sandbox)
+            sandbox = WebPrerequisite(false, "private-unknown", "private-detail")
+            assertEquals(WebPrerequisite.UNKNOWN, projector.inspectSandbox())
+            assertEquals(WebPrerequisite.SANDBOX_UNCHECKED, projector.cachedObservation()?.prerequisites?.sandbox)
+        } finally { projector.close() }
+    }
+
+    @Test
     fun `an agent inspection for another configuration cannot claim a configured agent started`() {
         val readiness = observed()
         val stale = WebAgentPreflightSnapshot("ready", "inspection-b", null, "configuration-b")

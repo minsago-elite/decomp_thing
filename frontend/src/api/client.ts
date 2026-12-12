@@ -1,7 +1,7 @@
 import { boundedBody, headBodyAbsent } from './body';
 import { apiPath, normalizeBasePath, validateResourceHref } from '../app/paths';
 import { decodeContract, encodeRequest } from './decode';
-import { ApiClientError } from './errors';
+import { ApiClientError, startPrerequisiteCodes } from './errors';
 import type { Artifact, RequestData, RequestKind, ResponseKind, ResponseOf, RevisionFile } from './generated';
 import { MAX_JSON_BYTES } from './json';
 import { readSourceDigestHead, sourceDigestExpectation, sourceDigestHeadFailure } from './sourceDigest';
@@ -129,7 +129,14 @@ export function createApiClient(options: ClientOptions) {
       if (!/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(response.headers.get('Content-Type') ?? '')) throw new ApiClientError('invalid_headers');
       const document = decodeContract(await boundedBody(response, maxBytes, controller.signal), { maxBytes, basePath });
       if (!('requestId' in document) || document.requestId !== requestId) throw new ApiClientError('invalid_headers');
-      if (document.kind === 'error') throw new ApiClientError('http_error', { serverCode: document.error.code });
+      if (document.kind === 'error') {
+        const { code: serverCode, details } = document.error;
+        const detail = details.length === 1 ? details[0] : undefined;
+        const startPrerequisite = response.status === 503 && serverCode === 'CAPABILITY_UNAVAILABLE'
+          && kind === 'run' && method === 'POST' && /^\/jobs\/[0-9a-f]{32}\/runs$/.test(path)
+          && detail?.pointer === '/workflow' ? startPrerequisiteCodes.find(code => code === detail.code) : undefined;
+        throw new ApiClientError('http_error', { serverCode, ...(startPrerequisite && { startPrerequisite }) });
+      }
       if (!response.ok || (upload && response.status !== 201) || document.kind !== kind) throw new ApiClientError('unexpected_response');
       return document as ResponseOf<K>;
     };
@@ -143,6 +150,7 @@ export function createApiClient(options: ClientOptions) {
         ...(response === undefined ? {} : { status: response.status }),
         ...(requestId === undefined ? {} : { requestId }),
         ...(source.serverCode === undefined ? {} : { serverCode: source.serverCode }),
+        ...(source.startPrerequisite === undefined ? {} : { startPrerequisite: source.startPrerequisite }),
       });
       observeFailure?.(failure);
       throw failure;
