@@ -94,7 +94,7 @@ export const panelBoundaryCopy = {
     attemptControls: 'Attempt actions', progressPin: 'Progress pin', activity: 'Activity',
     exploration: 'Exploration evidence', validation: 'Validation evidence',
     sourcePreview: 'Source preview', digestCheck: 'Download digest check',
-    logs: 'Run logs', artifacts: 'Artifact catalog',
+    logs: 'Run logs', artifacts: 'Artifact catalog', attemptStanding: 'Attempt standing',
   },
 } as const;
 
