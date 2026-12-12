@@ -370,6 +370,8 @@ main a + button, main button + button, main button + a { margin-inline-start: 0.
 .source-search nav { display: flex; flex-wrap: wrap; gap: .5rem; margin-block: 1rem; }
 .artifact-catalog { min-width: 0; overflow-wrap: anywhere; }
 .artifact-catalog nav { display: flex; flex-wrap: wrap; gap: .5rem; margin-block: 1rem; }
+/* Long run and revision identities in the attempt standing sentences wrap instead of widening the page. */
+.attempt-standing { min-width: 0; overflow-wrap: anywhere; }
 .artifact-inventory-checked { border-inline-start: .3rem solid var(--accent); padding-inline-start: .5rem; }
 .artifact-unverified { border-inline-start: .3rem solid var(--focus); padding-inline-start: .5rem; }
 .artifact-projection-unavailable { border-inline-start: .3rem solid var(--focus); padding-inline-start: .5rem; }

@@ -134,6 +134,22 @@ for (const [name, path, rendered] of privateRoutes) {
   });
 }
 
+it('has no automated WCAG A/AA violations with the attempt standing comparison expanded', async () => {
+  const auth = await session();
+  const latest = { ...job, data: { ...job.data, latestRunId: 'run_later', acceptedRevisionId: 'revision_accepted' } };
+  transport.get.mockImplementation(kind => {
+    const response = kind === 'job' ? () => latest : responses[kind];
+    return response ? Promise.resolve(response()) : Promise.reject(new ApiClientError('http_error', { serverCode: 'NOT_FOUND' }));
+  });
+  history.replaceState(null, '', `/nested/jobs/${jobId}/runs/${runId}`);
+  render(<App basePath="/nested" session={auth} />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Compare with the job record' }));
+  await screen.findByLabelText('Attempt standing in the job');
+  await settle();
+  expect(document.querySelector('main [role="alert"]')).toBeNull();
+  expect(await violations()).toEqual([]);
+}, 15000);
+
 it('has no automated WCAG A/AA violations with the source archive panel open', async () => {
   const auth = await session();
   history.replaceState(null, '', `/nested/jobs/${jobId}/runs/${runId}/revisions/${revisionId}/sources/root`);
