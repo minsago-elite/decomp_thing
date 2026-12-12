@@ -338,7 +338,7 @@ class WebValidationReceiptHttpTest {
         }
     }
 
-    @Test fun `receipt lost between presence and descriptor open is missing`() {
+    @Test fun `receipt admission distinguishes disappearance from type replacement`() {
         val run = complete()
         val id = assertNotNull(run.acceptedRevision).artifactId
         WebJobService(jobs, JobAnalyzer { _, _ -> error("unexpected analysis") },
@@ -346,19 +346,30 @@ class WebValidationReceiptHttpTest {
             service.initializeExistingStorage()
             val store = WebJobArtifactStore(service)
             val target = file(run, digest)
-            fun racing(removeParent: Boolean) = object : WebArtifactStore by store {
+            fun racing(replace: () -> Unit) = object : WebArtifactStore by store {
                 override fun present(jobId: String, runId: String, path: String): Boolean {
                     assertTrue(store.present(jobId, runId, path))
                     Files.delete(target)
-                    if (removeParent) Files.delete(target.parent)
+                    replace()
                     return true
                 }
             }
-            for (parent in listOf(false, true)) {
+            fun refusal(status: Int, code: String, replace: () -> Unit) {
+                Files.createDirectories(target.parent)
                 Files.write(target, stored)
-                val failure = assertFailsWith<WebAccessDenied> { WebArtifactCatalog(racing(parent)).detail(job, id, "/w/") }
-                assertEquals(404, failure.status)
-                assertEquals("NOT_FOUND", failure.code)
+                val failure = assertFailsWith<WebAccessDenied> { WebArtifactCatalog(racing(replace)).detail(job, id, "/w/") }
+                assertEquals(status, failure.status)
+                assertEquals(code, failure.code)
+            }
+            refusal(404, "NOT_FOUND") {}
+            refusal(404, "NOT_FOUND") { Files.delete(target.parent) }
+            refusal(409, "ARTIFACT_CHANGED") { Files.createDirectory(target) }
+            Files.delete(target)
+            refusal(409, "ARTIFACT_CHANGED") { Files.createSymbolicLink(target, Path.of("missing")) }
+            Files.delete(target)
+            refusal(409, "ARTIFACT_CHANGED") {
+                Files.delete(target.parent)
+                Files.writeString(target.parent, "replaced")
             }
         }
     }

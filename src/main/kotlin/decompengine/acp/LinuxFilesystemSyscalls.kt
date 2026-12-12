@@ -1409,6 +1409,9 @@ internal object LinuxFilesystemSyscalls {
     ): LinuxDescriptor = try {
         requireDescriptorRelativeName(name)
         val openedBefore = identity(opened.fd)
+        if (!openedBefore.isRegularFile || openedBefore.isDirectory || openedBefore.isSymbolicLink) {
+            throw LinuxNamedFileNotRegularException()
+        }
         requireRegularIdentity(opened.identity, openedBefore, "authenticate $description")
         val named = openPathAtOrNull(parentFd, name)
             ?: throw LinuxNamedRegularFileDisappearedException(description)
@@ -1794,6 +1797,8 @@ internal class LinuxSyscallException(
 ) : IOException("$operation failed with errno $errno")
 
 internal class LinuxResourceLimitException : IOException("filesystem read exceeds configured size limit")
+
+internal class LinuxNamedFileNotRegularException : IOException("named file is not a regular file")
 
 internal class LinuxNamedRegularFileDisappearedException(description: String) :
     IOException("$description disappeared while it was authenticated")

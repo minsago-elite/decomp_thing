@@ -7346,6 +7346,9 @@ internal fun hashStableRegularFile(
                 LinuxFilesystemSyscalls.openDirectoryAt(parent.fd, segment)
             } catch (failure: decompengine.acp.LinuxSyscallException) {
                 if (failure.errno == LinuxFilesystemSyscalls.ENOENT) throw StableHashTargetAbsentException()
+                if (failure.errno == LinuxFilesystemSyscalls.ENOTDIR || failure.errno == LinuxFilesystemSyscalls.ELOOP) {
+                    throw StableFileChangedException("stable hash path no longer names a directory").apply { initCause(failure) }
+                }
                 throw failure
             }
             directories += parent
@@ -7355,6 +7358,7 @@ internal fun hashStableRegularFile(
                 ?: throw StableHashTargetAbsentException()
         } catch (failure: java.io.IOException) {
             if (failure !is decompengine.acp.LinuxNamedRegularFileReplacedException &&
+                failure !is decompengine.acp.LinuxNamedFileNotRegularException &&
                 failure !is decompengine.acp.LinuxNamedRegularFileDisappearedException) throw failure
             throw StableFileChangedException("stable hash target changed during authentication").apply { initCause(failure) }
         }
