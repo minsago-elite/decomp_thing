@@ -17,6 +17,8 @@ import { MetadataReceipt } from '../shared/MetadataReceipt';
 import { canRetainMetadata, isDeletedJob, metadataFailureKind } from '../shared/retainMetadata';
 import { onLibraryChange } from '../jobs/libraryChannel';
 import { forgetAttemptCommandForDeletedJob } from '../jobs/attemptCommandRecovery';
+import { artifactRouteSearch } from '../jobs/ArtifactCatalog';
+import { RecordedAcceptance } from '../jobs/RecordedAcceptance';
 import { focusSurvivingNotice, useDepartingFocus } from '../shared/departingFocus';
 
 function History({ jobId, basePath, session, onDeleted }: { jobId: string; basePath: string; session: BrowserSession; onDeleted: (failure: unknown) => void }) {
@@ -85,6 +87,7 @@ function History({ jobId, basePath, session, onDeleted }: { jobId: string; baseP
   function first() { moveFocus.current = true; location.route(path); setRefresh(value => value + 1); }
   return <>
     <p>{copy.newestRecordedAttemptsFirstThisListIsNotACount}</p>
+    <p>{copy.acceptanceBelongsToEachAttempt}</p>
     <button type="button" disabled={loading} onClick={first}>{copy.refreshHistory}</button>
     {error && <p role="alert">{error}</p>}
     {error && data && <p>{copy.previouslyLoadedAttemptsMayBeOutdated}</p>}
@@ -97,11 +100,14 @@ function History({ jobId, basePath, session, onDeleted }: { jobId: string; baseP
     {data?.items.length === 0 && <p>{copy.noDurableAttemptsAreRecordedForThisJobLegacyActivity}</p>}
     {data && <ul aria-label={copy.recordedAttempts}>{data.items.map(run => <li key={run.runId}>
       <a href={runPath(basePath, jobId, run.runId)}>{textMessage(commonCopy.labeledValue, { label: run.workflow, value: run.runId })}</a>
-      <p>{displayMessage(copy.state, { state: run.state, acceptance: run.acceptance })}</p>
+      <p>{displayMessage(copy.state, { state: run.state, acceptance: <RecordedAcceptance acceptance={run.acceptance} /> })}</p>
       <time dateTime={run.createdAt} title={run.createdAt}>{formatExactTimestamp(run.createdAt)}</time>
       <p class="job-actions">
         <a href={runViewPath(basePath, jobId, run.runId, 'activity')} aria-label={textMessage(copy.activityFor, { runId: run.runId })}>{copy.activity}</a>
         <a href={runViewPath(basePath, jobId, run.runId, 'evidence')} aria-label={textMessage(copy.evidenceFor, { runId: run.runId })}>{copy.evidence}</a>
+        {/* Opens this attempt's own bounded artifact catalog, bound to its run identity (#495, #502). */}
+        <a href={`${runViewPath(basePath, jobId, run.runId, 'evidence')}${artifactRouteSearch('', { scope: 'run', cursor: null })}`}
+          aria-label={textMessage(copy.artifactsFor, { runId: run.runId })}>{copy.artifacts}</a>
         {run.resultRevisionId === null ? <span>{copy.noResultRevision}</span>
           : <a href={sourceDirectoryPath(basePath, { jobId, runId: run.runId, revisionId: run.resultRevisionId })}
             aria-label={textMessage(copy.sourcesFor, { runId: run.runId, revisionId: run.resultRevisionId })}>{copy.sources}</a>}
