@@ -7,6 +7,13 @@ import { publishReport } from './packaged-browser-restart.mjs';
 const token = /^[A-Za-z0-9_-]{32,128}$/;
 const credentialRoute = /^(?:\/nested)?\/api\/v1\/(?:session(?:\/csrf)?|bootstrap)$/;
 
+class IncompleteCredentialObservation extends Error {
+  constructor(message, summary) {
+    super(message);
+    this.summary = Object.freeze(summary);
+  }
+}
+
 /** Collect credentials from the owned HTTP exchanges before any artifact can be retained. */
 export function createCredentialObserver(sensitiveValues, recoverCsrf) {
   const cookieNames = new Set();
@@ -78,8 +85,18 @@ export function createCredentialObserver(sensitiveValues, recoverCsrf) {
       const missingCookies = [...expectedCookies].filter(key => !issuedCookies.has(key)).length;
       if (!unreadable && !pending.size && !missingCookies) return;
       if (expired) {
-        const routes = [...new Set([...pending.values()].map(item => `${item.method} ${item.path} ${item.outcome ?? 'pending'}`))];
-        terminalError = new Error(`Owned session credential observation is incomplete (${unreadable} unreadable bodies, ${pending.size} pending responses, ${missingCookies} missing issued cookies${routes.length ? `; ${routes.join(', ')}` : ''})`);
+        const responses = [...pending.values()];
+        const routes = [...new Set(responses.map(item => `${item.method} ${item.path} ${item.outcome ?? 'pending'}`))];
+        terminalError = new IncompleteCredentialObservation(
+          `Owned session credential observation is incomplete (${unreadable} unreadable bodies, ${pending.size} pending responses, ${missingCookies} missing issued cookies${routes.length ? `; ${routes.join(', ')}` : ''})`,
+          {
+            pendingResponseBodies: responses.filter(item => !item.outcome).length,
+            unreadableResponses: unreadable,
+            canceledResponses: responses.filter(item => item.outcome === 'canceled').length,
+            failedResponses: responses.filter(item => item.outcome === 'failed').length,
+            missingIssuedCookies: missingCookies,
+          },
+        );
         throw terminalError;
       }
       await delay(25);
@@ -128,7 +145,7 @@ export async function publishCredentialFailure(root, report, flush) {
   try {
     await flush();
     return null;
-  } catch {
+  } catch (failure) {
     const entries = await fs.readdir(root, { withFileTypes: true });
     // Root files are evidence. Owned working directories are handled by cleanup.
     for (const entry of entries.filter(item => !item.isDirectory())) {
@@ -138,6 +155,7 @@ export async function publishCredentialFailure(root, report, flush) {
       status: 'failed', mode: report.mode, driverCommit: report.driverCommit,
       error: 'Owned session credential observation is incomplete. Browser and server artifacts were withheld.',
       credentialObservationFailed: true,
+      ...(failure instanceof IncompleteCredentialObservation ? { credentialObservation: failure.summary } : {}),
       shutdownConfirmed: report.shutdownConfirmed, workCleanupConfirmed: report.workCleanupConfirmed,
       workRetained: report.workRetained, residualProcessCount: report.residualProcesses.length,
       artifacts: ['report.json'],
