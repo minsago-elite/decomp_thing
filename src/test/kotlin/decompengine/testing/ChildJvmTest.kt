@@ -78,7 +78,12 @@ class ChildJvmTest {
         assertTrue(process.waitFor(30, TimeUnit.SECONDS), output)
         assertEquals(0, process.exitValue(), output)
         val argv = output.lines().dropLastWhile(String::isEmpty)
-        assertEquals(options, argv.take(options.size), "start script altered the JVM options: $argv")
+        val expected = listOf(
+            "-Djdk.httpserver.maxConnections=128",
+            "-Dsun.net.httpserver.maxReqTime=600",
+            "-Dsun.net.httpserver.maxRspTime=3600",
+        ) + options
+        assertEquals(expected, argv.take(expected.size), "start script altered the JVM options: $argv")
         assertEquals("launcher-argument", argv.last())
         assertFailsWith<IllegalArgumentException> { ChildJvm.launcherJavaOpts(listOf("-Dbad=a\nb")) }
     }

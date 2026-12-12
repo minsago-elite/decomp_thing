@@ -9,11 +9,14 @@ import org.junit.jupiter.api.io.TempDir
 import java.net.Socket
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.test.fail
 
 /**
  * Admission is bounded (16 workers, 64 queued requests, 2 responders) and overload is answered, not dropped:
@@ -73,12 +76,6 @@ class WebAdmissionBoundsTest {
         }
     }
 
-    private fun awaitRequestPoolSaturation(server: UploadServer) {
-        val deadline = System.nanoTime() + 20_000_000_000L
-        while (!server.requestPoolSaturatedForTest() && System.nanoTime() < deadline) Thread.sleep(10)
-        assertTrue(server.requestPoolSaturatedForTest(), "the HTTP request worker pool and queue did not saturate")
-    }
-
     private fun awaitServing(port: Int) {
         val deadline = System.nanoTime() + 20_000_000_000L
         var last: Raw
@@ -94,16 +91,16 @@ class WebAdmissionBoundsTest {
     } catch (_: java.net.SocketTimeoutException) { false } catch (_: java.io.IOException) { true }
 
     /** Keep the peer open even after reading the refusal, so only server-side cleanup can release it. */
-    private fun stalledBody(port: Int, chunked: Boolean, headers: String = ""): Socket = Socket("127.0.0.1", port).also { socket ->
+    private fun stalledBody(port: Int, chunked: Boolean, headers: String = "", path: String = "/w/api/v1/session"): Socket = Socket("127.0.0.1", port).also { socket ->
         pinned += socket
         val framing = if (chunked) "Transfer-Encoding: chunked\r\n\r\n100000\r\nx" else "Content-Length: 1048576\r\n\r\nx"
-        socket.getOutputStream().write(("POST /w/api/v1/session HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n" +
+        socket.getOutputStream().write(("POST $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n" +
             "Accept: application/json\r\n" + headers + framing).toByteArray())
         socket.getOutputStream().flush()
     }
 
-    private fun assertRefusalClosed(socket: Socket, status: Int, code: String) {
-        socket.soTimeout = 5_000
+    private fun assertRefusalClosed(socket: Socket, status: Int, code: String, timeoutMs: Int = 5_000) {
+        socket.soTimeout = timeoutMs
         // readBytes must reach EOF without closing the client, not merely receive the response headers.
         val response = socket.getInputStream().readBytes().decodeToString()
         assertEquals(status.toString(), response.substringBefore("\r\n").split(' ')[1], response)
@@ -118,8 +115,8 @@ class WebAdmissionBoundsTest {
 
     private fun awaitDescriptors(baseline: Long?, retainedPeers: Int) {
         if (baseline != null) await("server descriptors recovered while client peers remain open") {
-            // The client ends intentionally remain open; allow two unrelated JVM housekeeping descriptors.
-            descriptorCount()!! <= baseline + retainedPeers + 2
+            // The client ends intentionally remain open; allow unrelated JVM housekeeping descriptors.
+            descriptorCount()!! <= baseline + retainedPeers + DESCRIPTOR_ALLOWANCE
         }
     }
 
@@ -127,10 +124,23 @@ class WebAdmissionBoundsTest {
         UploadServer("127.0.0.1", 0, directory.resolve("jobs"), uiMode = WebUiMode.SPA, basePath = "/w/",
             admissionLimits = limits).also { it.start() }
 
-    private fun saturate(server: UploadServer) {
-        repeat(16 + 64) { pin(server.serverPort) }
-        await("16 active workers and 64 queued requests") {
-            server.admissionSample().let { it.activeWorkers == 16 && it.queuedRequests == 64 }
+    private fun withSaturatedPool(server: UploadServer, checkResponse: () -> Unit) {
+        val limits = WebAdmissionLimits()
+        val running = CountDownLatch(limits.workerThreads)
+        val release = CountDownLatch(1)
+        try {
+            repeat(limits.workerThreads) {
+                server.submitRequestWorkForTest {
+                    running.countDown()
+                    release.await()
+                }
+            }
+            assertTrue(running.await(20, TimeUnit.SECONDS), "every worker entered its assigned task")
+            repeat(limits.queueCapacity) { server.submitRequestWorkForTest {} }
+            awaitOccupied(server)
+            checkResponse()
+        } finally {
+            release.countDown()
         }
     }
 
@@ -169,24 +179,22 @@ class WebAdmissionBoundsTest {
             val port = server.serverPort
             assertEquals(401, get(port).status, "an idle server answers normally")
             awaitIdle(server)
-            saturate(server)
-            awaitOccupied(server)
-            awaitRequestPoolSaturation(server)
-            for (attempt in 1..3) {
-                val response = get(port)
-                assertEquals(429, response.status, "attempt $attempt under overload: ${response.failure}")
-                assertTrue(response.headers.getValue("content-type").startsWith("application/json"))
-                assertEquals("30", response.headers["retry-after"], "retry guidance header")
-                assertEquals("no-store", response.headers["cache-control"])
-                assertEquals("close", response.headers["connection"]?.lowercase())
-                val error = Json.parseToJsonElement(response.body).jsonObject.getValue("error").jsonObject
-                assertEquals("SERVER_BUSY", error.getValue("code").jsonPrimitive.content)
-                assertEquals("true", error.getValue("retryable").jsonPrimitive.content)
-                assertEquals("30000", error.getValue("retryAfterMs").jsonPrimitive.content)
-                assertFalse(response.body.contains("/"), "the overload body is fixed safe text")
+            withSaturatedPool(server) {
+                for (attempt in 1..3) {
+                    val response = get(port)
+                    assertEquals(429, response.status, "attempt $attempt under overload: ${response.failure}")
+                    assertTrue(response.headers.getValue("content-type").startsWith("application/json"))
+                    assertEquals("30", response.headers["retry-after"], "retry guidance header")
+                    assertEquals("no-store", response.headers["cache-control"])
+                    assertEquals("close", response.headers["connection"]?.lowercase())
+                    val error = Json.parseToJsonElement(response.body).jsonObject.getValue("error").jsonObject
+                    assertEquals("SERVER_BUSY", error.getValue("code").jsonPrimitive.content)
+                    assertEquals("true", error.getValue("retryable").jsonPrimitive.content)
+                    assertEquals("30000", error.getValue("retryAfterMs").jsonPrimitive.content)
+                    assertFalse(response.body.contains("/"), "the overload body is fixed safe text")
+                }
+                assertEquals(3L, server.capacity.overloadResponses.get())
             }
-            assertEquals(3L, server.capacity.overloadResponses.get())
-            closePinned()
             awaitServing(port)
             assertReleased(server)
         } finally { closePinned(); runCatching { server.stop() } }
@@ -197,22 +205,122 @@ class WebAdmissionBoundsTest {
         val server = server()
         try {
             val port = server.serverPort
-            saturate(server)
-            awaitOccupied(server)
-            // Two unfinished header blocks overflow to, and occupy, both responder threads.
-            repeat(2) { slowHeaders(port) }
-            await("both responders occupied") { server.admissionSample().activeResponders == 2 }
-            awaitOccupied(server, responders = 2)
-            val results = (1..3).map { get(port, 3_000) }
-            for (result in results) {
-                assertTrue(result.status == null && result.failure != null && result.failure != "timeout",
-                    "expected a closed connection; status=${result.status}, failure=${result.failure}")
+            withSaturatedPool(server) {
+                // Two unfinished header blocks overflow to, and occupy, both responder threads.
+                repeat(2) { slowHeaders(port) }
+                await("both responders occupied") { server.admissionSample().activeResponders == 2 }
+                awaitOccupied(server, responders = 2)
+                val results = (1..3).map { get(port, 3_000) }
+                for (result in results) {
+                    assertTrue(result.status == null && result.failure != null && result.failure != "timeout",
+                        "expected a closed connection; status=${result.status}, failure=${result.failure}")
+                }
+                assertTrue(server.capacity.overloadConnectionsClosed.get() >= 3)
             }
-            assertTrue(server.capacity.overloadConnectionsClosed.get() >= 3)
             closePinned()
             awaitServing(port)
             assertReleased(server)
         } finally { closePinned(); runCatching { server.stop() } }
+    }
+
+    @Test
+    fun `expiry during a successful session audit preserves the durable record and releases its worker`() {
+        val root = Files.createDirectory(directory.resolve("jobs"))
+        val server = UploadServer("127.0.0.1", 0, root, uiMode = WebUiMode.SPA, basePath = "/w/",
+            admissionLimits = WebAdmissionLimits(workerThreads = 1, headerDeadlineMs = 60_000, requestDeadlineMs = 30_000))
+        val channel = java.util.concurrent.atomic.AtomicReference<java.nio.channels.FileChannel>()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val append: (java.nio.channels.FileChannel, java.nio.ByteBuffer) -> Unit = { file, bytes ->
+            channel.set(file)
+            entered.countDown()
+            check(release.await(15, TimeUnit.SECONDS))
+            while (bytes.hasRemaining()) file.write(bytes)
+        }
+        WebAuditLog::class.java.getDeclaredField("append").apply { isAccessible = true }.set(server.audit, append)
+        val timers = UploadServer::class.java.getDeclaredField("requestDeadlines").apply { isAccessible = true }
+            .get(server) as java.util.concurrent.ScheduledThreadPoolExecutor
+        val caller = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            server.start()
+            val port = server.serverPort
+            val token = server.issueBrowserBootstrap().token
+            val login = caller.submit<Raw> {
+                send(port, "POST /w/api/v1/session HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://127.0.0.1:$port\r\n" +
+                    "Content-Type: application/json\r\nContent-Length: ${token.length + 12}\r\nConnection: close\r\n\r\n" +
+                    "{\"token\":\"$token\"}", 15_000)
+            }
+            assertTrue(entered.await(10, TimeUnit.SECONDS))
+            assertTrue(channel.get().isOpen)
+            // Deliver the actual pending request timer on its scheduler while the channel is open.
+            // The only other timer belongs to header parsing and has the later 60-second deadline.
+            val expiry = checkNotNull(timers.queue.peek())
+            assertTrue(timers.queue.remove(expiry))
+            timers.submit(expiry).get(5, TimeUnit.SECONDS)
+            release.countDown()
+            val response = login.get(10, TimeUnit.SECONDS)
+            assertEquals(200, response.status)
+            awaitIdle(server)
+            assertFalse(channel.get().isOpen)
+            assertEquals(1L, server.capacity.requestDeadlineClosures.get())
+            val page = WebAuditLog(root).read()
+            assertTrue(page.complete)
+            assertEquals(0L, page.unrecordedEntries)
+            val entry = page.entries.single()
+            assertEquals(WebAuditAction.SESSION_START, entry.action)
+            assertEquals(WebAuditOutcome.ACCEPTED, entry.outcome)
+            assertEquals(response.headers.getValue("x-request-id"), entry.requestId)
+            val cookie = response.headers.getValue("set-cookie").substringBefore(';')
+            assertEquals(200, get(port, path = "/w/api/v1/capacity", headers = "Cookie: $cookie\r\n").status)
+            awaitIdle(server)
+            assertEquals(0, openDescriptorsUnder(root.resolve(".web-audit")))
+        } finally {
+            release.countDown()
+            caller.shutdownNow()
+            server.stop()
+        }
+    }
+
+    @Test
+    fun `ordinary handler expiry releases its resource and the worker serves the next request`() {
+        val interrupted = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val pause = java.util.concurrent.atomic.AtomicBoolean(false)
+        val resource = directory.resolve("handler-resource")
+        Files.writeString(resource, "fixture")
+        val clock = object : WebAccessClock by SystemWebAccessClock {
+            override fun nanoTime(): Long {
+                if (pause.compareAndSet(true, false)) {
+                    Files.newInputStream(resource).use {
+                        try { release.await() } catch (stop: InterruptedException) {
+                            interrupted.countDown()
+                            throw stop
+                        }
+                    }
+                }
+                return System.nanoTime()
+            }
+        }
+        val server = UploadServer("127.0.0.1", 0, directory.resolve("jobs"), uiMode = WebUiMode.SPA,
+            basePath = "/w/", admissionLimits = WebAdmissionLimits(workerThreads = 1, requestDeadlineMs = 1_000),
+            webAccessClock = clock)
+        try {
+            server.start()
+            val token = server.issueBrowserBootstrap().token
+            val port = server.serverPort
+            pause.set(true)
+            send(port, "POST /w/api/v1/session HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://127.0.0.1:$port\r\n" +
+                "Content-Type: application/json\r\nContent-Length: ${token.length + 12}\r\nConnection: close\r\n\r\n" +
+                "{\"token\":\"$token\"}")
+            assertTrue(interrupted.await(3, TimeUnit.SECONDS), "the handler received its deadline")
+            awaitIdle(server)
+            assertEquals(0, openDescriptorsUnder(resource))
+            assertEquals(1L, server.capacity.requestDeadlineClosures.get())
+            assertEquals(401, get(server.serverPort).status)
+        } finally {
+            release.countDown()
+            server.stop()
+        }
     }
 
     @Test
@@ -283,6 +391,49 @@ class WebAdmissionBoundsTest {
             assertEquals(0L, server.capacity.requestDeadlineClosures.get(), "refusals use the header watchdog")
             assertEquals(0, openDescriptorsUnder(directory.resolve("jobs")))
         } finally { closePinned(); server.stop() }
+    }
+
+    @Test
+    fun `authorization refusals abort stalled fixed and chunked bodies at the request deadline`() {
+        val limits = WebAdmissionLimits(workerThreads = 1, queueCapacity = 1, requestDeadlineMs = 1_000)
+        val server = server(limits)
+        try {
+            val port = server.serverPort
+            assertEquals(401, get(port).status)
+            await("idle worker before descriptor baseline") { server.admissionSample().activeWorkers == 0 }
+            val baseline = descriptorCount()
+            // A well-formed mutation without a session passes the header limits, so the header watchdog is
+            // retired. The JDK response close then drains the unfinished body under the request deadline alone.
+            val unauthenticated = "Origin: http://127.0.0.1:$port\r\nContent-Type: application/json\r\n"
+            // Each framing holds more peers open than the descriptor allowance, so one leak per refusal is caught.
+            val peersPerFraming = DESCRIPTOR_ALLOWANCE + 2
+            for (chunked in listOf(false, true)) repeat(peersPerFraming) { peer ->
+                val framing = if (chunked) "chunked" else "fixed-length"
+                // One cutoff per refusal, taken before the request is sent: the deadline is armed later still.
+                val cutoff = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(limits.requestDeadlineMs + SCHEDULING_TOLERANCE_MS)
+                fun remainingMs() = TimeUnit.NANOSECONDS.toMillis(cutoff - System.nanoTime()).toInt().coerceAtLeast(1)
+                val socket = stalledBody(port, chunked, unauthenticated, path = "/w/api/v1/agent/preflight")
+                try { assertRefusalClosed(socket, 401, "SESSION_REQUIRED", remainingMs()) } catch (_: java.net.SocketTimeoutException) {
+                    fail("$framing peer $peer: the server had not closed the stalled peer by the request deadline cutoff")
+                }
+                assertTrue(System.nanoTime() < cutoff, "$framing peer $peer: the server closed after the request deadline cutoff")
+                // The sole worker must already serve again; its interrupt flag must not leak into this request.
+                val reuse = get(port, remainingMs())
+                assertEquals(401, reuse.status, "$framing peer $peer: worker reuse (${reuse.failure})")
+                assertTrue(System.nanoTime() < cutoff, "$framing peer $peer: the worker was reused after the request deadline cutoff")
+                await("refused body to release its worker") { server.admissionSample().activeWorkers == 0 }
+                awaitDescriptors(baseline, pinned.size)
+            }
+            assertEquals(2L * peersPerFraming, server.capacity.requestDeadlineClosures.get())
+            assertEquals(0L, server.capacity.headerDeadlineClosures.get(), "an admitted request retires the header watchdog")
+            assertEquals(0L, server.capacity.headerLimitRejections.get())
+            assertEquals(0, openDescriptorsUnder(directory.resolve("jobs")))
+        } catch (failure: Throwable) {
+            // A request still stalled past its cutoff also fails stop(); report the assertion, not that.
+            closePinned(); runCatching { server.stop() }
+            throw failure
+        }
+        closePinned(); server.stop()
     }
 
     @Test
@@ -369,6 +520,16 @@ class WebAdmissionBoundsTest {
 
     private fun reasons(data: JsonObject): Map<String, Long> = data.getValue("failureReasons").jsonArray.associate {
         it.jsonObject.getValue("code").jsonPrimitive.content to it.jsonObject.getValue("count").jsonPrimitive.content.toLong()
+    }
+
+    private companion object {
+        /** JVM housekeeping descriptors unrelated to the connections under test. */
+        const val DESCRIPTOR_ALLOWANCE = 2
+        /**
+         * Allowance past the configured request deadline for arming it after header parsing, timer and
+         * interrupt delivery, the socket close reaching the peer, and one request through the freed worker.
+         */
+        const val SCHEDULING_TOLERANCE_MS = 500L
     }
 
     internal fun openDescriptorsUnder(root: Path): Int {
