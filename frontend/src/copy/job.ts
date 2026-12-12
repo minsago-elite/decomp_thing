@@ -86,6 +86,7 @@ export const jobOrganizationCopy = {
   "save": "Save organization",
   "saving": "Saving and reading the current job…",
   "saved": "Saved. The job was read again from the server.",
+  "savedUnread": "Saved. The current job could not be read again; refresh the job before editing again.",
   "unchanged": "Nothing changed.",
   "changed": "The job changed in another tab or request. The current version is shown; review it before saving again.",
   "refused": "The job changed in another tab or request, so this change was not saved. Refresh the job before saving again.",

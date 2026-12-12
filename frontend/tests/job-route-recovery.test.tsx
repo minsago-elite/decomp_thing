@@ -137,3 +137,50 @@ it('keeps asking for a refresh when a refused change\'s readback lands after a n
     expect(transport.put).toHaveBeenCalledOnce();
   } finally { auth.dispose(); }
 });
+
+it.each([
+  ['saved without readback', jobOrganizationCopy.savedUnread, undefined],
+  ['refused', jobOrganizationCopy.refused, new ApiClientError('http_error', { status: 412 })],
+  ['unconfirmed', jobOrganizationCopy.unconfirmed, new ApiClientError('http_error', { status: 503, serverCode: 'STORAGE_UNCONFIRMED' })],
+  ['failed', jobOrganizationCopy.failed, new ApiClientError('network_error')],
+] as const)('clears a %s refresh instruction only after a newer job is applied (#525)', async (_name, notice, failure) => {
+  Object.defineProperty(navigator, 'onLine', { configurable: true, value: true });
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+  const auth = await session();
+  const fresh = { ...jobA, label: 'Saved label', version: 'job_version_2' };
+  let current = jobA;
+  let readFails = false;
+  transport.get.mockImplementation(kind => kind !== 'job' || readFails
+    ? Promise.reject(new ApiClientError('network_error')) : Promise.resolve({ data: current }));
+  let openJob!: (response: unknown) => void;
+  transport.get.mockImplementationOnce(() => new Promise(resolveRead => { openJob = resolveRead; }));
+  transport.put.mockImplementation(() => {
+    if (!failure || failure.status === 412) readFails = true;
+    return failure ? Promise.reject(failure) : Promise.resolve({ data: fresh });
+  });
+  history.replaceState(null, '', '/nested/jobs/' + jobA.jobId);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    await waitFor(() => expect(openJob).toBeDefined());
+    await act(async () => { openJob({ data: jobA }); await Promise.resolve(); });
+    const label = await screen.findByLabelText<HTMLInputElement>(jobOrganizationCopy.displayLabel);
+    fireEvent.input(label, { target: { value: 'Saved label' } });
+    const save = screen.getByRole('button', { name: jobOrganizationCopy.save });
+    fireEvent.click(save);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await screen.findByText(notice);
+    await waitFor(() => expect(save).toHaveProperty('disabled', false));
+    readFails = false;
+    const refresh = screen.getByRole('button', { name: jobCopy.refreshJob });
+    await act(async () => { fireEvent.click(refresh); await Promise.resolve(); });
+    await waitFor(() => expect(refresh).toHaveProperty('disabled', false));
+    expect(screen.getByText(notice)).toBeTruthy();
+    current = fresh;
+    await act(async () => { fireEvent.click(refresh); await Promise.resolve(); });
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Saved label' })).toBeTruthy());
+    expect(screen.queryByText(notice)).toBeNull();
+    expect(label.value).toBe('Saved label');
+    expect(screen.queryByText(jobCopy.previousJobMetadataMayBeOutdated)).toBeNull();
+    expect(transport.put).toHaveBeenCalledOnce();
+  } finally { auth.dispose(); }
+});

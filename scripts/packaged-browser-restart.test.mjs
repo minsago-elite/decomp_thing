@@ -7,7 +7,7 @@ import vm from 'node:vm';
 import { recordCleanupTruth, recordPrimaryError } from './packaged-browser-capture.mjs';
 import { createServerCanaryLatch } from './packaged-browser-canary.mjs';
 import { publishCredentialFailure } from './packaged-browser-artifacts.mjs';
-import { assertGracefulShutdown, bootstrapHashExpression, assertOnlyPinWrites, boundReport, findBootstrap, hasOpenEventStream, isProgressReadUrl, matchingResponse, publishAtomically, publishReport, scrubTokens, summarizeRequests, MAX_REPORT_BYTES, MAX_REPORT_PARTS, REPORT_PART_BYTES } from './packaged-browser-restart.mjs';
+import { releaseHeldPin, qualifyStoppedReads, RETRY_QUIET_MS, ACTIVITY_RETRY, CONDITION_NOTICES, RETRY_GAP_SLACK_MS, assertBoundedJitteredBackoff, assertDistinctCondition, assertGracefulShutdown, bootstrapHashExpression, assertOnlyPinWrites, boundReport, findBootstrap, hasOpenEventStream, isProgressReadUrl, matchingResponse, publishAtomically, publishReport, scrubTokens, summarizeRequests, MAX_REPORT_BYTES, MAX_REPORT_PARTS, REPORT_PART_BYTES } from './packaged-browser-restart.mjs';
 
 const origin = 'http://127.0.0.1:4000';
 
@@ -713,6 +713,111 @@ test('a partial failed part write is retained as an unverified attempted file', 
   assert.equal(record.viteError.preview, 'vite [redacted]');
   for (const bytes of Object.values(all)) assertSecretFree(bytes);
 }));
+
+test('accepts only bounded, doubling, jittered activity reconnect gaps (#525)', () => {
+  // Steps 1s, 2s, 4s with jitter at both envelope edges and delivery latency within the slack.
+  assert.deepEqual(assertBoundedJitteredBackoff([0, 800, 800 + 2400 + RETRY_GAP_SLACK_MS, 800 + 2750 + 3200]),
+    { reads: 4, gapsMs: [800, 2750, 3200], steps: [0, 1, 2] });
+  // A first read that was not itself a retry (stream EOF reopen) starts the classification at any step.
+  assert.deepEqual(assertBoundedJitteredBackoff([10_000, 12_100, 16_000]).steps, [1, 2]);
+  assert.deepEqual(assertBoundedJitteredBackoff([5]).gapsMs, []);
+  assert.deepEqual(assertBoundedJitteredBackoff([]).reads, 0);
+  // Sooner than the lower jitter bound, later than the upper bound plus slack, or between envelopes.
+  assert.throws(() => assertBoundedJitteredBackoff([0, 799]), /outside every jittered backoff envelope/);
+  assert.throws(() => assertBoundedJitteredBackoff([0, 1200 + RETRY_GAP_SLACK_MS + 1]), /outside every jittered backoff envelope/);
+  assert.throws(() => assertBoundedJitteredBackoff([0, 10_000]), /outside every jittered backoff envelope/);
+  // Gaps that do not double: a fixed-interval retry or a reset schedule.
+  assert.throws(() => assertBoundedJitteredBackoff([0, 1000, 2000]), /must double/);
+  assert.throws(() => assertBoundedJitteredBackoff([0, 2000, 3000]), /must double/);
+  // More reads than the four-retry budget allows.
+  assert.throws(() => assertBoundedJitteredBackoff([0, 1, 2, 3, 4, 5]), /at most 5 activity reads/);
+  assert.throws(() => assertBoundedJitteredBackoff([0, Number.NaN]), /finite/);
+  // The slack keeps every step's envelope disjoint from the next, so a gap names one step.
+  for (let step = 0; step + 1 < ACTIVITY_RETRY.maxRetries; step++) {
+    const nominal = ACTIVITY_RETRY.baseMs * 2 ** step;
+    assert.ok(nominal * (1 + ACTIVITY_RETRY.jitter) + RETRY_GAP_SLACK_MS < 2 * nominal * (1 - ACTIVITY_RETRY.jitter));
+  }
+});
+
+test('qualifies four failed snapshot retries from stream closure and rejects excess traffic throughout the quiet window', () => {
+  const snapshotUrl = origin + '/nested/api/v1/jobs/selected/runs/run/snapshot';
+  const timed = [1000, 3000, 7000, 15000].map((startMs, i) => ({
+    requestId: String(i), startMs, progress: true, method: 'GET', url: snapshotUrl,
+  }));
+  const failure = { canceled: false, errorText: 'net::ERR_CONNECTION_REFUSED' };
+  const failed = new Map(timed.map(read => [read.requestId, failure]));
+  const sample = { timed, failed, requests: [], stream: { endMs: 0, terminalEvent: 'Network.loadingFailed' }, snapshotUrl };
+  assert.equal(qualifyStoppedReads(sample).failedReads, 4);
+  const first = { ...timed[0], requestId: 'initial', startMs: 0 };
+  const afterCleanEOF = { ...sample, stream: { endMs: -2500, terminalEvent: 'Network.loadingFinished' }, timed: [first, ...timed], failed: new Map(failed).set('initial', failure) };
+  assert.equal(qualifyStoppedReads(afterCleanEOF).failedReads, 5);
+  assert.throws(() => qualifyStoppedReads({ ...afterCleanEOF, stream: sample.stream }), /clean stream EOF/);
+  assert.ok(RETRY_QUIET_MS > 16000 * 1.2);
+  const excess = { ...first, requestId: 'extra', startMs: 15000 + 16000 };
+  assert.throws(() => qualifyStoppedReads({ ...afterCleanEOF, timed: [...afterCleanEOF.timed, excess] }), /at most one initial/);
+  assert.throws(() => qualifyStoppedReads({ ...sample, timed: timed.slice(1) }), /four retries/);
+  const unrelated = new Map(failed);
+  unrelated.delete('2');
+  unrelated.set('bootstrap', failure);
+  assert.throws(() => qualifyStoppedReads({ ...sample, failed: unrelated }), /matching network failure/);
+  assert.throws(() => qualifyStoppedReads({ ...sample, failed: new Map(failed).set('2', { ...failure, canceled: true }) }), /matching network failure/);
+  assert.throws(() => qualifyStoppedReads({ ...sample, requests: [{ method: 'POST' }] }), /mutation/);
+});
+
+test('a held pin response needs a matching cancellation before release or a completed 200 after continuation', async () => {
+  const paused = { requestId: 'intercept', networkId: 'held', request: { url: origin + '/progress-pin' } };
+  async function run({ canceledId, responseId = 'held', finishId = 'held', status = 200, failedContinue = false }) {
+    const tab = { sessionId: 'old-tab', responses: [], failed: new Map([[canceledId, { canceled: true }]]) };
+    const calls = [];
+    let listener;
+    const cdp = {
+      on(name, handler, session) {
+        assert.deepEqual([name, session], ['Network.loadingFinished', tab.sessionId]);
+        listener = handler;
+        return () => { listener = null; };
+      },
+      async call(name, params, session) {
+        calls.push(name);
+        assert.equal(session, tab.sessionId);
+        if (name === 'Fetch.continueResponse') {
+          assert.equal(params.requestId, paused.requestId);
+          if (failedContinue) throw new Error('continuation deadline');
+          tab.responses.push({ requestId: responseId, url: paused.request.url, status });
+          listener({ requestId: finishId });
+        }
+      },
+    };
+    try {
+      return await releaseHeldPin({ cdp, tab, paused, waitFor: check => assert.ok(check(), 'no confirmed transfer') });
+    } finally {
+      assert.equal(listener, null);
+      assert.deepEqual(calls, canceledId === 'held' ? ['Fetch.disable'] : ['Fetch.continueResponse', 'Fetch.disable']);
+    }
+  }
+  assert.deepEqual(await run({ canceledId: 'held' }), { pageAbandonedRequest: true, deliveredToPage: false });
+  assert.deepEqual(await run({}), { pageAbandonedRequest: false, deliveredToPage: true });
+  await assert.rejects(run({ canceledId: 'other', failedContinue: true }), /continuation deadline/);
+  await assert.rejects(run({ responseId: 'other' }), /no confirmed transfer/);
+  await assert.rejects(run({ finishId: 'other' }), /no confirmed transfer/);
+  await assert.rejects(run({ status: 401 }), /no confirmed transfer/);
+});
+
+test('requires each connection condition to show its own notice and no other (#525)', () => {
+  const facts = (activity, session = [], connection = null) => ({ connection, session, activity: [activity], online: true });
+  const offline = facts('Delivery: Browser reports offline. Activity reads are suspended. 5 shown', [], 'Browser reports offline');
+  assert.equal(assertDistinctCondition('offline', offline, CONDITION_NOTICES).condition, 'offline');
+  const reconnecting = facts('Delivery: Reconnecting activity: retry 2 of 4. Displayed observations may be stale.', [], 'Refresh loaded information');
+  assertDistinctCondition('reconnecting', reconnecting, CONDITION_NOTICES);
+  const restarted = facts('Delivery: Paused.', ['Local session connected. Application instance changed. It may have restarted.'], 'Refresh loaded information');
+  assertDistinctCondition('restarted', restarted, CONDITION_NOTICES);
+  for (const [name, observation] of [['reconnecting', reconnecting], ['restarted', restarted]]) {
+    assert.throws(() => assertDistinctCondition(name, { ...observation, connection: 'Browser reports offline' }, CONDITION_NOTICES),
+      /also showed the offline notice/);
+  }
+  assert.throws(() => assertDistinctCondition('reconnecting', offline, CONDITION_NOTICES), /did not show/);
+  assert.throws(() => assertDistinctCondition('restarted', { ...restarted, activity: reconnecting.activity }, CONDITION_NOTICES),
+    /also showed the reconnecting notice/);
+});
 
 test('actual driver finalization fails a workflow when shutdown emits a canary', () => scratch(async root => {
   const report = { status: 'passed', mode: 'workflow', workflow: { canary: { leaks: 0 } } };

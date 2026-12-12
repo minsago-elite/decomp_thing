@@ -4,6 +4,13 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 
 const RUN = 'run_fixture_3';
+/** Visible markers of each connection condition (frontend copy); a condition must show its own and no other (#525). */
+export const CONDITION_NOTICES = Object.freeze({
+  offline: 'Browser reports offline. Activity reads are suspended.',
+  reconnecting: 'Reconnecting activity: retry ',
+  restarted: 'Application instance changed.',
+});
+const CONNECTION_AGAIN = 'The browser reports a connection again.';
 export const MAX_REPORT_BYTES = 512 * 1024;
 const DOCUMENT_POLICIES_ENCODING = 'csp-document-policies-from-document-requests/v1';
 const DOCUMENT_POLICIES_MARKER = '__cspDocumentPoliciesEncoding';
@@ -395,6 +402,28 @@ export function matchingResponse(request, responses) {
   return responses.find(response => response.requestId === request.requestId) ?? null;
 }
 
+/** Release a paused 200 only after restart rejection, requiring a terminal network outcome for its own request. */
+export async function releaseHeldPin({ cdp, tab, paused, waitFor }) {
+  const { networkId, requestId } = paused;
+  assert.ok(networkId && requestId, 'Expected both network and interception IDs for the held pin response');
+  const canceledBeforeRelease = tab.failed.get(networkId)?.canceled === true;
+  let finished = false;
+  const unsubscribe = cdp.on('Network.loadingFinished', event => {
+    if (event.requestId === networkId) finished = true;
+  }, tab.sessionId);
+  try {
+    if (!canceledBeforeRelease) {
+      await cdp.call('Fetch.continueResponse', { requestId }, tab.sessionId);
+      await waitFor(() => finished && tab.responses.some(response => response.requestId === networkId
+        && response.url === paused.request.url && response.status === 200), 'completed first-process pin response');
+    }
+    return { pageAbandonedRequest: canceledBeforeRelease, deliveredToPage: !canceledBeforeRelease };
+  } finally {
+    unsubscribe();
+    await cdp.call('Fetch.disable', {}, tab.sessionId);
+  }
+}
+
 export function hasOpenEventStream(streams) {
   return [...streams.values()].some(stream => stream.open);
 }
@@ -415,6 +444,93 @@ export function assertOnlyPinWrites(requests, pinUrl, expectedPuts, sessionUrl =
 
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
+/**
+ * Activity reconnect schedule (frontend/src/jobs/Activity.tsx): retry n waits 1000 * 2^(n-1) ms scaled by a uniform
+ * factor in [0.8, 1.2], at most four times. The jittered envelopes of successive steps are disjoint, so each measured
+ * gap between consecutive failed reads names exactly one step (#525).
+ */
+export const ACTIVITY_RETRY = Object.freeze({ baseMs: 1000, jitter: 0.2, maxRetries: 4 });
+/** Allowance above a step's envelope for request failure, timer and DevTools delivery latency; keeps envelopes disjoint. */
+export const RETRY_GAP_SLACK_MS = 350;
+
+/**
+ * Classifies the gaps between consecutive progress-read start times (ms) observed while the server was unreachable.
+ * Fails unless there are at most 1 + maxRetries reads, every gap falls inside one jittered backoff envelope (never
+ * sooner than its lower bound) and successive gaps take successive, doubling steps.
+ */
+export function assertBoundedJitteredBackoff(startsMs, schedule = ACTIVITY_RETRY, slackMs = RETRY_GAP_SLACK_MS) {
+  const { baseMs, jitter, maxRetries } = schedule;
+  assert.ok(Array.isArray(startsMs) && startsMs.every(Number.isFinite), 'Retry start times must be finite numbers');
+  assert.ok(startsMs.length <= maxRetries + 1,
+    `Expected at most ${maxRetries + 1} activity reads while unreachable, saw ${startsMs.length}`);
+  const gapsMs = startsMs.slice(1).map((start, index) => start - startsMs[index]);
+  const steps = gapsMs.map(gap => {
+    for (let step = 0; step < maxRetries; step++) {
+      const nominal = baseMs * 2 ** step;
+      if (gap >= nominal * (1 - jitter) && gap <= nominal * (1 + jitter) + slackMs) return step;
+    }
+    assert.fail(`Activity reconnect gap ${Math.round(gap)} ms is outside every jittered backoff envelope`);
+  });
+  steps.forEach((step, index) => {
+    if (index > 0) assert.equal(step, steps[index - 1] + 1, `Activity reconnect gaps must double: steps ${JSON.stringify(steps)}`);
+  });
+  return { reads: startsMs.length, gapsMs: gapsMs.map(gap => Math.round(gap)), steps };
+}
+
+// Wait past even the upper jitter bound of a hypothetical fifth, doubling retry.
+export const RETRY_QUIET_MS = ACTIVITY_RETRY.baseMs * 2 ** ACTIVITY_RETRY.maxRetries * (1 + ACTIVITY_RETRY.jitter) + RETRY_GAP_SLACK_MS;
+
+export function qualifyStoppedReads({ timed, failed, requests, stream, snapshotUrl }) {
+  assert.equal(summarizeRequests(requests).mutations.length, 0, 'A mutation was sent during the stopped-server observation');
+  const progress = timed.filter(read => read.progress);
+  const retries = ACTIVITY_RETRY.maxRetries;
+  // Short EOF or stream failure starts the retry budget on the already-open stream.
+  // A clean leased EOF instead schedules a fresh read whose failure starts the budget.
+  assert.ok(progress.length === retries || progress.length === retries + 1,
+    `Expected four retries and at most one initial activity read, saw ${progress.length}`);
+  for (const read of progress) {
+    assert.equal(read.method, 'GET');
+    assert.equal(read.url, snapshotUrl, 'Expected the followed attempt reconciliation snapshot');
+    const failure = failed.get(read.requestId);
+    assert.ok(failure && !failure.canceled && /^net::ERR_/.test(failure.errorText) && failure.errorText !== 'net::ERR_ABORTED',
+      'Expected a matching network failure for each stopped-server progress read');
+  }
+  const starts = progress.map(read => read.startMs);
+  if (progress.length === retries) {
+    starts.unshift(stream.endMs);
+  } else {
+    assert.equal(stream.terminalEvent, 'Network.loadingFinished', 'An initial read outside the retry budget requires a clean stream EOF');
+    const reopenMs = starts[0] - stream.endMs;
+    assert.ok(reopenMs >= 2500 && reopenMs <= 2500 + RETRY_GAP_SLACK_MS,
+      'Expected a normal leased-stream reopen before the first failure');
+  }
+  const backoff = assertBoundedJitteredBackoff(starts);
+  return { ...backoff, reads: progress.length, failedReads: progress.length,
+    schedule: ACTIVITY_RETRY, slackMs: RETRY_GAP_SLACK_MS, quietMs: RETRY_QUIET_MS,
+    bootstrapReads: timed.length - progress.length, mutations: 0 };
+}
+
+/** The connection, session and activity notices one document shows; distinct conditions must not share text. */
+export const conditionNoticesExpression = `(() => ({
+  connection: document.querySelector('#connection-notice-heading')?.textContent.trim() ?? null,
+  session: [...document.querySelectorAll('.session-notice [role="status"]')].map(node => node.textContent.trim()).filter(Boolean),
+  activity: [...document.querySelectorAll('section[aria-labelledby="activity-title"] p[role="status"]')].map(node => node.textContent.trim()),
+  online: navigator.onLine,
+}))()`;
+
+/** One observed condition: its own notice is present and no other condition's notice is. */
+export function assertDistinctCondition(name, facts, notices) {
+  const text = [facts.connection ?? '', ...facts.session, ...facts.activity].join('\n');
+  assert.ok(Object.hasOwn(notices, name), `Unknown connection condition ${name}`);
+  assert.ok(text.includes(notices[name]), `The ${name} condition did not show "${notices[name]}": ${JSON.stringify(facts)}`);
+  for (const [other, marker] of Object.entries(notices)) {
+    if (other !== name) assert.ok(!text.includes(marker), `The ${name} condition also showed the ${other} notice "${marker}"`);
+  }
+  if (name !== 'offline') assert.notEqual(facts.connection, 'Browser reports offline',
+    `The ${name} condition also showed the offline notice in the connection heading`);
+  return { condition: name, connection: facts.connection, session: facts.session, activity: facts.activity };
+}
+
 export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluate, ready, waitFor, delay, readOutput, restartApplication,
   captureSafe, sensitiveValues, sessionSemantics }) {
   const basePath = '/nested';
@@ -428,7 +544,17 @@ export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluat
   const track = tab => {
     tab.streams = 0;
     tab.eventStreams = new Map();
+    tab.timed = [];
+    tab.failed = new Map();
+    cdp.on('Network.loadingFailed', event => {
+      tab.failed.set(event.requestId, { canceled: event.canceled === true, errorText: event.errorText ?? null });
+    }, tab.sessionId);
     cdp.on('Network.requestWillBeSent', event => {
+      // Start times of every progress and bootstrap read, from the browser's monotonic network clock (#525).
+      const path = new URL(event.request.url).pathname;
+      if (isProgressReadUrl(event.request.url) || path.endsWith('/api/v1/bootstrap')) {
+        tab.timed.push({ requestId: event.requestId, method: event.request.method, url: event.request.url.split('?')[0], progress: isProgressReadUrl(event.request.url), startMs: event.timestamp * 1000 });
+      }
       if (event.type === 'Fetch' && new URL(event.request.url).pathname.endsWith('/events') &&
         (event.request.headers.Accept ?? event.request.headers.accept) === 'text/event-stream') {
         tab.streams++;
@@ -438,7 +564,11 @@ export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluat
     for (const eventName of ['Network.loadingFinished', 'Network.loadingFailed']) {
       cdp.on(eventName, event => {
         const stream = tab.eventStreams.get(event.requestId);
-        if (stream) stream.open = false;
+        if (stream) {
+          stream.open = false;
+          stream.endMs = event.timestamp * 1000;
+          stream.terminalEvent = eventName;
+        }
       }, tab.sessionId);
     }
     return tab;
@@ -488,47 +618,111 @@ export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluat
   const snapshotBefore = await evaluate(old, `fetch('${basePath}/api/v1/jobs/${fixture.jobId}/runs/${RUN}/snapshot').then(r => r.json()).then(b => b.data.throughSequence)`);
   evidence.phases.push('first-process');
 
+  // #525 offline: the browser's own offline report suspends observation, sends nothing and is its own notice.
+  await waitFor(() => hasOpenEventStream(old.eventStreams), 'open activity stream before going offline');
+  const offlineStreams = [...old.eventStreams.entries()].filter(([, stream]) => stream.open).map(([id]) => id);
+  const network = offline => cdp.call('Network.emulateNetworkConditions',
+    { offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }, old.sessionId).catch(error => {
+    // Newer Chrome may retire the deprecated command; only a missing method selects its documented replacement.
+    if (!/-32601|wasn't found|not found/i.test(String(error?.message ?? error))) throw error;
+    return cdp.call('Network.overrideNetworkState', { offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }, old.sessionId);
+  });
+  await network(true);
+  try {
+    await ready(old, `navigator.onLine === false && document.body.innerText.includes(${JSON.stringify(CONDITION_NOTICES.offline)})`,
+      'visible offline condition');
+    await waitFor(() => offlineStreams.every(id => old.eventStreams.get(id)?.open === false), 'offline tab closes its activity stream');
+    evidence.conditions = [assertDistinctCondition('offline', await evaluate(old, conditionNoticesExpression), CONDITION_NOTICES)];
+    const quietFrom = old.requests.length;
+    await delay(3000);
+    const offlineRequests = old.requests.slice(quietFrom);
+    assert.equal(offlineRequests.filter(r => isProgressReadUrl(r.url)).length, 0, 'An offline tab made progress requests');
+    assert.equal(summarizeRequests(offlineRequests).mutations.length, 0, 'An offline tab sent a mutation');
+    evidence.offline = { progressRequests: 0, mutations: 0, observationMs: 3000, streamsClosed: offlineStreams.length };
+  } finally {
+    await network(false);
+  }
+  await ready(old, `navigator.onLine === true && document.body.innerText.includes(${JSON.stringify(CONNECTION_AGAIN)})`,
+    'connection-again notice');
+  await ready(old, `document.body.innerText.includes('Following retained activity.')`, 'activity resumes after the browser reconnects');
+  await waitFor(() => hasOpenEventStream(old.eventStreams), 'activity stream reopened after the browser reconnects');
+  evidence.offline.resumedStreaming = true;
+
   // Graceful SIGTERM-only restart: same installation, data directory and port.
   const mutationsBeforeRestart = old.requests.filter(r => !['GET', 'HEAD'].includes(r.method)).length;
   assert.equal(mutationsBeforeRestart, automaticMutationsBaseline,
     'Unexpected mutation occurred before the restart');
   // Both live paragraphs must already exist empty in this retained document before instance mutation.
   if (sessionSemantics) await sessionSemantics.prepareAnnouncement(old);
-  const restarted = await restartApplication();
+  // #525 reconnecting: hold the server stopped long enough to observe the visible reconnect state and the jittered
+  // backoff of real failed reads. Only reads are sent; nothing is resubmitted.
+  // #525 late response: hold the first process's answer to one explicit pin read across the restart. It is released
+  // only after the page has cleared that process's private state, and must never be applied.
+  const held = { paused: null, canceledAtObservedPrivateClear: false };
+  const stopPaused = cdp.on('Fetch.requestPaused', event => { held.paused ??= event; }, old.sessionId);
+  await cdp.call('Fetch.enable', { patterns: [{ urlPattern: '*/progress-pin', requestStage: 'Response' }] }, old.sessionId);
+  try {
+    await ready(old, `[...document.querySelectorAll('button')].some(b => b.textContent === 'Read progress pin' && !b.disabled)`,
+      'pin read control before the held response');
+    await evaluate(old, `${button('Read progress pin')}.click()`);
+    await waitFor(() => held.paused, 'held first-process progress-pin response');
+    assert.equal(held.paused.request.url, pinUrl);
+    assert.ok(held.paused.networkId, 'The held response must identify its network request');
+    assert.equal(held.paused.request.method, 'GET', 'The held response must answer the explicit pin read');
+    assert.equal(held.paused.responseStatusCode, 200, 'The held first-process pin response must be a real 200');
+  } catch (error) {
+    await cdp.call('Fetch.disable', {}, old.sessionId);
+    throw error;
+  } finally {
+    stopPaused();
+  }
+  const activeStreams = [...old.eventStreams.values()].filter(stream => stream.open);
+  assert.equal(activeStreams.length, 1, 'Restart requires one active foreground stream');
+  const stoppedFrom = old.timed.length;
+  const stoppedRequestsFrom = old.requests.length;
+  const restarted = await restartApplication({ whileStopped: async () => {
+    await ready(old, `document.body.innerText.includes(${JSON.stringify(CONDITION_NOTICES.reconnecting)})`,
+      'visible reconnecting condition while the server is stopped');
+    evidence.conditions.push(assertDistinctCondition('reconnecting', await evaluate(old, conditionNoticesExpression), CONDITION_NOTICES));
+    const sessionUnavailable = 'The local session could not be checked.';
+    await waitFor(() => evaluate(old, `document.body.innerText.includes(${JSON.stringify(sessionUnavailable)})
+      && document.querySelector('section[aria-label="Progress retention"]') === null`),
+      'stopped-server session revalidation after activity exhaustion', 21000);
+    held.canceledAtObservedPrivateClear = old.failed.get(held.paused.networkId)?.canceled === true;
+    await delay(RETRY_QUIET_MS);
+    evidence.reconnect = qualifyStoppedReads({ timed: old.timed.slice(stoppedFrom), failed: old.failed,
+      requests: old.requests.slice(stoppedRequestsFrom), stream: activeStreams[0],
+      snapshotUrl: pinUrl.replace(/progress-pin$/, 'snapshot') });
+  } });
   assert.equal(restarted.origin, origin, 'Restart did not preserve the origin');
   evidence.shutdown = restarted.exit;
   evidence.sameOrigin = origin;
 
-  // Give reconnects time to invalidate the old session automatically. If the page remains
-  // private, require a deliberate read and an actual 401 before treating it as cleared.
+  // Exhaustion revalidated against the stopped JVM. Check the old cookie against its successor.
   const signInNotice = 'To access private work, open the sign-in link printed by your local application.';
-  let privateClearPath = null;
-  const clearDeadline = Date.now() + 20000;
-  while (Date.now() < clearDeadline) {
-    const state = await evaluate(old, `(() => {
-      const retained = document.querySelector('section[aria-label="Progress retention"]') !== null;
-      const notice = document.body.innerText.includes(${JSON.stringify(signInNotice)});
-      return !retained && notice ? 'cleared' : retained ? 'private' : 'unknown';
-    })()`);
-    if (state === 'cleared') { privateClearPath = 'automatic-server-rejection'; break; }
-    assert.equal(state, 'private', 'Old attempt page became indeterminate before session invalidation');
-    await delay(75);
-  }
-  if (privateClearPath === null) {
-    const readStart = old.requests.length;
-    await readPin(old, 'explicit progress-pin read after restart', signInNotice);
-    const rejectedReads = old.requests.slice(readStart).filter(r => r.method === 'GET' && r.url === pinUrl);
-    assert.equal(rejectedReads.length, 1, 'Session invalidation must follow one deliberate pin GET');
-    assert.equal(matchingResponse(rejectedReads[0], old.responses)?.status, 401,
-      'The deliberate post-restart pin GET must receive an actual HTTP 401');
-    privateClearPath = 'explicit-progress-pin-read-401';
-  }
+  const sessionReadFrom = old.requests.length;
+  await ready(old, `document.querySelector('section[aria-label="Progress retention"]') === null && ${button('Check session')} !== undefined`,
+    'private view cleared after failed session revalidation');
+  await evaluate(old, `${button('Check session')}.click()`);
+  await ready(old, `document.body.innerText.includes(${JSON.stringify(signInNotice)})`, 'old session rejected by restarted server');
+  const sessionReads = old.requests.slice(sessionReadFrom).filter(r => r.method === 'GET' && r.url === origin + basePath + '/api/v1/bootstrap');
+  assert.equal(sessionReads.length, 1, 'Expected one explicit session check');
+  assert.equal(matchingResponse(sessionReads[0], old.responses)?.status, 401, 'Restarted server must reject the old session');
+  const outcome = await releaseHeldPin({ cdp, tab: old, paused: held.paused, waitFor });
+  await delay(1000);
+  assert.equal(await evaluate(old, `document.querySelector('section[aria-label="Progress retention"]') === null
+    && !document.body.innerText.includes('Progress history is not pinned.')
+    && document.body.innerText.includes(${JSON.stringify(signInNotice)})`), true,
+  'An obsolete first-process pin response was applied after private state was cleared');
+  evidence.lateResponse = { heldFrom: 'first-process', heldStatus: 200, releasedAfter: 'private-state-cleared',
+    canceledAtObservedPrivateClear: held.canceledAtObservedPrivateClear, ...outcome, applied: false };
   assert.equal(await evaluate(old, `document.querySelector('ol[aria-label="Activity observations"]') === null && document.querySelector('section[aria-label="Progress retention"]') === null`), true,
     'Private attempt state survived restart rejection');
   assert.equal(summarizeRequests(old.requests).mutations.length, mutationsBeforeRestart, 'A mutation was replayed during restart');
+  assert.equal(summarizeRequests(old.requests.slice(stoppedRequestsFrom)).mutations.length, 0, 'A mutation was sent while reconnecting');
   assert.equal(await evaluate(old, 'localStorage.length + sessionStorage.length'), 0);
   evidence.privateStateCleared = true;
-  evidence.privateClearPath = privateClearPath;
+  evidence.privateClearPath = 'failed-revalidation-then-explicit-bootstrap-401';
   evidence.automaticMutationReplays = 0;
 
   // The consumed first link stays denied; only a fresh explicit bootstrap authenticates.
@@ -551,11 +745,13 @@ export async function qualifyRestart({ fixture, origin, makeTarget, cdp, evaluat
   assert.ok(instanceAfter && instanceAfter !== instanceBefore, 'serverInstanceId did not change across the restart');
   evidence.serverInstanceChanged = true;
   evidence.serverRestartNoticeShown = true;
+  evidence.conditions.push(assertDistinctCondition('restarted', await evaluate(old, conditionNoticesExpression), CONDITION_NOTICES));
   // #1895: the real restart is the only packaged path to the application-instance-changed status.
   if (sessionSemantics) {
     await sessionSemantics.verifyAnnouncement(old, { place: 'header', text: 'Application instance changed.' });
+    // The earlier offline phase leaves this document's separately scoped connection notice in place (#525).
     await sessionSemantics.checkpoint(old, 'connected-instance-changed', { container: 'connected',
-      statusText: 'Application instance changed.', buttons: ['Sign out'] });
+      statusText: 'Application instance changed.', buttons: ['Sign out'], externalStatusText: 'Refresh loaded information' });
     evidence.sessionSemantics = sessionSemantics.results;
   }
 

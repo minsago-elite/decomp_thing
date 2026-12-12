@@ -7,6 +7,7 @@ import { ApiClientError } from '../src/api/client';
 import type { Bootstrap, Capability, Job, Run, WorkflowStart } from '../src/api/generated';
 import { WorkflowLaunch } from '../src/jobs/WorkflowLaunch';
 import type { RuntimeSnapshot } from '../src/session/session';
+import { blurBeforeRemoval } from './blur-before-removal';
 
 type Post = (kind: string, path: string, request: string, data: WorkflowStart,
   settings: { csrfToken: string; ifMatch: string; idempotencyKey: string; signal: AbortSignal }) => Promise<unknown>;
@@ -237,6 +238,7 @@ it.each([
   [409, 'ACTIVE_RUN', /Another attempt became active/, true, true],
   [409, 'IDEMPOTENCY_CONFLICT', /already used for a different configuration/, false, true],
   [429, 'QUOTA_EXCEEDED', /workflow capacity/, false, false],
+  [429, 'SERVER_BUSY', /did not confirm/, false, false],
   [503, 'CAPABILITY_UNAVAILABLE', /not available now/, true, true],
   [404, 'NOT_FOUND', /no longer starts attempts for this job/, true, true],
   [405, 'METHOD_NOT_ALLOWED', /no longer starts attempts for this job/, true, true],
@@ -415,6 +417,13 @@ it('leaves focus the user moved elsewhere while the start was outstanding', asyn
   } finally { elsewhere.remove(); }
 });
 
+function blurWhenStartIsDisabled(button: HTMLElement) {
+  // Blur the way Chrome does, at the moment the page disables the focused control during the reset render.
+  const own = Object.getOwnPropertyDescriptor(HTMLButtonElement.prototype, 'disabled')!;
+  Object.defineProperty(button, 'disabled', { configurable: true, get() { return own.get!.call(button) as boolean; },
+    set(value: boolean) { own.set!.call(button, value); chromeBlurIfDisabled(button); } });
+}
+
 it('lands on the form heading when a refresh after a refusal replaces the focused Refresh control', async () => {
   transport.post.mockRejectedValueOnce(new ApiClientError('http_error', { status: 412, serverCode: 'VERSION_CONFLICT' }));
   const { observe, onRefresh } = mount();
@@ -485,11 +494,213 @@ it('lands on the form heading when a newer job observation disables the focused 
   const { observe } = mount();
   fireEvent.click(screen.getByLabelText('Exploration: local tools'));
   const button = start(); button.focus();
-  // Blur the way Chrome does, at the moment the page disables the focused control during the reset render.
-  const own = Object.getOwnPropertyDescriptor(HTMLButtonElement.prototype, 'disabled')!;
-  Object.defineProperty(button, 'disabled', { configurable: true, get() { return own.get!.call(button) as boolean; },
-    set(value: boolean) { own.set!.call(button, value); chromeBlurIfDisabled(button); } });
+  blurWhenStartIsDisabled(button);
   observe({ ...job, version: 'job_version_2' });
   expect(button).toHaveProperty('disabled', true);
   expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Start a workflow' }));
+});
+
+it.each(['Start', 'another control'])('preserves the uncertain start and recovers focus from %s on a busy refresh', async focused => {
+  transport.post.mockRejectedValueOnce(new ApiClientError('network_error')).mockImplementationOnce(recorded());
+  const { observe, onStarted } = mount();
+  const option = screen.getByLabelText('Exploration: local tools');
+  fireEvent.click(option);
+  const button = start();
+  fireEvent.click(button);
+  await screen.findByRole('alert');
+  button.focus();
+  blurWhenStartIsDisabled(button);
+  if (focused === 'another control') option.focus();
+  observe({ ...job, version: 'job_version_2', status: 'queued', latestRunId: 'run_held' });
+  expect(button).toHaveProperty('disabled', true);
+  expect(document.activeElement).toBe(focused === 'Start' ? screen.getByRole('heading', { name: 'Start a workflow' }) : option);
+  expect(transport.post).toHaveBeenCalledOnce();
+
+  observe({ ...job, version: 'job_version_3', status: 'completed', latestRunId: 'run_held' });
+  fireEvent.click(button);
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  const commands = transport.post.mock.calls.map(([, , , body, options]) => [body, options.idempotencyKey, options.ifMatch]);
+  expect(commands).toEqual([commands[0], commands[0]]);
+});
+
+it.each(['selector', 'elsewhere'] as const)('preserves a focused repair revision and its unconfirmed command across refresh (focus: %s)', async placement => {
+  const restore = blurBeforeRemoval();
+  const initial = { ...job, acceptedRevisionId: 'source_original' };
+  transport.get.mockResolvedValueOnce({ data: { jobId: job.jobId, items: [],
+    page: { nextCursor: null, limit: 200, snapshotVersion: 'snapshot_1' } } })
+    .mockRejectedValue(new ApiClientError('network_error'));
+  transport.post.mockRejectedValueOnce(new ApiClientError('network_error')).mockImplementationOnce(recorded());
+  const { observe, onStarted } = mount({ selected: initial, capabilities: supported('workflow-repair-agent') });
+  try {
+    const option = screen.getByLabelText('Repair: configured agent');
+    fireEvent.click(option);
+    const select = await screen.findByLabelText<HTMLSelectElement>('Input revision');
+    fireEvent.change(select, { target: { value: 'source_original' } });
+    fireEvent.click(start(/Start Repair/));
+    await screen.findByText(/did not confirm/);
+    (placement === 'selector' ? select : option).focus();
+    observe({ ...initial, version: 'job_version_2', acceptedRevisionId: 'source_new' });
+    expect(document.activeElement).toBe(placement === 'selector' ? select : option);
+    expect(screen.getByLabelText('Input revision')).toBe(select);
+    expect(select.value).toBe('source_original');
+    expect(transport.get).toHaveBeenCalledOnce();
+    expect(screen.queryByText(/Nothing was started/)).toBeNull();
+    fireEvent.click(start(/Start Repair/));
+    await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+    const commands = transport.post.mock.calls.map(([, , , body, settings]) => [body, settings.ifMatch, settings.idempotencyKey]);
+    expect(commands).toEqual([commands[0], commands[0]]);
+  } finally { restore(); }
+});
+
+it('focuses the section heading when a fresh version resets a selected repair revision', async () => {
+  const restore = blurBeforeRemoval();
+  transport.get.mockResolvedValue({ data: { jobId: job.jobId, items: [],
+    page: { nextCursor: null, limit: 200, snapshotVersion: 'snapshot_1' } } });
+  const initial = { ...job, acceptedRevisionId: 'source_original' };
+  const { observe } = mount({ selected: initial, capabilities: supported('workflow-repair-agent') });
+  try {
+    fireEvent.click(screen.getByLabelText('Repair: configured agent'));
+    const select = await screen.findByLabelText<HTMLSelectElement>('Input revision');
+    select.focus();
+    observe({ ...initial, version: 'job_version_2' });
+    expect(select.isConnected).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Start a workflow' }));
+  } finally { restore(); }
+});
+
+it('does not claim nothing started if a revision read fails while a start is unconfirmed', async () => {
+  transport.post.mockRejectedValueOnce(new ApiClientError('network_error'));
+  transport.get.mockRejectedValueOnce(new ApiClientError('network_error'));
+  mount({ capabilities: supported('workflow-repair-agent') });
+  fireEvent.click(screen.getByLabelText('Exploration: local tools'));
+  fireEvent.click(start());
+  await screen.findByText(/did not confirm/);
+  fireEvent.click(screen.getByLabelText('Repair: configured agent'));
+  expect(await screen.findByText(/revisions recorded by this job could not be loaded/)).toBeTruthy();
+  expect(screen.queryByText(/Nothing was started/)).toBeNull();
+});
+
+it('hands focus to the input heading when a capacity refusal releases pinned revisions for reload', async () => {
+  const restore = blurBeforeRemoval();
+  const initial = { ...job, acceptedRevisionId: 'source_original' };
+  const page = { data: { jobId: job.jobId, items: [], page: { nextCursor: null, limit: 200, snapshotVersion: 'snapshot_1' } } };
+  transport.get.mockResolvedValueOnce(page).mockReturnValueOnce(new Promise(() => {}));
+  let refuse!: () => void;
+  transport.post.mockImplementationOnce(() => new Promise((_, reject) => {
+    refuse = () => reject(new ApiClientError('http_error', { status: 429, serverCode: 'QUOTA_EXCEEDED' }));
+  }));
+  const { observe } = mount({ selected: initial, capabilities: supported('workflow-repair-agent') });
+  try {
+    fireEvent.click(screen.getByLabelText('Repair: configured agent'));
+    const select = await screen.findByLabelText<HTMLSelectElement>('Input revision');
+    fireEvent.change(select, { target: { value: 'source_original' } });
+    select.focus();
+    fireEvent.click(start(/Start Repair/));
+    observe({ ...initial, version: 'job_version_2', acceptedRevisionId: 'source_new' });
+    expect(select.isConnected).toBe(true);
+    refuse();
+    await screen.findByText(/workflow capacity/);
+    expect(select.isConnected).toBe(false);
+    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Input revision' }));
+  } finally { restore(); }
+});
+
+it('loads the current accepted revision when switching workflows after an unconfirmed start', async () => {
+  const initial = { ...job, acceptedRevisionId: 'source_original' };
+  transport.post.mockRejectedValueOnce(new ApiClientError('network_error')).mockImplementationOnce(recorded());
+  transport.get.mockResolvedValueOnce({ data: { jobId: job.jobId, items: [
+    { ...run().data, runId: 'run_original', state: 'completed', resultRevisionId: 'source_original' },
+  ], page: { nextCursor: null, limit: 200, snapshotVersion: 'snapshot_2' } } });
+  const { observe, onStarted } = mount({ selected: initial, capabilities: supported('workflow-repair-agent') });
+  fireEvent.click(screen.getByLabelText('Exploration: local tools'));
+  fireEvent.click(start());
+  await screen.findByText(/did not confirm/);
+  observe({ ...initial, version: 'job_version_2', acceptedRevisionId: 'source_new' });
+  expect(transport.get).not.toHaveBeenCalled();
+  const repair = screen.getByLabelText('Repair: configured agent');
+  repair.focus();
+  fireEvent.click(repair);
+  const select = await screen.findByLabelText<HTMLSelectElement>('Input revision');
+  expect(Array.from(select.options).slice(1).map(option => [option.value, option.textContent])).toEqual([
+    ['source_new', 'Accepted revision source_new'],
+    ['source_original', 'Revision source_original from attempt run_original'],
+  ]);
+  expect(document.activeElement).toBe(repair);
+  expect(transport.get).toHaveBeenCalledOnce();
+  fireEvent.change(select, { target: { value: 'source_new' } });
+  fireEvent.click(start(/Start Repair/));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  const [first, second] = transport.post.mock.calls;
+  expect(second![3]).toMatchObject({ workflow: 'repair', inputRevisionId: 'source_new' });
+  expect(second![4].ifMatch).toBe('"job_version_2"');
+  expect(second![4].idempotencyKey).not.toBe(first![4].idempotencyKey);
+});
+
+it.each(['while loading', 'after loading'] as const)('clears an old accepted optional revision when a changed command reloads the current options (%s)', async phase => {
+  const initial = { ...job, acceptedRevisionId: 'source_original' };
+  const capabilities = launchBootstrap.capabilities.map(capability => capability.id === 'workflow-reconstruct-evidence-only' && capability.launch
+    ? { ...capability, launch: { ...capability.launch, input: 'accepted-optional' as const } } : capability);
+  const page = { data: { jobId: job.jobId, items: [
+    { ...run().data, runId: 'run_original', state: 'completed', resultRevisionId: 'source_original' },
+  ], page: { nextCursor: null, limit: 200, snapshotVersion: 'snapshot_1' } } };
+  let release!: () => void;
+  transport.get.mockResolvedValueOnce(page).mockImplementationOnce(() => new Promise(resolve => {
+    release = () => { resolve({ data: { ...page.data, page: { ...page.data.page, snapshotVersion: 'snapshot_2' } } }); };
+  }));
+  transport.post.mockRejectedValueOnce(new ApiClientError('network_error')).mockImplementationOnce(recorded());
+  const { observe, onStarted } = mount({ selected: initial, capabilities });
+  fireEvent.click(screen.getByLabelText('Reconstruction: evidence only'));
+  const select = await screen.findByLabelText<HTMLSelectElement>('Input revision');
+  expect(select.value).toBe('');
+  fireEvent.click(start(/Start Reconstruction/));
+  await screen.findByText(/did not confirm/);
+  observe({ ...initial, version: 'job_version_2', acceptedRevisionId: 'source_new' });
+  expect(screen.getByLabelText('Input revision')).toBe(select);
+  expect(Array.from(select.options).map(option => option.value)).toEqual(['', 'source_original']);
+  expect(transport.get).toHaveBeenCalledOnce();
+  fireEvent.change(select, { target: { value: 'source_original' } });
+  await screen.findByText(/Loading revisions recorded by this job/);
+  if (phase === 'while loading') {
+    expect(start(/Start Reconstruction/)).toHaveProperty('disabled', true);
+    fireEvent.submit(start(/Start Reconstruction/).closest('form')!);
+    expect(transport.post).toHaveBeenCalledOnce();
+  }
+  release();
+  const refreshed = await screen.findByLabelText<HTMLSelectElement>('Input revision');
+  expect(Array.from(refreshed.options).map(option => option.value)).toEqual(['', 'source_new']);
+  expect(refreshed.value).toBe('');
+  const summary = within(screen.getByRole('region', { name: 'Configuration to submit' }));
+  expect(summary.getByText('Input revision', { selector: 'dt' }).nextElementSibling?.textContent).toBe('The uploaded binary');
+  fireEvent.change(refreshed, { target: { value: 'source_new' } });
+  expect(start(/Start Reconstruction/)).toHaveProperty('disabled', false);
+  fireEvent.click(start(/Start Reconstruction/));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  const [first, second] = transport.post.mock.calls;
+  expect(second![3].inputRevisionId).toBe('source_new');
+  expect(second![4].ifMatch).toBe('"job_version_2"');
+  expect(second![4].idempotencyKey).not.toBe(first![4].idempotencyKey);
+});
+
+it('keeps an exact uncertain accepted-optional revision retry pinned after a new acceptance', async () => {
+  const capabilities = launchBootstrap.capabilities.map(capability => capability.id === 'workflow-reconstruct-evidence-only' && capability.launch
+    ? { ...capability, launch: { ...capability.launch, input: 'accepted-optional' as const } } : capability);
+  const initial = { ...job, acceptedRevisionId: 'source_original' };
+  transport.get.mockResolvedValueOnce({ data: { jobId: job.jobId, items: [],
+    page: { nextCursor: null, limit: 200, snapshotVersion: 'snapshot_1' } } });
+  transport.post.mockRejectedValueOnce(new ApiClientError('network_error')).mockImplementationOnce(recorded());
+  const { observe, onStarted } = mount({ selected: initial, capabilities });
+  fireEvent.click(screen.getByLabelText('Reconstruction: evidence only'));
+  const select = await screen.findByLabelText<HTMLSelectElement>('Input revision');
+  fireEvent.change(select, { target: { value: 'source_original' } });
+  fireEvent.click(start(/Start Reconstruction/));
+  await screen.findByText(/did not confirm/);
+  observe({ ...initial, version: 'job_version_2', acceptedRevisionId: 'source_new' });
+  expect(screen.getByLabelText('Input revision')).toBe(select);
+  expect(select.value).toBe('source_original');
+  expect(transport.get).toHaveBeenCalledOnce();
+  expect(start(/Start Reconstruction/)).toHaveProperty('disabled', false);
+  fireEvent.click(start(/Start Reconstruction/));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  const commands = transport.post.mock.calls.map(([, , , body, settings]) => [body, settings.ifMatch, settings.idempotencyKey]);
+  expect(commands).toEqual([commands[0], commands[0]]);
 });

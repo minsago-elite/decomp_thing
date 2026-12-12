@@ -48,15 +48,20 @@ function limitProblem(key: LimitKey, value: string, ceiling: string, values: Rec
   return null;
 }
 
-function failureMessage(failure: unknown): { text: string; refresh: boolean; renew: boolean } {
+/**
+ * `renew` drops the saved command; `refused` marks a definite refusal that recorded no attempt, so the saved command
+ * may be resent only while the job version it is bound to is still the one the page shows (#525).
+ */
+function failureMessage(failure: unknown): { text: string; refresh: boolean; renew: boolean; refused: boolean } {
   const status = failure instanceof ApiClientError ? failure.status : undefined;
   const code = failure instanceof ApiClientError ? failure.serverCode : undefined;
-  const result = (text: string, refresh = false, renew = false) => ({ text: withApiFailureReference(text, failure), refresh, renew });
+  const result = (text: string, refresh = false, renew = false, refused = false) => ({ text: withApiFailureReference(text, failure), refresh, renew, refused });
   if (status === 401 || status === 403) return result(copy.sessionLost);
   if (status === 412) return result(copy.versionConflict, true, true);
   if (status === 409 && code === 'IDEMPOTENCY_CONFLICT') return result(copy.keyConflict, false, true);
   if (status === 409) return result(copy.activeConflict, true, true);
-  if (status === 429) return result(copy.atCapacity);
+  // Workflow admission checks for a recorded key before checking quota. A transport-level 429 skips that lookup.
+  if (status === 429 && code === 'QUOTA_EXCEEDED') return result(copy.atCapacity, false, false, true);
   // A definite refusal for a job this server no longer starts: nothing was recorded, so a later start is a new request.
   if (status === 404 || status === 405 || status === 410) return result(copy.jobUnavailable, true, true);
   if (status === 422 && (code === 'INPUT_REVISION_UNAVAILABLE' || code === 'INPUT_REVISION_REQUIRED')) return result(copy.revisionUnavailable, true, true);
@@ -161,49 +166,10 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState<{ text: string; refresh: boolean; alert: boolean } | null>(null);
   /** The command as first sent: an unchanged resend repeats its key, body and `If-Match` even after a newer observation. */
-  const [intent, setIntent] = useState<{ settings: string; key: string; body: WorkflowStart; version: string } | null>(null);
+  const [intent, setIntent] = useState<{ settings: string; key: string; body: WorkflowStart; version: string; refused?: true } | null>(null);
   const [startedPath, setStartedPath] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
   const jobBusy = job.status === 'queued' || job.status === 'running';
-  const { revisions, failed: revisionsFailed, retry: retryRevisions } = useRevisions(basePath, job, selected?.launch.input === 'recorded-required'
-    || selected?.launch.input === 'accepted-optional', onDeleted);
-  useEffect(() => () => { active.current?.abort(); active.current = null; }, []);
-  const section = useRef<HTMLElement>(null);
-  const heading = useRef<HTMLHeadingElement>(null);
-  const noticeLine = useRef<HTMLParagraphElement>(null);
-  const departingFocus = useDepartingFocus(section);
-  /**
-   * The control focus departed from when a request settled or the job changed, with the persistent destination that
-   * takes focus if that control is gone or stays disabled. Focus the user moved anywhere is left alone.
-   */
-  const settledFrom = useRef<{ from: Element; fallback: 'notice' | 'heading' | 'input' } | null>(null);
-  const inputHeading = useRef<HTMLHeadingElement>(null);
-  const settle = (fallback: 'notice' | 'heading' | 'input') => {
-    const from = departingFocus();
-    settledFrom.current = from && section.current?.contains(from) ? { from, fallback } : null;
-  };
-  useLayoutEffect(() => {
-    const settled = settledFrom.current; settledFrom.current = null;
-    if (!settled) return;
-    const fallback = { heading: heading.current, input: inputHeading.current, notice: noticeLine.current }[settled.fallback];
-    restoreSettledFocus(settled.from, fallback);
-    if (!document.activeElement || document.activeElement === document.body) fallback?.focus();
-  });
-  // A newer observation of the same job resets the form, except while a request is outstanding: that command, its key
-  // and the navigation to the attempt it records stay alive, and the next start is bound to the newer version.
-  const formVersion = useRef(job.version);
-  useLayoutEffect(() => {
-    if (formVersion.current === job.version) return;
-    formVersion.current = job.version;
-    if (active.current) return;
-    settle('heading');
-    setSelectedId(null); setLimits(null); setInputRevisionId(''); setNotice(null); setIntent(null); setStartedPath(null);
-  }, [job.version]);
-
-  function choose(option: LaunchOption) {
-    if (pending) return;
-    setSelectedId(option.id); setLimits({ ...option.limits }); setInputRevisionId(''); setNotice(null);
-  }
   const values = selected && limits ? limits : null;
   const problems = selected && values ? Object.fromEntries(limitKeys.map(key =>
     [key, limitProblem(key, values[key], selected.limits[key], values)])) as Record<LimitKey, string | null> : null;
@@ -218,12 +184,84 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
   // The chosen settings alone: a newer job version observed while a command was outstanding is not a new intent.
   const settings = body ? JSON.stringify([job.jobId, body]) : null;
 
+  const preservingIntent = intent && !intent.refused && !startedPath;
+  const exactRetry = preservingIntent && intent.settings === settings;
+  // Pin the revision observation only for the form still representing that exact uncertain command.
+  // A different configuration needs the latest accepted revision, without discarding the uncertain retry identity.
+  const revisionJob = useRef(job);
+  if (!exactRetry) revisionJob.current = job;
+  const { revisions, failed: revisionsFailed, retry: retryRevisions } = useRevisions(basePath, revisionJob.current, selected?.launch.input === 'recorded-required'
+    || selected?.launch.input === 'accepted-optional', onDeleted);
+  const offeredRevisions = revisions?.filter(revision => selected?.launch.input === 'recorded-required'
+    || revision.id === revisionJob.current.acceptedRevisionId);
+  // A changed command cannot name an input the current selector has not confirmed. An exact retry is still a replay.
+  const inputUnavailable = inputRevisionId !== '' && !exactRetry
+    && !offeredRevisions?.some(revision => revision.id === inputRevisionId);
+  useLayoutEffect(() => {
+    if (inputUnavailable && revisions !== null) setInputRevisionId('');
+  }, [inputUnavailable, revisions]);
+  useEffect(() => () => { active.current?.abort(); active.current = null; }, []);
+  const section = useRef<HTMLElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const noticeLine = useRef<HTMLParagraphElement>(null);
+  const departingFocus = useDepartingFocus(section);
+  /**
+   * The control focus departed from when a request settled or the job changed, with the persistent destination that
+   * takes focus if that control is gone or stays disabled. Focus the user moved anywhere is left alone.
+   */
+  const settledFrom = useRef<{ from: Element; fallback: 'notice' | 'heading' | 'input' } | null>(null);
+  const inputHeading = useRef<HTMLHeadingElement>(null);
+  const retryControl = useRef<HTMLButtonElement>(null);
+  // Capture the departing revision control before a changed read key removes it during this render.
+  const formVersion = useRef(job.version);
+  const settle = (fallback: 'notice' | 'heading' | 'input') => {
+    const from = departingFocus();
+    settledFrom.current = from && section.current?.contains(from) ? { from, fallback } : null;
+  };
+  const focused = departingFocus();
+  if (revisions === null && !revisionsFailed && focused
+    && (focused.id === 'launch-input' || focused === retryControl.current)) {
+    settle(formVersion.current !== job.version && !preservingIntent && !active.current ? 'heading' : 'input');
+  }
+  useLayoutEffect(() => {
+    const settled = settledFrom.current; settledFrom.current = null;
+    if (!settled) return;
+    const fallback = { heading: heading.current, input: inputHeading.current, notice: noticeLine.current }[settled.fallback];
+    restoreSettledFocus(settled.from, fallback);
+    if (!document.activeElement || document.activeElement === document.body) fallback?.focus();
+  });
+  // Keep the original form and command while a start is pending or its outcome is still unknown after a refresh.
+  useLayoutEffect(() => {
+    if (formVersion.current === job.version) return;
+    formVersion.current = job.version;
+    if (active.current) return;
+    if (preservingIntent) {
+      const from = departingFocus();
+      if (jobBusy && from?.matches('button[type="submit"]:disabled') && section.current?.contains(from)) {
+        heading.current?.focus();
+      }
+      return;
+    }
+    settle('heading');
+    setSelectedId(null); setLimits(null); setInputRevisionId(''); setNotice(null); setIntent(null); setStartedPath(null);
+  }, [job.version, jobBusy, preservingIntent, departingFocus]);
+
+  function choose(option: LaunchOption) {
+    if (pending) return;
+    setSelectedId(option.id); setLimits({ ...option.limits }); setInputRevisionId(''); setNotice(null);
+  }
+
   async function submit(event: Event) {
     event.preventDefault();
-    if (!body || !settings || pending || active.current || jobBusy) return;
+    if (!body || !settings || inputUnavailable || pending || active.current || jobBusy) return;
     const csrfToken = session.csrf();
     if (!csrfToken) { setNotice({ text: copy.sessionLost, refresh: false, alert: true }); return; }
-    const command = intent?.settings === settings ? intent
+    // An uncertain answer may have been recorded, so its exact command is resent. A confirmed capacity refusal recorded
+    // nothing: once a newer job version has been observed, its old If-Match would only earn an avoidable 412 (#525).
+    const reusable = intent?.settings === settings && (!intent.refused || intent.version === job.version);
+    // Sending again makes the outcome unknown until this request is answered: the refusal mark is dropped and only
+    // another definite capacity refusal of this request restores it.
+    const command = reusable ? { settings: intent.settings, key: intent.key, body: intent.body, version: intent.version }
       : { settings, key: crypto.randomUUID().replaceAll('-', ''), body, version: job.version };
     setIntent(command);
     const { key, body: sent, version } = command;
@@ -246,6 +284,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
       if (onDeleted && isDeletedJob(failure)) { setIntent(null); onDeleted(failure); return; }
       const result = failureMessage(failure);
       if (result.renew) setIntent(null);
+      else if (result.refused) setIntent({ ...command, refused: true });
       settle('notice');
       setNotice({ text: result.text, refresh: result.refresh, alert: true });
     } finally {
@@ -288,9 +327,9 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
           {selected.launch.input === 'recorded-required' && <p id="launch-input-help">{copy.inputRequired}</p>}
           {revisions === null && !revisionsFailed && <p role="status">{copy.loadingRevisions}</p>}
           {revisionsFailed && <>
-            <p role="alert">{copy.revisionsUnavailable}</p>
+            <p role="alert">{preservingIntent ? copy.revisionsUnavailableUnconfirmed : copy.revisionsUnavailable}</p>
             {/* Retrying removes this button; focus lands on the section heading rather than the document. */}
-            <button type="button" onClick={() => { settle('input'); retryRevisions(); }}>{copy.retryRevisions}</button>
+            <button type="button" ref={retryControl} onClick={() => { settle('input'); retryRevisions(); }}>{copy.retryRevisions}</button>
           </>}
           {revisions !== null && selected.launch.input === 'recorded-required' && revisions.length === 0 && <p>{copy.noRecordedRevisions}</p>}
           {revisions !== null && (revisions.length > 0 || selected.launch.input === 'accepted-optional') && <>
@@ -299,8 +338,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
               aria-describedby={selected.launch.input === 'recorded-required' ? 'launch-input-help' : undefined}
               onChange={event => { setInputRevisionId(event.currentTarget.value); }}>
               {selected.launch.input === 'recorded-required' ? <option value="">{copy.chooseRevision}</option> : <option value="">{copy.inputUploaded}</option>}
-              {revisions.filter(revision => selected.launch.input === 'recorded-required' || revision.id === job.acceptedRevisionId)
-                .map(revision => <option key={revision.id} value={revision.id}>{revision.label}</option>)}
+              {offeredRevisions?.map(revision => <option key={revision.id} value={revision.id}>{revision.label}</option>)}
             </select>
           </>}
         </>}
@@ -317,7 +355,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
           {limitKeys.map(key => <Fragment key={key}><dt>{copy[key]}</dt><dd><code>{selected.limits[key]}</code></dd></Fragment>)}
         </dl>}
       </fieldset>}
-      {body && <section aria-labelledby="launch-summary-title" class="launch-summary">
+      {body && !inputUnavailable && <section aria-labelledby="launch-summary-title" class="launch-summary">
         <h4 id="launch-summary-title">{copy.summary}</h4>
         <p>{copy.summaryIntroduction}</p>
         <dl class="job-facts">
@@ -330,7 +368,7 @@ export function WorkflowLaunch({ job, runtime, basePath, session, onRefresh, onS
             output: body.limits.maxOutputBytes, tools: body.limits.maxToolCalls })}</dd>
         </dl>
       </section>}
-      <button type="submit" disabled={!body || pending || jobBusy}>
+      <button type="submit" disabled={!body || inputUnavailable || pending || jobBusy}>
         {textMessage(copy.start, { workflow: selected ? workflowLabels[selected.workflows[0]!] : copy.workflowOption })}</button>
     </form>
     <div>
