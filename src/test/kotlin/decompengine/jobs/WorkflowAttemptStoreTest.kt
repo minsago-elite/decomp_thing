@@ -10,6 +10,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -274,6 +275,36 @@ class WorkflowAttemptStoreTest {
         assertFailsWith<WorkflowStoreException> { retained.checkpoint() }
     }
 
+    @Test fun `committed reconstruction reconciliation is budgeted and preserves measured runtime usage`() = withRoot { root ->
+        val job = upload(root)
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val queued = store.create(job, store.available(job).snapshot.version,
+                NewWorkflowAttempt(WorkflowKind.RECONSTRUCT, LIMITS)).attempt
+            val started = store.transition(job, queued.runId, queued.version, WorkflowTransition.Start).attempt
+            val interrupted = store.transition(job, started.runId, started.version,
+                WorkflowTransition.Finish(WorkflowRunState.INTERRUPTED, WorkflowTerminalReason.PROCESS_INTERRUPTED)).attempt
+            val candidate = WorkflowCandidate("revision_recovered", SHA)
+            val before = stateJson(root, job).readBytes()
+            val bounded = WorkflowStartupRecoveryBudget(WorkflowStartupRecoveryLimits(maximumPlanBytes = 1))
+            val refused = assertFailsWith<WorkflowStoreException> {
+                store.reconcileCommittedReconstruction(job, interrupted.runId, candidate, bounded)
+            }
+            assertEquals("STORE_LIMIT", refused.code)
+            assertContentEquals(before, stateJson(root, job).readBytes(), "a refused replacement must not change attempt state")
+
+            val reconciled = store.reconcileCommittedReconstruction(job, interrupted.runId, candidate,
+                WorkflowStartupRecoveryBudget(WorkflowStartupRecoveryLimits()))
+            assertEquals(WorkflowRunState.COMPLETED, reconciled.attempt.state)
+            assertEquals(candidate, reconciled.attempt.candidate)
+            assertNull(reconciled.attempt.usage, "usage is unavailable after the process died before its final sample")
+            val usage = WorkflowUsage(inputTokens = 12u, outputTokens = 7u, wallClockMs = 19u)
+            val measured = store.recordCommittedReconstructionUsage(job, interrupted.runId, reconciled.attempt.version,
+                candidate, usage)
+            assertEquals(usage, measured.attempt.usage)
+            assertEquals(measured.attempt, (store.available(job).snapshot.latestRun))
+        }
+    }
+
     @Test fun `reconciliation cancellation is latched between capture units`() {
         var cancelled = false
         val budget = WorkflowStartupRecoveryBudget(cancellation = { cancelled })
@@ -284,6 +315,28 @@ class WorkflowAttemptStoreTest {
         cancelled = false
         assertEquals("RECOVERY_CANCELLED", assertFailsWith<WorkflowStoreException> { budget.checkpoint() }.code)
         assertEquals(2L, budget.readBytes)
+    }
+
+    @Test fun `publication recovery uses aggregate byte and entry limits independent of metadata reads`() {
+        val budget = WorkflowStartupRecoveryBudget(WorkflowStartupRecoveryLimits(
+            maximumReadBytes = 8,
+            maximumPublicationRecoveryEntries = 2,
+            maximumPublicationRecoveryBytes = 5,
+        ))
+        budget.chargeRead(8)
+        budget.publicationRecoveryEntry()
+        budget.publicationRecoveryBytes(3)
+        budget.publicationRecoveryEntry()
+        budget.publicationRecoveryBytes(2)
+        assertEquals(2, budget.publicationRecoveryEntries)
+        assertEquals(5L, budget.publicationRecoveryBytes)
+        assertEquals("STORE_LIMIT", assertFailsWith<WorkflowStoreException> {
+            budget.publicationRecoveryEntry()
+        }.code)
+        assertEquals("STORE_LIMIT", assertFailsWith<WorkflowStoreException> {
+            budget.publicationRecoveryBytes(1)
+        }.code)
+        assertEquals(8L, budget.readBytes, "publication accounting is a separate shared startup budget")
     }
 
     @Test fun `startup reader exhaustion retains the configured limit classification`() {
@@ -936,6 +989,136 @@ class WorkflowAttemptStoreTest {
                 assertNull(attempt.acceptedRevision)
             }
         }
+    }
+
+    @Test fun `repair receipt persists its exact graph run and only that run can be acknowledged`() = withRoot { root ->
+        val job = upload(root)
+        val candidate = WorkflowCandidate("source_$SHA", SHA)
+        val usage = WorkflowUsage(null, null, null, null, 5uL)
+        lateinit var runId: String
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val queued = store.create(job, store.available(job).snapshot.version, NewWorkflowAttempt(WorkflowKind.REPAIR, LIMITS)).attempt
+            runId = store.transition(job, queued.runId, queued.version, WorkflowTransition.Start).attempt.runId
+            assertFailsWith<IllegalArgumentException> {
+                store.prepareRepairPublication(job, runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                    usage, graphRunId = "newest-run")
+            }
+            store.prepareRepairPublication(job, runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                usage, graphRunId = "run_00000002")
+            // The receipt is immutable: the same decision cannot be re-prepared for another run.
+            assertCode("PUBLICATION_ATTEMPT_CONFLICT") {
+                store.prepareRepairPublication(job, runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                    usage, graphRunId = "run_00000001")
+            }
+        }
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            // A process death after the decision leaves the receipt on the interrupted attempt.
+            val interrupted = (store.recoverAfterRestart(job) as WorkflowJobInspection.Available).snapshot.attempts.single()
+            assertEquals(WorkflowRunState.INTERRUPTED, interrupted.state)
+            assertEquals("run_00000002", assertNotNull(interrupted.repairPublicationReceipt).graphRunId)
+            assertCode("PUBLICATION_ATTEMPT_CONFLICT") {
+                store.reconcileCommittedRepair(job, runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                    graphRunId = "run_00000001")
+            }
+            val committed = store.reconcileCommittedRepair(job, runId, candidate, WorkflowRunState.COMPLETED,
+                WorkflowTerminalReason.COMPLETED, graphRunId = "run_00000002").attempt
+            assertEquals("run_00000002", committed.repairGraphRunId)
+            assertNull(committed.repairPublicationReceipt)
+            assertEquals(usage, committed.usage)
+        }
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val reread = store.available(job).snapshot.attempts.single()
+            assertEquals(WorkflowRunState.COMPLETED, reread.state)
+            assertEquals("run_00000002", reread.repairGraphRunId)
+            // Replaying the acknowledgement is idempotent for the same run and refused for any other.
+            store.reconcileCommittedRepair(job, runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                graphRunId = "run_00000002")
+            assertCode("PUBLICATION_ATTEMPT_CONFLICT") {
+                store.reconcileCommittedRepair(job, runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                    graphRunId = "run_00000003")
+            }
+        }
+    }
+
+    @Test fun `bound receipt without its own run field takes the binding run and an explicit mismatch stays corrupt`() = withRoot { root ->
+        val job = upload(root)
+        val metadata = stateJson(root, job)
+        val candidate = WorkflowCandidate("source_$SHA", SHA)
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val queued = store.create(job, store.available(job).snapshot.version, NewWorkflowAttempt(WorkflowKind.REPAIR, LIMITS)).attempt
+            val run = store.transition(job, queued.runId, queued.version, WorkflowTransition.Start).attempt
+            val owner = decompengine.repair.RepairPublicationOwner(job, run.runId, assertNotNull(run.repairPublicationNonce))
+            val invocation = decompengine.repair.RepairValidationInvocation("validation_" + "a".repeat(32),
+                "run_00000003", "root_" + "b".repeat(24), SHA, SHA, SHA, SHA)
+            val binding = assertNotNull(WorkflowRepairBinding.from(run,
+                decompengine.repair.RepairPublicationCommitment(owner, SHA, invocation, SHA)))
+            store.prepareRepairPublication(job, run.runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                WorkflowUsage(null, null, null, null, 5uL), binding)
+        }
+        val current = Json.parseToJsonElement(metadata.readText()).jsonObject
+        fun withReceipt(change: (JsonObject) -> JsonObject): String {
+            val attempt = current.getValue("attempts").jsonArray.single().jsonObject
+            val receipt = change(attempt.getValue("repairPublicationReceipt").jsonObject)
+            return JsonObject(current + ("attempts" to JsonArray(listOf(JsonObject(attempt + ("repairPublicationReceipt" to receipt)))))).toString()
+        }
+        assertEquals("run_00000003", current.getValue("attempts").jsonArray.single().jsonObject
+            .getValue("repairPublicationReceipt").jsonObject.getValue("graphRunId").jsonPrimitive.content)
+
+        // The format written before the receipt had its own field: the run is named only by the binding.
+        val prior = withReceipt { JsonObject(it - "graphRunId") }
+        metadata.writeText(prior)
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val receipt = assertNotNull(store.available(job).snapshot.attempts.single().repairPublicationReceipt)
+            assertEquals("run_00000003", receipt.graphRunId)
+            assertEquals("run_00000003", assertNotNull(receipt.binding).graphRunId)
+        }
+        assertEquals(prior, metadata.readText(), "reading a prior-format record must not rewrite it")
+
+        // An explicit field that disagrees with the binding is still a corrupt record.
+        metadata.writeText(withReceipt { JsonObject(it + ("graphRunId" to JsonPrimitive("run_00000004"))) })
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            assertIs<WorkflowJobInspection.Unavailable>(store.inspect(job))
+        }
+    }
+
+    @Test fun `acknowledged bound attempt without its own run field replays only for its binding run`() = withRoot { root ->
+        val job = upload(root)
+        val metadata = stateJson(root, job)
+        val candidate = WorkflowCandidate("source_$SHA", SHA)
+        lateinit var runId: String
+        lateinit var binding: WorkflowRepairBinding
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val queued = store.create(job, store.available(job).snapshot.version, NewWorkflowAttempt(WorkflowKind.REPAIR, LIMITS)).attempt
+            val run = store.transition(job, queued.runId, queued.version, WorkflowTransition.Start).attempt
+            runId = run.runId
+            val owner = decompengine.repair.RepairPublicationOwner(job, run.runId, assertNotNull(run.repairPublicationNonce))
+            val invocation = decompengine.repair.RepairValidationInvocation("validation_" + "a".repeat(32),
+                "run_00000003", "root_" + "b".repeat(24), SHA, SHA, SHA, SHA)
+            binding = assertNotNull(WorkflowRepairBinding.from(run,
+                decompengine.repair.RepairPublicationCommitment(owner, SHA, invocation, SHA)))
+            store.prepareRepairPublication(job, runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                WorkflowUsage(null, null, null, null, 5uL), binding)
+            assertEquals("run_00000003", store.reconcileCommittedRepair(job, runId, candidate, WorkflowRunState.COMPLETED,
+                WorkflowTerminalReason.COMPLETED, binding = binding).attempt.repairGraphRunId)
+        }
+        val current = Json.parseToJsonElement(metadata.readText()).jsonObject
+        val attempt = current.getValue("attempts").jsonArray.single().jsonObject
+        assertNotNull(attempt["repairGraphRunId"])
+        val prior = JsonObject(current + ("attempts" to JsonArray(listOf(JsonObject(attempt - "repairGraphRunId"))))).toString()
+        metadata.writeText(prior)
+        WorkflowAttemptStore.open(root, CLOCK).use { store ->
+            val acknowledged = store.available(job).snapshot.attempts.single()
+            assertEquals(WorkflowRunState.COMPLETED, acknowledged.state)
+            assertEquals(binding, acknowledged.repairBinding)
+            // Restart replays the acknowledgement with the run it captured from the committed graph.
+            store.reconcileCommittedRepair(job, runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                binding = binding, graphRunId = "run_00000003")
+            assertCode("PUBLICATION_ATTEMPT_CONFLICT") {
+                store.reconcileCommittedRepair(job, runId, candidate, WorkflowRunState.COMPLETED, WorkflowTerminalReason.COMPLETED,
+                    binding = binding, graphRunId = "run_00000004")
+            }
+        }
+        assertEquals(prior, metadata.readText(), "an idempotent replay must not rewrite the record")
     }
 
     private fun completeCandidate(store: WorkflowAttemptStore, job: String): WorkflowMutation {

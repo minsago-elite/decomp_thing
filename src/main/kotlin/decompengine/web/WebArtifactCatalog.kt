@@ -30,6 +30,7 @@ internal enum class WebArtifactFamily(
 /** Store access used by the catalog and content reader; implementations authorize the job/attempt first. */
 internal interface WebArtifactStore {
     fun attempts(jobId: String): List<WorkflowAttempt>
+    /** Presence under the artifact's publication read lease; throws [WebArtifactPublicationBusy] on contention. */
     fun present(jobId: String, runId: String, path: String): Boolean
     fun stream(jobId: String, runId: String, path: String, declaredSize: (Long) -> Unit,
         consume: (ByteArray, Int) -> Unit, cancellationCheck: () -> Unit): StableFileDigest
@@ -68,6 +69,22 @@ internal fun webArtifactId(jobId: String, runId: String, family: WebArtifactFami
 private val ARTIFACT_ID = Regex("([a-z]{1,16})_([a-f0-9]{32})_([a-f0-9]{64})")
 
 internal fun webArtifactUnavailable(): Nothing = throw WebAccessDenied(404, "NOT_FOUND", "The requested artifact is unavailable for this job.")
+
+/** An output publication holds the artifact's attempt: its presence cannot be decided until the publication ends. */
+internal class WebArtifactPublicationBusy : RuntimeException("artifact output is being published")
+
+/**
+ * Presence for one selected artifact. Publication contention is temporary unavailability (the same retryable
+ * 503 a contended read reports), never the 404 of an artifact that does not exist.
+ */
+internal fun webArtifactPresent(store: WebArtifactStore, jobId: String, selection: WebArtifactSelection): Boolean =
+    webArtifactPresent(store, jobId, selection.attempt.runId, selection.family.path)
+
+internal fun webArtifactPresent(store: WebArtifactStore, jobId: String, runId: String, path: String): Boolean = try {
+    store.present(jobId, runId, path)
+} catch (_: WebArtifactPublicationBusy) {
+    throw WebAccessDenied(503, "ARTIFACT_UNAVAILABLE", "The artifact is being published and is temporarily unavailable. Retry shortly.")
+}
 
 internal fun webArtifactChanged(): Nothing = throw WebAccessDenied(409, "ARTIFACT_CHANGED",
     "These artifact bytes differ from the listed artifact. Refresh the artifact catalog before downloading.")
@@ -142,7 +159,11 @@ internal class WebArtifactCatalog(
         while (position < candidates.size && items.size < filter.limit && position - offset < MAXIMUM_PAGE_CANDIDATES) {
             cancellationCheck()
             val (attempt, family) = candidates[position]
-            if (!store.present(jobId, attempt.runId, family.path)) { position++; continue }
+            val present = try { store.present(jobId, attempt.runId, family.path) } catch (_: WebArtifactPublicationBusy) {
+                // Being published right now: report it as unavailable instead of silently omitting it.
+                unavailable++; position++; continue
+            }
+            if (!present) { position++; continue }
             var size = -1L
             val digest = try {
                 store.stream(jobId, attempt.runId, family.path, { declared ->
@@ -194,7 +215,7 @@ internal class WebArtifactCatalog(
     /** Detail re-hashes current bytes; the ID's digest must still describe them. */
     fun detail(jobId: String, artifactId: String, basePath: String, cancellationCheck: () -> Unit = {}): JsonObject {
         val selection = resolveWebArtifact(store, jobId, artifactId)
-        if (!store.present(jobId, selection.attempt.runId, selection.family.path)) webArtifactUnavailable()
+        if (!webArtifactPresent(store, jobId, selection)) webArtifactUnavailable()
         val budget = WebArtifactReadBudget(maximumArtifactBytes, cancellationCheck)
         val digest = try {
             store.stream(jobId, selection.attempt.runId, selection.family.path,
