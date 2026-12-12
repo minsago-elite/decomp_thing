@@ -24,12 +24,19 @@ import { PackagedBrowserCdpDiagnostics } from './packaged-browser-cdp-diagnostic
 import { createServerPhaseCollector, serverPhaseReport } from './packaged-browser-log-server-phases.mjs';
 import { CdpProtocol, createCapture, assertCaptureLedger, recordPrimaryError, captureFailureDiagnostic, recordCleanupTruth } from './packaged-browser-capture.mjs';
 import { sessionSemanticsGate, statusRecorderSource, assertStatusObservations } from './packaged-browser-session-semantics.mjs';
+import { compareArchiveAssets, fetchArchiveAssets } from './packaged-browser-assets.mjs';
+import { qualifyWorkflow } from './packaged-browser-workflow.mjs';
+import { completeProcessTail, createArtifactSanitizer, createCredentialObserver, libraryLoadDiagnosticExpression, publishCredentialFailure, screenshotGuardExpression } from './packaged-browser-artifacts.mjs';
+import { createServerCanaryLatch, observeRawBrowserCanary } from './packaged-browser-canary.mjs';
+import { SCALE_MEASUREMENT_VERSION, assertBudgets, createPeakTracker, createTransferLedger, evaluateBudgets, measureWorkflowTransfers, processResources, readBaseline } from './web-scale-budgets.mjs';
 
 // Test driver only: the application is launched with a separate Node-free PATH.
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { values } = parseArgs({ options: {
   archive: { type: 'string' },
   'previous-archive': { type: 'string' },
+  'fixture-jar': { type: 'string' },
+  'budget-baseline': { type: 'string' },
   mode: { type: 'string', default: 'public' },
   profile: { type: 'string' },
   'work-parent': { type: 'string', default: join(repo, 'build') },
@@ -41,7 +48,7 @@ const { values } = parseArgs({ options: {
   help: { type: 'boolean', default: false },
 } });
 if (values.help) {
-  console.log('Usage: node scripts/check-packaged-web-browser.mjs --archive /absolute/distribution.zip --chrome /absolute/chrome --java-home /absolute/jdk [--mode public|session|upload|metadata|history|restart|logs|sources|scale|git-scale|structure|live|proxy|upgrade|legacy|audit] [--profile loopback|constrained (scale) | reference|constrained (audit)] [--previous-archive /absolute/previous.zip] [--work-parent /absolute/scratch] [--keep-workdir] [--python /absolute/python3] [--no-sandbox]');
+  console.log('Usage: node scripts/check-packaged-web-browser.mjs --archive /absolute/distribution.zip --chrome /absolute/chrome --java-home /absolute/jdk [--mode public|session|upload|metadata|history|restart|logs|sources|scale|git-scale|structure|live|proxy|upgrade|legacy|audit|workflow|failure] [--fixture-jar /absolute/fixture.jar] [--budget-baseline /absolute/report.json] [--profile loopback|constrained (scale) | reference|constrained (audit)] [--previous-archive /absolute/previous.zip] [--work-parent /absolute/scratch] [--keep-workdir] [--python /absolute/python3] [--no-sandbox]');
   console.log('profile scale: loopback (default) enforces D0 loopback budgets; constrained enforces the constrained-profile budgets.');
   console.log('restart: seeded history on one JVM, graceful SIGTERM-only restart on the same installation/data/port, fresh bootstrap and serverInstanceId, then two tabs with a progress-pin stale If-Match 412. No live worker, no restart-while-running, one Chromium only.');
   console.log('public: packaged home/Runtime/recovery; session: public plus local session journey; upload: session plus inert upload and lost-response retry; history: session plus preseeded inert multi-page attempts; sources: session plus two preseeded retained candidates browsed, previewed, highlighted and compared by keyboard; scale: exactly D0 persisted jobs, full keyboard pagination, 20 fresh-process cold loads and enforced loopback or constrained-profile budgets; structure: session plus a 100,000-function recorded revision; proxy: real Vite HMR and session journey against packaged JVM; upgrade: previous JVM to current JVM on one origin with an old tab.');
@@ -52,11 +59,13 @@ if (values.help) {
   console.log('metadata: session plus one inert header upload/retry, real packaged job metadata, maximum uint64 address, and simulated malformed-response recovery; no workflow execution or upload quota/scale measurement.');
   console.log('live: session plus authored inert job changes and real background listing reads; preserves focused row order and applies new jobs on explicit refresh; then labels, archives and deliberately deletes one inert job with peer-tab, deep-link and focus recovery (#173).');
   console.log('logs: session plus real bounded hostile recordings, deep-scroll filtering, whole-log search/download redaction, atomic replacement and SPA teardown heap/DOM budgets. Inert terminal attempts; does not claim live-worker follow qualification.');
+  console.log('workflow: the extracted application JAR plus the test-owned fake-engine JAR (--fixture-jar, from gradle packagedWebFixtureJar); upload, explicit start, slow/disconnected activity, restart, retry, disk-full, sources, archive verification and canary checks. The uploaded binary is never analyzed or executed.');
+  console.log('failure: a negative control that fails deliberately after launch and passes only when the failure screenshot, console, sanitized server log, trace and full cleanup are proven.');
   console.log('upgrade requires --previous-archive and distinct manifest builds with the old Runtime chunk absent from --archive. Its previous extraction is always removed before the current extraction, even with --keep-workdir.');
   console.log('Reports/screenshots stay in build/. Owned extraction/profile/socket directories are removed after confirmed shutdown unless --keep-workdir is set. Proxy requires npm ci --ignore-scripts under the pinned Node beforehand.');
   process.exit(0);
 }
-assert.ok(['public', 'session', 'upload', 'metadata', 'history', 'restart', 'logs', 'sources', 'scale', 'git-scale', 'structure', 'live', 'proxy', 'upgrade', 'legacy', 'audit'].includes(values.mode), '--mode must be public, session, upload, metadata, history, restart, logs, sources, scale, git-scale, structure, live, proxy, upgrade, legacy or audit');
+assert.ok(['public', 'session', 'upload', 'metadata', 'history', 'restart', 'logs', 'sources', 'scale', 'git-scale', 'structure', 'live', 'proxy', 'upgrade', 'legacy', 'audit', 'workflow', 'failure'].includes(values.mode), '--mode must be public, session, upload, metadata, history, restart, logs, sources, scale, git-scale, structure, live, proxy, upgrade, legacy, audit, workflow or failure');
 const profileChoices = { scale: ['loopback', 'constrained'], audit: ['reference', 'constrained'] };
 if (values.mode in profileChoices) {
   values.profile ??= profileChoices[values.mode][0];
@@ -129,6 +138,17 @@ for (const option of ['archive', 'chrome', 'java-home', 'python']) {
   assert.ok(values[option] && isAbsolute(values[option]), `--${option} must name an absolute existing path; see --help`);
   await fs.access(values[option]);
 }
+if (values.mode === 'workflow') {
+  assert.ok(values['fixture-jar'] && isAbsolute(values['fixture-jar']), 'workflow requires --fixture-jar as an absolute existing JAR path');
+  await fs.access(values['fixture-jar']);
+} else assert.equal(values['fixture-jar'], undefined, '--fixture-jar is only supported with --mode workflow');
+const budgetFixture = { scale: 'dashboard-10000-jobs', workflow: 'fake-engine-workflow' }[values.mode];
+if (values['budget-baseline'] !== undefined) {
+  assert.ok(budgetFixture && isAbsolute(values['budget-baseline']), '--budget-baseline needs scale or workflow mode and an absolute previous report.json');
+}
+const BUDGET_HEAP = '-Xmx512m';
+const peakTracker = createPeakTracker();
+const budgetDocument = JSON.parse(readFileSync(join(repo, 'contracts/web/scale-budgets-v1.json'), 'utf8'));
 if (values.mode === 'upgrade') {
   assert.ok(values['previous-archive'] && isAbsolute(values['previous-archive']), 'upgrade requires --previous-archive as an absolute existing ZIP path');
   await fs.access(values['previous-archive']);
@@ -140,17 +160,20 @@ const chromeBinary = values.chrome;
 await fs.mkdir(join(repo, 'build'), { recursive: true });
 assert.ok((await fs.stat(values['work-parent'])).isDirectory(), '--work-parent must already exist');
 if (values.mode === 'proxy') await fs.access(join(repo, 'frontend/node_modules/vite/bin/vite.js'));
-const sensitiveValues = [];
-const safeDiagnostic = (value) => {
-  let safe = String(value).replaceAll(/#bootstrap=[A-Za-z0-9_-]+/g, '#bootstrap=[redacted]');
-  for (const sensitive of sensitiveValues) if (sensitive) safe = safe.replaceAll(sensitive, '[redacted]');
-  return safe;
-};
-const safeEvidence = (value) => {
-  if (Array.isArray(value)) return value.map(safeEvidence);
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, safeEvidence(item)]));
-  return typeof value === 'string' ? safeDiagnostic(value) : value;
-};
+// Register the fixture secret before preparation/launch can fail, not only after sign-in.
+const artifactCanary = ['workflow', 'failure'].includes(values.mode) ? `decomp-canary-${randomUUID()}` : null;
+const serverCanary = createServerCanaryLatch(artifactCanary);
+const sensitiveValues = artifactCanary ? [artifactCanary] : [];
+const { safeDiagnostic, safeEvidence, safeText } = createArtifactSanitizer(sensitiveValues);
+const credentials = createCredentialObserver(sensitiveValues, async ({ name, value, url }) => {
+  // A canceled response may issue a cookie before Chromium exposes its body.
+  // Recover the same immutable CSRF token with one authenticated loopback read.
+  const path = new URL(url).pathname.startsWith('/nested/') ? '/nested/api/v1/bootstrap' : '/api/v1/session/csrf';
+  const response = await fetch(new URL(path, url), {
+    headers: { Accept: 'application/json', Cookie: `${name}=${value}` }, redirect: 'error', signal: AbortSignal.timeout(5_000),
+  });
+  if (response.ok) return (await response.json()).data.csrfToken;
+});
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function fileHash(path) {
   const digest = createHash('sha256');
@@ -175,6 +198,9 @@ const installHelper = join(repo, 'scripts/packaged-browser-install.py');
 let cdp;
 let applicationError = '';
 let applicationOutput = '';
+let serverLog = '';
+let launches = 0;
+const ownedProcessIds = new Set();
 let browserError = '';
 let viteError = '';
 const report = { status: 'running', mode: values.mode, ...(values.profile ? { profile: values.profile } : {}), testDirectory: root, driverNode: nodeVersion,
@@ -182,25 +208,40 @@ const report = { status: 'running', mode: values.mode, ...(values.profile ? { pr
   sourceIdentity: qualificationSource,
   tools: { node: process.execPath, chrome: chromeBinary, javaHome, python: values.python }, requests: {} };
 const launchErrors = new WeakMap();
+const FAILURE_SENTINEL = 'Deliberate packaged failure-artifact control';
+const FAILURE_PROBE = 'packaged failure-artifact console probe';
+let failureCredentials = [];
 console.log(`Evidence directory: ${root}`);
 
 function startOwned(command, args, options) {
   const child = spawn(command, args, options);
+  if (child.pid) ownedProcessIds.add(child.pid);
   child.on('error', (error) => launchErrors.set(child, error));
   return child;
 }
 
+// Bounded step timeline retained with every report; a failure names its last awaited step.
+const trace = [];
+const traceStart = Date.now();
 async function waitFor(check, label, timeout = 20000) {
+  const step = { label: String(label), startedMs: Date.now() - traceStart, endedMs: null, outcome: 'waiting' };
+  if (trace.length < 4000) trace.push(step);
   const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) {
-    for (const child of [application, browser, vite]) {
-      if (child && launchErrors.has(child)) throw launchErrors.get(child);
+  try {
+    while (Date.now() < deadline) {
+      for (const child of [application, browser, vite]) {
+        if (child && launchErrors.has(child)) throw launchErrors.get(child);
+      }
+      const value = await check();
+      if (value) { step.outcome = 'satisfied'; return value; }
+      await delay(75);
     }
-    const value = await check();
-    if (value) return value;
-    await delay(75);
-  }
-  throw new Error(`Timed out waiting for ${label}`);
+    step.outcome = 'timed-out';
+    throw new Error(`Timed out waiting for ${label}`);
+  } catch (error) {
+    if (step.outcome === 'waiting') step.outcome = 'failed';
+    throw error;
+  } finally { step.endedMs = Date.now() - traceStart; }
 }
 
 async function snapshot(directory, relative = '') {
@@ -217,6 +258,19 @@ async function snapshot(directory, relative = '') {
 }
 
 const forcedKill = new WeakSet();
+const applicationOutputClosed = new WeakMap();
+async function stopApplication(child) {
+  await stop(child);
+  const closed = child && applicationOutputClosed.get(child);
+  if (closed) {
+    let timer;
+    try {
+      await Promise.race([closed, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Owned application output did not close')), 5000);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
+}
 async function stop(process) {
   if (!process || process.exitCode !== null || process.signalCode !== null) return;
   if (!process.pid && launchErrors.has(process)) return; // Spawn failed before any process existed.
@@ -312,12 +366,31 @@ async function makeTarget({ cspProbe = false, cacheEnabled = false, newWindow = 
 
 async function setupTarget({ targetId, sessionId, step, initialization, cspProbe, cacheEnabled }) {
   const state = { targetId, sessionId, cspProbe, cacheEnabled, requests: [], responses: [], exceptions: [], requestUrls: new Map(),
+    requestMethods: new Map(), listingRequestUrls: new Map(),
     initializationComplete: false,
     cacheRequests: [], cacheResponses: [], cacheRequestIds: new Set(),
     documentRequests: [], pendingDocumentRequests: new Map(), orphanDocumentResponses: [],
-    cspViolations: [], cspLogEntries: [], cspBlockedRequests: [], cspIssues: [] };
+    cspViolations: [], cspLogEntries: [], cspBlockedRequests: [], cspIssues: [], console: [], log: [], transfers: createTransferLedger() };
   targets.push(state);
   if (!cspProbe) lastTarget = state;
+  const exchange = id => `${sessionId}/${id}`;
+  const extraHeaders = new Map();
+  const observeExtraHeaders = event => {
+    const { requestId, headers } = event;
+    const url = state.requestUrls.get(requestId);
+    const key = exchange(requestId);
+    if (url) credentials.headers(headers, url, key);
+    else {
+      const early = extraHeaders.get(requestId) ?? [];
+      early.push({ headers, key });
+      extraHeaders.set(requestId, early);
+    }
+  };
+  cdp.on('Network.requestWillBeSentExtraInfo', observeExtraHeaders, sessionId);
+  cdp.on('Network.responseReceivedExtraInfo', event => {
+    observeExtraHeaders(event);
+    state.transfers.headers(event.requestId, state.requestUrls.get(event.requestId), event.headersText);
+  }, sessionId);
   cdp.on('Network.requestWillBeSent', (event) => {
     const priorDocument = state.pendingDocumentRequests.has(event.requestId);
     if (event.redirectResponse && (event.type === 'Document' || priorDocument)) {
@@ -325,7 +398,16 @@ async function setupTarget({ targetId, sessionId, step, initialization, cspProbe
     }
     const type = event.type ?? (priorDocument ? 'Document' : undefined);
     const url = event.request.url.split('#')[0].split('?')[0];
+    if (event.redirectResponse) state.transfers.redirected(event.requestId, url);
+    if (event.request.method === 'HEAD') state.transfers.markHeadRequest(event.requestId, url);
     state.requestUrls.set(event.requestId, url);
+    state.requestMethods.set(event.requestId, event.request.method);
+    if (event.request.method === 'GET' && url.endsWith('/api/v1/jobs')) {
+      state.listingRequestUrls.set(event.requestId, new URL(event.request.url));
+    }
+    credentials.headers(event.request.headers, url, exchange(event.requestId));
+    for (const early of extraHeaders.get(event.requestId) ?? []) credentials.headers(early.headers, url, early.key);
+    extraHeaders.delete(event.requestId);
     state.requests.push({ requestId: event.requestId, method: event.request.method, url, type });
     if (cacheEnabled) state.cacheRequests.push({ requestId: event.requestId, method: event.request.method, url, type });
     if (type === 'Document') {
@@ -340,6 +422,7 @@ async function setupTarget({ targetId, sessionId, step, initialization, cspProbe
     if (cacheEnabled) state.cacheRequestIds.add(event.requestId);
   }, sessionId);
   cdp.on('Network.responseReceived', (event) => {
+    credentials.response(exchange(event.requestId), event.response, state.requestMethods.get(event.requestId));
     const response = { requestId: event.requestId, url: event.response.url.split('#')[0].split('?')[0], status: event.response.status, type: event.type };
     if (cacheEnabled) state.cacheResponses.push({ requestId: event.requestId, ...response,
       fromDiskCache: event.response.fromDiskCache ?? null, fromServiceWorker: event.response.fromServiceWorker ?? null });
@@ -349,7 +432,20 @@ async function setupTarget({ targetId, sessionId, step, initialization, cspProbe
     }
     state.responses.push(response);
   }, sessionId);
+  // Chromium reports delivered data even when encoded sizes are unavailable for an open stream.
+  cdp.on('Network.dataReceived', (event) => {
+    const url = state.requestUrls.get(event.requestId);
+    state.transfers.received(event.requestId, url, event.encodedDataLength, url?.endsWith('/events') ? event.dataLength : 0, event.dataLength);
+  }, sessionId);
+  cdp.on('Network.loadingFinished', (event) => {
+    state.transfers.finished(event.requestId, state.requestUrls.get(event.requestId), event.encodedDataLength);
+    credentials.finished(exchange(event.requestId), () => cdp.call('Network.getResponseBody', { requestId: event.requestId }, sessionId));
+  }, sessionId);
   cdp.on('Network.loadingFailed', (event) => {
+    if (event.canceled && event.errorText === 'net::ERR_ABORTED') {
+      state.transfers.aborted(event.requestId, state.requestUrls.get(event.requestId));
+    }
+    credentials.failed(exchange(event.requestId), event.canceled);
     if (event.type === 'Document') {
       const request = state.pendingDocumentRequests.get(event.requestId);
       if (request) request.failure = { errorText: event.errorText, blockedReason: event.blockedReason ?? null };
@@ -358,13 +454,24 @@ async function setupTarget({ targetId, sessionId, step, initialization, cspProbe
       url: state.requestUrls.get(event.requestId) ?? null, errorText: event.errorText,
       blockedReason: event.blockedReason, type: event.type });
   }, sessionId);
-  cdp.on('Runtime.exceptionThrown', (event) => state.exceptions.push(event.exceptionDetails.text), sessionId);
+  cdp.on('Runtime.exceptionThrown', (event) => {
+    observeRawBrowserCanary(state, artifactCanary, event);
+    state.exceptions.push(event.exceptionDetails.text);
+  }, sessionId);
+  cdp.on('Runtime.consoleAPICalled', (event) => {
+    observeRawBrowserCanary(state, artifactCanary, event);
+    if (state.console.length >= 500) return;
+    const text = (event.args ?? []).map((item) => item.value ?? item.description ?? item.type).join(' ');
+    state.console.push({ type: event.type, text, atMs: Date.now() - traceStart });
+  }, sessionId);
   cdp.on('Runtime.bindingCalled', (event) => {
     if (event.name !== '__decompRecordCspViolation') return;
     try { state.cspViolations.push(JSON.parse(event.payload)); }
     catch { state.cspViolations.push({ malformedPayload: String(event.payload) }); }
   }, sessionId);
   cdp.on('Log.entryAdded', ({ entry }) => {
+    observeRawBrowserCanary(state, artifactCanary, entry);
+    if (state.log.length < 500) state.log.push({ source: entry.source, level: entry.level, text: entry.text, url: entry.url ?? null });
     if (/content[- ]security[- ]policy|refused to (?:load|execute|apply|connect|frame)|blocked by[^.]*\bcsp\b/i.test(entry.text)) {
       state.cspLogEntries.push({ source: entry.source, level: entry.level, text: entry.text, url: entry.url ?? null, lineNumber: entry.lineNumber ?? null });
     }
@@ -460,8 +567,8 @@ async function qualifyCspDetector() {
       blockedRequests: probe.cspBlockedRequests.length, auditIssues: probe.cspIssues.length } };
 }
 
-async function evaluate(target, expression) {
-  const result = await cdp.call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, target.sessionId);
+async function evaluate(target, expression, label) {
+  const result = await cdp.call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, target.sessionId, { label });
   if (result.exceptionDetails) {
     const exception = result.exceptionDetails.exception;
     const detail = exception?.description ?? exception?.value ?? result.exceptionDetails.text;
@@ -472,7 +579,7 @@ async function evaluate(target, expression) {
 
 async function ready(target, expression, label) {
   return waitFor(async () => {
-    try { return await evaluate(target, `document.body !== null && (${expression})`); }
+    try { return await evaluate(target, `document.body !== null && (${expression})`, safeDiagnostic(label)); }
     catch (error) {
       if (/context|navigat|Cannot find/i.test(error.message)) return false;
       throw error;
@@ -493,9 +600,20 @@ async function loadSessionSemanticsGate(captureFn, gateOrigin) {
 // #1895: every screenshot is foregrounded, labelled, ledgered before CDP, PNG-validated and written exclusively.
 report.captures = [];
 let captureImpl;
+async function capturePageIsSafe(target, { hideFields = true, label } = {}) {
+  await credentials.flush();
+  return evaluate(target, screenshotGuardExpression(sensitiveValues, { hideFields }), label);
+}
+
 async function capture(target, name, phase, expectedSize) {
-  captureImpl ??= createCapture({ cdp: { call: (...args) => cdp.call(...args) }, directory: root, ledger: report.captures, targetIndex: (candidate) => targets.indexOf(candidate) });
-  // Master's chart evidence passes a page clip object and needs the PNG bytes back.
+  captureImpl ??= createCapture({
+    cdp: { call: (...args) => cdp.call(...args) }, directory: root, ledger: report.captures,
+    targetIndex: (candidate) => targets.indexOf(candidate),
+    guard: (candidate, checkpoint) => capturePageIsSafe(candidate, {
+      hideFields: checkpoint.phase === 'failure-diagnostic', label: checkpoint.name,
+    }),
+  });
+  // Chart evidence passes a page clip object and needs the PNG bytes back.
   if (phase !== null && typeof phase === 'object') return captureImpl.clipped(target, name, phase);
   return captureImpl(target, name, phase, expectedSize);
 }
@@ -517,6 +635,13 @@ async function prepareArchive(archivePath) {
   const working = join(work, 'unrelated working directory');
   await fs.mkdir(bins);
   await fs.mkdir(working);
+  const tmp = join(working, 'tmp');
+  await fs.mkdir(tmp);
+  // The archive verifier normalizes extracted paths and needs an absolute JVM temporary root.
+  // Use a Java argument file so the launcher can consume paths containing spaces.
+  const javaTmp = tmp.replaceAll('\\', '\\\\').replaceAll('"', '\\"')
+    .replaceAll('\n', '\\n').replaceAll('\r', '\\r').replaceAll('\t', '\\t').replaceAll('\f', '\\f');
+  await fs.writeFile(join(working, 'java-options'), `-XX:-UsePerfData\n"-Djava.io.tmpdir=${javaTmp}"\n`, { flag: 'wx' });
   // Git scale is the one packaged mode that exercises the server's real Git
   // import capability. Keep it unavailable to every other mode, but expose
   // the host executable through the same owned, Node-free launcher PATH.
@@ -527,10 +652,27 @@ async function prepareArchive(archivePath) {
   }
   // Gradle uses xargs with its default external echo command while parsing JVM options.
   await fs.symlink('/usr/bin/echo', join(bins, 'echo'));
-  const environment = { PATH: bins, JAVA_HOME: javaHome, LANG: 'C.UTF-8' };
+  const environment = { PATH: bins, JAVA_HOME: javaHome, LANG: 'C.UTF-8', TMPDIR: tmp, JDK_JAVA_OPTIONS: '@java-options' };
+  let fixture = null;
+  if (values.mode === 'workflow') {
+    // The fake engine's production build step compiles a fixed generated C tree; Node remains absent.
+    for (const name of ['make', 'gcc', 'cc', 'as', 'ld', 'find', 'mkdir', 'rm']) {
+      // Resolve from the system directories, not a developer's compiler-cache wrapper PATH.
+      const found = spawnSync('/bin/sh', ['-c', `command -v ${name}`], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
+      if (found.status === 0) await fs.symlink(await fs.realpath(found.stdout.trim()), join(bins, name));
+    }
+    fixture = { jar: values['fixture-jar'], control: join(work, 'fixture control'), canary: artifactCanary };
+    await fs.mkdir(fixture.control);
+    // A server-side secret: diagnostics and progress redaction must keep it out of every view and log.
+    environment.DECOMP_PACKAGED_FIXTURE_SECRET = fixture.canary;
+  }
+  // Budgeted fixtures run under a fixed heap ceiling so server memory is a property of the application,
+  // not of the host's default JVM ergonomics (which size the heap from physical memory).
+  if (budgetFixture) environment.JAVA_OPTS = BUDGET_HEAP;
+  if (values.mode === 'scale') report.scaleJvmOptions = environment.JAVA_OPTS;
   for (const name of ['node', 'npm']) assert.notEqual(spawnSync('/bin/sh', ['-c', `command -v ${name}`], { env: environment }).status, 0);
   const data = join(working, 'untouched jobs');
-  return { ...setup, archivePath, archiveSha256, work, before, working, environment, data };
+  return { ...setup, archivePath, archiveSha256, work, before, working, environment, data, fixture };
 }
 
 function installationIdentity(installation) {
@@ -552,18 +694,32 @@ async function launchApplication(installation, port = '0', frontendOrigin, gitIm
   applicationError = '';
   const phases = values.mode === 'logs' ? createServerPhaseCollector() : null;
   applicationPhases = phases;
-  application = startOwned(join(installation.app, 'bin/llm_bin_patch'), ['web', '--ui', values.mode === 'legacy' ? 'legacy' : 'spa', '--host', '127.0.0.1', '--port', port,
-    '--base-path', values.mode === 'legacy' ? '/' : '/nested/', '--data-dir', installation.data,
-    ...(frontendOrigin ? ['--dev-frontend-origin', frontendOrigin] : []), ...(gitImportRoot ? ['--git-import-root', gitImportRoot] : [])], {
+  launches += 1;
+  serverLog = (serverLog + `--- application launch ${launches} ---\n`).slice(-2097152);
+  // The fake-engine lane runs the same extracted application JAR beside the test-owned fixture JAR.
+  const [command, args] = installation.fixture
+    ? [join(javaHome, 'bin/java'), [BUDGET_HEAP, '-cp', `${join(installation.app, 'lib')}/*:${installation.fixture.jar}`,
+      'decompengine.web.packaged.PackagedFakeEngineKt', '--port', port, '--base-path', '/nested/', '--data-dir', installation.data,
+      '--control-dir', installation.fixture.control]]
+    : [join(installation.app, 'bin/llm_bin_patch'), ['web', '--ui', values.mode === 'legacy' ? 'legacy' : 'spa', '--host', '127.0.0.1', '--port', port,
+      '--base-path', values.mode === 'legacy' ? '/' : '/nested/', '--data-dir', installation.data, ...(frontendOrigin ? ['--dev-frontend-origin', frontendOrigin] : []), ...(gitImportRoot ? ['--git-import-root', gitImportRoot] : [])]];
+  application = startOwned(command, args, {
     cwd: installation.working, env: installation.environment, stdio: ['ignore', 'pipe', 'pipe'],
   });
-  application.stdout.on('data', (chunk) => { applicationOutput = (applicationOutput + chunk).slice(-1048576); });
-  application.stderr.on('data', (chunk) => { applicationError = (applicationError + chunk).slice(-1048576); phases?.push(chunk); });
+  const applicationClosed = new Promise(resolve => application.once('close', resolve));
+  applicationOutputClosed.set(application, applicationClosed);
+  const observeStdout = serverCanary.stream();
+  const observeStderr = serverCanary.stream();
+  application.stdout.on('data', (chunk) => { observeStdout(chunk); applicationOutput = (applicationOutput + chunk).slice(-1048576); serverLog = (serverLog + chunk).slice(-2097152); });
+  application.stderr.on('data', (chunk) => { observeStderr(chunk); applicationError = (applicationError + chunk).slice(-1048576); phases?.push(chunk); serverLog = (serverLog + chunk).slice(-2097152); });
   const origin = await waitFor(() => {
-    if (application.exitCode !== null || application.signalCode !== null) throw new Error(`Packaged application exited: ${applicationError}`);
+    if (application.exitCode !== null || application.signalCode !== null) throw new Error(`Packaged application exited: ${completeProcessTail(applicationError, 1048576)}`);
     return applicationOutput.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
   }, 'packaged application listener');
-  console.log(`Packaged application ready: ${origin}${values.mode === 'legacy' ? '/' : '/nested/'}`);
+  const basePath = values.mode === 'legacy' ? '/' : '/nested/';
+  credentials.addOrigin(origin, basePath);
+  if (frontendOrigin) credentials.addOrigin(frontendOrigin, basePath);
+  console.log(`Packaged application ready: ${origin}${basePath}`);
   return origin;
 }
 
@@ -603,6 +759,10 @@ async function restartScaleApplication(installation, { forceScan = false } = {})
     path: '/nested/', secure: false, httpOnly: true, sameSite: 'Strict' };
   sensitiveValues.push(sessionCookie.value);
   assert.ok(sessionCookie.value, 'Fresh-process session cookie is empty');
+  const csrf = (await response.json()).data?.csrfToken;
+  assert.equal(typeof csrf, 'string', 'Fresh-process session omitted the CSRF credential');
+  assert.ok(csrf.length, 'Fresh-process session issued an empty CSRF credential');
+  sensitiveValues.push(csrf);
   let deadlineConfiguration;
   if (forceScan) {
     const expected = new RegExp(`^Web diagnostic job collection deadline: ${diagnosticDeadlineMillis} ms \\(default 5000 ms, dashboard seed disabled\\)$`, 'm');
@@ -644,6 +804,121 @@ async function removeOwnedWork() {
   work = undefined;
 }
 
+// Budget peaks are sampled during a journey: page heaps reset on navigation and a restarted JVM
+// starts a new RSS high-water mark, so only maxima retained across samples are comparable.
+async function samplePeaks() {
+  let peakBrowserHeapBytes;
+  for (const target of targets.filter((item) => !item.cspProbe)) {
+    const heap = await cdp.call('Runtime.getHeapUsage', {}, target.sessionId).catch(() => null);
+    if (heap) peakBrowserHeapBytes = Math.max(peakBrowserHeapBytes ?? 0, heap.usedSize);
+  }
+  const server = application && application.exitCode === null && application.signalCode === null ? await processResources(application.pid) : {};
+  peakTracker.observe({ peakBrowserHeapBytes, ...server });
+}
+
+async function qualifyBudgets(measurements) {
+  const baseline = values['budget-baseline'] ? await readBaseline(values['budget-baseline'], budgetFixture, budgetDocument) : null;
+  report.budgets = { ...evaluateBudgets(budgetDocument, budgetFixture, measurements, baseline), jvmOptions: BUDGET_HEAP, measurementVersion: SCALE_MEASUREMENT_VERSION };
+  assertBudgets(report.budgets);
+}
+
+async function writeArtifact(name, text) {
+  try { await fs.writeFile(join(root, name), text); } catch (error) {
+    report.status = 'failed';
+    report.artifactErrors = [...(report.artifactErrors ?? []), `${name}: ${safeDiagnostic(error.message)}`];
+    process.exitCode = 1;
+  }
+}
+
+async function retainFailurePages() {
+  report.failureScreenshots = [];
+  report.failureScreenshotExclusions = [];
+  const candidates = [lastTarget, ...targets.filter(target => !target.cspProbe && target !== lastTarget)].filter(Boolean).slice(0, 8);
+  for (const [index, target] of candidates.entries()) {
+    if (!target.initializationComplete) continue;
+    const name = index === 0 ? 'failure.png' : `failure-${index}.png`;
+    try {
+      if (await capturePageIsSafe(target) !== true) {
+        report.failureScreenshotExclusions.push({ name, reason: 'Uncleared fragment, unavailable page or sensitive content' });
+        continue;
+      }
+      if (index === 0) {
+        if (report.failureScreenshot !== name) continue;
+      } else {
+        await capture(target, name, 'failure-diagnostic', null);
+      }
+      report.failureScreenshots.push(name);
+      const textName = name.replace(/\.png$/, '.txt');
+      const pageText = await evaluate(target, 'document.body.innerText');
+      if (typeof pageText !== 'string') continue;
+      await writeArtifact(textName, safeDiagnostic(pageText).slice(0, 262144));
+      report.failureScreenshots.push(textName);
+    } catch {
+      report.failureScreenshotExclusions.push({ name, reason: 'Attached page unavailable within the bounded DevTools request deadline' });
+    }
+  }
+}
+
+async function residualProcesses() {
+  const owned = [root, profile, work, browserTmp, report.workDirectory].filter(Boolean);
+  const residual = [];
+  for (const pid of ownedProcessIds) {
+    try { process.kill(pid, 0); residual.push({ pid, reason: 'owned process still exists' }); } catch (error) {
+      if (error.code !== 'ESRCH') residual.push({ pid, reason: `owned process state unknown: ${error.code}` });
+    }
+  }
+  let entries = [];
+  try { entries = await fs.readdir('/proc'); } catch { return residual; }
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry) || Number(entry) === process.pid) continue;
+    const [cwd, command] = await Promise.all([fs.readlink(`/proc/${entry}/cwd`).catch(() => ''),
+      fs.readFile(`/proc/${entry}/cmdline`).then((bytes) => bytes.toString().replaceAll('\0', ' ')).catch(() => '')]);
+    if (owned.some((path) => cwd.startsWith(path) || command.includes(path))) {
+      residual.push({ pid: Number(entry), reason: 'process references an owned directory', command: safeDiagnostic(command).slice(0, 300) });
+    }
+  }
+  return residual;
+}
+
+/** The control passes only when the deliberate failure produced complete, sanitized, cleaned-up evidence. */
+async function verifyFailureControl() {
+  const read = (name) => fs.readFile(join(root, name), 'utf8');
+  const problems = [];
+  const expect = (condition, problem) => { if (!condition) problems.push(problem); };
+  expect(report.status === 'failed' && String(report.error).includes(FAILURE_SENTINEL), 'the deliberate failure was not the recorded failure');
+  expect(report.failureScreenshot === 'failure.png' && (await fs.stat(join(root, 'failure.png')).then((stat) => stat.size > 0, () => false)), 'no failure screenshot');
+  const consoleText = await read('console.json').catch(() => '');
+  expect(consoleText.includes(FAILURE_PROBE), 'browser console was not captured');
+  const log = await read('server.log').catch(() => '');
+  expect(log.includes('Serving decomp_engine') && log.includes('#bootstrap=[redacted]'), 'sanitized server log is missing');
+  expect(sensitiveValues.length > 0 && sensitiveValues.every((value) => !log.includes(value) && !consoleText.includes(value)), 'server log or console retained a credential');
+  const traceText = await read('trace.json').catch(() => '[]');
+  expect(artifactCanary && [log, consoleText, traceText, report.error].every(text => text.includes('[redacted]') && !text.includes(artifactCanary)),
+    'the fixture canary was not redacted from every injected failure surface');
+  for (const index of [1, 2, 3]) {
+    expect(report.failureScreenshotExclusions?.some(entry => entry.name === `failure-${index}.png`) &&
+      !(await fs.stat(join(root, `failure-${index}.png`)).then(() => true, () => false)) &&
+      !(await fs.stat(join(root, `failure-${index}.txt`)).then(() => true, () => false)), 'a credential or canary page was captured as a failure artifact');
+  }
+  expect(failureCredentials.length === 2 && failureCredentials.every(value => sensitiveValues.includes(value)), 'session and CSRF credentials were not observed from traffic');
+  const steps = JSON.parse(traceText);
+  expect(steps.some((step) => step.label === 'failure-control console capture' && step.outcome === 'satisfied'), 'trace omitted the console observation');
+  expect(steps.at(-1)?.label === 'failure-control canary page' && steps.at(-1).outcome === 'satisfied', 'trace omitted the excluded page observation');
+  expect(report.shutdownConfirmed === true && report.workCleanupConfirmed === true && report.workRetained === false, 'owned work was not removed');
+  expect(!(await fs.stat(report.workDirectory).then(() => true, () => false)) && !(await fs.stat(profile).then(() => true, () => false)), 'extraction or profile directory remains');
+  expect(report.residualProcesses.length === 0, 'an owned process remains');
+  expect(!report.artifactErrors?.length, 'an artifact could not be written');
+  report.failureControl = { expectedFailureObserved: problems.length === 0, problems };
+  if (problems.length === 0) {
+    report.status = 'passed';
+    process.exitCode = 0;
+    console.log('Deliberate failure produced screenshot, console, sanitized server log and trace, and cleanup was confirmed.');
+  } else {
+    report.status = 'failed';
+    process.exitCode = 1;
+  }
+}
+
 try {
   report.tools.chromeSha256 = await fileHash(chromeBinary);
   let installation = await prepareArchive(values.mode === 'upgrade' ? values['previous-archive'] : archive);
@@ -655,7 +930,7 @@ try {
   const sourcesFixture = values.mode === 'sources' ? await seedSources(data) : null;
   const restartFixture = values.mode === 'restart' ? await seedHistory(data) : null;
   const scaleFixture = values.mode === 'scale' ? await seedScale(data) : null;
-  const gitScaleFixture = values.mode === 'git-scale' ? await seedGitScale({ repo, root }) : null;
+  const gitScaleFixture = values.mode === 'git-scale' ? await seedGitScale({ repo, root: installation.work }) : null;
   const structureFixture = values.mode === 'structure' ? await seedStructure(data) : null;
   const liveFixture = values.mode === 'live' ? await seedLive(data) : null;
   const populated = !!(logFixture || historyFixture || restartFixture || sourcesFixture || scaleFixture || structureFixture || liveFixture);
@@ -696,7 +971,7 @@ try {
   });
   browser.stderr.on('data', (chunk) => { browserError = (browserError + chunk).slice(-1048576); });
   const portFile = await waitFor(async () => {
-    if (browser.exitCode !== null || browser.signalCode !== null) throw new Error(`Browser exited: ${browserError}`);
+    if (browser.exitCode !== null || browser.signalCode !== null) throw new Error(`Browser exited: ${completeProcessTail(browserError, 1048576)}`);
     try { return await fs.readFile(join(profile, 'DevToolsActivePort'), 'utf8'); } catch { return false; }
   }, 'Chrome DevTools listener');
   const [port, socketPath] = portFile.trim().split('\n');
@@ -723,6 +998,53 @@ try {
   report.browser = await cdp.call('Browser.getVersion');
   report.browserSandboxDisabled = values['no-sandbox'];
   report.cspDetectorProbe = await qualifyCspDetector();
+  if (values.mode === 'failure') {
+    // Negative control: exercise the real failure path with a credential on screen-adjacent output.
+    const bootstrapUrl = await waitFor(() => applicationOutput.split(/\s+/).find((part) => part.startsWith(origin + '/nested/#bootstrap=')), 'failure-control bootstrap handoff');
+    sensitiveValues.push(new URL(bootstrapUrl).hash.slice('#bootstrap='.length));
+    const tab = await makeTarget();
+    await cdp.call('Page.navigate', { url: bootstrapUrl }, tab.sessionId);
+    await ready(tab, `document.body.innerText.includes('Local session connected.')`, 'failure-control authenticated home');
+    const { cookies } = await cdp.call('Network.getCookies', { urls: [origin + '/nested/'] }, tab.sessionId);
+    const cookie = cookies.find(item => item.name.startsWith('decomp_session_'))?.value;
+    const csrf = await evaluate(tab, `fetch('/nested/api/v1/bootstrap', { headers: { Accept: 'application/json' } })
+      .then(response => response.json()).then(document => document.data.csrfToken)`);
+    failureCredentials = [cookie, csrf];
+    await waitFor(async () => {
+      await credentials.flush();
+      return failureCredentials.every(value => value && sensitiveValues.includes(value));
+    }, 'failure-control credential observation');
+    for (const value of [artifactCanary, ...failureCredentials]) {
+      await evaluate(tab, `console.error(${JSON.stringify(FAILURE_PROBE.padEnd(1985, ' ') + value)})`);
+    }
+    await waitFor(() => [artifactCanary, ...failureCredentials].every(value =>
+      tab.console.some(entry => entry.text.startsWith(FAILURE_PROBE) && entry.text.includes(value))), 'failure-control console capture');
+    await evaluate(tab, `location.hash = '#main'`);
+    // Synthetic leak: raw console/log/error/trace must be detected here but redacted in artifacts.
+    const probes = [cookie, csrf, artifactCanary];
+    serverLog += `failure-control values: ${probes.join(' ')}\n`;
+    for (const value of probes) {
+      await waitFor(() => true, 'failure-control artifact'.padEnd(185, ' ') + value);
+      const leaked = await makeTarget();
+      await cdp.call('Page.navigate', { url: `${origin}/nested/` }, leaked.sessionId);
+      await ready(leaked, `document.querySelector('h1')?.textContent === 'Your work, with its evidence'`, 'failure-control canary page');
+      await evaluate(leaked, `document.body.append(document.createTextNode(${JSON.stringify(value)}))`);
+    }
+    lastTarget = tab; // A safe #main capture and three separate excluded pages.
+    throw new Error(`${FAILURE_SENTINEL}: ${probes.join(' ')}`);
+  }
+  if (values.mode === 'workflow') {
+    const requiredTransfers = [];
+    report.workflow = await qualifyWorkflow({ requiredTransfers, installation, makeTarget, cdp, evaluate, ready, waitFor, delay, capture,
+      origin, launch: () => launchApplication(installation, new URL(origin).port), stop: () => stopApplication(application),
+      bootstrapUrl: () => applicationOutput.split(/\s+/).find((part) => part.startsWith(origin + '/nested/#bootstrap=')),
+      sensitiveValues, repo, python: values.python, sample: samplePeaks });
+    report.jobDataCreated = true;
+    await samplePeaks('journey end');
+    const pages = targets.filter((target) => !target.cspProbe);
+    report.budgetSamples = peakTracker.samples();
+    await qualifyBudgets({ ...peakTracker.peaks(), apiPayloadBytesTotal: measureWorkflowTransfers(pages, requiredTransfers) });
+  }
   if (legacyFixture) {
     const tab = await makeTarget({ stage: 'legacy' });
     const bootstrapUrl = await waitFor(() => applicationOutput.split(/\s+/).find(part => part.startsWith(origin + '/login#bootstrap=')), 'legacy local bootstrap handoff');
@@ -857,11 +1179,7 @@ try {
       return { origin: restartedOrigin, exit };
     };
     const captureSafe = async (target, name, phase) => {
-      const safe = await evaluate(target, `(() => {
-        if (location.hash !== '' || ${JSON.stringify(sensitiveValues)}.some(value => document.body.innerText.includes(value))) return false;
-        document.querySelectorAll('input, textarea, [contenteditable]').forEach(element => { element.style.visibility = 'hidden'; });
-        return true;
-      })()`);
+      const safe = await capturePageIsSafe(target);
       assert.ok(safe, 'Refusing to capture a page with a bootstrap fragment or visible credential');
       await capture(target, name, phase);
     };
@@ -920,6 +1238,8 @@ try {
     assert.ok(presentation.icon.startsWith(`${origin}/nested/assets/ui/`));
     assert.equal(presentation.bodyMargin, '0px');
     assert.equal(presentation.layout, 'grid');
+    report.archiveAssets = compareArchiveAssets(manifest, installation.jarAssets,
+      await fetchArchiveAssets(manifest, `${origin}/nested/assets/ui/`));
     await capture(home, 'home.png', 'home');
     await evaluate(home, `document.querySelector('a[href="/nested/upload"]').focus()`);
     await cdp.call('Input.dispatchKeyEvent', { type: 'keyDown', text: '\r', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }, home.sessionId);
@@ -1042,7 +1362,7 @@ try {
     });
     vite.stderr.on('data', (chunk) => { viteError = (viteError + chunk).slice(-1048576); });
     await waitFor(async () => {
-      if (vite.exitCode !== null || vite.signalCode !== null) throw new Error(`Vite exited: ${viteError}`);
+      if (vite.exitCode !== null || vite.signalCode !== null) throw new Error(`Vite exited: ${completeProcessTail(viteError, 1048576)}`);
       try { return (await fetch(browserOrigin + '/nested/')).ok; } catch { return false; }
     }, 'explicit Vite backend proxy');
     report.frontendOrigin = browserOrigin;
@@ -1088,9 +1408,7 @@ try {
     } catch (failure) {
       // Keep the bounded route/status evidence when a seeded library fails to load.
       // Do not retain response bodies, request identifiers, or the bootstrap token.
-      const visible = await evaluate(authenticated, `({ pathname: location.pathname,
-        alerts: [...document.querySelectorAll('[role="alert"]')].map(node => node.innerText.slice(0, 240)),
-        libraryVisible: document.body.innerText.includes(${JSON.stringify(libraryText)}) })`).catch(() => null);
+      const visible = await evaluate(authenticated, libraryLoadDiagnosticExpression(libraryText)).catch(() => null);
       const requests = authenticated.requests.slice(-12).map(({ method, url }) => ({ method, route: urlPath(url) }));
       const responses = authenticated.responses.slice(-12).map(({ url, status }) => ({ route: urlPath(url), status }));
       throw new Error(`Persistent job library diagnostic: ${JSON.stringify({ visible, requests, responses })}`, { cause: failure });
@@ -1436,6 +1754,7 @@ try {
     await assertCaptureLedger(report.captures, root);
     report.captureLedgerVerified = true;
   }
+  await credentials.flush();
   if (values.mode === 'scale') {
     const resourceGate = evaluateBudgetGate(report.scale?.budgets, values.profile);
     const coldRequestGate = report.scale?.cold?.requestBudgetGate ?? evaluateApiRequestBudgetGate([]);
@@ -1447,11 +1766,12 @@ try {
       process.exitCode = 1;
       console.error('D0 scale budgets failed; full measurements are retained in report.json.');
     } else report.status = 'passed';
+    await qualifyBudgets({ ...report.scale.measurements, ...await processResources(application.pid) });
   } else report.status = 'passed';
 
 } catch (error) {
   report.status = 'failed';
-  if (values.mode === 'scale') report.scaleBudgetGate = { passed: false,
+  if (values.mode === 'scale') report.scaleBudgetGate ??= { passed: false,
     resources: evaluateBudgetGate(report.scale?.budgets, values.profile),
     coldRequests: report.scale?.cold?.requestBudgetGate ?? evaluateApiRequestBudgetGate([]),
     interactionRequests: report.scale?.requestBudgetGate ?? evaluateApiRequestBudgetGate([]) };
@@ -1463,25 +1783,35 @@ try {
   report.logsFailurePhase = logsFailureEvidence(error);
   // Fixed Structure body-read facts only; observations, not a cause (#1879).
   report.structureFailurePhase = structureFailureEvidence(error);
-  report.applicationError = safeDiagnostic(applicationError);
-  report.browserError = safeDiagnostic(browserError);
-  report.viteError = safeDiagnostic(viteError);
-  console.error(safeDiagnostic(error.stack));
+  report.applicationError = completeProcessTail(applicationError, 1048576);
+  report.browserError = completeProcessTail(browserError, 1048576);
+  report.viteError = completeProcessTail(viteError, 1048576);
   process.exitCode = 1;
   if (lastTarget && cdp && lastTarget.initializationComplete) {
     // Fail closed if the handoff has not been scrubbed. Hide editable fields
     // before a diagnostic capture, and never capture visible credential text.
     // failure.png is ledgered as failure-diagnostic and never replaces report.error.
-    await captureFailureDiagnostic({ report, capture, target: lastTarget, isSafe: () => evaluate(lastTarget, `(() => {
-      if (location.hash !== '' || ${JSON.stringify(sensitiveValues)}.some(value => document.body.innerText.includes(value))) return false;
-      document.querySelectorAll('input, textarea, [contenteditable]').forEach(element => { element.style.visibility = 'hidden'; });
-      return true;
-    })()`) });
+    await captureFailureDiagnostic({ report, capture, target: lastTarget,
+      isSafe: () => capturePageIsSafe(lastTarget) });
   } else if (lastTarget && !lastTarget.initializationComplete) report.failureScreenshotSkipped = 'Target initialization failed before page commands completed';
+  if (cdp) await retainFailurePages();
 } finally {
   if (cdp) await cdp.call('Browser.close').catch(() => {});
-  const cleanup = await Promise.allSettled([stop(browser), stop(application), stop(vite)]);
+  const cleanup = await Promise.allSettled([stop(browser), stopApplication(application), stop(vite)]);
   if (values.mode === 'logs') report.serverDownloadPhases = serverPhaseReport(applicationPhases);
+  if (values.mode === 'workflow') {
+    if (serverCanary.leaked) {
+      report.serverCanaryLeak = true;
+      report.status = 'failed';
+      recordPrimaryError(report, 'The server secret canary escaped through server output');
+      delete report.applicationError;
+      process.exitCode = 1;
+    }
+    if (report.workflow?.canary) {
+      report.workflow.canary.serverLog = !serverCanary.leaked;
+      if (serverCanary.leaked) report.workflow.canary.leaks += 1;
+    }
+  }
   if (values.mode === 'restart' && application && forcedKill.has(application)) {
     report.status = 'failed'; report.forcedShutdown = true; process.exitCode = 1;
   }
@@ -1507,10 +1837,48 @@ try {
       process.exitCode = 1;
     }
   }
-  report.cdpLateSettlements = cdp ? cdp.lateEvidence() : { settlements: [], dropped: 0 };
-  // Scrubbed, bounded and lossless (#1882): report.json stays within 512 KiB, with any larger
-  // evidence in digest-referenced parts; a failed publication leaves a failure record and throws.
-  const { primaryText } = await publishReport(root, report, sensitiveValues);
-  console.log(primaryText.trimEnd());
+  // No owned process, or any descendant still holding an owned directory, may outlive the run.
+  report.residualProcesses = await residualProcesses();
+  if (report.residualProcesses.length > 0) {
+    report.status = 'failed';
+    process.exitCode = 1;
+  }
+  let publication = await publishCredentialFailure(root, report, credentials.flush);
+  if (publication) {
+    process.exitCode = 1;
+  } else {
+    const browserText = entries => entries.map(entry => ({ ...entry, text: safeText(entry.text, 2000) }));
+    await writeArtifact('console.json', JSON.stringify(safeEvidence(targets.filter(target => !target.cspProbe).map((target, index) =>
+      ({ target: index, console: browserText(target.console), log: browserText(target.log), exceptions: target.exceptions }))), null, 2) + '\n');
+    await writeArtifact('server.log', values.mode === 'workflow' && serverCanary.leaked
+      ? 'Server log withheld after detecting a canary leak.\n' : safeDiagnostic(completeProcessTail(serverLog, 2097152)));
+    const safeTrace = trace.map(step => ({ ...step, label: safeText(step.label, 200) }));
+    await writeArtifact('trace.json', JSON.stringify(safeTrace, null, 2) + '\n');
+    report.artifacts = ['report.json', 'console.json', 'server.log', 'trace.json', ...(report.failureScreenshots ?? [])];
+    report.lastTraceStep = safeTrace.at(-1) ?? null;
+    if (values.mode === 'workflow' && targets.some(target => target.rawCanarySeen)) {
+      report.status = 'failed';
+      recordPrimaryError(report, 'The server secret canary escaped through a raw browser event');
+      process.exitCode = 1;
+    }
+    if (report.error) console.error(safeDiagnostic(report.error));
+    if (values.mode === 'failure') await verifyFailureControl();
+    report.cdpLateSettlements = cdp ? cdp.lateEvidence() : { settlements: [], dropped: 0 };
+    // Scrubbed, bounded and lossless (#1882): report.json stays within 512 KiB, with any larger
+    // evidence in digest-referenced parts; a failed publication leaves a failure record and throws.
+    publication = await publishReport(root, safeEvidence(report), sensitiveValues);
+    if (values.mode === 'failure' && failureCredentials.every(Boolean) && failureCredentials.length === 2) {
+      const retained = await fs.readdir(root, { withFileTypes: true });
+      for (const artifact of retained.filter(entry => entry.isFile())) {
+        const path = join(root, artifact.name);
+        const bytes = await fs.readFile(path);
+        if (failureCredentials.some(value => bytes.includes(value.slice(0, 15)) || bytes.includes(value.slice(-15)))) {
+          await fs.rm(path);
+          throw new Error('A retained failure artifact contained a session credential or fragment');
+        }
+      }
+    }
+  }
+  console.log(publication.primaryText.trimEnd());
   console.log(`Shutdown ${report.shutdownConfirmed ? 'confirmed' : 'UNCONFIRMED'}. Report: ${join(root, 'report.json')}`);
 }

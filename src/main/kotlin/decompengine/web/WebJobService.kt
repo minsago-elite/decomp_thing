@@ -316,6 +316,8 @@ class WebJobService(
     retentionHolds: List<JobRetentionHold> = emptyList(),
     private val listingRefusalDiagnosticOutput: (String) -> Unit = {},
     private val legacyJobLookup: Boolean = false,
+    /** Test seam for disposable disk-full fixtures; null measures the actual storage filesystem. */
+    private val uploadAvailableBytes: (() -> Long)? = null,
 ) : AutoCloseable {
     private data class Registration(val adapter: DurableWebWorkflowAdapter, val limits: decompengine.jobs.WorkflowExecutionLimits,
         val harnessCapabilityId: String?) {
@@ -366,9 +368,12 @@ class WebJobService(
     @Volatile internal var storageWriterExclusion: (() -> Long) -> Long = { measure -> measure() }
     @Volatile private var uploadStorage = newUploadStorage(maximumRetainedStorageBytes)
 
-    private fun newUploadStorage(maximumBytes: Long) = WebUploadStorage(store.storageRoot, maximumBytes, measure = {
-        storageWriterExclusion { decompengine.jobs.RetainedStorageUsage.measure(store.storageRoot, maximumBytes).logicalBytes }
-    })
+    private fun newUploadStorage(maximumBytes: Long) = WebUploadStorage(
+        store.storageRoot,
+        maximumBytes,
+        measure = { storageWriterExclusion { decompengine.jobs.RetainedStorageUsage.measure(store.storageRoot, maximumBytes).logicalBytes } },
+        available = uploadAvailableBytes ?: { Files.getFileStore(store.storageRoot).usableSpace },
+    )
     private val sourceCatalogEvidence = WebSourceCatalogEvidence(sourceProfiles, ::readSourceCatalogInput, ::readArtifact)
     private val programStructureCache = WebProgramStructureCache()
 
