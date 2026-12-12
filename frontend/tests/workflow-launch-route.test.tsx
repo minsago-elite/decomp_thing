@@ -99,9 +99,14 @@ it('resends a lost start with its original key, body and If-Match after a refres
   await waitFor(() => expect(transport.get.mock.calls.filter(([kind]) => kind === 'job')).toHaveLength(2));
   lose();
   expect(await screen.findByText(/did not confirm/)).toBeTruthy();
-  // The resend waits for the start checks of the newer version the refresh observed.
-  await waitFor(() => expect(start()).toHaveProperty('disabled', false));
-  fireEvent.click(start());
+  // The newer version's start checks move the original resend back into the form.
+  const resend = () => screen.getByRole('button', { name: 'Resend original start request' });
+  await waitFor(() => {
+    expect(resend().closest('form')).not.toBeNull();
+    expect(resend()).toHaveProperty('disabled', false);
+  });
+  expect(transport.post).toHaveBeenCalledOnce();
+  fireEvent.click(resend());
   await waitFor(() => expect(location.pathname).toBe(`/nested/jobs/${job.jobId}/runs/run_held`));
   expect(transport.post).toHaveBeenCalledTimes(2);
   const [first, second] = transport.post.mock.calls.map(([, , , body, options]) => ({ body, ...options as unknown as Settings }));
