@@ -192,6 +192,7 @@ class WebValidationReceiptHttpTest {
         val large = complete(bytes = receipt("s".repeat(1024 * 1024)))
         val invalid = complete(bytes = stored + "trailing data".toByteArray())
         val text = stored.decodeToString()
+        val utf16 = complete(bytes = text.toByteArray(Charsets.UTF_16LE))
         val nestedOutcome = complete(bytes = text.replace("\"outcome\":\"behavior-checked\"",
             "\"outcome\":{\"outcome\":\"behavior-checked\"}").toByteArray())
         val arrayMatches = complete(bytes = text.replace("\"matches\":true", "\"matches\":[true]").toByteArray())
@@ -200,7 +201,7 @@ class WebValidationReceiptHttpTest {
         val tooManyTokens = complete(bytes = text.replace("\"inputs\":[",
             "\"extra\":[" + "0,".repeat(250_000) + "0],\"inputs\":[").toByteArray())
         withBrowser { browser ->
-            for (run in listOf(large, invalid, nestedOutcome, arrayMatches, tooDeep, tooManyTokens)) {
+            for (run in listOf(large, invalid, utf16, nestedOutcome, arrayMatches, tooDeep, tooManyTokens)) {
                 val projection = if (run == large) "redacted" else "unavailable"
                 val id = assertNotNull(run.acceptedRevision).artifactId
                 val detail = "${artifacts(job)}/$id"

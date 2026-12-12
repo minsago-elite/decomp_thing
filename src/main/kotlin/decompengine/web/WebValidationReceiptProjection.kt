@@ -10,6 +10,7 @@ import decompengine.repair.StableFileDigest
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.IOException
+import java.io.InputStreamReader
 
 /** Public summary of a schema-2 generated-C receipt. No input, output, command or host strings are copied. */
 internal object WebValidationReceiptProjection {
@@ -27,7 +28,8 @@ internal object WebValidationReceiptProjection {
     fun project(bytes: ByteArray): ByteArray? {
         if (bytes.size.toLong() !in 1..MAXIMUM_BYTES) return null
         return try {
-            factory.createParser(bytes).use { p ->
+            val reader = InputStreamReader(bytes.inputStream(), Charsets.UTF_8.newDecoder())
+            factory.createParser(reader).use { p ->
                 if (p.nextToken() != JsonToken.START_OBJECT) return null
                 var version: Int? = null
                 var provider = false
@@ -47,7 +49,7 @@ internal object WebValidationReceiptProjection {
                         "caseCount" -> count = if (token == JsonToken.VALUE_NUMBER_INT) p.intValue.takeIf { it >= 0 } else return null
                         "matches" -> matches = if (token?.isBoolean == true) p.booleanValue else return null
                         "cleanupVerified" -> cleanup = if (token?.isBoolean == true) p.booleanValue else return null
-                        // Jackson skips nested tokens and opaque string values without decoding base64 or building a tree.
+                        // Skip opaque strings and nested fields without decoding base64 or building a tree.
                         else -> p.skipChildren()
                     }
                 }
