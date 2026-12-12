@@ -5,6 +5,7 @@ import decompengine.project.*
 import decompengine.repair.RepairEvidence
 import decompengine.repair.RepairPublicationOwner
 import kotlinx.serialization.json.*
+import java.io.RandomAccessFile
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -357,6 +358,25 @@ class WebRevisionSourceRoutesTest {
         val reopened = get(fixture, "$restoredRevision/source-files/$fileId/content?metadataVersion=$version", "application/octet-stream")
         assertEquals(200, reopened.statusCode())
         assertContentEquals(newBytes, reopened.body())
+        fun refuse(path: String, status: Int, code: String, accept: String = "application/json") {
+            val response = get(fixture, path, accept)
+            assertEquals(status, response.statusCode(), String(response.body()))
+            val document = Json.parseToJsonElement(String(response.body())).jsonObject
+            assertEquals(JsonPrimitive(code), document.getValue("error").jsonObject.getValue("code"))
+        }
+        fun refuseOversized(path: Path, revisionPath: String, ceiling: Long) {
+            val saved = path.resolveSibling("${path.fileName}.size-control-original")
+            Files.move(path, saved)
+            try {
+                // Sparse fixture. The admitted read must reject its length before interpreting its body.
+                RandomAccessFile(path.toFile(), "rw").use { it.setLength(ceiling + 1) }
+                refuse("$revisionPath/sources", 503, "SOURCE_REVISION_UNAVAILABLE")
+            } finally {
+                Files.delete(path)
+                Files.move(saved, path)
+            }
+        }
+
         val recovery = repair.tree.resolve(ATTESTED_RECOVERY_BINDING)
         val retainedRecovery = Files.readString(recovery)
         val indexDigest = Json.parseToJsonElement(retainedRecovery).jsonObject.getValue("indexSha256").jsonPrimitive.content
@@ -364,20 +384,25 @@ class WebRevisionSourceRoutesTest {
         val otherRecovery = retainedRecovery.replaceFirst(indexDigest, foreignDigest)
         assertNotEquals(retainedRecovery, otherRecovery)
         Files.writeString(recovery, otherRecovery)
-        assertEquals(409, get(fixture, "$revision/sources").statusCode())
+        refuse("$revision/sources", 409, "SOURCE_REVISION_CHANGED")
         Files.writeString(recovery, retainedRecovery)
         val graph = repair.tree.resolve(ATTESTED_GRAPH)
         val graphBytes = Files.readAllBytes(graph)
         Files.write(graph, graphBytes + "\n".toByteArray())
-        assertEquals(409, get(fixture, "$revision/sources").statusCode())
+        refuse("$revision/sources", 409, "SOURCE_REVISION_CHANGED")
         Files.write(graph, graphBytes)
         val manifestPath = repair.tree.resolve("source_tree_manifest.json")
         val repairManifest = Files.readAllBytes(manifestPath)
         Files.copy(original.tree.resolve("source_tree_manifest.json"), manifestPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-        assertEquals(409, get(fixture, "$revision/sources").statusCode())
+        refuse("$revision/sources", 409, "SOURCE_REVISION_CHANGED")
         Files.write(manifestPath, repairManifest)
+        refuseOversized(graph, revision, MAXIMUM_ATTESTED_EVIDENCE_BYTES)
+        refuseOversized(recovery, revision, MAXIMUM_ATTESTED_EVIDENCE_BYTES)
+        refuseOversized(manifestPath, revision, WebSourceCatalogEvidence.MAXIMUM_MANIFEST_BYTES)
+        refuseOversized(original.tree.resolve("reports/build_contract.json"), fixture.revision(original),
+            WebSourceCatalogEvidence.MAXIMUM_MANIFEST_BYTES)
         Files.write(repair.tree.resolve(editable), newBytes + " ".toByteArray())
-        assertEquals(409, get(fixture, "$revision/source-files/$fileId/content", "application/octet-stream").statusCode())
+        refuse("$revision/source-files/$fileId/content", 409, "SOURCE_REVISION_CHANGED", "application/octet-stream")
     }
 
     @Test fun `manifest-only reports and notes are browsable through the real reader with digest checks`() = withFixture { fixture ->
