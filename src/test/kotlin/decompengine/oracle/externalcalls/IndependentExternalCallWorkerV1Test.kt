@@ -20,6 +20,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -129,6 +130,29 @@ class IndependentExternalCallWorkerV1Test {
             "bridgeSha256" to JsonPrimitive("not-a-digest"))) assertFails(key) {
             parse(JsonObject(document + ("runtime" to JsonObject(runtime + (key to value)))))
         }
+    }
+
+    @Test fun `overlapping output diagnostic names roles without exposing paths`() = fixture { root ->
+        val request = request(root)
+        val failure = assertFailsWith<IllegalArgumentException> {
+            request.copy(outputPath = request.richFile.path)
+        }
+        assertEquals("external-call output path overlaps an input or runtime path", failure.message)
+        assertFalse(requireNotNull(failure.message).contains(request.richFile.path.toString()))
+        val duplicates = assertFailsWith<IllegalArgumentException> { request.copy(sourceReport = request.richFile) }
+        assertEquals("external-call input paths overlap", duplicates.message)
+    }
+
+    @Test fun `worker refuses request at an input path before opening the input or publishing`() = fixture { root ->
+        val live = live(request(root), root, "overlap")
+        val bytes = live.canonicalBytes
+        val requestPath = Files.write(live.legacy.richFile.path, bytes)
+        val failure = assertFailsWith<IllegalArgumentException> {
+            IndependentExternalCallWorkerV1.run(requestPath, OracleArtifacts.sha256(bytes))
+        }
+        assertEquals("external-call request path overlaps an input, output, or runtime path", failure.message)
+        assertContentEquals(bytes, Files.readAllBytes(requestPath))
+        assertFalse(Files.exists(live.legacy.outputPath))
     }
 
     @Test fun `changed request or any committed input fails before runtime loading or publication`() = fixture { root ->
