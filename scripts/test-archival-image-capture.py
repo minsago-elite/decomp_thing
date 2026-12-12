@@ -706,6 +706,28 @@ class ActionsProcess(unittest.TestCase):
 
 
 class Shell(unittest.TestCase):
+    def test_hosted_image_requires_the_verified_context_and_manifest(self):
+        original = (ROOT / "scripts/validate-archival-docker.sh").read_text()
+        block = original[original.index("# archival-image-build: begin"):original.index("# archival-image-build: end")]
+        for context, digest in (("", ""), ("build/verified", ""), ("", "a" * 64)):
+            with self.subTest(context=context, digest=digest):
+                result = subprocess.run(["bash", "-euc", block], cwd=ROOT, capture_output=True, timeout=5,
+                                        env={**os.environ, "GITHUB_ACTIONS": "true",
+                                             "DECOMP_ARCHIVAL_GRADLE_REPOSITORY": context,
+                                             "DECOMP_ARCHIVAL_REPOSITORY_MANIFEST_SHA256": digest})
+                self.assertEqual(2, result.returncode)
+                self.assertIn(b"requires the verified Gradle repository and its manifest digest", result.stderr)
+
+    def test_archival_preflight_refuses_a_commented_install(self):
+        resolver = load("test-archival-gradle-resolution")
+        self.assertEqual(["sh", str(resolver.INSTALL)], resolver.archival_command())
+        dockerfile = (ROOT / "Dockerfile").read_text()
+        commented = dockerfile.replace("    ARCHIVAL_GRADLE_REPOSITORY=/opt", "    # ARCHIVAL_GRADLE_REPOSITORY=/opt")
+        self.assertNotEqual(dockerfile, commented)
+        with patch.object(Path, "read_text", return_value=commented):
+            with self.assertRaisesRegex(ValueError, "after the manifest guard"):
+                resolver.archival_command()
+
     def test_C26_C27_actual_PIPESTATUS_block(self):
         original = (ROOT / "scripts/validate-archival-docker.sh").read_text()
         block = original[original.index("# archival-image-build: begin"):original.index("# archival-image-build: end")]
@@ -720,7 +742,10 @@ class Shell(unittest.TestCase):
                           'image_build_started=0\nimage_build_verified=0\nimage_built=0\n'
                           'trap \'s=$?; if ((image_build_started && !image_build_verified)); then echo retain; else echo verified; fi; exit "$s"\' EXIT\n'
                           + block + '\nimage_built=1\necho built=$image_built\n')
-                result = subprocess.run(["bash", "-c", script], cwd=root, capture_output=True, timeout=5)
+                env = {key: value for key, value in os.environ.items() if key not in {
+                    "GITHUB_ACTIONS", "DECOMP_ARCHIVAL_GRADLE_REPOSITORY", "DECOMP_ARCHIVAL_REPOSITORY_MANIFEST_SHA256",
+                }}
+                result = subprocess.run(["bash", "-c", script], cwd=root, capture_output=True, timeout=5, env=env)
                 self.assertEqual(expected, result.returncode)
                 self.assertIn(b"verified" if expected == 0 else b"retain", result.stdout)
                 self.assertEqual(expected == 0, b"built=1" in result.stdout)

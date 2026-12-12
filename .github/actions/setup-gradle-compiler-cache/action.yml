@@ -9,6 +9,10 @@ inputs:
     description: Restore Gradle dependencies without publishing a new cache
     required: false
     default: 'true'
+  configure-dependency-cache:
+    description: Restore the ordinary Gradle dependency cache for this caller
+    required: false
+    default: 'true'
 outputs:
   compiler-cache-key:
     description: Exact compiler cache key for the single default-branch publisher
@@ -24,6 +28,7 @@ runs:
   steps:
     - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6; retain wrapper authentication
     - uses: minsago-elite/gradle-cache-action@6dea8fd64949676aa3da5d1e107d8efaaca7e05a
+      if: inputs.configure-dependency-cache == 'true'
       with:
         cache-family: decomp-gradle-dependencies-v1
         matrix: ${{ inputs.matrix }}

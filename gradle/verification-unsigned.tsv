@@ -1,0 +1,2 @@
+# Reviewed checksum-only artifacts: group:name:version, file, SHA-256, reason (tab-separated).
+org.jetbrains.kotlin.jvm:org.jetbrains.kotlin.jvm.gradle.plugin:2.4.0	org.jetbrains.kotlin.jvm.gradle.plugin-2.4.0.pom	28c2750437b41957be7f443fcee14e27676b04838df7148463db3b0a376ac75c	Gradle Plugin Portal publishes this marker POM without a detached signature.

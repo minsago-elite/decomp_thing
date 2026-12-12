@@ -32,6 +32,13 @@ import java.util.jar.JarFile
 import java.util.jar.Manifest
 import org.gradle.api.tasks.testing.Test
 
+buildscript {
+    check(file("buildscript-gradle.lockfile").isFile || gradle.startParameter.isWriteDependencyLocks) {
+        "Missing buildscript dependency lock for ${project.path}"
+    }
+    configurations.classpath { resolutionStrategy.activateDependencyLocking() }
+}
+
 plugins {
     kotlin("jvm") version "2.4.0"
     application
@@ -42,6 +49,10 @@ version = "0.1.0"
 
 // Reuse compilation only. Qualification results must be produced by this build.
 allprojects {
+    dependencyLocking {
+        lockAllConfigurations()
+        lockMode.set(LockMode.STRICT)
+    }
     tasks.configureEach {
         if (path == ":ghidra-bridge:fetchGhidra" &&
             providers.gradleProperty("ghidraInstallOverlapPrivateCache").isPresent) {
@@ -907,6 +918,8 @@ val stageKotlinBootRuntime = tasks.register<Sync>("stageKotlinBootRuntime") {
     into(kotlinBootRuntimeDirectory)
     from(tasks.named("jar"))
     from(configurations.runtimeClasspath)
+    // The verified repository is read-only, but this staging directory is rebuilt in place.
+    filePermissions { unix("rw-r--r--") }
 }
 
 val generateKotlinBootClasspathReference = tasks.register("generateKotlinBootClasspathReference") {
@@ -1789,6 +1802,11 @@ val generateLlvmBehaviorHelperChecksum = tasks.register("generateLlvmBehaviorHel
 distributions {
     main {
         contents {
+            eachFile {
+                if (path.startsWith("lib/") && name.endsWith(".jar")) {
+                    permissions { unix("rw-r--r--") }
+                }
+            }
             from(frontendDirectory.file("THIRD_PARTY_NOTICES.txt")) {
                 into("docs")
                 rename { "frontend-THIRD_PARTY_NOTICES.txt" }

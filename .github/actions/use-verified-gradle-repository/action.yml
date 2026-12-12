@@ -1,0 +1,49 @@
+name: Use the verified Gradle repository
+description: Validate a repository artifact from this workflow run and make it the exclusive Gradle source
+inputs:
+  artifact-id:
+    description: The verified repository artifact ID from this run
+    required: true
+  manifest-sha256:
+    description: SHA-256 of the verified repository manifest
+    required: true
+  configure-gradle:
+    description: Install the exclusive resolver in the job's Gradle home
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    - name: Require the verified repository identity
+      shell: bash
+      env:
+        ARTIFACT_ID: ${{ inputs.artifact-id }}
+        EXPECTED_MANIFEST_SHA256: ${{ inputs.manifest-sha256 }}
+      run: |
+        set -euo pipefail
+        [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$EXPECTED_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
+          echo 'Verified Gradle repository handoff requires one artifact ID and a manifest SHA-256' >&2
+          exit 1
+        }
+    - name: Download the verified Gradle repository
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        artifact-ids: ${{ inputs.artifact-id }}
+        digest-mismatch: error
+        path: build/gradle-verified-repository
+    - name: Validate the verified repository
+      shell: bash
+      env:
+        EXPECTED_MANIFEST_SHA256: ${{ inputs.manifest-sha256 }}
+      run: |
+        set -euo pipefail
+        repository="$GITHUB_WORKSPACE/build/gradle-verified-repository"
+        python3 -I -B scripts/gradle-verification-metadata.py validate-repository gradle/verification-metadata.xml gradle/verification-signatures.tsv "$repository"
+        printf '%s  %s\n' "$EXPECTED_MANIFEST_SHA256" "$repository/verified-repository.sha256" | sha256sum --strict --check
+        chmod -R a-w "$repository"
+    - name: Install the exclusive Gradle resolver
+      if: inputs.configure-gradle == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        install -D -m 0444 scripts/gradle-verified-repository.init.gradle.kts "$GRADLE_USER_HOME/init.d/verified-repository.init.gradle.kts"
+        printf 'DECOMP_GRADLE_VERIFIED_REPOSITORY=%s/build/gradle-verified-repository\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"

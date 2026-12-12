@@ -35,20 +35,37 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     ' -- "angr==${ANGR_VERSION}"
 RUN python3 -c 'import angr, sys; assert angr.__version__ == sys.argv[1]; print("angr import:", angr.__version__)' "$ANGR_VERSION"
 
+# Empty unless the archival CI job passes its verified Gradle repository as this
+# named build context (#2044). The install script validates it against
+# gradle/verification-metadata.xml before using it as the only, offline
+# repository; see docs/gradle-dependency-verification.md.
+FROM scratch AS archival-gradle-repository
+
 FROM toolchain AS build
 
 WORKDIR /workspace
+RUN timeout --signal=KILL 10m sh -ec ' \
+    apt-get -oAcquire::Retries=2 -oAcquire::http::Timeout=30 -oAcquire::https::Timeout=30 update --error-on=any \
+    && apt-get -oAcquire::Retries=2 -oAcquire::http::Timeout=30 -oAcquire::https::Timeout=30 install -y --no-install-recommends gnupg \
+    && rm -rf /var/lib/apt/lists/* \
+    '
 COPY scripts/install-frontend-node.sh scripts/frontend-node-sha256.txt ./scripts/
 COPY .node-version ./
 COPY frontend/package.json ./frontend/package.json
 RUN bash scripts/install-frontend-node.sh /opt/frontend-node
 ENV PATH="/opt/frontend-node/bin:${PATH}"
 COPY . .
+ARG ARCHIVAL_GRADLE_REPOSITORY_SHA256
 # Gradle's native HTTP retry is intentionally limited to transient repository
 # failures; the script documents its jittered window and bounds the one complete
-# archival build invocation.
+# archival build invocation. Bind mounts are read-only unless marked rw.
 RUN --mount=type=cache,target=/root/.gradle \
-    sh scripts/archival-gradle-install.sh
+    --mount=type=bind,from=archival-gradle-repository,target=/opt/archival-gradle-repository \
+    if [ -n "$ARCHIVAL_GRADLE_REPOSITORY_SHA256" ]; then \
+        printf '%s  %s\n' "$ARCHIVAL_GRADLE_REPOSITORY_SHA256" /opt/archival-gradle-repository/verified-repository.sha256 \
+            | sha256sum --strict --check || exit 1; \
+    fi; \
+    ARCHIVAL_GRADLE_REPOSITORY=/opt/archival-gradle-repository sh scripts/archival-gradle-install.sh
 
 FROM toolchain AS runtime
 

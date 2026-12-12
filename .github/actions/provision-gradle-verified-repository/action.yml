@@ -1,0 +1,96 @@
+name: Provision a verified Gradle repository
+description: Admit pinned Gradle dependencies and upload the repository for this workflow run
+outputs:
+  artifact-id:
+    description: Artifact ID of the current run's verified repository
+    value: ${{ steps.repository-artifact.outputs.artifact-id }}
+  manifest-sha256:
+    description: SHA-256 of the admitted repository manifest
+    value: ${{ steps.repository-provenance.outputs.manifest-sha256 }}
+  origin:
+    description: Cold resolution or the authenticated default-branch artifact
+    value: ${{ steps.repository-provenance.outputs.origin }}
+  cache-hit:
+    description: Whether the verified repository was restored
+    value: ${{ steps.verified-repository.outputs.cache-hit }}
+  key:
+    description: Exact key for the declared Gradle inputs
+    value: ${{ steps.verified-repository.outputs.key }}
+runs:
+  using: composite
+  steps:
+    - name: Set repository-local dependency paths
+      shell: bash
+      run: |
+        printf 'GRADLE_USER_HOME=%s/build/gradle-verification-home\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+        printf 'DECOMP_GRADLE_VERIFIED_REPOSITORY=%s/build/gradle-verified-repository\n' "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+    - name: Test the verification metadata tool
+      shell: bash
+      run: python3 -B scripts/test-gradle-verification-metadata.py
+    - name: Test repository artifact admission
+      shell: bash
+      run: python3 -B scripts/test-restore-verified-gradle-repository.py
+    - uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6
+    - name: Restore only from successful default-branch CI
+      id: verified-repository
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERIFICATION_KEY: ${{ hashFiles('gradle/**', '**/*.gradle.kts', '**/gradle.properties', '**/*.lockfile', 'scripts/gradle-*', 'scripts/restore-verified-gradle-repository.py', '!**/build/**', '!**/node_modules/**') }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        timeout --kill-after=5s 295s python3 -I -B scripts/restore-verified-gradle-repository.py "$VERIFICATION_KEY"
+        printf 'key=%s\n' "$VERIFICATION_KEY" >> "$GITHUB_OUTPUT"
+    - name: Resolve strictly from an empty Gradle home and fail on stale metadata
+      env:
+        REPOSITORY_RESTORED: ${{ steps.verified-repository.outputs.cache-hit }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        test ! -e "$GRADLE_USER_HOME"
+        gradle_args=(
+          -Dorg.gradle.internal.repository.max.tentatives=8
+          -Dorg.gradle.internal.repository.initial.backoff=4000
+          -Dorg.gradle.internal.http.connectionTimeout=30000
+          -Dorg.gradle.internal.http.socketTimeout=60000
+        )
+        if [[ $REPOSITORY_RESTORED == true ]]; then
+          # The validated repository is the only plugin and dependency source.
+          gradle_args+=(--offline --init-script scripts/gradle-verified-repository.init.gradle.kts)
+        fi
+        JAVA_HOME="$JAVA_HOME_21_X64" scripts/gradle-dependency-verification.sh check "${gradle_args[@]}"
+    - name: Build the verified repository from this resolution
+      if: steps.verified-repository.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 -I -B scripts/gradle-verification-metadata.py build-repository gradle/verification-metadata.xml \
+          gradle/verification-signatures.tsv "$GRADLE_USER_HOME/caches/modules-2/files-2.1" \
+          "$DECOMP_GRADLE_VERIFIED_REPOSITORY"
+        python3 -I -B scripts/gradle-verification-metadata.py validate-repository gradle/verification-metadata.xml gradle/verification-signatures.tsv "$DECOMP_GRADLE_VERIFIED_REPOSITORY"
+    - name: Replay a cold build's repository in a separate Gradle home
+      if: steps.verified-repository.outputs.cache-hit != 'true'
+      env:
+        GRADLE_USER_HOME: ${{ github.workspace }}/build/gradle-verification-replay-home
+      shell: bash
+      run: |
+        set -euo pipefail
+        test ! -e "$GRADLE_USER_HOME"
+        JAVA_HOME="$JAVA_HOME_21_X64" scripts/gradle-dependency-verification.sh check \
+          --offline --init-script scripts/gradle-verified-repository.init.gradle.kts
+    - name: Record the repository admitted by this run
+      id: repository-provenance
+      shell: bash
+      run: |
+        set -euo pipefail
+        read -r manifest_sha _ < <(sha256sum "$DECOMP_GRADLE_VERIFIED_REPOSITORY/verified-repository.sha256")
+        printf 'manifest-sha256=%s\n' "$manifest_sha" >> "$GITHUB_OUTPUT"
+        printf 'origin=%s\n' "$(jq -c . build/gradle-repository-restore.json)" >> "$GITHUB_OUTPUT"
+    - name: Upload the verified Gradle repository
+      id: repository-artifact
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: gradle-verified-repository-${{ github.run_attempt }}
+        retention-days: 30
+        if-no-files-found: error
+        path: build/gradle-verified-repository
