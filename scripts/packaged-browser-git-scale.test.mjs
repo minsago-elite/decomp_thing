@@ -1,9 +1,43 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { promises as fs } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import { boundReport } from './packaged-browser-restart.mjs';
 import { assertBoundedExchange, assertDiffPage, assertDiffPaths, assertHistoryEntries, buildInertElfUploadExpression,
   GIT_SCALE_DECLARED_REQUEST_BYTES, GIT_SCALE_RESPONSE_BYTES, summarizeDiffPaths } from './packaged-browser-git-scale.mjs';
 import { qualifyGitScale } from './packaged-browser-git-scale.mjs';
+
+test('the driver seeds Git scale under the owned installation and cleanup removes the import', async t => {
+  const repo = fileURLToPath(new URL('../', import.meta.url));
+  await fs.mkdir(join(repo, 'build'), { recursive: true });
+  const root = await fs.mkdtemp(join(repo, 'build/git-scale-cleanup-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const work = join(root, 'owned');
+  const evidence = join(root, 'evidence');
+  await fs.mkdir(work);
+  await fs.mkdir(evidence);
+  const token = 'git-scale-cleanup-test';
+  await fs.writeFile(join(work, '.packaged-browser-owned'), token);
+  const driver = await fs.readFile(join(repo, 'scripts/check-packaged-web-browser.mjs'), 'utf8');
+  const declaration = driver.match(/^  const gitScaleFixture = .*;$/m)?.[0];
+  assert.ok(declaration, 'Locate the driver fixture declaration');
+  const fixture = await runInNewContext(`(async () => { ${declaration} return gitScaleFixture; })()`, {
+    repo, root: evidence, installation: { work }, values: { mode: 'git-scale' },
+    seedGitScale: async ({ root: parent }) => {
+      const importRoot = join(parent, 'git-import');
+      await fs.mkdir(importRoot);
+      await fs.writeFile(join(importRoot, 'manifest.json'), '{}');
+      return { importRoot };
+    },
+  });
+  assert.equal(fixture.importRoot, join(work, 'git-import'));
+  execFileSync('python3', ['-B', join(repo, 'scripts/packaged-browser-install.py'), 'cleanup', '--work', work, '--owner-token', token]);
+  await assert.rejects(fs.stat(fixture.importRoot), { code: 'ENOENT' });
+  assert.deepEqual(await fs.readdir(evidence), []);
+});
 
 function exchange(overrides = {}) {
   return { status: 200, declaredRequestBytes: 200, responseBytes: 300, elapsedMs: 15,
