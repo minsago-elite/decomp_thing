@@ -57,10 +57,12 @@ function ActivityPanel({ jobId, runId, basePath, navigation, onDeleted }: Activi
     </section>;
   }
   return window && navigation ? <ActivityHistory jobId={jobId} runId={runId} basePath={basePath} navigation={navigation} window={window} {...(onDeleted ? { onDeleted } : {})} />
-    : <LiveActivity jobId={jobId} runId={runId} basePath={basePath} windowSearch={navigation?.search} {...(onDeleted ? { onDeleted } : {})} />;
+    : <LiveActivity jobId={jobId} runId={runId} basePath={basePath} navigation={navigation} {...(onDeleted ? { onDeleted } : {})} />;
 }
 
-function LiveActivity({ jobId, runId, basePath, windowSearch, onDeleted }: { jobId: string; runId: string; basePath: string; windowSearch: string | undefined; onDeleted?: (failure: unknown) => void }) {
+function LiveActivity({ jobId, runId, basePath, navigation, onDeleted }: {
+  jobId: string; runId: string; basePath: string; navigation: ActivityNavigation | undefined; onDeleted?: (failure: unknown) => void;
+}) {
   const deletedHandler = useRef(onDeleted); deletedHandler.current = onDeleted;
   const session = useContext(PrivateSessionContext);
   const { client, stream } = usePrivateTransport(basePath);
@@ -83,6 +85,7 @@ function LiveActivity({ jobId, runId, basePath, windowSearch, onDeleted }: { job
   // refined (#495). The task digest input stays in this view only. The router-less embedding keeps both locally.
   const route = useLocation();
   const routedAddress = route.url ? new URL(route.url, window.location.origin) : null;
+  const pathname = routedAddress?.pathname;
   const savedCategory = routedAddress ? activityCategoryLocation(routedAddress.search) : null;
   const [localGroup, setLocalGroup] = useState<'all' | ActivityGroup>('all');
   // A category that would make the address too long is refused in place; the filter and address stay as they were.
@@ -112,7 +115,7 @@ function LiveActivity({ jobId, runId, basePath, windowSearch, onDeleted }: { job
   const binding = useRef({ client, stream, jobId, runId });
   binding.current = { client, stream, jobId, runId };
   const cancelReads = useRef<(() => void) | null>(null);
-  const readDeps = [client, stream, jobId, runId, following, reset, availability.online, availability.visible];
+  const readDeps = [client, stream, jobId, runId, pathname, following, reset, availability.online, availability.visible];
   // Passive cleanup waits for a paint that a hidden tab may never deliver; cancel owned reads at commit (#526).
   useLayoutEffect(() => () => cancelReads.current?.(), readDeps);
   useEffect(() => {
@@ -122,6 +125,17 @@ function LiveActivity({ jobId, runId, basePath, windowSearch, onDeleted }: { job
     }
     if (!following) return;
     const controller = new AbortController();
+    // Read the live address before settling. Category changes keep the same follower; a saved window owns its own reads.
+    const ownsPanel = () => {
+      const active = binding.current;
+      if (active.client !== client || active.stream !== stream || active.jobId !== jobId || active.runId !== runId
+        || (pathname !== undefined && window.location.pathname !== pathname)) return false;
+      if (!navigation) return true;
+      const search = navigation.currentSearch();
+      try { return search !== null && activityWindowLocation(search) === null; }
+      catch { return false; }
+    };
+    const current = () => !controller.signal.aborted && ownsPanel();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const path = `/jobs/${jobId}/runs/${runId}`;
     // Catch up one bounded page before switching to live delivery, including on resume.
@@ -130,8 +144,7 @@ function LiveActivity({ jobId, runId, basePath, windowSearch, onDeleted }: { job
     const display = createUsageDisplay<ActivityDisplay, ReturnType<typeof setTimeout>>({
       schedule: callback => setTimeout(callback, 100),
       cancel: handle => clearTimeout(handle),
-      isCurrent: value => position.current === value.position && binding.current.client === client
-        && binding.current.stream === stream && binding.current.jobId === jobId && binding.current.runId === runId,
+      isCurrent: value => position.current === value.position && ownsPanel(),
       publish: value => { setRows(value.position.rows); setLastRead(value.receipt); },
     });
     const accept = (items: WebEvent[], cursor: string | null) => {
@@ -164,10 +177,11 @@ function LiveActivity({ jobId, runId, basePath, windowSearch, onDeleted }: { job
       return true;
     };
     const poll = async () => {
+      if (!current()) return;
       try {
         if (!position.current.initialized || reconcile.current) {
           const { data } = await client.get('snapshot', `${path}/snapshot`, { signal: controller.signal });
-          if (controller.signal.aborted) return;
+          if (!current()) return;
           if (data.run.jobId !== jobId || data.run.runId !== runId) throw new Error('binding');
           setSnapshot(data);
           if (!position.current.initialized) {
@@ -181,11 +195,11 @@ function LiveActivity({ jobId, runId, basePath, windowSearch, onDeleted }: { job
           const started = performance.now();
           const cursor = position.current.cursor;
           for await (const event of stream({ jobId, runId, ...(cursor ? { after: cursor } : {}), signal: controller.signal })) {
-            if (controller.signal.aborted) return;
+            if (!current()) return;
             if (!accept([event], event.cursor)) return;
             streamFailures.current = 0;
           }
-          if (controller.signal.aborted) return;
+          if (!current()) return;
           // The server leases connections for 30 seconds. Brief EOFs may mean unsupported streaming.
           if (performance.now() - started < 15_000) throw new ApiClientError('network_error');
           failures.current = 0; streamFailures.current = 0; setRetry(0);
@@ -195,13 +209,13 @@ function LiveActivity({ jobId, runId, basePath, windowSearch, onDeleted }: { job
           const query = new URLSearchParams({ transport: 'poll', limit: String(capacity - previous.rows.length) });
           if (previous.cursor) query.set('after', previous.cursor);
           const { data } = await client.get('events', `${path}/events?${query}`, { signal: controller.signal });
-          if (controller.signal.aborted) return;
+          if (!current()) return;
           if (!accept(data.items, data.nextCursor)) return;
           useStreaming = !data.hasMore;
         }
         timer = setTimeout(() => { void poll(); }, 2500);
       } catch (failure: unknown) {
-        if (controller.signal.aborted) return;
+        if (!current()) return;
         const unsupported = readingStream && failure instanceof ApiClientError && ([406, 415, 501].includes(failure.status ?? 0)
           || (failure.status === 429 && failure.serverCode === 'STREAM_LIMIT'));
         if (unsupported) {
@@ -254,8 +268,8 @@ function LiveActivity({ jobId, runId, basePath, windowSearch, onDeleted }: { job
   const identities = useIdentityDigests(snapshot?.run ?? null);
   const visible = rows.filter(event => matchesActivity(event, group, taskDigest));
   const through = rows.at(-1)?.cursor;
-  const pausedWindow = windowSearch !== undefined && !following && pageAfter.current && through && pageAfter.current !== through
-    ? activityWindowLinks(runViewPath(basePath, jobId, runId, 'activity'), windowSearch)
+  const pausedWindow = navigation && !following && pageAfter.current && through && pageAfter.current !== through
+    ? activityWindowLinks(runViewPath(basePath, jobId, runId, 'activity'), navigation.search)
       .saved({ after: pageAfter.current, through, event: null }) : undefined;
   return <section aria-labelledby="activity-title">
     <h2 id="activity-title">{copy.retainedActivity}</h2>

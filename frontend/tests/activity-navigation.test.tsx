@@ -157,6 +157,50 @@ it('rejects a late old-window response and aborts across URI restoration and unm
   mounted.unmount(); expect(finalSignal.aborted).toBe(true); expect(transport.stream).not.toHaveBeenCalled();
 });
 
+it.each([
+  ['snapshot', 'saved', 'tombstone'],
+  ['events', 'saved', 'tombstone'],
+  ['snapshot', 'saved', 'snapshot'],
+  ['events', 'category', 'tombstone'],
+  ['snapshot', 'category', 'snapshot'],
+] as const)('settles a live %s read after the address changes to %s (%s)', async (kind, destination, response) => {
+  search = '';
+  const onDeleted = vi.fn();
+  const renderActivity = () => <Activity jobId={jobId} runId={runId} basePath="/nested"
+    navigation={{ search, currentSearch: () => search }} onDeleted={onDeleted} />;
+  let finish!: () => void;
+  const gone = new ApiClientError('http_error', { status: 410, serverCode: 'RESOURCE_GONE' });
+  if (kind === 'events') transport.get.mockResolvedValueOnce(snapshot);
+  transport.get.mockImplementationOnce(() => new Promise((resolve, reject) => {
+    finish = response === 'tombstone' ? () => reject(gone) : () => resolve(snapshot);
+  }));
+  transport.get.mockResolvedValue(page(0, 1, 2));
+  const mounted = render(renderActivity());
+  fireEvent.click(screen.getByRole('button', { name: 'Follow activity' }));
+  const reads = kind === 'events' ? 2 : 1;
+  await waitFor(() => expect(transport.get).toHaveBeenCalledTimes(reads));
+  const signal = transport.get.mock.calls.at(-1)?.[2].signal;
+  // The changed address is visible to the read before the router commits its replacement panel.
+  search = destination === 'saved' ? activityWindowSearch(window) : '?activityCategory=plans';
+  expect(signal?.aborted).toBe(false);
+  await act(async () => { finish(); await Promise.resolve(); });
+
+  if (destination === 'saved') {
+    expect(onDeleted).not.toHaveBeenCalled();
+    expect(transport.get).toHaveBeenCalledTimes(reads);
+    transport.get.mockResolvedValueOnce(snapshot);
+    mounted.rerender(renderActivity());
+    expect(await screen.findByText('Selected observation')).toBeTruthy();
+    expect(signal?.aborted).toBe(true);
+  } else if (response === 'tombstone') {
+    expect(onDeleted).toHaveBeenCalledExactlyOnceWith(gone);
+  } else {
+    expect(await screen.findByText('Sequence 2')).toBeTruthy();
+    expect(transport.get).toHaveBeenCalledTimes(2);
+  }
+  expect(transport.stream).not.toHaveBeenCalled();
+});
+
 it.each([false, true])('offers a paused window when its complete address fits (full=%s)', async full => {
   const foreign = '?activityCategory=plans&other=%7e';
   search = full ? foreign.padEnd(4096, '~') : foreign; transport.get.mockResolvedValueOnce(snapshot).mockResolvedValueOnce(page(0, 1, 2)); render(view());
