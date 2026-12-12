@@ -718,6 +718,16 @@ class Shell(unittest.TestCase):
                 self.assertEqual(2, result.returncode)
                 self.assertIn(b"requires the verified Gradle repository and its manifest digest", result.stderr)
 
+    def test_archival_preflight_refuses_a_commented_install(self):
+        resolver = load("test-archival-gradle-resolution")
+        self.assertEqual(["sh", str(resolver.INSTALL)], resolver.archival_command())
+        dockerfile = (ROOT / "Dockerfile").read_text()
+        commented = dockerfile.replace("    ARCHIVAL_GRADLE_REPOSITORY=/opt", "    # ARCHIVAL_GRADLE_REPOSITORY=/opt")
+        self.assertNotEqual(dockerfile, commented)
+        with patch.object(Path, "read_text", return_value=commented):
+            with self.assertRaisesRegex(ValueError, "after the manifest guard"):
+                resolver.archival_command()
+
     def test_C26_C27_actual_PIPESTATUS_block(self):
         original = (ROOT / "scripts/validate-archival-docker.sh").read_text()
         block = original[original.index("# archival-image-build: begin"):original.index("# archival-image-build: end")]
