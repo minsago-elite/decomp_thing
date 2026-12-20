@@ -1,0 +1,107 @@
+{
+  "registration_commit": "22733cafcf563bec93ad347a1f2793a07da3c49a",
+  "authorities": [
+    "docs/decisions/call-pair-corpus-v1.md",
+    "docs/decisions/call-pair-evaluation-v1.md",
+    "https://github.com/minsago-elite/decomp_thing/issues/2124#issuecomment-7890099347"
+  ],
+  "groups": [
+    {
+      "id": "gcc",
+      "description": "GCC, including the prior driver study, compiler engines, cross builds and packaging variants",
+      "source_name_patterns": ["gcc(?:-.*)?"],
+      "references": [
+        "benchmarks/call-pairs/replay/inventory.json",
+        "benchmarks/call-pairs/development/gcc-driver/README.md",
+        "https://github.com/minsago-elite/decomp_thing/issues/1718",
+        "https://github.com/minsago-elite/decomp_thing/issues/1726"
+      ],
+      "development_identities": [
+        {
+          "project": "GNU Compiler Collection",
+          "version": "16.2.0",
+          "upstream_commit": "78d4ac73dd391005b895a6148cd9831e28e1208b",
+          "repository_reference": ["oracle/gcc", "16.2.0", "source-lock.json"]
+        },
+        {
+          "project": "GNU Compiler Collection",
+          "version": "16.2.1 20260926",
+          "role": "registration debug control"
+        },
+        {
+          "project": "GNU Compiler Collection",
+          "version": "14",
+          "role": "registered study compiler family"
+        }
+      ]
+    },
+    {
+      "id": "llvm",
+      "description": "LLVM project including Clang, LLVM assembler, LLD and related LLVM toolchain infrastructure",
+      "source_name_patterns": ["llvm(?:-.*)?", "clang(?:-.*)?", "lld(?:-.*)?", "lldb(?:-.*)?"],
+      "references": ["oracle/llvm/22.1.6/source-lock.json", "docs/decisions/call-pair-corpus-v1.md"],
+      "development_identities": [
+        "LLVM 22.1.6, upstream commit fc4aad7b5db3fff421df9a9637605b9ca5667881",
+        "Clang 23.1.7, registration debug control",
+        "Clang 19, registered study compiler family"
+      ]
+    },
+    {
+      "id": "binutils",
+      "description": "GNU binutils, including GNU assembler, BFD linker, Gold, utilities and cross variants",
+      "source_name_patterns": ["binutils(?:-.*)?"],
+      "references": ["docs/decisions/call-pair-corpus-v1.md"]
+    },
+    {
+      "id": "gdb",
+      "description": "GNU Debugger and cross variants",
+      "source_name_patterns": ["gdb(?:-.*)?"],
+      "references": ["docs/decisions/call-pair-corpus-v1.md"]
+    },
+    {
+      "id": "glibc",
+      "description": "GNU C Library and variants",
+      "source_name_patterns": ["glibc(?:-.*)?", "eglibc(?:-.*)?"],
+      "references": ["docs/decisions/call-pair-corpus-v1.md"]
+    },
+    {
+      "id": "other-compilers-and-infrastructure",
+      "description": "Compilers and their infrastructure covered by the registration ruling, including aliases, ports and derived implementations",
+      "references": ["https://github.com/minsago-elite/decomp_thing/issues/2124#issuecomment-7890099347"]
+    },
+    {
+      "id": "authored-controls",
+      "description": "Repository-authored and registration controls for development, measurement and toolchain qualification",
+      "references": [
+        "docs/decisions/call-pair-controls-v1.md",
+        "https://github.com/minsago-elite/decomp_thing/issues/2124#issuecomment-7888194925",
+        "https://github.com/minsago-elite/decomp_thing/issues/2124#issuecomment-7889998889"
+      ]
+    },
+    {
+      "id": "archival-controls",
+      "description": "Repository-authored archival programs and all their variants",
+      "development_identities": ["small_cli", "large_project", "large_project_mtu"],
+      "references": ["benchmarks/archival/manifest.json"]
+    },
+    {
+      "id": "prior-study-exposure",
+      "description": "Material already observed during development or prior study activities, including archival and authored fixtures, previous observations and any variants",
+      "references": [
+        "docs/decisions/call-pair-evaluation-v1.md",
+        "benchmarks/call-pairs/replay/inventory.json",
+        "https://github.com/minsago-elite/decomp_thing/issues/1718",
+        "https://github.com/minsago-elite/decomp_thing/issues/1726"
+      ]
+    }
+  ],
+  "rules": [
+    "Apply these identities and rules across both languages and development material. Names are evidence leads only and an absent name match leaves exposure unresolved.",
+    "Review original and CRLF-to-LF-normalized implementation hashes, source history, aliases, forks, vendor metadata and generated target provenance.",
+    "Merge confirmed aliases, forks, duplicates, shared first-party target implementations and shared generated target implementations transitively.",
+    "Record common third-party support as a correlation. Common third-party support alone cannot justify merging.",
+    "Quarantine every completed connected component touching development, prior study exposure, authored or archival controls or the compiler and toolchain quarantine. Exclude components of uncertain lineage.",
+    "Seal evidence, reasons and component dispositions before pilot commitment. There are no discretionary merges or new quarantine identities after observing screen ranks.",
+    "If late dependence is found before holdout, stop and issue a versioned correction before access. After holdout, mark all affected scheduled rows compromised, make no replacements and withhold violated calibration."
+  ]
+}
