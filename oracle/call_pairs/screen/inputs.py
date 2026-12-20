@@ -108,14 +108,18 @@ def fetch(destination, pin, urls):
     with tempfile.NamedTemporaryFile(dir=destination.parent) as download:
         for url in urls:
             print(f"GET {url}", flush=True)
-            result = subprocess.run(
-                ["curl", "-q", "--proto", "=https", "--proto-redir", "=https",
-                 "--location", "--fail", "--silent", "--show-error",
-                 "--retry", "1", "--connect-timeout", "10", "--max-time", "120",
-                 "--max-filesize", str(pin["bytes"]), "--output", download.name,
-                 "--write-out", "%{http_code} %{size_download} %{url_effective}\n", url],
-                timeout=260,
-            )
+            try:
+                result = subprocess.run(
+                    ["curl", "-q", "--proto", "=https", "--proto-redir", "=https",
+                     "--location", "--fail", "--silent", "--show-error",
+                     "--retry", "1", "--connect-timeout", "10", "--max-time", "120",
+                     "--max-filesize", str(pin["bytes"]), "--output", download.name,
+                     "--write-out", "%{http_code} %{size_download} %{url_effective}\n", url],
+                    timeout=260,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"timed out acquiring {destination.name}", flush=True)
+                continue
             if result.returncode:
                 continue
             try:

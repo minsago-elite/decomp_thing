@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import lzma
+from contextlib import redirect_stdout
 from pathlib import Path
 import tempfile
 import unittest
@@ -220,6 +221,27 @@ class AuthenticationTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 replay(self.root, pins, Q, self.root, output)
             self.assertFalse(output.exists())
+
+    def test_acquisition_falls_back_after_timeout_and_wrong_bytes(self):
+        destination = self.root / "fixture"
+        payload = b"registered input"
+        pin = {"bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+        urls = ["https://first.test", "https://second.test", "https://third.test"]
+        attempted = []
+
+        def retrieve(args, timeout):
+            url = args[-1]
+            attempted.append(url)
+            if url == urls[0]:
+                raise inputs.subprocess.TimeoutExpired(args, timeout)
+            output = Path(args[args.index("--output") + 1])
+            output.write_bytes(b"z" * len(payload) if url == urls[1] else payload)
+            return inputs.subprocess.CompletedProcess(args, 0)
+
+        with patch.object(inputs.subprocess, "run", side_effect=retrieve), redirect_stdout(io.StringIO()):
+            inputs.fetch(destination, pin, urls)
+        self.assertEqual(attempted, urls)
+        self.assertEqual(destination.read_bytes(), payload)
 
     def test_signed_paths_sizes_hashes_and_duplicates(self):
         pin = {"release_fields": {"Version": "13.8"}, "indexes": {"main/path.xz": {"bytes": 11, "sha256": D}}}
