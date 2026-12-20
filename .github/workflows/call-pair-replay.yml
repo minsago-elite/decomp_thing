@@ -1,0 +1,172 @@
+name: Call-pair replay evidence
+
+on:
+  push:
+    branches:
+      - master
+      - 'cand/**'
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  offline-evidence:
+    name: Offline call-pair evidence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out event revision
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+          allow-prereleases: false
+
+      - name: Run offline evidence checks
+        id: checks
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -u
+          report="$GITHUB_WORKSPACE/call-pair-replay-report.txt"
+          tmp="$GITHUB_WORKSPACE/.call-pair-replay-tmp"
+          mkdir -p "$tmp"
+          export TMPDIR="$tmp"
+          : > "$report"
+          component_status=not-run
+          inventory_status=unavailable
+          sites=unavailable
+          internal_positive_sites=unavailable
+          inventory_tests=0
+          overall=success
+
+          # Acquire the fixed producer objects before invoking repository code.
+          if git fetch --no-tags --no-recurse-submodules --depth=1 https://github.com/minsago-elite/decomp_thing.git 98597c5f1c2c5865d75a1338761af1715bc8ce77 >"$tmp/fetch.log" 2>&1 \
+            && [ "$(git rev-parse '98597c5f1c2c5865d75a1338761af1715bc8ce77^{tree}' 2>/dev/null)" = 7dc2316e9f0d8d4a014feed10e4a0892c3ec7af5 ]; then
+            printf 'producer=verified\n' >> "$report"
+          else
+            printf 'producer=failed\n' >> "$report"
+            overall=failure
+          fi
+
+          if [ "$overall" = success ]; then
+            if python3 -I -B scripts/verify-machine-call-component-evidence.py oracle/gcc/16.2.0/machine-call-component-v1/evidence.json >"$tmp/component.log" 2>&1; then
+              parsed=$(python3 -I -B - "$tmp/component.log" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          text = Path(sys.argv[1]).read_text(errors="replace")
+          match = re.search(r"verified retained component payloads and recorded Git blobs: ([0-9]+) call sites, ([0-9]+) positive internal sites", text)
+          if match:
+              print(match.group(1), match.group(2))
+          PY
+              )
+              read -r got_sites got_positive <<< "$parsed"
+              if [ "${got_sites:-}" = 15376 ] && [ "${got_positive:-}" = 11174 ]; then
+                component_status=passed
+                sites=15376
+                internal_positive_sites=11174
+              else
+                component_status=failed
+                overall=failure
+              fi
+            else
+              component_status=failed
+              overall=failure
+            fi
+          else
+            component_status=failed
+          fi
+
+          if [ -d benchmarks/call-pairs/replay ]; then
+            if [ -f tests/oracle/test_call_pair_replay_inventory.py ]; then
+              if python3 -B -m unittest discover -s tests/oracle -p 'test_call_pair_replay_inventory.py' -v >"$tmp/inventory.log" 2>&1; then
+                inventory_tests=$(sed -n 's/^Ran \([0-9][0-9]*\) tests\{0,1\}.*/\1/p' "$tmp/inventory.log" | tail -n 1)
+                if [ "${inventory_tests:-0}" -gt 0 ]; then
+                  inventory_status=passed
+                else
+                  inventory_status=failed
+                  overall=failure
+                  inventory_tests=0
+                fi
+              else
+                inventory_status=failed
+                overall=failure
+              fi
+            else
+              inventory_status=failed
+              overall=failure
+            fi
+          elif [ -f tests/oracle/test_call_pair_replay_inventory.py ]; then
+            if python3 -B -m unittest discover -s tests/oracle -p 'test_call_pair_replay_inventory.py' -v >"$tmp/inventory.log" 2>&1; then
+              inventory_tests=$(sed -n 's/^Ran \([0-9][0-9]*\) tests\{0,1\}.*/\1/p' "$tmp/inventory.log" | tail -n 1)
+              if [ "${inventory_tests:-0}" -gt 0 ]; then inventory_status=passed; else inventory_status=failed; overall=failure; inventory_tests=0; fi
+            else
+              inventory_status=failed
+              overall=failure
+            fi
+          fi
+
+          {
+            printf 'revision=%s\n' "$GITHUB_SHA"
+            printf 'python=%s\n' "$(python3 --version 2>/dev/null | cut -d ' ' -f 2)"
+            printf 'git=%s\n' "$(git --version | cut -d ' ' -f 3)"
+            printf 'component_status=%s\n' "$component_status"
+            printf 'sites=%s\n' "$sites"
+            printf 'internal_positive_sites=%s\n' "$internal_positive_sites"
+            printf 'inventory_status=%s\n' "$inventory_status"
+            printf 'inventory_tests=%s\n' "${inventory_tests:-0}"
+            printf 'independent_reproduction=not-assessed\nproduction_qualification=not-assessed\n'
+            printf 'result=%s\n' "$overall"
+          } >> "$report"
+
+          {
+            printf '## Offline call-pair evidence\n\n'
+            printf -- '- Revision: `%s`\n' "$GITHUB_SHA"
+            printf -- '- Python: `%s`; Git: `%s`\n' "$(python3 --version 2>/dev/null | cut -d ' ' -f 2 || printf unavailable)" "$(git --version | cut -d ' ' -f 3)"
+            printf -- '- Component consistency: **%s** (%s sites; %s internal positive sites)\n' "$component_status" "$sites" "$internal_positive_sites"
+            printf -- '- Inventory verification: **%s** (%s tests discovered)\n' "$inventory_status" "${inventory_tests:-0}"
+            printf -- '- Independent reproduction: not assessed; production qualification: not assessed.\n'
+            printf -- '- Overall check: **%s**\n' "$overall"
+          } >> "$GITHUB_STEP_SUMMARY"
+          printf 'result=%s\n' "$overall" >> "$GITHUB_OUTPUT"
+          [ "$overall" = success ]
+
+      - name: Ensure failure report exists
+        if: always()
+        shell: bash
+        run: |
+          if [ ! -f "$GITHUB_WORKSPACE/call-pair-replay-report.txt" ]; then
+            {
+              printf 'revision=%s\n' "$GITHUB_SHA"
+              printf 'python=unavailable\ngit=unavailable\n'
+              printf 'component_status=not-run\nsites=unavailable\ninternal_positive_sites=unavailable\n'
+              printf 'inventory_status=not-run\ninventory_tests=0\n'
+              printf 'independent_reproduction=not-assessed\nproduction_qualification=not-assessed\nresult=failure\n'
+            } > "$GITHUB_WORKSPACE/call-pair-replay-report.txt"
+          fi
+
+      - name: Upload bounded job report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: call-pair-replay-report
+          path: call-pair-replay-report.txt
+          if-no-files-found: error
+          retention-days: 7
