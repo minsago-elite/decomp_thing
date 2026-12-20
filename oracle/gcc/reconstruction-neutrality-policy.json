@@ -13,6 +13,7 @@
     "src/main/kotlin/decompengine/web"
   ],
   "benchmarkRoots": [
+    "benchmarks/call-pairs/replay/inventory.json",
     "docs/evidence",
     "oracle",
     "src/main/kotlin/decompengine/oracle",
