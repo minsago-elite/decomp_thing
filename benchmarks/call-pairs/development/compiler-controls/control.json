@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "source_comment": 7888194925,
+  "sources": [
+    {
+      "path": "caller.c",
+      "sha256": "3d00bb31fca7a6441cef0b3e32747b70b64eac5ef4fa0adea54eee15d80bc05d"
+    },
+    {
+      "path": "callees.c",
+      "sha256": "1a4f26e3caa2132368dc4ac76065863e6186bf30ef25d048d75b0c1449ca44c7"
+    }
+  ],
+  "caller": {
+    "unit": "caller.c",
+    "name": "measured"
+  },
+  "targets": [
+    {
+      "unit": "callees.c",
+      "name": "left"
+    },
+    {
+      "unit": "callees.c",
+      "name": "right"
+    }
+  ],
+  "drivers": [
+    "gcc-c",
+    "clang-c"
+  ],
+  "cells": [
+    {
+      "optimization": "-O0",
+      "requires_pairs": false
+    },
+    {
+      "optimization": "-O2",
+      "requires_pairs": true
+    }
+  ]
+}
