@@ -1,0 +1,16 @@
+{
+  "kind": "authored-assignment-controls",
+  "createdAt": {
+    "screen": 1700000000,
+    "pilot": 1700777600,
+    "holdout": 1701555200
+  },
+  "entriesPerProvisionalLanguage": 98,
+  "familiesPerFinalLanguage": 19,
+  "membersPerFamily": 2,
+  "mockRandomnessByte": {
+    "screen": "01",
+    "pilot": "02",
+    "holdout": "03"
+  }
+}
