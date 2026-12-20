@@ -1,79 +1,254 @@
 # Call-pair hand controls v1
 
-These authored controls accompany [call-pair evaluation protocol v1](call-pair-evaluation-v1.md) for [#2122](https://github.com/minsago-elite/decomp_thing/issues/2122). They check arithmetic and record handling. They are not evidence validation, project measurements, or held-out data. They do not alter the [site ledger](../structural-call-population-v1.md).
+These authored examples test the [`cpe-v1` protocol](call-pair-evaluation-v1.md)
+for [#2122](https://github.com/minsago-elite/decomp_thing/issues/2122).
+They use the [literal inputs](https://github.com/minsago-elite/decomp_thing/issues/2122#issuecomment-7887412568)
+and the [final ruling](https://github.com/minsago-elite/decomp_thing/issues/2122#issuecomment-7888221673).
+Evidence conditions are stipulated for arithmetic checks. No project
+measurement or production admission follows from them.
 
-The literals and initial arithmetic follow the [control record](https://github.com/minsago-elite/decomp_thing/issues/2122#issuecomment-7887412568). The resolved decisions follow the [final ruling](https://github.com/minsago-elite/decomp_thing/issues/2122#issuecomment-7888221673). The companion protocol retains the original proposals as separately attributed records.
+## Two raw populations
 
-## One complete listing and frozen predictions
+Write `XY` for caller `X` and exact target start `Y`. The verified starts
+are `A=0x100`, `B=0x200`, `C=0x300` and `D=0x400`. Thus `F={A,B,C,D}`
+and `Ω` has 16 pairs including self-pairs. The columns below give separate
+site lists keyed by instruction RVA. Prediction addresses are claims.
+A dash means no record on that side of the complete fixture.
 
-The starts are `A=0x100`, `B=0x200`, `C=0x300`, and `D=0x400`. The listing has `A→B` at `0x100`, `0x105`, and `0x10a`; `B→C` at `0x200`; `B→A` at `0x205`; `B→D` at `0x20a`; and `D→B` at `0x400`. C has no calls. There are seven sites, one repeated pair, one excluded claim, and five true pairs.
+| RVA | Complete reference | Frozen prediction | Disposition |
+| --- | --- | --- | --- |
+| `0x100` | AB | AB | First AB site |
+| `0x105` | AB | AB | Second AB site on each side |
+| `0x10a` | AB | AC | Third AB site in the reference, wrong predicted target |
+| `0x200` | BC | BC | Visible from I |
+| `0x205` | BA | BA | Hidden hit until II |
+| `0x20a` | BD | — | Hidden miss until III |
+| `0x20f` | — | BB | Eligible self-call claim, spurious in the complete listing |
+| `0x300` | — | C→`0x301` | Interior target, ineligible for the pair view |
+| `0x400` | DB | — | Entire function D missed by recovery |
 
-The frozen tool sites are `AB` at `0x100` and `0x105`, `AC` at `0x10a`, `BC` at `0x200`, `BA` at `0x205`, `BB` at `0x20f`, and `C→0x301` at `0x300`. Thus there are seven records and six distinct raw keys. The eligible predicted pair set is `P={AB,AC,BC,BA,BB}`. The interior target `0x301` is excluded from pair scoring and retained in the site ledger. The complete truth set is `{AB,BC,BA,BD,DB}`. The `AC` site is wrong, but that site alone cannot disprove the pair because another site might call C. Complete A evidence establishes that no such site exists.
+- **Reference.** Seven ordinary direct sites, zero excluded, five distinct
+  pairs `{AB,BC,BA,BD,DB}` after collapsing two extra AB sites. C has no
+  calls. A, B and D are the three callers with a positive at closure.
+- **Recovery.** Seven records, six distinct raw endpoint keys. Retain
+  C→`0x301` in the [site ledger](../structural-call-population-v1.md).
+  Removing that one claim from the pair view leaves six eligible sites.
+  The repeated AB accounts for one extra site, so `P={AB,AC,BC,BA,BB}`
+  and `p=5`. Only A and B have eligible claims. D stays in `F` on both
+  axes. Neither BD nor DB is predicted.
 
-## Primary evidence trace
+There are no ledger owner exclusions on either side. Both raw populations
+are fully specified here. The masks below limit reference evidence, never
+the number of frozen predictions.
 
-In the first input, A, C, and D are complete from the start. B's exhaustive ownership and full byte evidence are withheld until IV. Every positive below comes from newly disclosed individual site evidence, including linkage and ownership. Stable bytes alone never establish a positive. A excludes `AC` in every row, and this has no bearing on `BA`.
+The wrong site at `0x10a` alone cannot rule out AC elsewhere. Complete
+A evidence proves AC absent here. Conversely, a separate verified A→C site
+would make AC a pair hit while the wrong site would remain contradicted.
 
-The membership sets below partition the five predictions and two unpredicted true pairs. `h` is known-hit predictions, `f` proven-false predictions, `u` unknown predictions, `m` known positive misses, and `v` unknown nonpredictions. `k=h+m`.
+## Evidence schedule
 
-| Row | Known hits h | Proven false f | Unknown predictions u | Known misses m | Unknown nonpredictions v | k |
-| --- | --- | --- | --- | --- | --- | ---: |
-| I | {AB,BC} | {AC} | {BA,BB} | {DB} | {BD} | 3 |
-| II | {AB,BC,BA} | {AC} | {BB} | {DB} | {BD} | 4 |
-| III | {AB,BC,BA} | {AC} | {BB} | {DB,BD} | ∅ | 5 |
-| IV | {AB,BC,BA} | {AC,BB} | ∅ | {DB,BD} | ∅ | 5 |
+A, C and D meet all three [absence conditions](call-pair-evaluation-v1.md#evidence-for-a-pair)
+from the start. Each visible positive has individual typed DWARF,
+linkage, ownership and independent instruction evidence. Each step
+retains earlier evidence. Recovery stays frozen.
 
-The corresponding `(h,f,u,m,v)` tuples are I `(2,1,2,1,1)`, II `(3,1,1,1,1)`, III `(3,1,1,2,0)`, and IV `(3,2,0,2,0)`. Since `p=h+f+u=5` throughout, the primary precision intervals are respectively `[2/5,4/5]`, `[3/5,4/5]`, `[3/5,4/5]`, and `3/5`. Known-positive recall is respectively `2/3`, `3/4`, `3/5`, and `3/5`. Full recall is `[2/4,4/5]`, `[3/5,4/5]`, `[3/5,4/6]`, and `3/5`.
+| Row | Newly visible evidence | Visible positive sites | `K` |
+| --- | --- | ---: | --- |
+| I | Three AB sites, BC and DB | 5 | {AB,BC,DB} |
+| II | BA | 6 | {AB,BC,DB,BA} |
+| III | BD | 7 | {AB,BC,DB,BA,BD} |
+| IV | Complete B evidence, including all-calls accounting | 7 | {AB,BC,DB,BA,BD} |
 
-The relaxed rule drops only all-calls completeness from the negative proof. In this first input, B lacks exhaustive ownership and full byte evidence through III, so the relaxed results are identical to primary in all four rows. No B pair is negatively classified from incomplete evidence.
+**Input 1** withholds exhaustive ownership and full stable byte coverage
+for B through III. Its disclosed individual sites remain verifiable.
+Neither absence rule can prove a B negative until IV.
 
-At I, imputing every unknown prediction false gives three assumed errors in total: one demonstrated error, `AC`, and two imputed errors, `BA` and `BB`. Imputed precision is `2/5`; known recall remains `2/3`. The errors are not all demonstrated.
+**Input 2** provides independently established exhaustive ownership and
+stable final bytes for **all four callers throughout**. The complete sets
+of possible internal targets from the encoding search are `A:{B}`,
+`B:{A,C,D}`, `C:{}` and `D:{B}`. Input 1 has the same sets for A, C and D
+throughout and for B only at IV. In both inputs B's all-calls evidence
+is hidden until IV. A candidate window cannot establish a positive.
+In particular the BA and BD candidates leave their labels unknown until
+their respective site evidence arrives.
 
-## Complete-caller and masking checks
+## Primary results for both inputs
 
-For the complete-caller comparison in I–III, `L={A,C,D}`. Restriction uses the first endpoint only on predictions and truth. It retains predictions `AB` and `AC`, and true pairs `AB` and `DB`. The tuple is `(1,1,0,1,0)`, precision and recall are both `1/2`, and full recall is `1/2`. The `L×F` pair scope also contains self-pairs. In IV, B is complete and the complete caller set is `{A,B,C,D}`.
+These results also apply to relaxed absence on input 1. The
+[six-cell partition](call-pair-evaluation-v1.md#counts-and-identification-bounds)
+has the same confirmed negative nonclaims in every row of both inputs,
+`N ∖ P = {AA,AD,CA,CB,CC,CD,DA,DC,DD}`, so `q=9`.
+Together the next five columns and these nine pairs exhaust `Ω`.
 
-A separate masking check hides every B positive, leaving known positives `{AB,DB}`. The four B pairs `BA`, `BB`, `BC`, and `BD` are unknown. Its tuple is `(1,1,3,1,1)`, precision is `[1/5,4/5]`, known recall is `1/2`, and full recall is `[1/3,4/5]`. This is distinct from the primary mask, where `BC` is visible.
+| Row | Hits | Demonstrated errors | Unknown claims | Known misses | Unknown nonclaims |
+| --- | --- | --- | --- | --- | --- |
+| I | {AB,BC} | {AC} | {BA,BB} | {DB} | {BD} |
+| II | {AB,BC,BA} | {AC} | {BB} | {DB} | {BD} |
+| III | {AB,BC,BA} | {AC} | {BB} | {DB,BD} | ∅ |
+| IV | {AB,BC,BA} | {AC,BB} | ∅ | {DB,BD} | ∅ |
 
-## Second input: B ownership and bytes known from I
+| Row | `(h,f,u,m,v)` | `p` | `k` | Known claims | Precision | Known recall | Full recall |
+| --- | --- | ---: | ---: | --- | --- | --- | --- |
+| I | (2,1,2,1,1) | 5 | 3 | 3/5 | [2/5,4/5] | 2/3 | [2/4,4/5] |
+| II | (3,1,1,1,1) | 5 | 4 | 4/5 | [3/5,4/5] | 3/4 | [3/5,4/5] |
+| III | (3,1,1,2,0) | 5 | 5 | 4/5 | [3/5,4/5] | 3/5 | [3/5,4/6] |
+| IV | (3,2,0,2,0) | 5 | 5 | 5/5 | 3/5 | 3/5 | 3/5 |
 
-In this input, ownership and stable bytes for all callers, including B, are known from I. Only B's all-calls completeness remains withheld until IV. Positive reveals and primary tuples match the first input. The relaxed rule proves `BB` false in I–III, so it moves only `BB` from `u` to `f`.
+In I, `5+1+9+1=16`. Making only BD true among the unknowns yields two
+hits in four positives. Making only BA and BB true yields four hits in
+five positives. Revealing BA in II adds a hit. Revealing BD in III adds a
+miss. Even with seven visible sites, BB remains unknown until IV.
 
-| Row | Primary `(h,f,u,m,v)` | Relaxed `(h,f,u,m,v)` | Primary k | Relaxed k |
-| --- | --- | --- | ---: | ---: |
-| I | `(2,1,2,1,1)` | `(2,2,1,1,1)` | 3 | 3 |
-| II | `(3,1,1,1,1)` | `(3,2,0,1,1)` | 4 | 4 |
-| III | `(3,1,1,2,0)` | `(3,2,0,2,0)` | 5 | 5 |
-| IV | `(3,2,0,2,0)` | `(3,2,0,2,0)` | 5 | 5 |
+## Relaxed results for input 2
 
-The relaxed imputation at I has one imputed error, `BA`, and two proven false predictions, `AC` and `BB`. B closes in relaxed III and primary IV. No other membership changes between the inputs.
+Dropping only B's all-calls requirement proves **BB** absent in I–III.
+It is the only new negative. Move it from unknown claims to demonstrated
+errors. Positive evidence and the nine confirmed negative nonclaims stay
+fixed. IV matches the primary result.
 
-## Site, closure, and evidence cases
+| Row | Hits | Demonstrated errors | Unknown claims | Known misses | Unknown nonclaims |
+| --- | --- | --- | --- | --- | --- |
+| I | {AB,BC} | {AC,BB} | {BA} | {DB} | {BD} |
+| II | {AB,BC,BA} | {AC,BB} | ∅ | {DB} | {BD} |
+| III | {AB,BC,BA} | {AC,BB} | ∅ | {DB,BD} | ∅ |
+| IV | {AB,BC,BA} | {AC,BB} | ∅ | {DB,BD} | ∅ |
 
-| Case | Expected handling |
+| Row | `(h,f,u,m,v)` | `p` | `k` | Known claims | Precision | Known recall | Full recall |
+| --- | --- | ---: | ---: | --- | --- | --- | --- |
+| I | (2,2,1,1,1) | 5 | 3 | 4/5 | [2/5,3/5] | 2/3 | [2/4,3/4] |
+| II | (3,2,0,1,1) | 5 | 4 | 5/5 | 3/5 | 3/4 | [3/5,3/4] |
+| III | (3,2,0,2,0) | 5 | 5 | 5/5 | 3/5 | 3/5 | 3/5 |
+| IV | (3,2,0,2,0) | 5 | 5 | 5/5 | 3/5 | 3/5 | 3/5 |
+
+In relaxed II all claims have labels, but B still has one unknown
+outgoing pair, BD. Its truth changes recall alone. Thus the number of
+callers with unknown claims is zero while one caller has an unknown pair.
+
+Both tables refute the joint target in every row since the precision upper
+endpoint never exceeds `4/5`. To check by hand, choose every subset of the unknown
+claims and nonclaims. There are 8, 4, 2 and 1 completions down the primary
+table and 4, 2, 1 and 1 down this table.
+
+## Complete callers and abstention
+
+Apply the [first-endpoint restriction](call-pair-evaluation-v1.md#comparisons-at-fixed-predictions)
+to both sides. While B has any unknown outgoing pair, `L={A,C,D}`.
+The restricted view retains three callers and 12 opportunities, dropping
+one caller and four opportunities. It keeps `P_L={AB,AC}` and
+`K_L={AB,DB}`. B remains an eligible **callee** and D still contributes
+a miss. The three dropped predictions are BC, BA and BB. At site level
+the restriction keeps all three eligible A claims and the four visible
+reference sites owned by A or D. The interior C claim remains ineligible.
+
+| Scope | Retained / dropped predictions | Retained / dropped positives | Dropped positives |
+| --- | --- | --- | --- |
+| B open in I | 2 / 3 | 2 / 1 | BC |
+| B open in II | 2 / 3 | 2 / 2 | BC, BA |
+| B open in III | 2 / 3 | 2 / 3 | BC, BA, BD |
+| All callers complete | 5 / 0 | 5 / 0 | None |
+
+The open rows give `(h_L,f_L,u_L,m_L,v_L)=(1,1,0,1,0)` and `q_L=9`.
+Restricted precision and recall are each `1/2`. For full-population
+abstention, only AB and AC retain labels among **five** claims, giving
+`[1/5,(5−1)/5]=[1/5,4/5]`.
+
+B enters `L` in primary IV and input 1 relaxed IV, but in input 2
+relaxed III. From then on `L=F`, all 16 opportunities remain and none
+drop. The tuple is `(3,2,0,2,0)`, `q_L=9` and both restricted scores
+are `3/5`. Full abstention also gives `[3/5,(5−2)/5]=[3/5,3/5]`.
+
+## Imputation and additional positives
+
+Assume all unknown pairs absent on the original 16 opportunities.
+The two inputs share the same imputed scores. The error counts below
+separate proof from imputation, leaving both evidence tables intact.
+
+| Row | Primary `f+u` | Input 2 relaxed `f+u` | Imputed precision | Imputed recall |
+| --- | --- | --- | --- | --- |
+| I | 1+2=3 | 2+1=3 | 2/5 | 2/3 |
+| II | 1+1=2 | 2+0=2 | 3/5 | 3/4 |
+| III | 1+1=2 | 2+0=2 | 3/5 | 3/5 |
+| IV | 2+0=2 | 2+0=2 | 3/5 | 3/5 |
+
+In primary I only AC is a demonstrated error. BA and BB are imputed
+errors. Under input 2 relaxed I, BB is demonstrated too. Only BA is
+imputed. In both cases the assumption also sets unpredicted BD absent.
+
+Separately start from primary I and supply common, independently
+adjudicated `W ⊆ U`. Keep `p=5`, `q=9` and `N` fixed.
+
+| `W` | `(h,f,u,m,v)` | `k` | Precision | Known recall | Full recall |
+| --- | --- | ---: | --- | --- | --- |
+| {BA} | (3,1,1,1,1) | 4 | [3/5,4/5] | 3/4 | [3/5,4/5] |
+| {BD} | (2,1,2,2,0) | 4 | [2/5,4/5] | 2/4 | [2/4,4/6] |
+| {BA,BD} | (3,1,1,2,0) | 5 | [3/5,4/5] | 3/5 | [3/5,4/6] |
+
+BA adds a hit and BD adds a miss. None of these additions settles BB.
+
+**Consensus check.** Give a second tool the same predictions in primary I.
+BA stays unknown. With a common truth assignment both paired differences
+are exactly zero in all eight completions, even though each tool has wide
+bounds. A shared decoder reporting BA alone also leaves the row unchanged.
+A shared-decoder claim of AC conflicts with primary I. Record it separately
+and withhold affected support until independently resolved.
+
+## All B positives hidden
+
+As a separate variant of **input 1**, hide BC as well as BA and BD while B
+is open. Only the three AB sites and the DB site remain visible.
+`K={AB,DB}`, `U={BA,BB,BC,BD}` and the frozen predictions are unchanged.
+AB is a hit, AC a demonstrated error, BA, BB and BC unknown claims, DB a
+miss and BD an unknown nonclaim. With `q=9`, the tuple `(1,1,3,1,1)`
+gives `p=5` and `k=2`. The 16 completions yield precision `[1/5,4/5]`
+and full recall `[1/3,4/5]`. Known recall is `1/2`. The upper precision
+bound refutes the target. The complete-caller comparison is unchanged.
+
+## Evidence checks
+
+| Authored variation | Expected disposition |
 | --- | --- |
-| Two tools agree on a pair but neither has individual site evidence | The pair remains unknown. Agreement creates no evidence. |
-| A wrong `AC` site exists, and a distinct valid `A→C` site exists elsewhere | `AC` is a pair hit. A wrong site alone does not settle pair truth. |
-| Return address equals the next function boundary | Retain it as a typed return PC. It does not identify an instruction by subtraction. |
-| Bare return PC with no typed instruction mapping | Site remains unknown. Endpoint agreement and subtraction establish nothing. |
-| Possible call-window bytes | They establish neither a positive nor, without the full negative proof, an absence. |
-| Compiler omits a call-site record | Omission is not absence. A negative needs the applicable independent completeness and byte evidence. |
-| Unowned gap or possible cold fragment | Exhaustive ownership fails. Dependent absence claims remain unknown. |
-| Shared-decoder conflict | Flag the row and withhold affected support pending independent resolution. |
-| Relocation uncertainty | Stable destination is unproven. Affected positive and dependent negative claims remain unknown. |
-| Alias at one shared start | Collapse aliases to one identity. Distinct starts, including clones, remain distinct. |
-| Tail-only transfer | Retain as a separate site category outside ordinary direct-call pairs. |
-| PLT, thunk forwarding, or import | Retain separately. Do not remap silently into the estimand. |
-| Two blinded reviewers agree | Record their same-build evidence and agreement. Resolve only if the evidence contract is met. |
-| Reviewers disagree or one abstains | Retain unresolved. Do not impute from a sample or majority. |
-| Valid empty prediction with known positives | Precision is unavailable because `p=0`. Recall is zero when `k>0`, so `0/3` refutes the target. |
-| Valid empty prediction with tuple `(0,0,1,0,0)` | Recall is unavailable because `k=0`. Precision is `[0,1]`; result is unavailable. |
-| Partial, failed, missing, or invalid row | Primary metrics and verdict are null. Keep diagnostics and the failure reason. Never replace it with a retry. |
-| Missing planned panel member | A decisive valid refutation still refutes. Otherwise missingness makes the panel incomplete. |
-| Endpoint exactly `9/10` | It meets the endpoint threshold. Both lower endpoints must reach it for support. |
-| Tuple `(9,1,0,1,0)` | Precision `9/10`, recall `9/10`; supported. |
-| Tuple `(8,0,2,0,0)` | Precision `[4/5,1]`, recall `1`; precision straddles the threshold, so the result is indeterminate. |
-| Tuple `(8,2,0,0,0)` | Precision `4/5` and recall `1`; the precision upper bound is below threshold, so refuted. |
-| All A, B, C, and D callers complete | Each has a classified outgoing scope. Every valid complete row refutes because precision is at most `3/5`. |
+| A return PC equals the next function start | Preserve the typed return PC. Only an independent one-to-one oracle mapping can connect it to the call instruction. Subtraction and endpoint agreement give no site. |
+| A possible encoding targets an entry with no site proof | No positive. The candidate blocks absence for that target. |
+| A compiler claims completeness but omits a relevant call | The omission cannot establish absence. Reopen dependent proofs and retain the conflict. |
+| An unassigned gap or cold fragment might belong to the caller | Exhaustive ownership fails for both absence rules. |
+| A relocation is uncertain or an encoding unsupported | Withhold affected instruction and absence proofs. |
+| A proven alias shares a start, while a clone has its own | Count the shared start once and the clone separately. |
+| Tail-only transfer, import, PLT forwarding or indirect call | Retain the site and reason separately, with no ordinary direct internal pair from that transfer. |
+| Incompatible transfer semantics across tools | Retain raw counts and withhold the incompatible comparison. |
+| Two reviewers agree without independent evidence, disagree or abstain | Retain unresolved. Agreement alone supplies no label. |
+| The reference both proves and excludes a pair | Mark the pair unknown, remove dependent closure and preserve original and revised counts. |
 
-These controls are authored arithmetic and evidence examples. They establish no real project's evidence validity, tool accuracy, or corpus result.
+## Row and family decisions
+
+Apply the [integer threshold rules](call-pair-evaluation-v1.md#joint-90-decision).
+The first case uses primary I with a successfully completed empty output.
+The next two use one possible self-pair with unknown truth. The remaining
+examples stipulate 16 opportunities. For these additional cases assume one
+reference site per known positive and one prediction site per claim,
+with no repeats or projection exclusions.
+
+| Valid complete row | `(h,f,u,m,v)` | `p` | `k` | `q` | Precision | Known recall | Full recall | Joint decision |
+| --- | --- | ---: | ---: | ---: | --- | --- | --- | --- |
+| Empty output, three known positives | (0,0,0,3,3) | 0 | 3 | 10 | null | 0/3 | [0/6,0/3] | Refuted by recall |
+| Empty output, no known positives | (0,0,0,0,1) | 0 | 0 | 0 | null | null | null | Unavailable |
+| One unknown prediction, no known positives | (0,0,1,0,0) | 1 | 0 | 0 | [0/1,1/1] | null | null | Unavailable |
+| Both lower bounds equal threshold | (9,1,0,1,0) | 10 | 10 | 5 | 9/10 | 9/10 | 9/10 | Supported |
+| Precision upper bound equals threshold | (8,1,1,0,0) | 10 | 8 | 6 | [8/10,9/10] | 8/8 | [8/8,9/9] | Indeterminate |
+| Precision straddles threshold | (8,0,2,0,0) | 10 | 8 | 6 | [8/10,10/10] | 8/8 | [8/8,10/10] | Indeterminate |
+| Precision below threshold | (8,2,0,0,0) | 10 | 8 | 6 | 8/10 | 8/8 | 8/8 | Refuted |
+
+For equality, `10×9 = 9×10`. An upper bound at equality prevents a
+refutation on that metric but cannot alone establish support.
+
+| Scheduled event | Required record and outcome |
+| --- | --- |
+| Interrupted capture with a usable prefix | Partial. Retain the prefix as diagnostics. |
+| Worker fails without a completed output | Failed. Retain the failure log. |
+| Output arrives with the wrong model or a mismatched twin | Invalid. Retain the failed binding and evidence. |
+| Scheduled build or capture never arrives | Missing. Retain the planned member and reason. |
+
+All four states have null primary metrics and verdicts. None counts as a
+successful empty output. In a two-member family with one supported and
+one missing row, record one of each and report incomplete. Replacing the
+supported row with a decisive refutation gives one refuted and one missing,
+so the family is refuted. The same rule applies to the panel.
