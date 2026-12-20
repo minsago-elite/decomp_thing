@@ -1,0 +1,395 @@
+{
+  "archival": {
+    "binaries": 6,
+    "group": "archival-controls",
+    "required_sources": [
+      "large_project_mtu/shared.h"
+    ],
+    "sources": 9,
+    "variants_per_fixture": 2
+  },
+  "authored": {
+    "citation": "https://github.com/minsago-elite/decomp_thing/issues/2124#issuecomment-7888194925",
+    "opaque_siblings": [
+      "coordinate-cases.json"
+    ],
+    "source_comment": 7888194925,
+    "sources": [
+      "callees.c",
+      "caller.c"
+    ]
+  },
+  "citations": {
+    "additional-leads-ruling": "https://github.com/minsago-elite/decomp_thing/issues/2137#issuecomment-7895574463",
+    "enumeration-evidence": "https://github.com/minsago-elite/decomp_thing/issues/2143#issuecomment-7895322725",
+    "identity-ruling": "https://github.com/minsago-elite/decomp_thing/issues/2124#issuecomment-7895688920",
+    "toolchain-evidence": "https://github.com/minsago-elite/decomp_thing/issues/2142#issuecomment-7894485708"
+  },
+  "enumeration": {
+    "absent_source_names": [
+      "libclc"
+    ],
+    "additional_binary_names": "libclc(?:-[0-9]+)(?:-dev)?",
+    "additional_binary_sources": {
+      "llvm-toolchain-17": 2,
+      "llvm-toolchain-18": 2,
+      "llvm-toolchain-19": 2,
+      "llvm-toolchain-22": 2
+    },
+    "additional_sources": [
+      "cross-toolchain-base",
+      "cross-toolchain-base-ports",
+      "spirv-llvm-translator-17",
+      "spirv-llvm-translator-18",
+      "spirv-llvm-translator-19"
+    ],
+    "counts": {
+      "binary_architectures": {
+        "all": 33694,
+        "amd64": 35135
+      },
+      "binary_rows": 68829,
+      "binary_source_joins": {
+        "non_amd64": 33694,
+        "resolved": 35135
+      },
+      "excluded_source_rows": 31672,
+      "screen_candidates": {
+        "C": 4009,
+        "C++": 1971
+      },
+      "source_names": 37591,
+      "source_rows": 37652
+    },
+    "ledger": {
+      "bytes": 216886190,
+      "sha256": "869943e2fa854c1d9590a39fa451695852e9380fcec0bc3f0cb38863242bc1da"
+    },
+    "locked": {
+      "anchors": {
+        "binutils": {
+          "binaries": 8,
+          "version": "2.44-3"
+        },
+        "gcc-14": {
+          "binaries": 23,
+          "version": "14.2.0-19"
+        },
+        "glibc": {
+          "binaries": 3,
+          "version": "2.41-12+deb13u5"
+        },
+        "llvm-toolchain-19": {
+          "binaries": 6,
+          "version": "1:19.1.7-3"
+        }
+      },
+      "binaries": 60,
+      "bytes": 136037300,
+      "dependency_provisionals": 5,
+      "non_amd64": {
+        "linux-libc-dev": "all"
+      },
+      "rebuilds": 9,
+      "source_versions": 23
+    },
+    "membership_sha256": "d00be1de0bb2e6a84ba6fbf91c7dd38dc624e09321819138a8f111d7c198e8b4",
+    "pattern_groups": {
+      "binutils": 16,
+      "gcc": 27,
+      "gdb": 5,
+      "glibc": 5,
+      "llvm": 5
+    },
+    "provisional_leads": {
+      "additional": 3,
+      "pattern": 1
+    },
+    "row_types": {
+      "binary": 68829,
+      "binary_contents": 68824,
+      "counts": 1,
+      "inputs": 1,
+      "source": 37652,
+      "source_contents": 37591
+    },
+    "source_leads": 63
+  },
+  "fixture_trees": {
+    "benchmarks/fixtures/c-vul-repaired": {
+      "blobs": 10,
+      "gap": "Ten repair blobs identified by Git metadata only."
+    },
+    "benchmarks/fixtures/mvp-c-vul": {
+      "blobs": null,
+      "gap": "Tree pointer only. Fixture contents were not read."
+    },
+    "src/test/fixtures": {
+      "blobs": null,
+      "gap": "Tree pointer only. Fixture contents were not read."
+    }
+  },
+  "gitlink": {
+    "commit": "ab20beb2e8ea71ede3e349a7dad922e332880eb1",
+    "mode": "160000",
+    "path": "benchmarks/fixtures/c-vul",
+    "url": "https://github.com/minsago-elite/c-vul.git"
+  },
+  "groups": [
+    "gcc",
+    "llvm",
+    "binutils",
+    "gdb",
+    "glibc",
+    "other-compilers-and-infrastructure",
+    "authored-controls",
+    "archival-controls",
+    "prior-study-exposure"
+  ],
+  "historical_captures": [
+    {
+      "commitment_names": [
+        "study_snapshot",
+        "study_tree",
+        "inventory_raw_sha256",
+        "inventory_canonical_sha256",
+        "stripped_twin_sha256",
+        "rich_twin_sha256"
+      ],
+      "gap": "Inventory and twins retained as pointers. Historical payload access and exposure completeness remain unresolved.",
+      "id": "replay-inventory-and-twins",
+      "line": 7,
+      "lock_relative": [
+        "artifacts/gcc-driver.full",
+        "artifacts/gcc-driver.stripped"
+      ],
+      "opaque": [
+        "benchmarks/call-pairs/replay/inventory.json"
+      ],
+      "relative_to_lock": "upstream_gcc"
+    },
+    {
+      "commitment_names": [
+        "upstream_commit",
+        "signed_tag_object",
+        "build_image",
+        "artifact_manifest_sha256"
+      ],
+      "gap": "Image, compiler and linker are reported build observations. Build records and environment contents were not verified.",
+      "id": "driver-build",
+      "line": 9,
+      "lock_relative": [
+        "build-record.json",
+        "oracle-manifest.json"
+      ],
+      "relative_to_lock": "upstream_gcc"
+    },
+    {
+      "commitment_names": [
+        "historical_full_model_sha256",
+        "full_mode_exporter_sha256",
+        "receipt_lineage_sha256",
+        null
+      ],
+      "gap": "Source commit, tree and host resource envelope for the full-mode exporter remain unproved.",
+      "id": "historical-full-model",
+      "line": 11,
+      "lock_relative": [
+        "stripped-recovered-program-model.json",
+        "production-function-replay/full-export-binding.json.gz",
+        "production-function-replay/qualification.json.gz"
+      ],
+      "relative_to_lock": "upstream_gcc"
+    },
+    {
+      "commitment_names": [
+        null,
+        null,
+        null,
+        "selected_function_model_sha256"
+      ],
+      "gap": "The separate capture is identified by its published digest. Its payload and producer provenance remain unverified.",
+      "id": "historical-selected-function-model",
+      "line": 11
+    },
+    {
+      "commitment_names": [
+        "producer_commit",
+        "producer_tree",
+        "rich_image_sha256",
+        "function_oracle_sha256",
+        "artifact_manifest_sha256",
+        "decoded_report_sha256"
+      ],
+      "gap": "Decoder, bridge, bundle and JAR observations are referenced by the opaque evidence manifest. Source-to-binary attestation, exact JVM, peak memory and completeness remain unverified.",
+      "id": "machine-component",
+      "line": 13,
+      "lock_relative": [
+        "function-recovery-oracle.json",
+        "machine-call-component-v1/driver-request.json",
+        "machine-call-component-v1/driver-report.json.gz",
+        "machine-call-component-v1/evidence.json"
+      ],
+      "relative_to_lock": "upstream_gcc"
+    },
+    {
+      "gap": "Separate optional producer documented by the historical review. Its payload, exact producer environment and label authority remain unresolved.",
+      "id": "external-component",
+      "lock_relative": [
+        "external-call-component-v1/driver-request.json",
+        "external-call-component-v1/driver-report.json.gz",
+        "external-call-component-v1/evidence.json"
+      ],
+      "relative_to_lock": "upstream_gcc"
+    }
+  ],
+  "metadata": {
+    "archival": {
+      "blob": "b86f80a41c54305eafeb8b9b48a82498f7d99061",
+      "bytes": 3897,
+      "path": "benchmarks/archival/manifest.json",
+      "revision": "input",
+      "sha256": "20fcf942b518bdf23a3de8925f01636348c66aed8d1febeefcc719e607f6405e"
+    },
+    "authored_control": {
+      "blob": "3bd9fc82be3f22a4853cbe737a8655e719645a1a",
+      "bytes": 729,
+      "path": "benchmarks/call-pairs/development/compiler-controls/control.json",
+      "revision": "code",
+      "sha256": "fb13a372e40a48c452d72e6bdaf40e933859a9be3439c57b3f6dbfa4128665be"
+    },
+    "control_decision": {
+      "blob": "d25ec514763d2e71a73d1ba205e516852d7ce8e3",
+      "bytes": 14123,
+      "path": "docs/decisions/call-pair-controls-v1.md",
+      "revision": "input",
+      "sha256": "45d3919d39a09eae2ce9f363a01cd65ac1fc34eabb7d43e960466cf90cdda578"
+    },
+    "corpus": {
+      "blob": "bb1491855e7c583469e24407f914192d3bb79769",
+      "bytes": 20527,
+      "path": "docs/decisions/call-pair-corpus-v1.md",
+      "revision": "input",
+      "sha256": "fb6a638d9d152a363000d0e232c9aaf660e6a97fece287c69f25d13e2cdd5a02"
+    },
+    "evaluation": {
+      "blob": "196181b0f93be3ba7d71c416b2ab7ea2943a729e",
+      "bytes": 18121,
+      "path": "docs/decisions/call-pair-evaluation-v1.md",
+      "revision": "input",
+      "sha256": "2e330a27fe0f592dd83fac809dbdcbb975a125d40854863eedecc288ab8591ac"
+    },
+    "gitmodules": {
+      "blob": "2eacfcad7daff2ebe35326bb7f5cf4bff91849b7",
+      "bytes": 124,
+      "path": ".gitmodules",
+      "revision": "input",
+      "sha256": "8a9abda7afbcce061e55370e659d6a875f85ae8b960ae9d3fef42c08d0a5dd14"
+    },
+    "historical_review": {
+      "blob": "31e9a1c18bfa61633015b28571b0039a58df48ce",
+      "bytes": 20690,
+      "path": "docs/decisions/call-pair-historical-review-v1.md",
+      "revision": "input",
+      "sha256": "7dd97424e1a0751d3ab75268e99f215ded9fb7574fd4051848431f5e2c8fa603"
+    },
+    "observed": {
+      "blob": "c9fb159ee8f06ffa8ef894831c5a7551ba99ae1b",
+      "bytes": 23919,
+      "path": "benchmarks/call-pairs/development/toolchain/observed.lock.json",
+      "revision": "input",
+      "sha256": "7d1a3f54182f3380b072e15103508f2bf4d03f581b085c29e1f3506f1f665e9e"
+    },
+    "packages": {
+      "blob": "748376e12c024e861b92e234d1d0791d69b93470",
+      "bytes": 32494,
+      "path": "benchmarks/call-pairs/development/toolchain/packages.lock.json",
+      "revision": "input",
+      "sha256": "d0700a2e3a89856f11b7dfcd901ee4d215fbee3bc05fbd7e0678feac778d88d9"
+    },
+    "quarantine": {
+      "blob": "2c067a07dc169cd2ddabdeaab268467568b5225e",
+      "bytes": 5372,
+      "path": "benchmarks/call-pairs/development/screen/quarantine-v1.json",
+      "revision": "input",
+      "sha256": "1c0068227c2e0c025247bea36d81bcadf3b21c54e8178dd10213fac434510de4"
+    },
+    "registration_corpus": {
+      "blob": "bb1491855e7c583469e24407f914192d3bb79769",
+      "bytes": 20527,
+      "path": "docs/decisions/call-pair-corpus-v1.md",
+      "revision": "registration",
+      "sha256": "fb6a638d9d152a363000d0e232c9aaf660e6a97fece287c69f25d13e2cdd5a02"
+    },
+    "screen": {
+      "blob": "8c131101937c10edfe4eb6ec36dcdf2d57828230",
+      "bytes": 2431,
+      "path": "benchmarks/call-pairs/development/screen/trixie-13.8.json",
+      "revision": "input",
+      "sha256": "ff0776a48d7b66162123147dd5d8eec34e92cf942ccb2d5dd1fa0ba002de2272"
+    },
+    "toolchain": {
+      "blob": "19af5a14a5f06246edf368f713d15c6499f014de",
+      "bytes": 2383,
+      "path": "benchmarks/call-pairs/development/toolchain/profile.json",
+      "revision": "input",
+      "sha256": "384f17e14e0563f371bc38ee3c6180f263221388f6260a205e8b71005cef66b6"
+    },
+    "upstream_gcc": {
+      "blob": "35cf92928fb578d10fd85049451c0c7c9735b03f",
+      "bytes": 3953,
+      "revision": "input",
+      "sha256": "e2930ecc9748b40e56d6fe09dbe88f21f735953d4e6da50403f2cc0aa5b650cc"
+    },
+    "upstream_llvm": {
+      "blob": "59f67c1bda42cee4f6d1820e52c8b7a21774fa30",
+      "bytes": 3326,
+      "revision": "input",
+      "sha256": "179b1298b14ddb701c46eb1ed6a5bb0aa60ee01580bafcf5c555b1d13c994306"
+    }
+  },
+  "readiness_gaps": [
+    "Complete exact identities for compiler infrastructure and prior study exposure remain unresolved.",
+    "Previous access, independence and attestations cannot be inferred from source references or a Git pointer.",
+    "The child tree behind the gitlink and opaque fixture, capture and provider contents remain unverified.",
+    "Structural verification supplies no rights, exposure dispositions, eligibility, witness or permission to commit a screen."
+  ],
+  "revisions": {
+    "code": "dfdde19c95351c97f759b31a4c28ffed471c2dd7",
+    "input": "bb3a56838d9e9115aae1dee821e4e1eb5751702a",
+    "registration": "22733cafcf563bec93ad347a1f2793a07da3c49a"
+  },
+  "schema": 1,
+  "source_locks": [
+    {
+      "group": "gcc",
+      "identity_selector": [
+        "development_identities",
+        0
+      ],
+      "path_selector": [
+        "development_identities",
+        0,
+        "repository_reference"
+      ],
+      "role": "upstream_gcc"
+    },
+    {
+      "group": "llvm",
+      "identity_selector": [
+        "development_identities",
+        0
+      ],
+      "path_selector": [
+        "references",
+        0
+      ],
+      "role": "upstream_llvm"
+    }
+  ],
+  "unresolved_groups": {
+    "gdb": "Named debugger family and source-name leads. No exact development debugger source or capture is established.",
+    "other-compilers-and-infrastructure": "Coverage of compiler and dedicated infrastructure identities remains incomplete. No discretionary additions after ranks are known.",
+    "prior-study-exposure": "Only pinned references and reported exposure are retained. Access, attestation, provenance and completeness remain unresolved."
+  }
+}
