@@ -1,0 +1,60 @@
+{
+  "registration_commit": "22733cafcf563bec93ad347a1f2793a07da3c49a",
+  "snapshot": "https://snapshot.debian.org/archive/debian/20261121T093758Z/dists/trixie",
+  "splits": {"architecture": "amd64", "component": "main", "codename": "trixie", "version": "13.8"},
+  "release_fields": {
+    "Origin": "Debian",
+    "Codename": "trixie",
+    "Version": "13.8",
+    "Date": "Sat, 21 Nov 2026 09:15:44 UTC"
+  },
+  "inrelease": {
+    "bytes": 140420,
+    "sha256": "bfacad4ca61899ce20d4a0d439f29339f66541561b67506364efb88e27dee870",
+    "snapshot_file": "484bd29ebf2e1869e0d7014fe0146a417052b4f2"
+  },
+  "indexes": {
+    "main/Contents-amd64.gz": {
+      "bytes": 12699567,
+      "sha256": "3fb7f46705dee87d0721df64b7bc461a862edb4933c358973d55954e1fb0db48",
+      "snapshot_file": "506895edf12e46e19fa5e386c95cc69add5b096b"
+    },
+    "main/Contents-source.gz": {
+      "bytes": 95541742,
+      "sha256": "73e53c6cbf5fda03667dc6b42687c4be25d6ada24e7db2af4d43da7359bf3900",
+      "snapshot_file": "064d42c1bfa971f82b2794a6b015a3ee00abdac2"
+    },
+    "main/binary-amd64/Packages.xz": {
+      "bytes": 9679304,
+      "sha256": "be3d7d96a040eda0505c1808cccc67f183bbc05dff0842c50f88e6c396557412",
+      "snapshot_file": "1d45c3b255924f8d511b2b33a4ff3e777ce136a7"
+    },
+    "main/source/Sources.xz": {
+      "bytes": 10538456,
+      "sha256": "b449439c113900c8607c1005f7a1ec0704d0f3b7376ba312b2150c79e4e4e06c",
+      "snapshot_file": "218af2f4dad7d43d2f574e750285697940dcb57d"
+    }
+  },
+  "key_authority": "https://ftp-master.debian.org/keys.html",
+  "keys": {
+    "archive-key-12.asc": {
+      "bytes": 11861,
+      "sha256": "c2a9a16fde95e037bafd0fa6b7e31f41b4ff1e85851de5558f19a2a2f0e955e2",
+      "primary": "B8B80B5B623EAB6AD8775C45B7C5D7D6350947F8",
+      "signing": "4CB50190207B4758A3F73A796ED0E7B82643E131"
+    },
+    "archive-key-13.asc": {
+      "bytes": 11861,
+      "sha256": "6f1d277429dd7ffedcc6f8688a7ad9a458859b1139ffa026d1eeaadcbffb0da7",
+      "primary": "04B54C3CDCA79751B16BC6B5225629DF75B188BD",
+      "signing": "B8E5F13176D2A7A75220028078DBA3BC47EF2265",
+      "announcement": "https://lists.debian.org/debian-devel-announce/2025/04/msg00001.html"
+    },
+    "release-13.asc": {
+      "bytes": 1384,
+      "sha256": "4d097bb93f83d731f475c5b92a0c2fcf108cfce1d4932792fca72d00b48d198b",
+      "primary": "41587F7DB8C774BCCF131416762F67A0B2C39DE4",
+      "signing": "41587F7DB8C774BCCF131416762F67A0B2C39DE4"
+    }
+  }
+}
