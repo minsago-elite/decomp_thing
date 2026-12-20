@@ -1,0 +1,63 @@
+{
+  "schema": 1,
+  "snapshot": "https://snapshot.debian.org/archive/debian/20261121T093758Z",
+  "archive_fallback": "https://snapshot-cloudflare.debian.org/archive/debian/20261121T093758Z",
+  "origin": "Debian trixie 13.8 main/binary-amd64",
+  "release": {
+    "size": 140420,
+    "sha256": "bfacad4ca61899ce20d4a0d439f29339f66541561b67506364efb88e27dee870"
+  },
+  "release_fields": {
+    "Origin": "Debian",
+    "Label": "Debian",
+    "Suite": "stable",
+    "Version": "13.8",
+    "Codename": "trixie",
+    "Date": "Sat, 21 Nov 2026 09:15:44 UTC"
+  },
+  "index": {
+    "path": "main/binary-amd64/Packages.xz",
+    "size": 9679304,
+    "sha256": "be3d7d96a040eda0505c1808cccc67f183bbc05dff0842c50f88e6c396557412"
+  },
+  "keys": [
+    {
+      "name": "archive-key-12.asc",
+      "size": 11861,
+      "sha256": "c2a9a16fde95e037bafd0fa6b7e31f41b4ff1e85851de5558f19a2a2f0e955e2",
+      "primary": "B8B80B5B623EAB6AD8775C45B7C5D7D6350947F8",
+      "signer": "4CB50190207B4758A3F73A796ED0E7B82643E131"
+    },
+    {
+      "name": "archive-key-13.asc",
+      "size": 11861,
+      "sha256": "6f1d277429dd7ffedcc6f8688a7ad9a458859b1139ffa026d1eeaadcbffb0da7",
+      "primary": "04B54C3CDCA79751B16BC6B5225629DF75B188BD",
+      "signer": "B8E5F13176D2A7A75220028078DBA3BC47EF2265"
+    },
+    {
+      "name": "release-13.asc",
+      "size": 1384,
+      "sha256": "4d097bb93f83d731f475c5b92a0c2fcf108cfce1d4932792fca72d00b48d198b",
+      "primary": "41587F7DB8C774BCCF131416762F67A0B2C39DE4",
+      "signer": "41587F7DB8C774BCCF131416762F67A0B2C39DE4"
+    }
+  ],
+  "roots": {
+    "binutils": "2.44-3",
+    "clang-19": "1:19.1.7-3+b1",
+    "g++-14": "14.2.0-19",
+    "gcc-14": "14.2.0-19"
+  },
+  "revision_choices": {
+    "linux-libc-dev": "6.12.117-1"
+  },
+  "drivers": {
+    "gcc-c": ["/usr/bin/gcc-14", "-B/usr/bin/", "-fuse-ld=bfd"],
+    "gcc-cxx": ["/usr/bin/g++-14", "-B/usr/bin/", "-fuse-ld=bfd"],
+    "clang-c": ["/usr/bin/clang-19", "--no-default-config", "--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/14", "-B/usr/bin/", "-fno-integrated-as", "--ld-path=/usr/bin/x86_64-linux-gnu-ld.bfd"],
+    "clang-cxx": ["/usr/bin/clang++-19", "--no-default-config", "--gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/14", "-B/usr/bin/", "-fno-integrated-as", "--ld-path=/usr/bin/x86_64-linux-gnu-ld.bfd"]
+  },
+  "common_flags": ["-g", "-gdwarf-5", "-fno-lto"],
+  "optimizations": ["-O0", "-O2"]
+}
