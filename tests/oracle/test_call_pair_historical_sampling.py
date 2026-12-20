@@ -178,20 +178,20 @@ class ResponseTests(unittest.TestCase):
                                 ([receipt] if receipt else [])).pairs
                 self.assertEqual(pair.forms, forms)
                 self.assertTrue(pair.indicators[Indicator.AGREEMENT])
-                self.assertIsNone(pair.indicators[Indicator.CALL])
+                self.assertFalse(pair.indicators[Indicator.CALL])
                 self.assertEqual(pair.unsubstantiated_agreements, (Question.CALL,))
         shifted = replace(CALL, citation=replace(CALL.citation, offset=5))
         pair, = account(self.selection, [form(1, CALL), form(2, shifted)],
                         [check(1, CALL), check(2, shifted)]).pairs
         self.assertEqual(pair.evidence_disagreements, (Question.CALL,))
-        self.assertIsNone(pair.indicators[Indicator.CALL])
+        self.assertFalse(pair.indicators[Indicator.CALL])
 
     def test_scoped_absence_requires_matching_domain_and_both_checks(self):
         for domain, passed, expected in (
             (DOMAIN, True, True),
-            (DOMAIN, False, None),
-            (WIDER_DOMAIN, True, None),
-            (OTHER_IMAGE, True, None),
+            (DOMAIN, False, False),
+            (WIDER_DOMAIN, True, False),
+            (OTHER_IMAGE, True, False),
         ):
             with self.subTest(domain=domain, passed=passed):
                 answer = Answer(Choice.NO_CANDIDATE, domain)
@@ -213,8 +213,8 @@ class ResponseTests(unittest.TestCase):
         self.assertEqual(pair.forms, forms)
         self.assertFalse(pair.indicators[Indicator.AGREEMENT])
         self.assertTrue(pair.indicators[Indicator.CONFLICT])
-        self.assertIsNone(pair.indicators[Indicator.CALL])
-        self.assertIsNone(pair.indicators[Indicator.NO_CANDIDATE])
+        self.assertFalse(pair.indicators[Indicator.CALL])
+        self.assertFalse(pair.indicators[Indicator.NO_CANDIDATE])
         self.assertTrue(pair.indicators[Indicator.OTHER])
 
         same_site = Answer(Choice.OTHER, CALL.citation)
@@ -223,8 +223,8 @@ class ResponseTests(unittest.TestCase):
             check(1, same_site, Question.OTHER), check(2, same_site, Question.OTHER),
         ]).pairs
         self.assertTrue(pair.indicators[Indicator.CONFLICT])
-        self.assertIsNone(pair.indicators[Indicator.CALL])
-        self.assertIsNone(pair.indicators[Indicator.OTHER])
+        self.assertFalse(pair.indicators[Indicator.CALL])
+        self.assertFalse(pair.indicators[Indicator.OTHER])
 
         different_scope = Answer(Choice.NO_CANDIDATE, WIDER_DOMAIN)
         pair, = account(self.selection, [form(1, CALL), form(2, different_scope)], [
@@ -259,8 +259,148 @@ class ResponseTests(unittest.TestCase):
         pair, = account(self.selection, [form(1, CALL, None), form(2, CALL, OTHER)], [
             check(1, CALL), check(2, CALL), check(2, OTHER, Question.OTHER),
         ]).pairs
-        self.assertTrue(pair.indicators[Indicator.CALL])
+        self.assertIsNone(pair.indicators[Indicator.CALL])
         self.assertIsNone(pair.indicators[Indicator.OTHER])
+
+    def test_census_missing_transfer_and_failed_replay_have_distinct_bounds(self):
+        for answer, passed, expected_conflict, expected_corrob, unsupported_keys in (
+            (ABSENCE, True, (0, 0), (1, 1), 0),
+            (CALL, True, (0, 1), (0, 1), 0),
+            (CALL, False, (0, 1), (0, 0), 1),
+        ):
+            with self.subTest(answer=answer, passed=passed):
+                report = account(self.selection, [form(1, answer), form(2, answer, None)],
+                                 [check(1, answer), check(2, answer, passed=passed)])
+                row = next(cell for cell in report.cells if cell.allocation.cell == CENSUS)
+                choice = Indicator.NO_CANDIDATE if answer == ABSENCE else Indicator.CALL
+                self.assertEqual(row.outcomes[Indicator.CONFLICT].sample_completions,
+                                 expected_conflict)
+                self.assertEqual(row.outcomes[choice].sample_completions, expected_corrob)
+                self.assertEqual(row.keys_with_unsupported_evidence, unsupported_keys)
+                self.assertEqual(row.keys_with_missing_forms, 0)
+                self.assertEqual(row.form_states, {"complete": 1, "incomplete": 1})
+                for outcome in row.outcomes.values():
+                    self.assertEqual(outcome.events + outcome.nonevents + outcome.unavailable, 1)
+
+        forms = [form(1, CALL), form(2, ABSENCE, None)]
+        report = account(self.selection, forms, [check(1, CALL), check(2, ABSENCE)])
+        row = next(cell for cell in report.cells if cell.allocation.cell == CENSUS)
+        self.assertEqual(row.outcomes[Indicator.CONFLICT].events, 1)
+        self.assertEqual(row.outcomes[Indicator.CONFLICT].unavailable, 0)
+        self.assertEqual(row.keys_with_missing_forms, 0)
+        self.assertEqual(row.keys_with_unsupported_evidence, 0)
+
+    def test_bounds_against_exhaustive_authored_form_completions(self):
+        overlap = replace(OTHER, citation=replace(OTHER.citation, offset=5))
+        touches = replace(OTHER, citation=replace(OTHER.citation, offset=6))
+        other_image_call = replace(CALL, citation=replace(CALL.citation, domain=OTHER_IMAGE))
+        wider_call = replace(CALL, citation=replace(CALL.citation, domain=WIDER_DOMAIN))
+        wrong_target = replace(CALL, citation=replace(CALL.citation, target="s0003"))
+        wider_absence = Answer(Choice.NO_CANDIDATE, WIDER_DOMAIN)
+        other_image_absence = Answer(Choice.NO_CANDIDATE, OTHER_IMAGE)
+        sites = (CALL.citation, OTHER.citation, overlap.citation, touches.citation,
+                 other_image_call.citation, wider_call.citation)
+        options = {
+            Question.CALL: (ABSTAIN, ABSENCE, wider_absence, other_image_absence,
+                            *(Answer(Choice.CALL, site) for site in sites)),
+            Question.OTHER: (ABSTAIN, NO_OTHER, *(Answer(Choice.OTHER, site) for site in sites)),
+        }
+
+        def choices_for_blank(reviewer, question):
+            for answer in options[question]:
+                receipt = (check(reviewer, answer, question, identity=f"new-{reviewer}-{question}")
+                           if answer.citation is not None else None)
+                yield answer, receipt
+                if receipt is not None:
+                    yield answer, replace(receipt, passed=False)
+
+        def partials(reviewer):
+            yield None, ()
+            for call, other in (
+                (None, None), (ABSTAIN, None), (None, ABSTAIN), (CALL, None), (ABSENCE, None),
+                (ABSENCE, NO_OTHER), (CALL, NO_OTHER), (CALL, OTHER), (None, OTHER),
+                (CALL, Answer(Choice.OTHER, CALL.citation)), (CALL, overlap), (CALL, touches),
+                (ABSENCE, OTHER), (wider_absence, NO_OTHER), (other_image_call, NO_OTHER),
+                (Answer(Choice.CALL), None), (wrong_target, NO_OTHER),
+            ):
+                receipts = tuple(check(reviewer, answer, question)
+                                 for question, answer in ((Question.CALL, call), (Question.OTHER, other))
+                                 if answer is not None and answer.citation is not None)
+                yield form(reviewer, call, other), receipts
+            yield form(reviewer, CALL, None), (check(reviewer, CALL, passed=False),)
+            yield form(reviewer, CALL, None), (check(reviewer, CALL, identity="shared"),)
+            yield form(reviewer, CALL, None), (check(reviewer, wider_call),)
+            yield form(reviewer, CALL, None), ()
+            yield form(reviewer, ABSTAIN, OTHER, compromise="authored exposure"), (
+                check(reviewer, OTHER, Question.OTHER),
+            )
+
+        def completions(reviewer, submitted, receipts):
+            if submitted is None or submitted.compromise is not None:
+                submitted, receipts = form(reviewer, None, None), ()
+            by_question = {receipt.question: receipt for receipt in receipts}
+            slots = (
+                ((answer, by_question.get(question)),) if answer is not None
+                else choices_for_blank(reviewer, question)
+                for question, answer in ((Question.CALL, submitted.call),
+                                         (Question.OTHER, submitted.other_transfer))
+            )
+            return tuple(itertools.product(*slots))
+
+        def completed_indicators(first, second):
+            answers = [[answer for answer, _ in role] for role in (first, second)]
+            choices = [[answer.choice for answer in role] for role in answers]
+            flat = answers[0] + answers[1]
+            absences = {answer.citation for answer in flat if answer.choice == Choice.NO_CANDIDATE}
+
+            def coverage(kind):
+                return {(site.domain.image, byte)
+                        for answer in flat if answer.choice == kind
+                        for site in (answer.citation,) if isinstance(site, Site)
+                        for byte in range(site.offset, site.offset + len(site.instruction))}
+
+            overlap_conflict = bool(coverage(Choice.CALL) & coverage(Choice.OTHER))
+            absence_conflict = any(
+                answer.choice == Choice.CALL and isinstance(answer.citation, Site)
+                and answer.citation.target == PAIR[1] and answer.citation.domain in absences
+                for answer in flat
+            )
+
+            def supported_match(slot, choice):
+                (a, ra), (b, rb) = first[slot], second[slot]
+                return (a.choice == choice and a == b and a.citation is not None
+                        and (not isinstance(a.citation, Site) or a.citation.target == PAIR[1])
+                        and ra is not None and rb is not None and ra.passed and rb.passed
+                        and (ra.choice, ra.citation) == (a.choice, a.citation)
+                        and (rb.choice, rb.citation) == (b.choice, b.citation)
+                        and ra.identity != rb.identity)
+
+            return {
+                Indicator.AGREEMENT: choices[0] == choices[1],
+                Indicator.CONFLICT: overlap_conflict or absence_conflict,
+                Indicator.ABSTENTION: any(answer.choice == Choice.ABSTAIN for answer in flat),
+                Indicator.CALL: supported_match(0, Choice.CALL) and not overlap_conflict,
+                Indicator.NO_CANDIDATE: supported_match(0, Choice.NO_CANDIDATE),
+                Indicator.OTHER: supported_match(1, Choice.OTHER) and not overlap_conflict,
+            }
+
+        for left, right in itertools.product(partials(1), partials(2)):
+            forms = tuple(submitted for submitted, _ in (left, right) if submitted is not None)
+            report = account(self.selection, forms, left[1] + right[1])
+            pair, = report.pairs
+            row = next(cell for cell in report.cells if cell.allocation.cell == CENSUS)
+            possible = {indicator: set() for indicator in Indicator}
+            for first, second in itertools.product(completions(1, *left), completions(2, *right)):
+                for indicator, event in completed_indicators(first, second).items():
+                    possible[indicator].add(event)
+            with self.subTest(left=left, right=right):
+                self.assertEqual(pair.forms, (left[0], right[0]))
+                self.assertEqual(pair.checks, left[1] + right[1])
+                for indicator, values in possible.items():
+                    self.assertIs(pair.indicators[indicator],
+                                  next(iter(values)) if len(values) == 1 else None, indicator)
+                    self.assertEqual(row.outcomes[indicator].sample_completions,
+                                     (int(min(values)), int(max(values))))
 
     def test_reject_duplicate_or_out_of_selection_records(self):
         outside = replace(form(1, CALL), key=("s0099", "s0100"))

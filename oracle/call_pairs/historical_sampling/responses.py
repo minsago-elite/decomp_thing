@@ -160,49 +160,62 @@ def _supported(
 
 def _corroborated(
     answers: tuple[Answer | None, ...], choice: Choice, supported: tuple[bool, ...],
-    checks: tuple[Check | None, ...], conflict: bool,
+    checks: tuple[Check | None, ...], overlap: bool | None,
 ) -> bool | None:
-    if conflict:
-        return None
-    if any(answer is not None and answer.choice != choice for answer in answers):
+    if overlap is True or any(
+        answer is not None and (answer.choice != choice or not passed)
+        for answer, passed in zip(answers, supported, strict=True)
+    ):
         return False
-    if not all(supported):
-        return None
     first, second = answers
+    if first is None or second is None:
+        return None
     first_check, second_check = checks
-    assert first is not None and second is not None
     assert first_check is not None and second_check is not None
     if first.citation != second.citation or first_check.identity == second_check.identity:
-        return None
-    return True
+        return False
+    return None if overlap is None else True
 
 
-def _conflicts(
-    calls: tuple[Answer | None, ...], others: tuple[Answer | None, ...]
-) -> tuple[bool | None, bool | None]:
-    """Check opposition over a common domain and incompatible site interpretations."""
-    opposite_calls = False
-    first, second = calls
-    if {_choice(first), _choice(second)} == {Choice.CALL, Choice.NO_CANDIDATE}:
-        assert first is not None and second is not None
-        first_domain, second_domain = map(_citation_domain, (first.citation, second.citation))
-        opposite_calls = (None if first_domain is None or second_domain is None
-                          else first_domain == second_domain)
-
-    site_conflict = False
-    for call in calls:
-        if _choice(call) != Choice.CALL:
+def _opposed_calls(target: str, calls: tuple[Answer | None, ...]) -> bool | None:
+    """An unanswered call question could oppose a same-domain assertion."""
+    for call, absence in (calls, calls[::-1]):
+        if call is not None and (call.choice != Choice.CALL or
+                                 not isinstance(call.citation, Site) or
+                                 call.citation.target != target):
             continue
-        for other in others:
-            if _choice(other) != Choice.OTHER:
-                continue
-            assert call is not None and other is not None
-            a, b = call.citation, other.citation
-            if not isinstance(a, Site) or not isinstance(b, Site):
-                site_conflict = None
-            elif (a.domain.image == b.domain.image and a.offset < b.end and b.offset < a.end):
-                return opposite_calls, True
-    return opposite_calls, site_conflict
+        if absence is not None and (absence.choice != Choice.NO_CANDIDATE or
+                                    not isinstance(absence.citation, Domain)):
+            continue
+        if call is None or absence is None:
+            return None
+        return call.citation.domain == absence.citation
+    return False
+
+
+def _possible_sites(
+    answers: tuple[Answer | None, ...], choice: Choice
+) -> tuple[Site | None, ...]:
+    # A blank question could cite any suitable site. A fixed answer supplies
+    # only its actual citation, if it asserts this transfer kind.
+    return tuple(answer.citation if answer is not None else None for answer in answers
+                 if answer is None or (answer.choice == choice and isinstance(answer.citation, Site)))
+
+
+def _overlapping_sites(
+    calls: tuple[Answer | None, ...], others: tuple[Answer | None, ...]
+) -> bool | None:
+    possible = False
+    call_sites = _possible_sites(calls, Choice.CALL)
+    other_sites = _possible_sites(others, Choice.OTHER)
+    for call in call_sites:
+        for other in other_sites:
+            if call is None or other is None:
+                possible = True
+            elif (call.domain.image == other.domain.image and
+                  call.offset < other.end and other.offset < call.end):
+                return True
+    return None if possible else False
 
 
 def _review_pair(
@@ -240,15 +253,12 @@ def _review_pair(
     complete = all(None not in both for both in choices.values())
     disagree = any(None not in both and both[0] != both[1] for both in choices.values())
     abstention = any(Choice.ABSTAIN in both for both in choices.values())
-    opposed, overlapping = _conflicts(answers[Question.CALL], answers[Question.OTHER])
-    conflict = None
-    if opposed or overlapping:
-        conflict = True
-    elif complete and opposed is False and overlapping is False:
-        conflict = False
+    opposed = _opposed_calls(case.key[1], answers[Question.CALL])
+    overlapping = _overlapping_sites(answers[Question.CALL], answers[Question.OTHER])
+    conflicts = (opposed, overlapping)
     indicators = {
         Indicator.AGREEMENT: False if disagree else True if complete else None,
-        Indicator.CONFLICT: conflict,
+        Indicator.CONFLICT: True if True in conflicts else None if None in conflicts else False,
         Indicator.ABSTENTION: True if abstention else False if complete else None,
     }
     unsubstantiated_agreements = []
@@ -257,12 +267,13 @@ def _review_pair(
         (Indicator.NO_CANDIDATE, Question.CALL, Choice.NO_CANDIDATE),
         (Indicator.OTHER, Question.OTHER, Choice.OTHER),
     ):
-        affected = ((choice in (Choice.CALL, Choice.NO_CANDIDATE) and opposed is not False) or
-                    (choice in AFFIRMATIVE and overlapping is not False))
+        # Opposed call choices already preclude matching on the call question.
+        # Overlap can preclude corroboration even when answer choices match.
         indicators[indicator] = _corroborated(
-            answers[question], choice, support[question], receipts[question], affected,
+            answers[question], choice, support[question], receipts[question],
+            overlapping if choice in AFFIRMATIVE else False,
         )
-        if choices[question] == (choice, choice) and indicators[indicator] is not True:
+        if choices[question] == (choice, choice) and indicators[indicator] is False:
             unsubstantiated_agreements.append(question)
     return PairReview(case, forms, tuple(checks.values()), tuple(unsupported),
                       tuple(disagreements), tuple(unsubstantiated_agreements), indicators)
@@ -285,6 +296,7 @@ class CellReview:
     original_combinations: tuple[tuple[tuple[str, ...], int], ...]
     form_states: dict[str, int]
     keys_with_missing_forms: int
+    keys_with_unsupported_evidence: int
     outcomes: dict[Indicator, OutcomeCounts]
 
 
@@ -330,7 +342,10 @@ def _summarize(
         allocation, _caller_counts(rows),
         tuple(sorted(Counter(map(_original_combination, rows)).items())),
         dict(Counter(_form_state(form) for row in rows for form in row.forms)),
-        sum(None in row.forms for row in rows), outcomes,
+        sum(None in row.forms for row in rows),
+        sum(bool(row.unsupported or row.evidence_disagreements or row.unsubstantiated_agreements)
+            for row in rows),
+        outcomes,
     )
 
 
@@ -338,7 +353,7 @@ def account(
     selection: Replay, forms: Iterable[Form], checks: Iterable[Check], *,
     assume_fixed_independent: bool = False,
 ) -> Report:
-    """Keep selected denominators; enable conditional arithmetic only when requested."""
+    """Account for forms against the trusted in-process result of replay()."""
     if type(assume_fixed_independent) is not bool:
         raise ValueError("assume_fixed_independent must be a boolean")
     expected = {case.key for case in selection.selected}

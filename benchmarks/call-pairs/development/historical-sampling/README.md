@@ -39,13 +39,15 @@ for control in aggregate replay mutations; do
 done
 ```
 
-Expect 15 tests, zero skips, 77 authored memberships and 16 evidence
+Expect 17 tests, zero skips, 77 authored memberships and 16 evidence
 identities in each replay. The exact replay comparison includes every
 selected key, original form, evidence citation, check identity and cell
 denominator. The mutation report contains eight rejected inputs. The tests
 also check duplicate forms and evidence, transfer co-occurrence, independent
 same-site and same-domain evidence, denominator retention, inference
 suppression and exact probabilities.
+The response bounds are checked independently by enumerating completed forms
+over a bounded authored set of answers, citations and check results.
 
 ## Inputs and outputs
 
@@ -61,18 +63,19 @@ lowest priorities within each cell and returns membership in canonical
 key order. Empty cells have null probabilities and weights. Fractions
 serialize as `[numerator, denominator]`.
 
-`account` accepts initial forms in reviewer slots 1 and 2 for each selected
-key. An omitted form is missing. A submitted form with an omitted question
-is incomplete. A compromise reason makes the submitted form unavailable
-for indicator calculations and keeps its original content in the output.
-An explicit abstention is a submitted answer and can establish the
-abstention indicator even when the other form is unavailable. Original
-agreement compares both questions, including abstentions, using the
-initial answer categories. Evidence replay determines corroboration
-separately. The report retains the ordered cross-tabulation, evidence
-disagreements and unsubstantiated agreements. The original categories
-also distinguish a scoped no-candidate claim from a form that merely has
-no other-transfer observation to report.
+`account` consumes the trusted in-process result of `replay()` and accepts
+initial forms in reviewer slots 1 and 2 for each selected key. An omitted
+form is missing. A submitted form with an omitted question is incomplete.
+A compromise reason makes the entire submitted form unusable for
+indicator calculations. The report keeps both original records, including
+compromised forms. Answers from a usable form stay fixed even if its peer
+is missing or that form has a blank question. An explicit abstention is a
+fixed answer and establishes the abstention indicator by itself. Original
+agreement compares the initial answer categories on both questions,
+including abstentions. A known category mismatch establishes disagreement.
+Evidence replay determines corroboration separately. The original categories
+distinguish a scoped no-candidate claim from a form that merely has no
+other-transfer observation to report.
 
 Each supplied, authored check links a selected pair, reviewer, question,
 answer category and exact evidence citation to a check identity and result.
@@ -82,19 +85,38 @@ destination. A scoped no-candidate check stands for an exhaustive search of
 supported encoding windows in the independently supported domain. Domain
 identity covers both the image and the full ordered range list. Both
 reviewers need distinct passing check identities and matching citations
-to establish corroboration. Two compatible transfers can yield two
-separate events. Opposed call and no-candidate assertions in the same
-domain record a substantive conflict and leave both affected corroboration
-outcomes unavailable. Overlapping call and other-transfer interpretations
-also leave the affected outcomes unavailable. Unsupported observations
-and mismatches preserve their original evidence references.
+to establish corroboration. A call and another transfer at distinct sites
+can both be corroborated. Call and no-candidate assertions for the same
+target and domain are a substantive conflict. So are call and other-transfer
+interpretations that cite overlapping bytes in one image. Both kinds of
+conflict prevent corroboration of the affected assertions. Domain and citation
+disagreements remain visible.
 
-The replay counts each of the six indicators per selected key. A known
-event or nonevent contributes one outcome even when the other question
-is unavailable. Multiple missing forms on one key contribute at most one
-unavailable outcome per indicator. Sample completion counts run from
-observed events through observed events plus unavailable outcomes. In a
-census those counts also cover the full cell. Caller multiplicities record
+Each of the six indicators is evaluated over feasible completions of blank
+questions and missing or unusable forms. A new assertion may come with its
+own independent check. Existing answers, citations and checks stay fixed.
+For example, identical checked no-candidate assertions rule out conflict
+when only the other-transfer answer is missing. Identical checked call
+assertions can still face an overlapping transfer assertion in a blank
+transfer answer.
+
+An unavailable indicator can take either value across those completions.
+Fixed assertions with failed or absent supporting checks, incompatible
+citations, shared check identities or substantive conflicts cannot become
+corroborated through completion. The report counts these as nonevents for
+the corroboration indicator and retains the diagnostic records for
+unsupported observations, evidence disagreements and unsubstantiated
+agreements. Those records leave the underlying evidence unresolved. A
+corroboration nonevent carries no claim about call truth.
+
+Each selected key contributes once per indicator. Each cell reports the
+ordered original response combinations, form states, keys with missing
+forms, keys with unsupported evidence and substantive conflict events.
+These counts can overlap. The unsupported evidence count includes keys
+with unsupported assertions, evidence disagreements or known
+unsubstantiated agreements. Sample completion counts run from observed
+events through observed events plus unavailable outcomes. In a census
+those counts also cover the full cell. Caller multiplicities record
 shared callers within each cell and across the replay.
 
 By default every cell is descriptive. The authored replay also exercises
