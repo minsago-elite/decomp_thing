@@ -133,7 +133,7 @@ class CompilerControlCoordinatesTest(unittest.TestCase):
         self.assertEqual(empty["calls"][0]["reason"], "missing typed call-site record")
         self.assertEqual(empty["calls"][0]["status"], "unproved")
         self.assertEqual(empty["scope"]["verified_negatives"], [])
-        for error in (DWARFError, ELFError):
+        for error in (DWARFError, ELFError, OSError):
             with self.subTest(failure=error), patch.object(
                     site, "get_DIE_from_attribute", side_effect=error("fixture DWARF failure")):
                 failed = inspect()
@@ -403,6 +403,50 @@ class CompilerControlCaptureTest(unittest.TestCase):
             (attempt / "capture.json").write_text(json.dumps(changed))
             with self.assertRaisesRegex(VerificationError, "signed_release"):
                 audit()
+
+    def test_matching_unoptimized_cell_requires_a_completed_dwarf_inspection(self):
+        control = {**self.control, "drivers": ["gcc-c"], "cells": [
+            {"optimization": "-O0", "requires_pairs": False}]}
+        calls = [{"instruction_pc": pc, "return_pc": pc + 5, "target": target}
+                 for pc, target in ((0x100, "left"), (0x105, "right"))]
+        image = dict(identity={}, program_headers=[], allocated_sections=[], executable_load={},
+                     build_ids=[], build_id_descriptor_offset=None, loads=[])
+        captured = dict(driver_identity={}, bindings={}, steps=[], files={})
+        roots = {variant: self.scratch for variant in controls.VARIANTS}
+
+        def attempt(*args):
+            report = dict(rich_load=image, stripped_load=image)
+            if args[-1] == "measured":
+                report["call_evidence"] = inspect_dwarf(
+                    None, control["caller"], control["targets"], {}, calls)
+            return captured, report
+
+        for index, error in enumerate((None, ELFError("bad ELF"), OSError("read failed"), DWARFError(""))):
+            review = self.scratch / f"review-{index}"
+            with self.subTest(error=error), patch.object(controls, "audit_attempt", side_effect=attempt), \
+                 patch("oracle.call_pairs.compiler_controls.evidence.raw_sites",
+                       return_value=([], False, 1), side_effect=error):
+                code = controls.audit(self.scratch, review, roots, roots, control, self.pin, self.expected)
+                cell = json.loads((review / "gcc-c-O0/cell.json").read_text())
+                measured = cell["attempts"]["measured"]
+                self.assertEqual(measured, json.loads(
+                    (review / "gcc-c-O0/measured/inspection.json").read_text()))
+                self.assertEqual(code, 0 if error is None else 1)
+                self.assertEqual(cell["fixture_conclusion"], "diagnostic" if error is None else "withheld")
+                for variant in ("capture-off", "rebuild"):
+                    comparison = cell["comparisons"][variant]
+                    self.assertEqual(comparison["status"], "compared")
+                    self.assertFalse(any(comparison["loaded_differences"].values()))
+                self.assertEqual(measured["status"], "inspected" if error is None else "unavailable")
+                evidence = measured["call_evidence"]
+                self.assertEqual(evidence["scope"]["verified_negatives"], [])
+                self.assertEqual(evidence["dwarf_error"], None if error is None else str(error))
+                reason = ("missing typed call-site record" if error is None
+                          else f"DWARF inspection unavailable: {error}")
+                self.assertEqual(evidence["calls"], [
+                    {**call, "status": "unproved", "reason": reason} for call in calls])
+                if error is not None:
+                    self.assertIn(measured["reason"], cell["withheld_reasons"])
 
     def test_sandbox_has_one_working_directory_and_retains_isolation(self):
         command = sandbox_command(Path("/root"), Path("/attempt/work"), ["compiler", "x.c"])

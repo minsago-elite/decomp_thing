@@ -496,7 +496,7 @@ def positive_only(calls):
 def inspect_dwarf(linked, caller, targets, bindings, calls):
     try:
         sites, all_calls, parent = raw_sites(linked, caller, targets, bindings)
-    except (DWARFError, ELFError, VerificationError, ValueError, KeyError) as exc:
+    except (DWARFError, ELFError, OSError, VerificationError, ValueError, KeyError) as exc:
         sites, all_calls, parent, dwarf_error = [], None, None, str(exc)
         associations = [{**call, "status": "unproved",
                          "reason": f"DWARF inspection unavailable: {exc}"} for call in calls]

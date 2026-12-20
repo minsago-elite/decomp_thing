@@ -112,7 +112,11 @@ association requires a unique typed debug record. Unsupported and missing
 records stay visible in the ledger. A completed DWARF census with no matching
 record reports `missing typed call-site record`. A failed census retains its
 `dwarf_error` and gives each affected call a `DWARF inspection unavailable`
-reason. Both outcomes remain unproved and establish no negatives.
+reason. The measured attempt remains unavailable and the cell is withheld
+even at `-O0` when both image comparisons match. The audit retains those
+comparisons and the machine calls on a reader or I/O failure. A completed
+empty census can still give the unoptimized diagnostic result. Neither
+outcome establishes any negative.
 
 The development regression suite exercises authored DWARF records and the
 actual audit entry. It checks retained signed release and index, required

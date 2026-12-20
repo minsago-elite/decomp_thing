@@ -125,7 +125,12 @@ def audit(output, review, roots, receipts, control, pin, expected):
                 captures[variant], reports[variant] = audit_attempt(
                     output / name / variant, dest, roots[variant], receipts[variant], control, pin, expected,
                     driver, cell["optimization"], variant)
-                reports[variant]["status"] = "inspected"
+                report = reports[variant]
+                error = report.get("call_evidence", {}).get("dwarf_error")
+                if error is not None:
+                    report.update(status="unavailable", reason=f"DWARF inspection unavailable: {error}")
+                else:
+                    report["status"] = "inspected"
             except (VerificationError, ElfVerificationError, ELFError, OSError, ValueError, KeyError,
                     IndexError) as exc:
                 reports[variant] = {"status": "unavailable", "reason": str(exc)}
@@ -175,6 +180,8 @@ def audit(output, review, roots, receipts, control, pin, expected):
                 reasons.append("rebuild: complete artifact identities differ")
         if not evidence:
             reasons.append("same-link call evidence unavailable")
+        elif reports["measured"]["status"] == "unavailable":
+            reasons.append(reports["measured"]["reason"])
         elif cell["requires_pairs"] and not (
                 evidence["scope"]["local_associations"] == len(control["targets"]) == len(evidence["raw_sites"])):
             reasons.append("optimized typed call-site census incomplete")
