@@ -1,0 +1,14 @@
+{
+  "inventory": {
+    "size": 69606,
+    "sha256": "d7849ea1f083fa5e73b9965e50a31541cd0773c4282b06427aef8cbb658eb941"
+  },
+  "inventory_records": 594,
+  "inventory_total_bytes": 3258146,
+  "inspection_summary": {
+    "size": 113,
+    "sha256": "3830bd4043e9bba1dbfa4064cdf2a1ac02e6d21f1fec7ed0b287ca580ec02632"
+  },
+  "work_records": 136,
+  "work_inventory_sha256": "36c2500d7588917f5c6a269f38ca5d861915ef630e82cdc857b473ee62c9dffc"
+}
