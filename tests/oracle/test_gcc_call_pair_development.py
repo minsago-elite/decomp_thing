@@ -80,6 +80,14 @@ class MeasurementTest(unittest.TestCase):
         recall = self.measurement["historical"]["knownPositiveRecall"]
         self.assertEqual((recall["numerator"], recall["denominator"]), (5536, 5536))
 
+    def test_caller_gaps_keep_their_original_rows(self) -> None:
+        coverage = self.measurement["historical"]["scoreableCallerCoverage"]
+        self.assertEqual(coverage["rows"], self.stored["callerCoverage"])
+        self.assertEqual(len(coverage["rows"]), 3284)
+        unassigned = next(row for row in coverage["rows"] if row["callerRva"] == "0x107660")
+        self.assertEqual(unassigned["unresolvedSiteKinds"], {"unassigned-call-site": 1})
+        self.assertFalse(unassigned["negativeEvidenceComplete"])
+
     def test_machine_site_roots_and_pairs_reconcile(self) -> None:
         machine = self.measurement["machine"]
         self.assertEqual(machine["counts"], {
@@ -127,6 +135,8 @@ class MeasurementTest(unittest.TestCase):
         self.assertEqual((machine["commit"], machine["tree"]), ("98597c5f1c2c5865d75a1338761af1715bc8ce77", "7dc2316e9f0d8d4a014feed10e4a0892c3ec7af5"))
         self.assertEqual(provenance["producerHistory"]["historicalModelExporter"]["sourceCommit"], "unavailable")
         self.assertIn("build observation", provenance["buildObservations"]["machineProducerJar"]["status"])
+        self.assertNotIn("externalComponent", provenance["producerHistory"])
+        self.assertIn("externalComponent", self.measurement["objectAvailability"])
         self.assertTrue(any("source-to-binary attestation" in item for item in provenance["unavailableAttestations"]))
         self.assertTrue(any("JVM version" in item for item in provenance["unavailableAttestations"]))
 

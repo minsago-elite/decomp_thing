@@ -24,10 +24,11 @@ fetches. Run from the repository root.
 
 ```sh
 mkdir -p build/tmp && export TMPDIR="$PWD/build/tmp"
+out=$(mktemp -d build/call-pair-development.XXXXXX)
 python3 -B scripts/verify-machine-call-component-evidence.py oracle/gcc/16.2.0/machine-call-component-v1/evidence.json
-python3 -B oracle/gcc/call_pair_development.py --output build/call-pair-development/run-a.json
-python3 -B oracle/gcc/call_pair_development.py --output build/call-pair-development/run-b.json
-cmp build/call-pair-development/run-a.json build/call-pair-development/run-b.json
+python3 -B oracle/gcc/call_pair_development.py --output "$out/run-a.json"
+python3 -B oracle/gcc/call_pair_development.py --output "$out/run-b.json"
+cmp "$out/run-a.json" "$out/run-b.json"
 python3 -B -m unittest tests.oracle.test_gcc_call_edges tests.oracle.test_gcc_call_edge_bounds tests.oracle.test_gcc_call_edge_semantics tests.oracle.test_gcc_call_pair_development -v
 ```
 
@@ -37,8 +38,8 @@ any failed check. The output has no timestamps, host paths or private runtime
 paths, so repeated runs on one checkout match byte for byte. The
 `objectAvailability` key reports whether the study, machine and optional
 external commits are present in the local object database, so it can differ
-between a full and a shallow checkout. The printed `measurementSha256` leaves
-that key out.
+between a full and a shallow checkout. Compare the printed `measurementSha256` across
+checkouts. It excludes this key, including optional external capture metadata.
 
 ## What it checks
 
@@ -68,9 +69,12 @@ that key out.
    6,894) and recall (5,536 of 5,536) are recomputed. Set-membership digests pin
    each partition, so a swap that leaves every count unchanged fails.
 4. **Retained detail.** Raw counts, repeat groups, exclusion and unknown pairs
-   with their reason sets, and caller coverage are kept. The historical lists
-   keep no per-site records, so site information and the reference-side repeat
-   groups are marked unavailable. The retained call-site kind counters overlap
+   with their reason sets, and caller coverage are kept. The field
+   `historical.scoreableCallerCoverage.rows` preserves all 3,284 records
+   in the original score's `callerCoverage` order, including the caller RVA,
+   completeness attributes, limitations and unresolved site counts.
+   The historical lists lack per-site records. Site information and
+   reference-side repeat groups are marked unavailable. The retained call-site kind counters overlap
    and are flagged non-additive with no total. Reason sets are reported by exact
    combination, never as per-code totals.
 5. **Machine sites.** The 3,430 roots and 15,376 sites are recounted from the
@@ -85,24 +89,28 @@ that key out.
    evidence about disputed pairs. Missing machine producer history fails the
    command. Missing study or external history is reported as unavailable.
 
-Unavailable, and reported as such in the output: the historical exporter source
-commit and tree, the machine producer JAR's source-to-binary attestation (its
-digest is a build observation), the machine capture's JVM version and peak
-memory, the historical export's host resources, an independent same-build
+The output identifies several gaps in the retained evidence. These include
+the historical exporter source commit and tree, the machine producer JAR's
+source-to-binary attestation (its digest is a build observation), the machine
+capture's JVM version and peak memory, the historical export's host resources,
+an independent same-build
 listing or linker map for disputed sites, and per-site records for the
 historical pair lists.
 
-The overlap of the two historical machine groups (31 outside recovery, 1,108
-outside known DWARF positives), cross-tabs, matched-caller masks, filtering and
-adjudication belong to the parent and are not computed here. Machine pairs are
-not joined to recovered pairs.
+The [separate overlap analysis](https://github.com/minsago-elite/decomp_thing/issues/2134)
+covers cross-tabs and caller restrictions. This command does not join the
+machine pairs to recovered pairs or adjudicate disagreements.
 
 ## Observations
 
-One Linux x86-64 control on CPython 3.14.11, Git 2.56.1 and pyelftools 0.33
-took about 18.4 s and 450 MiB peak child RSS for the command, and 1.3 s and 154
-MiB for the component verifier. Output was 1,124,107 bytes with SHA-256
-`2c9d9df7b687ce3345e8647ac1e97dcad267b5c41c0010977144daf5cb42fe0e`; the
-`measurementSha256` was
-`d436fa1d9197e6b12736424ccab4df7038de810d7d0bed6f189b522e047bbbc6`. These vary
-with the host and Git storage layout.
+On Linux x86-64 with CPython 3.12.13, Git 2.56.1 and pyelftools 0.33,
+two network-isolated runs on a checkout with all three histories produced
+identical JSON in 18.76 and 19.03 seconds. Peak child RSS through the two
+runs was 413,684 KiB. The output was 2,065,369 bytes with SHA-256
+`dcd2534135b191d9f2d21153ac80e8193affb2c60b90ce917c9c44be9fd05af9`.
+The measurement digest was
+`c3af1aeff305184188201c64af3561f23332e02caac3dc011b53a1251865e772`.
+
+With only the machine producer history and no optional external capture
+files, the measurement digest stayed the same. Without the required machine
+producer commit, the command failed before writing the output file.

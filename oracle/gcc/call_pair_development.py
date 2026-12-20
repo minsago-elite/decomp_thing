@@ -35,7 +35,6 @@ from oracle.gcc.report_call_edges import score_report  # noqa: E402
 
 REPORT_ID = "gcc-driver-call-pair-development-measurement-v1"
 HISTORICAL_SEMANTICS = "gcc-driver-call-edge-score-v2"
-PROFILE_DIRECTORY = "oracle/gcc/16.2.0"
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 MAX_INPUT_BYTES = 64 * 1024 * 1024
 OUTPUT_DIRECTORY = "build"
@@ -51,7 +50,6 @@ NEEDED_ROLES = (
     "historical-score-model", "historical-score-binding", "historical-score-qualification",
     "historical-call-score", "machine-call-evidence", "machine-call-request", "machine-call-report",
 )
-PRIVATE_RUNTIME_KEYS = ("bundleRoot", "ghidraArchivePath")
 
 # Totals recorded in the issue and the retained reports.
 HISTORICAL = {
@@ -369,7 +367,7 @@ def reconcile_historical(stored: dict[str, Any], rescored: dict[str, Any], entri
     return {
         "semantics": {"id": HISTORICAL_SEMANTICS, "keepsTailCalls": True,
                       "notCpeV1": "different populations and denominators from the cpe-v1 research protocol; no mapping or promotion"},
-        "counts": {"rawModelEntries": len(entries), "distinctRecoveredPairs": len(recovered), "duplicateRecoveredGroups": len(entries) - len(recovered),
+        "counts": {"rawModelEntries": len(entries), "distinctRecoveredPairs": len(recovered), "duplicateRecoveredGroups": repeated,
                    "excluded": len(part["excluded"]), "eligible": len(scored), "matched": matched, "unknown": unknown,
                    "fabricated": fabricated, "missingKnownPositives": len(part["missing"]),
                    "referencePairs": len(part["reference"]), "tailMarkedReferencePairs": len(tails)},
@@ -391,6 +389,7 @@ def reconcile_historical(stored: dict[str, Any], rescored: dict[str, Any], entri
             "note": "counters overlap (an endpoint-exclusion counter repeats a site already counted under its target kind); they do not partition sites and have no total",
         },
         "scoreableCallerCoverage": {
+            "rows": coverage,
             "callers": len(coverage), "withCompleteEmittedCallCoverage": sum(c["completeEmittedCallCoverage"] for c in coverage),
             "withCompleteNegativeEvidence": stored["oracle"]["callersWithCompleteNegativeEvidence"],
             "withLocatedCallSites": sum(c["hasLocatedCallSites"] for c in coverage),
@@ -547,13 +546,18 @@ def history_status(documents: dict[str, Any], snapshot_blobs: dict[str, str], mi
         raise MeasurementError(f"producer history rejected: {error}") from None
     if gaps["machine"]:
         raise MeasurementError("machine producer history is unavailable: " + "; ".join(gaps["machine"]))
+    external = documents.get("external-call-evidence")
     return {name: {"status": "unavailable" if gaps[name] else "available", "gaps": gaps[name]} for name in ("machine", "study", "external")} | {
-        "externalRetainedFiles": "absent" if missing_optional else "present"}
+        "externalRetainedFiles": "absent" if missing_optional else "present",
+        "externalComponent": ({"commit": external["source"]["commit"], "tree": external["source"]["tree"],
+                               "verifiedBy": "not run by this command (optional capture)"}
+                              if external else {"status": "retained files absent"}),
+    }
 
 
 def provenance(binding: dict[str, Any], qualification: dict[str, Any], evidence: dict[str, Any], request: dict[str, Any],
                report: dict[str, Any], source_lock: dict[str, Any], build_record: dict[str, Any], data: dict[str, bytes],
-               documents: dict[str, Any], ledger: Ledger) -> dict[str, Any]:
+               ledger: Ledger) -> dict[str, Any]:
     runtime = evidence["runtime"]
     ledger.expect("upstream-revision-binding-vs-lock", binding["sourceRevision"], source_lock["revision"]["commit"])
     ledger.expect("upstream-revision-build-record", build_record["oracle"]["sourceRevision"], source_lock["revision"]["commit"])
@@ -586,10 +590,6 @@ def provenance(binding: dict[str, Any], qualification: dict[str, Any], evidence:
                                  "verifiedBy": "scripts/verify-machine-call-component-evidence.py", "objects": "required and present"},
             "historicalModelExporter": {"sourceCommit": "unavailable", "sourceTree": "unavailable",
                                         "reason": "the binding records an exporter byte commitment but no source commit or tree"},
-            "externalComponent": ({"commit": documents["external-call-evidence"]["source"]["commit"],
-                                   "tree": documents["external-call-evidence"]["source"]["tree"],
-                                   "verifiedBy": "not run by this command (optional capture)"}
-                                  if "external-call-evidence" in documents else {"status": "retained files absent"}),
         },
         "buildObservations": {
             "driverBuildImage": build_record["environment"]["container"]["digest"],
@@ -672,7 +672,7 @@ def measure(paths: dict[str, Path] | None = None, root: Path = REPOSITORY_ROOT) 
                    for function in bound.oracle.functions}
     machine = reconcile_machine(machine_report, evidence, oracle_rows, image_base, ledger)
     provenance_section = provenance(binding, qualification, evidence, request, machine_report, json.loads(data["source-lock"]),
-                                    json.loads(data["build-record"]), data, documents, ledger)
+                                    json.loads(data["build-record"]), data, ledger)
     availability = history_status(documents, history["snapshotBlobs"], history["missingOptional"])
     ledger.require("stored-report-v2-is-original", stored["reportId"] == HISTORICAL_SEMANTICS and stored["schemaVersion"] == 2,
                    "the retained report is not the original v2 report")
@@ -691,16 +691,16 @@ def measure(paths: dict[str, Path] | None = None, root: Path = REPOSITORY_ROOT) 
         "historical": historical,
         "machine": machine,
         "checks": ledger.finish(),
-        "objectAvailability": {"note": "depends on the local Git object database; excluded from measurementSha256", **availability},
+        "objectAvailability": {"note": "Local Git history and optional capture availability are excluded from measurementSha256.", **availability},
     }
     return measurement
 
 
 def write_output(path: Path, payload: bytes) -> None:
-    root = (REPOSITORY_ROOT / OUTPUT_DIRECTORY).resolve()
+    root = REPOSITORY_ROOT / OUTPUT_DIRECTORY
     destination = path if path.is_absolute() else Path.cwd() / path
     destination = Path(os.path.normpath(destination))
-    if root not in destination.parents:
+    if root not in destination.parents or destination.parent.resolve() != destination.parent:
         raise MeasurementError(f"output must be a new file under {OUTPUT_DIRECTORY}/ of the repository")
     if len(payload) > MAX_OUTPUT_BYTES:
         raise MeasurementError("measurement exceeds its output byte limit")
