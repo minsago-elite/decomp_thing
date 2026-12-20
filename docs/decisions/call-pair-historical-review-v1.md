@@ -92,7 +92,7 @@ The retained-file count is 15,591 call-site DIEs, all with `DW_AT_call_return_pc
 
 ## 2. Source audit and evidence limits
 
-The pinned files preserve both twins, manifest, canonical function oracle, historical model/binding/qualification/score, machine request/evidence/report and component source blobs. The inventory retains symbol, range and unwind metadata. The machine report has positive sites, unresolved sites, caller roots, extents, coordinates, fall-throughs and target identities. Byte and metadata observations from these records leave exhaustive ownership and all-calls completeness unproved.
+The pinned files preserve both twins, the manifest, the canonical function oracle, the historical model, binding, qualification and score, and the machine request, evidence and report. The [machine evidence manifest](../../oracle/gcc/16.2.0/machine-call-component-v1/evidence.json) identifies five producer source blobs by path, size and SHA-256. Read the originals from the pinned producer commit in section 1. Four differ from the files at the same paths in the study snapshot. The twins retain symbol, range and unwind metadata. The machine report has positive sites, unresolved sites, caller roots, extents, coordinates, fall-throughs and target identities. Byte and metadata observations from these records leave exhaustive ownership and all-calls completeness unproved.
 
 The rich image retains `.debug_rnglists` and `.debug_aranges`. Both images retain `.eh_frame`. Check section headers, symbols, relocations and frame records with GNU `readelf -W -S -s -r --debug-dump=frames` on each pinned ELF. Count `FUNC` rows separately per symbol table.
 
@@ -131,7 +131,7 @@ The first five populations total 6,925, and the separate excluded population is 
 
 In each of the four partially sampled main cells, count original agreement, substantive conflict, explicit abstention, corroborated call candidate, corroborated scoped no-candidate and corroborated other transfer separately. Use exact inclusive hypergeometric tails with a simultaneous 95% coverage target for all 24 indicator-by-cell counts. Retain each integer population count for which both one-sided tail probabilities reach at least `1/960`. Take the outer limits across all feasible completions of missing responses. Census cells retain completion uncertainty. Operational missingness and exclusions are descriptive. Withhold population estimates and intervals unless fixed, selection-independent responses are defensible.
 
-**Hypothetical arithmetic control.** In a cell with 4,548 pairs and 64 selected, 58 observed events and four unavailable responses allow 58 through 62 events. For each possible completion, invert both inclusive tails at `0.05/(2 × 24) = 1/960`. The [five intervals](https://github.com/minsago-elite/decomp_thing/issues/2145#issuecomment-7891941451) give an outer range of 3,390–4,544. No corpus observations enter this calculation.
+**Hypothetical arithmetic control.** Of 64 pairs selected from a cell of 4,548, 58 have the event, two do not and four have unavailable pair-level indicator outcomes. The completed event count can range from 58 through 62. Two missing reviewer forms for the same pair can leave just one indicator outcome unavailable. For each possible completion, invert both inclusive tails at `0.05/(2 × 24) = 1/960`. The [five intervals](https://github.com/minsago-elite/decomp_thing/issues/2145#issuecomment-7891941451) give an outer range of 3,390–4,544. No corpus observations enter this calculation.
 
 ## 5. Review boundary and controls
 
