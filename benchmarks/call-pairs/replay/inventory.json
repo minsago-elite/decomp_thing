@@ -1,0 +1,495 @@
+{
+  "schemaVersion": 1,
+  "studySnapshot": {
+    "commit": "b9a64e8336236a4456f777a8b3e0f7ca9e4ef22d",
+    "tree": "658f7153e6010890f9c390fa354a04459051c116"
+  },
+  "redistribution": "unresolved",
+  "files": [
+    {
+      "path": "oracle/gcc/16.2.0/accuracy-coverage.json",
+      "role": "historical-accuracy-coverage",
+      "origin": "historical-score-capture",
+      "bytes": 10186,
+      "sha256": "b1260a8ee2162c328bee60d4aef81af8ce049844f075c69f1b9cf7f0d2ecebe0"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/artifacts/gcc-driver.full",
+      "role": "rich-twin",
+      "origin": "gcc-driver-build",
+      "bytes": 20713760,
+      "sha256": "8009c7cfc4f66017aa932d86a6d4ec7f374e6ab7a01b3ef5ab3d2fcc78c2378b"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/artifacts/gcc-driver.stripped",
+      "role": "stripped-twin",
+      "origin": "gcc-driver-build",
+      "bytes": 2349296,
+      "sha256": "3c0cfef73a02b06b40456e89d9d9e33727144c2f473b8b7256b361a7699d48a4"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/build-record.json",
+      "role": "build-record",
+      "origin": "project-build-record",
+      "bytes": 3910,
+      "sha256": "f91a68ffde054b9598cba8506bbf6b3b373b35b8680fddb54f76bffa9db23637"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/build-toolchain.Dockerfile",
+      "role": "build-recipe",
+      "origin": "project-build-record",
+      "bytes": 3345,
+      "sha256": "8b0af79ba3426f49ba599eb0c7eea433c62ac5bb6ab5e7797f7d09d978f43543"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/call-edge-score.json",
+      "role": "historical-call-score",
+      "origin": "historical-score-capture",
+      "bytes": 3700364,
+      "sha256": "35ea0fb20d45b8ec6e08e5044144d4f2df844e310baf2172d2946a0c4eec2785"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/compiler-engines-exporter17.json",
+      "role": "selected-compiler-profile",
+      "origin": "selected-export-profile",
+      "bytes": 3146,
+      "sha256": "f2d65184425a328df900b5fe47a8b09ea4d1bd36b258ca6cd7e25abaf9d7d4f4"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/external-call-component-v1/driver-report.json.gz",
+      "role": "external-call-report",
+      "origin": "external-call-capture",
+      "bytes": 672809,
+      "sha256": "4ea97dd6bced3dc7f56d15fcad4eae3383fe3c2ef79844b3e65bc8d88341e7ad",
+      "decoded": {
+        "bytes": 21981741,
+        "sha256": "79ed778678178ab0f3f494c129c8b3ee9edd3049bd82bba9f6666243ea51725b"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/external-call-component-v1/driver-request.json",
+      "role": "external-call-request",
+      "origin": "external-call-capture",
+      "bytes": 2317,
+      "sha256": "56eff45e0a5648cf429ddd3de90c1fcdf2ef3a82f039a793e92bf8d8836f80b4"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/external-call-component-v1/evidence.json",
+      "role": "external-call-evidence",
+      "origin": "external-call-capture",
+      "bytes": 4834,
+      "sha256": "43aa333f05d3cf7e23c8992d9b95600107da7402bb8a373827af35a1e363cf64"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/function-recovery-exclusions.json",
+      "role": "function-oracle-exclusions",
+      "origin": "project-oracle",
+      "bytes": 21251,
+      "sha256": "71039d9d5462c54b920d3ebe2cd2aff855faf211389a4e86bab3158bca742031"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/function-recovery-oracle.json",
+      "role": "function-oracle",
+      "origin": "project-oracle",
+      "bytes": 12558460,
+      "sha256": "b49b8a72a96580bd8727d9dc530753f40f78185a656f472ebe83a7a1f6fc9aae"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/function-start-score.json",
+      "role": "historical-function-score",
+      "origin": "historical-score-capture",
+      "bytes": 99292,
+      "sha256": "acb822274ad9d9570d6f9957e7b3a2efe982d0f4138558896cc59569b2c6cd8e"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/keys/richard-guenther-gcc-release.asc",
+      "role": "release-key",
+      "origin": "upstream-release-metadata",
+      "bytes": 3630,
+      "sha256": "2408f24e68b0f5530bfb02fdc2906524f6e143ed2f1d5af6e5a38d505f8f602b"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/machine-call-component-v1/driver-report.json.gz",
+      "role": "machine-call-report",
+      "origin": "machine-call-capture",
+      "bytes": 641922,
+      "sha256": "7e4dc6d305447fd734a46fea058605812d304e095d7c34b5bfc5bc56309b7f71",
+      "decoded": {
+        "bytes": 19116784,
+        "sha256": "d9afc3bbdfff322e5d1112d77a7dce23c033d05642ff1cb03e934660a7a3110e"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/machine-call-component-v1/driver-request.json",
+      "role": "machine-call-request",
+      "origin": "machine-call-capture",
+      "bytes": 1723,
+      "sha256": "836809dd40e4f1c909e93e87c48490d6cc029d346335da51bff01bad391c24f8"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/machine-call-component-v1/evidence.json",
+      "role": "machine-call-evidence",
+      "origin": "machine-call-capture",
+      "bytes": 3529,
+      "sha256": "0cc4a3432785ce6b676d4ac0e81342dee7db2782c9f4cbdba2793b9a7d1d1592"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/oracle-manifest.json",
+      "role": "artifact-manifest",
+      "origin": "project-oracle",
+      "bytes": 60269,
+      "sha256": "c9e21c5a6422c65572ee4c4de5578107b82ae92b6730536c4fc76490fe2ecad9"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/accuracy.json.gz",
+      "role": "selected-accuracy",
+      "origin": "selected-function-capture",
+      "bytes": 1395,
+      "sha256": "7a248cf49ee6783be4200aedf767c858950fa8409216b9dc6d1b44c2f3e50127",
+      "decoded": {
+        "bytes": 5542,
+        "sha256": "9cd2e64c2d59cf9e9c637890edd7fb936052146abbec365fa196aef45a29a1bf"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/actions.log.gz",
+      "role": "selected-actions-log",
+      "origin": "selected-function-capture",
+      "bytes": 28175,
+      "sha256": "a7fd237a7ab0802e7af27475ded39351b6647ae9fe16599384a3b419e79d0a7e",
+      "decoded": {
+        "bytes": 237369,
+        "sha256": "5c147b72ca668858548821fd75b04e5849a77ca986700d3260f0bc7210f9c5a0"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/boundary-observation.json.gz",
+      "role": "selected-boundary-observation",
+      "origin": "selected-function-capture",
+      "bytes": 554482,
+      "sha256": "f34d23e1bdcff991c2566a95eaf0e221e7e079c1554c16b1134e31014db536ef",
+      "decoded": {
+        "bytes": 13521211,
+        "sha256": "fed0905fafd29b120ef5fd2802e3f8a9d5ad8caa9a8ce3096dcb7e959d035d5d"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/boundary-score.json.gz",
+      "role": "selected-boundary-score",
+      "origin": "selected-function-capture",
+      "bytes": 562456,
+      "sha256": "619e018253d7054f0ee003f160c46b41b2f6e0d754e968ec16140b8561429021",
+      "decoded": {
+        "bytes": 14417504,
+        "sha256": "8c1346ef5e772dc3125ad6510c27c81cea751c3db17d5c2aeb6cbecab6de5cac"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/evidence.json",
+      "role": "selected-evidence",
+      "origin": "selected-function-capture",
+      "bytes": 8472,
+      "sha256": "c67c8cf58e6eddd4180101238b2d5b00646d1603938d7ca498de1089a611621f"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/export-assessment.json.gz",
+      "role": "selected-export-assessment",
+      "origin": "selected-function-capture",
+      "bytes": 1118,
+      "sha256": "834657a71445ca23ca1be4d5c10014a4967f2b9b99aa28d6a2e00824acfb329d",
+      "decoded": {
+        "bytes": 2160,
+        "sha256": "33851c026faf8627f9f1d9ecf3cf90a6eb139206da20150dbf56d4ea6946a115"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/export-attachment.json.gz",
+      "role": "selected-export-attachment",
+      "origin": "selected-function-capture",
+      "bytes": 1159,
+      "sha256": "b537a21343cdfe2f8cccb837cd3bbc99b38c0f57c3611c6e4fb87dd314c144c1",
+      "decoded": {
+        "bytes": 2804,
+        "sha256": "67dff1b3ca3334e73870a848bfb1c25dacbdc43115431985db31b3841ff3e52a"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/export-execution.json.gz",
+      "role": "selected-export-execution",
+      "origin": "selected-function-capture",
+      "bytes": 1299,
+      "sha256": "e6d77631f7a3ca8ff58c24bb7537ce460ef4d15b8236561a86620e97e358e3a8",
+      "decoded": {
+        "bytes": 2906,
+        "sha256": "86483cd513bffad1b1bead73fad7cac52cb1669787fa56778647d40b503c66b8"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/full-export-binding.json.gz",
+      "role": "selected-full-export-binding",
+      "origin": "selected-function-capture",
+      "bytes": 1392,
+      "sha256": "4d612f054e1deddc0d9e0f5275f5221a68decb379b1adda68235fbdc73d7fd7e",
+      "decoded": {
+        "bytes": 2740,
+        "sha256": "c450403ed85b759985c48df7b134548b968f56d876ee5d68f0cf100bc76da0df"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/intent.json.gz",
+      "role": "selected-intent",
+      "origin": "selected-function-capture",
+      "bytes": 13184,
+      "sha256": "48c2837620498a43662c3d96750a26de824fe6820d2067676201ec57d43d4197",
+      "decoded": {
+        "bytes": 60097,
+        "sha256": "9792d4ac0b87c3e30baf677b54277a6ea95be8d1e295794bdc233d01729448c5"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/invocation.json.gz",
+      "role": "selected-invocation",
+      "origin": "selected-function-capture",
+      "bytes": 523,
+      "sha256": "a7357b62429d67ae461f3aec1109418d1a032b3714151758216519cf767835df",
+      "decoded": {
+        "bytes": 2004,
+        "sha256": "e8fd778ee79e8d0b93ab5354d82d78b8d2022d89a8d60de2511e06e322b18275"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/launcher-invocation.json.gz",
+      "role": "selected-launcher-invocation",
+      "origin": "selected-function-capture",
+      "bytes": 505,
+      "sha256": "eb8464491cdfde6717381fb9c9216daaa7693124835eb8488a011a23d64f48cd",
+      "decoded": {
+        "bytes": 962,
+        "sha256": "04eb227d7f2d2d529ce61eab63f00cb9ac757329b351c7041e9e99eb31894971"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/launcher-result.json.gz",
+      "role": "selected-launcher-result",
+      "origin": "selected-function-capture",
+      "bytes": 278,
+      "sha256": "fa5c8a18163b0e633fc9a1e66dbc6067d80757a19f438fd85aebd84e135308cf",
+      "decoded": {
+        "bytes": 405,
+        "sha256": "1ef59ebd2a0c533021bfd996221ea3f7e3cfdc3b38e2975201fbe98724c367fc"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/launcher-summary.json.gz",
+      "role": "selected-launcher-summary",
+      "origin": "selected-function-capture",
+      "bytes": 194,
+      "sha256": "77a26bafe8a05444c403cd1d3e2eae1400c573ea11a6a1f00070af70bdafc640",
+      "decoded": {
+        "bytes": 237,
+        "sha256": "430604fc6469ce37ded43f88ffd893d9219004bb5b0c077c479abb9d8be88706"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/model.json.gz",
+      "role": "selected-model",
+      "origin": "selected-function-capture",
+      "bytes": 992357,
+      "sha256": "878295e2583dd11537b9858c0fa174b7b2f7265d4422e21f1849935cad1689bf",
+      "decoded": {
+        "bytes": 8819191,
+        "sha256": "0c8f89f9346782f4bcc9ee4d421200aa7ba29122ce762eb4b267b64b0496d1c1"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/qualification.json.gz",
+      "role": "selected-qualification",
+      "origin": "selected-function-capture",
+      "bytes": 762,
+      "sha256": "e9140324e276e92f5f5ba307872445ef6cf0ac8683d67af76feafdf23a587d47",
+      "decoded": {
+        "bytes": 1331,
+        "sha256": "d77a4ce906ad11c5aa0415e6d69c51425aa074935e6b54d70a9468af90ed69a7"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/replay-attachment.json.gz",
+      "role": "selected-replay-attachment",
+      "origin": "selected-function-capture",
+      "bytes": 868,
+      "sha256": "4c43e6700998d4d3141f75438f723c330ea1f7ad9bbba20c9a205bb1eab5744a",
+      "decoded": {
+        "bytes": 2093,
+        "sha256": "d2ecb69415da1cb5426870d34bb65a6c568682b8459553bf02b7823a5e9e8033"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/replay-capture.json.gz",
+      "role": "selected-replay-capture",
+      "origin": "selected-function-capture",
+      "bytes": 421,
+      "sha256": "704cca69c2d7fc01d82492900e49ea85433fc2ba2b23dcbf0b9b17b6c09e7d01",
+      "decoded": {
+        "bytes": 764,
+        "sha256": "32622c0cc4c06ff842ef64c2f205059f1ebe0a949369e993b088858c5481d8d8"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/replay-execution.json.gz",
+      "role": "selected-replay-execution",
+      "origin": "selected-function-capture",
+      "bytes": 1045,
+      "sha256": "23317de701ffc374bb8243b43202cab679362f8161b93b08c84dfc843c67fd2e",
+      "decoded": {
+        "bytes": 2212,
+        "sha256": "20eba118a8aab4ad7276d8a6a871fd0d436af34078d1691abdf268f15073f938"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/replay-output.json.gz",
+      "role": "selected-replay-output",
+      "origin": "selected-function-capture",
+      "bytes": 577,
+      "sha256": "43b9841f296ebc28e73038a7dda9dc94175cc07502051f3e6a306ff8c42433fc",
+      "decoded": {
+        "bytes": 979,
+        "sha256": "dce99d30425b6fd270148b576cffefba4eac5c8a99b2de839f46431c81543854"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/replay-request.json.gz",
+      "role": "selected-replay-request",
+      "origin": "selected-function-capture",
+      "bytes": 647,
+      "sha256": "d1a092137ec6193666b1caef633428d04ded32fb143489f6bd94a314c57e2fcb",
+      "decoded": {
+        "bytes": 1343,
+        "sha256": "2703f789273a79c3d3c636b5270582be97fdd7d3842e63c2adc4a27f850cf1c4"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/result.json.gz",
+      "role": "selected-result",
+      "origin": "selected-function-capture",
+      "bytes": 1168,
+      "sha256": "747b673c101ba5029196d2b21922d13ff8543709523b86f5a540893251317a66",
+      "decoded": {
+        "bytes": 2779,
+        "sha256": "f82839adb63f856b2df54330db420a39bf555176134d8f2e1a9806b12e1aae8a"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/source-checkout.commit",
+      "role": "selected-source-checkout-commit",
+      "origin": "selected-function-capture",
+      "bytes": 1175,
+      "sha256": "82052f07d1743c6e20e8c348ca1519f23ed830e3ded03f81256bab48e475aaaf"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/source-head.commit",
+      "role": "selected-source-head-commit",
+      "origin": "selected-function-capture",
+      "bytes": 767,
+      "sha256": "7d19905c019a6366dd9bd6610b6024180229a972352af6d0c28fccc48df2dc60"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/source-tree.nul",
+      "role": "selected-source-inventory",
+      "origin": "selected-function-capture",
+      "bytes": 279259,
+      "sha256": "b93def8f639912a8ba98de7cfca258c0af60941071a5987bad0f792b7374f508"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/start-authorized.json.gz",
+      "role": "selected-start-authorized",
+      "origin": "selected-function-capture",
+      "bytes": 307,
+      "sha256": "1423afdeffbb914495a7ab2ed79b332f1c71c8d4f7042d284f84523976568bfa",
+      "decoded": {
+        "bytes": 428,
+        "sha256": "fbe33c4ea343f6fff8a81e4990a4e601ec5f18a9d0e95750815194c6b76b7663"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/production-function-replay/tree-manifest.json.gz",
+      "role": "selected-tree-manifest",
+      "origin": "selected-function-capture",
+      "bytes": 227826,
+      "sha256": "2993d725a0fc1569e786f8c0a7797447754e5b36c2b9fedf6842795c9af6b105",
+      "decoded": {
+        "bytes": 798628,
+        "sha256": "ab11d9942ea3be01a3ae924ce6e23d90f87ecc73225a247dd6396ef3194fc58d"
+      }
+    },
+    {
+      "path": "oracle/gcc/16.2.0/source-lock.json",
+      "role": "source-lock",
+      "origin": "project-build-record",
+      "bytes": 3953,
+      "sha256": "e2930ecc9748b40e56d6fe09dbe88f21f735953d4e6da50403f2cc0aa5b650cc"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/stripped-recovered-program-model.json",
+      "role": "historical-score-model",
+      "origin": "historical-score-capture",
+      "bytes": 7634939,
+      "sha256": "0c6814473ef9e05d5b9f77c3fea837bc16e0812c4bb0c2e273bd5d695736f379"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/structural-full-export-profile-exporter17.json",
+      "role": "selected-export-profile",
+      "origin": "selected-export-profile",
+      "bytes": 420,
+      "sha256": "56451a51083fbc489559991c06a068f94acb43fd1a20b3cb7524e2ad931a6025"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/surviving-symbol-identity-binding.json",
+      "role": "historical-score-binding",
+      "origin": "historical-score-capture",
+      "bytes": 2740,
+      "sha256": "3293afb3fd547fafb0f84c423b8a971a18bb0a7568f230db3383d7c84b7dd90d"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/surviving-symbol-identity-qualification.json",
+      "role": "historical-score-qualification",
+      "origin": "historical-score-capture",
+      "bytes": 1122,
+      "sha256": "bead696e9755375578e8adbaa67cc432789954acee96b20cf9f621308227552b"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/surviving-symbol-identity.json",
+      "role": "historical-symbol-score",
+      "origin": "historical-score-capture",
+      "bytes": 3156,
+      "sha256": "134358eada97015c1e0ee828f1d9cfb4c20cb8e1f9a2b4bbe84774d36b3f7dfa"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/tag/releases-gcc-16.2.0.payload",
+      "role": "release-tag-payload",
+      "origin": "upstream-release-metadata",
+      "bytes": 163,
+      "sha256": "bfc082efedb5324641d89cbdc3fbce067a2524e4faf69ae6e17fe5eb40b9281a"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/tag/releases-gcc-16.2.0.sig",
+      "role": "release-tag-signature",
+      "origin": "upstream-release-metadata",
+      "bytes": 512,
+      "sha256": "be83e6c296074195bab948872c6249fd2f007c328908530a515b5cde81990eb7"
+    },
+    {
+      "path": "oracle/gcc/16.2.0/toolchain-reproduction.json",
+      "role": "toolchain-reproduction-record",
+      "origin": "project-build-record",
+      "bytes": 1568,
+      "sha256": "5c2c159d7287305159a220a1260f6ff6bffe9ec78bb1cbe2fb24f85b68a7d4de"
+    },
+    {
+      "path": "requirements/oracle-generation.txt",
+      "role": "score-regeneration-dependencies",
+      "origin": "project-oracle",
+      "bytes": 121,
+      "sha256": "90a6e84d3c387f9b731e01854d82e75cc3f85880447b7f3b1110eee8a69c5943"
+    }
+  ]
+}
