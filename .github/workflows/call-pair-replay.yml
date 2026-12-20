@@ -52,11 +52,14 @@ jobs:
           tmp=$(mktemp -d "$GITHUB_WORKSPACE/.call-pair-replay-tmp.XXXXXX") || exit 1
           export TMPDIR="$tmp"
 
-          # No repository code, including inventory discovery, runs before this gate.
-          if git fetch --no-tags --no-recurse-submodules --depth=1 https://github.com/minsago-elite/decomp_thing.git 98597c5f1c2c5865d75a1338761af1715bc8ce77 >"$tmp/fetch.log" 2>&1 \
-            && [ "$(git rev-parse '98597c5f1c2c5865d75a1338761af1715bc8ce77^{tree}' 2>/dev/null)" = 7dc2316e9f0d8d4a014feed10e4a0892c3ec7af5 ]; then
+          # Resolve the sole driver profile from the verified producer tree before running repository code.
+          producer=98597c5f1c2c5865d75a1338761af1715bc8ce77
+          if git fetch --no-tags --no-recurse-submodules --depth=1 https://github.com/minsago-elite/decomp_thing.git "$producer" >"$tmp/fetch.log" 2>&1 \
+            && [ "$(git rev-parse "$producer^{tree}" 2>/dev/null)" = 7dc2316e9f0d8d4a014feed10e4a0892c3ec7af5 ] \
+            && profile=$(git ls-tree -r --full-tree --name-only "$producer" -- oracle/gcc | sed -n 's|/oracle-manifest\.json$||p') \
+            && [[ "$profile" =~ ^oracle/gcc/[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             producer_status=verified
-            if python3 -I -B scripts/verify-machine-call-component-evidence.py oracle/gcc/16.2.0/machine-call-component-v1/evidence.json >"$tmp/component.log" 2>&1; then
+            if python3 -I -B scripts/verify-machine-call-component-evidence.py "$profile/machine-call-component-v1/evidence.json" >"$tmp/component.log" 2>&1; then
               parsed=$(python3 -I -B - "$tmp/component.log" <<'PY'
           import re
           import sys
@@ -82,14 +85,11 @@ jobs:
             fi
 
             if [ -f tests/oracle/test_call_pair_replay_inventory.py ]; then
-              if python3 -B -m unittest discover -s tests/oracle -p 'test_call_pair_replay_inventory.py' -v >"$tmp/inventory.log" 2>&1; then
-                inventory_tests=$(sed -n 's/^Ran \([0-9][0-9]*\) tests\{0,1\}.*/\1/p' "$tmp/inventory.log" | tail -n 1)
-                if [[ "${inventory_tests:-}" =~ ^[0-9]+$ ]] && [ "$inventory_tests" -gt 0 ]; then
-                  inventory_status=passed
-                else
-                  inventory_status=failed
-                  inventory_tests=0
-                fi
+              inventory_exit=0
+              python3 -B -m unittest discover -s tests/oracle -p 'test_call_pair_replay_inventory.py' -v >"$tmp/inventory.log" 2>&1 || inventory_exit=$?
+              inventory_tests=$(sed -nE 's/^Ran ([0-9]{1,9}) tests? in .*/\1/p' "$tmp/inventory.log" | tail -n 1)
+              if [ "$inventory_exit" -eq 0 ] && [ "${inventory_tests:-0}" -gt 0 ]; then
+                inventory_status=passed
               else
                 inventory_status=failed
               fi
@@ -123,13 +123,11 @@ jobs:
           if [[ "$GITHUB_SHA" =~ ^[0-9a-fA-F]{40,64}$ ]]; then revision=$GITHUB_SHA; fi
           python_version=unavailable
           git_version=unavailable
-          if command -v python3 >/dev/null 2>&1; then
-            candidate=$(python3 --version 2>/dev/null | awk 'NR == 1 {print $2}')
-            if valid_version "${candidate:-}"; then python_version=$candidate; fi
+          if candidate=$(python3 --version 2>/dev/null | awk 'NR == 1 {print $2}') && valid_version "$candidate"; then
+            python_version=$candidate
           fi
-          if command -v git >/dev/null 2>&1; then
-            candidate=$(git --version 2>/dev/null | awk 'NR == 1 {print $3}')
-            if valid_version "${candidate:-}"; then git_version=$candidate; fi
+          if candidate=$(git --version 2>/dev/null | awk 'NR == 1 {print $3}') && valid_version "$candidate"; then
+            git_version=$candidate
           fi
 
           producer_status='${{ steps.checks.outputs.producer_status }}'
