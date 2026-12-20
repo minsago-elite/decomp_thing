@@ -139,8 +139,9 @@ same witnesses cover 4,548 of 5,536.
 - **Sites by disposition** follow the root of each site. The retained and
   removed maps omit zero counts. For example, the all-roots view has an
   empty `removedByDisposition` map because it removes no sites.
-- **Historical site data** is unavailable (#2131): no per-site records, no
-  reference-side repeats. Only the witness side has repeated sites.
+- **Historical site data.** The retained historical pair lists lack site
+  records (#2131), so reference-side repetition is unknown. Repeated sites
+  are observable only on the machine witness side.
 
 ## Limits and observations
 

@@ -2,8 +2,8 @@
 
 Synthetic cases exercise the analysis core on its own. The real retained case
 reads only development evidence already in the repository and needs the same
-machine producer commit as the #2131 tests; nothing is captured, decoded or
-fetched and no study or external history is read.
+machine producer commit as the #2131 tests. The replay checks optional study
+and external history when available locally. Nothing is fetched or captured.
 """
 
 from __future__ import annotations
@@ -319,6 +319,18 @@ class RealCase(unittest.TestCase):
         mixed["policies"]["omit-either"]["machineOnly"]["denominators"]["knownPositives"] = 4548
         with self.assertRaisesRegex(OverlapError, "left the fixed historical total"):
             overlap.check_frames(mixed["policies"], mixed["crossTabs"]["denominators"])
+
+    def test_unknown_witness_ratios_use_their_own_denominators_and_same_numerator(self) -> None:
+        policies = self.result["policies"]
+        either = policies["omit-either"]
+        self.assertEqual(either["machineOnly"]["unknownWitnessed"], {"numerator": 724, "denominator": 1358})
+        self.assertEqual(either["symmetric"]["unknownWitnessed"], {"numerator": 724, "denominator": 760})
+        for key, value, message in (("denominator", 760, "machine-only unknown ratio"),
+                                    ("numerator", 723, "unknown numerators must agree")):
+            mixed = json.loads(json.dumps(policies))
+            mixed["omit-either"]["machineOnly"]["unknownWitnessed"][key] = value
+            with self.subTest(key), self.assertRaisesRegex(OverlapError, message):
+                overlap.check_frames(mixed, self.result["crossTabs"]["denominators"])
 
     def test_replay_inputs_are_bound_to_the_verified_measurement(self) -> None:
         measurement, inputs, model = self.retained

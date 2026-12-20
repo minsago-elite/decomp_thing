@@ -417,9 +417,11 @@ def check_frames(policies: dict[str, Any], fixed: dict[str, int]) -> None:
                            ("eligibleClaims", fixed["eligibleClaims"]), ("excludedPairs", fixed["excludedPairs"])):
             check(machine["denominators"][key] == value, f"{name}: machine-only denominator {key} left the fixed historical total")
         check(machine["knownWitnessed"]["denominator"] == fixed["knownPositives"], f"{name}: machine-only known ratio")
+        check(machine["unknownWitnessed"]["denominator"] == fixed["unknownClaims"], f"{name}: machine-only unknown ratio")
         check(symmetric["knownWitnessed"]["denominator"] == symmetric["denominators"]["knownPositives"], f"{name}: symmetric known ratio")
         check(symmetric["unknownWitnessed"]["denominator"] == symmetric["denominators"]["unknownClaims"], f"{name}: symmetric unknown ratio")
         check(machine["knownWitnessed"]["numerator"] == symmetric["knownWitnessed"]["numerator"], f"{name}: numerators must agree")
+        check(machine["unknownWitnessed"]["numerator"] == symmetric["unknownWitnessed"]["numerator"], f"{name}: unknown numerators must agree")
         check(symmetric["denominators"]["eligibleClaims"] == policy["distinctPairs"]["retainedByStatus"]["matched"] +
               policy["distinctPairs"]["retainedByStatus"]["unknown"] + policy["distinctPairs"]["retainedByStatus"]["fabricated"],
               f"{name}: symmetric eligible claims")
