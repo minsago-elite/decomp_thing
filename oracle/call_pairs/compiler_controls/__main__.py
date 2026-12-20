@@ -13,7 +13,7 @@ from oracle.call_pairs.toolchain.__main__ import (
     _BUILD, local_path, read_json, read_registration, receipt, separate, write_new,
 )
 from oracle.call_pairs.toolchain.environment import guest_path
-from oracle.call_pairs.toolchain.metadata import VerificationError, require
+from oracle.call_pairs.toolchain.metadata import VerificationError, encode, require
 from oracle.elf_oracle import VerificationError as ElfVerificationError
 from .capture import (
     DATA, VARIANTS, capture_attempt, compare_identities, file_identity, recipe, registered_control,
@@ -40,7 +40,7 @@ def audit_attempt(attempt, output, root, receipt_path, control, pin, expected, d
     }
     for field, registered in summaries.items():
         require(field in record, f"capture summary missing {field}")
-        require(record[field] == registered, f"capture summary differs in {field}")
+        require(encode(record[field]) == encode(registered), f"capture summary differs in {field}")
     require((record["driver"], record["optimization"], record["variant"]) == (driver, opt, variant)
             and record["bindings"] == expected["bindings"]
             and record["toolchain_files"] == expected["files"]

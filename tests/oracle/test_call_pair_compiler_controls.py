@@ -8,16 +8,19 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from elftools.common.exceptions import DWARFError, ELFError
+
+from oracle.call_pairs.compiler_controls import __main__ as controls, capture
 from oracle.call_pairs.compiler_controls.__main__ import audit_attempt, compare_capture
 from oracle.call_pairs.compiler_controls.capture import (
     DATA, file_identity, inventory, recipe, registered_control, run_logged, sandbox_command,
     selected_tools, verify_binding,
 )
 from oracle.call_pairs.compiler_controls.evidence import (
-    Instruction, associate_inspection, direct_calls, listing_calls, loaded_differences, placement, positive_only,
+    Instruction, direct_calls, inspect_dwarf, listing_calls, loaded_differences, placement, positive_only,
     raw_sites, reconcile_calls, verify_final_call, verify_twins,
 )
-from oracle.call_pairs.toolchain.__main__ import _BUILD, read_registration, write_new
+from oracle.call_pairs.toolchain.__main__ import _BUILD, read_registration, receipt, write_new
 from oracle.call_pairs.toolchain.metadata import VerificationError
 
 
@@ -112,14 +115,33 @@ class CompilerControlCoordinatesTest(unittest.TestCase):
         machine = [{"instruction_pc": 0x1005, "return_pc": 0x100a, "target": "target"}]
         self.assertEqual(reconcile_calls(machine, sites)[0]["status"], "associated")
 
-        completed_empty = associate_inspection(machine, [])
-        failed_census = associate_inspection(machine, [], "fixture DWARF failure")
-        self.assertEqual(completed_empty[0]["reason"], "missing typed call-site record")
-        self.assertEqual(failed_census[0]["reason"],
-                         "DWARF inspection unavailable: fixture DWARF failure")
-        for rows in (completed_empty, failed_census):
-            self.assertEqual(rows[0]["status"], "unproved")
-            self.assertEqual(positive_only(rows)["verified_negatives"], [])
+        def inspect():
+            return inspect_dwarf(Elf(), control_caller, [control_target], bindings, machine)
+
+        self.assertEqual(sites[0]["definition_die"], target.offset)
+        duplicate = copy.copy(target)
+        duplicate.offset += 1
+        with patch.object(target_unit, "dies", [target, duplicate]):
+            ambiguous = inspect()
+        self.assertIn("ambiguous concrete DWARF subprogram", ambiguous["dwarf_error"])
+        self.assertEqual(ambiguous["calls"][0]["status"], "unproved")
+        self.assertEqual(ambiguous["scope"]["verified_negatives"], [])
+
+        with patch.object(caller, "children", []), patch.object(caller_unit, "dies", [caller, declaration]):
+            empty = inspect()
+        self.assertIsNone(empty["dwarf_error"])
+        self.assertEqual(empty["calls"][0]["reason"], "missing typed call-site record")
+        self.assertEqual(empty["calls"][0]["status"], "unproved")
+        self.assertEqual(empty["scope"]["verified_negatives"], [])
+        for error in (DWARFError, ELFError):
+            with self.subTest(failure=error), patch.object(
+                    site, "get_DIE_from_attribute", side_effect=error("fixture DWARF failure")):
+                failed = inspect()
+                self.assertEqual(failed["dwarf_error"], "fixture DWARF failure")
+                self.assertEqual(failed["calls"][0]["reason"],
+                                 "DWARF inspection unavailable: fixture DWARF failure")
+                self.assertEqual(failed["calls"][0]["status"], "unproved")
+                self.assertEqual(failed["scope"]["verified_negatives"], [])
 
         mutations = {
             "tag": lambda: setattr(site, "tag", "DW_TAG_GNU_call_site"),
@@ -305,78 +327,94 @@ class CompilerControlCaptureTest(unittest.TestCase):
                        before_launch=lambda: order.append("check"))
         self.assertEqual(order, ["check", "dispatch"])
 
-    def test_root_receipt_check_runs_at_dispatch_use_time(self):
-        from oracle.call_pairs.compiler_controls import capture
+    def fixture_root(self):
+        # Isolate host discovery, which can also use subprocess.run for uname.
+        host = patch.object(capture, "platform")
+        self.addCleanup(host.stop)
+        host.start().uname.return_value._asdict.return_value = {"system": "Linux"}
+        root = self.scratch / "root"
+        canonical = next(path for path in self.expected["files"] if path.endswith("/clang"))
+        driver = root / self.pin["drivers"]["clang-c"][0].lstrip("/")
+        driver.parent.mkdir(parents=True)
+        target = root / canonical.lstrip("/")
+        target.parent.mkdir(parents=True)
+        target.touch()
+        driver.symlink_to(canonical)
+        proof = self.scratch / "receipt.json"
+        write_new(proof, receipt(root, self.expected))
+        return root, proof
 
-        order = []
-        with patch.object(capture, "check_root", side_effect=lambda *args: order.append("root receipt")), \
-             patch.object(capture.subprocess, "run", side_effect=lambda *args, **kwargs: (
-                 order.append("sandbox dispatch") or subprocess.CompletedProcess(args, 0))):
-            run_logged(["bwrap", "--"], self.scratch, "root-check",
-                       before_launch=lambda: capture.check_root(Path("root"), Path("receipt"), {}))
-        self.assertEqual(order, ["root receipt", "sandbox dispatch"])
+    def test_root_receipt_check_runs_at_dispatch_use_time(self):
+        root, proof = self.fixture_root()
+        proof.write_text("{}")
+        with patch.object(capture.subprocess, "run") as launch:
+            record = capture.capture_attempt(root, proof, self.expected, self.pin, self.control,
+                                             "clang-c", "-O2", "rebuild", self.scratch / "attempt")
+        launch.assert_not_called()
+        self.assertEqual(record["status"], "unavailable")
+        self.assertIn("replay receipt differs", record["error"])
 
     def test_audit_requires_each_redundant_registration_summary(self):
-        from oracle.call_pairs.compiler_controls import __main__ as controls
+        root, proof = self.fixture_root()
+        attempt = self.scratch / "attempt"
+        steps = recipe(self.control, self.pin, self.expected, "clang-c", "-O2", "rebuild")
+        order = []
 
-        summary = {
-            "signed_release": self.pin["release"],
-            "signed_index": self.pin["index"],
-            "required_fingerprints": [
-                {key: item[key] for key in ("primary", "signer")} for item in self.pin["keys"]
-            ],
-            "toolchain_runtime": self.expected["runtime"],
-        }
-        control = json.loads((DATA / "control.json").read_text())
-        record = {**summary, "driver": "clang-c", "optimization": "-O2",
-                  "variant": "measured", "bindings": self.expected["bindings"],
-                  "toolchain_files": self.expected["files"], "versions": self.expected["versions"],
-                  "root": "/root", "receipt": str(self.scratch / "receipt"),
-                  "receipt_identity": {"sha256": "fixture"}, "control_profile": {"sha256": "fixture"},
-                  "files": {source["path"]: {"sha256": source["sha256"]}
-                            for source in json.loads((DATA / "control.json").read_text())["sources"]},
-                  "steps": []}
-        registered_driver = next(iter(self.expected["files"]))
-        record["driver_identity"] = {"canonical": registered_driver,
-                                     "identity": self.expected["files"][registered_driver]}
-        with patch.object(controls, "read_json", side_effect=[record, {}]), \
-             patch.object(controls, "recipe", return_value=[]), \
-             patch.object(controls, "verify_binding"), \
-             patch.object(controls, "guest_path", return_value=registered_driver), \
-             patch.object(controls, "file_identity", return_value={"sha256": "fixture"}), \
-             patch.object(controls, "local_path", return_value=self.scratch / "receipt"), \
-             patch.object(controls, "receipt", return_value={}), \
-             patch.object(controls, "loaded_image", return_value={}), \
-             patch.object(controls, "verify_twins"), \
-             patch.object(controls, "inspect_calls", return_value={}):
-            attempt = self.scratch / "attempt"
-            attempt.mkdir()
-            (attempt / "capture.json").touch()
-            audit_attempt(attempt, self.scratch, Path("/root"), self.scratch / "receipt",
-                          control, self.pin, self.expected, "clang-c", "-O2", "measured")
+        def dispatch(command, **kwargs):
+            stage, args, _, outputs = steps[len(order) // 2]
+            self.assertEqual(command, sandbox_command(root, attempt / "work", args))
+            order.append(stage)
+            for name in outputs:
+                (attempt / "work" / name).write_text(name)
+            return subprocess.CompletedProcess(command, 0)
 
-        for field in summary:
-            with self.subTest(field=field, variant="missing"):
-                changed = {key: value for key, value in summary.items() if key != field}
-                with patch.object(controls, "read_json", return_value=changed):
-                    with self.assertRaisesRegex(VerificationError, field):
-                        audit_attempt(attempt, self.scratch, Path("/root"), self.scratch / "receipt",
-                                      control, self.pin, self.expected, "clang-c", "-O2", "measured")
-            with self.subTest(field=field, variant="changed"):
-                changed = {**summary, field: "changed"}
-                with patch.object(controls, "read_json", return_value=changed):
-                    with self.assertRaisesRegex(VerificationError, field):
-                        audit_attempt(attempt, self.scratch, Path("/root"), self.scratch / "receipt",
-                                      control, self.pin, self.expected, "clang-c", "-O2", "measured")
+        def check(*args):
+            self.assertEqual(args, (root, proof, self.expected))
+            order.append("receipt")
+
+        def audit():
+            return audit_attempt(attempt, self.scratch, root, proof, self.control, self.pin,
+                                 self.expected, "clang-c", "-O2", "rebuild")
+
+        # Only the external commands, installed root and their output readers are synthetic.
+        with patch.object(capture, "check_root", side_effect=check), \
+             patch.object(capture.subprocess, "run", side_effect=dispatch), \
+             patch.object(capture, "selected_tools", return_value={}):
+            record = capture.capture_attempt(root, proof, self.expected, self.pin, self.control,
+                                             "clang-c", "-O2", "rebuild", attempt)
+        self.assertEqual(order, [item for step in steps for item in ("receipt", step[0])])
+        with patch.object(controls, "selected_tools", return_value={}), \
+             patch.object(controls, "loaded_image", return_value={}), patch.object(controls, "verify_twins"):
+            self.assertEqual(audit()[0], record)
+            for field in ("signed_release", "signed_index", "required_fingerprints", "toolchain_runtime"):
+                for change in ("missing", "changed"):
+                    with self.subTest(field=field, change=change):
+                        changed = record.copy()
+                        if change == "missing":
+                            del changed[field]
+                        else:
+                            changed[field] = type(record[field])()
+                        (attempt / "capture.json").write_text(json.dumps(changed))
+                        with self.assertRaisesRegex(VerificationError, field):
+                            audit()
+            # A numeric type change can compare equal in Python but alters the pinned JSON.
+            changed = copy.deepcopy(record)
+            changed["signed_release"]["size"] = float(changed["signed_release"]["size"])
+            (attempt / "capture.json").write_text(json.dumps(changed))
+            with self.assertRaisesRegex(VerificationError, "signed_release"):
+                audit()
 
     def test_sandbox_has_one_working_directory_and_retains_isolation(self):
         command = sandbox_command(Path("/root"), Path("/attempt/work"), ["compiler", "x.c"])
         self.assertEqual(command.count("--chdir"), 1)
-        self.assertEqual(command[command.index("--chdir") + 1], "/work")
-        self.assertEqual(command[-3:], ["--", "compiler", "x.c"])
-        self.assertIn("--ro-bind", command)
-        self.assertIn("--unshare-all", command)
-        self.assertIn("--bind", command)
+        self.assertEqual(command.count("--bind"), 1)
+        self.assertNotIn("--share-net", command)
+        self.assertEqual(command[:command.index("--setenv")], [
+            "bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+            "--cap-drop", "ALL", "--ro-bind", "/root", "/", "--proc", "/proc",
+            "--dev", "/dev", "--tmpfs", "/tmp"])
+        self.assertEqual(command[command.index("--bind"):], [
+            "--bind", "/attempt/work", "/work", "--chdir", "/work", "--", "compiler", "x.c"])
 
     def test_mixed_same_size_artifact_rejected_before_inspection(self):
         root = self.scratch / "root"

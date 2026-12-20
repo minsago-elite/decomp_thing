@@ -9,7 +9,7 @@ import re
 import shutil
 import struct
 
-from elftools.common.exceptions import ELFError
+from elftools.common.exceptions import DWARFError, ELFError
 from elftools.dwarf.descriptions import describe_form_class
 from elftools.elf.elffile import ELFFile
 from elftools.elf.enums import ENUM_RELOC_TYPE_x64
@@ -431,7 +431,7 @@ def raw_sites(elf, caller, targets, bindings):
             row["definition_die"] = definition.offset
             row["definition_cu"] = definition.cu.cu_offset
             row["status"] = "typed"
-        except (ELFError, VerificationError, ValueError, KeyError) as exc:
+        except (VerificationError, ValueError, KeyError) as exc:
             row["reason"] = str(exc)
     # Keep nested sites visible but unsupported by this direct-child control.
     direct_ids = {row["die"] for row in sites}
@@ -493,13 +493,19 @@ def positive_only(calls):
     }
 
 
-def associate_inspection(calls, sites, dwarf_error=None):
-    associations = reconcile_calls(calls, sites)
-    if dwarf_error is not None:
-        for association in associations:
-            association["status"] = "unproved"
-            association["reason"] = f"DWARF inspection unavailable: {dwarf_error}"
-    return associations
+def inspect_dwarf(linked, caller, targets, bindings, calls):
+    try:
+        sites, all_calls, parent = raw_sites(linked, caller, targets, bindings)
+    except (DWARFError, ELFError, VerificationError, ValueError, KeyError) as exc:
+        sites, all_calls, parent, dwarf_error = [], None, None, str(exc)
+        associations = [{**call, "status": "unproved",
+                         "reason": f"DWARF inspection unavailable: {exc}"} for call in calls]
+    else:
+        dwarf_error = None
+        associations = reconcile_calls(calls, sites)
+    return {"caller": caller, "caller_die": parent, "dwarf_all_calls_flag": all_calls,
+            "dwarf_error": dwarf_error, "raw_sites": sites, "calls": associations,
+            "scope": positive_only(associations)}
 
 
 def inspect_calls(attempt, output, control):
@@ -579,12 +585,4 @@ def inspect_calls(attempt, output, control):
                           "object_bytes": original.raw.hex(), "linked_bytes": final.raw.hex()})
         require(Counter(call["target"] for call in calls) == Counter(placed_targets.keys()),
                 "machine call census differs from authored control")
-        try:
-            sites, all_calls, parent = raw_sites(linked, caller, control["targets"], bindings)
-            dwarf_error = None
-        except (ELFError, VerificationError, ValueError, KeyError) as exc:
-            sites, all_calls, parent, dwarf_error = [], None, None, str(exc)
-        associations = associate_inspection(calls, sites, dwarf_error)
-        return {"caller": caller, "caller_die": parent, "dwarf_all_calls_flag": all_calls,
-                "dwarf_error": dwarf_error, "raw_sites": sites, "calls": associations,
-                "scope": positive_only(associations)}
+        return inspect_dwarf(linked, caller, control["targets"], bindings, calls)
