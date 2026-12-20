@@ -133,7 +133,7 @@ class EnumerationTests(unittest.TestCase):
                    source("conflict", parts=[(A, 3, "conflict.tar.gz"), (B, 5, "conflict.tar.gz")])]
         binaries = [binary(name) for name in ("native", "over", "zero", "tie", "conflict")]
         source_paths = [
-            "one.C\tnative\n", "one.C\tnative\n", "two.c\tnative\n", "debian/tests/a.c\tnative,zero\n",
+            ".C\tnative\n", ".C\tnative\n", "two.c\tnative\n", "debian/tests/a.c\tnative,zero\n",
             "upper.CPP\tzero\n", "main.c\tover,conflict,tie\n",
             "with spaces.cc\ttie\n", "another.cxx\ttie\n", "last.cpp\ttie\n",
         ]

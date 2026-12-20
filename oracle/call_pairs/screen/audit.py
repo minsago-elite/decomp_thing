@@ -91,7 +91,7 @@ def candidates(streams):
             program_sources.add(name)
 
     c_units, cpp_units = defaultdict(set), defaultdict(set)
-    path_pattern = re.compile(rb"(?!debian/)(.+\.([cC]|cc|cpp|cxx))\t([a-z0-9][a-z0-9+.\-]*(?:,[a-z0-9][a-z0-9+.\-]*)*)\n?$")
+    path_pattern = re.compile(rb"(?!debian/)(.*\.([cC]|cc|cpp|cxx))\t([a-z0-9][a-z0-9+.\-]*(?:,[a-z0-9][a-z0-9+.\-]*)*)\n?$")
     for line in gzip.GzipFile(fileobj=streams[SOURCE_CONTENTS]):
         match = path_pattern.fullmatch(line)
         if match:
