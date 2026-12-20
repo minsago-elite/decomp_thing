@@ -35,6 +35,9 @@ verification log includes GnuPG's machine-readable status. Acquisition uses a
 bounded retry followed by the same import on the archive fallback where
 available. The index also has a SHA-256 by-hash fallback. Every accepted
 download must match its exact commitment.
+If the archive key endpoint is unavailable, use the independently tested
+[manual pinned-key fallback](https://github.com/minsago-elite/decomp_thing/issues/2142#issuecomment-7892512420)
+to populate the acquisition directory, then verify it offline.
 
 [packages.lock.json](packages.lock.json) records 60 packages and 136,037,300
 compressed bytes, rooted at GCC and G++ 14, Clang 19 and GNU binutils. Replay
@@ -68,15 +71,17 @@ python3 -B -m oracle.call_pairs.toolchain acquire "$state/inputs" \
 unshare -Urn -- python3 -B -m oracle.call_pairs.toolchain verify "$state/inputs" \
   > "$state/offline-inputs.log" 2>&1
 unshare -Urn -- python3 -B -m oracle.call_pairs.toolchain replay \
-  "$state/inputs" "$state/root-a" "$state/observed-a.json" \
+  "$state/inputs" "$state/root-a" "$state/receipt-a.json" \
   > "$state/replay-a.log" 2>&1
 unshare -Urn -- python3 -B -m oracle.call_pairs.toolchain replay \
-  "$state/inputs" "$state/root-b" "$state/observed-b.json" \
+  "$state/inputs" "$state/root-b" "$state/receipt-b.json" \
   > "$state/replay-b.log" 2>&1
-cmp "$state/observed-a.json" "$state/observed-b.json"
-cmp "$state/observed-a.json" benchmarks/call-pairs/development/toolchain/observed.lock.json
+for copy in a b; do
+  unshare -Urn -- python3 -B -m oracle.call_pairs.toolchain check \
+    "$state/root-$copy" "$state/receipt-$copy.json"
+done
 diff -qr --no-dereference "$state/root-a" "$state/root-b"
-sha256sum "$state"/observed-*.json
+sha256sum benchmarks/call-pairs/development/toolchain/observed.lock.json
 
 python3 -B -m unittest discover -s tests/oracle -p 'test_call_pair_toolchain.py' -v
 python3 -B scripts/check-generic-leakage.py --json
@@ -84,13 +89,23 @@ git diff --check 22733cafcf563bec93ad347a1f2793a07da3c49a
 git diff --check
 ```
 
-Use new root and report names on a rerun. Each replay verifies all archive
+Use new root and receipt names on a rerun. Each replay verifies all archive
 bytes before extraction and checks each archive's binary control identity.
-Any acquisition, verification, construction or observation failure leaves
-that environment unavailable. A failed construction is retained under its
-original name. The fixture tests exercise the verifier boundary using
-authored status and metadata records. A registered-input replay uses real
-GnuPG and runs wholly in the offline namespace shown above.
+It writes a receipt only after matching the committed observation. The
+receipt binds the observation digest to the local root directory's device
+and inode. The two successful replays print the same observation digest.
+Keep each receipt with its own root. Check and dispatch reject missing
+or invalid receipts, copied roots without their own replay receipt, and
+paths that overlap the root or authentication scratch. A partial
+construction can be retained under its original name for diagnosis.
+
+Run the discovery command above on Ubuntu with Python 3.12 and GnuPG for
+the bounded CI check. Discovery must have zero skips. The tests use a fresh
+key in a short, private directory under `build/`, with real GnuPG verification
+of a miniature release and its rejection cases. They also exercise authored
+metadata and tool selection records, and the check and dispatch paths
+against small trees. The fixtures require no network, package downloads,
+root privileges, or mounts.
 
 The unpacker uses verified package data only. It supplies the merged-`/usr`
 aliases `/bin`, `/sbin`, `/lib` and `/lib64` and creates empty mountpoints.
@@ -113,40 +128,41 @@ and address randomization. The driver traces are dry runs at both registered
 optimization levels. An empty-input preprocessing probe reports header
 lookup. GCC's `collect2 --version` probe confirms BFD selection without a link.
 
-## Invoke the profiles in the later control runner
+The observation also binds the exact profile and package lock bytes and a
+SHA-256 manifest of the whole unpacked root. The scan hashes paths and entry
+types, permission modes, file sizes and SHA-256s, and literal symlink targets
+including the merged-`/usr` aliases. It visits each directory before its
+children in bytewise name order, without following symlinks. Each entry is
+encoded as one compact JSON line. Owners and timestamps are omitted. Keep
+the checked root in a dedicated directory under exclusive control during
+use. The guest mount is read-only and another host process with write access
+can still change the directory.
 
-Use a root from a successful replay and bind only a dedicated, checkout-local
-control directory at `/work`. For later use under #2136, the Bash function
-below takes the verified root, the control directory, a profile name from
-`profile.json`, an optimization level, and the runner's guest-path arguments.
-Use `gcc-c`, `gcc-cxx`, `clang-c`, or `clang-cxx`. Pass inputs and outputs using
-`/work/...` guest paths. Keep the registered selection and flags intact when
-adding capture options.
+The registered replays used one Gentoo Linux x86-64 host with kernel
+7.3.7, Python 3.14.11, GnuPG 2.5.25, libarchive/bsdtar 3.8.11,
+GNU readelf 2.47.0, bubblewrap 0.13.0 and util-linux 2.42.4. The local
+comparison used GNU diffutils 3.12 and coreutils 9.12. The two fresh
+roots establish repeatability on that host. A bounded fixture run on
+Ubuntu 24.04 with Python 3.12 checks verifier compatibility.
+
+## Check a root and identify its compiler profiles
+
+`check` rescans the entire root against the committed observation and
+checks its replay receipt. `run` performs the same check immediately
+before starting bubblewrap. It accepts the four profile names in
+`profile.json`, one of the registered optimization levels, and the
+`--version` probe. Use the state directory created above.
 
 ```sh
-run_profile() {
-  python3 -B - "$@" <<'PY'
-import json
-from pathlib import Path
-import subprocess
-import sys
-
-from oracle.call_pairs.toolchain.environment import sandbox
-
-root, work, profile, optimization, *arguments = sys.argv[1:]
-data = Path("benchmarks/call-pairs/development/toolchain/profile.json")
-pin = json.loads(data.read_text())
-if optimization not in pin["optimizations"]:
-    raise SystemExit("unregistered optimization")
-command = [*pin["drivers"][profile], *pin["common_flags"], optimization, *arguments]
-subprocess.run([*sandbox(Path(root).resolve()), "--bind", str(Path(work).resolve()),
-                "/work", "--chdir", "/work", "--", *command], check=True)
-PY
-}
+unshare -Urn -- python3 -B -m oracle.call_pairs.toolchain run \
+  "$state/root-a" "$state/receipt-a.json" gcc-c --optimization=-O0 --version
+unshare -Urn -- python3 -B -m oracle.call_pairs.toolchain run \
+  "$state/root-a" "$state/receipt-a.json" clang-c --optimization=-O2 --version
 ```
 
 Both GCC language drivers use `-B/usr/bin/ -fuse-ld=bfd`. Both Clang language
 drivers use `-fno-integrated-as`, the locked GCC installation, and an absolute
-BFD linker path. Use `/usr/bin/x86_64-linux-gnu-strip` inside the same sandbox
-for the later strip step. Compilation, linking, stripping and capture
-interpretation belong to the authored control run.
+BFD linker path. The later #2136 control runner can reuse the check and
+dispatch path with a dedicated, checkout-local directory at `/work`.
+That work owns the measured invocations and the use of the locked
+`/usr/bin/x86_64-linux-gnu-strip`.

@@ -1,6 +1,7 @@
-"""Acquire or replay the registered call-pair development toolchain."""
+"""Acquire, replay, or check the registered call-pair development toolchain."""
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -10,9 +11,10 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from itertools import combinations
 from pathlib import Path
 
-from .environment import construct, observe
+from .environment import construct, observe, root_digest, sandbox
 from .metadata import (VerificationError, authenticate, check_file, check_lock, check_packages,
                        encode, package_file, require, resolve)
 
@@ -27,7 +29,9 @@ def read_json(path):
 
 
 def local_path(argument):
-    path = Path(argument).resolve()
+    supplied = Path(argument)
+    require(not supplied.is_symlink(), f"path must not be a symlink: {supplied}")
+    path = supplied.resolve()
     require(path.is_relative_to(_BUILD) and path != _BUILD, f"path must be under {_BUILD}: {path}")
     return path
 
@@ -103,48 +107,124 @@ def write_new(path, value):
         stream.write(encode(value))
 
 
-def replay(inputs, pin, lock, scratch, root, report):
+def separate(*paths):
+    for left, right in combinations(paths, 2):
+        require(not left.is_relative_to(right) and not right.is_relative_to(left),
+                f"paths overlap: {left} and {right}")
+
+
+def read_registration():
+    expected = read_json(_DATA / "observed.lock.json")
+    bindings = expected.get("bindings")
+    require(expected.get("schema") == 2 and isinstance(bindings, dict),
+            "expected a version 2 committed observation with root and input bindings")
+    records = []
+    for name, filename in (("profile", "profile.json"), ("packages", "packages.lock.json")):
+        data = (_DATA / filename).read_bytes()
+        commitment = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        require(bindings.get(name) == commitment, f"{filename} differs from committed observation")
+        records.append(json.loads(data))
+    return expected, *records
+
+
+def check_manifest(root, expected):
+    require(root_digest(root) == expected["bindings"].get("root_sha256"),
+            "root manifest differs from committed observation")
+
+
+def receipt(root, expected):
+    info = root.lstat()
+    return {"schema": 1, "device": info.st_dev, "inode": info.st_ino,
+            "observation_sha256": hashlib.sha256(encode(expected).encode("utf-8")).hexdigest()}
+
+
+def replay(inputs, pin, lock, scratch, root, report, expected):
     require(not root.exists() and not report.exists(), "replay requires a new root and report")
-    require(not root.is_relative_to(inputs) and not inputs.is_relative_to(root),
-            "replay root and acquisition directory must be separate")
     verified = verify_inputs(inputs, pin, lock, scratch)
     owners = construct(root, inputs, verified)
-    result = observe(root, owners, pin)
-    write_new(report, result)
-    expected = read_json(_DATA / "observed.lock.json")
-    for component in expected.keys() | result.keys():
-        require(result.get(component) == expected.get(component),
-                f"offline tool observations differ in {component}; inspect {report}")
-    print(f"verified tool observations: {report}", flush=True)
+    check_manifest(root, expected)
+    proof = receipt(root, expected)
+    result = {**observe(root, owners, pin), "schema": 2, "bindings": expected["bindings"]}
+    for component in sorted(expected.keys() | result.keys()):
+        require(component in expected and component in result
+                and result[component] == expected[component],
+                f"offline tool observations differ in {component}")
+    check_manifest(root, expected)
+    require(proof == receipt(root, expected), "root was replaced during replay")
+    write_new(report, proof)
+    print(f"verified tool observation {proof['observation_sha256']}: {report}", flush=True)
+
+
+def check_root(root, report, expected):
+    proof = receipt(root, expected)
+    require(report.is_file() and not report.is_symlink(), f"missing replay receipt: {report}")
+    commitment = encode(proof).encode("utf-8")
+    with report.open("rb") as stream:
+        require(stream.read(len(commitment) + 1) == commitment,
+                "replay receipt differs from root identity or committed observation")
+    check_manifest(root, expected)
+    require(proof == receipt(root, expected), "root was replaced during verification")
+    return proof
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    for action in ("acquire", "verify", "replay"):
+    for action in ("acquire", "verify"):
+        commands.add_parser(action).add_argument("inputs")
+    for action in ("replay", "check", "run"):
         command = commands.add_parser(action)
-        command.add_argument("inputs")
         if action == "replay":
-            command.add_argument("root")
-            command.add_argument("report")
+            command.add_argument("inputs")
+        command.add_argument("root")
+        command.add_argument("report")
+        if action == "run":
+            command.add_argument("profile")
+            command.add_argument("--optimization", required=True)
+            command.add_argument("--version", action="store_true", required=True,
+                                 help="run the driver identification probe")
     args = parser.parse_args()
     started = time.monotonic()
     try:
         require(platform.system() == "Linux" and platform.machine() == "x86_64",
                 "the registered toolchain requires Linux x86-64")
         os.umask(0o022)
-        inputs = local_path(args.inputs)
         scratch = _BUILD / "call-pair-toolchain-tmp"
         require(scratch.resolve() == scratch, "scratch directory must be worktree-local")
-        scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
-        pin = read_json(_DATA / "profile.json")
-        lock = read_json(_DATA / "packages.lock.json")
-        if args.action == "acquire":
-            acquire(inputs, pin, lock, scratch)
-        elif args.action == "verify":
-            verify_inputs(inputs, pin, lock, scratch)
+        if args.action in ("check", "run"):
+            root, report = local_path(args.root), local_path(args.report)
+            separate(root, report, scratch)
+            expected, pin, _ = read_registration()
+            if args.action == "check":
+                proof = check_root(root, report, expected)
+                print(f"verified tool observation {proof['observation_sha256']}: {root}", flush=True)
+            else:
+                require(args.profile in pin["drivers"], f"unregistered profile: {args.profile}")
+                require(args.optimization in pin["optimizations"],
+                        f"unregistered optimization: {args.optimization}")
+                driver = [*pin["drivers"][args.profile], *pin["common_flags"],
+                          args.optimization, "--version"]
+                command = [*sandbox(root), "--", *driver]
+                check_root(root, report, expected)
+                subprocess.run(command, check=True, stdin=subprocess.DEVNULL, timeout=30)
         else:
-            replay(inputs, pin, lock, scratch, local_path(args.root), local_path(args.report))
+            inputs = local_path(args.inputs)
+            if args.action == "replay":
+                root, report = local_path(args.root), local_path(args.report)
+                separate(root, report, inputs, scratch)
+            else:
+                separate(inputs, scratch)
+            scratch.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if args.action == "replay":
+                expected, pin, lock = read_registration()
+                replay(inputs, pin, lock, scratch, root, report, expected)
+            else:
+                pin = read_json(_DATA / "profile.json")
+                lock = read_json(_DATA / "packages.lock.json")
+                if args.action == "acquire":
+                    acquire(inputs, pin, lock, scratch)
+                else:
+                    verify_inputs(inputs, pin, lock, scratch)
     except (VerificationError, OSError, subprocess.SubprocessError, ValueError) as exc:
         print(f"{args.action} failed: {exc}", file=sys.stderr)
         if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:

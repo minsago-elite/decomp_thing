@@ -1,5 +1,7 @@
 """Construct an unpacked Debian sysroot and observe only its offline toolchain."""
 
+import hashlib
+import json
 import os
 import re
 import shlex
@@ -64,6 +66,30 @@ def construct(root, inputs, lock):
     for mountpoint in ("proc", "dev", "tmp", "work"):
         (root / mountpoint).mkdir()
     return owners
+
+
+def root_digest(root):
+    """Hash every entry without following symlinks or recording owners or times."""
+    manifest = hashlib.sha256()
+
+    def visit(path, relative):
+        mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            entry = ["directory", stat.S_IMODE(mode)]
+        elif stat.S_ISREG(mode):
+            entry = ["file", stat.S_IMODE(mode), identity(path)]
+        else:
+            require(stat.S_ISLNK(mode), f"unsupported root entry: {relative}")
+            entry = ["symlink", os.readlink(path)]
+        line = json.dumps([relative, *entry], sort_keys=True, separators=(",", ":"))
+        manifest.update(line.encode("ascii") + b"\n")
+        if stat.S_ISDIR(mode):
+            for child in sorted(path.iterdir(), key=lambda child: os.fsencode(child.name)):
+                visit(child, child.relative_to(root).as_posix())
+
+    require(stat.S_ISDIR(root.lstat().st_mode), f"root is not a directory: {root}")
+    visit(root, ".")
+    return manifest.hexdigest()
 
 
 def guest_path(root, guest):

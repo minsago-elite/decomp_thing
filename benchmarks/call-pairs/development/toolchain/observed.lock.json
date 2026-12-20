@@ -1,4 +1,15 @@
 {
+  "bindings": {
+    "packages": {
+      "sha256": "d0700a2e3a89856f11b7dfcd901ee4d215fbee3bc05fbd7e0678feac778d88d9",
+      "size": 32494
+    },
+    "profile": {
+      "sha256": "384f17e14e0563f371bc38ee3c6180f263221388f6260a205e8b71005cef66b6",
+      "size": 2383
+    },
+    "root_sha256": "a50ca77d4c04292f09aee0c90a12baa65e25c0101e293ea7045ea68af27489c3"
+  },
   "files": {
     "/usr/bin/x86_64-linux-gnu-as": {
       "package": "binutils-x86-64-linux-gnu",
@@ -479,7 +490,7 @@
       "libc.so.6": "/usr/lib/x86_64-linux-gnu/libc.so.6"
     }
   },
-  "schema": 1,
+  "schema": 2,
   "tools": {
     "/usr/bin/as": "/usr/bin/x86_64-linux-gnu-as",
     "/usr/bin/ld.bfd": "/usr/bin/x86_64-linux-gnu-ld.bfd",
