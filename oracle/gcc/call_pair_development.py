@@ -37,6 +37,7 @@ REPORT_ID = "gcc-driver-call-pair-development-measurement-v1"
 HISTORICAL_SEMANTICS = "gcc-driver-call-edge-score-v2"
 PROFILE_DIRECTORY = "oracle/gcc/16.2.0"
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024
+MAX_INPUT_BYTES = 64 * 1024 * 1024
 OUTPUT_DIRECTORY = "build"
 
 # The bound model of the stored historical scores, and the distinct production
@@ -174,7 +175,8 @@ def read_pinned(path: Path, row: dict[str, Any], role: str) -> bytes:
         if path.resolve(strict=True) != path or not path.is_file():
             raise MeasurementError(f"input {role} must be a regular file without symlinks")
         with path.open("rb") as source:
-            data = source.read(row["bytes"] + 1)
+            # Read past the pinned length so that an oversized substitute is seen whole.
+            data = source.read(MAX_INPUT_BYTES + 1)
     except (OSError, RuntimeError):
         raise MeasurementError(f"cannot read input {role}") from None
     if role == "historical-score-model" and hashlib.sha256(data).hexdigest() == REPLAY_MODEL_SHA256:
