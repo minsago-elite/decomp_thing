@@ -120,9 +120,9 @@ and paired artifact. Confirmatory use requires the reviewed source
 contract and independently witnessed oracle custody under
 [cpe-v1](../../../../docs/decisions/call-pair-evaluation-v1.md).
 These attestations are recorded as unavailable. Agreement and debug
-coverage flags confer zero negative coverage. Both optimized and
-unoptimized rows retain unproved calls. The output grants no reference
-authority, admission or production scoring capability.
+coverage flags confer zero negative coverage. The ledger retains unproved
+calls at either optimization level. Reference authority, admission and
+production scoring capability require separate review and verification.
 
 ## Bounded offline tests
 
