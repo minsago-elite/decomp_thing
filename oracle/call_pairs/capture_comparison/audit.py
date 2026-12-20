@@ -219,7 +219,7 @@ def edge_summary(comparison, axis):
     return result
 
 
-def inspect_new(args, name, driver, cell, variant, expected, pin, control, work_names, output):
+def inspect_matrix(args, name, driver, cell, variant, expected, pin, control, work_names, output, *, historical):
     attempt = args.matrix / name / variant
     opt = cell["optimization"]
     root, receipt = ((args.repeat_root, args.repeat_receipt) if variant == "TLM-repeat"
@@ -230,7 +230,7 @@ def inspect_new(args, name, driver, cell, variant, expected, pin, control, work_
     require(record["root"] == str(root) and record["receipt"] == str(receipt)
             and record["receipt_identity"] == file_identity(receipt), "capture receipt drift")
     effective = verify_steps(attempt, record, recipe(control, pin, expected, driver, opt, variant),
-                             expected, root, attempt / "work")
+                             expected, root, attempt / "work", historical=historical)
     require(all(guest_path(root, row["argv"][0]) == row["canonical"]
                 for commands in effective.values() for row in commands), "effective guest tool identity drift")
     observed = audit_artifacts(attempt, record, effective, work_names)
@@ -313,7 +313,7 @@ def evidence_gate(cell, control, t, repeat, comparison, consistency, original):
     return None
 
 
-def audit_cell(args, name, driver, cell, expected, pin, control, original, output):
+def audit_cell(args, name, driver, cell, expected, pin, control, original, output, *, historical):
     output.mkdir(mode=0o700)
     work_names = [Path(row["path"]).with_suffix(".o").name for row in control["sources"]]
     old, new, failures = {}, {}, {}
@@ -325,8 +325,8 @@ def audit_cell(args, name, driver, cell, expected, pin, control, original, outpu
             failures[f"original-{variant}"] = str(exc)
     for variant in VARIANTS:
         try:
-            new[variant] = inspect_new(args, name, driver, cell, variant, expected, pin, control,
-                                       work_names, output)
+            new[variant] = inspect_matrix(args, name, driver, cell, variant, expected, pin, control,
+                                          work_names, output, historical=historical)
         except ERRORS as exc:
             failures[variant] = str(exc)
     coverage = {}
@@ -386,8 +386,16 @@ def audit_cell(args, name, driver, cell, expected, pin, control, original, outpu
 
 
 def audit(args, expected, pin, control, original):
+    historical_digest = args.historical_matrix_sha256
+    if historical_digest is not None:
+        require(re.fullmatch(r"[0-9a-f]{64}", historical_digest),
+                "expected a lowercase SHA-256 for the historical matrix inventory")
     check_root(args.measured_root, args.measured_receipt, expected)
     check_root(args.repeat_root, args.repeat_receipt, expected)
+    matrix_files = tree_inventory(args.matrix)
+    matrix_seal = hashlib.sha256(inventory_bytes(matrix_files)).hexdigest()
+    if historical_digest is not None:
+        require(matrix_seal == historical_digest, "historical matrix inventory commitment differs")
     original_effective, original_summary = original
     run = read_json(args.matrix / "run.json")
     cells = [name for name, _, _ in call_cells(control)]
@@ -407,8 +415,6 @@ def audit(args, expected, pin, control, original):
         if folder.is_dir():
             require({path.name for path in folder.iterdir()} <= set(VARIANTS),
                     f"unexpected attempt entries: {name}")
-    matrix_files = tree_inventory(args.matrix)
-    matrix_seal = hashlib.sha256(inventory_bytes(matrix_files)).hexdigest()
     args.inspection.mkdir(mode=0o700)
     tools = {}
     for tool in ("objdump", "readelf"):
@@ -421,7 +427,8 @@ def audit(args, expected, pin, control, original):
     cells_report = {}
     for name, driver, cell in call_cells(control):
         cells_report[name] = audit_cell(args, name, driver, cell, expected, pin, control,
-                                        original_effective, args.inspection / name)
+                                        original_effective, args.inspection / name,
+                                        historical=historical_digest is not None)
         print(name, cells_report[name]["state"], flush=True)
     states = Counter(item["state"] for item in cells_report.values())
     decision = ("unavailable" if states["unavailable"] else

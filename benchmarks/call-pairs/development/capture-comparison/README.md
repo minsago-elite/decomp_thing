@@ -55,14 +55,18 @@ unshare -Urn -- python3 -B -m oracle.call_pairs.capture_comparison run \
 ```
 
 The runner verifies the 594-file original inventory, published source and
-tool bindings, inspection records and the original commands before the
-matrix. It retains the plans, logs, receipts, commands, staged artifacts and
-resource observations per attempt. The guest uses the original paths and
-flags. Each dispatch checks its full root and receipt immediately before
-entering the existing bubblewrap sandbox. An incomplete attempt stays in
-place and returns a failing matrix status. The last four independent
-per-setting captures use the separately replayed root. Keep both roots
-and their receipts available during offline replay.
+tool bindings, inspection records and exact historical commands before the
+matrix. That pinned original used `--chdir /tmp` followed by `--chdir /work`.
+New plans and dispatches use the current upstream sandbox constructor. With
+the #2157 correction it emits only `--chdir /work`. Each dispatch checks its
+full root and receipt immediately before entering bubblewrap. The runner
+retains the plans, logs, receipts, commands, staged artifacts and resource
+observations per attempt. An incomplete attempt stays in place and returns a
+failing matrix status. The last four independent per-setting captures use the
+separately replayed root. Keep both roots and their receipts available during
+offline replay.
+
+### Audit a matrix built with the current runner
 
 ```sh
 for copy in a b; do
@@ -82,8 +86,52 @@ for cell in gcc-c-O0 gcc-c-O2 clang-c-O0 clang-c-O2; do
 done
 ```
 
+### Audit either retained matrix from before #2157
+
+Use the matrix's original state path and both verified roots and receipts.
+Set `state` to that directory and `historical_sha256` to its independently
+recorded digest from the table. The digest commits to the full matrix tree,
+including every plan and invocation. It covers compact JSON mapping relative
+POSIX paths to `[size, sha256]`, with sorted keys and one final newline. The
+published commitments are separate from the hashes of formatted inventory
+files. [Independent inventory record](https://github.com/minsago-elite/decomp_thing/issues/2158#issuecomment-7896725455)
+
+| Matrix | Canonical inventory SHA-256 |
+| --- | --- |
+| Candidate B author | `5bd3425c0a3b84a310e9839a81d69a07b1c537dc66d9f55e278f1640671e923f` |
+| Candidate B independent repeat | `636cd5c7668eb53132313474eea9276a5d9a4b63ca4cc44f0e28ddff3b5f49b9` |
+
+```sh
+: "${state:?set state to the retained matrix state directory}"
+: "${historical_sha256:?set the independently recorded matrix digest}"
+rc=0
+unshare -Urn -- python3 -B -m oracle.call_pairs.capture_comparison audit \
+  "$state/acceptance" "$state/acceptance-inventory-v1.json" "$state/matrix" \
+  "$state/root-measured" "$state/receipt-measured.json" \
+  "$state/root-repeat" "$state/receipt-repeat.json" \
+  --historical-matrix-sha256 "$historical_sha256" \
+  --inspection "$state/audit-historical" || rc=$?
+test "$rc" -eq 1
+```
+
+The historical option is audit-only. A matching inventory digest selects the
+exact two-`--chdir` recipe for every matrix plan and guest invocation. Use the
+published digest for the retained run. A malformed digest, a digest from the
+other run or a changed matrix exits 2 before inspection. With the #2157
+correction, omitting the option for a historical matrix also exits 2 because the
+plans differ from the current command. A corrected matrix supplied with its
+own digest in historical mode likewise fails the exact plan check. Original
+evidence always uses its separately pinned inventory and historical recipe.
+
+### Interpret the audit status
+
 Audit exit 0 means a strict match in every setting. Exit 1 means a complete
-bounded stop. Exit 2 means evidence was unavailable. The audit reads the
+bounded stop, including a mapped descriptor difference even if the masked
+diagnostic agrees. Exit 2 means evidence was unavailable. Missing or changed
+original evidence, a missing repeat, a mismatched call census or changed call
+ownership can make the audit unavailable even when a literal comparison has
+already found differences. Available literal results stay visible in the cell
+report whenever the audit reaches that comparison. The audit reads the
 retained artifacts and invokes host inspection tools only. It keeps exact
 reports for the original comparison, every comparison against off, the
 single-toggle diagnostics and the fresh TLM rebuild. Reports keep file
@@ -154,7 +202,10 @@ for copy in a b; do
   unshare -Urn -- python3 -B -m unittest discover -s tests/oracle \
     -p 'test_call_pair_capture_comparison.py' -v
 done
+unshare -Urn -- python3 -B -m unittest discover -s tests/oracle \
+  -p 'test_call_pair_compiler_controls.py' -v
 python3 -B scripts/check-generic-leakage.py --json
 git diff --check dfdde19c95351c97f759b31a4c28ffed471c2dd7
+git diff --check a0bab0273e7b574ae17aca51981ee31f8da95050
 git diff --check
 ```

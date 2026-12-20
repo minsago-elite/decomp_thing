@@ -25,9 +25,14 @@ def main():
                 "repeat_root", "repeat_receipt"):
         parser.add_argument(key, type=local_path)
     parser.add_argument("--inspection", type=local_path)
+    parser.add_argument("--historical-matrix-sha256", metavar="SHA256",
+                        help="audit a pre-#2157 matrix with its independently recorded canonical "
+                             "inventory SHA-256")
     args = parser.parse_args()
     started = time.monotonic()
     try:
+        require(args.action == "audit" or args.historical_matrix_sha256 is None,
+                "--historical-matrix-sha256 requires audit")
         require(platform.system() == "Linux" and platform.machine() == "x86_64",
                 "the frozen controls require Linux x86-64")
         os.umask(0o077)

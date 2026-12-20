@@ -14,6 +14,18 @@ LIMITS = {"wall_seconds_per_step": MAX_STEP_SECONDS, "cpu_seconds_per_process": 
           "file_bytes": MAX_BYTES}
 
 
+def historical_sandbox_command(root, work, args):
+    """Replay the exact audit expectation from the frozen compiler-control base."""
+    return [
+        "bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+        "--cap-drop", "ALL", "--ro-bind", str(root), "/", "--proc", "/proc",
+        "--dev", "/dev", "--tmpfs", "/tmp", "--chdir", "/tmp",
+        "--setenv", "PATH", "/usr/bin", "--setenv", "LC_ALL", "C", "--setenv", "TZ", "UTC",
+        "--setenv", "HOME", "/nonexistent", "--setenv", "TMPDIR", "/tmp",
+        "--bind", str(work), "/work", "--chdir", "/work", "--", *args,
+    ]
+
+
 def tool_bindings(expected, pin, control, driver_path):
     return {
         "bindings": expected["bindings"],
@@ -182,7 +194,7 @@ def verify_result(attempt, stage, command):
     require(result["logs"] == logs, f"changed logs: {stage}")
 
 
-def verify_steps(attempt, record, steps, expected, root, logical_work, *, original=False):
+def verify_steps(attempt, record, steps, expected, root, logical_work, *, original=False, historical=False):
     """Verify the retained producer/use chain without dispatching any command."""
     require(record["status"] == "captured", record.get("reason", "capture unavailable"))
     require(not attempt.is_symlink() and not (attempt / "work").is_symlink(),
@@ -203,19 +215,20 @@ def verify_steps(attempt, record, steps, expected, root, logical_work, *, origin
             "changed pre-run plan")
     files = inventory(attempt / "work")
     require(files == record["files"], "mixed build or changed artifact inventory")
-    require(record["planned_steps"] ==
-            [{"stage": stage, "argv": sandbox_command(root, logical_work, args)}
-             for stage, args, _, _ in steps], "unfrozen command or capture mode")
+    command_for = historical_sandbox_command if original or historical else sandbox_command
+    planned = [{"stage": stage, "argv": command_for(root, logical_work, args)}
+               for stage, args, _, _ in steps]
+    require(record["planned_steps"] == planned, "unfrozen command or capture mode")
     available = {name: files[name] for stage, _, inputs, _ in steps
                  if stage.startswith("compile-") for name in inputs}
     effective = {}
-    for step, (stage, args, inputs, outputs) in zip(record["steps"], steps, strict=True):
+    for step, (stage, args, inputs, outputs), planned_step in zip(record["steps"], steps, planned, strict=True):
         require((step["stage"], step["args"]) == (stage, args), "changed recorded flags or stage")
         require(step["inputs"] == {name: available[name] for name in inputs},
                 f"mixed consumed artifacts: {stage}")
         require(step["outputs"] == {name: files[name] for name in outputs}
                 and not available.keys() & step["outputs"].keys(), f"mixed producer output: {stage}")
-        verify_result(attempt, stage, sandbox_command(root, logical_work, args))
+        verify_result(attempt, stage, planned_step["argv"])
         require(step["result"] == file_identity(attempt / f"{stage}.result.json"),
                 f"changed result record: {stage}")
         actual = effective_commands(expected, record["driver"], record["optimization"], stage, args,
