@@ -123,6 +123,8 @@ missing evidence, abandonment, elapsed deadlines and repeat submissions.
   journal. A later submission can be recorded only as a rejection. Every
   attempt reserves identifiable scheduled, announced and response rounds
   and receipt IDs across phases, even when rejected before receipt checks.
+  An advance time on the quicknet schedule reserves its round independently
+  of any explicit round number. Off-schedule times are never rounded.
   Only consumed attempts enter the next manifest's prior commitments.
   Recheck derives these reservations again from the retained evidence.
   Unreadable evidence still occupies its phase but cannot supply identities.

@@ -325,6 +325,30 @@ test('recover individual round and receipt claims from rejected attempts', () =>
   }
 });
 
+test('an exact advance time reserves its round independently of the announced number', () => {
+  const screen = screenObservation();
+  const round = screen.response.round;
+  const scheduledAt = GENESIS + (round - 1) * 3;
+  for (const [claim, collision] of [
+    [{scheduledAt}, true],
+    [{scheduledAt, round: round + 1}, true],
+    [{scheduledAt: scheduledAt + 3, round}, true],
+    [{scheduledAt: scheduledAt - 3}, false],
+    [{scheduledAt: scheduledAt - 1}, false],
+    [{scheduledAt: scheduledAt + 1}, false],
+    [{scheduledAt: GENESIS - 3}, false],
+    [{scheduledAt: String(scheduledAt)}, false],
+  ]) {
+    const journal = createJournal();
+    const early = {advance: {body: base64(claim)}};
+    assert.equal(submit(journal, 'holdout', early).reason, 'prior-phase-incomplete');
+    const result = submit(journal, 'screen', screen);
+    if (collision) assert.deepEqual(result, {status: 'rejected', reason: 'round-already-used'});
+    else assert.equal(result.status, 'simulated-consumed');
+    assert.deepEqual(recheck(journal.snapshot()), journal.snapshot());
+  }
+});
+
 test('an out-of-order holdout reserves the pilot round after a successful screen', () => {
   const {journal, screen} = throughScreen();
   const pilot = observation('pilot', journal.snapshot(), pilotGroups(screen));

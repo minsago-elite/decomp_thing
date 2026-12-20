@@ -86,6 +86,11 @@ function reservedIdentities(history) {
     for (const round of [attempt.response?.round, advance?.round]) {
       if (Number.isSafeInteger(round)) rounds.add(round);
     }
+    // The announced time identifies a round even if its number is missing or disagrees.
+    if (timestamp(advance?.scheduledAt)) {
+      const elapsed = advance.scheduledAt - QUICKNET.genesis_time;
+      if (elapsed >= 0 && elapsed % QUICKNET.period === 0) rounds.add(1 + elapsed / QUICKNET.period);
+    }
     const current = Array.isArray(attempt.current) ? attempt.current : [];
     const commitments = [attempt.original, ...current];
     for (const receipt of [...commitments, attempt.advance, attempt.witness, advance]) {
