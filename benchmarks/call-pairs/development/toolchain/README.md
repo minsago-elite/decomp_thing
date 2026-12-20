@@ -58,6 +58,7 @@ util-linux `unshare`, GNU diffutils, and coreutils. The host must support
 unprivileged nested user and network namespaces for the commands below.
 Allow about 1.4 GiB for the cache
 and two unpacked roots. The commands use Bash and run from the repository root.
+The signed test fixture also requires `gpg-agent` and `gpgconf`.
 
 ```sh
 set -eu
@@ -94,7 +95,10 @@ bytes before extraction and checks each archive's binary control identity.
 It writes a receipt only after matching the committed observation. The
 receipt binds the observation digest to the local root directory's device
 and inode. The two successful replays print the same observation digest.
-Keep each receipt with its own root. Check and dispatch reject missing
+Keep each receipt with its own root. This local record guards against
+accidental reuse. It provides no independent attestation. If a remount
+changes the device identity, replay into a fresh root with a new receipt.
+Check and dispatch reject missing
 or invalid receipts, copied roots without their own replay receipt, and
 paths that overlap the root or authentication scratch. A partial
 construction can be retained under its original name for diagnosis.
@@ -141,8 +145,10 @@ can still change the directory.
 The registered replays used one Gentoo Linux x86-64 host with kernel
 7.3.7, Python 3.14.11, GnuPG 2.5.25, libarchive/bsdtar 3.8.11,
 GNU readelf 2.47.0, bubblewrap 0.13.0 and util-linux 2.42.4. The local
-comparison used GNU diffutils 3.12 and coreutils 9.12. The two fresh
-roots establish repeatability on that host. A bounded fixture run on
+comparison used GNU diffutils 3.12 and coreutils 9.12. Two further
+offline replays with Python 3.12.13 on the same host reproduced the
+complete root manifest and tool observation. These runs establish
+repeatability on that host. A bounded fixture run on
 Ubuntu 24.04 with Python 3.12 checks verifier compatibility.
 
 ## Check a root and identify its compiler profiles
@@ -162,7 +168,8 @@ unshare -Urn -- python3 -B -m oracle.call_pairs.toolchain run \
 
 Both GCC language drivers use `-B/usr/bin/ -fuse-ld=bfd`. Both Clang language
 drivers use `-fno-integrated-as`, the locked GCC installation, and an absolute
-BFD linker path. The later #2136 control runner can reuse the check and
-dispatch path with a dedicated, checkout-local directory at `/work`.
-That work owns the measured invocations and the use of the locked
-`/usr/bin/x86_64-linux-gnu-strip`.
+BFD linker path. The current `run` command dispatches version probes only. The
+#2136 control runner must add its own checkout-local bind at `/work`
+and call the same root and receipt checks immediately before launching
+bubblewrap. That work owns the measured invocations and the use of
+the locked `/usr/bin/x86_64-linux-gnu-strip`.
