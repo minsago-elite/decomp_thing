@@ -1,0 +1,498 @@
+{
+  "files": {
+    "/usr/bin/x86_64-linux-gnu-as": {
+      "package": "binutils-x86-64-linux-gnu",
+      "sha256": "07dd8551ea0aa065975e4dddb8e1bb7dc308d12d54eca22c3858db79467c7cb9",
+      "size": 795184
+    },
+    "/usr/bin/x86_64-linux-gnu-g++-14": {
+      "package": "g++-14-x86-64-linux-gnu",
+      "sha256": "6b3696e4dcb85e1c949c732a02befa50e3983ecf94ce7e8e58d9d503b954b79d",
+      "size": 1166360
+    },
+    "/usr/bin/x86_64-linux-gnu-gcc-14": {
+      "package": "gcc-14-x86-64-linux-gnu",
+      "sha256": "a23ecab8ff08f09ad8c80602c2c5df7f49e09c25905cb8975902e101bf72635f",
+      "size": 1162264
+    },
+    "/usr/bin/x86_64-linux-gnu-ld.bfd": {
+      "package": "binutils-x86-64-linux-gnu",
+      "sha256": "d2766988b6a1b1d1518cdc09242e726d1f24e151e16410ada3092b11ffd9081b",
+      "size": 1861256
+    },
+    "/usr/bin/x86_64-linux-gnu-strip": {
+      "package": "binutils-x86-64-linux-gnu",
+      "sha256": "a97ae77cd5d88799edc0edb31caa2fc81d32eecaa9619d329bed890f6fd06e3a",
+      "size": 159600
+    },
+    "/usr/include/c++/14/vector": {
+      "package": "libstdc++-14-dev",
+      "sha256": "03cf064a98aa54b3da572fbaae2df6c974d0d0eec3aecff08f1c650b3b4d362f",
+      "size": 5095
+    },
+    "/usr/include/linux/types.h": {
+      "package": "linux-libc-dev",
+      "sha256": "4152b3c5d095f5cf0adf5cc13ee0670e737eb7c4efef5fa08e9d1eb87e68ed78",
+      "size": 1829
+    },
+    "/usr/include/stdio.h": {
+      "package": "libc6-dev",
+      "sha256": "e5094b40bd7ab3bea3a4e80a4071069882c2e9a4488ff2b1b03174352a0db0b1",
+      "size": 34172
+    },
+    "/usr/include/x86_64-linux-gnu/bits/libc-header-start.h": {
+      "package": "libc6-dev",
+      "sha256": "06256b79e2535489e5dce8c21854d3b0bd72d5479a3d013170f09261defc0a4f",
+      "size": 4286
+    },
+    "/usr/lib/gcc/x86_64-linux-gnu/14/crtbeginS.o": {
+      "package": "libgcc-14-dev",
+      "sha256": "37af2040527c75078f900a29ea4a71b22576aa5c26f1f29af7b5935cebbe571e",
+      "size": 2736
+    },
+    "/usr/lib/gcc/x86_64-linux-gnu/14/crtendS.o": {
+      "package": "libgcc-14-dev",
+      "sha256": "8981687575c10a2e2146947bce387769cbd118f5b8c5dda489f514dc7d2ed4c7",
+      "size": 1152
+    },
+    "/usr/lib/gcc/x86_64-linux-gnu/14/include/stddef.h": {
+      "package": "libgcc-14-dev",
+      "sha256": "c93f57f1538121cdbc27b59a47f1ed82b078d40e404b46481c83bafadd5deada",
+      "size": 13735
+    },
+    "/usr/lib/gcc/x86_64-linux-gnu/14/libgcc.a": {
+      "package": "libgcc-14-dev",
+      "sha256": "c53c33f587ceaf0fc9a4b6bb5c5437082068f64ac70eb3b7a0d899e7ac5ffd3d",
+      "size": 3243220
+    },
+    "/usr/lib/gcc/x86_64-linux-gnu/14/libgcc_s.so": {
+      "package": "libgcc-14-dev",
+      "sha256": "69a56a9993b7729b29b274e65016031c81f2397f176ed5ad44d59bd50425e0bd",
+      "size": 132
+    },
+    "/usr/lib/llvm-19/bin/clang": {
+      "package": "clang-19",
+      "sha256": "0a3c55936ac43954fbe4914e6e73b577ca9e35e75d89ef13d3e28c187f41ca1a",
+      "size": 132352
+    },
+    "/usr/lib/llvm-19/lib/clang/19/include/stddef.h": {
+      "package": "libclang-common-19-dev",
+      "sha256": "b3e62a046ddf28d09eedebe6eb9461cb7060e47cad2c69964b222c4eea10347e",
+      "size": 5053
+    },
+    "/usr/lib/x86_64-linux-gnu/Scrt1.o": {
+      "package": "libc6-dev",
+      "sha256": "4ca31259aee8415b60fe566c00cecfa5858f1103296b8043f175ccf2489f00ec",
+      "size": 1640
+    },
+    "/usr/lib/x86_64-linux-gnu/crti.o": {
+      "package": "libc6-dev",
+      "sha256": "78acef26a7007f5320c98633376f2903e33895e694fbc2b91d189b38addbca8a",
+      "size": 1072
+    },
+    "/usr/lib/x86_64-linux-gnu/crtn.o": {
+      "package": "libc6-dev",
+      "sha256": "121f2a5f12b13471dd8c7dabe3ff334df08540c270564d1a2b3c47ecbd8d3101",
+      "size": 648
+    },
+    "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2": {
+      "package": "libc6",
+      "sha256": "8642358c60bdf4579911381070c69cc7b1a447809b73d483ce799c4421609d21",
+      "size": 225672
+    },
+    "/usr/lib/x86_64-linux-gnu/libLLVM.so.19.1": {
+      "package": "libllvm19",
+      "sha256": "3523f50f635d2a1ea47518a392451f2854b92823ceaf1345fb806099dd1a3b8a",
+      "size": 129673080
+    },
+    "/usr/lib/x86_64-linux-gnu/libbfd-2.44-system.so": {
+      "package": "libbinutils",
+      "sha256": "7a27acdd82e38dbddd8568d54de0df4358e71a3c387d5c1d999d369450c1bf6a",
+      "size": 1463360
+    },
+    "/usr/lib/x86_64-linux-gnu/libbsd.so.0.12.2": {
+      "package": "libbsd0",
+      "sha256": "167e3fa2b6320ce61534a48002e6d0921f61d61eae88a669c117e23ed3de9f37",
+      "size": 84904
+    },
+    "/usr/lib/x86_64-linux-gnu/libc.so": {
+      "package": "libc6-dev",
+      "sha256": "fe2a4ce2930fc6b3966aa987fae808375446c8d3823b8c21792e991aad9c75df",
+      "size": 283
+    },
+    "/usr/lib/x86_64-linux-gnu/libc.so.6": {
+      "package": "libc6",
+      "sha256": "cc7377e8816cefadbb4ee083f5387f67a4a883d90bc273160842a6ac075af662",
+      "size": 1995216
+    },
+    "/usr/lib/x86_64-linux-gnu/libclang-cpp.so.19.1": {
+      "package": "libclang-cpp19",
+      "sha256": "0108c687d2f500d77687984c46c9fad663782603f5c623e3c14224c155b4fd21",
+      "size": 71043800
+    },
+    "/usr/lib/x86_64-linux-gnu/libctf.so.0.0.0": {
+      "package": "libctf0",
+      "sha256": "bdcd09af9314ef2a40dd137882523e7cb5944189220980257c5ebcc1fe0c9b5b",
+      "size": 220288
+    },
+    "/usr/lib/x86_64-linux-gnu/libedit.so.2.0.75": {
+      "package": "libedit2",
+      "sha256": "4cde661dc336a1a835e605532086c629f6279a312374c91795215b8489ad4bcf",
+      "size": 220752
+    },
+    "/usr/lib/x86_64-linux-gnu/libffi.so.8.1.4": {
+      "package": "libffi8",
+      "sha256": "922024ec5a23f7de1095b1cff2f6cbfb377b5d58cd51fd0ec2e8fe35427653e2",
+      "size": 47576
+    },
+    "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1": {
+      "package": "libgcc-s1",
+      "sha256": "30c61ab012a4241bed033725a09b61f5fdd3bb7df95ee852d0b096520524c7af",
+      "size": 182856
+    },
+    "/usr/lib/x86_64-linux-gnu/libgmp.so.10.5.0": {
+      "package": "libgmp10",
+      "sha256": "d15e1585c6c267296459570c8ac217ca9123044bcd4e896d2f686b32333445d2",
+      "size": 566080
+    },
+    "/usr/lib/x86_64-linux-gnu/libisl.so.23.4.0": {
+      "package": "libisl23",
+      "sha256": "2c3414e22aef73d2955be7acc1e6213c3e12953d9b6b5f748381bb1e326a8147",
+      "size": 2086872
+    },
+    "/usr/lib/x86_64-linux-gnu/libjansson.so.4.14.0": {
+      "package": "libjansson4",
+      "sha256": "424135d01f0f2f957bd61d6a56f5f0cf7afa146a677a216173f1a20e8cd1ad8e",
+      "size": 59752
+    },
+    "/usr/lib/x86_64-linux-gnu/liblzma.so.5.8.1": {
+      "package": "liblzma5",
+      "sha256": "7ca392e92ebb94b6f8ee094cbd5243185e4452377b94acc657f7ba8c8f9dda2c",
+      "size": 198832
+    },
+    "/usr/lib/x86_64-linux-gnu/libm.so.6": {
+      "package": "libc6",
+      "sha256": "6d567d53e895273ca14a1f9dc164fc6c8d39aed2f60aa46a733c2784228915f3",
+      "size": 977112
+    },
+    "/usr/lib/x86_64-linux-gnu/libmd.so.0.1.0": {
+      "package": "libmd0",
+      "sha256": "1c8c51474c0eb67dabd9f1605097eb58195cdabef64427ae17cfcd2053c37479",
+      "size": 59472
+    },
+    "/usr/lib/x86_64-linux-gnu/libmpc.so.3.3.1": {
+      "package": "libmpc3",
+      "sha256": "0b478209dd7a8bc37b4f4627795f9214f02572393bacbac04b8fe610ea22e5d0",
+      "size": 139160
+    },
+    "/usr/lib/x86_64-linux-gnu/libmpfr.so.6.2.2": {
+      "package": "libmpfr6",
+      "sha256": "4e3ccf5b442fc91054b0153140fe62939009f98ca1367f45de62376d5b18d28c",
+      "size": 794992
+    },
+    "/usr/lib/x86_64-linux-gnu/libsframe.so.1.0.0": {
+      "package": "libsframe1",
+      "sha256": "adb0b9a33909e7264ad724e138eb97995832e535b22b192c1a898c349c918a9f",
+      "size": 30976
+    },
+    "/usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.33": {
+      "package": "libstdc++6",
+      "sha256": "972bb2a18b71140dab0240f8a1f68ab3fb1d56bcd4c4f824a91b70888faf5a00",
+      "size": 2497768
+    },
+    "/usr/lib/x86_64-linux-gnu/libtinfo.so.6.5": {
+      "package": "libtinfo6",
+      "sha256": "4013e7651ac68f547d8333517def25b2366c97eec7de7f06e105dbf3444ffebf",
+      "size": 220464
+    },
+    "/usr/lib/x86_64-linux-gnu/libxml2.so.2.9.14": {
+      "package": "libxml2",
+      "sha256": "8f2643af68a9eba917929046806dabd1848867068d0eee0f6799288a8e886963",
+      "size": 1799256
+    },
+    "/usr/lib/x86_64-linux-gnu/libz.so.1.3.1": {
+      "package": "zlib1g",
+      "sha256": "6c13931760210e8b391b63a337dfe4071346c4ad6e3827694edb7b6989bb16dd",
+      "size": 125376
+    },
+    "/usr/lib/x86_64-linux-gnu/libz3.so.4": {
+      "package": "libz3-4",
+      "sha256": "7accc397d4ac387468b09489bdaff9d82bfac4ca6a7e339b8fbb2167edf9c1c0",
+      "size": 27751664
+    },
+    "/usr/lib/x86_64-linux-gnu/libzstd.so.1.5.7": {
+      "package": "libzstd1",
+      "sha256": "27f07c9a49c2c956bcfb64cd4712976586a66facbf15fc7f09bc37413b5f2b21",
+      "size": 825336
+    },
+    "/usr/libexec/gcc/x86_64-linux-gnu/14/cc1": {
+      "package": "cpp-14-x86-64-linux-gnu",
+      "sha256": "02675980109a4a5496cddf67d5286de57942759edc830deaa525e36f9a2a0291",
+      "size": 34148896
+    },
+    "/usr/libexec/gcc/x86_64-linux-gnu/14/cc1plus": {
+      "package": "g++-14-x86-64-linux-gnu",
+      "sha256": "3064a74d411cc6a72fa3d8d2ce47d72925a42807d89d60618d8467b0eb10c948",
+      "size": 36389344
+    },
+    "/usr/libexec/gcc/x86_64-linux-gnu/14/collect2": {
+      "package": "gcc-14-x86-64-linux-gnu",
+      "sha256": "ea31a4cebd9df1b6428c463428d461ccecfe66c897936409d5b2cde0b3af9e27",
+      "size": 422136
+    },
+    "/usr/libexec/gcc/x86_64-linux-gnu/14/liblto_plugin.so": {
+      "package": "gcc-14-x86-64-linux-gnu",
+      "sha256": "1160335db754d964f3560d403aa58e21380b2284439fe75317ffe5652e8bd839",
+      "size": 68144
+    }
+  },
+  "lookup": {
+    "clang-c": {
+      "dispatch": {
+        "-O0": [
+          "/usr/lib/llvm-19/bin/clang",
+          "/usr/bin/x86_64-linux-gnu-as",
+          "/usr/bin/x86_64-linux-gnu-ld.bfd"
+        ],
+        "-O2": [
+          "/usr/lib/llvm-19/bin/clang",
+          "/usr/bin/x86_64-linux-gnu-as",
+          "/usr/bin/x86_64-linux-gnu-ld.bfd"
+        ]
+      },
+      "driver": "/usr/lib/llvm-19/bin/clang",
+      "header_dirs": [
+        "/usr/lib/llvm-19/lib/clang/19/include",
+        "/usr/include/x86_64-linux-gnu",
+        "/usr/include"
+      ],
+      "link_inputs": {
+        "Scrt1.o": "/usr/lib/x86_64-linux-gnu/Scrt1.o",
+        "crtbeginS.o": "/usr/lib/gcc/x86_64-linux-gnu/14/crtbeginS.o",
+        "crtendS.o": "/usr/lib/gcc/x86_64-linux-gnu/14/crtendS.o",
+        "crti.o": "/usr/lib/x86_64-linux-gnu/crti.o",
+        "crtn.o": "/usr/lib/x86_64-linux-gnu/crtn.o",
+        "libc.so": "/usr/lib/x86_64-linux-gnu/libc.so",
+        "libgcc.a": "/usr/lib/gcc/x86_64-linux-gnu/14/libgcc.a",
+        "libgcc_s.so": "/usr/lib/gcc/x86_64-linux-gnu/14/libgcc_s.so"
+      },
+      "search_dirs": [
+        "programs: =/usr/bin/:/usr/lib/llvm-19/bin:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../x86_64-linux-gnu/bin",
+        "libraries: =/usr/lib/llvm-19/lib/clang/19:/usr/lib/gcc/x86_64-linux-gnu/14:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../lib64:/lib/x86_64-linux-gnu:/lib/../lib64:/usr/lib/x86_64-linux-gnu:/usr/lib/../lib64:/lib:/usr/lib"
+      ]
+    },
+    "clang-cxx": {
+      "dispatch": {
+        "-O0": [
+          "/usr/lib/llvm-19/bin/clang",
+          "/usr/bin/x86_64-linux-gnu-as",
+          "/usr/bin/x86_64-linux-gnu-ld.bfd"
+        ],
+        "-O2": [
+          "/usr/lib/llvm-19/bin/clang",
+          "/usr/bin/x86_64-linux-gnu-as",
+          "/usr/bin/x86_64-linux-gnu-ld.bfd"
+        ]
+      },
+      "driver": "/usr/lib/llvm-19/bin/clang",
+      "header_dirs": [
+        "/usr/include/c++/14",
+        "/usr/include/x86_64-linux-gnu/c++/14",
+        "/usr/include/c++/14/backward",
+        "/usr/lib/llvm-19/lib/clang/19/include",
+        "/usr/include/x86_64-linux-gnu",
+        "/usr/include"
+      ],
+      "link_inputs": {
+        "Scrt1.o": "/usr/lib/x86_64-linux-gnu/Scrt1.o",
+        "crtbeginS.o": "/usr/lib/gcc/x86_64-linux-gnu/14/crtbeginS.o",
+        "crtendS.o": "/usr/lib/gcc/x86_64-linux-gnu/14/crtendS.o",
+        "crti.o": "/usr/lib/x86_64-linux-gnu/crti.o",
+        "crtn.o": "/usr/lib/x86_64-linux-gnu/crtn.o",
+        "libc.so": "/usr/lib/x86_64-linux-gnu/libc.so",
+        "libgcc.a": "/usr/lib/gcc/x86_64-linux-gnu/14/libgcc.a",
+        "libgcc_s.so": "/usr/lib/gcc/x86_64-linux-gnu/14/libgcc_s.so",
+        "libstdc++.so": "/usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.33"
+      },
+      "search_dirs": [
+        "programs: =/usr/bin/:/usr/lib/llvm-19/bin:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../x86_64-linux-gnu/bin",
+        "libraries: =/usr/lib/llvm-19/lib/clang/19:/usr/lib/gcc/x86_64-linux-gnu/14:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../lib64:/lib/x86_64-linux-gnu:/lib/../lib64:/usr/lib/x86_64-linux-gnu:/usr/lib/../lib64:/lib:/usr/lib"
+      ]
+    },
+    "gcc-c": {
+      "dispatch": {
+        "-O0": [
+          "/usr/libexec/gcc/x86_64-linux-gnu/14/cc1",
+          "/usr/bin/x86_64-linux-gnu-as",
+          "/usr/libexec/gcc/x86_64-linux-gnu/14/collect2"
+        ],
+        "-O2": [
+          "/usr/libexec/gcc/x86_64-linux-gnu/14/cc1",
+          "/usr/bin/x86_64-linux-gnu-as",
+          "/usr/libexec/gcc/x86_64-linux-gnu/14/collect2"
+        ]
+      },
+      "driver": "/usr/bin/x86_64-linux-gnu-gcc-14",
+      "header_dirs": [
+        "/usr/lib/gcc/x86_64-linux-gnu/14/include",
+        "/usr/include/x86_64-linux-gnu",
+        "/usr/include"
+      ],
+      "link_inputs": {
+        "Scrt1.o": "/usr/lib/x86_64-linux-gnu/Scrt1.o",
+        "crtbeginS.o": "/usr/lib/gcc/x86_64-linux-gnu/14/crtbeginS.o",
+        "crtendS.o": "/usr/lib/gcc/x86_64-linux-gnu/14/crtendS.o",
+        "crti.o": "/usr/lib/x86_64-linux-gnu/crti.o",
+        "crtn.o": "/usr/lib/x86_64-linux-gnu/crtn.o",
+        "libc.so": "/usr/lib/x86_64-linux-gnu/libc.so",
+        "libgcc.a": "/usr/lib/gcc/x86_64-linux-gnu/14/libgcc.a",
+        "libgcc_s.so": "/usr/lib/gcc/x86_64-linux-gnu/14/libgcc_s.so"
+      },
+      "search_dirs": [
+        "install: /usr/lib/gcc/x86_64-linux-gnu/14/",
+        "programs: =/usr/bin/x86_64-linux-gnu/14/:/usr/bin/x86_64-linux-gnu/:/usr/bin/:/usr/libexec/gcc/x86_64-linux-gnu/14/:/usr/libexec/gcc/x86_64-linux-gnu/14/:/usr/libexec/gcc/x86_64-linux-gnu/:/usr/lib/gcc/x86_64-linux-gnu/14/:/usr/lib/gcc/x86_64-linux-gnu/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../x86_64-linux-gnu/bin/x86_64-linux-gnu/14/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../x86_64-linux-gnu/bin/x86_64-linux-gnu/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../x86_64-linux-gnu/bin/",
+        "libraries: =/usr/bin/x86_64-linux-gnu/14/:/usr/bin/x86_64-linux-gnu/:/usr/bin/:/usr/lib/gcc/x86_64-linux-gnu/14/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../x86_64-linux-gnu/lib/x86_64-linux-gnu/14/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../x86_64-linux-gnu/lib/x86_64-linux-gnu/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../x86_64-linux-gnu/lib/../lib/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../x86_64-linux-gnu/14/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../x86_64-linux-gnu/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../lib/:/lib/x86_64-linux-gnu/14/:/lib/x86_64-linux-gnu/:/lib/../lib/:/usr/lib/x86_64-linux-gnu/14/:/usr/lib/x86_64-linux-gnu/:/usr/lib/../lib/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../x86_64-linux-gnu/lib/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../:/lib/:/usr/lib/"
+      ]
+    },
+    "gcc-cxx": {
+      "dispatch": {
+        "-O0": [
+          "/usr/libexec/gcc/x86_64-linux-gnu/14/cc1plus",
+          "/usr/bin/x86_64-linux-gnu-as",
+          "/usr/libexec/gcc/x86_64-linux-gnu/14/collect2"
+        ],
+        "-O2": [
+          "/usr/libexec/gcc/x86_64-linux-gnu/14/cc1plus",
+          "/usr/bin/x86_64-linux-gnu-as",
+          "/usr/libexec/gcc/x86_64-linux-gnu/14/collect2"
+        ]
+      },
+      "driver": "/usr/bin/x86_64-linux-gnu-g++-14",
+      "header_dirs": [
+        "/usr/include/c++/14",
+        "/usr/include/x86_64-linux-gnu/c++/14",
+        "/usr/include/c++/14/backward",
+        "/usr/lib/gcc/x86_64-linux-gnu/14/include",
+        "/usr/include/x86_64-linux-gnu",
+        "/usr/include"
+      ],
+      "link_inputs": {
+        "Scrt1.o": "/usr/lib/x86_64-linux-gnu/Scrt1.o",
+        "crtbeginS.o": "/usr/lib/gcc/x86_64-linux-gnu/14/crtbeginS.o",
+        "crtendS.o": "/usr/lib/gcc/x86_64-linux-gnu/14/crtendS.o",
+        "crti.o": "/usr/lib/x86_64-linux-gnu/crti.o",
+        "crtn.o": "/usr/lib/x86_64-linux-gnu/crtn.o",
+        "libc.so": "/usr/lib/x86_64-linux-gnu/libc.so",
+        "libgcc.a": "/usr/lib/gcc/x86_64-linux-gnu/14/libgcc.a",
+        "libgcc_s.so": "/usr/lib/gcc/x86_64-linux-gnu/14/libgcc_s.so",
+        "libstdc++.so": "/usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.33"
+      },
+      "search_dirs": [
+        "install: /usr/lib/gcc/x86_64-linux-gnu/14/",
+        "programs: =/usr/bin/x86_64-linux-gnu/14/:/usr/bin/x86_64-linux-gnu/:/usr/bin/:/usr/libexec/gcc/x86_64-linux-gnu/14/:/usr/libexec/gcc/x86_64-linux-gnu/14/:/usr/libexec/gcc/x86_64-linux-gnu/:/usr/lib/gcc/x86_64-linux-gnu/14/:/usr/lib/gcc/x86_64-linux-gnu/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../x86_64-linux-gnu/bin/x86_64-linux-gnu/14/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../x86_64-linux-gnu/bin/x86_64-linux-gnu/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../x86_64-linux-gnu/bin/",
+        "libraries: =/usr/bin/x86_64-linux-gnu/14/:/usr/bin/x86_64-linux-gnu/:/usr/bin/:/usr/lib/gcc/x86_64-linux-gnu/14/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../x86_64-linux-gnu/lib/x86_64-linux-gnu/14/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../x86_64-linux-gnu/lib/x86_64-linux-gnu/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../x86_64-linux-gnu/lib/../lib/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../x86_64-linux-gnu/14/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../x86_64-linux-gnu/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../lib/:/lib/x86_64-linux-gnu/14/:/lib/x86_64-linux-gnu/:/lib/../lib/:/usr/lib/x86_64-linux-gnu/14/:/usr/lib/x86_64-linux-gnu/:/usr/lib/../lib/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../../x86_64-linux-gnu/lib/:/usr/lib/gcc/x86_64-linux-gnu/14/../../../:/lib/:/usr/lib/"
+      ]
+    }
+  },
+  "runtime": {
+    "/usr/bin/x86_64-linux-gnu-as": {
+      "/lib64/ld-linux-x86-64.so.2": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+      "libbfd-2.44-system.so": "/usr/lib/x86_64-linux-gnu/libbfd-2.44-system.so",
+      "libc.so.6": "/usr/lib/x86_64-linux-gnu/libc.so.6",
+      "libsframe.so.1": "/usr/lib/x86_64-linux-gnu/libsframe.so.1.0.0",
+      "libz.so.1": "/usr/lib/x86_64-linux-gnu/libz.so.1.3.1",
+      "libzstd.so.1": "/usr/lib/x86_64-linux-gnu/libzstd.so.1.5.7"
+    },
+    "/usr/bin/x86_64-linux-gnu-g++-14": {
+      "/lib64/ld-linux-x86-64.so.2": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+      "libc.so.6": "/usr/lib/x86_64-linux-gnu/libc.so.6"
+    },
+    "/usr/bin/x86_64-linux-gnu-gcc-14": {
+      "/lib64/ld-linux-x86-64.so.2": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+      "libc.so.6": "/usr/lib/x86_64-linux-gnu/libc.so.6"
+    },
+    "/usr/bin/x86_64-linux-gnu-ld.bfd": {
+      "/lib64/ld-linux-x86-64.so.2": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+      "libbfd-2.44-system.so": "/usr/lib/x86_64-linux-gnu/libbfd-2.44-system.so",
+      "libc.so.6": "/usr/lib/x86_64-linux-gnu/libc.so.6",
+      "libctf.so.0": "/usr/lib/x86_64-linux-gnu/libctf.so.0.0.0",
+      "libjansson.so.4": "/usr/lib/x86_64-linux-gnu/libjansson.so.4.14.0",
+      "libsframe.so.1": "/usr/lib/x86_64-linux-gnu/libsframe.so.1.0.0",
+      "libz.so.1": "/usr/lib/x86_64-linux-gnu/libz.so.1.3.1",
+      "libzstd.so.1": "/usr/lib/x86_64-linux-gnu/libzstd.so.1.5.7"
+    },
+    "/usr/bin/x86_64-linux-gnu-strip": {
+      "/lib64/ld-linux-x86-64.so.2": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+      "libbfd-2.44-system.so": "/usr/lib/x86_64-linux-gnu/libbfd-2.44-system.so",
+      "libc.so.6": "/usr/lib/x86_64-linux-gnu/libc.so.6",
+      "libsframe.so.1": "/usr/lib/x86_64-linux-gnu/libsframe.so.1.0.0",
+      "libz.so.1": "/usr/lib/x86_64-linux-gnu/libz.so.1.3.1",
+      "libzstd.so.1": "/usr/lib/x86_64-linux-gnu/libzstd.so.1.5.7"
+    },
+    "/usr/lib/llvm-19/bin/clang": {
+      "/lib64/ld-linux-x86-64.so.2": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+      "libLLVM.so.19.1": "/usr/lib/x86_64-linux-gnu/libLLVM.so.19.1",
+      "libbsd.so.0": "/usr/lib/x86_64-linux-gnu/libbsd.so.0.12.2",
+      "libc.so.6": "/usr/lib/x86_64-linux-gnu/libc.so.6",
+      "libclang-cpp.so.19.1": "/usr/lib/x86_64-linux-gnu/libclang-cpp.so.19.1",
+      "libedit.so.2": "/usr/lib/x86_64-linux-gnu/libedit.so.2.0.75",
+      "libffi.so.8": "/usr/lib/x86_64-linux-gnu/libffi.so.8.1.4",
+      "libgcc_s.so.1": "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1",
+      "liblzma.so.5": "/usr/lib/x86_64-linux-gnu/liblzma.so.5.8.1",
+      "libm.so.6": "/usr/lib/x86_64-linux-gnu/libm.so.6",
+      "libmd.so.0": "/usr/lib/x86_64-linux-gnu/libmd.so.0.1.0",
+      "libstdc++.so.6": "/usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.33",
+      "libtinfo.so.6": "/usr/lib/x86_64-linux-gnu/libtinfo.so.6.5",
+      "libxml2.so.2": "/usr/lib/x86_64-linux-gnu/libxml2.so.2.9.14",
+      "libz.so.1": "/usr/lib/x86_64-linux-gnu/libz.so.1.3.1",
+      "libz3.so.4": "/usr/lib/x86_64-linux-gnu/libz3.so.4",
+      "libzstd.so.1": "/usr/lib/x86_64-linux-gnu/libzstd.so.1.5.7"
+    },
+    "/usr/libexec/gcc/x86_64-linux-gnu/14/cc1": {
+      "/lib64/ld-linux-x86-64.so.2": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+      "libc.so.6": "/usr/lib/x86_64-linux-gnu/libc.so.6",
+      "libgmp.so.10": "/usr/lib/x86_64-linux-gnu/libgmp.so.10.5.0",
+      "libisl.so.23": "/usr/lib/x86_64-linux-gnu/libisl.so.23.4.0",
+      "libm.so.6": "/usr/lib/x86_64-linux-gnu/libm.so.6",
+      "libmpc.so.3": "/usr/lib/x86_64-linux-gnu/libmpc.so.3.3.1",
+      "libmpfr.so.6": "/usr/lib/x86_64-linux-gnu/libmpfr.so.6.2.2",
+      "libz.so.1": "/usr/lib/x86_64-linux-gnu/libz.so.1.3.1",
+      "libzstd.so.1": "/usr/lib/x86_64-linux-gnu/libzstd.so.1.5.7"
+    },
+    "/usr/libexec/gcc/x86_64-linux-gnu/14/cc1plus": {
+      "/lib64/ld-linux-x86-64.so.2": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+      "libc.so.6": "/usr/lib/x86_64-linux-gnu/libc.so.6",
+      "libgmp.so.10": "/usr/lib/x86_64-linux-gnu/libgmp.so.10.5.0",
+      "libisl.so.23": "/usr/lib/x86_64-linux-gnu/libisl.so.23.4.0",
+      "libm.so.6": "/usr/lib/x86_64-linux-gnu/libm.so.6",
+      "libmpc.so.3": "/usr/lib/x86_64-linux-gnu/libmpc.so.3.3.1",
+      "libmpfr.so.6": "/usr/lib/x86_64-linux-gnu/libmpfr.so.6.2.2",
+      "libz.so.1": "/usr/lib/x86_64-linux-gnu/libz.so.1.3.1",
+      "libzstd.so.1": "/usr/lib/x86_64-linux-gnu/libzstd.so.1.5.7"
+    },
+    "/usr/libexec/gcc/x86_64-linux-gnu/14/collect2": {
+      "/lib64/ld-linux-x86-64.so.2": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+      "libc.so.6": "/usr/lib/x86_64-linux-gnu/libc.so.6"
+    },
+    "/usr/libexec/gcc/x86_64-linux-gnu/14/liblto_plugin.so": {
+      "/lib64/ld-linux-x86-64.so.2": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+      "libc.so.6": "/usr/lib/x86_64-linux-gnu/libc.so.6"
+    }
+  },
+  "schema": 1,
+  "tools": {
+    "/usr/bin/as": "/usr/bin/x86_64-linux-gnu-as",
+    "/usr/bin/ld.bfd": "/usr/bin/x86_64-linux-gnu-ld.bfd",
+    "/usr/bin/strip": "/usr/bin/x86_64-linux-gnu-strip",
+    "gcc-collect2-linker": "/usr/bin/x86_64-linux-gnu-ld.bfd"
+  },
+  "versions": {
+    "/usr/bin/as": "GNU assembler (GNU Binutils for Debian) 2.44",
+    "/usr/bin/clang++-19": "Debian clang version 19.1.7 (3+b1)",
+    "/usr/bin/clang-19": "Debian clang version 19.1.7 (3+b1)",
+    "/usr/bin/g++-14": "g++-14 (Debian 14.2.0-19) 14.2.0",
+    "/usr/bin/gcc-14": "gcc-14 (Debian 14.2.0-19) 14.2.0",
+    "/usr/bin/ld.bfd": "GNU ld (GNU Binutils for Debian) 2.44",
+    "/usr/bin/strip": "GNU strip (GNU Binutils for Debian) 2.44"
+  }
+}
