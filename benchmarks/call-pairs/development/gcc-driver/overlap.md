@@ -35,19 +35,18 @@ cmp "$out/overlap-a.json" "$out/overlap-b.json"
 python3 -B -m unittest tests.oracle.test_gcc_call_edges tests.oracle.test_gcc_call_edge_bounds tests.oracle.test_gcc_call_edge_semantics tests.oracle.test_gcc_call_pair_development tests.oracle.test_gcc_call_pair_overlap -v
 ```
 
-`--output` must name a new file under `build/`; the command never replaces a
-file and writes nothing on a failed check. The output is generated data and is
-not committed. It holds no timestamps, host or private runtime paths, so repeated
-runs match byte for byte. Its `objectAvailability` key (Git history present
-locally) may differ between a full and a shallow checkout; compare the printed
-`measurementSha256`, which excludes it.
+Use a fresh output path under `build/` for each run. The command checks the
+inputs before writing and refuses to overwrite an existing file. Use only
+outputs from successful runs. Compare the printed `measurementSha256` across
+checkouts because it excludes `objectAvailability`, which depends on local
+Git history. If the historical tests hit GnuPG's socket path limit, use a
+shorter mount path for the same checkout and keep `TMPDIR` under `build/`.
 
 ## How it works
 
-`call_pair_overlap.py` runs the whole #2131 measurement first, so the pinned
-inputs, the historical scorer's rerun, the machine component verifier and every
-#2131 digest pass before anything is read. It then reads two more things, each
-tied back to that measurement:
+`call_pair_overlap.py` first runs the [historical replay](README.md#run).
+It checks the pinned inputs, reruns the historical scorer and verifies the
+machine component. It then rechecks two inputs against the resulting measurement.
 
 - The decoded machine report (hash checked against the inventory). Its sites
   must equal the measurement's witness pairs and site lists, its roots the
@@ -70,8 +69,10 @@ runs on a few synthetic roots, sites and pairs.
   row keeps the historical status, the reason-set index of unknown and excluded
   pairs (the `reasonSets` table follows #2131's), the tail flag, every witness
   site instruction, recovery status of both endpoints, the caller's root class
-  and its index in the historical caller coverage. Views reproduce from these
-  rows alone.
+  and its index in the historical caller coverage. The zero-based
+  `callerCoverageIndex` points into
+  `historical.scoreableCallerCoverage.rows` in `historical.json`.
+  A null index means the caller has no recorded coverage row.
 - **`roots`** and **`unresolvedSites`**: all 3,430 roots with recorded id, start,
   site count, flags and caller-scope status, and all 4,202 unresolved sites with
   their dispositions.
@@ -118,7 +119,7 @@ same witnesses cover 4,548 of 5,536.
 
 ## Decisions
 
-- **Membership first.** Every count is a count of a set of distinct pairs.
+- **Membership first.** Pair counts use distinct directed pairs.
   Pinned SHA-256 digests (the #2131 pair-digest form) cover the witness groups,
   the unwitnessed groups and each policy's retained sets, because equal counts
   can hide a changed membership. They were produced by this implementation and
@@ -135,18 +136,21 @@ same witnesses cover 4,548 of 5,536.
   the union of both flags (12 + 695, no overlap here), never their sum.
 - **Missing versus unaddressed.** Missing start and missing root are separate
   states: `rootsWithoutRva` and the `no-root` caller class.
-- **Sites by disposition** follow the root of each site, so a retained caller's
-  unresolved sites stay while a masked caller's positive and unresolved sites go
-  together.
+- **Sites by disposition** follow the root of each site. The retained and
+  removed maps omit zero counts. For example, the all-roots view has an
+  empty `removedByDisposition` map because it removes no sites.
 - **Historical site data** is unavailable (#2131): no per-site records, no
   reference-side repeats. Only the witness side has repeated sites.
 
 ## Limits and observations
 
-The retained evidence limits are those of #2131: incomplete original
-qualification, no negative completeness, shared decoder, unattested producer
-JAR, no independent listing for disputed sites. The output marks them. No
-adjudication, sampling or new labels occurred.
+The overlap report records the shared decoder in `source.sharedDecoder`.
+Match `source.developmentMeasurementSha256` to the historical command's
+printed `measurementSha256`. In `historical.json`, `authority.originalQualification`
+and `authority.originalCompleteness` document incomplete qualification and
+the limits of negative evidence. `provenance.unavailableAttestations` lists the
+missing producer JAR attestation and independent same-build listing or link
+map. No adjudication, sampling or new labels occurred.
 
 On Linux x86-64 with CPython 3.14.11, Git 2.56.1 and pyelftools 0.33, two runs
 produced identical bytes (1,419,434; SHA-256
