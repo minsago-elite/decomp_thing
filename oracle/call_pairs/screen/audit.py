@@ -42,7 +42,7 @@ def candidates(streams):
             continue
         seen.add(outline)
         source_name_tally[name] += 1
-        descriptors = {digest for filename, digest, _ in files if filename.endswith(b".dsc")}
+        descriptors = [digest for filename, digest, _ in files if filename.endswith(b".dsc")]
         archive_pattern = rb"\.(?:gz|xz|bz2|lzma|zst)$"
         archives = {(digest, size) for filename, digest, size in files if re.search(archive_pattern, filename)}
         if (
@@ -52,7 +52,7 @@ def candidates(streams):
             and all(filename.endswith((b".dsc", b".asc")) or re.search(archive_pattern, filename)
                     for filename, _, _ in files)
         ):
-            plausible[name] = version, next(iter(descriptors))
+            plausible[name] = version, descriptors[0]
 
     plausible = {name: descriptor for name, descriptor in plausible.items() if source_name_tally[name] == 1}
 

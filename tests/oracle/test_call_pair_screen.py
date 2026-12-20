@@ -142,6 +142,8 @@ class EnumerationTests(unittest.TestCase):
         ledger = execute(data)
         articles = {row["name"]: row for row in rows(ledger, "source")}
         native = articles["native"]
+        paths = next(row for row in rows(ledger, "source_contents") if row["name"] == "native")
+        self.assertEqual((paths["c"], paths["cpp"]), (1, 1))
         self.assertTrue(native["screen_candidate"])
         self.assertEqual(native["provisional_language"], "C++")
         self.assertEqual(native["compressed_bytes"], screen.LIMIT)
@@ -169,6 +171,17 @@ class EnumerationTests(unittest.TestCase):
         self.assertNotEqual(tampered, ledger)
         with self.assertRaisesRegex(ValueError, "changed language"):
             audit.compare({key: io.BytesIO(value) for key, value in data.items()}, io.BytesIO(tampered))
+
+    def test_distinct_descriptor_names_are_ambiguous_even_with_the_same_digest(self):
+        data = fixture(
+            [source("demo", parts=[(D, 50, "second.dsc"), (A, 32, "demo.tar.xz")])],
+            [binary("demo")], ["main.c\tdemo\n"], ["usr/bin/demo utils/demo\n"],
+        )
+        ledger = execute(data)
+        entry, = rows(ledger, "source")
+        self.assertIn("ambiguous_descriptor", entry["reasons"])
+        self.assertFalse(entry["screen_candidate"])
+        audit.compare({key: io.BytesIO(value) for key, value in data.items()}, io.BytesIO(ledger))
 
     def test_independent_audit_rejects_equal_count_id_substitution(self):
         data = fixture([source("demo")], [binary("demo")], ["a.c\tdemo\n"], ["usr/bin/demo utils/demo\n"])

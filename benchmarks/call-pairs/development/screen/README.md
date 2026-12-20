@@ -86,5 +86,5 @@ The run used Linux x86-64, Python 3.14.11, GnuPG 2.5.25, curl 8.24.0,
 util-linux 2.42.4 and Git 2.56.1. The recorded acquisition took 4.806 seconds.
 Replay took 24.626 and 23.810 seconds with peak Python RSS of 664,472 and
 664,592 KiB, respectively. The independent audit took 10.538 seconds and
-156,428 KiB. All nine authored offline controls passed with zero skips.
+156,428 KiB. All ten authored offline controls passed with zero skips.
 The neutrality scanner reported zero findings and both whitespace checks passed.
