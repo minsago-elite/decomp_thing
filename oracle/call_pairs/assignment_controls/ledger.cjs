@@ -64,6 +64,46 @@ function priorCommitments(history) {
   }));
 }
 
+// A rejection can precede validation of the receipt (e.g. a premature pilot).
+// Recover readable claims only to prevent reuse. They never establish validity.
+function readClaims(encoded) {
+  if (typeof encoded !== 'string') return null;
+  try {
+    return JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return null;
+  }
+}
+
+function reservedIdentities(history) {
+  const rounds = new Set();
+  const commentIds = new Set();
+  for (const {evidence} of history) {
+    const attempt = readClaims(evidence);
+    if (!attempt) continue;
+    const advance = readClaims(attempt.advance?.body);
+    for (const round of [attempt.response?.round, advance?.round]) {
+      if (Number.isSafeInteger(round)) rounds.add(round);
+    }
+    const current = Array.isArray(attempt.current) ? attempt.current : [];
+    const commitments = [attempt.original, ...current];
+    for (const receipt of [...commitments, attempt.advance, attempt.witness, advance]) {
+      if (typeof receipt?.commentId === 'string') commentIds.add(receipt.commentId);
+    }
+    for (const receipt of commitments) {
+      if (!timestamp(receipt?.createdAt)) continue;
+      try {
+        rounds.add(roundFor(receipt.createdAt).round);
+      } catch (error) {
+        // An out-of-range time has no usable schedule. Keep the other claims.
+        if (!(error instanceof Rejection)) throw error;
+      }
+    }
+  }
+  return {rounds, commentIds};
+}
+
 function checkFirstComment(attempt, phase, digest, schedule) {
   const {original, current, witness} = attempt;
   requireControl(original.body === commitmentBody(phase, digest).toString('base64'), 'wrong-original-content');
@@ -121,15 +161,15 @@ function evaluate(history, phase, raw) {
   checkComment(attempt.original);
   const {original, advance, response} = attempt;
   const schedule = roundFor(original.createdAt);
-  requireControl(!prior.some(({round}) => round === schedule.round || round === response?.round), 'round-already-used');
+  const reserved = reservedIdentities(history);
+  requireControl(!reserved.rounds.has(schedule.round) && !reserved.rounds.has(response?.round), 'round-already-used');
   const consumed = history.filter(({outcome}) => outcome.status === 'simulated-consumed').map(({outcome}) => outcome);
   const previous = consumed.at(-1);
   requireControl(!previous || original.createdAt >= previous.responseObservedAt, 'phase-before-prior-response');
   checkFirstComment(attempt, phase, digest, schedule);
   checkAdvance(advance, phase, original, digest, schedule);
-  const priorIDs = new Set(consumed.flatMap(({commentId, advanceId}) => [commentId, advanceId]));
-  requireControl(original.commentId !== advance.commentId && !priorIDs.has(original.commentId) &&
-    !priorIDs.has(advance.commentId), 'comment-id-reused');
+  requireControl(original.commentId !== advance.commentId && !reserved.commentIds.has(original.commentId) &&
+    !reserved.commentIds.has(advance.commentId), 'comment-id-reused');
   requireControl(equalRecord(readLedgerFile(attempt.files, phase + '/policy.json'), POLICY[phase]), 'wrong-phase-policy');
   const randomness = checkMockResponse(response, schedule);
   const seed = seedFor(phase, digest, randomness);

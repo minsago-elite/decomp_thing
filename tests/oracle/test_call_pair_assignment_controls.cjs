@@ -7,7 +7,7 @@ const {
   QUICKNET, EXAMPLE_ROUND, exampleBytes, verifyExampleInput, checkPublishedExample,
 } = require('../../oracle/call_pairs/assignment_controls/quicknet.cjs');
 const {
-  roundFor, createJournal, recheck,
+  roundFor, createJournal, recheck, priorCommitments,
 } = require('../../oracle/call_pairs/assignment_controls/ledger.cjs');
 const {
   frame, identity, family, seedFor, compareRanks, screenPlan, pilotPlan, holdoutPlan, pilotExample,
@@ -282,6 +282,70 @@ test('reject out of order phases, prior substitutions, cross-phase comment and r
   const newPhase = observation('pilot', identityReuse.journal.snapshot(), groups);
   newPhase.advance.commentId = identityReuse.screen.commentId;
   assert.equal(submit(identityReuse.journal, 'pilot', newPhase).reason, 'comment-id-reused');
+});
+
+test('a rejected pilot reserves its round even before the screen has run', () => {
+  const screen = screenObservation();
+  const early = observation('pilot', [], [], {createdAt: screen.original.createdAt});
+  early.response = structuredClone(screen.response);
+  const journal = createJournal();
+  assert.equal(submit(journal, 'pilot', early).reason, 'prior-phase-incomplete');
+  const rejected = journal.snapshot();
+  assert.deepEqual(priorCommitments(rejected), []);
+  assert.equal(submit(journal, 'screen', screen).reason, 'round-already-used');
+  assert.equal(submit(journal, 'screen', screen).reason, 'phase-already-terminal');
+  assert.deepEqual(journal.snapshot()[0], rejected[0]);
+  assert.deepEqual(recheck(journal.snapshot()), journal.snapshot());
+
+  const inconsistent = journal.snapshot();
+  inconsistent[1].outcome = throughScreen().screen;
+  assert.throws(() => recheck(inconsistent), {code: 'history-mismatch'});
+});
+
+test('recover individual round and receipt claims from rejected attempts', () => {
+  const screen = screenObservation();
+  const round = screen.response.round;
+  const cases = [
+    [{original: {createdAt: screen.original.createdAt}}, 'round-already-used'],
+    [{response: {round}}, 'round-already-used'],
+    [{advance: {body: screen.advance.body}}, 'round-already-used'],
+    [{current: [{createdAt: screen.original.createdAt}]}, 'round-already-used'],
+    [{advance: {body: base64({commentId: screen.original.commentId})}}, 'comment-id-reused'],
+    [{original: {createdAt: Number.MAX_SAFE_INTEGER}, advance: {...screen.advance, body: 'broken'}}, 'comment-id-reused'],
+    [{original: {commentId: screen.advance.commentId}}, 'comment-id-reused'],
+    [{advance: {commentId: screen.original.commentId}}, 'comment-id-reused'],
+    [{current: [null, {commentId: screen.original.commentId}]}, 'comment-id-reused'],
+    [{witness: {commentId: screen.advance.commentId}}, 'comment-id-reused'],
+  ];
+  for (const [evidence, reason] of cases) {
+    const journal = createJournal();
+    assert.equal(submit(journal, 'holdout', evidence).reason, 'prior-phase-incomplete');
+    assert.equal(submit(journal, 'screen', screen).reason, reason);
+    assert.deepEqual(recheck(journal.snapshot()), journal.snapshot());
+  }
+});
+
+test('an out-of-order holdout reserves the pilot round after a successful screen', () => {
+  const {journal, screen} = throughScreen();
+  const pilot = observation('pilot', journal.snapshot(), pilotGroups(screen));
+  const holdout = observation('holdout', journal.snapshot(), []);
+  holdout.response = structuredClone(pilot.response);
+  assert.equal(submit(journal, 'holdout', holdout).reason, 'prior-phase-incomplete');
+  assert.equal(submit(journal, 'pilot', pilot).reason, 'round-already-used');
+  assert.deepEqual(priorCommitments(journal.snapshot()).map((row) => row.phase), ['screen']);
+  assert.deepEqual(recheck(journal.snapshot()), journal.snapshot());
+});
+
+test('unrelated rejected evidence stays out of prior commitments and leaves a distinct round available', () => {
+  const journal = createJournal();
+  assert.equal(submit(journal, 'holdout', observation('holdout', [], [])).reason, 'prior-phase-incomplete');
+  assert.equal(journal.submit('holdout', Buffer.from('unreadable')).outcome.reason, 'phase-already-terminal');
+  const screen = submit(journal, 'screen', screenObservation());
+  assert.equal(screen.status, 'simulated-consumed');
+  assert.deepEqual(priorCommitments(journal.snapshot()).map((row) => row.phase), ['screen']);
+  const pilot = observation('pilot', journal.snapshot(), pilotGroups(screen));
+  assert.equal(submit(journal, 'pilot', pilot).status, 'simulated-consumed');
+  assert.deepEqual(recheck(journal.snapshot()), journal.snapshot());
 });
 
 test('apply edit and deadline checks to later phases with otherwise valid prior commitments', () => {

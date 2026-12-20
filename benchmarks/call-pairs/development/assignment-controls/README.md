@@ -120,8 +120,12 @@ missing evidence, abandonment, elapsed deadlines and repeat submissions.
   unavailability, invalid result, early or late response, or invalid
   commitment records a terminal rejection. Each phase's first attempt,
   including a prematurely submitted one, occupies that phase's slot in this
-  journal. A later submission can be recorded only as a rejection. A
-  recheck evaluates the existing bytes and confirms the original decision.
+  journal. A later submission can be recorded only as a rejection. Every
+  attempt reserves identifiable scheduled, announced and response rounds
+  and receipt IDs across phases, even when rejected before receipt checks.
+  Only consumed attempts enter the next manifest's prior commitments.
+  Recheck derives these reservations again from the retained evidence.
+  Unreadable evidence still occupies its phase but cannot supply identities.
 - Screen rejection dispositions are separate authored observations applied
   inside the scheduled cap. An admitted fixture entry is eligible for the
   authored pilot frame. Membership and final language are fixture inputs.
