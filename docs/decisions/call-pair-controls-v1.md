@@ -221,9 +221,9 @@ bound refutes the target. The complete-caller comparison is unchanged.
 ## Row and family decisions
 
 Apply the [integer threshold rules](call-pair-evaluation-v1.md#joint-90-decision).
-The first case uses primary I with a successfully completed empty output.
+The first case keeps the five visible sites of primary I and uses a successful empty output.
 The next two use one possible self-pair with unknown truth. The remaining
-examples stipulate 16 opportunities. For these additional cases assume one
+examples stipulate 16 opportunities. For rows 2–7 assume one
 reference site per known positive and one prediction site per claim,
 with no repeats or projection exclusions.
 
