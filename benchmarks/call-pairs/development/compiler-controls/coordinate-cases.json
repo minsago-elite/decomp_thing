@@ -1,0 +1,81 @@
+{
+  "adjacent_calls": [
+    {"instruction_pc": 256, "return_pc": 261, "target": "first"},
+    {"instruction_pc": 261, "return_pc": 266, "target": "second"}
+  ],
+  "cases": [
+    {
+      "name": "return-only and instruction-only use distinct coordinate types",
+      "sites": [
+        {"die": 16, "return_pc": 261, "origin_name": "first", "status": "typed"},
+        {"die": 24, "instruction_pc": 261, "origin_name": "second", "status": "typed"}
+      ],
+      "expected": ["associated", "associated"]
+    },
+    {
+      "name": "a return-valued integer used as an instruction coordinate cannot prove the first call",
+      "sites": [
+        {"die": 16, "instruction_pc": 261, "origin_name": "first", "status": "typed"}
+      ],
+      "expected": ["missing typed call-site record", "DWARF origin disagrees with independently linked call target"]
+    },
+    {
+      "name": "conflicting coordinate kinds cannot be repaired by matching a target",
+      "sites": [
+        {"die": 16, "instruction_pc": 256, "return_pc": 266, "origin_name": "first", "status": "typed"}
+      ],
+      "expected": ["call-site record unsupported or typed coordinates disagree", "call-site record unsupported or typed coordinates disagree"]
+    },
+    {
+      "name": "an otherwise valid instruction cannot disambiguate a multiply claimed return",
+      "sites": [
+        {"die": 16, "instruction_pc": 256, "return_pc": 261, "origin_name": "first", "status": "typed"},
+        {"die": 17, "return_pc": 261, "origin_name": "first", "status": "typed"}
+      ],
+      "expected": ["ambiguous typed call-site coordinates", "missing typed call-site record"]
+    },
+    {
+      "name": "an otherwise valid return cannot disambiguate a multiply claimed instruction",
+      "sites": [
+        {"die": 16, "instruction_pc": 256, "return_pc": 261, "origin_name": "first", "status": "typed"},
+        {"die": 17, "instruction_pc": 256, "status": "unproved"}
+      ],
+      "expected": ["ambiguous typed call-site coordinates", "missing typed call-site record"]
+    },
+    {
+      "name": "unsupported parent stays unknown even with matching return and target",
+      "sites": [
+        {"die": 16, "return_pc": 261, "origin_name": "first", "status": "unproved"}
+      ],
+      "expected": ["call-site record unsupported or typed coordinates disagree", "missing typed call-site record"]
+    },
+    {
+      "name": "missing debug records stay unknown",
+      "sites": [],
+      "expected": ["missing typed call-site record", "missing typed call-site record"]
+    }
+  ],
+  "whole_call": {
+    "object_pc": 4,
+    "object_bytes": "e800000000",
+    "final_pc": 260,
+    "return_pc": 265,
+    "final_bytes": "e817000000",
+    "destination": 288,
+    "relocation": {"offset": 5, "addend": -4}
+  },
+  "gnu_listing": {
+    "section": ".text",
+    "offsets": [4],
+    "assembly": ["\t.text", "\tcall\ttarget@PLT"],
+    "listing": ["   1              \t\t.text", "   2 0004 E8000000 \t\tcall\ttarget@PLT", "   2      00"],
+    "target": "target",
+    "bytes": "e800000000"
+  },
+  "gnu_map": {
+    "map": ["Linker script and memory map", "", "LOAD unit.o", ".text 0x0000000000000100 0x30", " .text 0x0000000000000100 0x24 unit.o"],
+    "object": "unit.o",
+    "section": ".text",
+    "placement": [256, 36]
+  }
+}
