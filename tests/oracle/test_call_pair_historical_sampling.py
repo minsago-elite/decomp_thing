@@ -4,6 +4,7 @@ from collections import Counter
 from dataclasses import replace
 from fractions import Fraction
 from hashlib import sha256
+from math import comb
 
 from oracle.call_pairs.historical_sampling.allocation import (
     AGGREGATES, CELLS, EXCLUSIONS, Allocation, CallerClass, Case, Cell, Group,
@@ -225,6 +226,13 @@ class ResponseTests(unittest.TestCase):
         self.assertIsNone(pair.indicators[Indicator.CALL])
         self.assertIsNone(pair.indicators[Indicator.OTHER])
 
+        different_scope = Answer(Choice.NO_CANDIDATE, WIDER_DOMAIN)
+        pair, = account(self.selection, [form(1, CALL), form(2, different_scope)], [
+            check(1, CALL), check(2, different_scope),
+        ]).pairs
+        self.assertFalse(pair.indicators[Indicator.CONFLICT])
+        self.assertEqual(pair.evidence_disagreements, (Question.CALL,))
+
     def test_missing_incomplete_compromised_and_abstaining_are_distinct(self):
         for forms, states, missing_keys, expected_abstention in (
             ([], {"missing": 2}, 1, None),
@@ -247,6 +255,12 @@ class ResponseTests(unittest.TestCase):
                                  (0, 0, 1))
                 self.assertEqual(agreement.sample_completions, (0, 1))
                 self.assertIsNone(agreement.population_limits)
+
+        pair, = account(self.selection, [form(1, CALL, None), form(2, CALL, OTHER)], [
+            check(1, CALL), check(2, CALL), check(2, OTHER, Question.OTHER),
+        ]).pairs
+        self.assertTrue(pair.indicators[Indicator.CALL])
+        self.assertIsNone(pair.indicators[Indicator.OTHER])
 
     def test_reject_duplicate_or_out_of_selection_records(self):
         outside = replace(form(1, CALL), key=("s0099", "s0100"))
@@ -292,12 +306,32 @@ class ResponseTests(unittest.TestCase):
         self.assertEqual(cells[MAIN].keys_with_missing_forms, 64)
         self.assertEqual(cells[MAIN].form_states, {"missing": 128})
 
+    def test_all_twenty_four_indicator_cells_receive_conditional_limits(self):
+        cells = [row.cell for row in allocate(AGGREGATES)
+                 if row.cell.group != Group.EXCLUDED and 0 < row.sample < row.population]
+        frame = tuple(Case((f"s{caller:04d}", f"s{callee:04d}"), cell)
+                      for caller, cell in enumerate(cells) for callee in range(100, 165))
+        tape = tuple((case.key, rank.to_bytes(16, "big")) for rank, case in enumerate(frame))
+        selection = supplied_replay(frame, tape)
+        forms = [Form(case.key, reviewer, ABSTAIN, NO_OTHER)
+                 for case in selection.selected for reviewer in (1, 2)]
+        report = account(selection, forms, [], assume_fixed_independent=True)
+        expected = {
+            Indicator.ABSTENTION: (64, 65), Indicator.AGREEMENT: (64, 65),
+            Indicator.CONFLICT: (0, 1), Indicator.CALL: (0, 1),
+            Indicator.NO_CANDIDATE: (0, 1), Indicator.OTHER: (0, 1),
+        }
+        actual = {row.allocation.cell: {key: item.population_limits
+                                       for key, item in row.outcomes.items()}
+                  for row in report.cells if row.allocation.sample}
+        self.assertEqual(actual, dict.fromkeys(cells, expected))
+
 
 class LimitsTests(unittest.TestCase):
     def test_exhaustive_subset_enumeration_and_missing_envelope(self):
         # Enumerate actual subsets instead of using the implementation's
         # combinatorial PMF or monotone search.
-        for population in range(10):
+        for population in range(15):
             for sample in range(population + 1):
                 distributions = [
                     Counter(sum(index < total for index in subset)
@@ -340,9 +374,24 @@ class LimitsTests(unittest.TestCase):
         self.assertEqual(inclusive_limits(961, 1, 0), (0, 959))
 
     def test_worked_example_and_boundary_cases(self):
-        self.assertEqual([inclusive_limits(4548, 64, x) for x in range(58, 63)], [
+        published = [
             (3390, 4464), (3488, 4491), (3590, 4515), (3698, 4533), (3813, 4544),
-        ])
+        ]
+        denominator = comb(4548, 64)
+        for observed, (lower, upper) in enumerate(published, 58):
+            self.assertEqual(inclusive_limits(4548, 64, observed), (lower, upper))
+            # Independently check both included endpoints and both neighboring
+            # exclusions against the full probability distribution.
+            for total, included in ((lower - 1, False), (lower, True),
+                                    (upper, True), (upper + 1, False)):
+                distribution = {
+                    count: Fraction(comb(total, count) * comb(4548 - total, 64 - count),
+                                    denominator)
+                    for count in range(65)
+                }
+                left = sum(p for x, p in distribution.items() if x <= observed)
+                right = sum(p for x, p in distribution.items() if x >= observed)
+                self.assertEqual(min(left, right) >= Fraction(1, 960), included)
         example = completion_limits(4548, 64, 58, 4)
         self.assertEqual(example.sample_counts, (58, 62))
         self.assertEqual(example.population_limits, (3390, 4544))
