@@ -30,6 +30,17 @@ def call_cells(control):
 
 def audit_attempt(attempt, output, root, receipt_path, control, pin, expected, driver, opt, variant):
     record = read_json(attempt / "capture.json")
+    summaries = {
+        "signed_release": pin["release"],
+        "signed_index": pin["index"],
+        "required_fingerprints": [
+            {key: keypin[key] for key in ("primary", "signer")} for keypin in pin["keys"]
+        ],
+        "toolchain_runtime": expected["runtime"],
+    }
+    for field, registered in summaries.items():
+        require(field in record, f"capture summary missing {field}")
+        require(record[field] == registered, f"capture summary differs in {field}")
     require((record["driver"], record["optimization"], record["variant"]) == (driver, opt, variant)
             and record["bindings"] == expected["bindings"]
             and record["toolchain_files"] == expected["files"]

@@ -90,7 +90,10 @@ def utc_now():
 
 
 def sandbox_command(root, work, args):
-    return [*sandbox(root), "--bind", str(work), "/work", "--chdir", "/work", "--", *args]
+    command = sandbox(root)
+    chdir = command.index("--chdir")
+    del command[chdir:chdir + 2]
+    return [*command, "--bind", str(work), "/work", "--chdir", "/work", "--", *args]
 
 
 def run_logged(command, directory, stem, *, before_launch=None):

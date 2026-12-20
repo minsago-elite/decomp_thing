@@ -9,6 +9,7 @@ import re
 import shutil
 import struct
 
+from elftools.common.exceptions import ELFError
 from elftools.dwarf.descriptions import describe_form_class
 from elftools.elf.elffile import ELFFile
 from elftools.elf.enums import ENUM_RELOC_TYPE_x64
@@ -430,7 +431,7 @@ def raw_sites(elf, caller, targets, bindings):
             row["definition_die"] = definition.offset
             row["definition_cu"] = definition.cu.cu_offset
             row["status"] = "typed"
-        except (VerificationError, ValueError, KeyError) as exc:
+        except (ELFError, VerificationError, ValueError, KeyError) as exc:
             row["reason"] = str(exc)
     # Keep nested sites visible but unsupported by this direct-child control.
     direct_ids = {row["die"] for row in sites}
@@ -490,6 +491,15 @@ def positive_only(calls):
         "reference_authority": "unavailable: no reviewed authenticated source contract",
         "confirmatory_use": "withheld",
     }
+
+
+def associate_inspection(calls, sites, dwarf_error=None):
+    associations = reconcile_calls(calls, sites)
+    if dwarf_error is not None:
+        for association in associations:
+            association["status"] = "unproved"
+            association["reason"] = f"DWARF inspection unavailable: {dwarf_error}"
+    return associations
 
 
 def inspect_calls(attempt, output, control):
@@ -572,9 +582,9 @@ def inspect_calls(attempt, output, control):
         try:
             sites, all_calls, parent = raw_sites(linked, caller, control["targets"], bindings)
             dwarf_error = None
-        except (VerificationError, ValueError, KeyError) as exc:
+        except (ELFError, VerificationError, ValueError, KeyError) as exc:
             sites, all_calls, parent, dwarf_error = [], None, None, str(exc)
-        associations = reconcile_calls(calls, sites)
+        associations = associate_inspection(calls, sites, dwarf_error)
         return {"caller": caller, "caller_die": parent, "dwarf_all_calls_flag": all_calls,
                 "dwarf_error": dwarf_error, "raw_sites": sites, "calls": associations,
                 "scope": positive_only(associations)}

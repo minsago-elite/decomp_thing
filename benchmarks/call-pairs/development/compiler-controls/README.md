@@ -99,7 +99,19 @@ the linked global symbol and the unique concrete target DIE. Uniqueness is
 checked separately within each coordinate kind before targets are compared.
 The next decoded instruction gives the candidate return boundary. Its
 association requires a unique typed debug record. Unsupported and missing
-records stay visible in the ledger.
+records stay visible in the ledger. A completed DWARF census with no matching
+record is `missing typed call-site record`; a failed census retains its exact
+`dwarf_error` and gives each affected call an `DWARF inspection unavailable`
+reason. Both outcomes remain unproved and establish no negatives.
+
+The development regression suite exercises authored DWARF records and the
+actual audit entry. It checks retained signed release and index, required
+fingerprints, and runtime summaries against the registration and observation
+read for capture. These redundant summaries bind those four claims; they do
+not independently prove command output, complete producer provenance, source
+authority, or custody. The command comparison remains limited to the existing
+effective tool arguments and selected tool identities. Keep it separate from
+the full loaded-byte comparison and its build-ID-masked diagnostic.
 
 The twin comparison checks program-header geometry, executable loads,
 allocated sections, BSS size, build IDs and bytes in every file-backed
@@ -126,8 +138,9 @@ production scoring capability require separate review and verification.
 
 ## Bounded offline tests
 
-Run these with Python 3.12, GNU binutils and the installed generation
-requirements. No namespaces, package acquisition or real compiler
+The host used for this procedure had CPython 3.14.11, pyelftools 0.33 and GNU
+binutils 2.47.0. Run these with the installed generation requirements. No
+namespaces, package acquisition or real compiler
 profiles are needed. The tests exercise authored coordinate,
 provenance, loaded-image and tool-selection cases.
 
