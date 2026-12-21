@@ -2,6 +2,7 @@
 
 import ast
 from collections import defaultdict
+from contextlib import chdir
 from importlib.util import resolve_name
 from pathlib import Path
 import sys
@@ -15,6 +16,14 @@ from tests.oracle.same_link_source import fixture_decode, fixture_source, functi
 
 SOURCE = Path("oracle/call_pairs/same_link_source")
 AUTHORED = Path("tests/oracle/same_link_source")
+REPOSITORY = Path(__file__).resolve().parents[3]
+
+
+def _repository_root():
+    root = REPOSITORY
+    if not (root / SOURCE).is_dir() or not (root / AUTHORED).is_dir():
+        raise RuntimeError(f"cannot locate repository root from {__file__}")
+    return root
 
 
 def _module_path(name):
@@ -25,12 +34,17 @@ def _entry(function):
     return function.__module__
 
 
-def _closure(roots, *, fixture, reconstruction):
+def _closure(roots, *, role, fixture, reconstruction):
     found = set()
+    root = _repository_root()
     while roots:
         module = roots.pop()
         path = _module_path(module)
-        if path in found or not path.is_file() or not path.is_relative_to(SOURCE) and not path.is_relative_to(AUTHORED):
+        if path in found or not (path.is_relative_to(SOURCE) or path.is_relative_to(AUTHORED)):
+            continue
+        absolute = root / path
+        if not absolute.is_file():
+            # ImportFrom also queues names that denote attributes, not modules.
             continue
         reconstruction_only = path.name.startswith("recon_") or path.name == "reconstruction.py"
         if (not reconstruction and reconstruction_only) or fixture and path == SOURCE / "recon_decode.py":
@@ -44,7 +58,12 @@ def _closure(roots, *, fixture, reconstruction):
             found.remove(path)
             continue
         package = module.rpartition(".")[0]
-        for item in ast.parse(path.read_bytes()).body:
+        tree = ast.parse(absolute.read_bytes())
+        if role == "elf" and path == AUTHORED / "function_evidence.py":
+            # ELF executes _verify_symbols. The DWARF role owns verify_functions.
+            tree.body = [node for node in tree.body if not (
+                isinstance(node, ast.FunctionDef) and node.name == "verify_functions")]
+        for item in ast.walk(tree):
             if isinstance(item, ast.Import):
                 roots.update(alias.name for alias in item.names)
             elif isinstance(item, ast.ImportFrom):
@@ -79,7 +98,7 @@ def active_roles(mode, *, fixture):
     roots["producer"] = set.union(*roots.values(), {_entry(fn) for fn in (
         *dispatch, reconcile.census, reconstruct if reconstruction else reconcile.reconcile,
     )})
-    result = {role: _closure(names, fixture=fixture, reconstruction=reconstruction)
+    result = {role: _closure(names, role=role, fixture=fixture, reconstruction=reconstruction)
               for role, names in roots.items()}
     if fixture:
         # The scenario table supplies input on import without running a fixture function.
@@ -89,7 +108,8 @@ def active_roles(mode, *, fixture):
 
 def profiled(action):
     active = set()
-    checkout = str(Path.cwd()) + "/"
+    root = _repository_root()
+    checkout = str(root) + "/"
     prefixes = (str(SOURCE) + "/", str(AUTHORED) + "/")
 
     def call(frame, event, _arg):
@@ -98,24 +118,38 @@ def profiled(action):
             if name.startswith(prefixes):
                 active.add(name)
 
-    previous = sys.getprofile()
-    try:
-        sys.setprofile(call)
-        action()
-    finally:
-        sys.setprofile(previous)
+    # The fixture harness reads the repository-relative paths in its catalog.
+    with chdir(root):
+        previous = sys.getprofile()
+        try:
+            sys.setprofile(call)
+            action()
+        finally:
+            sys.setprofile(previous)
+    if not active:
+        raise AssertionError("empty local execution profile")
     return {Path(name) for name in active}
 
 
 def role_bindings(mode, *, fixture):
     if fixture:
-        catalog = harness.role_graph(mode)
+        with chdir(_repository_root()):
+            catalog = harness.role_graph(mode)
     else:
         catalog = graph.Graph()
         for role, files in local_role_files(mode).items():
             paths = [catalog.add(path, bytes_, "reader-file") for path, bytes_ in files.items()]
             catalog.identity(role, harness.KINDS[role], role, "authored-control", paths)
     return catalog
+
+
+def require_role_coverage(active, declared):
+    for role, paths in active.items():
+        if not paths:
+            raise AssertionError(f"empty active closure for {role}")
+        missing = paths - {path for path, roles in declared.items() if role in roles}
+        if missing:
+            raise AssertionError(f"unbound active {role} imports: {sorted(map(str, missing))}")
 
 
 def file_roles(catalog):

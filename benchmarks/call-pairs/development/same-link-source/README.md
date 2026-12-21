@@ -67,7 +67,7 @@ Both Python paths regenerate the authored resources and verify the function orac
 python3 -B -m tests.oracle.same_link_source.fixture_source build/same-link-authored
 ```
 
-Compare the regenerated `source/` and `recovery/` directories to their tracked counterparts. Each source case records the producer's source artifacts and retains the reconstruction's separate commitments. The role catalogs bind the active fixture helpers and pinned Python reader dependencies. Native fixture material is text-encoded and content-addressed. The recovery resource contains stripped bytes and authored native site inputs.
+Compare the regenerated `source/` and `recovery/` directories to their tracked counterparts. Each source case records the producer's source artifacts and retains the reconstruction's separate commitments. The role catalogs bind the active fixture helpers and pinned Python reader dependencies. The audit follows function-local imports in both reader modes and checks the files executed by the authored fixtures. The ELF role checks symbols. The DWARF role also verifies function DIEs. Only the measured history path uses `history.py` and `supplement.py`, so the fixture catalogs omit those files. Native fixture material is text-encoded and content-addressed. The recovery resource contains stripped bytes and authored native site inputs.
 
 | Original controls | Authored checks |
 | --- | --- |

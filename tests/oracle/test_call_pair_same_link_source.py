@@ -1,6 +1,8 @@
 """Authored controls for the same-link source contract."""
 
+from contextlib import chdir
 from copy import deepcopy
+from dataclasses import replace
 from io import BytesIO
 import subprocess
 import sys
@@ -20,6 +22,7 @@ from oracle.call_pairs.same_link_source.decoder import classify, decode, decode_
 from oracle.call_pairs.same_link_source.graph import Graph, link_input_path
 from oracle.call_pairs.same_link_source import __main__ as replay, supplement
 from oracle.call_pairs.same_link_source import machine as machine_reader
+from oracle.call_pairs.same_link_source import recon_machine
 from oracle.call_pairs.same_link_source import dwarf as dwarf_reader
 from oracle.call_pairs.same_link_source.project_text import project as project_assembly
 from oracle.call_pairs.same_link_source.reconcile import (
@@ -172,10 +175,13 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
 
     def test_role_bindings_cover_every_active_local_helper(self):
         modes = ("producer", "reconstruction")
-        authored_catalogs = [identity_controls.file_roles(harness.role_graph(mode)) for mode in modes]
+        authored_catalogs = [identity_controls.file_roles(identity_controls.role_bindings(mode, fixture=True))
+                             for mode in modes]
         self.assertLessEqual(identity_controls.profiled(lambda: fixture_source.resources(check_gnu=True)),
                              set().union(*authored_catalogs))
         elf_projection = identity_controls.profiled(lambda: ProjectedBytes.from_bytes(b"code", [[0, 4]]))
+        required = {identity_controls.SOURCE / name for name in ("elf.py", "reconcile.py")}
+        self.assertLessEqual(required, elf_projection)
         read = Path.read_bytes
         for fixture in (False, True):
             for mode in modes:
@@ -183,6 +189,7 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
                 self.assertLessEqual(elf_projection, active["elf"])
                 baseline = identity_controls.role_bindings(mode, fixture=fixture)
                 declared = identity_controls.file_roles(baseline)
+                identity_controls.require_role_coverage(active, declared)
                 original = identity_controls.identities(baseline)
                 for helper in sorted(set.union(*active.values())):
                     with self.subTest(fixture=fixture, mode=mode, helper=helper):
@@ -191,7 +198,7 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
 
                         def changed(path):
                             data = read(path)
-                            return data + b"\n# helper mutation\n" if path.resolve() == helper.resolve() else data
+                            return data + b"\n# helper mutation\n" if path.resolve() == identity_controls.REPOSITORY / helper else data
 
                         with patch.object(Path, "read_bytes", changed):
                             altered = identity_controls.role_bindings(mode, fixture=fixture)
@@ -201,6 +208,41 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
                 if fixture:
                     self.assertNotIn(identity_controls.SOURCE / "recon_decode.py", declared)
                     self.assertNotIn(identity_controls.AUTHORED / "controls.py", declared)
+
+    def test_role_audit_rejects_empty_results_and_unbound_nested_imports(self):
+        audit = identity_controls
+        with self.assertRaisesRegex(AssertionError, "empty local execution profile"):
+            audit.profiled(lambda: None)
+        with self.assertRaisesRegex(AssertionError, "empty active closure for elf"):
+            audit.require_role_coverage({"elf": set()}, {})
+        read = Path.read_bytes
+
+        def with_unbound_import(path):
+            data = read(path)
+            if path == audit.REPOSITORY / audit.SOURCE / "elf.py":
+                data += b"\ndef new_helper():\n    from .project_text import project\n"
+            return data
+
+        files, _ = fixtures.build()
+        with chdir(audit.REPOSITORY / "tests"):
+            profile = audit.profiled(lambda: ProjectedBytes.from_bytes(b"code", [[0, 4]]))
+            self.assertLessEqual({audit.SOURCE / f for f in ("elf.py", "reconcile.py")}, profile)
+            for fixture in (False, True):
+                for mode in ("producer", "reconstruction"):
+                    with self.subTest(fixture=fixture, mode=mode):
+                        active = audit.active_roles(mode, fixture=fixture)
+                        self.assertLessEqual(profile, active["elf"])
+                        catalog = audit.role_bindings(mode, fixture=fixture)
+                        declared = audit.file_roles(catalog)
+                        audit.require_role_coverage(active, declared)
+                        if fixture:
+                            executed = audit.profiled(lambda: harness.run(files, mode))
+                            self.assertLessEqual(executed, set(declared))
+                        self.assertEqual(Path.cwd(), audit.REPOSITORY / "tests")
+                        with patch.object(Path, "read_bytes", with_unbound_import):
+                            changed = audit.active_roles(mode, fixture=fixture)
+                        with self.assertRaisesRegex(AssertionError, r"unbound active elf imports: .*project_text\.py"):
+                            audit.require_role_coverage(changed, declared)
 
     def test_unresolved_extent_can_conceal_only_matching_endpoints(self):
         for split in (False, True):
@@ -223,7 +265,6 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
         actual = machine_reader.covered
 
         def ignore_possible_transfer(boundaries, row, checked):
-            from dataclasses import replace
             return actual({point: replace(insn, kind=None) if insn.kind == "possible-transfer" else insn
                            for point, insn in boundaries.items()}, row, checked)
 
@@ -618,6 +659,40 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
                                   [row["id"] for row in machine["gaps"]])
                     self.assertFalse(any(gap["range"]["axis"] == "object-section" and
                                          gap["reason"] == "unlisted-range" for gap in machine["gaps"]))
+
+    def test_possible_transfer_at_instruction_105_retains_an_unproved_edge_without_singleton_coverage(self):
+        for split in (False, True):
+            files, _ = fixtures.build(selected_geometry=True, possible=True, split_contribution=split,
+                                      sites=[{"pc": 0x105, "origin": "B"}])
+            checks = []
+            for mode, reader, name in (("producer", machine_reader, "reconcile"),
+                                       ("reconstruction", recon_machine, "reconstruct")):
+                with self.subTest(split=split, mode=mode):
+                    with patch.object(reader, "covered", wraps=reader.covered) as coverage, \
+                            patch.object(harness, name, wraps=getattr(harness, name)) as pair:
+                        _, dwarf_doc, machine_doc, edges, _, _ = harness.run(files, mode)
+                    coverage.assert_not_called()
+                    row, = dwarf_doc["records"]
+                    self.assertEqual(row["instruction"]["decoded"], "0x105")
+                    self.assertIsNone(row["return"])
+                    possible, = (r for r in machine_doc["records"] if r["kind"] == "possible-transfer")
+                    self.assertEqual(possible["instruction"]["offset"], "0x105")
+                    self.assertIsNone(possible["return"])
+                    edge, = edges
+                    self.assertEqual((edge["dwarf"], edge["machine"], edge["status"], edge["reasons"]),
+                                     (row["id"], possible["id"], "unproved", ["unsupported-encoding"]))
+
+                    # Use the actual instruction boundaries and owner passed into this join.
+                    boundaries, = pair.call_args.kwargs["covered"].args
+                    proof = pair.call_args.args[3][row["id"]]
+                    checks.append((reader, boundaries, row, proof))
+
+            for fault in (None, machine_reader, recon_machine):
+                for reader, boundaries, row, proof in checks:
+                    with self.subTest(split=split, fault=fault, reader=reader):
+                        if reader is fault:
+                            boundaries = boundaries | {0x105: replace(boundaries[0x105], kind=None)}
+                        self.assertIs(reader.covered(boundaries, row, proof), reader is fault)
 
 
 class SameLinkSourceGraphTest(unittest.TestCase):

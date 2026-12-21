@@ -100,6 +100,65 @@ class SameLinkSourceRejectionTest {
     }
 
     @Test
+    fun activeAccessCallbackRejectsReentryForTheSameValidEventAndCompletesNormally() {
+        val expected = join.expected("adjacent")
+        val events = join.events(expected)
+        val access = SameLinkSourceAccess(events, events)
+        var opened = 0
+        var nestedOpens = 0
+        for (event in events) {
+            access.access(event.actor, event.action, event.scope, event.subject, event.material,
+                event.evidence) {
+                opened++
+                if (event == events.first()) {
+                    val failure = assertFailsWith<IllegalArgumentException> {
+                        access.access(event.actor, event.action, event.scope, event.subject, event.material,
+                            event.evidence) { nestedOpens++; Unit }
+                    }
+                    assertEquals("unauthorized-access", failure.message)
+                }
+            }
+        }
+        access.verifyCompleted()
+        assertEquals(events.size, opened)
+        assertEquals(0, nestedOpens)
+    }
+
+    @Test
+    fun expectationIdentityFieldsAreValidatedByConstructionAndCopyBeforeAnyOpen() {
+        val expected = join.expected("adjacent")
+        val invalidDocuments = listOf(
+            JsonObject(expected.document + ("provider" to str("changed-provider"))),
+            JsonObject(expected.document + ("schemaVersion" to JsonPrimitive(2))),
+            JsonObject(expected.document + ("subject" to arr(str("fixture"), str("no-pair")))),
+        )
+        for ((index, document) in invalidDocuments.withIndex()) {
+            val opens = mutableListOf<String>()
+            val failure = assertFailsWith<IllegalArgumentException> {
+                val changed = SameLinkSourceJoin.Expected(expected.case, document)
+                join.run("adjacent", changed, backing = {
+                    opens.add(it)
+                    resource(it)
+                }, onCombined = { opens.add("combined/$it") })
+            }
+            assertEquals("unauthorized-access", failure.message)
+            assertTrue(opens.isEmpty(), "constructor field $index opened fixture material")
+
+            val copiedOpens = mutableListOf<String>()
+            val copyFailure = assertFailsWith<IllegalArgumentException> {
+                expected.copy(document = document).also { copied ->
+                    join.run("adjacent", copied, backing = {
+                        copiedOpens.add(it)
+                        resource(it)
+                    }, onCombined = { copiedOpens.add("combined/$it") })
+                }
+            }
+            assertEquals("unauthorized-access", copyFailure.message)
+            assertTrue(copiedOpens.isEmpty(), "copy field $index opened fixture material")
+        }
+    }
+
+    @Test
     fun wrongSubjectOpensNoSourceRecoveryOrCombinedMaterial() {
         val expected = join.expected("adjacent")
         val opens = mutableListOf<String>()

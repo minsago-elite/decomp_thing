@@ -90,6 +90,12 @@ internal object SameLinkSourceJoin {
     data class Projection(val report: JsonObject, val input: ByteArray, val observation: ByteArray, val fragment: ByteArray,
                           val reportBytes: ByteArray, val selection: Map<String, SameLinkSourceProjection.Selection>)
     data class Expected(val case: String, val document: JsonObject) {
+        init {
+            require(document.text("provider") == "call-pair-same-link-fixture-expectations-v1" &&
+                document["schemaVersion"] == JsonPrimitive(1) &&
+                document["subject"] == JsonArray(listOf(str("fixture"), str(case)))) { "unauthorized-access" }
+        }
+
         val source = document.text("sourceSealSha256")
         val recovery = document.text("recoverySealSha256")
         val stripped = document.text("expectedInputSha256")
@@ -108,9 +114,6 @@ internal object SameLinkSourceJoin {
 
     fun expected(case: String): Expected {
         val data = caseDocuments.getValue(case).jsonObject
-        require(data.text("provider") == "call-pair-same-link-fixture-expectations-v1" &&
-            data["schemaVersion"] == JsonPrimitive(1) &&
-            data["subject"] == JsonArray(listOf(str("fixture"), str(case))))
         return Expected(case, data)
     }
 
