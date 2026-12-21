@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 
-from .canonical import aid, canonical, digest, identity, off, parse, require, source_id
+from .canonical import aid, canonical, digest, identity, installed_path, off, parse, require, source_id
 from .dwarf import inspect as inspect_dwarf
 from .elf import Elf, ProjectedBytes, relocation_key
 from .graph import ATTESTATIONS, CHECKS, history_graph
@@ -47,7 +47,8 @@ def _native_files(executable):
 def _named_files(paths, prefix, source_root=None):
     named = {}
     for path in paths:
-        key = path.relative_to(source_root).as_posix() if source_root is not None else path.name
+        key = (path.relative_to(source_root).as_posix() if source_root is not None
+               else installed_path("/" + path.name).removeprefix("installed/"))
         require(key not in named or path == named[key], "dependency path collision")
         named[key] = path
     return {f"{prefix}/{key}": path.read_bytes() for key, path in sorted(named.items())}
