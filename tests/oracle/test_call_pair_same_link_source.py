@@ -20,7 +20,8 @@ from oracle.call_pairs.same_link_source.reconcile import (
 from oracle.call_pairs.same_link_source.reconstruction import reconstruct
 
 from same_link_source.controls import typed_elf
-from same_link_source import fixtures
+from same_link_source import fixtures, harness
+from same_link_source.scenarios import POSSIBLE, SCENARIOS
 
 SUBJECT = ["fixture", "adjacent"]
 POLICY = "0" * 64
@@ -112,6 +113,119 @@ class SameLinkSourceDwarfTest(unittest.TestCase):
                 row, = rows
                 self.assertEqual(row["reasonCodes"], reason)
                 self.assertEqual(facts[row["id"]].target, target)
+
+
+class SameLinkSourceAuthoredTest(unittest.TestCase):
+    def run_both(self, options):
+        left, right = harness.both(**options)
+        self.assertEqual(left, right)
+        return left
+
+    def test_adjacent_source_reconstructed_from_native_files(self):
+        image, dwarf, machine, edges, groups, dispositions = self.run_both(SCENARIOS["base"])
+        self.assertEqual(image["imageBase"], "0x0")
+        self.assertEqual([row["locator"] for row in dwarf["records"]], LOCATORS[:2])
+        calls = [row for row in machine["records"] if row["kind"] == "ordinary-direct-call"]
+        self.assertEqual([row["locator"] for row in calls], LOCATORS[2:])
+        self.assertEqual([(row["instructionRva"], row["returnRva"], row["targetRva"])
+                          for row in sorted(edges, key=lambda row: row["instructionRva"])],
+                         [("0x100", "0x105", "0x160"), ("0x105", "0x10a", "0x180")])
+        for typed_row, machine_row in zip(dwarf["records"], calls, strict=True):
+            d, m = affected(dispositions, typed_row), affected(dispositions, machine_row)
+            self.assertEqual((d["kind"], m["kind"], m["group"]), ("normalized", "deduplicated", d["group"]))
+            group, = (row for row in groups if row["id"] == d["group"])
+            self.assertEqual(group["members"], [["dwarf", typed_row["id"]], ["machine", machine_row["id"]]])
+        self.assertEqual([row["kind"] for row in machine["records"] if row not in calls], ["return"] * 3)
+
+    def test_mutations_keep_precise_obligations_and_edge_reasons(self):
+        expected = {
+            "swapped-targets": [("unproved", ["target-mismatch"])] * 2,
+            "ambiguous-return": [("supported", []), *(("unproved", ["ambiguous-return"]),) * 2],
+            "ambiguous-both": [("unproved", ["ambiguous-instruction", "ambiguous-return"])] * 2,
+            "only-second": [("supported", [])],
+            "empty-typed": [],
+            "lexical-parent": [("supported", []), ("unproved", ["nested-parent", "unowned"])],
+            "tail-call": [("supported", []), ("unproved", ["tail-call"])],
+            "missing-origin": [("supported", []), ("unproved", ["missing-origin"])],
+            "object-write": [("unproved", ["object-relocation"])] * 2,
+            "object-write-before": [("supported", [])] * 2,
+            "dynamic-write": [("unproved", ["dynamic-write"])] * 2,
+            "dynamic-write-shifted": [("supported", []), ("unproved", ["dynamic-write"])],
+            "packed-table": [("unproved", ["unknown-relocation"])] * 2,
+            "addrx-unresolved": [],
+            "failed-after-second": [("unproved", ["dependency-unavailable"])],
+        }
+        for case in ("conflict-instruction", "conflict-return"):
+            expected[case] = [("conflict", ["ambiguous-instruction", "ambiguous-return", "coordinate-conflict"])] * 2
+            expected[case].append(("supported", []))
+        for case, signature in expected.items():
+            with self.subTest(case=case):
+                _, dwarf, machine, edges, _, dispositions = self.run_both(SCENARIOS[case])
+                self.assertEqual(sorted((edge["status"], edge["reasons"]) for edge in edges), signature)
+                for role, document in (("dwarf", dwarf), ("machine", machine)):
+                    refs = [row["raw"][1] for row in dispositions if row["raw"][0] == role]
+                    self.assertEqual(refs, sorted(row["id"] for row in document["records"]))
+                if case in {"only-second", "empty-typed", "addrx-unresolved", "failed-after-second"}:
+                    m1, = [row for row in machine["records"] if row["instruction"]["offset"] == "0x100"]
+                    reason = {"addrx-unresolved": "coverage-gap", "failed-after-second": "dependency-unavailable"}
+                    self.assertEqual(affected(dispositions, m1)["reasons"],
+                                     [reason.get(case, "missing-typed-record")])
+                if case == "failed-after-second":
+                    self.assertIsNone(dwarf["count"])
+                    self.assertEqual(dwarf["errors"][0]["reason"], "unsupported-unit")
+                    self.assertEqual(dwarf["records"][0]["return"]["decoded"], "0x10a")
+
+    def test_linked_transfer_disagreement_preserves_both_views_and_successor(self):
+        _, _, machine, edges, _, _ = self.run_both(SCENARIOS["changed-opcode"])
+        original, = (row for row in machine["records"] if row["locator"] == LOCATORS[2])
+        self.assertEqual((original["kind"], original["objectBytes"], original["linkedBytes"]),
+                         ("ordinary-direct-call", "e800000000", None))
+        linked, = (row for row in machine["records"] if row["locator"] == ["linked", RICH, 3, "0x80"])
+        self.assertEqual((linked["kind"], linked["objectBytes"], linked["linkedBytes"]),
+                         ("direct-jump", None, "e95b000000"))
+        self.assertIn("placement-mismatch", original["reasonCodes"])
+        self.assertEqual([row["instructionRva"] for row in edges if row["status"] == "supported"], ["0x105"])
+        self.assertFalse(machine["errors"])
+
+    def test_partial_load_overlap_partitions_the_mapping_and_blocks_whole_call(self):
+        _, _, machine, edges, _, _ = self.run_both({"overlapping_load": True})
+        first, = (row for row in machine["records"] if row["locator"] == LOCATORS[2])
+        self.assertEqual(first["linkedBytes"], "e85b000000")
+        self.assertIn("mapping-mismatch", first["reasonCodes"])
+        self.assertEqual([edge["instructionRva"] for edge in edges if edge["status"] == "supported"], ["0x105"])
+        section, = [row["range"] for row in machine["gaps"] if row["reason"] == "mapping-mismatch"
+                    and row["range"]["axis"] == "linked-section"]
+        self.assertEqual(section, span("linked-section", RICH, 3, 0x82, 0x83))
+        self.assertTrue(any(row["reason"] == "mapping-mismatch" and row["range"]["segment"] == 1
+                            for row in machine["gaps"]))
+
+    def test_truncated_last_instruction_retains_both_decoded_calls(self):
+        obj = fixtures.a_text(b"\xe8" + bytes(4), b"\xe8" + bytes(4))
+        _, _, machine, edges, _, _ = self.run_both({"obj_a_bytes": obj[:-1] + b"\x0f",
+                                                   "text_edits": {0x10a: b"\x0f"}})
+        self.assertEqual(machine["status"], "failed")
+        self.assertIsNone(machine["count"])
+        self.assertEqual({row["range"]["axis"] for row in machine["errors"]}, {"object-section", "linked-section"})
+        self.assertEqual({row["locator"][3] for row in machine["records"] if row["kind"] == "ordinary-direct-call"},
+                         {"0x80", "0x85"})
+        self.assertTrue(all(edge["status"] == "unproved" for edge in edges))
+
+    def test_no_pair_checks_the_predecessor_without_guessing_a_call(self):
+        for case, options in POSSIBLE.items():
+            with self.subTest(case=case):
+                _, dwarf, machine, edges, _, dispositions = self.run_both({
+                    **options, "possible": True, "sites": [{"ret": 0x105, "origin": "B"}],
+                })
+                self.assertFalse(edges)
+                row, = (row for row in machine["records"] if row["instruction"]["offset"] == "0x105")
+                # UD2 is a known trap in both decoders. The separate algebra
+                # control in SameLinkSourceTest exercises a possible transfer.
+                self.assertEqual((row["kind"], row["return"]), ("other-transfer", None))
+                self.assertEqual(affected(dispositions, dwarf["records"][0])["reasons"],
+                                 ["coverage-gap" if case == "possible-gap" else "missing-machine-record"])
+                if case == "possible-gap":
+                    self.assertIn("gap-3b91cb7248cd593329ec8b3347da63177be2a3d3703903985ed437c455e84920",
+                                  [row["id"] for row in machine["gaps"]])
 
 
 class SameLinkSourceTest(unittest.TestCase):

@@ -181,12 +181,18 @@ class Elf:
                              info >> 4, other & 3, shndx, va, size)
 
     def mapped(self, address, size, executable=False):
-        matches = [load for load in self.loads if load.address <= address
-                   and address + size <= load.address + load.size
-                   and (not executable or load.flags & 5 == 5)]
+        end = address + size
+        require(0 <= address < end < 1 << 64, "arithmetic-overflow")
+        matches = [load for load in self.loads if load.memory and
+                   address < load.address + load.memory and load.address < end]
         require(len(matches) == 1, "mapping-mismatch")
-        load = matches[0]
-        return load.offset + address - load.address
+        load, = matches
+        require(load.address <= address and end <= load.address + load.size
+                and (not executable or load.flags & 5 == 5), "mapping-mismatch")
+        offset = load.offset + address - load.address
+        require(not any(peer != load and peer.size and offset < peer.offset + peer.size
+                        and peer.offset < offset + size for peer in self.loads), "mapping-mismatch")
+        return offset
 
     def relocations(self, targets=None):
         """Merge exact section/dynamic table aliases. Preserve uncertain tables."""
@@ -197,8 +203,9 @@ class Elf:
             if targets is None and not s.flags & 2 or targets is not None and s.info not in targets:
                 continue
             encoding = {4: "RELA", 9: "REL", 19: "packed"}[s.type]
+            symbols = s.link if 0 < s.link < len(self.sections) and self.sections[s.link].type in (2, 11) else None
             tables.append((["section", s.index], encoding, s.offset, s.size,
-                           s.info if targets is not None else None, s.link, s.entry_size))
+                           s.info if targets is not None else None, symbols, s.entry_size))
         if targets is None:
             for p in self.headers:
                 if p.type != 2:
@@ -220,7 +227,7 @@ class Elf:
                     if address_tag not in tags:
                         continue
                     size = tags.get(size_tag)
-                    start = self.mapped(tags[address_tag], size) if size is not None else None
+                    start = self.mapped(tags[address_tag], size) if size else None
                     if any(row[0][0] == "section" and row[1:4] == (encoding, start, size)
                            for row in tables):
                         continue

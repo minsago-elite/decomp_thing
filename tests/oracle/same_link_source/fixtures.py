@@ -117,7 +117,7 @@ def addr_section(values):
 def build(sites=None, obj_relocs=None, extra_obj_relocs=(), dyn_relocs=None, packed_dyn=False, text_edits=None,
           a_bytes=None, omit_listing_offsets=(), named_caller="A", dwarf_kwargs=None, strip_edits=None,
           obj_a_bytes=None, listing_text_overrides=None, extra_symbols=(), symbol_flags=None, map_dup=False,
-          map_size=None, image_bias=0, possible=False):
+          map_size=None, image_bias=0, possible=False, overlapping_load=False):
     """Return ``(files, meta)`` for the adjacent fixture; *files* maps artifact path to bytes."""
     sites = default_sites() if sites is None else sites
     if possible:
@@ -161,9 +161,9 @@ def build(sites=None, obj_relocs=None, extra_obj_relocs=(), dyn_relocs=None, pac
     rich = B.Elf(2)
     rich.add(b".debug_info", 1, 0, info, align=1)
     rich.add(b".debug_abbrev", 1, 0, abbrev, align=1)
+    text_idx = rich.add(b".text", 1, 6, text, addr=TEXT_START + image_bias, offset=TEXT_START, align=16)
     if (dwarf_kwargs or {}).get("addr_table") is not None:
         rich.add(b".debug_addr", 1, 0, addr_section(dwarf_kwargs["addr_table"]), align=1)
-    text_idx = rich.add(b".text", 1, 6, text, addr=TEXT_START + image_bias, offset=TEXT_START, align=16)
     rich.add(b".debug_str", 1, 0x30, strs)
     load_end = TEXT_END
 
@@ -191,7 +191,15 @@ def build(sites=None, obj_relocs=None, extra_obj_relocs=(), dyn_relocs=None, pac
         elf.phoff = 0x300
         elf.phdr(2, 6, dyn_off, dyn_off + image_bias, len(dynamic), len(dynamic), 8)
 
+    def add_overlapping_load(elf):
+        nonlocal load_end
+        if overlapping_load:
+            load_end = 0x400
+            elf.phoff = 0x300
+            elf.phdr(1, 5, 0x202, 0x102, 1, 1, 1)
+
     add_dynamic(rich)
+    add_overlapping_load(rich)
     rich.phdrs.insert(0, (1, 5, 0, image_bias, image_bias, load_end, load_end, 0x1000))
     sym_idx = rich.add(b".symtab", 2, 0, syms.symtab(), link=len(rich.sections) + 1, info=1, align=8, entsize=24)
     rich.add(b".strtab", 3, 0, syms.names)
@@ -199,6 +207,7 @@ def build(sites=None, obj_relocs=None, extra_obj_relocs=(), dyn_relocs=None, pac
     stripped = B.Elf(2)
     stripped.add(b".text", 1, 6, text, addr=TEXT_START + image_bias, offset=TEXT_START, align=16)
     add_dynamic(stripped)
+    add_overlapping_load(stripped)
     stripped.phdrs.insert(0, (1, 5, 0, image_bias, image_bias, load_end, load_end, 0x1000))
     stripped_bytes = stripped.build(entry=TEXT_START)
     if strip_edits:

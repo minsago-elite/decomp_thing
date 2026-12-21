@@ -18,6 +18,7 @@ from .inputs import BASE, CELLS, INVENTORIES, POLICY, HistoricalInputs, private_
 from .machine import bounds_metadata, contributions, inspect as inspect_machine, listing_rows
 from .reconcile import census
 from .reconstruction import reconstruct
+from .recon_elf import ReconstructionElf
 
 HERE = Path(__file__).resolve().parent
 CHECKOUT = HERE.parents[2]
@@ -141,8 +142,8 @@ def _context(root, scratch):
     return inputs, base, *verify_history(inputs, base, scratch)
 
 
-def _unrestricted(images, work):
-    return {name: Elf.full(raw, work[name]) for name, raw in images.items()}
+def _unrestricted(images, work, reader):
+    return {name: reader.full(raw, work[name]) for name, raw in images.items()}
 
 
 def _image_document(subject, images, places):
@@ -185,7 +186,8 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
     prefix = f"{cell}/measured/work/"
     images_raw = {name: inputs.tree("original", "acceptance/" + prefix + name)
                   for name in ("rich", "stripped", "caller.o", "callees.o")}
-    full = _unrestricted(images_raw, work)
+    reader = Elf if mode == "producer" else ReconstructionElf
+    full = _unrestricted(images_raw, work, reader)
     map_bytes = inputs.tree("original", "acceptance/" + prefix + "link.map")
     scope = inputs.scope[cell]
     geometry, loads = bounds_metadata(full)
@@ -220,7 +222,7 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
         require(all(end <= section.offset or section.offset + section.size <= start
                     for section in forbidden if section.size
                     for start, end in bounds), "unauthorized-access")
-        projected[name] = Elf(ProjectedBytes.from_bytes(raw, bounds), work[name])
+        projected[name] = reader(ProjectedBytes.from_bytes(raw, bounds), work[name])
     listings = {name: listing_rows(
         projected[name], *(inputs.tree("original", "acceptance/" + prefix + name.removesuffix(".o") + suffix)
                            for suffix in (".lst", ".s")))

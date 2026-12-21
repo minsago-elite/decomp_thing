@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from io import BytesIO
 
-from elftools.common.exceptions import ELFError
+from elftools.common.exceptions import DWARFError, ELFError
 from elftools.dwarf.enums import DW_FORM_raw2name, ENUM_DW_AT, ENUM_DW_FORM, ENUM_DW_TAG
 from elftools.elf.elffile import ELFFile
 
@@ -384,10 +384,13 @@ def inspect(elf, rich_bytes, independent, named, evidence):
                   else walk_cursor(section.index, sections))
         for unit in reader:
             units.append(unit)
-    except (ELFError, ValueError, TypeError, AttributeError, KeyError, IndexError, AssertionError) as exc:
+    except (DWARFError, ELFError, ValueError, TypeError, AttributeError, KeyError, IndexError, AssertionError) as exc:
         end = units[-1].start + units[-1].size if units else 0
-        missing = span("dwarf-section", elf.file, section.index, end, len(sections[b".debug_info"]))
-        reason = "unsupported-unit" if str(exc) == "unsupported-unit" else "inspection-failed"
+        raw = sections[b".debug_info"]
+        missing = span("dwarf-section", elf.file, section.index, end, len(raw))
+        header = end + (12 if raw[end:end + 4] == b"\xff" * 4 else 4)
+        unsupported = len(raw) >= header + 4 and raw[header:header + 4] != b"\x05\x00\x01\x08"
+        reason = "unsupported-unit" if str(exc) == "unsupported-unit" or unsupported else "inspection-failed"
         errors.append({"range": missing, "reason": reason, "evidence": sorted(evidence)})
         gaps.append((missing, "inspection-failed"))
         if reason != "inspection-failed":

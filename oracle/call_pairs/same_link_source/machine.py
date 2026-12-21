@@ -3,9 +3,10 @@
 from collections import defaultdict
 from dataclasses import dataclass
 import re
+import subprocess
 
 from .canonical import off, require, rid
-from .decoder import classify, decode, immediate
+from .decoder import decode_prefix
 from .elf import intersect_relocations, relocation_key
 from .reconcile import CALLS, Facts, complement, span, union
 
@@ -17,6 +18,7 @@ _LISTED = re.compile(rb"^\s*(\d+)\s+([0-9a-f]+)\s+([0-9A-F]+) \s*\t(.*)$")
 _CONTINUATION = re.compile(rb"^\s*(\d+)\s+([0-9A-F]+)\s*$")
 _CALL = re.compile(rb"callq?\s+([A-Za-z_.$][\w.$]*)(?:@PLT)?")
 _ASSEMBLY_SECTION = re.compile(rb'^\.section\s+"?([^"\s,]+)')
+_EMITTING_DIRECTIVE = re.compile(rb"^\.(byte|value|word|long|quad|fill|zero|space)\b")
 
 
 @dataclass(frozen=True)
@@ -95,7 +97,7 @@ def listing_rows(elf, listing, assembly):
             ordinal = int(match[1])
             pending = None
             name, exact, body = source.get(ordinal, (None, None, None))
-            if name in executable and body and not body.startswith(b"."):
+            if name in executable and body and (not body.startswith(b".") or _EMITTING_DIRECTIVE.match(body)):
                 require(match[4].strip() == exact, "listing-mismatch")
                 target = _CALL.fullmatch(body)
                 pending = [int(match[2], 16), bytes.fromhex(match[3].decode("ascii")),
@@ -167,15 +169,15 @@ def _target_symbol(images, symbols, raw_name, address):
 
 
 def _record(images, symbols, object_reloc, final_reloc, unbounded, cell,
-            object_row, linked_row, object_next, linked_next, place, placements, named, evidence):
+            object_row, linked_row, object_next, linked_next, place, placements, named, evidence, mapping_ok):
     name, source, line = cell
     obj, rich, stripped = images[name], images["rich"], images["stripped"]
-    kind = classify(object_row.raw, object_row.text)
+    kind = object_row.kind
     if kind is None:
         return None, None
     locator = ["object", obj.file, source.index, off(object_row.address),
-               place.locator if linked_row is not None else None]
-    reasons = set()
+               place.locator if place else None]
+    reasons = {row.issue for row in (object_row, linked_row) if row and row.issue}
     vo = _owners(symbols[name], source.index, object_row.address, object_row.end)
     oo = _whole(vo, object_row.address, object_row.end)
     linked_section = rich.sections[place.output] if place is not None else None
@@ -192,6 +194,8 @@ def _record(images, symbols, object_reloc, final_reloc, unbounded, cell,
         reasons.add("unplaced-range")
     elif linked_row is None:
         reasons.add("placement-mismatch")
+    elif not mapping_ok:
+        reasons.add("mapping-mismatch")
     if kind in {"other-call", "possible-transfer"}:
         reasons.add("unsupported-encoding")
     if kind in {"indirect-call", "indirect-jump"}:
@@ -202,7 +206,7 @@ def _record(images, symbols, object_reloc, final_reloc, unbounded, cell,
     final_rels = intersect_relocations(final_reloc, linked_row.address, linked_row.end) if linked_row else []
     unknown = [row for row in unbounded if row["file"] == obj.file and row["targetSection"] == source.index
                or linked_row is not None and row["file"] in (rich.file, stripped.file)]
-    target = immediate(linked_row) if linked_row else None
+    target = linked_row.target if linked_row else None
     candidates, exact = _target_symbol(images, symbols, line[4] if line else None, target)
     if kind == "ordinary-direct-call":
         if line is None or line[4] is None or line[1] != object_row.raw:
@@ -233,22 +237,28 @@ def _record(images, symbols, object_reloc, final_reloc, unbounded, cell,
                 if peer == name:
                     continue
                 for symbol in symbols[peer]:
-                    if not _global(symbol) or symbol.kind != 2 or symbol.section <= 0 or symbol.name != exact.name:
+                    if (not _global(symbol) or symbol.kind != 2 or symbol.name != exact.name
+                            or not 0 < symbol.section < len(images[peer].sections)):
                         continue
                     section = images[peer].sections[symbol.section]
                     candidate = _exact_place(rich, images[peer], section,
                         [p for p in placements if p.name == peer and p.source == symbol.section])
                     if (candidate is not None and section.executable and symbol.address + symbol.size <= section.size
                             and candidate.output == exact.section and _same_owner(symbol, exact, candidate)
-                            and rich.mapped(exact.address, exact.size, executable=True) ==
-                            rich.sections[exact.section].offset + exact.address - rich.sections[exact.section].address):
+                            and _section_mapped(rich, rich.sections[exact.section], exact.address,
+                                                exact.address + exact.size)):
                         definitions.append(symbol)
             if len(definitions) != 1:
                 reasons.add("placement-mismatch")
-        if linked_row is not None:
-            offset = stripped.mapped(linked_row.address, len(linked_row.raw), executable=True)
+        if linked_row is not None and mapping_ok:
+            try:
+                offset = stripped.mapped(linked_row.address, len(linked_row.raw), executable=True)
+                stripped_bytes = stripped.read(offset, len(linked_row.raw))
+            except ValueError:
+                stripped_bytes = None
+                reasons.add("mapping-mismatch")
             delta = target - linked_row.end if target is not None else None
-            if (stripped.read(offset, len(linked_row.raw)) != linked_row.raw or exact is None
+            if (stripped_bytes != linked_row.raw or exact is None
                     or delta is None or not -(1 << 31) <= delta < 1 << 31
                     or linked_row.raw != b"\xe8" + delta.to_bytes(4, "little", signed=True)
                     or object_next is None or object_next + place.start != linked_next):
@@ -285,8 +295,102 @@ class Inspection:
     placements: list
 
 
+def _section_mapped(elf, section, start, end):
+    try:
+        offset = elf.mapped(start, end - start, executable=True)
+    except ValueError:
+        return False
+    if offset != section.offset + start - section.address:
+        return False
+    return not any(
+        peer.index != section.index and peer.executable and peer.size and
+        (start < peer.address + peer.size and peer.address < end or
+         offset < peer.offset + peer.size and peer.offset < offset + end - start)
+        for peer in elf.sections
+    )
+
+
+def _parts(start, end, bounds):
+    cuts = sorted({start, end, *(p for p in bounds if start < p < end)})
+    return zip(cuts, cuts[1:])
+
+
+def _geometry(rich):
+    """Partition executable sections and loads before assigning physical bytes."""
+    sections = [s for s in rich.sections if s.executable and s.size]
+    good, bad, allocated = defaultdict(list), defaultdict(list), defaultdict(list)
+    for section in sections:
+        end = section.address + section.size
+        shift = section.address - section.offset
+        bounds = []
+        for load in rich.loads:
+            bounds.extend((load.address, load.address + load.size, load.address + load.memory,
+                           load.offset + shift, load.offset + load.size + shift))
+        for peer in sections:
+            bounds.extend((peer.address, peer.address + peer.size, peer.offset + shift,
+                           peer.offset + peer.size + shift))
+        for a, b in _parts(section.address, end, bounds):
+            if _section_mapped(rich, section, a, b):
+                good[section.index].append((a, b))
+                load = next(row for row in rich.loads if row.address <= a < row.address + row.size)
+                allocated[load.index].append((a, b))
+            else:
+                bad[section.index].append((a, b))
+    return good, bad, allocated
+
+
+def _linked_record(rich, symbols, sections, row, following, final_rows, tables,
+                   named, evidence, mapping_ok):
+    loc = ["linked", rich.file, sections.index, off(row.address - sections.address)]
+    candidates = _owners(symbols, sections.index, row.address, row.end)
+    owner = _whole(candidates, row.address, row.end)
+    reasons = {"placement-mismatch"}
+    if row.issue:
+        reasons.add(row.issue)
+    if len(candidates) > 1:
+        reasons.add("ambiguous-owner")
+    elif not _global(owner):
+        reasons.add("unowned")
+    elif owner.name != named:
+        reasons.add("outside-named-caller")
+    if not mapping_ok:
+        reasons.add("mapping-mismatch")
+    if row.kind not in CALLS | {"possible-transfer"}:
+        reasons.add("unsupported-transfer")
+    if row.kind in {"indirect-call", "indirect-jump"}:
+        reasons.add("indirect-transfer")
+    if row.kind in {"other-call", "possible-transfer"}:
+        reasons.add("unsupported-encoding")
+    hits = intersect_relocations(final_rows, row.address, row.end)
+    targets = [s for s in symbols if s.kind == 2 and 0 < s.section < len(rich.sections)
+               and s.address == row.target]
+    if row.kind == "ordinary-direct-call":
+        reasons.add("object-relocation")
+        if following is None:
+            reasons.add("missing-successor")
+        if any(r["writeBytes"] is not None for r in hits):
+            reasons.add("dynamic-write")
+        if tables or any(r["writeBytes"] is None for r in hits):
+            reasons.add("unknown-relocation")
+        if len(targets) > 1:
+            reasons.add("ambiguous-target")
+    record = {
+        "id": rid(loc), "locator": loc, "kind": row.kind, "objectBytes": None, "linkedBytes": row.raw.hex(),
+        "listingLine": None, "assemblyLine": None, "instruction": _located("elf-va", row.address),
+        "return": _located("elf-va", following) if row.kind in CALLS else None,
+        "target": _located("elf-va", row.target), "objectReturn": None, "objectOwners": [],
+        "linkedOwners": [s.extent(rich.file) for s in candidates],
+        "targetSymbols": [s.extent(rich.file) for s in targets], "relocations": hits,
+        "unboundedRelocations": tables, "reasonCodes": sorted(reasons),
+    }
+    key = (owner.table, owner.index) if _global(owner) else None
+    return record, Facts(key, owner.reference(rich.file) if key else None, row.target,
+                         bool(key and owner.name == named),
+                         (owner.address, owner.address + owner.size) if key else None, tuple(evidence))
+
+
 def inspect(images, placements, listings, engine, tool, scratch, named, evidence):
-    """Read only projected ELF views and exact executable listing and contribution spans."""
+    """Read projected bytes, preserving independently observed transfers and failures."""
     rich, stripped = images["rich"], images["stripped"]
     result = Inspection([], {}, [], [], [], {}, placements)
     symbols = {name: list(elf.symbols()) for name, elf in images.items() if name != "stripped"}
@@ -295,17 +399,43 @@ def inspect(images, placements, listings, engine, tool, scratch, named, evidence
         rows, unknown = elf.relocations()
         final_rows.extend(rows)
         final_unknown.extend(unknown)
-    linked_coverage = defaultdict(list)
+    final_rows.sort(key=relocation_key)
+    final_unknown.sort(key=relocation_key)
+    good, bad, allocated = _geometry(rich)
+    linked = defaultdict(dict)
+    linked_attempts = defaultdict(list)
+    local_spans = []
+    potential_matches = defaultdict(list)
+    emitted = set()
+
+    def window(elf, section, lower, upper, axis):
+        address = section.address if axis == "linked-section" else 0
+        interval = span(axis, elf.file, section.index, lower, upper)
+        try:
+            code = elf.read(section.offset + lower, upper - lower)
+            rows, failure = decode_prefix(tool, engine, address + lower, code, scratch)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            rows = []
+            failure = "unauthorized-access" if str(error) == "unauthorized-access" else "inspection-failed"
+        if failure:
+            start = rows[-1].end - address if rows else lower
+            interval = span(axis, elf.file, section.index, start, upper)
+            error = {"range": interval, "reason": failure, "evidence": sorted(evidence)}
+            if error not in result.errors:
+                result.errors.append(error)
+                result.gaps.append((interval, "inspection-failed"))
+                if failure == "undecoded-range":
+                    result.gaps.append((interval, failure))
+        return rows
+
     for name in OBJECTS:
         obj = images[name]
-        listed = listings[name]
-        sections = [section for section in obj.sections if section.executable]
+        sections = [section for section in obj.sections if section.executable and section.size]
         object_rows, object_unknown = obj.relocations({section.index for section in sections})
         for section in sections:
-            if section.size == 0:
-                continue
-            rows = listed[section.index]
-            intervals = [(row[0], row[0] + len(row[1])) for row in rows]
+            rows = listings[name].get(section.index, [])
+            source_lines = {row[0]: row for row in rows}
+            intervals = union([(row[0], row[0] + len(row[1])) for row in rows])
             for a, b in complement(0, section.size, intervals):
                 result.gaps.append((span("object-section", obj.file, section.index, a, b), "unlisted-range"))
             place = _exact_place(rich, obj, section, [p for p in placements if p.name == name and
@@ -313,65 +443,113 @@ def inspect(images, placements, listings, engine, tool, scratch, named, evidence
             if place is None:
                 result.gaps.append((span("object-section", obj.file, section.index, 0, section.size),
                                     "unplaced-range"))
-            for lower, upper in union(intervals):
-                interval = span("object-section", obj.file, section.index, lower, upper)
-                try:
-                    object_code = obj.read(section.offset + lower, upper - lower)
-                    local = decode(tool, engine, lower, object_code, scratch)
-                    result.coverage.append(interval)
-                    final = {}
-                    if place is not None:
-                        linked_section = rich.sections[place.output]
-                        start = place.start + lower
-                        offset = linked_section.offset + start - linked_section.address
-                        require(rich.mapped(start, upper - lower, executable=True) == offset, "mapping-mismatch")
-                        final_code = rich.read(offset, upper - lower)
-                        final = {row.address: row for row in decode(tool, engine, start, final_code, scratch)}
-                        require([(r.address + place.start, len(r.raw), classify(r.raw, r.text)) for r in local]
-                                == [(r.address, len(r.raw), classify(r.raw, r.text)) for r in final.values()],
-                                "placement-mismatch")
-                        lo = start - linked_section.address
-                        hi = lo + upper - lower
-                        linked_coverage[linked_section.index].append((lo, hi))
-                        result.coverage.append(span("linked-section", rich.file, linked_section.index, lo, hi))
-                        result.boundaries.update(final)
-                    starts = {row.address for row in local}
-                    source_lines = {row[0]: row for row in rows}
-                    reloc = [row for row in object_rows if row["targetSection"] == section.index]
-                    for row in local:
-                        linked = final.get(row.address + place.start) if place else None
-                        record, facts = _record(
-                            images, symbols, reloc, final_rows, final_unknown + object_unknown,
-                            (name, section, source_lines.get(row.address)),
-                            row, linked, row.end if row.end in starts else None,
-                            linked.end if linked and linked.end in final else None, place, placements, named, evidence,
-                        )
-                        if record:
-                            result.rows.append(record)
-                            result.facts[record["id"]] = facts
-                except (ValueError, OSError) as exc:
-                    code = str(exc) if str(exc) in {"mapping-mismatch", "placement-mismatch", "undecoded-range",
-                                                   "unstable-bytes", "unauthorized-access"} else "inspection-failed"
-                    result.errors.append({"range": interval, "reason": code, "evidence": sorted(evidence)})
-                    result.gaps.append((interval, "inspection-failed"))
-    section_claims = defaultdict(list)
-    for s in rich.sections:
-        if not s.executable or not s.size:
+            relocations = [row for row in object_rows if row["targetSection"] == section.index]
+            for lower, upper in intervals:
+                local = window(obj, section, lower, upper, "object-section")
+                if local:
+                    result.coverage.append(span("object-section", obj.file, section.index, lower, local[-1].end))
+                local_spans.append((name, section, place, local, source_lines, relocations, object_unknown))
+                if place is None:
+                    continue
+                output = rich.sections[place.output]
+                start = place.start + lower - output.address
+                end = start + upper - lower
+                if (start, end) not in linked_attempts[output.index]:
+                    linked_attempts[output.index].append((start, end))
+                    for row in window(rich, output, start, end, "linked-section"):
+                        prior = linked[output.index].setdefault(row.address, row)
+                        if prior != row:
+                            interval = span("linked-section", rich.file, output.index, row.address - output.address,
+                                            row.end - output.address)
+                            error = {"range": interval, "reason": "placement-mismatch", "evidence": sorted(evidence)}
+                            if error not in result.errors:
+                                result.errors.append(error)
+                            result.gaps.append((interval, "placement-mismatch"))
+                for row in local:
+                    key = place.output, row.address + place.start
+                    peer = linked[place.output].get(key[1])
+                    if peer and peer.kind == row.kind and len(peer.raw) == len(row.raw):
+                        potential_matches[key].append(row)
+
+    for name, section, place, local, lines, relocations, unknown in local_spans:
+        starts = {row.address for row in local}
+        for row in local:
+            if row.kind is None:
+                continue
+            peer, following, mapping_ok = None, None, True
+            if place is not None:
+                key = place.output, row.address + place.start
+                if potential_matches[key] == [row]:
+                    peer = linked[place.output][key[1]]
+                    emitted.add(key)
+                    output = rich.sections[place.output]
+                    mapping_ok = _section_mapped(rich, output, peer.address, peer.end)
+                    if peer.end in linked[place.output] and mapping_ok:
+                        next_row = linked[place.output][peer.end]
+                        if _section_mapped(rich, output, next_row.address, next_row.end):
+                            following = peer.end
+            record, facts = _record(
+                images, symbols, relocations, final_rows, final_unknown + unknown,
+                (name, section, lines.get(row.address)), row, peer, row.end if row.end in starts else None,
+                following, place, placements, named, evidence, mapping_ok,
+            )
+            result.rows.append(record)
+            result.facts[record["id"]] = facts
+
+    for section in (s for s in rich.sections if s.executable and s.size):
+        observed = linked[section.index]
+        decoded = union([(row.address, row.end) for row in observed.values()])
+        for a, b in good[section.index]:
+            for c, d in decoded:
+                if max(a, c) < min(b, d):
+                    result.coverage.append(span("linked-section", rich.file, section.index,
+                                                max(a, c) - section.address, min(b, d) - section.address))
+        for a, b in bad[section.index]:
+            result.gaps.append((span("linked-section", rich.file, section.index,
+                                     a - section.address, b - section.address), "mapping-mismatch"))
+        for a, b in complement(0, section.size, linked_attempts[section.index]):
+            for c, d in good[section.index]:
+                start, end = max(a, c - section.address), min(b, d - section.address)
+                if start < end:
+                    result.gaps.append((span("linked-section", rich.file, section.index, start, end),
+                                        "unclaimed-range"))
+        for row in observed.values():
+            mapped = _section_mapped(rich, section, row.address, row.end)
+            if mapped:
+                result.boundaries[row.address] = row
+            if row.kind is None or (section.index, row.address) in emitted:
+                continue
+            next_row = observed.get(row.end)
+            following = row.end if next_row and mapped and _section_mapped(
+                rich, section, next_row.address, next_row.end) else None
+            record, facts = _linked_record(rich, symbols["rich"], section, row, following,
+                                           final_rows, final_unknown, named, evidence, mapped)
+            result.rows.append(record)
+            result.facts[record["id"]] = facts
+
+    for load in rich.loads:
+        if load.flags & 1 == 0 or not load.memory:
             continue
-        try:
-            require(rich.mapped(s.address, s.size, executable=True) == s.offset, "mapping-mismatch")
-            owners = [p for p in rich.loads if p.flags & 1 and
-                      p.address <= s.address < s.address + s.size <= p.address + p.size]
-            require(len(owners) == 1, "mapping-mismatch")
-            p = owners[0]
-            section_claims[p.index].append((s.address - p.address, s.address + s.size - p.address))
-            for a, b in complement(0, s.size, linked_coverage[s.index]):
-                result.gaps.append((span("linked-section", rich.file, s.index, a, b), "unclaimed-range"))
-        except ValueError:
-            result.gaps.append((span("linked-section", rich.file, s.index, 0, s.size), "mapping-mismatch"))
-    for p in rich.loads:
-        if not p.flags & 1 or not p.memory:
-            continue
-        for a, b in complement(0, p.memory, section_claims[p.index]):
-            result.gaps.append((span("linked-load", rich.file, p.index, a, b), "unclaimed-range"))
+        end = load.address + load.memory
+        cuts = [load.address + load.size]
+        for peer in rich.loads:
+            cuts.extend((peer.address, peer.address + peer.memory, load.address + peer.offset - load.offset,
+                         load.address + peer.offset + peer.size - load.offset))
+        for section in rich.sections:
+            if section.executable:
+                cuts.extend((section.address, section.address + section.size))
+        for a, b in complement(load.address, end, allocated[load.index]):
+            for c, d in _parts(a, b, cuts):
+                if c >= load.address + load.size:
+                    ambiguous = any(peer != load and c < peer.address + peer.memory and peer.address < d
+                                    for peer in rich.loads if peer.memory)
+                else:
+                    try:
+                        rich.mapped(c, d - c, executable=True)
+                        ambiguous = any(s.executable and c < s.address + s.size and s.address < d
+                                        for s in rich.sections if s.size)
+                    except ValueError:
+                        ambiguous = True
+                result.gaps.append((span("linked-load", rich.file, load.index, c - load.address, d - load.address),
+                                    "mapping-mismatch" if ambiguous else "unclaimed-range"))
     return result
