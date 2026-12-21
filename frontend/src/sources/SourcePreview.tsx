@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { useLocation } from 'preact-iso/router';
 import type { RevisionFile, SourceChunk } from '../api/generated';
 import type { SourceSnapshotPin } from '../app/paths';
@@ -18,6 +18,32 @@ import { sameTabNavigationLink } from '../shared/departingFocus';
 import { receive } from '../shared/receiptTime';
 import type { Received } from '../shared/receiptTime';
 import { MetadataReceipt } from '../shared/MetadataReceipt';
+
+// A native clipboard write cannot be canceled. Only one may write at a time, even across preview remounts.
+const clipboardIdle = new EventTarget();
+let clipboardWriting = false;
+
+async function writeSourceText(text: string, signal: AbortSignal) {
+  while (clipboardWriting && !signal.aborted) {
+    await new Promise<void>(resolve => {
+      function resume() {
+        clipboardIdle.removeEventListener('idle', resume);
+        signal.removeEventListener('abort', resume);
+        resolve();
+      }
+      clipboardIdle.addEventListener('idle', resume);
+      signal.addEventListener('abort', resume);
+    });
+  }
+  if (signal.aborted) return;
+  clipboardWriting = true;
+  try {
+    await navigator.clipboard.writeText(text);
+  } finally {
+    clipboardWriting = false;
+    clipboardIdle.dispatchEvent(new Event('idle'));
+  }
+}
 
 /** One deliberately opened range. Highlighting separately requires an explicit local action. */
 export function SourcePreview({ selected, metadata, basePath, maximumChunkBytes, search, snapshotPin, historyEntry, onDeleted }: {
@@ -50,7 +76,11 @@ export function SourcePreview({ selected, metadata, basePath, maximumChunkBytes,
       if (stopHighlight.current?.key === copyKey) { stopHighlight.current.stop(); stopHighlight.current = null; }
     };
   }, [copyKey]);
-  useEffect(() => () => { stopCopy.current?.(); stopCopy.current = null; }, [copyKey]);
+  // A new history entry can read the same rows. Retire both the write and its notice before accepting input.
+  useLayoutEffect(() => {
+    setCopied(null);
+    return () => { stopCopy.current?.(); stopCopy.current = null; };
+  }, [copyKey, historyEntry]);
   useEffect(() => beginSourceRead(key, async signal => receive(bindSourceChunk(
     (await client.get('sourceChunk', sourceChunkRoute(selected, metadata, position, maximum), { signal })).data,
     selected, metadata, position, maximum)), setRead, onDeleted), [client, key, historyEntry]);
@@ -76,7 +106,7 @@ export function SourcePreview({ selected, metadata, basePath, maximumChunkBytes,
       <p>{chunk.completeFile ? copy.completeRange : copy.partialRange}</p>
       {chunk.representation === 'hex' ? <p>{copy.hexFallback[chunk.fallbackReason!]}</p>
         : <><p>{copy.textDisplay}</p>{(chunk.startsMidLine || chunk.endsMidLine) && <p>{copy.partialLines}</p>}</>}
-      <p>{message(copy.rowWindow, { count: view.rows.length, total: view.totalRows })}</p>
+      <p role="status">{message(copy.rowWindow, { first: start + 1, last: start + view.rows.length, total: view.totalRows })}</p>
       {chunk.representation === 'utf8' && <>
         <button type="button" disabled={language === 'plain' || highlighting?.result === null} onClick={() => {
           stopHighlight.current?.stop(); stopHighlight.current = null;
@@ -104,14 +134,20 @@ export function SourcePreview({ selected, metadata, basePath, maximumChunkBytes,
         </div>)}
       </div>
       <nav aria-label={copy.rowNavigation}>
-        <button type="button" disabled={view.previous === null} onClick={() => { if (view.previous !== null) setPage({ key, start: view.previous }); }}>{copy.previousRows}</button>
-        <button type="button" disabled={view.next === null} onClick={() => { if (view.next !== null) setPage({ key, start: view.next }); }}>{copy.nextRows}</button>
+        <button type="button" aria-disabled={view.previous === null} tabIndex={view.previous === null ? -1 : undefined}
+          onClick={() => { if (view.previous !== null) setPage({ key, start: view.previous }); }}>{copy.previousRows}</button>
+        <button type="button" aria-disabled={view.next === null} tabIndex={view.next === null ? -1 : undefined}
+          onClick={() => { if (view.next !== null) setPage({ key, start: view.next }); }}>{copy.nextRows}</button>
       </nav>
       {view.originalText !== null && <>
         <p>{message(copy.copyRange, { offset: view.offset, length: view.length })}</p>
-        {!clipboardWrite ? <p>{copy.clipboardUnavailable}</p> : <><button type="button" disabled={copying?.state === 'loading'} onClick={() => {
-          const text = view.originalText!; stopCopy.current?.();
-          stopCopy.current = beginSourceRead(copyKey, async () => { await navigator.clipboard.writeText(text); return null; }, setCopied);
+        {!clipboardWrite ? <p>{copy.clipboardUnavailable}</p> : <><button type="button" aria-disabled={copying?.state === 'loading'} onClick={() => {
+          if (stopCopy.current) return;
+          const text = view.originalText!;
+          stopCopy.current = beginSourceRead(copyKey, async signal => { await writeSourceText(text, signal); return null; }, state => {
+            if (state.state !== 'loading') stopCopy.current = null;
+            setCopied(state);
+          });
         }}>{copy.copyText}</button>
         <p role="status">{copying?.state === 'ready' ? copy.copied : copying?.state === 'failed' ? copy.copyFailed : copy.clipboardNotice}</p></>}
       </>}

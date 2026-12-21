@@ -86,7 +86,7 @@ export const sourceCopy = {
   partialRange: 'This is a partial file range. Other bytes are not displayed or copied.',
   textDisplay: 'Source is displayed as plain text. Invisible controls are shown as U+ markers; tabs remain tabs. Line breaks use the original LF positions.',
   partialLines: 'The range starts or ends within a line. Line numbers still refer to the recorded revision.',
-  rowWindow: 'Showing {count} of {total} rows in this loaded range.',
+  rowWindow: 'Showing rows {first}–{last} of {total} in this loaded range.',
   highlightRows: 'Highlight displayed rows locally',
   highlightBoundary: 'Colors format only the displayed text. Earlier ranges may contain syntax context. Source bytes, line links and copied text are unchanged.',
   highlightUnsupported: 'Local colors are available for C/C++, JSON and build files. This file stays plain text.',

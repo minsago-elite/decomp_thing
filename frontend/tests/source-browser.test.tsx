@@ -142,6 +142,43 @@ it.each([
   } finally { auth.dispose(); }
 });
 
+it('retires the previous clipboard write when only the source fragment changes', async () => {
+  const auth = await session();
+  const text = 'int main(void);';
+  const file = metadata('main.c', text);
+  serve(file, chunk(file, text));
+  const writes: Array<() => void> = [];
+  const writeText = vi.fn(() => new Promise<void>(resolve => { writes.push(resolve); }));
+  vi.stubGlobal('navigator', { ...navigator, onLine: true, clipboard: { writeText } });
+  history.replaceState(null, '', `${revision}/source-files/${file.item.fileId}`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    fireEvent.click(await screen.findByRole('button', { name: sourceCopy.openPreview }));
+    fireEvent.click(await screen.findByRole('button', { name: sourceCopy.copyText }));
+    await waitFor(() => expect(writes).toHaveLength(1));
+    await act(() => {
+      history.pushState(null, '', location.pathname + location.search + '#source-preview-title');
+      dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    await waitFor(() => expect(transport.get.mock.calls.filter(([kind]) => kind === 'sourceChunk')).toHaveLength(2));
+    const copy = await screen.findByRole('button', { name: sourceCopy.copyText });
+    expect(copy.getAttribute('aria-disabled')).toBe('false');
+    fireEvent.click(copy);
+    await waitFor(() => expect(copy.getAttribute('aria-disabled')).toBe('true'));
+    expect(writes).toHaveLength(1);
+    await act(() => { writes[0]!(); });
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(copy.getAttribute('aria-disabled')).toBe('true');
+    expect(screen.queryByText(sourceCopy.copied)).toBeNull();
+    await act(() => { writes[1]!(); });
+    await screen.findByText(sourceCopy.copied);
+    expect(copy.getAttribute('aria-disabled')).toBe('false');
+  } finally {
+    vi.unstubAllGlobals();
+    auth.dispose();
+  }
+});
+
 it('shows binary input through the hexadecimal fallback with byte offsets instead of invented lines', async () => {
   const auth = await session();
   const file = metadata('data/blob.bin', '', 'source-input', false);
@@ -155,6 +192,26 @@ it('shows binary input through the hexadecimal fallback with byte offsets instea
     expect(screen.queryByRole('link', { name: /Open revision line/u })).toBeNull();
     expect(screen.queryByRole('button', { name: sourceCopy.highlightRows })).toBeNull();
     expect(screen.getByRole('region', { name: sourceCopy.rangeContent }).textContent).toContain('00 ff 3c 62');
+  } finally { auth.dispose(); }
+});
+
+it.each([
+  ['malformed UTF-8', 'invalid-utf8', 'c0af'],
+  ['an oversized line', 'line-too-long', '616263'],
+] as const)('shows %s through a hexadecimal fallback without invented line links', async (_label, reason, hex) => {
+  const auth = await session();
+  const file = metadata(`data/${reason}.bin`, '', 'source-input', true);
+  file.item.sizeBytes = String(hex.length / 2);
+  const body = chunk(file, hex, 'hex');
+  body.fallbackReason = reason;
+  serve(file, body);
+  history.replaceState(null, '', `${revision}/source-files/${file.item.fileId}`);
+  try {
+    render(<App basePath="/nested" session={auth} />);
+    fireEvent.click(await screen.findByRole('button', { name: sourceCopy.openPreview }));
+    await screen.findByText(sourceCopy.hexFallback[reason]);
+    expect(screen.getByRole('region', { name: sourceCopy.rangeContent }).textContent).toContain(hex.match(/../gu)!.join(' '));
+    expect(screen.queryByRole('link', { name: /Open revision line/u })).toBeNull();
   } finally { auth.dispose(); }
 });
 
