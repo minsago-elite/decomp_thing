@@ -391,6 +391,10 @@ def _linked_record(rich, symbols, sections, row, following, final_rows, tables,
 
 def inspect(images, placements, listings, engine, tool, scratch, named, evidence):
     """Read projected bytes, preserving independently observed transfers and failures."""
+    if engine == "nasm":
+        from .recon_machine import geometry, linked_record, object_record, placement
+    else:
+        geometry, linked_record, object_record, placement = _geometry, _linked_record, _record, _exact_place
     rich, stripped = images["rich"], images["stripped"]
     result = Inspection([], {}, [], [], [], {}, placements)
     symbols = {name: list(elf.symbols()) for name, elf in images.items() if name != "stripped"}
@@ -401,7 +405,7 @@ def inspect(images, placements, listings, engine, tool, scratch, named, evidence
         final_unknown.extend(unknown)
     final_rows.sort(key=relocation_key)
     final_unknown.sort(key=relocation_key)
-    good, bad, allocated = _geometry(rich)
+    good, bad, allocated = geometry(rich)
     linked = defaultdict(dict)
     linked_attempts = defaultdict(list)
     local_spans = []
@@ -438,8 +442,8 @@ def inspect(images, placements, listings, engine, tool, scratch, named, evidence
             intervals = union([(row[0], row[0] + len(row[1])) for row in rows])
             for a, b in complement(0, section.size, intervals):
                 result.gaps.append((span("object-section", obj.file, section.index, a, b), "unlisted-range"))
-            place = _exact_place(rich, obj, section, [p for p in placements if p.name == name and
-                                                      p.source == section.index])
+            place = placement(rich, obj, section, [p for p in placements if p.name == name and
+                                                   p.source == section.index])
             if place is None:
                 result.gaps.append((span("object-section", obj.file, section.index, 0, section.size),
                                     "unplaced-range"))
@@ -488,7 +492,7 @@ def inspect(images, placements, listings, engine, tool, scratch, named, evidence
                         next_row = linked[place.output][peer.end]
                         if _section_mapped(rich, output, next_row.address, next_row.end):
                             following = peer.end
-            record, facts = _record(
+            record, facts = object_record(
                 images, symbols, relocations, final_rows, final_unknown + unknown,
                 (name, section, lines.get(row.address)), row, peer, row.end if row.end in starts else None,
                 following, place, placements, named, evidence, mapping_ok,
@@ -522,8 +526,8 @@ def inspect(images, placements, listings, engine, tool, scratch, named, evidence
             next_row = observed.get(row.end)
             following = row.end if next_row and mapped and _section_mapped(
                 rich, section, next_row.address, next_row.end) else None
-            record, facts = _linked_record(rich, symbols["rich"], section, row, following,
-                                           final_rows, final_unknown, named, evidence, mapped)
+            record, facts = linked_record(rich, symbols["rich"], section, row, following,
+                                          final_rows, final_unknown, named, evidence, mapped)
             result.rows.append(record)
             result.facts[record["id"]] = facts
 

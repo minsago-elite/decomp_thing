@@ -10,6 +10,7 @@ from oracle.call_pairs.same_link_source.elf import Elf, ProjectedBytes
 from oracle.call_pairs.same_link_source.inputs import POLICY
 from oracle.call_pairs.same_link_source.machine import contributions, inspect, listing_rows
 from oracle.call_pairs.same_link_source.recon_elf import ReconstructionElf
+from oracle.call_pairs.same_link_source import recon_machine
 from oracle.call_pairs.same_link_source.reconcile import census, coordinate, reconcile
 from oracle.call_pairs.same_link_source.reconstruction import reconstruct
 
@@ -19,19 +20,21 @@ SUBJECT = ["fixture", "adjacent"]
 ELFS = ("rich", "stripped", "caller.o", "callees.o")
 
 
-def run(files, mode, *, named_caller=b"A"):
+def run(files, mode, *, named_caller=b"A", subject=SUBJECT):
     engine, tool, reader, pair = {
         "producer": ("gnu", "objdump", Elf, reconcile),
         "reconstruction": ("nasm", "ndisasm", ReconstructionElf, reconstruct),
     }[mode]
+    place, listing = (contributions, listing_rows) if mode == "producer" else (
+        recon_machine.contributions, recon_machine.listing_rows)
     paths = {name: aid("fixture/" + name) for name in files}
     images = {name: reader.full(files[name], paths[name]) for name in ELFS}
-    places = contributions(images, files["link.map"])
-    image = _image_document(SUBJECT, images, places)
+    places = place(images, files["link.map"])
+    image = _image_document(subject, images, places)
     dwarf_inputs = [paths["rich"], aid("source/image.json")]
     rows, facts, coverage, gaps, errors, _ = inspect_dwarf(
         images["rich"], files["rich"], mode == "reconstruction", named_caller, dwarf_inputs)
-    typed = census(SUBJECT, "dwarf", POLICY, POLICY, POLICY, dwarf_inputs, rows, coverage, gaps, errors)
+    typed = census(subject, "dwarf", POLICY, POLICY, POLICY, dwarf_inputs, rows, coverage, gaps, errors)
 
     projected = {}
     for name, elf in images.items():
@@ -46,14 +49,14 @@ def run(files, mode, *, named_caller=b"A"):
             allowed.append([cursor, len(files[name])])
         view = ProjectedBytes.from_bytes(files[name], allowed)
         projected[name] = reader(view, paths[name])
-    listings = {name: listing_rows(projected[name], files[name[:-2] + ".lst"], files[name[:-2] + ".s"])
+    listings = {name: listing(projected[name], files[name[:-2] + ".lst"], files[name[:-2] + ".s"])
                 for name in ("caller.o", "callees.o")}
     machine_inputs = sorted(paths.values())
     scratch = Path("build/tmp")
     scratch.mkdir(parents=True, exist_ok=True)
-    observed = inspect(projected, contributions(projected, files["link.map"]), listings, engine, which(tool),
+    observed = inspect(projected, place(projected, files["link.map"]), listings, engine, which(tool),
                        scratch, named_caller, machine_inputs)
-    machine = census(SUBJECT, "machine", POLICY, POLICY, POLICY, machine_inputs, observed.rows, observed.coverage,
+    machine = census(subject, "machine", POLICY, POLICY, POLICY, machine_inputs, observed.rows, observed.coverage,
                      observed.gaps, observed.errors)
 
     def covered(row, proof):
@@ -73,7 +76,7 @@ def run(files, mode, *, named_caller=b"A"):
                 return False
         return True
 
-    return image, typed, machine, *pair(SUBJECT, typed, machine, facts | observed.facts,
+    return image, typed, machine, *pair(subject, typed, machine, facts | observed.facts,
                                         base=int(image["imageBase"], 16), covered=covered)
 
 

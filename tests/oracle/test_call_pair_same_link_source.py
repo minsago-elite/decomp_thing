@@ -15,9 +15,11 @@ from oracle.call_pairs.same_link_source.canonical import (
 )
 from oracle.call_pairs.same_link_source.elf import Elf, ProjectedBytes, intersect_relocations
 from oracle.call_pairs.same_link_source.dwarf import inspect as inspect_dwarf
-from oracle.call_pairs.same_link_source.decoder import classify, decode
+from oracle.call_pairs.same_link_source.decoder import classify, decode, decode_prefix
 from oracle.call_pairs.same_link_source.graph import link_input_path
 from oracle.call_pairs.same_link_source import supplement
+from oracle.call_pairs.same_link_source import machine as machine_reader
+from oracle.call_pairs.same_link_source.__main__ import _conflict_present
 from oracle.call_pairs.same_link_source.reconcile import (
     Facts, census, coalesce, gap_rows, reconcile, span,
 )
@@ -214,6 +216,73 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
         self.assertEqual({row["locator"][3] for row in machine["records"] if row["kind"] == "ordinary-direct-call"},
                          {"0x80", "0x85"})
         self.assertTrue(all(edge["status"] == "unproved" for edge in edges))
+
+    def test_wrong_interior_exchanged_and_ambiguous_targets_stay_unproved(self):
+        cases = (
+            ({"text_edits": {0x101: b"\x5c"}}, "unstable-bytes", [], "0x161"),
+            ({"listing_text_overrides": {5: "\tcall C@PLT", 6: "\tcall B@PLT"},
+              "obj_relocs": [(0x81, 4, 3, -4), (0x86, 4, 2, -4)]}, "unstable-bytes", [0x160], "0x160"),
+            ({"extra_symbols": (("B", 0x160, 1, 3),)}, "ambiguous-target", [0x160, 0x160], "0x160"),
+        )
+        for options, reason, targets, address in cases:
+            with self.subTest(options=options):
+                _, _, machine, edges, _, _ = self.run_both(options)
+                first, = (row for row in machine["records"] if row["locator"] == LOCATORS[2])
+                self.assertIn(reason, first["reasonCodes"])
+                self.assertEqual(first["target"]["offset"], address)
+                self.assertEqual([int(row["start"], 16) for row in first["targetSymbols"]], targets)
+                self.assertTrue(all(edge["status"] != "supported" for edge in edges if edge["machine"] == first["id"]))
+
+    def test_object_only_overlap_retains_both_candidate_symbols(self):
+        _, _, machine, _, _, _ = self.run_both({"extra_symbols": (("overlap", 0x81, 1, 2),)})
+        row, = (item for item in machine["records"] if item["locator"] == LOCATORS[2])
+        self.assertEqual(len(row["objectOwners"]), 2)
+        self.assertEqual(len(row["linkedOwners"]), 1)
+        self.assertIn("ambiguous-owner", row["reasonCodes"])
+
+    def test_reconstruction_keeps_its_decision_when_producer_changes_ownership(self):
+        files, _ = fixtures.build()
+        correct = machine_reader._record
+
+        def faulty(*args, **kwargs):
+            row, facts = correct(*args, **kwargs)
+            if row and row["locator"] == LOCATORS[2]:
+                row["linkedOwners"] = []
+                row["reasonCodes"] = ["unowned"]
+                facts = Facts(evidence=facts.evidence)
+            return row, facts
+
+        expected = harness.run(files, "reconstruction")
+        with patch.object(machine_reader, "_record", side_effect=faulty):
+            self.assertEqual(expected, harness.run(files, "reconstruction"))
+            incorrect = harness.run(files, "producer")
+        self.assertNotEqual(expected[2], incorrect[2])
+        self.assertNotEqual(expected[3:], incorrect[3:])
+
+    def test_target_arithmetic_underflow_retains_the_native_instruction(self):
+        scratch = Path("build/tmp")
+        scratch.mkdir(parents=True, exist_ok=True)
+        for engine, tool in (("gnu", "objdump"), ("nasm", "ndisasm")):
+            with self.subTest(engine=engine):
+                rows, failure = decode_prefix(tool, engine, 0, bytes.fromhex("e8faffffffc3"), scratch)
+                self.assertIsNone(failure)
+                self.assertEqual([(row.kind, row.target, row.issue) for row in rows],
+                                 [("ordinary-direct-call", None, "arithmetic-overflow"), ("return", None, None)])
+
+    def test_two_conflicting_singletons_stop_without_a_same_kind_edge(self):
+        _, dwarf, _, edges, groups, dispositions = self.run_both({"sites": [
+            {"pc": 0x90, "ret": 0x95, "origin": "B"}, {"pc": 0x91, "ret": 0x95, "origin": "B"},
+        ]})
+        self.assertFalse(edges)
+        self.assertTrue(_conflict_present(edges, groups))
+        for row in dwarf["records"]:
+            self.assertIn("coordinate-conflict", affected(dispositions, row)["reasons"])
+
+    def test_load_only_bytes_keep_their_residual_axis(self):
+        _, _, machine, _, _, _ = self.run_both(SCENARIOS["base"])
+        load_gap, = (row for row in machine["gaps"] if row["range"]["axis"] == "linked-load")
+        self.assertEqual(load_gap["range"], span("linked-load", RICH, 0, 0, 0x80))
+        self.assertEqual((load_gap["reason"], load_gap["count"]), ("unclaimed-range", None))
 
     def test_no_pair_checks_the_predecessor_without_guessing_a_call(self):
         for case, options in POSSIBLE.items():

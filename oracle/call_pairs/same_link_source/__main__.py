@@ -30,7 +30,9 @@ SHARED_SOURCES = (
     "__main__.py", "canonical.py", "decoder.py", "dwarf.py", "elf.py", "graph.py",
     "history.py", "inputs.py", "machine.py", "reconcile.py", "supplement.py",
 )
-MODE_SOURCES = {"producer": (), "reconstruction": ("recon_decode.py", "recon_elf.py", "reconstruction.py")}
+MODE_SOURCES = {"producer": (),
+                "reconstruction": ("recon_decode.py", "recon_dwarf.py", "recon_elf.py", "recon_machine.py",
+                                   "reconstruction.py")}
 
 
 def _command(argv):
@@ -91,7 +93,8 @@ def environment(mode):
     }
     if mode == "reconstruction":
         role_sources["elf"].add(HERE / "recon_elf.py")
-        role_sources["machine"].update(HERE / file for file in ("recon_elf.py", "recon_decode.py"))
+        role_sources["dwarf"].add(HERE / "recon_dwarf.py")
+        role_sources["machine"].update(HERE / file for file in ("recon_elf.py", "recon_decode.py", "recon_machine.py"))
     roles = {}
     for role, kind in KINDS.items():
         prefix = "producer" if role == "producer" else f"reader/{role}"
@@ -200,8 +203,20 @@ def _image_document(subject, images, places):
             "unboundedRelocations": sorted(unknown, key=relocation_key)}
 
 
+def _conflict_present(edges, groups):
+    if any(row["status"] == "conflict" for row in edges):
+        return True
+    incident = {record for row in edges for record in (row["dwarf"], row["machine"])}
+    return any("coordinate-conflict" in group["reasons"] and
+               any(record not in incident for _, record in group["members"]) for group in groups)
+
+
 def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
     from .reconcile import coordinate, reconcile
+    if mode == "reconstruction":
+        from .recon_machine import contributions as read_contributions, listing_rows as read_listing
+    else:
+        read_contributions, read_listing = contributions, listing_rows
     inputs, _, _, _, control, _, _ = context
     graph, header, work, _, _, _, _ = values
     subject = ["measured", header["attemptId"]]
@@ -214,7 +229,7 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
     scope = inputs.scope[cell]
     geometry, loads = bounds_metadata(full)
     require(geometry == scope["executables"] and loads == scope["linkedLoads"], "independent ELF scope differs")
-    places = contributions(full, map_bytes)
+    places = read_contributions(full, map_bytes)
     require([[p.line, p.name, p.source, p.output, p.start, p.size] for p in places] == scope["contributions"],
             "independent placement scope differs")
     image = _image_document(subject, full, places)
@@ -245,11 +260,11 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
                     for section in forbidden if section.size
                     for start, end in bounds), "unauthorized-access")
         projected[name] = reader(ProjectedBytes.from_bytes(raw, bounds), work[name])
-    listings = {name: listing_rows(
+    listings = {name: read_listing(
         projected[name], *(inputs.tree("original", "acceptance/" + prefix + name.removesuffix(".o") + suffix)
                            for suffix in (".lst", ".s")))
         for name in ("caller.o", "callees.o")}
-    machine_places = contributions(projected, map_bytes)
+    machine_places = read_contributions(projected, map_bytes)
     machine_result = inspect_machine(projected, machine_places, listings, engine, binary, scratch, named, machine_inputs)
     machine = census(subject, "machine", identity(graph.identities["machine"], graph.artifacts), producer,
                      POLICY, machine_inputs, machine_result.rows, machine_result.coverage, machine_result.gaps,
@@ -285,7 +300,7 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
                                             base=int(image["imageBase"], 16), covered=covered)
     comparisons_status, differences = comparisons(inputs, cell)
     failed = {"dwarf-census": typed["status"] != "complete", "machine-census": machine["status"] != "complete",
-              "association": any(e["status"] == "conflict" for e in edges)
+              "association": _conflict_present(edges, groups)
               or typed["status"] != "complete" or machine["status"] != "complete"}
     checks = []
     for key in sorted(CHECKS):
@@ -442,8 +457,11 @@ def _replay(directory, context, graphs, mode, binary, engine, scratch, *, verify
             for role in ("dwarf", "machine"):
                 if documents[f"{role}.json"]["status"] != "complete":
                     failures.setdefault(cell, []).append(role + ": inspection-failed")
-            if any(row["status"] == "conflict" for row in documents["manifest.json"]["associations"]):
+            manifest = documents["manifest.json"]
+            if _conflict_present(manifest["associations"], manifest["groups"]):
                 failures.setdefault(cell, []).append("coordinate-conflict")
+            if any(check["kind"] == "graph" and check["status"] != "pass" for check in manifest["checks"]):
+                failures.setdefault(cell, []).append("graph: dependency-unavailable")
         except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             failures[cell] = [str(exc)]
     if verify:

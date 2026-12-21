@@ -117,12 +117,14 @@ def addr_section(values):
 def build(sites=None, obj_relocs=None, extra_obj_relocs=(), dyn_relocs=None, packed_dyn=False, text_edits=None,
           a_bytes=None, omit_listing_offsets=(), named_caller="A", dwarf_kwargs=None, strip_edits=None,
           obj_a_bytes=None, listing_text_overrides=None, extra_symbols=(), symbol_flags=None, map_dup=False,
-          map_size=None, image_bias=0, possible=False, overlapping_load=False):
+          map_size=None, image_bias=0, possible=False, overlapping_load=False, selected_geometry=False,
+          no_pair_opcode=b"\x0f\x0b"):
     """Return ``(files, meta)`` for the adjacent fixture; *files* maps artifact path to bytes."""
     sites = default_sites() if sites is None else sites
     if possible:
         # A: NOPs through 0x84, a two-byte `0f 0b` at section offset 0x85 (VA 0x105), three NOPs, then `ret`
-        a_bytes = b"\x90" * 0x85 + b"\x0f\x0b" + b"\x90" * 3 + b"\xc3"
+        assert len(no_pair_opcode) == 2
+        a_bytes = b"\x90" * 0x85 + no_pair_opcode + b"\x90" * 3 + b"\xc3"
         obj_a_bytes = a_bytes
         obj_relocs = [] if obj_relocs is None else obj_relocs
     text = final_text(text_edits, a_bytes)
@@ -159,9 +161,10 @@ def build(sites=None, obj_relocs=None, extra_obj_relocs=(), dyn_relocs=None, pac
     for name, value, size, shndx in extra_symbols:
         syms.add(name, value, size, shndx)
     rich = B.Elf(2)
+    text_file_offset = 0x180 if selected_geometry else TEXT_START
     rich.add(b".debug_info", 1, 0, info, align=1)
     rich.add(b".debug_abbrev", 1, 0, abbrev, align=1)
-    text_idx = rich.add(b".text", 1, 6, text, addr=TEXT_START + image_bias, offset=TEXT_START, align=16)
+    text_idx = rich.add(b".text", 1, 6, text, addr=TEXT_START + image_bias, offset=text_file_offset, align=16)
     if (dwarf_kwargs or {}).get("addr_table") is not None:
         rich.add(b".debug_addr", 1, 0, addr_section(dwarf_kwargs["addr_table"]), align=1)
     rich.add(b".debug_str", 1, 0x30, strs)
@@ -198,17 +201,25 @@ def build(sites=None, obj_relocs=None, extra_obj_relocs=(), dyn_relocs=None, pac
             elf.phoff = 0x300
             elf.phdr(1, 5, 0x202, 0x102, 1, 1, 1)
 
+    def add_image_loads(elf):
+        if selected_geometry:
+            assert dyn_relocs is None and not packed_dyn and not overlapping_load and image_bias == 0
+            elf.phdr(1, 4, 0, 0, 0x80, 0x80, 1)
+            elf.phdr(1, 5, text_file_offset, TEXT_START, len(text), len(text), 1)
+        else:
+            elf.phdrs.insert(0, (1, 5, 0, image_bias, image_bias, load_end, load_end, 0x1000))
+
     add_dynamic(rich)
     add_overlapping_load(rich)
-    rich.phdrs.insert(0, (1, 5, 0, image_bias, image_bias, load_end, load_end, 0x1000))
+    add_image_loads(rich)
     sym_idx = rich.add(b".symtab", 2, 0, syms.symtab(), link=len(rich.sections) + 1, info=1, align=8, entsize=24)
     rich.add(b".strtab", 3, 0, syms.names)
     rich_bytes = rich.build(entry=TEXT_START)
     stripped = B.Elf(2)
-    stripped.add(b".text", 1, 6, text, addr=TEXT_START + image_bias, offset=TEXT_START, align=16)
+    stripped.add(b".text", 1, 6, text, addr=TEXT_START + image_bias, offset=text_file_offset, align=16)
     add_dynamic(stripped)
     add_overlapping_load(stripped)
-    stripped.phdrs.insert(0, (1, 5, 0, image_bias, image_bias, load_end, load_end, 0x1000))
+    add_image_loads(stripped)
     stripped_bytes = stripped.build(entry=TEXT_START)
     if strip_edits:
         buf = bytearray(stripped_bytes)
@@ -220,7 +231,9 @@ def build(sites=None, obj_relocs=None, extra_obj_relocs=(), dyn_relocs=None, pac
     rows = [(1, None, None, "\t.text"), (2, None, None, "\t.globl A"), (3, None, None, "A:")]
     omitted = set(omit_listing_offsets)
     if possible:
-        segments = [(0, 0x85, "\t.fill 133,1,0x90"), (0x85, 0x87, "\t.value 0x0b0f"), (0x87, 0x8a, "\t.fill 3,1,0x90"),
+        encoded = int.from_bytes(no_pair_opcode, "little")
+        segments = [(0, 0x85, "\t.fill 133,1,0x90"), (0x85, 0x87, f"\t.value 0x{encoded:04x}"),
+                    (0x87, 0x8a, "\t.fill 3,1,0x90"),
                     (0x8a, 0x8b, "\tret")]
     else:
         segments = [(0, 0x80, "\t.fill 128,1,0x90"), (0x80, 0x85, (listing_text_overrides or {}).get(5, "\tcall B@PLT")),

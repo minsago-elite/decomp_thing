@@ -305,6 +305,8 @@ def _facts_of(node, unit, nodes, sections):
 
     name = decoded("name", "string-bytes")
     linkage = decoded("linkage_name", "string-bytes")
+    if linkage is None and any(attr.code == A("linkage_name") for attr in node.attrs):
+        name = None
     low = decoded("low_pc", "address")
     hi = decoded("high_pc", "address")
     size = decoded("high_pc", "unsigned")
@@ -371,6 +373,10 @@ def _origin(node, parent, unit_by_node, nodes, sections, symbols):
 
 
 def inspect(elf, rich_bytes, independent, named, evidence):
+    if independent:
+        from .recon_dwarf import definition, origin, resolve
+    else:
+        definition, origin, resolve = _resolved_definition, _origin, value_for
     sections = {section.name: elf.section_data(section) for section in elf.sections
                 if section.name in {b".debug_info", b".debug_abbrev", b".debug_str", b".debug_line_str",
                                     b".debug_addr", b".debug_str_offsets", b".debug_loclists", b".debug_rnglists"}}
@@ -412,7 +418,7 @@ def inspect(elf, rich_bytes, independent, named, evidence):
             reasons = set()
             parent = nodes.get(node.parent)
             for i, attr in enumerate(node.attrs):
-                kind, decoded = value_for(attr, unit, nodes, sections)
+                kind, decoded = resolve(attr, unit, nodes, sections)
                 if kind == "unresolved":
                     reasons.add("unsupported-form")
                 attrs.append({"ordinal": i, "code": attr.code, "form": attr.form,
@@ -439,11 +445,11 @@ def inspect(elf, rich_bytes, independent, named, evidence):
             elif len(references) != 1 or references[0]["form"] not in REF or not origins:
                 reasons.update(("unsupported-origin", "unsupported-form"))
             else:
-                origin = nodes[int(next(iter(origins.values()))[3], 16)]
-                if origin.locator[4] != T("subprogram"):
+                referenced = nodes[int(next(iter(origins.values()))[3], 16)]
+                if referenced.locator[4] != T("subprogram"):
                     reasons.add("unsupported-origin")
                 else:
-                    target = _origin(origin, parent, unit_by_node, nodes, sections, symbols)
+                    target = origin(referenced, parent, unit_by_node, nodes, sections, symbols)
                     if target is None:
                         reasons.add("missing-linkage")
             tail = [attr for attr in attrs if attr["code"] == A("call_tail_call")]
@@ -454,7 +460,7 @@ def inspect(elf, rich_bytes, independent, named, evidence):
                 reasons.add("tail-call")
             if any(attr["code"] in (A("call_target"), A("call_target_clobbered")) for attr in attrs):
                 reasons.add("indirect-transfer")
-            owner = _resolved_definition(parent, unit_by_node, nodes, sections, symbols)
+            owner = definition(parent, unit_by_node, nodes, sections, symbols)
             if parent and parent.locator[4] in (T("lexical_block"), T("inlined_subroutine")):
                 reasons.add("nested-parent")
             elif parent and owner is None:
