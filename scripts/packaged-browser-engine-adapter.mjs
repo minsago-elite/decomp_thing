@@ -1,17 +1,18 @@
 import assert from 'node:assert/strict';
 import { createServer, request } from 'node:http';
+import { auditStepRequestEvidence } from './packaged-browser-audit.mjs';
 
 // These predicates are passed as functions: string waitForFunction predicates use eval(),
 // which the packaged document's CSP forbids. Keep them closure-free for browser execution.
 export function engineContentReady(checks) {
   return checks.every(check => [...document.querySelectorAll(check.selector)].some(element =>
-    element.getClientRects().length > 0 && element.textContent.includes(check.text)));
+    element.getClientRects().length > 0 && (check.exact ? element.textContent === check.text : element.textContent.includes(check.text))));
 }
 export function enginePageReady({ rendered, checks = [] }) {
   return document.querySelector('main h1') !== null && document.querySelector('main [aria-busy="true"]') === null
     && document.body.innerText.includes(rendered) && !document.querySelector('main [role="alert"]')
     && checks.every(check => [...document.querySelectorAll(check.selector)].some(element =>
-      element.getClientRects().length > 0 && element.textContent.includes(check.text)));
+      element.getClientRects().length > 0 && (check.exact ? element.textContent === check.text : element.textContent.includes(check.text))));
 }
 
 /**
@@ -40,9 +41,8 @@ export async function openEngineAuditPage(target, { origin, page, fulfilled, con
     const started = Date.now();
     await target.getByRole('button', { name: step.action, exact: true }).click();
     await target.waitForFunction(engineContentReady, step.content, { timeout: 30000 });
-    for (const path of step.reads) assert.ok(fulfilled.slice(before).some(entry =>
-      entry.method === 'GET' && entry.path === path && entry.status === 200), `${page.name}: ${step.action} did not read ${path}`);
-    interactions.push({ page: page.name, action: step.action, stepIndex, elapsedMs: Date.now() - started, reads: step.reads, context });
+    const requestEvidence = auditStepRequestEvidence(page, step, fulfilled.slice(before));
+    interactions.push({ page: page.name, action: step.action, stepIndex, elapsedMs: Date.now() - started, reads: step.reads, context, ...requestEvidence });
   }
   await target.waitForFunction(enginePageReady, { rendered: page.rendered,
     checks: (page.preparation ?? []).flatMap(step => step.content) }, { timeout: 30000 });
@@ -75,7 +75,8 @@ export async function serveEngineAuditFixtures(packagedOrigin, fixtures, fulfill
       const body = response.bytes ?? Buffer.from(JSON.stringify(response.document));
       outgoing.writeHead(response.status, { 'Content-Type': response.contentType ?? 'application/json; charset=utf-8',
         'Content-Length': body.length, 'X-Request-ID': response.document?.requestId ?? 'request_audit_download',
-        'Cache-Control': 'no-store', ...(response.bytes ? { 'Content-Disposition': `attachment; filename="${fixtures.sourceName}"` } : {}) });
+        'Cache-Control': 'no-store', ...(response.bytes ? { 'Content-Disposition': `attachment; filename="${fixtures.sourceName}"` } : {}),
+        ...response.headers });
       outgoing.end(incoming.method === 'HEAD' ? undefined : body);
       return;
     }
