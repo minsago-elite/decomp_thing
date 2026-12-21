@@ -5,8 +5,6 @@ import decompengine.oracle.core.OracleJson
 import decompengine.project.NativeCallAddressV1
 import decompengine.project.NativeCallBindingsV1
 import decompengine.project.ProgramModelJson
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
@@ -71,65 +69,7 @@ internal object SameLinkSourceFixture {
 
     fun symbolLocator(index: Int) = """["elf-symbol","a/fixture/rich",5,$index]"""
 
-    fun elf(rich: Boolean, noPair: Boolean): ByteArray {
-        val file = ByteBuffer.allocate(if (rich) 0x580 else 0x500).order(ByteOrder.LITTLE_ENDIAN)
-        val sectionNames = "\u0000.debug_info\u0000.shstrtab\u0000.text\u0000.strtab\u0000.symtab\u0000"
-        file.put(byteArrayOf(0x7f, 0x45, 0x4c, 0x46, 2, 1, 1))
-        file.position(16)
-        file.putShort(2).putShort(62).putInt(1).putLong(A.toLong()).putLong(64).putLong(0x400).putInt(0)
-        file.putShort(64).putShort(56).putShort(2).putShort(64).putShort(if (rich) 6 else 4).putShort(2)
-        fun load(flags: Int, offset: Long, address: Long, size: Long) {
-            file.putInt(1).putInt(flags).putLong(offset).putLong(address).putLong(address)
-                .putLong(size).putLong(size).putLong(1)
-        }
-        load(4, 0, 0, 0x80)
-        load(5, 0x100, A.toLong(), 0x180)
-        file.position(0x100)
-        file.put(ByteArray(0x180) { 0x90.toByte() })
-        file.position(0x180)
-        if (noPair) {
-            file.position(0x185).put(byteArrayOf(0x0f, 0xff.toByte()))
-        } else {
-            file.put(byteArrayOf(0xe8.toByte(), 0x5b, 0, 0, 0, 0xe8.toByte(), 0x76, 0, 0, 0, 0xc3.toByte()))
-        }
-        file.put(0x1e0, 0xc3.toByte())
-        file.put(0x200, 0xc3.toByte())
-        fun section(index: Int, name: String, kind: Int, flags: Long, va: Long,
-                    offset: Long, size: Long, link: Int = 0, info: Int = 0, entry: Long = 0) {
-            file.position(0x400 + index * 64)
-            file.putInt(sectionNames.indexOf(name)).putInt(kind).putLong(flags).putLong(va)
-                .putLong(offset).putLong(size).putInt(link).putInt(info).putLong(1).putLong(entry)
-        }
-        if (rich) {
-            file.position(0x280).put(byteArrayOf(1, 46, 72, 0))
-            val symbols = "\u0000oa\u0000ob\u0000oc\u0000"
-            file.position(0x340).put(symbols.encodeToByteArray())
-            file.position(0x360 + 24)
-            for ((index, start) in listOf(A, B, C).withIndex()) {
-                file.putInt(1 + index * 3).put(0x12).put(0).putShort(3).putLong(start.toLong())
-                    .putLong(if (start == A) 0x8b else 1)
-            }
-            section(1, ".debug_info", 1, 0, 0, 0x280, 4)
-            section(4, ".strtab", 3, 0, 0, 0x340, symbols.length.toLong())
-            section(5, ".symtab", 2, 0, 0, 0x360, 96, 4, 1, 24)
-        }
-        file.position(0x300).put(sectionNames.encodeToByteArray())
-        section(2, ".shstrtab", 3, 0, 0, 0x300, sectionNames.length.toLong())
-        section(3, ".text", 1, 6, 0x80, 0x100, 0x180)
-        return file.array()
-    }
-
-    fun checkGeometry(bytes: ByteArray) {
-        val elf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        require(elf.getInt(0) == 0x464c457f && elf.getShort(16).toInt() == 2 &&
-            elf.getShort(18).toInt() == 62 && elf.getLong(32) == 64L &&
-            elf.getShort(54).toInt() == 56 && elf.getShort(56).toInt() == 2)
-        require(elf.getInt(64) == 1 && elf.getLong(80) == 0L)
-        require(elf.getInt(120) == 1 && elf.getInt(124) == 5 && elf.getLong(128) == 0x100L &&
-            elf.getLong(136) == 0x80L && elf.getLong(152) == 0x180L && elf.getLong(160) == 0x180L)
-    }
-
-    fun oracleBytes(rich: ByteArray, stripped: ByteArray, exclude: Boolean): ByteArray {
+    fun oracleBytes(rich: ByteArray, stripped: ByteArray, exclude: Boolean, excludeTarget: Boolean = false): ByteArray {
         fun artifact(bytes: ByteArray) = obj(
             "inputSha256" to str(sha(bytes)), "elfType" to str("ET_EXEC"), "elfImageBase" to str("0x0"),
             "executableRvaRanges" to arr(obj("start" to str("0x80"), "endExclusive" to str("0x200"))))
@@ -138,7 +78,7 @@ internal object SameLinkSourceFixture {
                 "name" to str(id), "availability" to obj("rich" to str("surviving"), "stripped" to str("removed")),
                 "evidence" to arr(obj("kind" to str("dwarf-subprogram"), "locator" to str(locator(id))),
                     obj("kind" to str("elf-symbol"), "locator" to str(symbolLocator(index + 1)))),
-            )), "exclusion" to if (id == "oa" && exclude) obj(
+            )), "exclusion" to if ((id == "oa" && exclude) || (id == "ob" && excludeTarget)) obj(
                 "kind" to str("compiler-generated"), "reason" to str("authored selected exclusion")
             ) else JsonNull)
         }
@@ -164,7 +104,8 @@ internal object SameLinkSourceFixture {
     private fun address(value: Int) = obj("kind" to str("address"), "spaceIndex" to JsonPrimitive(1),
         "offsetBits" to str(value.toString(16).padStart(16, '0')))
 
-    fun recovery(stripped: ByteArray, model: ByteArray, sites: List<Pair<Int, Int>>): Recovery {
+    fun recovery(stripped: ByteArray, model: ByteArray, sites: List<Pair<Int, Int>>,
+                 owner: Int? = A): Recovery {
         val bindings = NativeCallBindingsV1(sha("collector".encodeToByteArray()), "gcc", sha("archive".encodeToByteArray()),
             NativeCallAddressV1(1, "0".repeat(16)), sha(stripped), "x86:LE:64:default",
             model.size.toLong(), sha("exporter".encodeToByteArray()), sha(model))
@@ -175,10 +116,13 @@ internal object SameLinkSourceFixture {
         }
         val flow = obj("code" to JsonPrimitive(3), "name" to str("UNCONDITIONAL_CALL"))
         val callRows = sites.map { (pc, target) ->
-            obj("recordKind" to str("site"), "address" to address(pc), "owner" to address(A),
-                "observationKind" to str("prototype-call"), "listedLength" to JsonPrimitive(5),
+            // The selected fixture's executable load maps file 0x180 to VA 0x80.
+            val start = pc + 0x100
+            val length = if (stripped[start] == 0xe8.toByte()) 5 else 2
+            obj("recordKind" to str("site"), "address" to address(pc), "owner" to (owner?.let(::address) ?: JsonNull),
+                "observationKind" to str("prototype-call"), "listedLength" to JsonPrimitive(length),
                 "delaySlotDepth" to JsonPrimitive(0), "lengthOverridden" to JsonPrimitive(false),
-                "byteStatus" to str("available"), "instructionBytes" to str(stripped.copyOfRange(pc + 0x80, pc + 0x85)
+                "byteStatus" to str("available"), "instructionBytes" to str(stripped.copyOfRange(start, start + length)
                     .joinToString("") { it.toUByte().toString(16).padStart(2, '0') }),
                 "prototypeFlow" to flow, "effectiveFlow" to flow, "flowOverride" to str("NONE"),
                 "prototypeFallThrough" to JsonNull, "effectiveFallThrough" to JsonNull,
@@ -187,16 +131,18 @@ internal object SameLinkSourceFixture {
         }
         val summaries = entries.map {
             obj("recordKind" to str("function-summary"), "entry" to address(it), "instructionsVisited" to JsonPrimitive(8),
-                "prototypeCalls" to JsonPrimitive(if (it == A) sites.size else 0),
+                "prototypeCalls" to JsonPrimitive(if (it == owner) sites.size else 0),
                 "analysisCallCandidates" to JsonPrimitive(0), "directTailCandidates" to JsonPrimitive(0),
                 "ordinaryJumpInstructions" to JsonPrimitive(0), "unresolvedComputedJumps" to JsonPrimitive(0))
         }
-        val zero = listOf("thunks", "unownedInstructions", "analysisCallCandidates", "directTailCandidates",
+        val unowned = if (owner == null) sites.size else 0
+        val zero = listOf("thunks", "analysisCallCandidates", "directTailCandidates",
             "ordinaryJumpInstructions", "unresolvedComputedJumps", "directReferences", "neighborhoodReferences",
-            "unownedPrototypeCalls", "unownedAnalysisCallCandidates", "unownedDirectTailCandidates")
+            "unownedAnalysisCallCandidates", "unownedDirectTailCandidates")
         val summary = JsonObject(zero.associateWith { JsonPrimitive(0) } + mapOf(
             "coverage" to str("all-currently-listed-instructions-and-recovered-functions"), "functions" to JsonPrimitive(3),
-            "instructionsVisited" to JsonPrimitive(24), "ownedInstructions" to JsonPrimitive(24),
+            "instructionsVisited" to JsonPrimitive(24 + unowned), "ownedInstructions" to JsonPrimitive(24),
+            "unownedInstructions" to JsonPrimitive(unowned), "unownedPrototypeCalls" to JsonPrimitive(unowned),
             "sites" to JsonPrimitive(sites.size), "prototypeCalls" to JsonPrimitive(sites.size)))
         val bound = obj("collectorSha256" to str(bindings.collectorSha256), "compilerSpecId" to str(bindings.compilerSpecId),
             "ghidraArchiveSha256" to str(bindings.ghidraArchiveSha256), "imageBase" to address(0),
@@ -222,25 +168,50 @@ internal object SameLinkSourceFixture {
 
     data class Recovery(val stripped: ByteArray, val model: ByteArray, val manifest: ByteArray,
                         val observations: ByteArray, val bindings: NativeCallBindingsV1) {
-        fun seal(): String {
-            NativeRecoveredCallPopulationV1.freeze(manifest, observations, model, bindings)
-            return sha(compact(arr(*listOf(stripped, model, manifest, observations).map {
-                arr(JsonPrimitive(it.size), str(sha(it)))
-            }.toTypedArray())))
-        }
+        fun freeze() = NativeRecoveredCallPopulationV1.freeze(manifest, observations, model, bindings)
+
+        fun document(subject: JsonArray) = obj(
+            "schemaVersion" to JsonPrimitive(1), "provider" to str("call-pair-same-link-fixture-recovery-v1"),
+            "subject" to subject,
+            "stripped" to sameLinkFileBinding("fixture/stripped", stripped),
+            "model" to sameLinkFileBinding("recovery/model.json", model),
+            "manifest" to sameLinkFileBinding("recovery/native-manifest.json", manifest),
+            "observations" to sameLinkFileBinding("recovery/native-calls.json", observations),
+            "nativeBindings" to obj(
+                "collectorSha256" to str(bindings.collectorSha256),
+                "compilerSpecId" to str(bindings.compilerSpecId),
+                "ghidraArchiveSha256" to str(bindings.ghidraArchiveSha256),
+                "imageBase" to obj("spaceIndex" to JsonPrimitive(bindings.imageBase.spaceIndex),
+                    "offsetBits" to JsonPrimitive(bindings.imageBase.offsetBits)),
+                "inputSha256" to str(bindings.inputSha256), "languageId" to str(bindings.languageId),
+                "programModelBytes" to JsonPrimitive(bindings.programModelBytes),
+                "programModelExporterSha256" to str(bindings.programModelExporterSha256),
+                "programModelSha256" to str(bindings.programModelSha256),
+            ),
+        )
     }
 
     data class Event(val ordinal: Int, val time: Instant, val actor: String, val action: String,
-                     val material: String, val witness: String)
-    fun events(source: String, recovery: String): List<Event> {
+                     val subject: String, val scope: String, val material: List<String>, val evidence: String)
+
+    // This is authored chronology evidence for the fixture gate.
+    fun events(case: String, source: String, recovery: String, stripped: String): List<Event> {
         val start = Instant.parse("2026-01-01T00:00:00Z")
-        return listOf(Event(1, start, "source-author", "seal-source", source, "fixture-witness"),
-                      Event(2, start.plusSeconds(1), "recovery-author", "seal-recovery", recovery, "fixture-witness"),
-                      Event(3, start.plusSeconds(2), "fixture-joiner", "read-both", source + recovery, "fixture-witness"))
+        fun event(ordinal: Int, actor: String, action: String, scope: String, vararg inputs: String) =
+            Event(ordinal, start.plusSeconds(ordinal.toLong()), actor, action, case, scope, inputs.toList(),
+                "authored-case-history")
+        return listOf(
+            event(1, "source-author", "read", "source", source),
+            event(2, "source-author", "seal", "source", source),
+            event(3, "recovery-author", "read", "stripped", stripped),
+            event(4, "recovery-author", "seal", "recovery", recovery),
+            event(5, "fixture-authorizer", "authorize", "combined", source, recovery),
+            event(6, "fixture-joiner", "read", "combined", source, recovery),
+        )
     }
 
-    fun authorize(history: List<Event>, source: String, recovery: String) {
-        require(history == events(source, recovery)) { "unauthorized-access" }
+    fun authorize(history: List<Event>, case: String, source: String, recovery: String, stripped: String) {
+        require(history == events(case, source, recovery, stripped)) { "unauthorized-access" }
     }
 
     fun <T> withOracle(bytes: ByteArray, block: (StructuralFunctionOracleV1) -> T): T {
