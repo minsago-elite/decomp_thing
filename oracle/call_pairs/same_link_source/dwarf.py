@@ -259,7 +259,12 @@ def value_for(attr, unit, all_nodes, sections):
         if form == F("addr"):
             return "address", off(value)
         if form in REF:
-            node = all_nodes.get(value if form == F("ref_addr") else unit.start + value)
+            if form == F("ref_addr"):
+                node = all_nodes.get(value)
+            elif 0 <= value < unit.size:
+                node = all_nodes.get(unit.start + value)
+            else:
+                node = None
             return ("reference", node.locator) if node else ("unresolved", None)
         if form == F("string"):
             return "string-bytes", bytes(value).hex()
@@ -336,12 +341,14 @@ def _resolved_definition(node, unit_by_node, nodes, sections, symbols):
 
 def _origin(node, parent, unit_by_node, nodes, sections, symbols):
     resolved = _resolved_definition(node, unit_by_node, nodes, sections, symbols)
+    if resolved is not None:
+        # An external definition in the caller's CU still establishes raw linkage.
+        # Machine proof separately requires a definition in another placed object.
+        return resolved
     if node is None or node.locator[4] != T("subprogram") or parent is None:
         return None
     unit = unit_by_node[int(node.locator[3], 16)]
     caller_unit = unit_by_node[int(parent.locator[3], 16)]
-    if resolved is not None and unit is not caller_unit:
-        return resolved
     if node.parent != int(caller_unit.nodes[0].locator[3], 16) or unit is not caller_unit:
         return None
     flag = _attribute(node, "declaration")

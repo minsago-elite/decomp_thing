@@ -20,6 +20,7 @@ from oracle.call_pairs.same_link_source.reconcile import (
 from oracle.call_pairs.same_link_source.reconstruction import reconstruct
 
 from same_link_source.controls import typed_elf
+from same_link_source import fixtures
 
 SUBJECT = ["fixture", "adjacent"]
 POLICY = "0" * 64
@@ -63,6 +64,54 @@ def docs(role, rows, *, failed=False):
 
 def affected(dispositions, row):
     return next(d for d in dispositions if d["raw"][1] == row["id"])
+
+
+class SameLinkSourceDwarfTest(unittest.TestCase):
+    def inspect(self, sites, **dwarf_options):
+        files, _ = fixtures.build(sites, dwarf_kwargs=dwarf_options)
+        raw = files["rich"]
+        elf = Elf.full(raw, RICH)
+        producer = inspect_dwarf(elf, raw, False, b"A", [RICH])
+        reconstruction = inspect_dwarf(elf, raw, True, b"A", [RICH])
+        self.assertEqual(producer, reconstruction)
+        self.assertEqual(producer[3:5], ([], []))
+        return producer[:2]
+
+    def test_adjacent_fixture_has_resolvable_dies_at_the_registered_offsets(self):
+        rows, facts = self.inspect(None)
+        self.assertEqual([row["locator"] for row in rows], LOCATORS[:2])
+        self.assertEqual([row["origins"] for row in rows], [
+            [["dwarf", 1, "0x80", "0x90", 46]],
+            [["dwarf", 1, "0x80", "0xa0", 46]],
+        ])
+        self.assertEqual([facts[row["id"]].target for row in rows], [0x160, 0x180])
+
+    def test_same_unit_reference_and_section_relative_reference(self):
+        for form, value, origin, reasons, target in (
+            ("ref4", 0x90, [], ["unsupported-form", "unsupported-origin"], None),
+            ("ref_addr", 0x90, [["dwarf", 1, "0x80", "0x90", 46]], [], 0x160),
+            ("ref4", 0x10, [["dwarf", 1, "0x0", "0x10", 46]], [], 0x80),
+        ):
+            with self.subTest(form=form, value=value):
+                rows, facts = self.inspect([{"ret": 0x105, "origin": value,
+                                             "origin_form": fixtures.B.DW[form]}])
+                row, = rows
+                self.assertEqual(row["origins"], origin)
+                self.assertEqual(row["reasonCodes"], reasons)
+                self.assertEqual(row["attributes"][-1]["raw"], value.to_bytes(4, "little").hex())
+                self.assertEqual(facts[row["id"]].target, target)
+
+    def test_declaration_requires_an_exact_external_definition(self):
+        for options, reason, target in (
+            ({"declaration": b"B"}, [], 0x160),
+            ({"declaration": b"b"}, ["missing-linkage"], None),
+            ({"nonexternal": ("B",)}, ["missing-linkage"], None),
+        ):
+            with self.subTest(options=options):
+                rows, facts = self.inspect([{"ret": 0x105, "origin": "B"}], **options)
+                row, = rows
+                self.assertEqual(row["reasonCodes"], reason)
+                self.assertEqual(facts[row["id"]].target, target)
 
 
 class SameLinkSourceTest(unittest.TestCase):
