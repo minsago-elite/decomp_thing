@@ -129,7 +129,7 @@ def environment(mode):
 def _evidence_map(graph, work, base, external, signed, diagnostics):
     measured = [work[key] for key in ("rich", "stripped", "caller.o", "callees.o", "link.map")]
     machine = [*measured, *(work[key] for key in ("caller.s", "callees.s", "caller.lst", "callees.lst")),
-               external["ranges"]]
+               external["ranges"], base[CONTROL]]
     typed = [work["rich"], external["scope"], aid("source/image.json"), base[CONTROL]]
     mapping = [*measured, external["scope"]]
     source = [aid("source/dwarf.json"), aid("source/machine.json")]
@@ -534,9 +534,11 @@ def _compare(args, context, scratch):
 def _attempt_failures(root):
     inventory = root / "input/original/inventory.json"
     retained = None
+    disputed = False
     if inventory.is_file() and not inventory.is_symlink() and inventory.resolve() == inventory:
         raw = read_regular(inventory)
-        if digest(raw) == INVENTORIES["original"][1]:
+        disputed = digest(raw) != INVENTORIES["original"][1]
+        if not disputed:
             retained = parse(raw)
     result = {}
     for cell in CELLS:
@@ -547,13 +549,17 @@ def _attempt_failures(root):
             observed = digest(read_regular(capture)) if capture.resolve() == capture else None
         except (OSError, ValueError):
             observed = None
-        reason = "missing-input" if None in (expected, observed) else "artifact-mismatch"
-        if expected is not None and observed == expected:
+        reasons = []
+        if disputed or (expected is not None and observed is not None and observed != expected):
+            reasons.append("artifact-mismatch")
+        if observed is None or (expected is None and not disputed):
+            reasons.append("missing-input")
+        if not reasons:
             continue
         result[cell] = {
             "schemaVersion": 1, "provider": "call-pair-same-link-failure-v1", "baseCommit": BASE,
             "cell": cell, "capturePath": relative, "expectedCaptureSha256": expected,
-            "observedCaptureSha256": observed, "reasons": [reason],
+            "observedCaptureSha256": observed, "reasons": reasons,
             "evidence": [] if retained is None else [aid("external/inventory.json")],
         }
     return result

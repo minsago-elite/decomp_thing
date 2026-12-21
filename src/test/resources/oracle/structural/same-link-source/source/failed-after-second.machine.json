@@ -23,7 +23,7 @@
     "a/fixture/stripped"
   ],
   "policySha256": "47b9f6f1838dc0c42a9400d12ca63f8b979cb6c066b05fdb8d0b66fde497fddf",
-  "producerSha256": "b21376cc5fe8b4af5445cdf1198e3e01a5ceef650f9696c6591334f5f18b63a5",
+  "producerSha256": "4d4a02e4b68b6a0e25ab38906883b4455f07fbae3bb8e25cb31b9866109151de",
   "provider": "call-pair-same-link-census-v1",
   "readerSha256": "a7653e0c4d515a37e699afc52224aeab63874b4d299476bc27186ad860508d02",
   "records": [

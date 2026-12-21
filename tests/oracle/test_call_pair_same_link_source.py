@@ -18,10 +18,9 @@ from oracle.call_pairs.same_link_source.dwarf import inspect as inspect_dwarf
 from oracle.call_pairs.same_link_source.recon_dwarf import inspect as reconstruct_dwarf
 from oracle.call_pairs.same_link_source.decoder import classify, decode, decode_prefix
 from oracle.call_pairs.same_link_source.graph import Graph, link_input_path
-from oracle.call_pairs.same_link_source import supplement
+from oracle.call_pairs.same_link_source import __main__ as replay, supplement
 from oracle.call_pairs.same_link_source import machine as machine_reader
 from oracle.call_pairs.same_link_source import dwarf as dwarf_reader
-from oracle.call_pairs.same_link_source.__main__ import _conflict_present
 from oracle.call_pairs.same_link_source.project_text import project as project_assembly
 from oracle.call_pairs.same_link_source.reconcile import (
     Facts, census, coalesce, gap_rows, reconcile, span,
@@ -530,7 +529,7 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
             {"pc": 0x90, "ret": 0x95, "origin": "B"}, {"pc": 0x91, "ret": 0x95, "origin": "B"},
         ]})
         self.assertFalse(edges)
-        self.assertTrue(_conflict_present(edges, groups))
+        self.assertTrue(replay._conflict_present(edges, groups))
         for row in dwarf["records"]:
             self.assertIn("coordinate-conflict", affected(dispositions, row)["reasons"])
 
@@ -622,6 +621,77 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
 
 
 class SameLinkSourceGraphTest(unittest.TestCase):
+    def test_machine_inspection_binds_caller_control_without_typed_scope(self):
+        graph = Graph(identities={role: {"files": []} for role in ("machine", "dwarf")})
+        work = {name: aid("work/" + name) for name in (
+            "rich", "stripped", "caller.o", "callees.o", "link.map", "caller.s", "callees.s",
+            "caller.lst", "callees.lst",
+        )}
+        base = {path: aid("base/" + path) for path in (
+            replay.CONTROL, replay.OBSERVED, replay.PROFILE, replay.PACKAGES,
+        )}
+        external = {key: aid("external/" + key) for key in ("inventory", "receipt", "scope", "ranges")}
+        inputs = replay.HistoricalInputs(Path("."), {}, {}, {})
+        context = (inputs, {}, {}, {}, {}, {(cell, "measured"): {} for cell in replay.CELLS}, {}, {})
+        history = graph, {}, work, base, external, [], []
+        scratch = Path("build/tmp")
+        scratch.mkdir(parents=True, exist_ok=True)
+        with (
+            TemporaryDirectory(dir=scratch) as temp,
+            patch.object(replay, "history_graph", return_value=history),
+            patch.object(replay, "environment", return_value=("revision", None, None, {})),
+        ):
+            path = Path(temp) / "map.json"
+            control = base[replay.CONTROL]
+            for mode in replay.TOOLS:
+                frozen, *_ = replay._frozen_mode(mode, context)
+                evidence = frozen["cells"][replay.CELLS[0]]["evidence"]
+                expected = sorted([*work.values(), external["ranges"], control])
+                self.assertEqual(evidence["inspection"]["machine"], expected)
+                self.assertEqual(evidence["checks"]["machine-census"], expected)
+                self.assertIn(external["scope"], evidence["inspection"]["dwarf"])
+                raw = canonical(frozen)
+                path.write_bytes(raw)
+                self.assertEqual(replay._load_frozen(path, digest(raw), mode, context)[0], frozen)
+                evidence["inspection"]["machine"].remove(control)
+                evidence["checks"]["machine-census"].remove(control)
+                raw = canonical(frozen)
+                path.write_bytes(raw)
+                with self.assertRaisesRegex(EvidenceError, "map mode, inputs or identity differs"):
+                    replay._load_frozen(path, digest(raw), mode, context)
+
+    def test_disputed_inventory_is_not_used_as_a_capture_commitment(self):
+        scratch = Path("build/tmp")
+        scratch.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=scratch) as temp:
+            root = Path(temp).resolve()
+            original = root / "input/original"
+            capture = b"authored capture"
+            entries = {}
+            for cell in replay.CELLS:
+                relative = f"{cell}/measured/capture.json"
+                path = original / "acceptance" / relative
+                path.parent.mkdir(parents=True)
+                path.write_bytes(capture)
+                entries[relative] = [len(capture), digest(capture)]
+            inventory = original / "inventory.json"
+            raw = canonical(entries)
+            inventory.write_bytes(raw)
+            with patch.dict(replay.INVENTORIES, original=(len(raw), digest(raw))):
+                self.assertEqual(replay._attempt_failures(root), {})
+                inventory.write_bytes(raw + b" ")
+                failures = replay._attempt_failures(root)
+                self.assertEqual(set(failures), set(replay.CELLS))
+                for failure in failures.values():
+                    self.assertEqual(failure["reasons"], ["artifact-mismatch"])
+                    self.assertIsNone(failure["expectedCaptureSha256"])
+                    self.assertEqual(failure["observedCaptureSha256"], digest(capture))
+                    self.assertEqual(failure["evidence"], [])
+                missing = replay.CELLS[0]
+                (original / "acceptance" / missing / "measured/capture.json").unlink()
+                self.assertEqual(replay._attempt_failures(root)[missing]["reasons"],
+                                 ["artifact-mismatch", "missing-input"])
+
     def test_only_canonical_paths_and_locked_root_aliases_resolve(self):
         lock = {"runtime": {"/usr/bin/ld": {
             "/lib64/ld-linux-x86-64.so.2": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",

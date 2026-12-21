@@ -1,23 +1,23 @@
 {
   "cases": [
-    {"case":"addrx-unresolved","sha256":"69ea7b423aec294ef6c702ec31fe02b38507e8425875560df13f0bcf3e366da4"},
-    {"case":"adjacent","sha256":"753a0032a641845895d8b2e0d0f2d28e5821413d7d7854871727493b8f193d65"},
-    {"case":"caller-missing","sha256":"48a6b42b3bd67db25a46f97ce43525be70b9a14f2ac74d0e6c830a9560f910ae"},
-    {"case":"conflict-instruction","sha256":"f12bf1e653e37f94051d7c6ab66ed54d0177bb0c257b87e275ef3367094bb662"},
-    {"case":"conflict-return","sha256":"bda44a3eba20083a905135893705386ce0d84505d3310d94155a5f26a88beee0"},
-    {"case":"empty-typed","sha256":"875b7d8591add0986c1af33ea002ddac2ee840bccbdb9568d3de37540fbe0bf6"},
-    {"case":"excluded","sha256":"fbc4c3dca1580eca099458e5f1efd950f276cb276e45305bce5389435b2a0a65"},
-    {"case":"failed-after-second","sha256":"3af119fce4305ed615fde6a10d55efb42c4affb8256aae5b22dadb0d3a641e94"},
-    {"case":"native-ownerless","sha256":"b23a498fd4f6cd787f42103d9dc47900b9b99c06b2826f716de987b5d37279bc"},
-    {"case":"native-swap","sha256":"2a11638c4960e30688b899247470ac84a579de83ff47cb1288baa90ea08f3e68"},
-    {"case":"no-pair","sha256":"b03bb461ded3cb6a20bfa24bcef0b22335754f6158fb9c16b6dfc8fc4b1cb4b4"},
-    {"case":"no-pair-failed","sha256":"16a8bc33fe4f1dd53ba85f19697e958690c75f4c1014bb2164a80015c547f942"},
-    {"case":"no-pair-gap","sha256":"f564b09dd547c9f9af3957c810ed60accfd5408a355314aefd51df26cbd0b892"},
-    {"case":"only-second","sha256":"a51754cddb05e46c1a7c6dd8be59608d9c17df2a02633a7aba46d5f7edddb5ac"},
-    {"case":"swapped-targets","sha256":"826c95a76bdedcca18c6747b34a3441f4b8e648db005a5c039833ec2ea73ddc4"},
-    {"case":"target-excluded","sha256":"e69f0409081b4b9395c29448608d5ddd4cc97f65ce55de6805a99db6fec1bd65"},
-    {"case":"target-missing","sha256":"c623648fe8093bd2f070f50491dc434be7ab80193df1564c4a37a317935bb6ba"},
-    {"case":"unknown-owner","sha256":"f91b96a6248d87c4f9966e97692fa92297a9189c651247f9cf6ece4edd6b202e"}
+    {"case":"addrx-unresolved","sha256":"69202d6508a71cd561a5f82bc457fa1d6a8235c149c57b691dd5caccbb99524e"},
+    {"case":"adjacent","sha256":"e89ef7e063d6d33c00ad6ba51b44b60c674f6f04d05e44a0091c007014e99d81"},
+    {"case":"caller-missing","sha256":"fed6bfc05abe98274b7a40e54c61cf1b9dbad7bfa75a5bef79d28503b82e4112"},
+    {"case":"conflict-instruction","sha256":"8f421e1c074981a387213f5169ab8077c3fb40c889d0bb1a5f2761e7cd4b4764"},
+    {"case":"conflict-return","sha256":"278e1dea274278bdd7b6b65bc1013987833e155f34b376b699908c171a0abd9c"},
+    {"case":"empty-typed","sha256":"95fa9dcb4f5d6fb25b8730af19d5569901a613bb69b74d3527b19b8d9ed0a5c3"},
+    {"case":"excluded","sha256":"94345f4ac08b8c48470a15ad3ca966169fcac51829243c88ae51fa5cfc873541"},
+    {"case":"failed-after-second","sha256":"cc440d8c687c597b2e57fbb93fe277f386bc47c5351f64dbac133c24d9a05772"},
+    {"case":"native-ownerless","sha256":"0802a0e4a8eb16be6050a59468d399b7d506da88945c93c42c29caff38c038e6"},
+    {"case":"native-swap","sha256":"8cae4edce5c290dadc2c31d18d3c2d6109416b08eca626c5224973d00a6923b2"},
+    {"case":"no-pair","sha256":"f5132791b1b2960a6c50ad78376a3022b6d783aa2f33b239ed1d1ff353b0fc51"},
+    {"case":"no-pair-failed","sha256":"b36501468a476247f29de20776bf9d289f993e5dfbf07c48c712582957ed1b01"},
+    {"case":"no-pair-gap","sha256":"b67415707d62eb67e65cd0ef482310c2bb41dc2783907eecee17397e292ba237"},
+    {"case":"only-second","sha256":"5812102e7ba9c3b78522dd2cb15b5ec071077a741e0c2faa4b199b0a217a387a"},
+    {"case":"swapped-targets","sha256":"dfdf2bfbbdb78f62a8fd027ac6c9c5d681356d781dfc22415f871ea693d3ca1d"},
+    {"case":"target-excluded","sha256":"b136cd6cac40d495f75080a9a5b0ac8bee346a52de13b69ab63c6075076c2c22"},
+    {"case":"target-missing","sha256":"fdd442d67fca4f167e835151791f0bb5d8c455fcf04554c4c506186accd8e0fa"},
+    {"case":"unknown-owner","sha256":"300cb3a283adc2e38ae0ef8670191c0a976cc6bd0a4a1845267a6ce8bfe74c38"}
   ],
-  "catalogSha256": "00501690d3cc00d046fc6b1a962e946cb9e35b1fed1cdb72e085b64d27b78374"
+  "catalogSha256": "e4644ba41f4b31532f30b49350815d0417c3be22783879c91f5d721300ff924e"
 }

@@ -15,7 +15,7 @@
     "a/source/image.json"
   ],
   "policySha256": "47b9f6f1838dc0c42a9400d12ca63f8b979cb6c066b05fdb8d0b66fde497fddf",
-  "producerSha256": "b21376cc5fe8b4af5445cdf1198e3e01a5ceef650f9696c6591334f5f18b63a5",
+  "producerSha256": "4d4a02e4b68b6a0e25ab38906883b4455f07fbae3bb8e25cb31b9866109151de",
   "provider": "call-pair-same-link-census-v1",
   "readerSha256": "68a06da9e8f114db3407f3788da6a4a6eeb1aa102b10c4456b279a25fc5a375a",
   "records": [

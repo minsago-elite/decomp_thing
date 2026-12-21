@@ -19,7 +19,7 @@ import kotlin.test.*
 import kotlinx.serialization.json.*
 
 private const val FIXTURE_ROOT = "/oracle/structural/same-link-source/"
-private const val RECONSTRUCTION_PINS = "bc0551739403a05da8c9c244a2d5821ee832a1061db9d45218fb3abe5715d4fa"
+private const val RECONSTRUCTION_PINS = "0ce837f7d8f2fbf26c66ec6537b0ddea0f38adbc21bb7d94c533b17c383156a8"
 
 private fun openFixtureResource(name: String): InputStream? =
     SameLinkSourceJoin::class.java.getResourceAsStream(FIXTURE_ROOT + name)
