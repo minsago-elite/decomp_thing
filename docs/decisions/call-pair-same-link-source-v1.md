@@ -407,6 +407,12 @@ For a separate no-pair fixture, use D1's otherwise eligible typed record under A
 | Machine inspection fails with the possible transfer retained in its verified prefix | The same rows, the failed census error and known gaps. No edge. D1's group gets `dependency-unavailable`. The machine group keeps `unsupported-encoding`. | Two unresolved dispositions. Stop before the ledger. |
 | Required machine document unavailable | There is no machine endpoint or edge. A measured manifest retains the typed singleton with `dependency-unavailable` and the unavailable check. For this authored fixture record the external stop. | Any retained typed disposition is unresolved. No ledger. |
 
+For the gap at VA `0x104`, section 3 of `a/fixture/rich` starts at VA `0x80`. In this variant the frozen machine inputs claim the preceding NOPs only through VA `0x103` inclusive. No listed object contribution covers the next byte. The next independently attested span starts at `0x105`. All required decoding succeeds. Record one `unclaimed-range` on the linked section at offsets `[0x84,0x85)` with `count=null`. Its ID is `gap-3b91cb7248cd593329ec8b3347da63177be2a3d3703903985ed437c455e84920`. The 144-byte preimage includes the final LF.
+
+```json
+["gap-v1","machine",{"axis":"linked-section","end":"0x85","file":"a/fixture/rich","section":3,"segment":null,"start":"0x84"},"unclaimed-range"]
+```
+
 In either complete variant, a single eligible native image call at `0x105` remains unresolved. The ledger returns two `oracle-unobservable` rows, one unresolved recovery, raw count three, no fabricated outcome and denominators two and one. Equal numbers across coordinate kinds give no credit. An independent ledger algebra control can also use a return-only image oracle row and an instruction-only image recovery row. Without any oracle pair these keys remain distinct.
 
 ### Mutation expectations
