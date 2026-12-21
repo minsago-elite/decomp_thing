@@ -1,10 +1,14 @@
 """Reconstruct placements, listing witnesses and machine proof from native inputs."""
 
 from collections import defaultdict
+from dataclasses import dataclass
+from itertools import pairwise
+from subprocess import SubprocessError
 
 from .canonical import off, require, rid
 from .elf import relocation_key
-from .machine import Contribution
+from .machine import Contribution, Inspection
+from .recon_elf import overflows
 from .reconcile import Facts
 
 _OBJECTS = {"caller.o", "callees.o"}
@@ -187,6 +191,8 @@ def object_record(images, symbols, object_reloc, final_reloc, unbounded, cell,
     linked_writes = _intersections(final_reloc, linked_row) if linked_row else []
     tables = [table for table in unbounded if (table["file"], table["targetSection"]) == (obj.file, section.index)
               or linked_row and table["file"] in (rich.file, stripped.file)]
+    if any(overflows(write) for write in (*object_writes, *linked_writes)):
+        issues.add("arithmetic-overflow")
     destination = linked_row.target if linked_row else None
     targets = [s for s in symbols["rich"] if s.kind == 2 and s.section > 0 and s.address == destination]
     known = targets[0] if len(targets) == 1 and _function(targets[0]) and (
@@ -211,7 +217,7 @@ def object_record(images, symbols, object_reloc, final_reloc, unbounded, cell,
             )
         if not good_relocation:
             issues.add("object-relocation")
-        if any(write["writeBytes"] is not None for write in linked_writes):
+        if any(write["writeBytes"] is not None and not overflows(write) for write in linked_writes):
             issues.add("dynamic-write")
         if tables or any(write["writeBytes"] is None for write in object_writes + linked_writes):
             issues.add("unknown-relocation")
@@ -313,6 +319,8 @@ def linked_record(rich, symbols, section, row, following, final_rows, tables, na
     targets = [symbol for symbol in symbols if symbol.address == row.target
                and symbol.kind == 2 and 0 < symbol.section < len(rich.sections)]
     reasons = {"placement-mismatch"}
+    if any(overflows(write) for write in hits):
+        reasons.add("arithmetic-overflow")
     if row.issue:
         reasons.add(row.issue)
     if len(owners) > 1:
@@ -333,7 +341,7 @@ def linked_record(rich, symbols, section, row, following, final_rows, tables, na
         reasons.add("object-relocation")
         if following is None:
             reasons.add("missing-successor")
-        if any(write["writeBytes"] is not None for write in hits):
+        if any(write["writeBytes"] is not None and not overflows(write) for write in hits):
             reasons.add("dynamic-write")
         if tables or any(write["writeBytes"] is None for write in hits):
             reasons.add("unknown-relocation")
@@ -349,3 +357,229 @@ def linked_record(rich, symbols, section, row, following, final_rows, tables, na
     }, Facts((owner.table, owner.index) if owner else None, owner.reference(rich.file) if owner else None, row.target,
              bool(owner and owner.name == named), (owner.address, owner.address + owner.size) if owner else None,
              tuple(evidence))
+
+
+def _partition(lower, upper, spans):
+    """Return maximal covered and uncovered intervals via endpoint events."""
+    events = {lower: 0, upper: 0}
+    for start, end in spans:
+        start, end = max(lower, start), min(upper, end)
+        if start < end:
+            events[start] = events.get(start, 0) + 1
+            events[end] = events.get(end, 0) - 1
+    depth = 0
+    for start, end in pairwise(sorted(point for point, count in events.items()
+                                     if count or point in (lower, upper))):
+        depth += events[start]
+        yield start, end, depth > 0
+
+
+def _range(axis, file, index, start, end):
+    return {"axis": axis, "file": file, "section": None if axis == "linked-load" else index,
+            "segment": index if axis == "linked-load" else None, "start": off(start), "end": off(end)}
+
+
+@dataclass
+class ObjectView:
+    name: str
+    section: object
+    placement: Contribution | None
+    lines: dict
+    instructions: dict
+    relocations: list
+    unbounded: list
+
+
+def _mapped(rich, section, instruction, good):
+    lo, hi = instruction.address, instruction.end
+    if any(not present for _, _, present in _partition(lo, hi, good[section.index])):
+        return False
+    try:
+        return rich.mapped(lo, hi - lo, executable=True) == section.offset + lo - section.address
+    except ValueError:
+        return False
+
+
+def _load_gaps(rich, assigned):
+    executable = [section for section in rich.sections if section.executable and section.size]
+    for load in rich.loads:
+        origin, limit = load.address, load.address + load.memory
+        if not load.flags & 1 or origin == limit:
+            continue
+        backed_end = origin + load.size
+        endpoints = {backed_end}
+        for peer in rich.loads:
+            relative_file = origin + peer.offset - load.offset
+            endpoints.update((peer.address, peer.address + peer.memory, relative_file, relative_file + peer.size))
+        for section in executable:
+            endpoints.update((section.address, section.address + section.size))
+        for lower, upper, used in _partition(origin, limit, assigned[load.index]):
+            if used:
+                continue
+            for start, end in pairwise(sorted({lower, upper} | {p for p in endpoints if lower < p < upper})):
+                if start < backed_end:
+                    try:
+                        rich.mapped(start, end - start, executable=True)
+                        valid = not any(s.address < end and start < s.address + s.size for s in executable)
+                    except ValueError:
+                        valid = False
+                else:
+                    valid = all(peer == load or not peer.memory or
+                                end <= peer.address or peer.address + peer.memory <= start for peer in rich.loads)
+                yield (_range("linked-load", rich.file, load.index, start - origin, end - origin),
+                       "unclaimed-range" if valid else "mapping-mismatch")
+
+
+def inspect(images, placements, listings, decoder, named, evidence):
+    """Build the reconstruction from projected files and its own decoded windows."""
+    rich = images["rich"]
+    result = Inspection([], {}, [], [], [], {}, placements)
+    symbols = {name: list(images[name].symbols()) for name in ("rich", "caller.o", "callees.o")}
+    final = [images[name].relocations() for name in ("rich", "stripped")]
+    final_rows = sorted(final[0][0] + final[1][0], key=relocation_key)
+    final_tables = sorted(final[0][1] + final[1][1], key=relocation_key)
+    good, bad, assigned = geometry(rich)
+    linked_requests = defaultdict(set)
+
+    def failed(interval, reason):
+        incident = {"range": interval, "reason": reason, "evidence": sorted(evidence)}
+        if incident not in result.errors:
+            result.errors.append(incident)
+            primary = "placement-mismatch" if reason == "placement-mismatch" else "inspection-failed"
+            result.gaps.append((interval, primary))
+            if reason == "undecoded-range":
+                result.gaps.append((interval, reason))
+
+    def read(obj, section, start, end, axis):
+        origin = section.address if axis == "linked-section" else 0
+        try:
+            instructions, reason = decoder(origin + start, obj.read(section.offset + start, end - start))
+        except (OSError, SubprocessError, ValueError) as exc:
+            instructions = []
+            reason = "unauthorized-access" if str(exc) == "unauthorized-access" else "inspection-failed"
+        if reason:
+            prefix = instructions[-1].end - origin if instructions else start
+            failed(_range(axis, obj.file, section.index, prefix, end), reason)
+        return instructions
+
+    objects = []
+    for name in ("caller.o", "callees.o"):
+        elf = images[name]
+        inventory = {section.index: section for section in elf.sections if section.executable and section.size}
+        rows, tables = elf.relocations(set(inventory))
+        for index, section in inventory.items():
+            listing = listings[name].get(index, ())
+            place = placement(rich, elf, section, [p for p in placements if (p.name, p.source) == (name, index)])
+            if place is None:
+                result.gaps.append((_range("object-section", elf.file, index, 0, section.size), "unplaced-range"))
+            spans = [(offset, offset + len(data)) for offset, data, *_ in listing]
+            for start, end, listed in _partition(0, section.size, spans):
+                region = _range("object-section", elf.file, index, start, end)
+                if not listed:
+                    result.gaps.append((region, "unlisted-range"))
+                    continue
+                instructions = read(elf, section, start, end, "object-section")
+                if instructions:
+                    result.coverage.append(region | {"end": off(instructions[-1].end)})
+                objects.append(ObjectView(name, section, place, {item[0]: item for item in listing},
+                                          {insn.address: insn for insn in instructions},
+                                          [row for row in rows if row["targetSection"] == index], tables))
+                if place is not None:
+                    delta = place.start - rich.sections[place.output].address
+                    linked_requests[place.output].add((delta + start, delta + end))
+
+    linked = {}
+    for section in rich.sections:
+        if not section.executable or not section.size:
+            continue
+        observed = {}
+        for lower, upper in sorted(linked_requests[section.index]):
+            for insn in read(rich, section, lower, upper, "linked-section"):
+                if observed.setdefault(insn.address, insn) != insn:
+                    failed(_range("linked-section", rich.file, section.index, insn.address - section.address,
+                                  insn.end - section.address), "placement-mismatch")
+        linked[section.index] = observed
+
+    # Index pairable events by exact output interval and class, retaining ambiguity.
+    candidates = defaultdict(list)
+    for view in objects:
+        if view.placement is None:
+            continue
+        p = view.placement
+        for insn in view.instructions.values():
+            if insn.kind is not None:
+                candidates[p.output, insn.address + p.start, insn.end + p.start, insn.kind].append(view)
+    matched = {}
+    successors = {}
+    mappings = {}
+    for index, observed in linked.items():
+        section = rich.sections[index]
+        spans = [(insn.address, insn.end) for insn in observed.values()]
+        for lower, upper in good[index]:
+            for start, end, decoded in _partition(lower, upper, spans):
+                if decoded:
+                    result.coverage.append(_range("linked-section", rich.file, index,
+                                                  start - section.address, end - section.address))
+            for start, end, requested in _partition(lower - section.address, upper - section.address,
+                                                     linked_requests[index]):
+                if not requested:
+                    result.gaps.append((_range("linked-section", rich.file, index, start, end), "unclaimed-range"))
+        for lower, upper in bad[index]:
+            result.gaps.append((_range("linked-section", rich.file, index,
+                                       lower - section.address, upper - section.address), "mapping-mismatch"))
+        mapped = {point: insn for point, insn in observed.items() if _mapped(rich, section, insn, good)}
+        for point, insn in observed.items():
+            mappings[index, point] = point in mapped
+            successors[index, point] = insn.end if point in mapped and insn.end in mapped else None
+            claims = candidates[index, point, insn.end, insn.kind]
+            if len(claims) == 1:
+                matched[index, point] = claims[0]
+        result.boundaries.update(mapped)
+
+    def keep(record, proof):
+        result.rows.append(record)
+        result.facts[record["id"]] = proof
+
+    for view in objects:
+        p = view.placement
+        for point, insn in view.instructions.items():
+            if insn.kind is None:
+                continue
+            key = (p.output, point + p.start) if p else None
+            paired = key in matched and matched[key] is view
+            peer = linked[key[0]][key[1]] if paired else None
+            keep(*object_record(images, symbols, view.relocations, final_rows, final_tables + view.unbounded,
+                                (view.name, view.section, view.lines.get(point)), insn, peer,
+                                insn.end if insn.end in view.instructions else None,
+                                successors[key] if paired else None, p, placements, named, evidence,
+                                mappings[key] if paired else True))
+    for index, observed in linked.items():
+        for point, insn in observed.items():
+            key = index, point
+            if insn.kind is not None and key not in matched:
+                keep(*linked_record(rich, symbols["rich"], rich.sections[index], insn, successors[key],
+                                    final_rows, final_tables, named, evidence, mappings[key]))
+    result.gaps.extend(_load_gaps(rich, assigned))
+    return result
+
+
+def covered(boundaries, row, checked):
+    start, end = checked.extent
+    for field in ("instruction", "return"):
+        attribute = row[field]
+        if attribute is None or attribute["decodedKind"] != "address":
+            continue
+        address = int(attribute["decoded"], 16)
+        if field == "instruction":
+            if not start <= address < end:
+                return False
+            points = (point for point, entry in boundaries.items() if point <= address < entry.end)
+        else:
+            if not start < address <= end:
+                return False
+            # An exact return boundary still needs a verified predecessor.
+            points = (point for point, entry in boundaries.items()
+                      if point < address < entry.end or address in boundaries and address == entry.end)
+        if len(list(points)) != 1:
+            return False
+    return True

@@ -15,10 +15,12 @@ from oracle.call_pairs.same_link_source.canonical import (
 )
 from oracle.call_pairs.same_link_source.elf import Elf, ProjectedBytes, intersect_relocations
 from oracle.call_pairs.same_link_source.dwarf import inspect as inspect_dwarf
+from oracle.call_pairs.same_link_source.recon_dwarf import inspect as reconstruct_dwarf
 from oracle.call_pairs.same_link_source.decoder import classify, decode, decode_prefix
 from oracle.call_pairs.same_link_source.graph import link_input_path
 from oracle.call_pairs.same_link_source import supplement
 from oracle.call_pairs.same_link_source import machine as machine_reader
+from oracle.call_pairs.same_link_source import dwarf as dwarf_reader
 from oracle.call_pairs.same_link_source.__main__ import _conflict_present
 from oracle.call_pairs.same_link_source.project_text import project as project_assembly
 from oracle.call_pairs.same_link_source.reconcile import (
@@ -27,9 +29,9 @@ from oracle.call_pairs.same_link_source.reconcile import (
 
 from oracle.call_pairs.same_link_source.reconstruction import reconstruct
 
-from same_link_source.controls import typed_elf
-from same_link_source import fixtures, harness
-from same_link_source.scenarios import POSSIBLE, SCENARIOS
+from tests.oracle.same_link_source.controls import typed_elf
+from tests.oracle.same_link_source import fixtures, harness
+from tests.oracle.same_link_source.scenarios import POSSIBLE, SCENARIOS
 
 SUBJECT = ["fixture", "adjacent"]
 POLICY = "0" * 64
@@ -80,8 +82,8 @@ class SameLinkSourceDwarfTest(unittest.TestCase):
         files, _ = fixtures.build(sites, dwarf_kwargs=dwarf_options)
         raw = files["rich"]
         elf = Elf.full(raw, RICH)
-        producer = inspect_dwarf(elf, raw, False, b"A", [RICH])
-        reconstruction = inspect_dwarf(elf, raw, True, b"A", [RICH])
+        producer = inspect_dwarf(elf, b"A", [RICH], harness.REGISTRATION)
+        reconstruction = reconstruct_dwarf(elf, raw, b"A", [RICH], harness.REGISTRATION)
         self.assertEqual(producer, reconstruction)
         self.assertEqual(producer[3:5], ([], []))
         return producer[:2]
@@ -113,6 +115,7 @@ class SameLinkSourceDwarfTest(unittest.TestCase):
     def test_declaration_requires_an_exact_external_definition(self):
         for options, reason, target in (
             ({"declaration": b"B"}, [], 0x160),
+            ({"declaration": b"B", "companion_name": b"x"}, ["missing-linkage"], None),
             ({"declaration": b"b"}, ["missing-linkage"], None),
             ({"nonexternal": ("B",)}, ["missing-linkage"], None),
         ):
@@ -128,6 +131,80 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
         left, right = harness.both(**options)
         self.assertEqual(left, right)
         return left
+
+    def assert_reader_fault(self, files, module, function, faulty, *, document):
+        expected = harness.run(files, "reconstruction")
+        self.assertEqual(expected, harness.run(files, "producer"))
+        with patch.object(module, function, side_effect=faulty):
+            producer = harness.run(files, "producer")
+            reconstruction = harness.run(files, "reconstruction")
+        self.assertEqual(expected, reconstruction)
+        self.assertNotEqual(producer[document], reconstruction[document])
+        return producer, reconstruction
+
+    def test_reader_fault_loses_the_specific_linked_interval(self):
+        files, _ = fixtures.build(possible=True, omit_listing_offsets=(0x84,))
+        complement = machine_reader.complement
+
+        def omit(start, end, claimed):
+            return [(a, b) for a, b in complement(start, end, claimed) if (a, b) != (0x84, 0x85)]
+
+        producer, reconstruction = self.assert_reader_fault(
+            files, machine_reader, "complement", omit, document=2)
+        gap = span("linked-section", RICH, 3, 0x84, 0x85)
+        self.assertFalse(any(row["range"] == gap for row in producer[2]["gaps"]))
+        self.assertTrue(any(row["range"] == gap for row in reconstruction[2]["gaps"]))
+
+    def test_reader_fault_suppresses_true_tail_flag(self):
+        files, _ = fixtures.build(**SCENARIOS["tail-call"])
+        attribute_code = dwarf_reader.A
+
+        def omit_tail_from_classification(name):
+            return -1 if name == "call_tail_call" else attribute_code(name)
+
+        producer, reconstruction = self.assert_reader_fault(
+            files, dwarf_reader, "A", omit_tail_from_classification, document=1)
+        self.assertEqual(producer[1]["records"][0]["attributes"], reconstruction[1]["records"][0]["attributes"])
+        self.assertEqual(sum(edge["status"] == "supported" for edge in producer[3]), 2)
+        self.assertEqual(sum(edge["status"] == "supported" for edge in reconstruction[3]), 1)
+
+    def test_reader_faults_change_pairing_successor_placement_target_and_relocation(self):
+        files, _ = fixtures.build()
+        pairing, successor = machine_reader._same_transfer, machine_reader._successor
+        placement, target = machine_reader._exact_place, machine_reader._target_symbol
+        overlaps = machine_reader.intersect_relocations
+        faults = (
+            ("_same_transfer", lambda row, peer: row.address != 0x80 and pairing(row, peer)),
+            ("_successor", lambda row, starts: None if row.address == 0x80 else successor(row, starts)),
+            ("_exact_place", lambda elf, obj, section, options: None if obj.file.endswith("caller.o")
+             else placement(elf, obj, section, options)),
+            ("_target_symbol", lambda images, symbols, name, va: ([], None) if va == 0x160
+             else target(images, symbols, name, va)),
+            ("intersect_relocations", lambda rows, start, end: [] if start == 0x80 else overlaps(rows, start, end)),
+        )
+        for function, fault in faults:
+            with self.subTest(function=function):
+                producer, reconstruction = self.assert_reader_fault(files, machine_reader, function, fault, document=2)
+                self.assertNotEqual(producer[5], reconstruction[5])
+
+    def test_reader_fault_changes_coverage_disposition_with_raw_documents_intact(self):
+        files, _ = fixtures.build(possible=True, sites=[{"ret": 0x105, "origin": "B"}])
+        producer, reconstruction = self.assert_reader_fault(
+            files, machine_reader, "covered", lambda *_: False, document=5)
+        self.assertEqual(producer[:3], reconstruction[:3])
+        first, = reconstruction[1]["records"]
+        self.assertEqual(affected(producer[5], first)["reasons"], ["coverage-gap"])
+        self.assertEqual(affected(reconstruction[5], first)["reasons"], ["missing-machine-record"])
+
+    def test_overflowing_relocation_retains_native_row_and_limits_support(self):
+        row = (2**64 - 2, 2, 0, 0)
+        for options in ({"extra_obj_relocs": [row]}, {"dyn_relocs": [row]}):
+            with self.subTest(options=options):
+                _, _, machine, edges, _, _ = self.run_both(options)
+                first, = (record for record in machine["records"] if record["locator"] == LOCATORS[2])
+                self.assertIn("arithmetic-overflow", first["reasonCodes"])
+                self.assertTrue(first["unboundedRelocations"])
+                self.assertTrue(all(edge["status"] != "supported" for edge in edges))
 
     def test_adjacent_source_reconstructed_from_native_files(self):
         image, dwarf, machine, edges, groups, dispositions = self.run_both(SCENARIOS["base"])
@@ -285,6 +362,21 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
         self.assertEqual(load_gap["range"], span("linked-load", RICH, 0, 0, 0x80))
         self.assertEqual((load_gap["reason"], load_gap["count"]), ("unclaimed-range", None))
 
+    def test_zero_fill_and_inter_section_padding_have_exact_residual_classification(self):
+        for header, expected, supported in (
+            ((0x410, 0x410, 0, 3), span("linked-load", RICH, 1, 0, 3), 2),
+            ((0x202, 0x102, 0, 1), span("linked-section", RICH, 3, 0x82, 0x83), 1),
+            ((0x201, 0x101, 1, 2), span("linked-section", RICH, 3, 0x81, 0x83), 1),
+        ):
+            with self.subTest(header=header):
+                _, _, machine, edges, _, _ = self.run_both({"residual_load": header})
+                reason = "unclaimed-range" if expected["axis"] == "linked-load" else "mapping-mismatch"
+                self.assertIn((expected, reason), [(gap["range"], gap["reason"]) for gap in machine["gaps"]])
+                self.assertEqual(sum(edge["status"] == "supported" for edge in edges), supported)
+        _, _, machine, _, _, _ = self.run_both({})
+        self.assertIn((span("linked-section", RICH, 3, 0x8b, 0xe0), "unclaimed-range"),
+                      [(gap["range"], gap["reason"]) for gap in machine["gaps"]])
+
     def test_emitted_alignment_bytes_remain_in_both_coverage_views(self):
         _, _, machine, _, _, _ = self.run_both({"assembler_align": True})
         self.assertIn(span("object-section", "a/fixture/callees.o", 2, 0, 0x21), machine["coverage"])
@@ -350,6 +442,8 @@ class SameLinkSourceGraphTest(unittest.TestCase):
         with patch.object(supplement, "MEMBER_SIZE", len(payload)), patch.object(
                 supplement, "MEMBER_SHA256", digest(payload)):
             self.assertEqual(supplement.read_member(archive([member])), payload)
+            with self.assertRaises(supplement.MissingMember):
+                supplement.read_member(archive([]))
             for entries in ([member, member], [("foo/" + member[0], tarfile.REGTYPE, payload)],
                             [(member[0], tarfile.LNKTYPE, b"")], [(member[0], tarfile.REGTYPE, b"z" * len(payload))]):
                 with self.subTest(entries=entries), self.assertRaises(EvidenceError):
@@ -497,8 +591,8 @@ class SameLinkSourceTest(unittest.TestCase):
     def test_actual_dwarf_readers_preserve_native_width_and_failure(self):
         raw = typed_elf()
         elf = Elf.full(raw, RICH)
-        primary = inspect_dwarf(elf, raw, False, b"caller", [RICH])
-        secondary = inspect_dwarf(elf, raw, True, b"caller", [RICH])
+        primary = inspect_dwarf(elf, b"caller", [RICH])
+        secondary = reconstruct_dwarf(elf, raw, b"caller", [RICH])
         self.assertEqual(primary, secondary)
         rows, _, ranges, gaps, errors, inventory = primary
         self.assertEqual(len(rows), 1)
@@ -510,15 +604,15 @@ class SameLinkSourceTest(unittest.TestCase):
 
         raw = typed_elf(unresolved=True)
         elf = Elf.full(raw, RICH)
-        unresolved = inspect_dwarf(elf, raw, False, b"caller", [RICH])
-        self.assertEqual(unresolved, inspect_dwarf(elf, raw, True, b"caller", [RICH]))
+        unresolved = inspect_dwarf(elf, b"caller", [RICH])
+        self.assertEqual(unresolved, reconstruct_dwarf(elf, raw, b"caller", [RICH]))
         rows, _, _, gaps, errors, _ = unresolved
         self.assertEqual((rows[0]["return"]["raw"], rows[0]["return"]["decodedKind"],
                           rows[0]["return"]["decoded"]), ("ff", "unresolved", None))
         self.assertFalse(errors or gaps)
 
         raw = typed_elf(unsupported_unit=True)
-        rows, _, ranges, gaps, errors, _ = inspect_dwarf(Elf.full(raw, RICH), raw, False, b"caller", [RICH])
+        rows, _, ranges, gaps, errors, _ = inspect_dwarf(Elf.full(raw, RICH), b"caller", [RICH])
         self.assertEqual([reason for _, reason in gaps], ["inspection-failed", "unsupported-unit"])
         self.assertEqual(errors[0]["reason"], "unsupported-unit")
         self.assertFalse(rows or ranges)
@@ -535,8 +629,8 @@ class SameLinkSourceTest(unittest.TestCase):
             with self.subTest(options=options):
                 raw = typed_elf(**options)
                 elf = Elf.full(raw, RICH)
-                left = inspect_dwarf(elf, raw, False, b"caller", [RICH])
-                right = inspect_dwarf(elf, raw, True, b"caller", [RICH])
+                left = inspect_dwarf(elf, b"caller", [RICH])
+                right = reconstruct_dwarf(elf, raw, b"caller", [RICH])
                 self.assertEqual(left, right)
                 self.assertEqual(len(left[0]), 1)
                 self.assertIn(reason, left[0][0]["reasonCodes"])

@@ -75,29 +75,22 @@ def immediate(row):
 
 
 _GNU_LINE = re.compile(r"\s*([0-9a-f]+):\s*\t([0-9a-f ]+)\t\s*(.*)")
-_NASM_LINE = re.compile(r"([0-9A-F]+)\s+([0-9A-F]+)\s+(.*)")
 
-
-def decode_prefix(tool, engine, address, data, scratch):
-    """Only the input interval bytes are made available to the disassembler."""
-    require(engine in ("gnu", "nasm") and data, "invalid decoder input")
+def gnu_prefix(tool, address, data, scratch):
+    """Only the input interval bytes are made available to GNU objdump."""
+    require(data, "invalid decoder input")
     with tempfile.TemporaryDirectory(prefix="decode-", dir=scratch) as directory:
         path = Path(directory) / "code"
         path.write_bytes(data)
-        if engine == "gnu":
-            args = [tool, "-b", "binary", "-m", "i386:x86-64", "-D", "-z", "--insn-width=16",
-                    f"--adjust-vma={address}", str(path)]
-            pattern = _GNU_LINE
-        else:
-            args = [tool, "-w", "-b", "64", "-o", str(address), str(path)]
-            pattern = _NASM_LINE
+        args = [tool, "-b", "binary", "-m", "i386:x86-64", "-D", "-z", "--insn-width=16",
+                f"--adjust-vma={address}", str(path)]
         result = subprocess.run(args, check=True, capture_output=True, timeout=15,
                                 env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
     if result.stderr:
         return [], "inspection-failed"
     rows, cursor = [], address
     for line in result.stdout.decode("ascii").splitlines():
-        match = pattern.fullmatch(line)
+        match = _GNU_LINE.fullmatch(line)
         if match is None:
             continue
         start, raw, text = int(match[1], 16), bytes.fromhex(match[2]), match[3].strip()
@@ -107,27 +100,27 @@ def decode_prefix(tool, engine, address, data, scratch):
             return rows, "undecoded-range"
         row = Instruction(start, raw, text)
         try:
-            if engine == "gnu":
-                kind, target = classify(raw, text), immediate(row)
-                if target is not None:
-                    operand = re.search(r"(?:^|\s)(0x[0-9a-f]+)(?:\s|$)", text)
-                    require(operand and int(operand[1], 16) == target, "unstable-bytes")
-            else:
-                from .recon_decode import interpret
-                kind, target = interpret(row)
+            kind, target = classify(raw, text), immediate(row)
+            if target is not None:
+                operand = re.search(r"(?:^|\s)(0x[0-9a-f]+)(?:\s|$)", text)
+                require(operand and int(operand[1], 16) == target, "unstable-bytes")
             row = Instruction(start, raw, text, kind, target)
         except ValueError as error:
             issue = str(error)
             if issue not in ("arithmetic-overflow", "unstable-bytes"):
                 return rows, "undecoded-range"
-            if engine == "gnu":
-                kind = classify(raw, text)
-            else:
-                kind, _ = interpret(row, check_target=False)
-            row = Instruction(start, raw, text, kind, None, issue)
+            row = Instruction(start, raw, text, classify(raw, text), None, issue)
         rows.append(row)
         cursor = row.end
     return rows, None if cursor == address + len(data) else "undecoded-range"
+
+
+def decode_prefix(tool, engine, address, data, scratch):
+    if engine == "gnu":
+        return gnu_prefix(tool, address, data, scratch)
+    require(engine == "nasm", "invalid decoder")
+    from .recon_decode import nasm_prefix
+    return nasm_prefix(tool, address, data, scratch)
 
 
 def decode(tool, engine, address, data, scratch):

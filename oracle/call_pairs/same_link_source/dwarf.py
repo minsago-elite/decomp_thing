@@ -1,11 +1,8 @@
 """Native DWARF cursors for raw call-site records and exact emitting contexts."""
 
 from dataclasses import dataclass
-from io import BytesIO
 
-from elftools.common.exceptions import DWARFError, ELFError
-from elftools.dwarf.enums import DW_FORM_raw2name, ENUM_DW_AT, ENUM_DW_FORM, ENUM_DW_TAG
-from elftools.elf.elffile import ELFFile
+from elftools.dwarf.enums import ENUM_DW_AT, ENUM_DW_FORM, ENUM_DW_TAG
 
 from .canonical import canonical, off, require, rid
 from .elf import string_at
@@ -18,6 +15,15 @@ T = lambda name: ENUM_DW_TAG["DW_TAG_" + name]
 ADDR = {F(name) for name in ("addr", "addrx", "addrx1", "addrx2", "addrx3", "addrx4")}
 REF = {F(name) for name in ("ref_addr", "ref1", "ref2", "ref4", "ref8", "ref_udata")}
 STANDARD, GNU = T("call_site"), T("GNU_call_site")
+DEBUG_SECTIONS = frozenset({b".debug_info", b".debug_abbrev", b".debug_str", b".debug_line_str",
+                            b".debug_addr", b".debug_str_offsets", b".debug_loclists", b".debug_rnglists"})
+
+
+@dataclass(frozen=True)
+class RegisteredUnits:
+    caller: bytes
+    companion: bytes
+    directory: bytes | None
 
 FIXED = {F(name): width for name, width in {
     "data1": 1, "data2": 2, "data4": 4, "data8": 8, "flag": 1, "ref1": 1, "ref2": 2,
@@ -179,56 +185,6 @@ def walk_cursor(section_index, sections):
         yield Unit(start, end - start, width, nodes)
 
 
-def walk_pyelftools(section_index, sections, rich_bytes):
-    """Walk records using pyelftools' abbreviation and form structures.
-
-    Read raw form values without its eager address/string resolution. An invalid
-    table index remains a known-width attribute and cannot truncate traversal.
-    """
-    raw = sections[b".debug_info"]
-    reader = ELFFile(BytesIO(rich_bytes)).get_dwarf_info(relocate_dwarf_sections=False)
-    for cu in reader.iter_CUs():
-        require(cu["version"] == 5 and cu["unit_type"] == "DW_UT_compile"
-                and cu["address_size"] == 8, "unsupported-unit")
-        width = 4 if cu.structs.dwarf_format == 32 else 8
-        size = cu["unit_length"] + (4 if width == 4 else 12)
-        end = cu.cu_offset + size
-        require(end <= len(raw), "inspection-failed")
-        stream = BytesIO(raw[:end])
-        leb = cu.structs.the_Dwarf_uleb128
-        table = cu.get_abbrev_table()
-        stream.seek(cu.cu_die_offset)
-        nodes, ancestors = [], []
-        while stream.tell() < end:
-            here = stream.tell()
-            code = leb.parse_stream(stream)
-            if not code:
-                require(ancestors, "inspection-failed")
-                ancestors.pop()
-                continue
-            require(ancestors or not nodes, "inspection-failed")
-            declaration = table.get_abbrev(code)
-            tag = declaration["tag"]
-            attributes = []
-            for spec in declaration["attr_spec"]:
-                start = stream.tell()
-                form_name = spec.form
-                while form_name == "DW_FORM_indirect":
-                    form_name = DW_FORM_raw2name[leb.parse_stream(stream)]
-                if form_name == "DW_FORM_implicit_const":
-                    value = spec.value if form_name == spec.form else cu.structs.the_Dwarf_sleb128.parse_stream(stream)
-                else:
-                    value = cu.structs.Dwarf_dw_form[form_name].parse_stream(stream)
-                attributes.append(Attribute(ENUM_DW_AT.get(spec.name, spec.name), ENUM_DW_FORM[spec.form],
-                                            ENUM_DW_FORM[form_name], start, raw[start:stream.tell()], value))
-            nodes.append(Node(["dwarf", section_index, off(cu.cu_offset), off(here), ENUM_DW_TAG.get(tag, tag)],
-                              code, ancestors[-1] if ancestors else None, attributes))
-            if declaration.has_children():
-                ancestors.append(here)
-        require(not ancestors and nodes and stream.tell() == end, "inspection-failed")
-        yield Unit(cu.cu_offset, size, width, nodes)
-
-
 def unit_inventory(units):
     return [[unit.start, unit.size, [[int(node.locator[3], 16), node.abbreviation] for node in unit.nodes]]
             for unit in units]
@@ -341,7 +297,22 @@ def _resolved_definition(node, unit_by_node, nodes, sections, symbols):
     return symbol
 
 
-def _origin(node, parent, unit_by_node, nodes, sections, symbols):
+def _registered_unit(unit, name, directory, nodes, sections):
+    root = unit.nodes[0]
+    attr = _attribute(root, "name")
+    if root.locator[4] != T("compile_unit") or attr is None:
+        return False
+    names = [name.hex()]
+    if directory is not None:
+        folder = _attribute(root, "comp_dir")
+        if folder is None or value_for(folder, unit, nodes, sections) != ("string-bytes", directory.hex()):
+            return False
+        names.append((directory + b"/" + name).hex())
+    kind, value = value_for(attr, unit, nodes, sections)
+    return kind == "string-bytes" and value in names
+
+
+def _origin(node, parent, unit_by_node, nodes, sections, symbols, registration):
     resolved = _resolved_definition(node, unit_by_node, nodes, sections, symbols)
     if resolved is not None:
         # An external definition in the caller's CU still establishes raw linkage.
@@ -362,35 +333,32 @@ def _origin(node, parent, unit_by_node, nodes, sections, symbols):
     name, linkage, _, external = _facts_of(node, unit, nodes, sections)
     if name is None or linkage not in (None, name) or not external:
         return None
-    matches = []
-    for candidate in nodes.values():
-        if (candidate.locator[4] == T("subprogram") and
-                unit_by_node[int(candidate.locator[3], 16)] is not caller_unit):
-            definition = _resolved_definition(candidate, unit_by_node, nodes, sections, symbols)
-            if definition is not None and definition.name.hex() == name:
-                matches.append(definition)
+    if registration is None or not _registered_unit(
+            caller_unit, registration.caller, registration.directory, nodes, sections):
+        return None
+    units = {candidate.start: candidate for candidate in unit_by_node.values()}
+    companion = [entry for entry in units.values() if entry is not caller_unit and _registered_unit(
+        entry, registration.companion, registration.directory, nodes, sections)]
+    if len(companion) != 1:
+        return None
+    matches = [definition for candidate in companion[0].nodes
+               if (definition := _resolved_definition(candidate, unit_by_node, nodes, sections, symbols))
+               is not None and definition.name.hex() == name]
     return matches[0] if len(matches) == 1 else None
 
 
-def inspect(elf, rich_bytes, independent, named, evidence):
-    if independent:
-        from .recon_dwarf import definition, origin, resolve
-    else:
-        definition, origin, resolve = _resolved_definition, _origin, value_for
+def inspect(elf, named, evidence, registration=None):
     sections = {section.name: elf.section_data(section) for section in elf.sections
-                if section.name in {b".debug_info", b".debug_abbrev", b".debug_str", b".debug_line_str",
-                                    b".debug_addr", b".debug_str_offsets", b".debug_loclists", b".debug_rnglists"}}
+                if section.name in DEBUG_SECTIONS}
     section = elf.named(b".debug_info")
     if section is None:
         return [], {}, [], [], [], []
     units = []
     gaps, errors = [], []
     try:
-        reader = (walk_pyelftools(section.index, sections, rich_bytes) if independent
-                  else walk_cursor(section.index, sections))
-        for unit in reader:
+        for unit in walk_cursor(section.index, sections):
             units.append(unit)
-    except (DWARFError, ELFError, ValueError, TypeError, AttributeError, KeyError, IndexError, AssertionError) as exc:
+    except (ValueError, TypeError, AttributeError, KeyError, IndexError, AssertionError) as exc:
         end = units[-1].start + units[-1].size if units else 0
         raw = sections[b".debug_info"]
         missing = span("dwarf-section", elf.file, section.index, end, len(raw))
@@ -418,7 +386,7 @@ def inspect(elf, rich_bytes, independent, named, evidence):
             reasons = set()
             parent = nodes.get(node.parent)
             for i, attr in enumerate(node.attrs):
-                kind, decoded = resolve(attr, unit, nodes, sections)
+                kind, decoded = value_for(attr, unit, nodes, sections)
                 if kind == "unresolved":
                     reasons.add("unsupported-form")
                 attrs.append({"ordinal": i, "code": attr.code, "form": attr.form,
@@ -449,7 +417,7 @@ def inspect(elf, rich_bytes, independent, named, evidence):
                 if referenced.locator[4] != T("subprogram"):
                     reasons.add("unsupported-origin")
                 else:
-                    target = origin(referenced, parent, unit_by_node, nodes, sections, symbols)
+                    target = _origin(referenced, parent, unit_by_node, nodes, sections, symbols, registration)
                     if target is None:
                         reasons.add("missing-linkage")
             tail = [attr for attr in attrs if attr["code"] == A("call_tail_call")]
@@ -460,7 +428,7 @@ def inspect(elf, rich_bytes, independent, named, evidence):
                 reasons.add("tail-call")
             if any(attr["code"] in (A("call_target"), A("call_target_clobbered")) for attr in attrs):
                 reasons.add("indirect-transfer")
-            owner = definition(parent, unit_by_node, nodes, sections, symbols)
+            owner = _resolved_definition(parent, unit_by_node, nodes, sections, symbols)
             if parent and parent.locator[4] in (T("lexical_block"), T("inlined_subroutine")):
                 reasons.add("nested-parent")
             elif parent and owner is None:

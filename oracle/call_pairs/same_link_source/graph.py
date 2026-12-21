@@ -26,6 +26,7 @@ class Graph:
     identities: dict = field(default_factory=dict)
     steps: list = field(default_factory=list)
     missing_link_inputs: set = field(default_factory=set)
+    disputed_link_inputs: dict = field(default_factory=dict)
 
     def add(self, path, data, role, inputs=(), step=None):
         key = aid(path)
@@ -118,7 +119,7 @@ def link_input_path(value, lock):
     return normalized
 
 
-def history_graph(inputs, cell, base, lock, profile, effective, observed, environment):
+def history_graph(inputs, cell, base, lock, profile, effective, observed, environment, link_faults):
     graph = Graph()
     prefix = f"{cell}/measured/"
     archive = {key.removeprefix("original/acceptance/"): raw for key, raw in inputs.files.items()
@@ -231,6 +232,8 @@ def history_graph(inputs, cell, base, lock, profile, effective, observed, enviro
                 require(locked_selection is None or locked_selection == guest, "link input selection differs")
                 if guest in installed:
                     installed_link.append(installed[guest])
+                elif link_faults.get(guest, "missing-input") != "missing-input":
+                    graph.disputed_link_inputs[value] = link_faults[guest]
                 else:
                     graph.missing_link_inputs.add(value)
             direct_inputs = _ordered([*incoming, *installed_link, base_ids[OBSERVED], external["receipt"]])

@@ -1,6 +1,7 @@
 """Offline, frozen-attachment same-link development inspection."""
 
 import argparse
+from functools import partial
 import importlib.metadata
 import os
 from pathlib import Path
@@ -9,14 +10,17 @@ import subprocess
 import sys
 
 from .canonical import aid, canonical, digest, identity, installed_path, off, parse, require, source_id
-from .dwarf import inspect as inspect_dwarf
+from . import dwarf, machine as primary_machine, recon_dwarf, recon_machine
+from .decoder import gnu_prefix
+from .dwarf import RegisteredUnits
 from .elf import Elf, ProjectedBytes, relocation_key
 from .graph import ATTESTATIONS, CHECKS, history_graph
 from .history import CONTROL, OBSERVED, PACKAGES, PROFILE, comparisons, policies, verify_history
 from .inputs import BASE, CELLS, INVENTORIES, POLICY, HistoricalInputs, private_path, read_regular
-from .machine import bounds_metadata, contributions, inspect as inspect_machine, listing_rows
+from .machine import bounds_metadata
 from .project_text import project as project_assembly
 from .reconcile import census
+from .recon_decode import nasm_prefix
 from .reconstruction import reconstruct
 from .recon_elf import ReconstructionElf
 
@@ -34,6 +38,19 @@ SHARED_SOURCES = (
 MODE_SOURCES = {"producer": (),
                 "reconstruction": ("recon_decode.py", "recon_dwarf.py", "recon_elf.py", "recon_machine.py",
                                    "reconstruction.py")}
+
+
+def reader_sources(mode):
+    sources = {
+        "elf": {"elf.py", "canonical.py"},
+        "dwarf": {"dwarf.py", "elf.py", "canonical.py", "reconcile.py"},
+        "machine": {"machine.py", "elf.py", "decoder.py", "canonical.py", "reconcile.py", "project_text.py"},
+    }
+    if mode == "reconstruction":
+        sources["elf"].add("recon_elf.py")
+        sources["dwarf"].update(("recon_dwarf.py", "recon_elf.py"))
+        sources["machine"].update(("recon_elf.py", "recon_machine.py", "recon_decode.py"))
+    return sources
 
 
 def _command(argv):
@@ -88,14 +105,8 @@ def environment(mode):
         path = shutil.which(tool)
         require(path is not None, f"missing offline dependency: {tool}")
         native.setdefault("producer", set()).update(_native_files(path))
-    role_sources = {
-        "producer": sources | historical, "elf": {HERE / "elf.py"}, "dwarf": {HERE / "dwarf.py"},
-        "machine": {HERE / file for file in ("machine.py", "decoder.py", "elf.py", "project_text.py")},
-    }
-    if mode == "reconstruction":
-        role_sources["elf"].add(HERE / "recon_elf.py")
-        role_sources["dwarf"].add(HERE / "recon_dwarf.py")
-        role_sources["machine"].update(HERE / file for file in ("recon_elf.py", "recon_decode.py", "recon_machine.py"))
+    role_sources = {role: {HERE / file for file in filenames} for role, filenames in reader_sources(mode).items()}
+    role_sources["producer"] = sources | historical
     roles = {}
     for role, kind in KINDS.items():
         prefix = "producer" if role == "producer" else f"reader/{role}"
@@ -113,7 +124,7 @@ def _evidence_map(graph, work, base, external, signed, diagnostics):
     measured = [work[key] for key in ("rich", "stripped", "caller.o", "callees.o", "link.map")]
     machine = [*measured, *(work[key] for key in ("caller.s", "callees.s", "caller.lst", "callees.lst")),
                external["ranges"]]
-    typed = [work["rich"], external["scope"], aid("source/image.json")]
+    typed = [work["rich"], external["scope"], aid("source/image.json"), base[CONTROL]]
     mapping = [*measured, external["scope"]]
     source = [aid("source/dwarf.json"), aid("source/machine.json")]
     return {
@@ -142,11 +153,12 @@ def _evidence_map(graph, work, base, external, signed, diagnostics):
 
 
 def _frozen_mode(mode, context):
-    inputs, base, lock, profile, _, effective, observed = context
+    inputs, base, lock, profile, _, effective, observed, link_faults = context
     revision, binary, engine, roles = environment(mode)
     graphs = {}
     for cell in CELLS:
-        values = history_graph(inputs, cell, base, lock, profile, effective[cell, "measured"], observed, roles)
+        values = history_graph(inputs, cell, base, lock, profile, effective[cell, "measured"], observed, roles,
+                               link_faults)
         graph, _, work, base_ids, external, signed, diagnostics = values
         evidence = _evidence_map(graph, work, base_ids, external, signed, diagnostics)
         graphs[cell] = (values, evidence)
@@ -154,6 +166,7 @@ def _frozen_mode(mode, context):
         "revision": revision, "mode": mode, "elfRanges": inputs.ranges,
         "cells": {cell: {"identities": values[0].identities, "artifactExpectations": values[0].artifacts,
                          "evidence": evidence, "missingLinkInputs": sorted(values[0].missing_link_inputs),
+                         "disputedLinkInputs": values[0].disputed_link_inputs,
                          "comparisonKeys": {key: key if row["role"] not in ("reader-file", "producer-file")
                                             else "provenance/" + row["path"]
                                             for key, row in values[0].artifacts.items()}}
@@ -213,12 +226,14 @@ def _conflict_present(edges, groups):
 
 
 def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
-    from .reconcile import coordinate, reconcile
+    from .reconcile import reconcile
     if mode == "reconstruction":
-        from .recon_machine import contributions as read_contributions, listing_rows as read_listing
+        machine_reader = recon_machine
+        decoder = partial(nasm_prefix, binary, scratch=scratch)
     else:
-        read_contributions, read_listing = contributions, listing_rows
-    inputs, _, _, _, control, _, _ = context
+        machine_reader = primary_machine
+        decoder = partial(gnu_prefix, binary, scratch=scratch)
+    inputs, _, _, _, control, _, _, _ = context
     graph, header, work, _, _, _, _ = values
     subject = ["measured", header["attemptId"]]
     prefix = f"{cell}/measured/work/"
@@ -230,7 +245,7 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
     scope = inputs.scope[cell]
     geometry, loads = bounds_metadata(full)
     require(geometry == scope["executables"] and loads == scope["linkedLoads"], "independent ELF scope differs")
-    places = read_contributions(full, map_bytes)
+    places = machine_reader.contributions(full, map_bytes)
     require([[p.line, p.name, p.source, p.output, p.start, p.size] for p in places] == scope["contributions"],
             "independent placement scope differs")
     image = _image_document(subject, full, places)
@@ -241,8 +256,13 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
     producer = identity(graph.identities["producer"], graph.artifacts)
     named = control["caller"]["name"].encode()
     dwarf_inputs = evidence["inspection"]["dwarf"]
-    rows, facts, coverage, gaps, errors, units = inspect_dwarf(
-        full["rich"], images_raw["rich"], mode == "reconstruction", named, dwarf_inputs)
+    companion, = {target["unit"].encode() for target in control["targets"]}
+    registration = RegisteredUnits(control["caller"]["unit"].encode(), companion, b"/work")
+    if mode == "producer":
+        rows, facts, coverage, gaps, errors, units = dwarf.inspect(full["rich"], named, dwarf_inputs, registration)
+    else:
+        rows, facts, coverage, gaps, errors, units = recon_dwarf.inspect(
+            full["rich"], images_raw["rich"], named, dwarf_inputs, registration)
     require(full["rich"].named(b".debug_info").index == scope["debugInfoIndex"], "DWARF section differs")
     dwarf_units_match = units == scope["units"]
     if not dwarf_units_match and not errors:
@@ -267,29 +287,13 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
             inputs.tree("original", "acceptance/" + prefix + name.removesuffix(".o") + suffix)
             for suffix in (".lst", ".s")
         ))
-        listings[name] = read_listing(projected[name], listing, assembly)
+        listings[name] = machine_reader.listing_rows(projected[name], listing, assembly)
         text_access[name] = access
-    machine_places = read_contributions(projected, map_bytes)
-    machine_result = inspect_machine(projected, machine_places, listings, engine, binary, scratch, named, machine_inputs)
+    machine_places = machine_reader.contributions(projected, map_bytes)
+    machine_result = machine_reader.inspect(projected, machine_places, listings, decoder, named, machine_inputs)
     machine = census(subject, "machine", identity(graph.identities["machine"], graph.artifacts), producer,
                      POLICY, machine_inputs, machine_result.rows, machine_result.coverage, machine_result.gaps,
                      machine_result.errors)
-
-    def covered(row, checked):
-        start, end = checked.extent
-        verified = machine_result.boundaries
-        for kind in ("instruction", "return"):
-            target = coordinate(row, "dwarf", kind)
-            if target is None:
-                continue
-            if kind == "instruction":
-                matches = [ins for p, ins in verified.items() if start <= target < end and p <= target < ins.end]
-            else:
-                matches = [ins for p, ins in verified.items() if start < target <= end and p < target <= ins.end
-                           and (target in verified or target < ins.end)]
-            if len(matches) != 1:
-                return False
-        return True
 
     for index, role, data in ((7, "dwarf", typed), (8, "machine", machine)):
         raw = canonical(data)
@@ -302,7 +306,8 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
                         "reader": role, "producer": "producer", "role": role}
     associate = reconcile if mode == "producer" else reconstruct
     edges, groups, dispositions = associate(subject, typed, machine, facts | machine_result.facts,
-                                            base=int(image["imageBase"], 16), covered=covered)
+                                            base=int(image["imageBase"], 16),
+                                            covered=partial(machine_reader.covered, machine_result.boundaries))
     comparisons_status, differences = comparisons(inputs, cell)
     failed = {"dwarf-census": typed["status"] != "complete", "machine-census": machine["status"] != "complete",
               "association": _conflict_present(edges, groups)
@@ -314,6 +319,13 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
                   key + "-mismatch" if key in ("twin", "rebuild") else "inspection-failed")
         if key == "graph" and graph.missing_link_inputs:
             status, reason = "unavailable", "missing-input"
+        if key == "graph" and graph.disputed_link_inputs:
+            reasons = set(graph.disputed_link_inputs.values())
+            if graph.missing_link_inputs:
+                reasons.add("missing-input")
+            checks.append({"kind": key, "status": "fail" if "artifact-mismatch" in reasons else "unavailable",
+                           "evidence": evidence["checks"][key], "reasons": sorted(reasons)})
+            continue
         checks.append({"kind": key, "status": status, "evidence": evidence["checks"][key],
                        "reasons": [reason] if status != "pass" else []})
     attestation_states = {
@@ -336,7 +348,9 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
     }
     return {"manifest.json": manifest, "image.json": image, "dwarf.json": typed, "machine.json": machine,
             "capture-comparisons.json": differences,
-            "provenance-gaps.json": {"missingLinkInputs": sorted(graph.missing_link_inputs)},
+            "provenance-gaps.json": {"missingLinkInputs": sorted(graph.missing_link_inputs),
+                                     **({"disputedLinkInputs": graph.disputed_link_inputs}
+                                        if graph.disputed_link_inputs else {})},
             "projected-access.json": {
                 "elf": {name: sorted({tuple(pair) for pair in elf.view.access}) for name, elf in projected.items()},
                 "assembly": text_access,

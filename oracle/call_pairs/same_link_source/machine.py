@@ -6,8 +6,7 @@ import re
 import subprocess
 
 from .canonical import off, require, rid
-from .decoder import decode_prefix
-from .elf import intersect_relocations, relocation_key
+from .elf import intersect_relocations, overflowing_write, relocation_key
 from .reconcile import CALLS, Facts, complement, span, union
 
 OBJECTS = ("caller.o", "callees.o")
@@ -206,6 +205,8 @@ def _record(images, symbols, object_reloc, final_reloc, unbounded, cell,
     final_rels = intersect_relocations(final_reloc, linked_row.address, linked_row.end) if linked_row else []
     unknown = [row for row in unbounded if row["file"] == obj.file and row["targetSection"] == source.index
                or linked_row is not None and row["file"] in (rich.file, stripped.file)]
+    if any(overflowing_write(row) for row in obj_rels + final_rels):
+        reasons.add("arithmetic-overflow")
     target = linked_row.target if linked_row else None
     candidates, exact = _target_symbol(images, symbols, line[4] if line else None, target)
     if kind == "ordinary-direct-call":
@@ -227,7 +228,7 @@ def _record(images, symbols, object_reloc, final_reloc, unbounded, cell,
                 or (undefined[0].section, undefined[0].binding, undefined[0].visibility, undefined[0].name)
                 != (0, 1, 0, line[4])):
             reasons.add("object-relocation")
-        if any(row["writeBytes"] is not None for row in final_rels):
+        if any(row["writeBytes"] is not None and not overflowing_write(row) for row in final_rels):
             reasons.add("dynamic-write")
         if unknown or any(row["writeBytes"] is None for row in obj_rels + final_rels):
             reasons.add("unknown-relocation")
@@ -362,13 +363,15 @@ def _linked_record(rich, symbols, sections, row, following, final_rows, tables,
     if row.kind in {"other-call", "possible-transfer"}:
         reasons.add("unsupported-encoding")
     hits = intersect_relocations(final_rows, row.address, row.end)
+    if any(overflowing_write(write) for write in hits):
+        reasons.add("arithmetic-overflow")
     targets = [s for s in symbols if s.kind == 2 and 0 < s.section < len(rich.sections)
                and s.address == row.target]
     if row.kind == "ordinary-direct-call":
         reasons.add("object-relocation")
         if following is None:
             reasons.add("missing-successor")
-        if any(r["writeBytes"] is not None for r in hits):
+        if any(r["writeBytes"] is not None and not overflowing_write(r) for r in hits):
             reasons.add("dynamic-write")
         if tables or any(r["writeBytes"] is None for r in hits):
             reasons.add("unknown-relocation")
@@ -389,12 +392,8 @@ def _linked_record(rich, symbols, sections, row, following, final_rows, tables,
                          (owner.address, owner.address + owner.size) if key else None, tuple(evidence))
 
 
-def inspect(images, placements, listings, engine, tool, scratch, named, evidence):
+def inspect(images, placements, listings, decoder, named, evidence):
     """Read projected bytes, preserving independently observed transfers and failures."""
-    if engine == "nasm":
-        from .recon_machine import geometry, linked_record, object_record, placement
-    else:
-        geometry, linked_record, object_record, placement = _geometry, _linked_record, _record, _exact_place
     rich, stripped = images["rich"], images["stripped"]
     result = Inspection([], {}, [], [], [], {}, placements)
     symbols = {name: list(elf.symbols()) for name, elf in images.items() if name != "stripped"}
@@ -405,7 +404,7 @@ def inspect(images, placements, listings, engine, tool, scratch, named, evidence
         final_unknown.extend(unknown)
     final_rows.sort(key=relocation_key)
     final_unknown.sort(key=relocation_key)
-    good, bad, allocated = geometry(rich)
+    good, bad, allocated = _geometry(rich)
     linked = defaultdict(dict)
     linked_attempts = defaultdict(list)
     local_spans = []
@@ -417,7 +416,7 @@ def inspect(images, placements, listings, engine, tool, scratch, named, evidence
         interval = span(axis, elf.file, section.index, lower, upper)
         try:
             code = elf.read(section.offset + lower, upper - lower)
-            rows, failure = decode_prefix(tool, engine, address + lower, code, scratch)
+            rows, failure = decoder(address + lower, code)
         except (OSError, subprocess.SubprocessError, ValueError) as error:
             rows = []
             failure = "unauthorized-access" if str(error) == "unauthorized-access" else "inspection-failed"
@@ -442,7 +441,7 @@ def inspect(images, placements, listings, engine, tool, scratch, named, evidence
             intervals = union([(row[0], row[0] + len(row[1])) for row in rows])
             for a, b in complement(0, section.size, intervals):
                 result.gaps.append((span("object-section", obj.file, section.index, a, b), "unlisted-range"))
-            place = placement(rich, obj, section, [p for p in placements if p.name == name and
+            place = _exact_place(rich, obj, section, [p for p in placements if p.name == name and
                                                    p.source == section.index])
             if place is None:
                 result.gaps.append((span("object-section", obj.file, section.index, 0, section.size),
@@ -472,7 +471,7 @@ def inspect(images, placements, listings, engine, tool, scratch, named, evidence
                 for row in local:
                     key = place.output, row.address + place.start
                     peer = linked[place.output].get(key[1])
-                    if peer and peer.kind == row.kind and len(peer.raw) == len(row.raw):
+                    if _same_transfer(row, peer):
                         potential_matches[key].append(row)
 
     for name, section, place, local, lines, relocations, unknown in local_spans:
@@ -492,9 +491,9 @@ def inspect(images, placements, listings, engine, tool, scratch, named, evidence
                         next_row = linked[place.output][peer.end]
                         if _section_mapped(rich, output, next_row.address, next_row.end):
                             following = peer.end
-            record, facts = object_record(
+            record, facts = _record(
                 images, symbols, relocations, final_rows, final_unknown + unknown,
-                (name, section, lines.get(row.address)), row, peer, row.end if row.end in starts else None,
+                (name, section, lines.get(row.address)), row, peer, _successor(row, starts),
                 following, place, placements, named, evidence, mapping_ok,
             )
             result.rows.append(record)
@@ -526,7 +525,7 @@ def inspect(images, placements, listings, engine, tool, scratch, named, evidence
             next_row = observed.get(row.end)
             following = row.end if next_row and mapped and _section_mapped(
                 rich, section, next_row.address, next_row.end) else None
-            record, facts = linked_record(rich, symbols["rich"], section, row, following,
+            record, facts = _linked_record(rich, symbols["rich"], section, row, following,
                                           final_rows, final_unknown, named, evidence, mapped)
             result.rows.append(record)
             result.facts[record["id"]] = facts
@@ -557,3 +556,31 @@ def inspect(images, placements, listings, engine, tool, scratch, named, evidence
                 result.gaps.append((span("linked-load", rich.file, load.index, c - load.address, d - load.address),
                                     "mapping-mismatch" if ambiguous else "unclaimed-range"))
     return result
+
+
+def _same_transfer(row, peer):
+    return peer is not None and peer.kind == row.kind and len(peer.raw) == len(row.raw)
+
+
+def _successor(row, starts):
+    return row.end if row.end in starts else None
+
+
+def covered(boundaries, row, checked):
+    from .reconcile import coordinate
+
+    start, end = checked.extent
+    for kind in ("instruction", "return"):
+        address = coordinate(row, "dwarf", kind)
+        if address is None:
+            continue
+        if kind == "instruction":
+            matches = [insn for point, insn in boundaries.items()
+                       if start <= address < end and point <= address < insn.end]
+        else:
+            matches = [insn for point, insn in boundaries.items()
+                       if start < address <= end and point < address <= insn.end
+                       and (address in boundaries or address < insn.end)]
+        if len(matches) != 1:
+            return False
+    return True

@@ -7,7 +7,7 @@ import tarfile
 
 from oracle.call_pairs.toolchain.metadata import package_file
 
-from .canonical import digest, require
+from .canonical import EvidenceError, digest, require
 
 GUEST_PATH = "/usr/lib/x86_64-linux-gnu/libc_nonshared.a"
 MEMBER_PATH = GUEST_PATH.removeprefix("/")
@@ -23,9 +23,15 @@ PACKAGE = {
 }
 
 
+class MissingMember(EvidenceError):
+    pass
+
+
 def read_member(data):
     with tarfile.open(fileobj=BytesIO(data), mode="r:*") as archive:
         members = [row for row in archive if row.name.removeprefix("./") == MEMBER_PATH]
+        if not members:
+            raise MissingMember("supplemental package member missing")
         require(len(members) == 1 and members[0].type == tarfile.REGTYPE
                 and members[0].size == MEMBER_SIZE, "supplemental package member differs")
         with archive.extractfile(members[0]) as stream:
@@ -37,6 +43,8 @@ def read_member(data):
 
 def package_member(root, verified):
     rows = [row for row in verified["packages"] if row["name"] == PACKAGE["name"]]
+    if not rows:
+        raise MissingMember("supplemental package missing")
     require(len(rows) == 1 and all(rows[0].get(key) == value for key, value in PACKAGE.items()),
             "unexpected supplemental package")
     path = package_file(root, rows[0])

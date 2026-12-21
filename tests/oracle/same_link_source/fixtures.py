@@ -57,7 +57,8 @@ DW_TAG_LEXICAL = 0x0B
 AT_ADDR_BASE = 0x73
 
 
-def build_dwarf(sites, *, declaration=None, nonexternal=(), addr_table=None, bad_unit_after=False):
+def build_dwarf(sites, *, declaration=None, nonexternal=(), addr_table=None, bad_unit_after=False,
+                companion_name=b"b"):
     """Build the two CUs with real DIEs at the decision's offsets."""
     dw = B.Dwarf()
     cu_a = [(AT_NAME, B.DW["string"], b"a"), (0x13, B.DW["data1"], 29)]
@@ -90,7 +91,7 @@ def build_dwarf(sites, *, declaration=None, nonexternal=(), addr_table=None, bad
         caller_children.append(decl)
     dw.unit(B.Die(DW_TAG_CU, cu_a, caller_children), size=0x80)
 
-    cu_b = [(AT_NAME, B.DW["string"], b"b"), (0x13, B.DW["data1"], 29)]
+    cu_b = [(AT_NAME, B.DW["string"], companion_name), (0x13, B.DW["data1"], 29)]
     dw.unit(B.Die(DW_TAG_CU, cu_b, [function(2, B_START, 1, 1, "B" not in nonexternal),
                                     function(4, C_START, 1, 1, "C" not in nonexternal)]))
     if bad_unit_after:
@@ -118,7 +119,7 @@ def build(sites=None, obj_relocs=None, extra_obj_relocs=(), dyn_relocs=None, pac
           a_bytes=None, omit_listing_offsets=(), named_caller="A", dwarf_kwargs=None, strip_edits=None,
           obj_a_bytes=None, listing_text_overrides=None, extra_symbols=(), symbol_flags=None, map_dup=False,
           map_size=None, image_bias=0, possible=False, overlapping_load=False, selected_geometry=False,
-          no_pair_opcode=b"\x0f\x0b", assembler_align=False):
+          no_pair_opcode=b"\x0f\x0b", assembler_align=False, residual_load=None):
     """Return ``(files, meta)`` for the adjacent fixture; *files* maps artifact path to bytes."""
     sites = default_sites() if sites is None else sites
     if possible:
@@ -196,10 +197,11 @@ def build(sites=None, obj_relocs=None, extra_obj_relocs=(), dyn_relocs=None, pac
 
     def add_overlapping_load(elf):
         nonlocal load_end
-        if overlapping_load:
+        if overlapping_load or residual_load is not None:
             load_end = 0x400
             elf.phoff = 0x300
-            elf.phdr(1, 5, 0x202, 0x102, 1, 1, 1)
+            offset, address, size, memory = residual_load or (0x202, 0x102, 1, 1)
+            elf.phdr(1, 5, offset, address, size, memory, 1)
 
     def add_image_loads(elf):
         if selected_geometry:

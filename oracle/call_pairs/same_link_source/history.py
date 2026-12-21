@@ -13,7 +13,7 @@ from oracle.call_pairs.toolchain.metadata import encode, VerificationError
 
 from .canonical import digest, file_identity, load, require
 from .inputs import BASE, CELLS, INTEGRATED, POLICY, PRODUCING, REGISTRATION
-from .supplement import GUEST_PATH, package_member
+from .supplement import GUEST_PATH, MissingMember, package_member
 
 CONTROL_DIR = "benchmarks/call-pairs/development/compiler-controls"
 TOOL_DIR = "benchmarks/call-pairs/development/toolchain"
@@ -83,11 +83,16 @@ def verify_history(inputs, base, scratch):
                 {name: expected[name] for name in ("size", "sha256")}
                 and not (inputs.root / "input" / key).stat().st_mode & 0o111,
                 f"locked file differs: {key}")
+    link_faults = {}
     try:
         supplemental = package_member(inputs.root / "input" / "signed", verified)
-    except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError):
-        supplemental = None
-    if supplemental is not None:
+    except (FileNotFoundError, MissingMember):
+        link_faults[GUEST_PATH] = "missing-input"
+    except (ValueError, tarfile.TarError):
+        link_faults[GUEST_PATH] = "artifact-mismatch"
+    except (OSError, subprocess.SubprocessError):
+        link_faults[GUEST_PATH] = "dependency-unavailable"
+    else:
         observed[GUEST_PATH] = supplemental
 
     effective, receipt_ids = {}, set()
@@ -118,7 +123,7 @@ def verify_history(inputs, base, scratch):
                         attempt, capture, recipe(control, profile, lock, driver, "-" + opt, variant),
                         lock, root, work, original=True)
     require(len(receipt_ids) == 4, "historical root identities were reused")
-    return lock, profile, control, effective, observed
+    return lock, profile, control, effective, observed, link_faults
 
 
 def _check_twin(rich, stripped):

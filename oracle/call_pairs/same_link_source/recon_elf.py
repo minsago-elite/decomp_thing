@@ -213,12 +213,21 @@ class ReconstructionElf:
                                   "fileEnd": off(end) if end is not None else None})
                 continue
             stream = BytesIO(self.read(start, size))
+            parsed = []
             for index in range(size // entry):
                 rel = schema.parse_stream(stream)
                 kind = rel["r_info_type"]
-                rows.append({"file": self.file, "table": locator, "index": index, "kind": kind,
+                parsed.append({"file": self.file, "table": locator, "index": index, "kind": kind,
                              "encoding": encoding, "targetSection": target, "offset": off(rel["r_offset"]),
                              "writeBytes": 4 if kind in (2, 4) else None, "addend": rel.get("r_addend"),
                              "symbolTable": symtab, "symbolIndex": rel["r_info_sym"],
                              "effect": "dynamic" if target is None else "object"})
+            if any(overflows(row) for row in parsed):
+                unbounded.append({"file": self.file, "table": locator, "encoding": encoding,
+                                  "targetSection": target, "fileStart": off(start), "fileEnd": off(end)})
+            rows.extend(parsed)
         return sorted(rows, key=relocation_key), sorted(unbounded, key=relocation_key)
+
+
+def overflows(row):
+    return int(row["offset"], 16) > (2**64 - 1) - (row["writeBytes"] or 16)

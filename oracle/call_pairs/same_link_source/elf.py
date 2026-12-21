@@ -248,13 +248,19 @@ class Elf:
                                   "fileEnd": None if start is None else off(start + size)})
                 continue
             spec = Struct("<QQq" if encoding == "RELA" else "<QQ")
+            overflow = False
             for i, (offset, info, *addend) in enumerate(spec.iter_unpack(self.read(start, size))):
                 kind = info & 0xffffffff
+                width = 4 if kind in (2, 4) else None
+                overflow |= offset + (width or 16) >= 1 << 64
                 rows.append({"file": self.file, "table": table, "index": i, "kind": kind,
                              "encoding": encoding, "targetSection": target, "offset": off(offset),
-                             "writeBytes": 4 if kind in (2, 4) else None,
+                             "writeBytes": width,
                              "addend": addend[0] if addend else None, "symbolTable": symbols,
                              "symbolIndex": info >> 32, "effect": "dynamic" if target is None else "object"})
+            if overflow:
+                unbounded.append({"file": self.file, "table": table, "encoding": encoding,
+                                  "targetSection": target, "fileStart": off(start), "fileEnd": off(start + size)})
         return sorted(rows, key=relocation_key), sorted(unbounded, key=relocation_key)
 
 
@@ -270,3 +276,7 @@ def intersect_relocations(rows, start, end):
         if upper >= 1 << 64 or lower < end and start < upper:
             result.append(row)
     return result
+
+
+def overflowing_write(row):
+    return int(row["offset"], 16) + (row["writeBytes"] or 16) >= 1 << 64

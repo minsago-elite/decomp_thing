@@ -5,8 +5,12 @@ Only the validated unprefixed E8 form can supply an ordinary call.
 """
 
 import re
+from pathlib import Path
+from subprocess import run
+from tempfile import TemporaryDirectory
 
 from .canonical import require
+from .decoder import Instruction
 
 PREFIXES = {"a16", "a32", "a64", "bnd", "es", "cs", "ss", "ds", "fs", "gs", "lock",
             "notrack", "o16", "o32", "o64", "rep", "repe", "repne", "repnz", "repz"}
@@ -50,3 +54,39 @@ def interpret(row, *, check_target=True):
         require(target == row.end + displacement, "unstable-bytes")
     require(0 <= target < 1 << 64, "arithmetic-overflow")
     return kind, target
+
+
+def nasm_prefix(tool, address, data, scratch):
+    require(data, "invalid decoder input")
+    with TemporaryDirectory(prefix="decode-", dir=scratch) as directory:
+        path = Path(directory) / "code"
+        path.write_bytes(data)
+        result = run([tool, "-w", "-b", "64", "-o", str(address), str(path)],
+                     check=True, capture_output=True, timeout=15, env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
+    if result.stderr:
+        return [], "inspection-failed"
+    rows, consumed = [], 0
+    for line in result.stdout.decode("ascii").splitlines():
+        columns = line.split(maxsplit=2)
+        if len(columns) != 3:
+            return rows, "undecoded-range"
+        va, encoded, text = columns
+        if (not re.fullmatch(r"[0-9A-F]+", va) or int(va, 16) != address + consumed
+                or not re.fullmatch(r"(?:[0-9A-F]{2}){1,15}", encoded)
+                or text.split()[0] in ("db", "(bad)", "(invalid)")):
+            return rows, "undecoded-range"
+        raw = bytes.fromhex(encoded)
+        if not data.startswith(raw, consumed):
+            return rows, "undecoded-range"
+        observed = Instruction(address + consumed, raw, text)
+        try:
+            kind, target = interpret(observed)
+            issue = None
+        except ValueError as error:
+            issue = str(error)
+            if issue not in ("arithmetic-overflow", "unstable-bytes"):
+                return rows, "undecoded-range"
+            kind, target = interpret(observed, check_target=False)
+        rows.append(Instruction(observed.address, raw, text, kind, target, issue))
+        consumed += len(raw)
+    return rows, None if consumed == len(data) else "undecoded-range"
