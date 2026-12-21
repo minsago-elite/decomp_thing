@@ -33,17 +33,18 @@ def _entry(function):
     return function.__module__
 
 
-def _closure(roots, *, fixture, reconstruction):
+def _closure(roots, *, role, fixture, reconstruction):
     found = set()
     root = _repository_root()
     while roots:
         module = roots.pop()
         path = _module_path(module)
-        if path in found or not path.is_file() or not path.is_relative_to(SOURCE) and not path.is_relative_to(AUTHORED):
+        if path in found or not (path.is_relative_to(SOURCE) or path.is_relative_to(AUTHORED)):
             continue
         absolute = root / path
         if not absolute.is_file():
-            raise RuntimeError(f"active local import is missing: {path}")
+            # ImportFrom also queues names that denote attributes, not modules.
+            continue
         reconstruction_only = path.name.startswith("recon_") or path.name == "reconstruction.py"
         if (not reconstruction and reconstruction_only) or fixture and path == SOURCE / "recon_decode.py":
             continue
@@ -56,17 +57,12 @@ def _closure(roots, *, fixture, reconstruction):
             found.remove(path)
             continue
         package = module.rpartition(".")[0]
-        # Measured-mode code is walked through nested functions. Fixture-mode
-        # imports are taken from real execution profiles to avoid dead branches.
         tree = ast.parse(absolute.read_bytes())
-        def module_nodes(node):
-            for child in ast.iter_child_nodes(node):
-                if fixture and isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-                    continue
-                yield child
-                yield from module_nodes(child)
-
-        for item in module_nodes(tree):
+        if role == "elf" and path == AUTHORED / "function_evidence.py":
+            # ELF executes _verify_symbols. The DWARF role owns verify_functions.
+            tree.body = [node for node in tree.body if not (
+                isinstance(node, ast.FunctionDef) and node.name == "verify_functions")]
+        for item in ast.walk(tree):
             if isinstance(item, ast.Import):
                 roots.update(alias.name for alias in item.names)
             elif isinstance(item, ast.ImportFrom):
@@ -101,7 +97,7 @@ def active_roles(mode, *, fixture):
     roots["producer"] = set.union(*roots.values(), {_entry(fn) for fn in (
         *dispatch, reconcile.census, reconstruct if reconstruction else reconcile.reconcile,
     )})
-    result = {role: _closure(names, fixture=fixture, reconstruction=reconstruction)
+    result = {role: _closure(names, role=role, fixture=fixture, reconstruction=reconstruction)
               for role, names in roots.items()}
     if fixture:
         # The scenario table supplies input on import without running a fixture function.
@@ -111,7 +107,7 @@ def active_roles(mode, *, fixture):
 
 def profiled(action):
     active = set()
-    checkout = str(Path.cwd()) + "/"
+    checkout = str(_repository_root()) + "/"
     prefixes = (str(SOURCE) + "/", str(AUTHORED) + "/")
 
     def call(frame, event, _arg):
@@ -126,6 +122,8 @@ def profiled(action):
         action()
     finally:
         sys.setprofile(previous)
+    if not active:
+        raise AssertionError("empty local execution profile")
     return {Path(name) for name in active}
 
 
