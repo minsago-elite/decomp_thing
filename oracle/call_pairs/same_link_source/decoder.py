@@ -86,7 +86,7 @@ def decode(tool, engine, address, data, scratch):
                     f"--adjust-vma={address}", str(path)]
             pattern = _GNU_LINE
         else:
-            args = [tool, "-b", "64", "-o", str(address), str(path)]
+            args = [tool, "-w", "-b", "64", "-o", str(address), str(path)]
             pattern = _NASM_LINE
         result = subprocess.run(args, check=True, capture_output=True, timeout=15,
                                 env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})

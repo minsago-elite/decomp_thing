@@ -354,7 +354,7 @@ def main(argv=None):
             documents = _run_cell(context, values, evidence, cell, args.mode, binary, engine, scratch)
             _write(args.out / cell, documents)
             for role in ("dwarf", "machine"):
-                if documents[role]["status"] != "complete":
+                if documents[f"{role}.json"]["status"] != "complete":
                     failures.setdefault(cell, []).append(role + ": inspection-failed")
         except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             failures[cell] = [str(exc)]
