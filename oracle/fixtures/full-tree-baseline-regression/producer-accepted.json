@@ -1,0 +1,16 @@
+{
+  "call": {
+    "artifactSha256": "b1ba05a6aa1ae2a8bed523b86f0ef2ce9db4a0b8dc62a0eac55fefd870159dce",
+    "path": "call-producer-accepted.json",
+    "truthIndexSha256": "0ebd82d973a89f13ffa552b2ad201d8bbbe8be2f60282a7bb8091eeaa74c6e11"
+  },
+  "data": {
+    "artifactSha256": "3ea992adf57a53677b76661ce5e0f8a81c70b1cdfb744a6276ae37f4543c9bfb",
+    "path": "../../../src/test/resources/oracle/full-tree-data-baseline-v1-frozen.json"
+  },
+  "function": {
+    "artifactSha256": "3771bc71bda4e054d766c0ee6ecdc3599b85fa22326e8ee537da20079e807c06",
+    "path": "function-accepted.json",
+    "truthIndexSha256": "184b25045d17802b46ce3c91daf834a13023aaf7931127dbe946ba388ece9316"
+  }
+}

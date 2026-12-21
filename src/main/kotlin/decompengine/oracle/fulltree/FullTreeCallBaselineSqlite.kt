@@ -98,6 +98,186 @@ internal object FullTreeCallBaselineSqlite {
         OracleSchemas.configurationSha256("full-tree-call-baseline", CALL_BASELINE_POLICY)
     }
 
+    /** Compare authenticated report bytes, not raw-input or recovered-model qualification. */
+    fun requireNoRegression(
+        current: Path,
+        currentArtifactSha256: String,
+        currentTruthIndexArtifactSha256: String,
+        accepted: Path,
+        acceptedArtifactSha256: String,
+        acceptedTruthIndexArtifactSha256: String,
+        scratchParent: Path,
+        limits: FullTreeCallBaselineLimits = FullTreeCallBaselineLimits(),
+        allowances: Map<String, BaselineMismatchAllowance> = emptyMap(),
+    ): Unit = translateCallBaselineFailure {
+        if (currentTruthIndexArtifactSha256 != acceptedTruthIndexArtifactSha256 ||
+            !Regex("[0-9a-f]{64}").matches(currentTruthIndexArtifactSha256)
+        ) callBaselineFail("call baseline truth population differs from the accepted baseline")
+        val parent = scratchParent.toAbsolutePath().normalize()
+        for (report in listOf(current, accepted)) {
+            val path = report.toAbsolutePath().normalize()
+            if (path.startsWith(parent) || parent.startsWith(path)) {
+                callBaselineFail("call baseline report and scratch paths overlap")
+            }
+        }
+        CallBaselineScratch.create(parent).use { scratch ->
+            DriverManager.getConnection(SqliteJdbcPaths.create(scratch.database)).use { connection ->
+                connection.createStatement().use { statement ->
+                    listOf("journal_mode=OFF", "synchronous=OFF", "temp_store=MEMORY", "mmap_size=0",
+                        "page_size=4096", "automatic_index=OFF",
+                        "cache_size=-${limits.maximumSqliteCacheBytes / 1024}",
+                        "max_page_count=${limits.maximumDatabaseBytes / 4096}").forEach {
+                        statement.execute("PRAGMA $it")
+                    }
+                }
+                connection.autoCommit = false
+                streamCallBaseline(connection, "current", current, currentArtifactSha256,
+                    currentTruthIndexArtifactSha256, limits)
+                streamCallBaseline(connection, "accepted", accepted, acceptedArtifactSha256,
+                    acceptedTruthIndexArtifactSha256, limits)
+                fun reject(query: String, message: String) {
+                    connection.createStatement().use { statement ->
+                        statement.executeQuery(query).use { rows ->
+                            if (rows.next()) callBaselineFail("$message: ${rows.getString(1)}")
+                        }
+                    }
+                }
+                reject("SELECT a.id FROM accepted_metrics a LEFT JOIN current_metrics c ON a.id=c.id WHERE c.id IS NULL",
+                    "call baseline shard disappeared")
+                reject("SELECT c.id FROM current_metrics c LEFT JOIN accepted_metrics a ON a.id=c.id WHERE a.id IS NULL",
+                    "call baseline shard population drifted")
+                reject("SELECT c.id FROM current_metrics c JOIN accepted_metrics a ON a.id=c.id " +
+                    "WHERE c.denominator<>a.denominator", "call baseline denominator drifted")
+                reject("SELECT c.id FROM current_metrics c JOIN accepted_metrics a ON a.id=c.id " +
+                    "WHERE c.excluded<>a.excluded", "call baseline excluded population drifted")
+                connection.createStatement().use { statement ->
+                    statement.executeQuery(
+                        "SELECT c.id,a.id FROM current_mismatches c LEFT JOIN accepted_mismatches a ON a.id=c.id " +
+                            "WHERE a.id IS NULL OR a.shard_id<>c.shard_id OR a.truth_id<>c.truth_id OR a.reason IS NOT c.reason",
+                    ).use { rows ->
+                        while (rows.next()) {
+                            val id = rows.getString(1)
+                            if (rows.getString(2) != null || allowances[id]?.mismatchId != id) {
+                                callBaselineFail("call baseline introduced or changed mismatch identity $id")
+                            }
+                        }
+                    }
+                }
+                reject("SELECT c.id FROM current_metrics c JOIN accepted_metrics a ON a.id=c.id WHERE c.exact<a.exact",
+                    "call baseline regressed")
+                connection.commit()
+                if (Files.size(scratch.database) > limits.maximumDatabaseBytes) {
+                    callBaselineFail("call baseline comparison database bound exceeded")
+                }
+            }
+        }
+    }
+
+    private fun streamCallBaseline(
+        connection: Connection,
+        prefix: String,
+        report: Path,
+        artifactSha256: String,
+        truthIndexSha256: String,
+        limits: FullTreeCallBaselineLimits,
+    ) {
+        require(prefix in setOf("accepted", "current"))
+        require(Regex("[0-9a-f]{64}").matches(artifactSha256))
+        val metrics = "${prefix}_metrics"
+        val mismatches = "${prefix}_mismatches"
+        connection.createStatement().use { stmt ->
+            stmt.execute("CREATE TABLE $metrics(id TEXT PRIMARY KEY,denominator INTEGER NOT NULL," +
+                "exact INTEGER NOT NULL,partial INTEGER NOT NULL,excluded INTEGER NOT NULL) WITHOUT ROWID")
+            stmt.execute("CREATE TABLE $mismatches(id TEXT PRIMARY KEY,truth_id TEXT NOT NULL UNIQUE," +
+                "shard_id TEXT NOT NULL,reason TEXT) WITHOUT ROWID")
+            stmt.execute("CREATE INDEX ${mismatches}_owner ON $mismatches(shard_id,id)")
+        }
+        var exact = 0L
+        var partial = 0L
+        var excluded = 0L
+        var previousId: String? = null
+        var previousShard: String? = null
+        val streamed = connection.prepareStatement("INSERT INTO $metrics VALUES(?,?,?,?,?)").use { metric ->
+            connection.prepareStatement("INSERT INTO $mismatches VALUES(?,?,?,?)").use { mismatch ->
+                FullTreeCanonicalStreaming.readObject(
+                    report, "call baseline", artifactSha256,
+                    listOf("aggregate","configurationSha256","mismatches","reportSha256","schemaVersion","shards","truthIndexSha256"),
+                    setOf("mismatches","shards"), "reportSha256",
+                    FullTreeCanonicalStreamingLimits(
+                        maximumInputBytes = limits.maximumBaselineBytes,
+                        maximumTokens = limits.maximumTokensPerInput,
+                        maximumEntities = limits.maximumEntities,
+                        maximumEntityBytes = limits.maximumEntityBytes,
+                        maximumEntityNodes = limits.maximumEntityNodes,
+                        maximumStringBytes = limits.maximumStringBytes,
+                        maximumTotalStringBytes = limits.maximumBaselineBytes,
+                    ),
+                ) { field, _, entity, _ ->
+                    val id = entity.controlString("id")
+                    require(id.isNotEmpty())
+                    when (field) {
+                        "mismatches" -> {
+                            require(entity.keys == setOf("id","kind","truthId","shardId","reasonCode"))
+                            require(entity.controlString("kind") == "partial")
+                            val truthId = entity.controlString("truthId")
+                            val shardId = entity.controlString("shardId")
+                            require(truthId.isNotEmpty() && shardId.isNotEmpty())
+                            val expectedId = "partial-call-" + OracleArtifacts.sha256(OracleJson.canonicalBytes(
+                                JsonObject(mapOf("kind" to JsonPrimitive("partial"), "truthId" to JsonPrimitive(truthId))),
+                                StrictJsonLimits(maximumInputBytes = limits.maximumEntityBytes,
+                                    maximumCanonicalBytes = limits.maximumEntityBytes,
+                                    maximumNodes = limits.maximumEntityNodes,
+                                    maximumStringBytes = limits.maximumStringBytes,
+                                    maximumTotalStringBytes = limits.maximumEntityBytes),
+                            )).take(32)
+                            require(id == expectedId && (previousId == null || id > previousId!!))
+                            previousId = id
+                            mismatch.setString(1,id)
+                            mismatch.setString(2,truthId)
+                            mismatch.setString(3,shardId)
+                            mismatch.setString(4,if (entity["reasonCode"] == JsonNull) null else entity.controlString("reasonCode"))
+                            require(mismatch.executeUpdate() == 1)
+                        }
+                        "shards" -> {
+                            require(entity.keys == setOf("id","metric"))
+                            require(previousShard == null || java.util.Arrays.compareUnsigned(
+                                id.toByteArray(Charsets.UTF_8), previousShard!!.toByteArray(Charsets.UTF_8)) > 0)
+                            previousShard = id
+                            val value = entity.controlObject("metric")
+                            val counts = FullTreeCallBaselineMetric(value.controlLong("exact"),
+                                value.controlLong("partial"), value.controlLong("excluded"))
+                            require(value == counts.toJson())
+                            exact = Math.addExact(exact, counts.exact)
+                            partial = Math.addExact(partial, counts.partial)
+                            excluded = Math.addExact(excluded, counts.excluded)
+                            metric.setString(1,id)
+                            metric.setLong(2,counts.denominator)
+                            metric.setLong(3,counts.exact)
+                            metric.setLong(4,counts.partial)
+                            metric.setLong(5,counts.excluded)
+                            require(metric.executeUpdate() == 1)
+                        }
+                        else -> callBaselineFail("unexpected call baseline array")
+                    }
+                }
+            }
+        }
+        val envelope = streamed.envelope
+        OracleSchemas.validate("full-tree-call-baseline", envelope)
+        require(envelope.controlString("configurationSha256") == configurationSha256)
+        require(envelope.controlString("truthIndexSha256") == truthIndexSha256)
+        require(envelope.controlString("reportSha256") == streamed.canonicalWithoutOmittedFieldSha256)
+        require(envelope.controlObject("aggregate") == FullTreeCallBaselineMetric(exact,partial,excluded).toJson())
+        connection.createStatement().use { stmt ->
+            stmt.executeQuery("SELECT m.id FROM $mismatches m LEFT JOIN $metrics s ON m.shard_id=s.id WHERE s.id IS NULL").use {
+                if (it.next()) callBaselineFail("call baseline mismatch owner is absent")
+            }
+            stmt.executeQuery("SELECT s.id FROM $metrics s WHERE s.partial<>(SELECT COUNT(*) FROM $mismatches m WHERE m.shard_id=s.id)").use {
+                if (it.next()) callBaselineFail("call baseline mismatch population does not reconcile")
+            }
+        }
+    }
+
     fun generateAndPublishFromRawInputs(
         callTruthRoot: Path,
         richArtifact: Path,

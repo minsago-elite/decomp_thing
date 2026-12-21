@@ -20,6 +20,13 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
 class FullTreeDataBaselineSqliteTest {
+    internal fun generateRegressionFixture(root: Path): Path {
+        val fixture = createFixture(root.resolve("inputs"))
+        val output = root.resolve("baseline")
+        generate(fixture, output, workers = 1)
+        return output.resolve("report.json")
+    }
+
     @Test
     fun `frozen Kotlin baseline matches historical v1 bytes and worker ordering`() =
         inTemporaryDirectory { directory ->

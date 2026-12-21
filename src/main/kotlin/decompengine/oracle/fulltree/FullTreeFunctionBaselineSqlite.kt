@@ -275,6 +275,7 @@ internal object FullTreeFunctionBaselineSqlite {
         acceptedTruthIndexArtifactSha256: String,
         scratchParent: Path,
         limits: FullTreeFunctionBaselineLimits = FullTreeFunctionBaselineLimits(),
+        allowances: Map<String, BaselineMismatchAllowance> = emptyMap(),
     ): Unit = translateBaselineFailures {
         requireBaselineDigest(currentArtifactSha256, "current function baseline artifact")
         requireBaselineDigest(acceptedArtifactSha256, "accepted function baseline artifact")
@@ -311,7 +312,7 @@ internal object FullTreeFunctionBaselineSqlite {
                     requireSameShardPopulation(connection)
                     requireStableDenominators(connection)
                     requireStableExcludedPopulation(connection)
-                    requireNoNewMismatchIdentities(connection)
+                    requireNoNewMismatchIdentities(connection, allowances)
                     requireNonRegressingMetrics(connection)
                     connection.commit()
                     scratch.requireBound("after committing function-baseline comparison")
@@ -938,16 +939,20 @@ internal object FullTreeFunctionBaselineSqlite {
         }
     }
 
-    private fun requireNoNewMismatchIdentities(connection: Connection) {
+    private fun requireNoNewMismatchIdentities(
+        connection: Connection,
+        allowances: Map<String, BaselineMismatchAllowance>,
+    ) {
         connection.createStatement().use { statement ->
             statement.executeQuery(
-                "SELECT c.id FROM current_mismatches c LEFT JOIN accepted_mismatches a " +
-                    "ON a.id=c.id AND a.kind=c.kind AND a.truth_id=c.truth_id " +
-                    "AND ((a.shard_id IS NULL AND c.shard_id IS NULL) OR a.shard_id=c.shard_id) " +
-                    "WHERE a.id IS NULL ORDER BY c.id COLLATE BINARY LIMIT 1",
+                "SELECT c.id, a.id FROM current_mismatches c LEFT JOIN accepted_mismatches a ON a.id=c.id " +
+                    "WHERE a.id IS NULL OR a.kind<>c.kind OR a.truth_id<>c.truth_id OR a.shard_id IS NOT c.shard_id",
             ).use { rows ->
-                if (rows.next()) {
-                    baselineFail("function baseline introduced mismatch identity ${rows.getString(1)}")
+                while (rows.next()) {
+                    val id = rows.getString(1)
+                    if (rows.getString(2) != null || allowances[id]?.mismatchId != id) {
+                        baselineFail("function baseline introduced mismatch identity or changed its binding: $id")
+                    }
                 }
             }
         }

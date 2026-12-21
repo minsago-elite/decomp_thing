@@ -1,0 +1,47 @@
+{
+  "aggregate": {
+    "denominator": 2,
+    "exact": 1,
+    "excluded": 1,
+    "fabricated": 0,
+    "missing": 0,
+    "partial": 1
+  },
+  "configurationSha256": "708bc81e3dad00944dbda89cda2e0282e2145b2d850155b2d8655fbede64399d",
+  "mismatches": [
+    {
+      "id": "partial-call-4688eafc862e6b046bc2412b91ddf220",
+      "kind": "partial",
+      "reasonCode": null,
+      "shardId": "shard-a",
+      "truthId": "call-fixture-2"
+    }
+  ],
+  "reportSha256": "2db0eef95e71e3cf8a10dc321ba3896d5bffbed1e41fcde42a073c7b3864ae8f",
+  "schemaVersion": 1,
+  "shards": [
+    {
+      "id": "shard-a",
+      "metric": {
+        "denominator": 2,
+        "exact": 1,
+        "excluded": 1,
+        "fabricated": 0,
+        "missing": 0,
+        "partial": 1
+      }
+    },
+    {
+      "id": "shard-b",
+      "metric": {
+        "denominator": 0,
+        "exact": 0,
+        "excluded": 0,
+        "fabricated": 0,
+        "missing": 0,
+        "partial": 0
+      }
+    }
+  ],
+  "truthIndexSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
