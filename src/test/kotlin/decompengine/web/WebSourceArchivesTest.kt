@@ -81,7 +81,7 @@ class WebSourceArchivesTest {
                 val reads = WebArtifactDownloads()
                 val exchange = Any()
                 val closed = CountDownLatch(1)
-                val deadline = WebRequestDeadline(scheduler, AutoCloseable { closed.countDown() }, 30_000)
+                val deadline = WebRequestDeadline(scheduler, Runnable::run, AutoCloseable { closed.countDown() }, 30_000)
                 WebRequestDeadline.register(exchange, deadline)
                 var chunks = 0
                 var expire = true

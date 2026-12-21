@@ -246,6 +246,27 @@ class WebEventStreamTest {
         }
     }
 
+    @Test fun `lease expiry releases a stream whose declared request body never arrives`() = Fixture(lifetimeMs = 500).use { f ->
+        val port = f.server.address.port
+        Socket("127.0.0.1", port).use { peer ->
+            peer.soTimeout = 5000
+            peer.getOutputStream().write(("GET /events HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nCookie: ${f.cookie}\r\n" +
+                "Accept: text/event-stream\r\nContent-Length: 1048576\r\n\r\nx").toByteArray())
+            peer.getOutputStream().flush()
+            val reader = peer.getInputStream().bufferedReader()
+            awaitWebTestStreamAnnouncement(peer, reader)
+            // The peer stays open and never completes its body: only the lease can end the response close.
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (f.resources.snapshot().active != 0 && System.nanoTime() < deadline) Thread.sleep(10)
+            assertEquals(Pair(0, 0), f.resources.snapshot().let { it.active to it.cleanupFailures },
+                "the lease must release its slot while the peer is open and its body is incomplete")
+            val closedByServer = try { while (reader.readLine() != null) { }; true }
+                catch (_: java.net.SocketTimeoutException) { false } catch (_: IOException) { true }
+            assertTrue(closedByServer, "the server closes the stalled connection itself")
+            assertFalse(peer.isClosed)
+        }
+    }
+
     @Test fun `client disconnects release both session stream slots long before their leases end`() = Fixture(lifetimeMs = 30_000).use { f ->
         val port = f.server.address.port
         fun connect(): Socket = Socket("127.0.0.1", port).apply {

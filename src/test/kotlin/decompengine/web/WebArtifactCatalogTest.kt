@@ -235,7 +235,7 @@ class WebArtifactCatalogTest {
         val scheduler = java.util.concurrent.ScheduledThreadPoolExecutor(1)
         try {
             val first = Any(); val second = Any()
-            val a = WebRequestDeadline(scheduler, AutoCloseable {}, 60_000); val b = WebRequestDeadline(scheduler, AutoCloseable {}, 60_000)
+            val a = WebRequestDeadline(scheduler, Runnable::run, AutoCloseable {}, 60_000); val b = WebRequestDeadline(scheduler, Runnable::run, AutoCloseable {}, 60_000)
             WebRequestDeadline.register(first, a); WebRequestDeadline.register(second, b)
             assertSame(a, WebRequestDeadline.of(first)); assertSame(b, WebRequestDeadline.of(second))
             WebRequestDeadline.release(second)
@@ -276,13 +276,13 @@ class WebArtifactCatalogTest {
         val scheduler = java.util.concurrent.ScheduledThreadPoolExecutor(1)
         try {
             var now = 0L; var closed = 0
-            val deadline = WebRequestDeadline(scheduler, AutoCloseable { closed++ }, 60_000, idleMs = 60_000, maximumMs = 90_000, nanoTime = { now })
+            val deadline = WebRequestDeadline(scheduler, Runnable::run, AutoCloseable { closed++ }, 60_000, idleMs = 60_000, maximumMs = 90_000, nanoTime = { now })
             now += 500_000_000; deadline.renew() // Coalesced: less than one second since the last renewal.
             now += 80_000_000_000; deadline.renew()
             assertFalse(deadline.expired)
             now += 20_000_000_000; deadline.renew() // Beyond the absolute lifetime: no further extension.
             deadline.cancel(); assertEquals(0, closed)
-            val quick = WebRequestDeadline(scheduler, AutoCloseable { closed++ }, 1)
+            val quick = WebRequestDeadline(scheduler, Runnable::run, AutoCloseable { closed++ }, 1)
             val stop = System.nanoTime() + 5_000_000_000
             while (!quick.expired && System.nanoTime() < stop) Thread.onSpinWait()
             assertTrue(quick.expired)

@@ -76,6 +76,7 @@ internal class WebAuditRecorder(
                 status = status,
                 reasonCode = reason ?: if (outcome == WebAuditOutcome.FAILED) "INTERNAL_ERROR" else null,
                 requestId = headers.getFirst("X-Request-ID"),
+                requestDeadline = WebRequestDeadline.of(exchange),
             )
         }
     }

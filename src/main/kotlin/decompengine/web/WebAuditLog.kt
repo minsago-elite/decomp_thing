@@ -240,9 +240,11 @@ internal class WebAuditLog(
         status: Int,
         reasonCode: String?,
         requestId: String?,
+        requestDeadline: WebRequestDeadline? = null,
     ): WebAuditEntry? = synchronized(lock) {
         // This bounded durability transaction runs after the response. Preserve cancellation for
         // its caller, but do not let an already interrupted request tear its audit append.
+        requestDeadline?.beginAuditAppend()
         val restoreInterrupt = Thread.interrupted()
         try {
             fun entry(sequence: Long) = WebAuditEntry(sequence, clock.instant(), requestId?.takeIf(REQUEST_ID::matches), actor, action,
@@ -270,6 +272,7 @@ internal class WebAuditLog(
             null
         } finally {
             if (restoreInterrupt) Thread.currentThread().interrupt()
+            requestDeadline?.endAuditAppend()
         }
     }
 
