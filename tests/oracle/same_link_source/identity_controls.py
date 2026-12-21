@@ -2,6 +2,7 @@
 
 import ast
 from collections import defaultdict
+from contextlib import chdir
 from importlib.util import resolve_name
 from pathlib import Path
 import sys
@@ -107,7 +108,8 @@ def active_roles(mode, *, fixture):
 
 def profiled(action):
     active = set()
-    checkout = str(_repository_root()) + "/"
+    root = _repository_root()
+    checkout = str(root) + "/"
     prefixes = (str(SOURCE) + "/", str(AUTHORED) + "/")
 
     def call(frame, event, _arg):
@@ -116,12 +118,14 @@ def profiled(action):
             if name.startswith(prefixes):
                 active.add(name)
 
-    previous = sys.getprofile()
-    try:
-        sys.setprofile(call)
-        action()
-    finally:
-        sys.setprofile(previous)
+    # The fixture harness reads the repository-relative paths in its catalog.
+    with chdir(root):
+        previous = sys.getprofile()
+        try:
+            sys.setprofile(call)
+            action()
+        finally:
+            sys.setprofile(previous)
     if not active:
         raise AssertionError("empty local execution profile")
     return {Path(name) for name in active}
@@ -129,7 +133,8 @@ def profiled(action):
 
 def role_bindings(mode, *, fixture):
     if fixture:
-        catalog = harness.role_graph(mode)
+        with chdir(_repository_root()):
+            catalog = harness.role_graph(mode)
     else:
         catalog = graph.Graph()
         for role, files in local_role_files(mode).items():

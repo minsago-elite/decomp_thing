@@ -175,13 +175,13 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
 
     def test_role_bindings_cover_every_active_local_helper(self):
         modes = ("producer", "reconstruction")
-        authored_catalogs = [identity_controls.file_roles(harness.role_graph(mode)) for mode in modes]
+        authored_catalogs = [identity_controls.file_roles(identity_controls.role_bindings(mode, fixture=True))
+                             for mode in modes]
         self.assertLessEqual(identity_controls.profiled(lambda: fixture_source.resources(check_gnu=True)),
                              set().union(*authored_catalogs))
         elf_projection = identity_controls.profiled(lambda: ProjectedBytes.from_bytes(b"code", [[0, 4]]))
         required = {identity_controls.SOURCE / name for name in ("elf.py", "reconcile.py")}
         self.assertLessEqual(required, elf_projection)
-        files, _ = fixtures.build()
         read = Path.read_bytes
         for fixture in (False, True):
             for mode in modes:
@@ -190,9 +190,6 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
                 baseline = identity_controls.role_bindings(mode, fixture=fixture)
                 declared = identity_controls.file_roles(baseline)
                 identity_controls.require_role_coverage(active, declared)
-                if fixture:
-                    profiled = identity_controls.profiled(lambda: harness.run(files, mode))
-                    self.assertLessEqual(profiled, set(declared))
                 original = identity_controls.identities(baseline)
                 for helper in sorted(set.union(*active.values())):
                     with self.subTest(fixture=fixture, mode=mode, helper=helper):
@@ -226,6 +223,7 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
                 data += b"\ndef new_helper():\n    from .project_text import project\n"
             return data
 
+        files, _ = fixtures.build()
         with chdir(audit.REPOSITORY / "tests"):
             profile = audit.profiled(lambda: ProjectedBytes.from_bytes(b"code", [[0, 4]]))
             self.assertLessEqual({audit.SOURCE / f for f in ("elf.py", "reconcile.py")}, profile)
@@ -234,11 +232,17 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
                     with self.subTest(fixture=fixture, mode=mode):
                         active = audit.active_roles(mode, fixture=fixture)
                         self.assertLessEqual(profile, active["elf"])
-                        declared = {path: {"elf"} for path in active["elf"]}
+                        catalog = audit.role_bindings(mode, fixture=fixture)
+                        declared = audit.file_roles(catalog)
+                        audit.require_role_coverage(active, declared)
+                        if fixture:
+                            executed = audit.profiled(lambda: harness.run(files, mode))
+                            self.assertLessEqual(executed, set(declared))
+                        self.assertEqual(Path.cwd(), audit.REPOSITORY / "tests")
                         with patch.object(Path, "read_bytes", with_unbound_import):
                             changed = audit.active_roles(mode, fixture=fixture)
-                        with self.assertRaisesRegex(AssertionError, "unbound active elf imports: .*project_text"):
-                            audit.require_role_coverage({"elf": changed["elf"]}, declared)
+                        with self.assertRaisesRegex(AssertionError, r"unbound active elf imports: .*project_text\.py"):
+                            audit.require_role_coverage(changed, declared)
 
     def test_unresolved_extent_can_conceal_only_matching_endpoints(self):
         for split in (False, True):
