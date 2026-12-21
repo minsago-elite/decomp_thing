@@ -1,0 +1,8 @@
+[
+  [1,"2026-01-01T00:00:01Z","source-author","open","source",["source"],"source-material-audit"],
+  [2,"2026-01-01T00:00:02Z","source-author","seal","source",["source"],"source-seal-audit"],
+  [3,"2026-01-01T00:00:03Z","recovery-author","open","stripped",["stripped"],"stripped-material-audit"],
+  [4,"2026-01-01T00:00:04Z","recovery-author","seal","recovery",["recovery"],"native-freeze-audit"],
+  [5,"2026-01-01T00:00:05Z","fixture-authorizer","authorize","combined",["source","recovery"],"fixture-authorization-audit"],
+  [6,"2026-01-01T00:00:06Z","fixture-joiner","open","combined",["source","recovery"],"first-combined-open-audit"]
+]

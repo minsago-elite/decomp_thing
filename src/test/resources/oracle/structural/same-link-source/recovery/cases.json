@@ -1,0 +1,20 @@
+{
+  "addrx-unresolved": {"inputSha256":"2df0071f157d4f468f20905d4ecffb059ab3845615417d4687a48d6033ce7d80","owner":128,"sites":[[256,352],[261,384]]},
+  "adjacent": {"inputSha256":"2df0071f157d4f468f20905d4ecffb059ab3845615417d4687a48d6033ce7d80","owner":128,"sites":[[256,352],[261,384]]},
+  "caller-missing": {"inputSha256":"2df0071f157d4f468f20905d4ecffb059ab3845615417d4687a48d6033ce7d80","owner":128,"sites":[[256,352],[261,384]]},
+  "conflict-instruction": {"inputSha256":"2df0071f157d4f468f20905d4ecffb059ab3845615417d4687a48d6033ce7d80","owner":128,"sites":[[256,352],[261,384]]},
+  "conflict-return": {"inputSha256":"2df0071f157d4f468f20905d4ecffb059ab3845615417d4687a48d6033ce7d80","owner":128,"sites":[[256,352],[261,384]]},
+  "empty-typed": {"inputSha256":"2df0071f157d4f468f20905d4ecffb059ab3845615417d4687a48d6033ce7d80","owner":128,"sites":[[256,352],[261,384]]},
+  "excluded": {"inputSha256":"2df0071f157d4f468f20905d4ecffb059ab3845615417d4687a48d6033ce7d80","owner":128,"sites":[[256,352],[261,384]]},
+  "failed-after-second": {"inputSha256":"2df0071f157d4f468f20905d4ecffb059ab3845615417d4687a48d6033ce7d80","owner":128,"sites":[[256,352],[261,384]]},
+  "native-ownerless": {"inputSha256":"2df0071f157d4f468f20905d4ecffb059ab3845615417d4687a48d6033ce7d80","owner":null,"sites":[[256,352],[261,384]]},
+  "native-swap": {"inputSha256":"2df0071f157d4f468f20905d4ecffb059ab3845615417d4687a48d6033ce7d80","owner":128,"sites":[[256,384],[261,352]]},
+  "no-pair": {"inputSha256":"d4f4ccb1ff8c90c8f33147ffaf8471df465ca5884479a3cf68cfe22b5bebd038","owner":128,"sites":[[261,384]]},
+  "no-pair-failed": {"inputSha256":"d5ef21602f3440cbf378b0e50a6ddce1fc346fbbbade4dbf454d00d7d8f5df6c","owner":128,"sites":[[261,384]]},
+  "no-pair-gap": {"inputSha256":"d4f4ccb1ff8c90c8f33147ffaf8471df465ca5884479a3cf68cfe22b5bebd038","owner":128,"sites":[[261,384]]},
+  "only-second": {"inputSha256":"2df0071f157d4f468f20905d4ecffb059ab3845615417d4687a48d6033ce7d80","owner":128,"sites":[[256,352],[261,384]]},
+  "swapped-targets": {"inputSha256":"2df0071f157d4f468f20905d4ecffb059ab3845615417d4687a48d6033ce7d80","owner":128,"sites":[[256,352],[261,384]]},
+  "target-excluded": {"inputSha256":"2df0071f157d4f468f20905d4ecffb059ab3845615417d4687a48d6033ce7d80","owner":128,"sites":[[256,352],[261,384]]},
+  "target-missing": {"inputSha256":"2df0071f157d4f468f20905d4ecffb059ab3845615417d4687a48d6033ce7d80","owner":128,"sites":[[256,352],[261,384]]},
+  "unknown-owner": {"inputSha256":"2df0071f157d4f468f20905d4ecffb059ab3845615417d4687a48d6033ce7d80","owner":128,"sites":[[256,352],[261,384]]}
+}
