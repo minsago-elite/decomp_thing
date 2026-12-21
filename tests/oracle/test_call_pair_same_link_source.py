@@ -232,6 +232,25 @@ class SameLinkSourceTest(unittest.TestCase):
         self.assertEqual(errors[0]["reason"], "unsupported-unit")
         self.assertFalse(rows or ranges)
 
+    def test_typed_parent_origin_and_flag_mutations_keep_original_rows(self):
+        for options, reason in (
+            ({"parent_tag": "lexical_block"}, "nested-parent"),
+            ({"parent_tag": "inlined_subroutine"}, "nested-parent"),
+            ({"parent_tag": "variable"}, "wrong-parent"),
+            ({"origin": False}, "missing-origin"),
+            ({"tail": 1}, "tail-call"),
+            ({"tail": 2}, "unsupported-form"),
+        ):
+            with self.subTest(options=options):
+                raw = typed_elf(**options)
+                elf = Elf.full(raw, RICH)
+                left = inspect_dwarf(elf, raw, False, b"caller", [RICH])
+                right = inspect_dwarf(elf, raw, True, b"caller", [RICH])
+                self.assertEqual(left, right)
+                self.assertEqual(len(left[0]), 1)
+                self.assertIn(reason, left[0][0]["reasonCodes"])
+                self.assertEqual(left[0][0]["return"]["decoded"], "0x105")
+
     def test_cli_rejects_unconfined_and_nonexistent_inputs(self):
         command = [sys.executable, "-B", "-m", "oracle.call_pairs.same_link_source"]
         help_text = subprocess.run([*command, "--help"], check=True, capture_output=True, text=True).stdout

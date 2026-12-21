@@ -20,21 +20,21 @@ def abbrev(code, tag, children, fields):
         leb(A(attribute)) + leb(F(form)) for attribute, form in fields), b"\0\0"])
 
 
-def typed_elf(*, unresolved=False, unsupported_unit=False):
+def typed_elf(*, unresolved=False, unsupported_unit=False, parent_tag="subprogram", tail=0, origin=True):
     # One CU, one emitting subprogram and one site. The site has an unresolvable
     # origin whose raw reference is present. None of these bytes came from GCC or Clang.
     abbrevs = b"".join((
         abbrev(1, "compile_unit", 1, [("name", "string"), ("addr_base", "sec_offset")]),
-        abbrev(2, "subprogram", 1, [("name", "string"), ("external", "flag_present"),
-                                   ("low_pc", "addr"), ("high_pc", "data4")]),
+        abbrev(2, parent_tag, 1, [("name", "string"), ("external", "flag_present"),
+                                  ("low_pc", "addr"), ("high_pc", "data4")]),
         abbrev(3, "call_site", 0, [("call_return_pc", "addrx1" if unresolved else "addr"),
-                                  ("call_origin", "ref4"), ("call_tail_call", "flag")]),
+                                  *([("call_origin", "ref4")] if origin else []), ("call_tail_call", "flag")]),
         b"\0",
     ))
     cu = b"\x01caller.c\0" + pack("<I", 8)
     parent = b"\x02caller\0" + pack("<QI", 0x80, 0x8b)
     following = b"\x03\xff" if unresolved else b"\x03" + pack("<Q", 0x105)
-    site = following + pack("<IB", 0xffff, 0)
+    site = following + (pack("<I", 0xffff) if origin else b"") + bytes([tail])
     payload = pack("<HBBI", 4 if unsupported_unit else 5, 1, 8, 0) + cu + parent + site + b"\0\0"
     debug_info = pack("<I", len(payload)) + payload
     names = b"\0.debug_info\0.shstrtab\0.debug_abbrev\0.debug_addr\0"

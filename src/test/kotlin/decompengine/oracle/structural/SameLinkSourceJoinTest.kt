@@ -25,7 +25,7 @@ class SameLinkSourceJoinTest {
 
     private data class Claim(val instruction: Int?, val following: Int?, val observedTarget: Int?,
                              val native: JsonArray)
-    private data class Source(val role: String, val id: String, val bytes: ByteArray,
+    private data class Source(val subject: JsonArray, val role: String, val id: String, val bytes: ByteArray,
                               val records: List<String>, val obligations: List<String>)
     private data class Material(val rich: ByteArray, val oracle: ByteArray, val source: List<Source>,
                                 val recovery: SameLinkSourceFixture.Recovery, val claims: List<Claim>,
@@ -44,17 +44,73 @@ class SameLinkSourceJoinTest {
     }
 
     private fun source(role: String, ordinals: List<String>, obligations: List<String>, case: String): Source {
-        val rows = ordinals.map { ordinal ->
-            if (role == "dwarf") arr(str("dwarf"), JsonPrimitive(1), str("0x0"), str(ordinal), JsonPrimitive(72))
-            else arr(str("linked"), str("a/fixture/rich"), JsonPrimitive(3), str(ordinal))
+        val subject = arr(str("fixture"), str(case))
+        val caller = arr(str("dwarf"), JsonPrimitive(1), str("0x0"), str("0x10"), JsonPrimitive(46))
+        fun ref(tuple: JsonArray) = "records/" + sha(compact(arr(str("record-v1"), tuple)))
+        fun identity(id: String, kind: String): String {
+            val file = "a/fixture/$id"
+            val raw = "authored $case $id".encodeToByteArray()
+            return sha(compact(arr(str("identity-v1"), obj(
+                "id" to str(id), "kind" to str(kind), "name" to str(id), "version" to str("1"),
+                "files" to arr(str(file))), arr(arr(str(file), JsonPrimitive(raw.size), str(sha(raw)))))))
         }
-        val records = rows.map { "records/" + sha(compact(arr(str("record-v1"), it))) }
+        val reader = identity(role, if (role == "dwarf") "dwarf-reader" else "machine-decoder")
+        val producer = identity("producer", "producer")
+        val native = ordinals.map { offset ->
+            if (role == "dwarf") arr(str("dwarf"), JsonPrimitive(1), str("0x0"), str(offset), JsonPrimitive(72))
+            else if (offset == "0x80" || offset == "0x85" && case != "no-pair") arr(
+                str("object"), str("a/fixture/caller.o"), JsonPrimitive(2), str(offset),
+                arr(JsonPrimitive(3), str("0x80"), str("0x8b"), JsonPrimitive(14)))
+            else arr(str("linked"), str("a/fixture/rich"), JsonPrimitive(3), str(offset))
+        }
+        val records = native.map(::ref)
+        val rows = native.zip(ordinals).map { (where, offset) ->
+            val key = str(ref(where))
+            if (role == "dwarf") {
+                val following = if (offset == "0x20") 0x105 else 0x10a
+                val returnAttribute = obj("ordinal" to JsonPrimitive(0), "code" to JsonPrimitive(125),
+                    "encodedForm" to JsonPrimitive(1), "form" to JsonPrimitive(1), "offset" to str("0x21"),
+                    "raw" to str(if (following == 0x105) "0501000000000000" else "0a01000000000000"),
+                    "decodedKind" to str("address"), "decoded" to str(fixture.hex(following)))
+                val origin = arr(str("dwarf"), JsonPrimitive(1), str("0x80"),
+                    str(if (following == 0x105) "0x90" else "0xa0"), JsonPrimitive(46))
+                val originAttribute = obj("ordinal" to JsonPrimitive(1), "code" to JsonPrimitive(127),
+                    "encodedForm" to JsonPrimitive(16), "form" to JsonPrimitive(16), "offset" to str("0x29"),
+                    "raw" to str(if (following == 0x105) "90000000" else "a0000000"),
+                    "decodedKind" to str("reference"), "decoded" to origin)
+                obj("id" to key, "locator" to where, "parent" to caller, "ancestors" to arr(), "children" to arr(),
+                    "instruction" to JsonNull, "return" to returnAttribute, "attributes" to arr(returnAttribute, originAttribute),
+                    "origins" to arr(origin), "reasonCodes" to arr())
+            } else {
+                val address = A + offset.drop(2).toInt(16)
+                val ordinary = where[0] == str("object")
+                val uncertain = case == "no-pair"
+                val callee = if (address == 0x100) B else C
+                obj("id" to key, "locator" to where, "kind" to str(if (ordinary) "ordinary-direct-call"
+                    else if (uncertain) "possible-transfer" else "return"),
+                    "objectBytes" to if (ordinary) str("e800000000") else JsonNull,
+                    "linkedBytes" to str(if (uncertain) "0fff" else if (!ordinary) "c3"
+                        else if (address == 0x100) "e85b000000" else "e876000000"),
+                    "listingLine" to if (ordinary) JsonPrimitive(if (address == 0x100) 129 else 130) else JsonNull,
+                    "assemblyLine" to if (ordinary) JsonPrimitive(if (address == 0x100) 129 else 130) else JsonNull,
+                    "instruction" to coordinate(address, "elf-va"),
+                    "return" to if (ordinary) coordinate(address + 5, "elf-va") else JsonNull,
+                    "target" to if (ordinary) coordinate(callee, "elf-va") else JsonNull,
+                    "objectReturn" to if (ordinary) str(fixture.hex(address + 5 - A)) else JsonNull,
+                    "objectOwners" to arr(), "linkedOwners" to arr(), "targetSymbols" to arr(),
+                    "relocations" to arr(), "unboundedRelocations" to arr(),
+                    "reasonCodes" to if (ordinary) arr() else arr(str(if (uncertain) "unsupported-encoding" else "unsupported-transfer")))
+            }
+        }
         val bytes = compact(obj("provider" to str("call-pair-same-link-census-v1"), "schemaVersion" to JsonPrimitive(1),
             "role" to str(role), "count" to JsonPrimitive(records.size), "status" to str("complete"),
-            "subject" to arr(str("fixture"), str(case)), "policySha256" to str(fixture.policy),
-            "records" to JsonArray(rows.zip(records).map { (native, id) -> obj("id" to str(id), "locator" to native) })))
-        val id = "oracle-" + sha(compact(arr(str("fixture"), str(case), str(role), str(sha(bytes)))))
-        return Source(role, id, bytes, records, obligations.map { records[ordinals.indexOf(it)] })
+            "subject" to subject, "policySha256" to str(fixture.policy), "readerSha256" to str(reader),
+            "producerSha256" to str(producer), "records" to JsonArray(rows.sortedBy { it.getValue("locator").toString() }),
+            "inputs" to arr(str(if (role == "dwarf") "a/fixture/rich" else "a/fixture/caller.o")),
+            "coverage" to arr(), "gaps" to arr(), "errors" to arr()))
+        val id = "oracle-" + sha(compact(arr(str("source-v1"), subject, str(reader), str(producer),
+            str(fixture.policy), str("oracle"), str(role), str(sha(bytes)))))
+        return Source(subject, role, id, bytes, records, obligations.map { records[ordinals.indexOf(it)] })
     }
 
     private fun material(noPair: Boolean = false, gap: Boolean = false, exclude: Boolean = false,
@@ -79,7 +135,8 @@ class SameLinkSourceJoinTest {
         return Material(rich, oracle, listOf(dwarf, machine), fixture.recovery(stripped, model, sites), claims, gap)
     }
 
-    private data class Projection(val report: JsonObject, val input: ByteArray, val observation: ByteArray)
+    private data class Projection(val report: JsonObject, val input: ByteArray, val observation: ByteArray,
+                                  val fragment: ByteArray, val reportHash: String)
 
     private fun join(material: Material, sourceSeal: String, recoverySeal: String,
                      history: List<SameLinkSourceFixture.Event>,
@@ -121,7 +178,8 @@ class SameLinkSourceJoinTest {
             val raw = row(frozen.rawObservationBytes).rows("records")
             val expectedSequence = List(3) { "function" } + List(raw.size - 6) { "site" } + List(3) { "function-summary" }
             assertEquals(expectedSequence, raw.map { it.text("recordKind") })
-            val fragment = row(frozen.project(boundary))
+            val fragmentBytes = frozen.project(boundary)
+            val fragment = row(fragmentBytes)
             val binding = obj("inputSha256" to str(sha(native.stripped)), "programModelSha256" to str(sha(native.model)),
                 "boundaryObservationSha256" to str(sha(verified.canonicalBytes)), "externalNamespaceSha256" to JsonNull)
             assertEquals(binding, fragment["binding"])
@@ -139,7 +197,7 @@ class SameLinkSourceJoinTest {
                     require(used.add(source.role to record)) { "duplicate-record" }
                     obj("sourceId" to str(source.id), "recordId" to str(record))
                 }.sortedWith(compareBy({ it.text("sourceId") }, { it.text("recordId") }))
-                val id = "site-" + sha(compact(arr(str("group-v1"), claim.native)))
+                val id = "site-" + sha(compact(arr(str("group-v1"), material.source.first().subject, claim.native)))
                 if (owner in boundary.excludedOracleIds) {
                     requireNotNull(owner)
                     exclusions += obj("id" to str(id), "side" to str("oracle"), "ownerId" to str(owner),
@@ -183,7 +241,7 @@ class SameLinkSourceJoinTest {
             for (flag in listOf("productionVerified", "scored", "complete", "releaseEligible", "negativeCoverageAuthenticated",
                 "otherTwinAvailable")) assertEquals(JsonPrimitive(false), result[flag], flag)
             assertEquals("untrusted-population-projection", result.text("authority"))
-            Projection(result, inputBytes, verified.canonicalBytes)
+            Projection(result, inputBytes, verified.canonicalBytes, fragmentBytes, sha(report))
         }
     }
 
@@ -211,6 +269,12 @@ class SameLinkSourceJoinTest {
         assertContentEquals(first.observation, second.observation)
         assertContentEquals(first.input, second.input)
         assertEquals(first.report, second.report)
+        assertEquals(listOf(
+            "d962957dd943a0254524fd7a15ca08a9a442239ef5db94542eae9b839a740086",
+            "7754927a19e83abc831a968539ed62b7e87cf1164559613a7088948b18ea3bc3",
+            "e405c8c4ee763d905869206f960c51a3c86cb811e3aca4e287ff09311e53ef3a",
+            "ef60185d95f5e1d44de0c9ad6dffbb2a2d8d47663a12d2c99f54aa0d42106aed",
+        ), listOf(sha(first.observation), sha(first.fragment), sha(first.input), first.reportHash))
         val swapped = join(material(swap = true))
         expectCounts(swapped, 0, 2, 2, 6, 0)
         assertEquals(JsonPrimitive(2), swapped.report.getValue("outcomes").jsonObject["contradicted"])
