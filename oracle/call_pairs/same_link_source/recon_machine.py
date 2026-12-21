@@ -84,7 +84,8 @@ def listing_rows(elf, listing, assembly):
             continue
         operation = tokens[0]
         if operation.startswith(b".") and operation not in (
-            b".byte", b".value", b".word", b".long", b".quad", b".fill", b".zero", b".space"
+            b".byte", b".value", b".word", b".long", b".quad", b".fill", b".zero", b".space",
+            b".p2align", b".align", b".balign",
         ):
             continue
         require(exact == text.strip(), "listing-mismatch")

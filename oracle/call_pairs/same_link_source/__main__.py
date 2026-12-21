@@ -15,6 +15,7 @@ from .graph import ATTESTATIONS, CHECKS, history_graph
 from .history import CONTROL, OBSERVED, PACKAGES, PROFILE, comparisons, policies, verify_history
 from .inputs import BASE, CELLS, INVENTORIES, POLICY, HistoricalInputs, private_path, read_regular
 from .machine import bounds_metadata, contributions, inspect as inspect_machine, listing_rows
+from .project_text import project as project_assembly
 from .reconcile import census
 from .reconstruction import reconstruct
 from .recon_elf import ReconstructionElf
@@ -28,7 +29,7 @@ KINDS = {"producer": "producer", "elf": "elf-reader", "dwarf": "dwarf-reader",
 
 SHARED_SOURCES = (
     "__main__.py", "canonical.py", "decoder.py", "dwarf.py", "elf.py", "graph.py",
-    "history.py", "inputs.py", "machine.py", "reconcile.py", "supplement.py",
+    "history.py", "inputs.py", "machine.py", "project_text.py", "reconcile.py", "supplement.py",
 )
 MODE_SOURCES = {"producer": (),
                 "reconstruction": ("recon_decode.py", "recon_dwarf.py", "recon_elf.py", "recon_machine.py",
@@ -89,7 +90,7 @@ def environment(mode):
         native.setdefault("producer", set()).update(_native_files(path))
     role_sources = {
         "producer": sources | historical, "elf": {HERE / "elf.py"}, "dwarf": {HERE / "dwarf.py"},
-        "machine": {HERE / file for file in ("machine.py", "decoder.py", "elf.py")},
+        "machine": {HERE / file for file in ("machine.py", "decoder.py", "elf.py", "project_text.py")},
     }
     if mode == "reconstruction":
         role_sources["elf"].add(HERE / "recon_elf.py")
@@ -260,10 +261,14 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
                     for section in forbidden if section.size
                     for start, end in bounds), "unauthorized-access")
         projected[name] = reader(ProjectedBytes.from_bytes(raw, bounds), work[name])
-    listings = {name: read_listing(
-        projected[name], *(inputs.tree("original", "acceptance/" + prefix + name.removesuffix(".o") + suffix)
-                           for suffix in (".lst", ".s")))
-        for name in ("caller.o", "callees.o")}
+    listings, text_access = {}, {}
+    for name in ("caller.o", "callees.o"):
+        listing, assembly, access = project_assembly(projected[name], *(
+            inputs.tree("original", "acceptance/" + prefix + name.removesuffix(".o") + suffix)
+            for suffix in (".lst", ".s")
+        ))
+        listings[name] = read_listing(projected[name], listing, assembly)
+        text_access[name] = access
     machine_places = read_contributions(projected, map_bytes)
     machine_result = inspect_machine(projected, machine_places, listings, engine, binary, scratch, named, machine_inputs)
     machine = census(subject, "machine", identity(graph.identities["machine"], graph.artifacts), producer,
@@ -332,8 +337,10 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
     return {"manifest.json": manifest, "image.json": image, "dwarf.json": typed, "machine.json": machine,
             "capture-comparisons.json": differences,
             "provenance-gaps.json": {"missingLinkInputs": sorted(graph.missing_link_inputs)},
-            "projected-access.json": {name: sorted({tuple(pair) for pair in elf.view.access})
-                                      for name, elf in projected.items()}}
+            "projected-access.json": {
+                "elf": {name: sorted({tuple(pair) for pair in elf.view.access}) for name, elf in projected.items()},
+                "assembly": text_access,
+            }}
 
 
 def _freeze(path, records):
@@ -425,6 +432,9 @@ def _comparison_documents(name, documents, left_map, right_map):
                               for error in doc["errors"]]}
             for doc, pin in zip(documents, (left_map, right_map), strict=True)
         ]
+    if name == "projected-access.json":
+        both = {mode: doc["elf"] for mode, doc in zip(TOOLS, documents, strict=True)}
+        return [doc | {"elf": both} for doc in documents]
     return documents
 
 
@@ -491,7 +501,7 @@ def _compare(args, context, scratch):
     report = {}
     for cell in CELLS:
         for name in ("manifest.json", "image.json", "dwarf.json", "machine.json", "capture-comparisons.json",
-                     "provenance-gaps.json"):
+                     "provenance-gaps.json", "projected-access.json"):
             documents = [parse(read_regular(path / cell / name)) for path in (args.out, args.other)]
             left, right = _comparison_documents(name, documents,
                                                 *(frozen["cells"][cell] for frozen in modes.values()))

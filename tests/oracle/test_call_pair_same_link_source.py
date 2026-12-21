@@ -20,6 +20,7 @@ from oracle.call_pairs.same_link_source.graph import link_input_path
 from oracle.call_pairs.same_link_source import supplement
 from oracle.call_pairs.same_link_source import machine as machine_reader
 from oracle.call_pairs.same_link_source.__main__ import _conflict_present
+from oracle.call_pairs.same_link_source.project_text import project as project_assembly
 from oracle.call_pairs.same_link_source.reconcile import (
     Facts, census, coalesce, gap_rows, reconcile, span,
 )
@@ -283,6 +284,23 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
         load_gap, = (row for row in machine["gaps"] if row["range"]["axis"] == "linked-load")
         self.assertEqual(load_gap["range"], span("linked-load", RICH, 0, 0, 0x80))
         self.assertEqual((load_gap["reason"], load_gap["count"]), ("unclaimed-range", None))
+
+    def test_emitted_alignment_bytes_remain_in_both_coverage_views(self):
+        _, _, machine, _, _, _ = self.run_both({"assembler_align": True})
+        self.assertIn(span("object-section", "a/fixture/callees.o", 2, 0, 0x21), machine["coverage"])
+        self.assertIn(span("linked-section", RICH, 3, 0xe0, 0x101), machine["coverage"])
+
+    def test_text_projection_excludes_debug_content_and_keeps_native_lines(self):
+        raw, _ = fixtures.build()
+        elf = Elf.full(raw["caller.o"], "a/fixture/caller.o")
+        assembly = b'.text\n.loc 1 7\n.section .debug_info\n.byte 0x99\n.text\nret\n'
+        listing = b'    2              \t.loc 1 7\n    4 0000 99       \t.byte 0x99\n    6 008a C3       \tret\n'
+        code_listing, code_assembly, recorded = project_assembly(elf, listing, assembly)
+        self.assertEqual(code_assembly.splitlines(), [b".text", b"", b"", b"", b".text", b"ret"])
+        self.assertEqual(recorded["listingLines"], [3])
+        self.assertEqual(recorded["assemblyLines"], [1, 5, 6])
+        self.assertEqual([row[2:4] for row in machine_reader.listing_rows(elf, code_listing, code_assembly)[2]],
+                         [[3, 6]])
 
     def test_no_pair_checks_the_predecessor_without_guessing_a_call(self):
         for case, options in POSSIBLE.items():

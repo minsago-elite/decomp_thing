@@ -118,7 +118,7 @@ def build(sites=None, obj_relocs=None, extra_obj_relocs=(), dyn_relocs=None, pac
           a_bytes=None, omit_listing_offsets=(), named_caller="A", dwarf_kwargs=None, strip_edits=None,
           obj_a_bytes=None, listing_text_overrides=None, extra_symbols=(), symbol_flags=None, map_dup=False,
           map_size=None, image_bias=0, possible=False, overlapping_load=False, selected_geometry=False,
-          no_pair_opcode=b"\x0f\x0b"):
+          no_pair_opcode=b"\x0f\x0b", assembler_align=False):
     """Return ``(files, meta)`` for the adjacent fixture; *files* maps artifact path to bytes."""
     sites = default_sites() if sites is None else sites
     if possible:
@@ -251,9 +251,10 @@ def build(sites=None, obj_relocs=None, extra_obj_relocs=(), dyn_relocs=None, pac
             run = []
         line += 1
     caller_lst = B.listing(rows)
-    callees_s = b"\t.text\n\t.globl B\nB:\n\tret\n\t.fill 31,1,0x90\n\t.globl C\nC:\n\tret\n"
+    fill = "\t.p2align 5, 0x90" if assembler_align else "\t.fill 31,1,0x90"
+    callees_s = ("\t.text\n\t.globl B\nB:\n\tret\n" + fill + "\n\t.globl C\nC:\n\tret\n").encode()
     callees_lst = B.listing([(1, None, None, "\t.text"), (2, None, None, "\t.globl B"), (3, None, None, "B:"),
-                             (4, 0, b"\xc3", "\tret"), (5, 1, b"\x90" * 31, "\t.fill 31,1,0x90"),
+                             (4, 0, b"\xc3", "\tret"), (5, 1, b"\x90" * 31, fill),
                              (6, None, None, "\t.globl C"), (7, None, None, "C:"), (8, 0x20, b"\xc3", "\tret")],
                             header="GAS LISTING callees.s \t\t\tpage 1")
     map_lines = ["Archive member included to satisfy reference by file (symbol)", "", "Discarded input sections",
