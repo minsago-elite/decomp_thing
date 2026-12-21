@@ -300,6 +300,8 @@ object OracleSchemas {
     private val SUPPORTED_NAMES: Set<String> = Collections.unmodifiableSet(sortedSetOf(
         "behavior-corpus",
         "behavior-corpus-report",
+        "behavior-revision-candidate-observations-v1",
+        "behavior-revision-mismatch-ledger-v1",
         "bounded-shard-index",
         "build-record",
         "clang-diagnostic-matrix",

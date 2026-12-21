@@ -1,7 +1,7 @@
 {
   "historicalStartingCount": 43,
   "kind": "kotlin-oracle-schema-inventory",
-  "schemaCount": 83,
+  "schemaCount": 85,
   "schemaInventoryVersion": 1,
   "schemas": [
     {
@@ -21,6 +21,24 @@
       "path": "oracle/behavior-corpus-report.schema.json",
       "registration": "shared-kotlin",
       "schemaSha256": "563502dc0f873a7f49f84ca09a97ad0d33f0674dcfe96cb0498f543ee44450b2"
+    },
+    {
+      "formatVersions": [
+        1
+      ],
+      "name": "behavior-revision-candidate-observations-v1",
+      "path": "oracle/behavior-revision-candidate-observations-v1.schema.json",
+      "registration": "shared-kotlin",
+      "schemaSha256": "426f2fb3eaf18b189887cfde971a6da116afc1708f9397d8bff98f999fe8f04f"
+    },
+    {
+      "formatVersions": [
+        1
+      ],
+      "name": "behavior-revision-mismatch-ledger-v1",
+      "path": "oracle/behavior-revision-mismatch-ledger-v1.schema.json",
+      "registration": "shared-kotlin",
+      "schemaSha256": "c61dd508ab9fa3e2008e28d397098c4964ec4233099548362c474a7600635c58"
     },
     {
       "formatVersions": [
@@ -760,5 +778,5 @@
       "scopeNote": "Retained format; no current Kotlin OracleSchemas consumer is registered for it."
     }
   ],
-  "sharedCatalogCount": 79
+  "sharedCatalogCount": 81
 }
