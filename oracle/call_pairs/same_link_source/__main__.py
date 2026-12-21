@@ -15,8 +15,9 @@ from .elf import Elf, ProjectedBytes, relocation_key
 from .graph import ATTESTATIONS, CHECKS, history_graph
 from .history import CONTROL, OBSERVED, PACKAGES, PROFILE, comparisons, policies, verify_history
 from .inputs import CELLS, POLICY, HistoricalInputs, private_path, read_regular
-from .machine import bounds_metadata, contributions, inspect as inspect_machine
+from .machine import bounds_metadata, contributions, inspect as inspect_machine, listing_rows
 from .reconcile import census
+from .reconstruction import reconstruct
 
 HERE = Path(__file__).resolve().parent
 CHECKOUT = HERE.parents[2]
@@ -210,11 +211,23 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
     typed = census(subject, "dwarf", identity(graph.identities["dwarf"], graph.artifacts), producer,
                    POLICY, dwarf_inputs, rows, coverage, gaps, errors)
     machine_inputs = evidence["inspection"]["machine"]
-    projected = {name: Elf(ProjectedBytes.from_bytes(raw, inputs.ranges[prefix + name]), work[name])
-                 for name, raw in images_raw.items()}
-    listings = {name: tuple(inputs.tree("original", "acceptance/" + prefix + name.removesuffix(".o") + suffix)
-                            for suffix in (".lst", ".s")) for name in ("caller.o", "callees.o")}
-    machine_result = inspect_machine(projected, map_bytes, listings, engine, binary, scratch, named, machine_inputs)
+    projected = {}
+    for name, raw in images_raw.items():
+        bounds = inputs.ranges[prefix + name]
+        debug = {section.index for section in full[name].sections
+                 if section.name.startswith((b".debug", b".zdebug", b".gnu_debug"))}
+        forbidden = [section for section in full[name].sections if section.index in debug
+                     or section.type in (4, 9, 19) and section.info in debug]
+        require(all(end <= section.offset or section.offset + section.size <= start
+                    for section in forbidden if section.size
+                    for start, end in bounds), "unauthorized-access")
+        projected[name] = Elf(ProjectedBytes.from_bytes(raw, bounds), work[name])
+    listings = {name: listing_rows(
+        projected[name], *(inputs.tree("original", "acceptance/" + prefix + name.removesuffix(".o") + suffix)
+                           for suffix in (".lst", ".s")))
+        for name in ("caller.o", "callees.o")}
+    machine_places = contributions(projected, map_bytes)
+    machine_result = inspect_machine(projected, machine_places, listings, engine, binary, scratch, named, machine_inputs)
     machine = census(subject, "machine", identity(graph.identities["machine"], graph.artifacts), producer,
                      POLICY, machine_inputs, machine_result.rows, machine_result.coverage, machine_result.gaps,
                      machine_result.errors)
@@ -244,8 +257,9 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
         header[role] = {"artifact": artifact,
                         "id": source_id(subject, data["readerSha256"], producer, POLICY, role, raw),
                         "reader": role, "producer": "producer", "role": role}
-    edges, groups, dispositions = reconcile(subject, typed, machine, facts | machine_result.facts,
-                                             base=int(image["imageBase"], 16), covered=covered)
+    associate = reconcile if mode == "producer" else reconstruct
+    edges, groups, dispositions = associate(subject, typed, machine, facts | machine_result.facts,
+                                            base=int(image["imageBase"], 16), covered=covered)
     comparisons_status, differences = comparisons(inputs, cell)
     failed = {"dwarf-census": typed["status"] != "complete", "machine-census": machine["status"] != "complete",
               "association": any(e["status"] == "conflict" for e in edges)
@@ -313,7 +327,7 @@ def _normalize(document):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("seal", "run", "compare"))
+    parser.add_argument("action", choices=("seal", "run", "verify", "compare"))
     parser.add_argument("--inputs", type=private_path)
     parser.add_argument("--map", type=private_path)
     parser.add_argument("--map-sha256")
@@ -346,19 +360,37 @@ def main(argv=None):
         return 0
     stored = read_regular(args.map)
     require(digest(stored) == args.map_sha256 and stored == canonical(frozen), "map identity differs")
-    require(args.out is not None and not args.out.exists(), "fresh output directory required")
+    verify = args.action == "verify"
+    require(args.out is not None and args.out.exists() == verify,
+            "verification requires a retained output, production requires a fresh output directory")
     failures = {}
     for cell in CELLS:
         try:
             values, evidence = graphs[cell]
             documents = _run_cell(context, values, evidence, cell, args.mode, binary, engine, scratch)
-            _write(args.out / cell, documents)
+            if verify:
+                directory = args.out / cell
+                require({path.name for path in directory.iterdir()} == documents.keys(),
+                        "retained output file set differs")
+                changed = [name for name, document in documents.items()
+                           if read_regular(directory / name) != canonical(document)]
+                if changed:
+                    failures[cell] = ["replay-mismatch " + name for name in sorted(changed)]
+            else:
+                _write(args.out / cell, documents)
             for role in ("dwarf", "machine"):
                 if documents[f"{role}.json"]["status"] != "complete":
                     failures.setdefault(cell, []).append(role + ": inspection-failed")
         except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
             failures[cell] = [str(exc)]
-    _freeze(args.out / "failures.json", failures) if args.out.exists() else _write(args.out, {"failures.json": failures})
+    if verify:
+        require({path.name for path in args.out.iterdir()} == set(CELLS) | {"failures.json"},
+                "retained cell set differs")
+        require(parse(read_regular(args.out / "failures.json")) == {}, "retained replay reported abstentions")
+    elif args.out.exists():
+        _freeze(args.out / "failures.json", failures)
+    else:
+        _write(args.out, {"failures.json": failures})
     print(canonical(failures).decode(), end="")
     return 1 if failures else 0
 

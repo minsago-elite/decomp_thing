@@ -14,6 +14,8 @@ from oracle.call_pairs.same_link_source.reconcile import (
     Facts, census, coalesce, gap_rows, reconcile, span,
 )
 
+from oracle.call_pairs.same_link_source.reconstruction import reconstruct
+
 SUBJECT = ["fixture", "adjacent"]
 POLICY = "0" * 64
 RICH = "a/fixture/rich"
@@ -76,10 +78,14 @@ class SameLinkSourceTest(unittest.TestCase):
             self.facts[row["id"]] = Facts((5, 1), OWNER, 0x180, True, FACTS.extent, (RICH,))
 
     def join(self, typed_rows=None, machine_rows=None, *, failed=False, unavailable=False, covered=True):
-        return reconcile(SUBJECT, None if unavailable else docs("dwarf", self.typed if typed_rows is None else typed_rows,
-                                                                  failed=failed),
-                         docs("machine", self.machine if machine_rows is None else machine_rows),
-                         self.facts, covered=lambda *_: covered)
+        typed_doc = None if unavailable else docs("dwarf", self.typed if typed_rows is None else typed_rows,
+                                                    failed=failed)
+        machine_doc = docs("machine", self.machine if machine_rows is None else machine_rows)
+        def coverage(*_):
+            return covered
+        output = reconcile(SUBJECT, typed_doc, machine_doc, self.facts, covered=coverage)
+        self.assertEqual(output, reconstruct(SUBJECT, typed_doc, machine_doc, self.facts, covered=coverage))
+        return output
 
     def test_canonical_control_and_closed_parsing(self):
         identities = [

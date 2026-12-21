@@ -7,10 +7,9 @@ import re
 from .canonical import off, require, rid
 from .decoder import classify, decode, immediate
 from .elf import intersect_relocations, relocation_key
-from .reconcile import CALLS, Facts, complement, span
+from .reconcile import CALLS, Facts, complement, span, union
 
 OBJECTS = ("caller.o", "callees.o")
-_EXECUTABLE_NAMES = (b".text", b".init", b".fini", b".plt")
 _MAP_START = b"Linker script and memory map"
 _MAP_OUTPUT = re.compile(rb"^(\.[^\s]+)\s+0x[0-9a-f]+(?:\s+0x[0-9a-f]+)?\s*$")
 _MAP_INPUT = re.compile(rb"^\s+(\.[^\s]+)\s+(0x[0-9a-f]+)\s+(0x[0-9a-f]+)\s+(\S+)\s*$")
@@ -167,7 +166,7 @@ def _target_symbol(images, symbols, raw_name, address):
                         and candidates[0].section < len(images["rich"].sections) else None)
 
 
-def _record(images, symbols, object_reloc, final_reloc, unbounded, cell, data,
+def _record(images, symbols, object_reloc, final_reloc, unbounded, cell,
             object_row, linked_row, object_next, linked_next, place, named, evidence):
     name, source, line = cell
     obj, rich, stripped = images[name], images["rich"], images["stripped"]
@@ -268,10 +267,9 @@ class Inspection:
     placements: list
 
 
-def inspect(images, map_bytes, listings, engine, tool, scratch, named, evidence):
+def inspect(images, placements, listings, engine, tool, scratch, named, evidence):
     """Read only projected ELF views and exact executable listing and contribution spans."""
     rich, stripped = images["rich"], images["stripped"]
-    placements = contributions(images, map_bytes)
     result = Inspection([], {}, [], [], [], {}, placements)
     symbols = {name: list(elf.symbols()) for name, elf in images.items() if name != "stripped"}
     final_rows, final_unknown = [], []
@@ -282,7 +280,7 @@ def inspect(images, map_bytes, listings, engine, tool, scratch, named, evidence)
     linked_coverage = defaultdict(list)
     for name in OBJECTS:
         obj = images[name]
-        listed = listing_rows(obj, *listings[name])
+        listed = listings[name]
         sections = [section for section in obj.sections if section.executable]
         object_rows, object_unknown = obj.relocations({section.index for section in sections})
         for section in sections:
@@ -297,7 +295,6 @@ def inspect(images, map_bytes, listings, engine, tool, scratch, named, evidence)
             if place is None:
                 result.gaps.append((span("object-section", obj.file, section.index, 0, section.size),
                                     "unplaced-range"))
-            from .reconcile import union
             for lower, upper in union(intervals):
                 interval = span("object-section", obj.file, section.index, lower, upper)
                 try:
@@ -327,7 +324,7 @@ def inspect(images, map_bytes, listings, engine, tool, scratch, named, evidence)
                         linked = final.get(row.address + place.start) if place else None
                         record, facts = _record(
                             images, symbols, reloc, final_rows, final_unknown + object_unknown,
-                            (name, section, source_lines.get(row.address)), object_code,
+                            (name, section, source_lines.get(row.address)),
                             row, linked, row.end if row.end in starts else None,
                             linked.end if linked and linked.end in final else None, place, named, evidence,
                         )

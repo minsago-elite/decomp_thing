@@ -1,6 +1,7 @@
 """Immediate-data provenance graph for one retained attempt."""
 
 from dataclasses import dataclass, field
+from posixpath import normpath
 
 from .canonical import aid, commitment, digest, installed_path, load, require
 from .history import CONTROL, OBSERVED, PACKAGES, POLICY_PATH, PROFILE, PROCEDURE, REGISTRATION_PATH
@@ -193,11 +194,21 @@ def history_graph(inputs, cell, base, lock, profile, effective, observed, enviro
             resolved = lock["lookup"][driver]["link_inputs"]
             child = steps[-1]
             installed_link = []
-            for value in child["argv"]:
-                if value.startswith("/") and PathName(value) in resolved:
-                    guest = resolved[PathName(value)]
-                    require(guest in installed, "missing actual installed input")
-                    installed_link.append(installed[guest])
+            runtime_aliases = lock["runtime"][lock["tools"]["/usr/bin/ld.bfd"]]
+            map_bytes = archive[prefix + "work/link.map"]
+            link_loads = [line.removeprefix(b"LOAD ").decode("ascii") for line in map_bytes.splitlines()
+                          if line.startswith(b"LOAD ")]
+            require(all(name in link_loads for name in row["inputs"]), "missing linked object")
+            for value in link_loads:
+                if not value.startswith("/"):
+                    require(value in row["inputs"], "unbound link-map input")
+                    continue
+                normalized = normpath(value)
+                usr = "/usr" + normalized if normalized.startswith(("/lib/", "/lib64/")) else normalized
+                basename = value.rsplit("/", 1)[-1]
+                guest = resolved.get(basename, runtime_aliases.get(normalized, usr))
+                require(guest in installed, "missing actual installed input")
+                installed_link.append(installed[guest])
             incoming = _ordered([*incoming, *installed_link])
             outputs = [produced(name, [*incoming, stderr, installed[child["canonical"]]])
                        for name in ("rich", "link.map")]
@@ -236,6 +247,3 @@ def history_graph(inputs, cell, base, lock, profile, effective, observed, enviro
               "attemptStatus": "complete", "rich": work["rich"], "stripped": work["stripped"]}
     return graph, header, work, base_ids, external, signed, diagnostics
 
-
-def PathName(path):
-    return path.rsplit("/", 1)[-1]
