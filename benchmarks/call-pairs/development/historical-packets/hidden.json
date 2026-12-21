@@ -1,0 +1,154 @@
+{
+  "ambiguous-alias": {
+    "callSiteRecords": [],
+    "group": "hidden-group-2",
+    "otherOpinion": "unseen-opinion-15",
+    "stipulation": "no-stipulation",
+    "syntheticName": "PRIVATE_SYMBOL_15",
+    "syntheticPath": "synthetic/private/object-15.o",
+    "testedPrediction": true
+  },
+  "backward-call": {
+    "callSiteRecords": [],
+    "group": "hidden-group-1",
+    "otherOpinion": "unseen-opinion-13",
+    "stipulation": "stipulated-ordinary-call",
+    "syntheticName": "PRIVATE_SYMBOL_13",
+    "syntheticPath": "synthetic/private/object-13.o",
+    "testedPrediction": false
+  },
+  "boundary-conflict": {
+    "callSiteRecords": [],
+    "group": "hidden-group-2",
+    "otherOpinion": "unseen-opinion-14",
+    "stipulation": "no-stipulation",
+    "syntheticName": "PRIVATE_SYMBOL_14",
+    "syntheticPath": "synthetic/private/object-14.o",
+    "testedPrediction": true
+  },
+  "disputed": {
+    "callSiteRecords": [],
+    "group": "hidden-group-2",
+    "otherOpinion": "unseen-opinion-5",
+    "stipulation": "no-stipulation",
+    "syntheticName": "PRIVATE_SYMBOL_5",
+    "syntheticPath": "synthetic/private/object-5.o",
+    "testedPrediction": false
+  },
+  "embedded": {
+    "callSiteRecords": [],
+    "group": "hidden-group-0",
+    "otherOpinion": "unseen-opinion-3",
+    "stipulation": "stipulated-no-ordinary-call",
+    "syntheticName": "PRIVATE_SYMBOL_3",
+    "syntheticPath": "synthetic/private/object-3.o",
+    "testedPrediction": false
+  },
+  "endpoints-alone": {
+    "callSiteRecords": [],
+    "group": "hidden-group-1",
+    "otherOpinion": "unseen-opinion-7",
+    "stipulation": "no-stipulation",
+    "syntheticName": "PRIVATE_SYMBOL_7",
+    "syntheticPath": "synthetic/private/object-7.o",
+    "testedPrediction": false
+  },
+  "fragment-end": {
+    "callSiteRecords": [],
+    "group": "hidden-group-2",
+    "otherOpinion": "unseen-opinion-11",
+    "stipulation": "no-stipulation",
+    "syntheticName": "PRIVATE_SYMBOL_11",
+    "syntheticPath": "synthetic/private/object-11.o",
+    "testedPrediction": false
+  },
+  "genuine-negative": {
+    "callSiteRecords": [],
+    "group": "hidden-group-2",
+    "otherOpinion": "unseen-opinion-2",
+    "stipulation": "stipulated-no-ordinary-call",
+    "syntheticName": "PRIVATE_SYMBOL_2",
+    "syntheticPath": "synthetic/private/object-2.o",
+    "testedPrediction": true
+  },
+  "incomplete-caller": {
+    "callSiteRecords": [],
+    "group": "hidden-group-1",
+    "otherOpinion": "unseen-opinion-4",
+    "stipulation": "no-stipulation",
+    "syntheticName": "PRIVATE_SYMBOL_4",
+    "syntheticPath": "synthetic/private/object-4.o",
+    "testedPrediction": true
+  },
+  "inline-repeat": {
+    "callSiteRecords": [
+      {
+        "returnRva": 4101
+      }
+    ],
+    "group": "hidden-group-0",
+    "otherOpinion": "unseen-opinion-0",
+    "stipulation": "stipulated-ordinary-call",
+    "syntheticName": "PRIVATE_SYMBOL_0",
+    "syntheticPath": "synthetic/private/object-0.o",
+    "testedPrediction": true
+  },
+  "jump-only": {
+    "callSiteRecords": [],
+    "group": "hidden-group-0",
+    "otherOpinion": "unseen-opinion-12",
+    "stipulation": "stipulated-no-ordinary-call",
+    "syntheticName": "PRIVATE_SYMBOL_12",
+    "syntheticPath": "synthetic/private/object-12.o",
+    "testedPrediction": true
+  },
+  "return-boundary": {
+    "callSiteRecords": [
+      {
+        "returnRva": 6405
+      }
+    ],
+    "group": "hidden-group-0",
+    "otherOpinion": "unseen-opinion-9",
+    "stipulation": "stipulated-ordinary-call",
+    "syntheticName": "PRIVATE_SYMBOL_9",
+    "syntheticPath": "synthetic/private/object-9.o",
+    "testedPrediction": false
+  },
+  "split": {
+    "callSiteRecords": [],
+    "group": "hidden-group-1",
+    "otherOpinion": "unseen-opinion-1",
+    "stipulation": "stipulated-ordinary-call",
+    "syntheticName": "PRIVATE_SYMBOL_1",
+    "syntheticPath": "synthetic/private/object-1.o",
+    "testedPrediction": false
+  },
+  "unstable": {
+    "callSiteRecords": [],
+    "group": "hidden-group-0",
+    "otherOpinion": "unseen-opinion-6",
+    "stipulation": "no-stipulation",
+    "syntheticName": "PRIVATE_SYMBOL_6",
+    "syntheticPath": "synthetic/private/object-6.o",
+    "testedPrediction": true
+  },
+  "unsupported-prefix": {
+    "callSiteRecords": [],
+    "group": "hidden-group-1",
+    "otherOpinion": "unseen-opinion-10",
+    "stipulation": "no-stipulation",
+    "syntheticName": "PRIVATE_SYMBOL_10",
+    "syntheticPath": "synthetic/private/object-10.o",
+    "testedPrediction": true
+  },
+  "withheld": {
+    "callSiteRecords": [],
+    "group": "hidden-group-2",
+    "otherOpinion": "unseen-opinion-8",
+    "stipulation": "no-stipulation",
+    "syntheticName": "PRIVATE_SYMBOL_8",
+    "syntheticPath": "synthetic/private/object-8.o",
+    "testedPrediction": true
+  }
+}
