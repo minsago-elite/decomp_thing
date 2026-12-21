@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 import shlex
 import struct
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -14,13 +16,14 @@ from unittest.mock import call, patch
 from oracle.call_pairs.capture_comparison import audit as replay
 from oracle.call_pairs.capture_comparison.audit import command_comparison, listing_text
 from oracle.call_pairs.capture_comparison.collection import (
-    effective_commands, verify_steps,
+    effective_commands, tool_bindings, verify_steps,
 )
 from oracle.call_pairs.capture_comparison.images import compare_images, elf_records, image
 from oracle.call_pairs.capture_comparison.original import (
     inventory_bytes, tree_inventory, verify_inventory, verify_original,
 )
 from oracle.call_pairs.capture_comparison.plan import VARIANTS, recipe
+from oracle.call_pairs.compiler_controls.__main__ import call_cells
 from oracle.call_pairs.compiler_controls.capture import (
     DATA, file_identity, inventory, recipe as original_recipe, registered_control, sandbox_command,
 )
@@ -78,6 +81,54 @@ class ScratchTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(dir=scratch, prefix="capture-comparison-test-")
         self.addCleanup(temp.cleanup)
         self.scratch = Path(temp.name)
+
+
+class CommandLineTests(ScratchTest):
+    def setUp(self):
+        super().setUp()
+        self.paths = [self.scratch / name for name in (
+            "original", "manifest", "matrix", "measured_root", "measured_receipt",
+            "repeat_root", "repeat_receipt")]
+        self.inspection = self.scratch / "inspection"
+
+    def invoke(self, action, *arguments):
+        return subprocess.run([sys.executable, "-B", "-m", "oracle.call_pairs.capture_comparison",
+                               action, *arguments], cwd=_BUILD.parent, capture_output=True,
+                              text=True, check=False, timeout=10)
+
+    def assert_unavailable(self, result, reason):
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(reason, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(self.inspection.exists())
+        self.assertFalse(self.paths[2].exists())
+
+    def test_symlinked_original_and_manifest_are_cli_errors(self):
+        for index in (0, 1):
+            with self.subTest(argument=self.paths[index].name):
+                target = self.scratch / ("target-" + self.paths[index].name)
+                if index == 0:
+                    target.mkdir()
+                else:
+                    target.write_text("{}\n")
+                self.paths[index].symlink_to(target)
+                self.assert_unavailable(self.invoke("audit", *self.paths, "--inspection", self.inspection),
+                                        "path must not be a symlink")
+                self.paths[index].unlink()
+
+    def test_unsafe_path_and_malformed_arguments_are_cli_errors(self):
+        self.assert_unavailable(self.invoke("audit", "README.md", *self.paths[1:],
+                                            "--inspection", self.inspection), "path must be under")
+        self.assert_unavailable(self.invoke("audit", *self.paths, "--inspection"),
+                                "expected one argument")
+        loop = self.scratch / "loop"
+        loop.symlink_to(loop)
+        self.assert_unavailable(self.invoke("audit", *self.paths, "--inspection", loop / "inspection"),
+                                "loop")
+
+    def test_run_rejects_historical_option_before_reading_inputs(self):
+        self.assert_unavailable(self.invoke("run", *self.paths, "--historical-matrix-sha256", "a" * 64),
+                                "--historical-matrix-sha256 requires audit")
 
 
 class ImageTests(ScratchTest):
@@ -308,6 +359,31 @@ class ProvenanceTests(ScratchTest):
         with self.assertRaisesRegex(VerificationError, "missing"):
             verify_steps(self.scratch, capture, steps, self.expected, root, work)
 
+    def test_malformed_retained_steps_and_records_fail_verification(self):
+        capture, steps, root, work = self._retained_attempt()
+        verify_steps(self.scratch, capture, steps, self.expected, root, work)
+        for value in (None, {"step": {}}, "steps", [None], ["step"]):
+            with self.subTest(steps=value), self.assertRaisesRegex(VerificationError, "malformed capture ledger"):
+                verify_steps(self.scratch, {**capture, "steps": value}, steps, self.expected, root, work)
+
+        stage, *_ = steps[0]
+        for name, value, reason in (
+            ("plan.json", None, "expected a JSON object"),
+            (f"{stage}.invocation.json", [], "expected a JSON object"),
+            (f"{stage}.result.json", None, "expected a JSON object"),
+            (f"{stage}.result.json", {"start": "start", "returncode": False},
+             "mismatched or unsuccessful invocation"),
+        ):
+            with self.subTest(file=name, value=value):
+                path = self.scratch / name
+                original = path.read_bytes()
+                if isinstance(value, dict):
+                    value = {**json.loads(original), **value}
+                path.write_text(json.dumps(value))
+                with self.assertRaisesRegex(VerificationError, reason):
+                    verify_steps(self.scratch, capture, steps, self.expected, root, work)
+                path.write_bytes(original)
+
     def test_manifest_rejects_missing_same_size_mutation_and_symlink(self):
         base = self.scratch / "original"
         base.mkdir()
@@ -345,6 +421,51 @@ class ProvenanceTests(ScratchTest):
             evidence.unlink()
             with self.assertRaisesRegex(VerificationError, "missing, changed or unexpected original"):
                 verify_original(base, manifest, self.expected, self.pin, self.control)
+
+    def test_original_verifier_rejects_malformed_retained_containers(self):
+        base = self.scratch / "original"
+        manifest = self.scratch / "manifest.json"
+        pins = self.scratch / "pins.json"
+        cells = [name for name, _, _ in call_cells(self.control)]
+        name, driver, cell = next(call_cells(self.control))
+        summary = base / "inspection/summary.json"
+        review = base / "inspection" / name / "cell.json"
+        attempt = base / name / "measured"
+        review.parent.mkdir(parents=True)
+        attempt.mkdir(parents=True)
+        write_new(summary, dict.fromkeys(cells, "diagnostic"))
+        checkout = _BUILD.parent
+        argv = [str(checkout / "oracle/call_pairs/compiler_controls/__main__.py"), "run",
+                str(base), *[str(self.scratch / name) for name in ("root", "receipt", "fresh", "fresh-receipt")]]
+        run = {"argv": argv, "cells": cells, "variants": replay.ORIGINAL_VARIANTS}
+        bindings = tool_bindings(self.expected, self.pin, self.control, self.expected["lookup"][driver]["driver"])
+        files = bindings.pop("sources")
+        capture = {**bindings, "status": "captured", "driver": driver, "optimization": cell["optimization"],
+                   "variant": "measured", "files": files, "root": argv[3], "receipt": argv[4]}
+        reviewed = {"fixture_conclusion": "diagnostic", "attempts": {}}
+        cases = (
+            (None, reviewed, capture, "expected a JSON object"),
+            ({**run, "argv": None}, reviewed, capture, "unexpected original invocation"),
+            (run, {**reviewed, "attempts": []}, capture, "malformed original per-attempt inspection"),
+            (run, reviewed, {**capture, "files": None}, "source differs"),
+            (run, reviewed, {**capture, "receipt_identity": None}, "malformed original receipt"),
+            (run, reviewed, {**capture, "receipt_identity": {"size": [], "sha256": "a" * 64}},
+             "malformed original receipt"),
+        )
+        for run_data, review_data, capture_data, reason in cases:
+            with self.subTest(reason=reason):
+                for path, data in ((base / "run.json", run_data), (review, review_data),
+                                   (attempt / "capture.json", capture_data)):
+                    path.write_text(json.dumps(data))
+                entries = tree_inventory(base)
+                manifest.write_bytes(inventory_bytes(entries))
+                pins.write_text(json.dumps({"inventory": file_identity(manifest), "inventory_records": len(entries),
+                                            "inventory_total_bytes": sum(row[0] for row in entries.values()),
+                                            "work_records": 0, "inspection_summary": file_identity(summary),
+                                            "work_inventory_sha256": hashlib.sha256(b"{}\n").hexdigest()}))
+                with patch("oracle.call_pairs.capture_comparison.original.PINS", pins):
+                    with self.assertRaisesRegex(VerificationError, reason):
+                        verify_original(base, manifest, self.expected, self.pin, self.control)
 
     def test_listing_and_placement_require_unambiguous_contemporaneous_input(self):
         fixtures = json.loads((DATA / "coordinate-cases.json").read_text())
@@ -522,6 +643,23 @@ class AuditVerdictTests(ScratchTest):
         report = self.assert_verdict(self.exercise(short_census=True), "unavailable", "unavailable", equal=True)
         self.assertEqual(report["outcome"]["reason"], "machine call census incomplete")
 
+    def test_typed_observation_disagreement_makes_equal_images_unavailable(self):
+        control = self.observation("complete")
+        disagreement = copy.deepcopy(control)
+        disagreement["call_evidence"]["raw_sites"][0]["return_pc"] += 1
+        for variant in ("measured", "TLM", "TLM-repeat"):
+            with self.subTest(variant=variant):
+                self.args.inspection = self.scratch / f"inspection-{variant}"
+
+                def observe(mode):
+                    return disagreement if mode == variant else control
+
+                self.inspect_original.side_effect = lambda args, name, effective, mode, *rest: observe(mode)
+                self.inspect_matrix.side_effect = lambda args, name, driver, cell, mode, *rest, **kw: observe(mode)
+                report = self.assert_verdict(self.audit(), "unavailable", "unavailable", equal=True)
+                self.assertEqual(report["outcome"]["reason"],
+                                 "same-link call observations differ across original, frozen run and repeat")
+
     def test_moved_target_makes_a_literal_difference_unavailable(self):
         report = self.assert_verdict(self.exercise(descriptor_changed=True, moved_target=True),
                                      "unavailable", "unavailable", equal=False)
@@ -553,3 +691,23 @@ class AuditVerdictTests(ScratchTest):
         self.inspect_original.assert_not_called()
         self.inspect_matrix.assert_not_called()
         self.assertFalse(self.args.inspection.exists())
+
+    def test_malformed_retained_matrix_run_is_rejected_before_inspection(self):
+        path = self.args.matrix / "run.json"
+        good = json.loads(path.read_text())
+        for value, reason in (
+            (None, "expected a JSON object"),
+            ([good], "expected a JSON object"),
+            ({**good, "argv": None}, "retained matrix invocation differs"),
+            ({**good, "argv": {str(i): arg for i, arg in enumerate(good["argv"])}},
+             "retained matrix invocation differs"),
+            ({**good, "argv": [None, *good["argv"][1:]]}, "retained matrix invocation differs"),
+            ({**good, "argv": [*good["argv"][:-1], []]}, "retained matrix invocation differs"),
+            ({**good, "cells": None}, "matrix census or original binding drift"),
+        ):
+            with self.subTest(value=value):
+                path.write_text(json.dumps(value))
+                with self.assertRaisesRegex(VerificationError, reason):
+                    self.audit()
+                self.assertFalse(self.args.inspection.exists())
+        self.inspect_tool.assert_not_called()

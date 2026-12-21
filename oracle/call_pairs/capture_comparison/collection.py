@@ -14,6 +14,16 @@ LIMITS = {"wall_seconds_per_step": MAX_STEP_SECONDS, "cpu_seconds_per_process": 
           "file_bytes": MAX_BYTES}
 
 
+def read_record(path):
+    record = read_json(path)
+    require(isinstance(record, dict), f"expected a JSON object: {path}")
+    return record
+
+
+def valid_argv(argv):
+    return isinstance(argv, list) and all(isinstance(arg, str) for arg in argv)
+
+
 def historical_sandbox_command(root, work, args):
     """Replay the exact audit expectation from the frozen compiler-control base."""
     return [
@@ -184,10 +194,12 @@ def verify_result(attempt, stage, command):
     result_path = attempt / f"{stage}.result.json"
     file_identity(invocation_path)
     file_identity(result_path)
-    invocation = read_json(invocation_path)
-    result = read_json(result_path)
-    require(invocation == {"argv": command, "returncode": None, "start": result["start"]}
-            and result["returncode"] == 0 and result["argv"] == command,
+    invocation = read_record(invocation_path)
+    result = read_record(result_path)
+    require(valid_argv(command) and bool(command) and isinstance(result["start"], str)
+            and invocation == {"argv": command, "returncode": None, "start": result["start"]}
+            and type(result["returncode"]) is int and result["returncode"] == 0
+            and result["argv"] == command,
             f"mismatched or unsuccessful invocation: {stage}")
     logs = {channel: file_identity(attempt / f"{stage}.{channel}")
             for channel in ("stdout", "stderr")}
@@ -199,7 +211,10 @@ def verify_steps(attempt, record, steps, expected, root, logical_work, *, origin
     require(record["status"] == "captured", record.get("reason", "capture unavailable"))
     require(not attempt.is_symlink() and not (attempt / "work").is_symlink(),
             "symlinked attempt or workspace")
-    require(len(record["steps"]) == len(steps), "incomplete capture ledger")
+    retained_steps = record["steps"]
+    require(isinstance(retained_steps, list) and len(retained_steps) == len(steps)
+            and all(isinstance(step, dict) for step in retained_steps),
+            "incomplete or malformed capture ledger")
     metadata = {"capture.json", "plan.json", "work"}
     metadata.update(f"{stage}.{suffix}" for stage, _, _, _ in steps
                     for suffix in ("stdout", "stderr", "invocation.json", "result.json"))
@@ -207,7 +222,7 @@ def verify_steps(attempt, record, steps, expected, root, logical_work, *, origin
             "missing or unexpected invocation artifacts")
     plan_path = attempt / "plan.json"
     file_identity(plan_path)
-    plan = read_json(plan_path)
+    plan = read_record(plan_path)
     require(plan and all(record.get(key) == value for key, value in plan.items()
                          if key not in {"steps", "status"})
             and plan["steps"] == [] and plan["status"] == "unavailable"
@@ -222,7 +237,7 @@ def verify_steps(attempt, record, steps, expected, root, logical_work, *, origin
     available = {name: files[name] for stage, _, inputs, _ in steps
                  if stage.startswith("compile-") for name in inputs}
     effective = {}
-    for step, (stage, args, inputs, outputs), planned_step in zip(record["steps"], steps, planned, strict=True):
+    for step, (stage, args, inputs, outputs), planned_step in zip(retained_steps, steps, planned, strict=True):
         require((step["stage"], step["args"]) == (stage, args), "changed recorded flags or stage")
         require(step["inputs"] == {name: available[name] for name in inputs},
                 f"mixed consumed artifacts: {stage}")

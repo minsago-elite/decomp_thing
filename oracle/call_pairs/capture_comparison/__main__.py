@@ -10,12 +10,19 @@ import time
 from oracle.call_pairs.compiler_controls.__main__ import call_cells
 from oracle.call_pairs.compiler_controls.capture import file_identity, registered_control, utc_now
 from oracle.call_pairs.toolchain.__main__ import (
-    _BUILD, check_root, local_path, read_registration, separate, write_new,
+    _BUILD, check_root, read_registration, separate, write_new,
 )
 from oracle.call_pairs.toolchain.metadata import VerificationError, require
 from .collection import collect
-from .original import verify_original
+from .original import evidence_path, verify_original
 from .plan import VARIANTS, recipe
+
+
+def argument_path(value):
+    try:
+        return evidence_path(value)
+    except (VerificationError, OSError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def main():
@@ -23,8 +30,8 @@ def main():
     parser.add_argument("action", choices=("run", "audit"))
     for key in ("original", "manifest", "matrix", "measured_root", "measured_receipt",
                 "repeat_root", "repeat_receipt"):
-        parser.add_argument(key, type=local_path)
-    parser.add_argument("--inspection", type=local_path)
+        parser.add_argument(key, type=argument_path)
+    parser.add_argument("--inspection", type=argument_path)
     parser.add_argument("--historical-matrix-sha256", metavar="SHA256",
                         help="audit a pre-#2157 matrix with its independently recorded canonical "
                              "inventory SHA-256")

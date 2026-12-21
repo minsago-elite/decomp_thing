@@ -15,13 +15,13 @@ from oracle.call_pairs.compiler_controls.capture import (
     DATA, VARIANTS as ORIGINAL_VARIANTS, file_identity, run_logged,
 )
 from oracle.call_pairs.compiler_controls.evidence import function_symbol, inspect_calls, loaded_function
-from oracle.call_pairs.toolchain.__main__ import check_root, local_path, read_json, write_new
+from oracle.call_pairs.toolchain.__main__ import check_root, write_new
 from oracle.call_pairs.toolchain.environment import guest_path
 from oracle.call_pairs.toolchain.metadata import VerificationError, require
 from oracle.elf_oracle import VerificationError as ElfVerificationError
-from .collection import verify_steps
+from .collection import read_record, valid_argv, verify_steps
 from .images import compare_images, elf_records, image, map_file, parts_changed, twin_check
-from .original import check_record_bindings, inventory_bytes, tree_inventory
+from .original import check_record_bindings, evidence_path, inventory_bytes, tree_inventory
 from .plan import VARIANTS, recipe
 
 ERRORS = (VerificationError, ElfVerificationError, ELFError, OSError, ValueError, KeyError, IndexError)
@@ -225,7 +225,7 @@ def inspect_matrix(args, name, driver, cell, variant, expected, pin, control, wo
     root, receipt = ((args.repeat_root, args.repeat_receipt) if variant == "TLM-repeat"
                      else (args.measured_root, args.measured_receipt))
     file_identity(attempt / "capture.json")
-    record = read_json(attempt / "capture.json")
+    record = read_record(attempt / "capture.json")
     check_record_bindings(record, expected, pin, control, driver, opt, variant, original=False)
     require(record["root"] == str(root) and record["receipt"] == str(receipt)
             and record["receipt_identity"] == file_identity(receipt), "capture receipt drift")
@@ -244,17 +244,19 @@ def inspect_matrix(args, name, driver, cell, variant, expected, pin, control, wo
 
 def inspect_original(args, name, expected_effective, variant, control, work_names, output):
     attempt = args.original / name / variant
-    record = read_json(attempt / "capture.json")
+    record = read_record(attempt / "capture.json")
     observed = audit_artifacts(attempt, record, expected_effective, work_names)
     retained_dir = args.original / "inspection" / name / variant
-    retained = read_json(retained_dir / "inspection.json")
+    retained = read_record(retained_dir / "inspection.json")
     require(all(observed["images"][twin].report["semantic"] == retained[f"{twin}_load"] for twin in TWINS),
             "original loaded diagnostics disagree with replay")
     if variant == "measured":
         try:
             dest = output / "calls-original"
             evidence = audit_calls(attempt, dest, control, observed)
-            require(all(evidence[key] == value for key, value in retained["call_evidence"].items()),
+            replayed = {key: value for key, value in evidence.items()
+                        if key not in {"listings", "instruction_to_return", "return_to_instruction"}}
+            require(retained["call_evidence"] == replayed,
                     "original call observations disagree with replay")
             inspections = {}
             for tool in ("objdump", "readelf"):
@@ -397,14 +399,14 @@ def audit(args, expected, pin, control, original):
     if historical_digest is not None:
         require(matrix_seal == historical_digest, "historical matrix inventory commitment differs")
     original_effective, original_summary = original
-    run = read_json(args.matrix / "run.json")
+    run = read_record(args.matrix / "run.json")
     cells = [name for name, _, _ in call_cells(control)]
     inputs = [args.original, args.manifest, args.matrix, args.measured_root, args.measured_receipt,
               args.repeat_root, args.repeat_receipt]
     argv = run["argv"]
-    require(len(argv) == 9 and Path(argv[0]).parts[-4:] ==
+    require(valid_argv(argv) and len(argv) == 9 and Path(argv[0]).parts[-4:] ==
             ("oracle", "call_pairs", "capture_comparison", "__main__.py")
-            and argv[1] == "run" and [local_path(path) for path in argv[2:]] == inputs,
+            and argv[1] == "run" and [evidence_path(path) for path in argv[2:]] == inputs,
             "retained matrix invocation differs")
     require(run["cells"] == cells and run["variants"] == list(VARIANTS)
             and run["original"] == file_identity(args.manifest), "matrix census or original binding drift")
