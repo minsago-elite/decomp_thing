@@ -24,7 +24,7 @@
     "a/fixture/unclassified.json"
   ],
   "policySha256": "47b9f6f1838dc0c42a9400d12ca63f8b979cb6c066b05fdb8d0b66fde497fddf",
-  "producerSha256": "16e35d475eefe42ac1f190dcb6dbb8fefd50a3a91a6cfb6602328b1e3b5f9008",
+  "producerSha256": "09b43fd81177add7bee1b8e5c31a7745e9c3d4c89ccdf59e997daeee9b6f6d9d",
   "provider": "call-pair-same-link-census-v1",
   "readerSha256": "4af683c1c2aeb3ded4661b20187e84d0109dcae76cd30fb3f5f2d4c0d921bad4",
   "records": [

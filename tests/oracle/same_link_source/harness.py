@@ -5,6 +5,8 @@ from importlib.metadata import distribution
 from pathlib import Path
 from shutil import which
 
+import elftools
+
 from oracle.call_pairs.same_link_source.__main__ import KINDS, MODULE, _image_document, reader_sources
 from oracle.call_pairs.same_link_source.canonical import aid, identity, require
 from oracle.call_pairs.same_link_source import dwarf, machine as primary_machine, recon_dwarf, recon_machine
@@ -40,14 +42,16 @@ def role_graph(mode):
         paths["producer"].add(MODULE / "reconstruction.py")
     library = distribution("pyelftools")
     require(library.version == "0.33", "unexpected authored pyelftools version")
-    dependencies = sorted(path for path in library.files or () if path.parts[0] == "elftools" and path.suffix == ".py")
+    package = Path(elftools.__file__).resolve().parent
+    dependencies = sorted(package.rglob("*.py"))
     require(dependencies, "missing authored pyelftools files")
     for role, files in sorted(paths.items()):
         prefix = "producer" if role == "producer" else f"reader/{role}"
         artifact_role = "producer-file" if role == "producer" else "reader-file"
         keys = [graph.add(prefix + "/" + path.as_posix(), path.read_bytes(), artifact_role) for path in sorted(files)]
         if mode == "reconstruction" or role in {"dwarf", "producer"}:
-            keys.extend(graph.add(f"{prefix}/python/{path}", path.locate().read_bytes(), artifact_role)
+            keys.extend(graph.add(f"{prefix}/python/elftools/{path.relative_to(package).as_posix()}",
+                                  path.read_bytes(), artifact_role)
                         for path in dependencies)
         graph.identity(role, KINDS[role], f"authored/{mode}/{role}", "fixture-v1 pyelftools 0.33", keys)
     return graph
