@@ -4,7 +4,6 @@ import argparse
 import importlib.metadata
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -27,6 +26,12 @@ TOOLS = {"producer": "objdump", "reconstruction": "ndisasm"}
 KINDS = {"producer": "producer", "elf": "elf-reader", "dwarf": "dwarf-reader",
          "machine": "machine-decoder"}
 
+SHARED_SOURCES = (
+    "__main__.py", "canonical.py", "decoder.py", "dwarf.py", "elf.py", "graph.py",
+    "history.py", "inputs.py", "machine.py", "reconcile.py", "supplement.py",
+)
+MODE_SOURCES = {"producer": (), "reconstruction": ("recon_decode.py", "recon_elf.py", "reconstruction.py")}
+
 
 def _command(argv):
     return subprocess.run(argv, check=True, capture_output=True, timeout=20,
@@ -39,13 +44,13 @@ def _native_files(executable):
             if word.startswith("/")} | {Path(executable).resolve()}
 
 
-def _commitment_files(paths, prefix):
-    result = {}
-    ordered = sorted(paths, key=lambda p: (p.name, str(p)))
-    for ordinal, path in enumerate(ordered):
-        safe = re.sub(r"[^A-Za-z0-9._-]", "_", path.name)
-        result[f"{prefix}/{ordinal:04d}-{safe}"] = path.read_bytes()
-    return result
+def _named_files(paths, prefix, source_root=None):
+    named = {}
+    for path in paths:
+        key = path.relative_to(source_root).as_posix() if source_root is not None else path.name
+        require(key not in named or path == named[key], "dependency path collision")
+        named[key] = path
+    return {f"{prefix}/{key}": path.read_bytes() for key, path in sorted(named.items())}
 
 
 def environment(mode):
@@ -56,30 +61,46 @@ def environment(mode):
     revision = _command(["git", "rev-parse", "HEAD"]).decode().strip()
     require(not _command(["git", "status", "--porcelain", "--", str(MODULE)]).strip(),
             "inspection implementation must be committed")
-    tracked_sources = _command(["git", "ls-files", str(MODULE)]).decode().splitlines()
-    sources = {CHECKOUT / file for file in tracked_sources if file.endswith(".py")}
+    sources = {HERE / file for file in (*SHARED_SOURCES, *MODE_SOURCES[mode])}
+    historical = {
+        Path(module.__file__).resolve() for name, module in sys.modules.copy().items()
+        if name.startswith(("oracle.call_pairs.capture_comparison", "oracle.call_pairs.compiler_controls",
+                            "oracle.call_pairs.toolchain")) and getattr(module, "__file__", None)
+    }
+    for file in sorted(sources | historical):
+        require(file.read_bytes() == _command(["git", "show", f"{revision}:{file.relative_to(CHECKOUT)}"]),
+                "active implementation or historical helper differs from checkpoint")
     banner = subprocess.run([binary, "--version" if engine == "gnu" else "-v"], check=True,
                             capture_output=True, timeout=15)
     version = (banner.stdout or banner.stderr).decode().splitlines()[0]
     pyversion = sys.version.replace("\n", " ")
     runtime = _native_files(sys.executable)
     deps = importlib.metadata.distribution("pyelftools")
-    python_files = {Path(deps.locate_file(file)).resolve() for file in deps.files
-                    if str(file).endswith((".py", ".dist-info/METADATA"))}
+    dependency_root = Path(deps.locate_file("")).resolve()
+    python_files = {Path(module.__file__).resolve() for name, module in sys.modules.copy().items()
+                    if (name == "elftools" or name.startswith("elftools.")) and getattr(module, "__file__", None)}
+    native = {"machine": _native_files(binary)}
+    for tool in ("bsdtar", "git", "gpgv"):
+        path = shutil.which(tool)
+        require(path is not None, f"missing offline dependency: {tool}")
+        native.setdefault("producer", set()).update(_native_files(path))
+    role_sources = {
+        "producer": sources | historical, "elf": {HERE / "elf.py"}, "dwarf": {HERE / "dwarf.py"},
+        "machine": {HERE / file for file in ("machine.py", "decoder.py", "elf.py")},
+    }
+    if mode == "reconstruction":
+        role_sources["elf"].add(HERE / "recon_elf.py")
+        role_sources["machine"].update(HERE / file for file in ("recon_elf.py", "recon_decode.py"))
     roles = {}
     for role, kind in KINDS.items():
         prefix = "producer" if role == "producer" else f"reader/{role}"
-        file_paths = sources if role == "producer" else {HERE / {
-            "elf": "elf.py", "dwarf": "dwarf.py", "machine": "machine.py",
-        }[role]}
-        role_runtime = runtime | ({HERE / "decoder.py"} | _native_files(binary) if role == "machine" else set())
-        if role == "dwarf":
-            role_runtime |= python_files
+        files = _named_files(role_sources[role], prefix, CHECKOUT)
+        files.update(_named_files(runtime | native.get(role, set()), f"{prefix}/runtime"))
         detail = version if role == "machine" else f"{revision} CPython {pyversion}"
-        if role == "dwarf":
+        if role in ("producer", "dwarf") or mode == "reconstruction":
             detail += f" pyelftools {deps.version}"
-        roles[role] = {"kind": kind, "name": mode + "/" + role, "version": detail,
-                       "files": _commitment_files(file_paths | role_runtime, prefix)}
+            files.update(_named_files(python_files, f"{prefix}/python", dependency_root))
+        roles[role] = {"kind": kind, "name": mode + "/" + role, "version": detail, "files": files}
     return revision, binary, engine, roles
 
 
@@ -276,7 +297,7 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
                        "reasons": [reason] if status != "pass" else []})
     attestation_states = {
         "signed-inputs": ("verified", []), "local-provenance": ("recorded", []),
-        "compiler-lineage": ("shared", []), "decoder-lineage": ("recorded", []),
+        "compiler-lineage": ("shared", []), "decoder-lineage": ("shared", []),
         "independent-authentication": ("unavailable", ["missing-authentication"]),
         "witnessed-custody": ("unavailable", ["missing-custody"]),
         "access-order": ("unavailable", ["missing-paired-model"]),
@@ -311,23 +332,154 @@ def _write(directory, values):
         _freeze(directory / path, value)
 
 
-def _normalize(document):
-    if document["provider"] == "call-pair-same-link-census-v1":
-        return document | {"readerSha256": document["role"], "producerSha256": "producer"}
-    if document["provider"] == "call-pair-same-link-source-v1":
-        result = dict(document)
-        for role in ("dwarf", "machine"):
-            result[role] = result[role] | {"id": role}
-        result["identities"] = [row for row in result["identities"] if row["id"] not in KINDS]
-        result["artifacts"] = [row for row in result["artifacts"] if
-                               row["role"] not in ("producer-file", "reader-file", "machine-census", "dwarf-census")]
-        result["checks"] = [row | {"evidence": [key for key in row["evidence"]
-                            if not key.startswith(("a/producer/", "a/reader/"))]} for row in result["checks"]]
-        result["attestations"] = [row | {"evidence": []} if row["kind"] == "decoder-lineage" else row
-                                  for row in result["attestations"]]
-        return result
-    return document
+PROVENANCE_ROLES = {"reader-file", "producer-file"}
+CENSUS_ROLES = {"machine-census", "dwarf-census"}
 
+
+def _comparison_manifests(left, right, left_map, right_map):
+    """Retain both implementation graphs and reconcile the shared graph."""
+    documents, maps = (left, right), (left_map, right_map)
+    artifacts = [{row["id"]: row for row in doc["artifacts"]} for doc in documents]
+    specific = [{key: row for key, row in rows.items() if row["role"] in PROVENANCE_ROLES} for rows in artifacts]
+    for rows, pin in zip(artifacts, maps, strict=True):
+        require(all(rows.get(key) == value for key, value in pin["artifactExpectations"].items()),
+                "shared or implementation artifact differs from the frozen map")
+    implementation = {
+        mode: {
+            "artifacts": list(specific[index].values()),
+            "identities": [row for row in doc["identities"] if row["id"] in KINDS],
+            "censuses": {role: {"source": doc[role]["id"], "artifact": artifacts[index][doc[role]["artifact"]]}
+                         for role in ("dwarf", "machine")},
+        } for index, (mode, doc) in enumerate(zip(TOOLS, documents, strict=True))
+    }
+
+    def evidence_rows(kind, index):
+        row_maps = [{row["kind"]: row for row in doc[kind]} for doc in documents]
+        peers = [pin["evidence"][kind] for pin in maps]
+        result = []
+        for name, row in row_maps[index].items():
+            require(all(row_map[name]["evidence"] == expected[name]
+                        for row_map, expected in zip(row_maps, peers, strict=True)), "frozen evidence differs")
+            shared = [maps[index]["comparisonKeys"].get(key, key)
+                      for key in row["evidence"] if key not in specific[index]]
+            readers = {
+                mode: [maps[i]["comparisonKeys"][key] for key in table[name]["evidence"] if key in specific[i]]
+                for i, (mode, table) in enumerate(zip(TOOLS, row_maps, strict=True))
+            }
+            result.append(row | {"evidence": {"shared": shared, "implementation": readers}})
+        return result
+
+    views = []
+    for index, doc in enumerate(documents):
+        shared_artifacts = []
+        for key, row in artifacts[index].items():
+            if key in specific[index]:
+                continue
+            if row["role"] in CENSUS_ROLES:
+                role = row["role"].removesuffix("-census")
+                row = row | {
+                    "bytes": {mode: bound["censuses"][role]["artifact"]["bytes"]
+                              for mode, bound in implementation.items()},
+                    "sha256": {mode: bound["censuses"][role]["artifact"]["sha256"]
+                               for mode, bound in implementation.items()},
+                }
+            shared_artifacts.append(row)
+        views.append(doc | {
+            "dwarf": doc["dwarf"] | {"id": "dwarf"},
+            "machine": doc["machine"] | {"id": "machine"},
+            "implementation": implementation,
+            "artifacts": shared_artifacts,
+            "identities": [row for row in doc["identities"] if row["id"] not in KINDS],
+            "checks": evidence_rows("checks", index), "attestations": evidence_rows("attestations", index),
+            "associations": [edge | {"evidence": [maps[index]["comparisonKeys"].get(key, key)
+                                                    for key in edge["evidence"]]}
+                             for edge in doc["associations"]],
+        })
+    return views
+
+
+def _comparison_documents(name, documents, left_map, right_map):
+    if name == "manifest.json":
+        return _comparison_manifests(*documents, left_map, right_map)
+    if name in ("dwarf.json", "machine.json"):
+        return [
+            doc | {"readerSha256": doc["role"], "producerSha256": "producer",
+                   "errors": [error | {"evidence": [pin["comparisonKeys"].get(key, key)
+                                                     for key in error["evidence"]]}
+                              for error in doc["errors"]]}
+            for doc, pin in zip(documents, (left_map, right_map), strict=True)
+        ]
+    return documents
+
+
+def _load_frozen(path, sha256, mode, context):
+    stored = read_regular(path)
+    require(digest(stored) == sha256, "external map digest differs")
+    frozen, graphs, binary, engine = _frozen_mode(mode, context)
+    require(stored == canonical(frozen), "map mode, inputs or identity differs")
+    return parse(stored), graphs, binary, engine
+
+
+def _replay(directory, context, graphs, mode, binary, engine, scratch, *, verify):
+    require(directory.exists() == verify,
+            "verification requires a retained output, production requires a fresh output directory")
+    failures = {}
+    for cell in CELLS:
+        try:
+            values, evidence = graphs[cell]
+            documents = _run_cell(context, values, evidence, cell, mode, binary, engine, scratch)
+            if verify:
+                cell_dir = directory / cell
+                require(cell_dir.resolve() == cell_dir and {path.name for path in cell_dir.iterdir()} == documents.keys(),
+                        "retained output file set differs")
+                changed = [name for name, document in documents.items()
+                           if read_regular(cell_dir / name) != canonical(document)]
+                if changed:
+                    failures[cell] = ["replay-mismatch " + name for name in sorted(changed)]
+            else:
+                _write(directory / cell, documents)
+            for role in ("dwarf", "machine"):
+                if documents[f"{role}.json"]["status"] != "complete":
+                    failures.setdefault(cell, []).append(role + ": inspection-failed")
+            if any(row["status"] == "conflict" for row in documents["manifest.json"]["associations"]):
+                failures.setdefault(cell, []).append("coordinate-conflict")
+        except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            failures[cell] = [str(exc)]
+    if verify:
+        require({path.name for path in directory.iterdir()} == set(CELLS) | {"failures.json"},
+                "retained cell set differs")
+        require(parse(read_regular(directory / "failures.json")) == {}, "retained replay reported abstentions")
+    else:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _freeze(directory / "failures.json", failures)
+    return failures
+
+
+def _compare(args, context, scratch):
+    require(args.out and args.other and args.map and args.other_map and args.out != args.other,
+            "comparison requires two outputs and two separately frozen maps")
+    modes = {}
+    failures = {}
+    for mode, path, sha, directory in (
+        ("producer", args.map, args.map_sha256, args.out),
+        ("reconstruction", args.other_map, args.other_map_sha256, args.other),
+    ):
+        frozen, graphs, binary, engine = _load_frozen(path, sha, mode, context)
+        modes[mode] = frozen
+        failures[mode] = _replay(directory, context, graphs, mode, binary, engine, scratch, verify=True)
+    if any(failures.values()):
+        return {"verificationFailures": failures}
+    report = {}
+    for cell in CELLS:
+        for name in ("manifest.json", "image.json", "dwarf.json", "machine.json", "capture-comparisons.json",
+                     "provenance-gaps.json"):
+            documents = [parse(read_regular(path / cell / name)) for path in (args.out, args.other)]
+            left, right = _comparison_documents(name, documents,
+                                                *(frozen["cells"][cell] for frozen in modes.values()))
+            if canonical(left) != canonical(right):
+                report[f"{cell}/{name}"] = {mode: digest(canonical(doc))
+                                            for mode, doc in zip(modes, documents, strict=True)}
+    return report
 
 
 def _attempt_failures(root):
@@ -366,23 +518,11 @@ def main(argv=None):
     parser.add_argument("--mode", choices=tuple(TOOLS))
     parser.add_argument("--out", type=private_path)
     parser.add_argument("--other", type=private_path)
+    parser.add_argument("--other-map", type=private_path)
+    parser.add_argument("--other-map-sha256")
     args = parser.parse_args(argv)
-    if args.action == "compare":
-        report = {}
-        for cell in CELLS:
-            for name in ("manifest.json", "image.json", "dwarf.json", "machine.json", "capture-comparisons.json",
-                         "provenance-gaps.json", "projected-access.json"):
-                left, right = [parse(read_regular(path / cell / name)) for path in (args.out, args.other)]
-                if name in ("capture-comparisons.json", "provenance-gaps.json", "projected-access.json"):
-                    equal = left == right
-                else:
-                    equal = canonical(_normalize(left)) == canonical(_normalize(right))
-                if not equal:
-                    report[f"{cell}/{name}"] = {"producer": digest(canonical(left)),
-                                                 "reconstruction": digest(canonical(right))}
-        print(canonical(report).decode(), end="")
-        return 1 if report else 0
-    require(args.inputs and args.map and args.mode, "missing frozen input, map or implementation")
+    require(args.inputs and args.map and (args.mode or args.action == "compare"),
+            "missing frozen input, map or implementation")
     scratch = private_path(Path("build/tmp"))
     scratch.mkdir(parents=True, exist_ok=True)
     try:
@@ -393,44 +533,18 @@ def main(argv=None):
             if failures:
                 _write(args.out, {cell + ".failure.json": data for cell, data in failures.items()})
         raise
-    frozen, graphs, binary, engine = _frozen_mode(args.mode, context)
     if args.action == "seal":
+        frozen, *_ = _frozen_mode(args.mode, context)
         _freeze(args.map, frozen)
         print(digest(canonical(frozen)))
         return 0
-    stored = read_regular(args.map)
-    require(digest(stored) == args.map_sha256 and stored == canonical(frozen), "map identity differs")
-    verify = args.action == "verify"
-    require(args.out is not None and args.out.exists() == verify,
-            "verification requires a retained output, production requires a fresh output directory")
-    failures = {}
-    for cell in CELLS:
-        try:
-            values, evidence = graphs[cell]
-            documents = _run_cell(context, values, evidence, cell, args.mode, binary, engine, scratch)
-            if verify:
-                directory = args.out / cell
-                require({path.name for path in directory.iterdir()} == documents.keys(),
-                        "retained output file set differs")
-                changed = [name for name, document in documents.items()
-                           if read_regular(directory / name) != canonical(document)]
-                if changed:
-                    failures[cell] = ["replay-mismatch " + name for name in sorted(changed)]
-            else:
-                _write(args.out / cell, documents)
-            for role in ("dwarf", "machine"):
-                if documents[f"{role}.json"]["status"] != "complete":
-                    failures.setdefault(cell, []).append(role + ": inspection-failed")
-        except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-            failures[cell] = [str(exc)]
-    if verify:
-        require({path.name for path in args.out.iterdir()} == set(CELLS) | {"failures.json"},
-                "retained cell set differs")
-        require(parse(read_regular(args.out / "failures.json")) == {}, "retained replay reported abstentions")
-    elif args.out.exists():
-        _freeze(args.out / "failures.json", failures)
+    if args.action == "compare":
+        failures = _compare(args, context, scratch)
     else:
-        _write(args.out, {"failures.json": failures})
+        require(args.out is not None, "missing replay output")
+        _, graphs, binary, engine = _load_frozen(args.map, args.map_sha256, args.mode, context)
+        failures = _replay(args.out, context, graphs, args.mode, binary, engine, scratch,
+                           verify=args.action == "verify")
     print(canonical(failures).decode(), end="")
     return 1 if failures else 0
 

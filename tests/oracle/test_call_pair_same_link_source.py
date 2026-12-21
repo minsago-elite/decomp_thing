@@ -1,11 +1,14 @@
 """Authored controls for the same-link source contract."""
 
 from copy import deepcopy
+from io import BytesIO
 import subprocess
 import sys
 from pathlib import Path
+import tarfile
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from oracle.call_pairs.same_link_source.canonical import (
     EvidenceError, aid, canonical, digest, identity, installed_path, parse, rid, source_id,
@@ -13,6 +16,8 @@ from oracle.call_pairs.same_link_source.canonical import (
 from oracle.call_pairs.same_link_source.elf import Elf, ProjectedBytes, intersect_relocations
 from oracle.call_pairs.same_link_source.dwarf import inspect as inspect_dwarf
 from oracle.call_pairs.same_link_source.decoder import classify, decode
+from oracle.call_pairs.same_link_source.graph import link_input_path
+from oracle.call_pairs.same_link_source import supplement
 from oracle.call_pairs.same_link_source.reconcile import (
     Facts, census, coalesce, gap_rows, reconcile, span,
 )
@@ -226,6 +231,42 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
                 if case == "possible-gap":
                     self.assertIn("gap-3b91cb7248cd593329ec8b3347da63177be2a3d3703903985ed437c455e84920",
                                   [row["id"] for row in machine["gaps"]])
+
+
+class SameLinkSourceGraphTest(unittest.TestCase):
+    def test_only_canonical_paths_and_locked_root_aliases_resolve(self):
+        lock = {"runtime": {"/usr/bin/ld": {
+            "/lib64/ld-linux-x86-64.so.2": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+        }}}
+        self.assertEqual(link_input_path("/lib/x86_64-linux-gnu/libc.so.6", lock),
+                         "/usr/lib/x86_64-linux-gnu/libc.so.6")
+        self.assertEqual(link_input_path("/lib64/ld-linux-x86-64.so.2", lock),
+                         "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2")
+        self.assertEqual(link_input_path("/lookalike/libc.so.6", lock), "/lookalike/libc.so.6")
+        with self.assertRaises(EvidenceError):
+            link_input_path("//usr/lib/libc.so.6", lock)
+
+    def test_supplement_requires_one_regular_exact_archive_member(self):
+        payload = b"authored archive identity"
+
+        def archive(entries):
+            result = BytesIO()
+            with tarfile.open(fileobj=result, mode="w") as package:
+                for name, kind, data in entries:
+                    member = tarfile.TarInfo(name)
+                    member.type = kind
+                    member.size = len(data)
+                    package.addfile(member, BytesIO(data))
+            return result.getvalue()
+
+        member = ("./" + supplement.MEMBER_PATH, tarfile.REGTYPE, payload)
+        with patch.object(supplement, "MEMBER_SIZE", len(payload)), patch.object(
+                supplement, "MEMBER_SHA256", digest(payload)):
+            self.assertEqual(supplement.read_member(archive([member])), payload)
+            for entries in ([member, member], [("foo/" + member[0], tarfile.REGTYPE, payload)],
+                            [(member[0], tarfile.LNKTYPE, b"")], [(member[0], tarfile.REGTYPE, b"z" * len(payload))]):
+                with self.subTest(entries=entries), self.assertRaises(EvidenceError):
+                    supplement.read_member(archive(entries))
 
 
 class SameLinkSourceTest(unittest.TestCase):

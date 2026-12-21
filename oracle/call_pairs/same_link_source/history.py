@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import subprocess
+import tarfile
 
 from oracle.call_pairs.capture_comparison.collection import verify_steps
 from oracle.call_pairs.capture_comparison.images import compare_images, image, twin_check
@@ -12,6 +13,7 @@ from oracle.call_pairs.toolchain.metadata import encode, VerificationError
 
 from .canonical import digest, file_identity, load, require
 from .inputs import BASE, CELLS, INTEGRATED, POLICY, PRODUCING, REGISTRATION
+from .supplement import GUEST_PATH, package_member
 
 CONTROL_DIR = "benchmarks/call-pairs/development/compiler-controls"
 TOOL_DIR = "benchmarks/call-pairs/development/toolchain"
@@ -81,6 +83,12 @@ def verify_history(inputs, base, scratch):
                 {name: expected[name] for name in ("size", "sha256")}
                 and not (inputs.root / "input" / key).stat().st_mode & 0o111,
                 f"locked file differs: {key}")
+    try:
+        supplemental = package_member(inputs.root / "input" / "signed", verified)
+    except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError):
+        supplemental = None
+    if supplemental is not None:
+        observed[GUEST_PATH] = supplemental
 
     effective, receipt_ids = {}, set()
     for tree in ("integrated", "original"):

@@ -6,6 +6,7 @@ from posixpath import normpath
 from .canonical import aid, commitment, digest, installed_path, load, require
 from .history import CONTROL, OBSERVED, PACKAGES, POLICY_PATH, PROFILE, PROCEDURE, REGISTRATION_PATH
 from .inputs import BASE, POLICY, PRODUCING, REGISTRATION
+from .supplement import GUEST_PATH
 
 CHECKS = ("expectations", "graph", "twin", "capture-raw", "capture-header-normalized",
           "capture-descriptor-masked", "rebuild", "mapping", "dwarf-census", "machine-census",
@@ -76,7 +77,8 @@ class Graph:
             for command in step["effective"]:
                 require(command["tool"] in self.identities
                         and (command["trace"] is None or command["trace"] in self.artifacts)
-                        and set(command["inputs"] + command["outputs"]) <= self.artifacts.keys(),
+                        and set(command["inputs"]) <= self.artifacts.keys()
+                        and set(command["outputs"]) <= set(step["outputs"]),
                         "command graph mismatch")
 
 
@@ -99,6 +101,21 @@ def _work_role(name):
         return name + "-elf"
     return {".c": "source-c", ".s": "assembly", ".lst": "listing", ".o": "object",
             ".map": "link-map"}.get("." + name.rsplit(".", 1)[-1], "attempt-file")
+
+
+def link_input_path(value, lock):
+    """Resolve only the pinned root layout and recorded absolute aliases."""
+    require(value.startswith("/") and not value.startswith("//"), "invalid link-map input path")
+    normalized = normpath(value)
+    aliases = {
+        alias: canonical for runtime in lock["runtime"].values()
+        for alias, canonical in runtime.items() if alias.startswith("/")
+    }
+    if normalized in aliases:
+        return aliases[normalized]
+    if normalized.startswith(("/bin/", "/sbin/", "/lib/", "/lib64/")):
+        return "/usr" + normalized
+    return normalized
 
 
 def history_graph(inputs, cell, base, lock, profile, effective, observed, environment):
@@ -131,7 +148,12 @@ def history_graph(inputs, cell, base, lock, profile, effective, observed, enviro
             files.append(aid(path))
         graph.identity(key, specification["kind"], specification["name"], specification["version"], files)
     installed = {guest: graph.add(installed_path(guest), raw, "tool-file")
-                 for guest, (_, raw) in observed.items()}
+                 for guest, (_, raw) in observed.items() if guest != GUEST_PATH}
+    if GUEST_PATH in observed:
+        path, raw = observed[GUEST_PATH]
+        package = graph.add(path, inputs.files[path], "tool-input", [*signed, base_ids[PACKAGES]])
+        installed[GUEST_PATH] = graph.add(installed_path(GUEST_PATH), raw, "tool-file",
+                                          [package, external["receipt"], base_ids[OBSERVED]])
     original = graph.identity("historical-runner", "runner", "compiler-control sandbox and runner", PRODUCING,
                               [base_ids[path] for path in PROCEDURE])
     driver, opt = cell.rsplit("-", 1)
@@ -162,8 +184,12 @@ def history_graph(inputs, cell, base, lock, profile, effective, observed, enviro
         stderr = graph.add(prefix + stage + ".stderr", archive[prefix + stage + ".stderr"], "stderr",
                            [invocation], index)
         incoming = [work[key] for key in row["inputs"]]
+        actual_outer = load(archive[prefix + stage + ".invocation.json"])["argv"]
+        require(actual_outer[0] == "bwrap" and actual_outer.count("--") == 1, "sandbox invocation differs")
+        guest_argv = actual_outer[actual_outer.index("--") + 1:]
         steps = effective[stage]
         commands = []
+        guest_outputs = []
 
         def produced(name, dependencies):
             path = prefix + "work/" + name
@@ -171,7 +197,7 @@ def history_graph(inputs, cell, base, lock, profile, effective, observed, enviro
             return work[name]
 
         if stage.startswith("compile-"):
-            source = next(iter(row["inputs"]))
+            source, = row["inputs"]
             working = work[source]
             stem = source.removesuffix(".c")
             for child in steps:
@@ -189,10 +215,8 @@ def history_graph(inputs, cell, base, lock, profile, effective, observed, enviro
                     working = output
             tool = tools[driver_path]
         elif stage == "link":
-            resolved = lock["lookup"][driver]["link_inputs"]
             child = steps[-1]
             installed_link = []
-            runtime_aliases = lock["runtime"][lock["tools"]["/usr/bin/ld.bfd"]]
             map_bytes = archive[prefix + "work/link.map"]
             link_loads = [line.removeprefix(b"LOAD ").decode("ascii") for line in map_bytes.splitlines()
                           if line.startswith(b"LOAD ")]
@@ -201,32 +225,42 @@ def history_graph(inputs, cell, base, lock, profile, effective, observed, enviro
                 if not value.startswith("/"):
                     require(value in row["inputs"], "unbound link-map input")
                     continue
-                normalized = normpath(value)
-                usr = "/usr" + normalized if normalized.startswith(("/lib/", "/lib64/")) else normalized
+                guest = link_input_path(value, lock)
                 basename = value.rsplit("/", 1)[-1]
-                guest = resolved.get(basename, runtime_aliases.get(normalized, usr))
+                locked_selection = lock["lookup"][driver]["link_inputs"].get(basename)
+                require(locked_selection is None or locked_selection == guest, "link input selection differs")
                 if guest in installed:
                     installed_link.append(installed[guest])
                 else:
-                    graph.missing_link_inputs.add(normalized)
-            incoming = _ordered([*incoming, *installed_link, base_ids[OBSERVED], external["receipt"]])
-            outputs = [produced(name, [*incoming, stderr, installed[child["canonical"]]])
+                    graph.missing_link_inputs.add(value)
+            direct_inputs = _ordered([*incoming, *installed_link, base_ids[OBSERVED], external["receipt"]])
+            outputs = [produced(name, [*direct_inputs, stderr, installed[child["canonical"]]])
                        for name in ("rich", "link.map")]
-            commands.extend(_command(tools[entry["canonical"]], entry["argv"],
-                                     [*incoming, installed[entry["canonical"]]], outputs, stderr) for entry in steps)
+            for entry in steps[:-1]:
+                argv = entry["argv"]
+                explicit = {link_input_path(arg, lock) for arg in argv[1:] if arg.startswith("/")}
+                wrapper_inputs = [*incoming, installed[entry["canonical"]],
+                                  *(installed[path] for path in explicit if path in installed)]
+                commands.append(_command(tools[entry["canonical"]], argv, wrapper_inputs, [], stderr))
+            commands.append(_command(tools[child["canonical"]], child["argv"],
+                                     [*direct_inputs, installed[child["canonical"]]], outputs, stderr))
             tool = tools[driver_path]
         elif stage == "strip":
             tool = tools[strip]
             incoming.append(installed[strip])
-            produced("stripped", incoming)
+            guest_outputs = [produced("stripped", incoming)]
         else:
             name = stage.removeprefix("run-")
             tool = graph.identity("program-" + name, "program", name, graph.artifacts[work[name]]["sha256"],
                                   [work[name]])
         stage_outputs = [key for key, artifact in graph.artifacts.items()
                          if artifact["step"] == index and artifact["path"].startswith(prefix + "work/")]
-        actual_outer = load(archive[prefix + stage + ".invocation.json"])["argv"]
-        commands.insert(0, _command(tool, actual_outer, incoming, stage_outputs))
+        if tool == tools[driver_path]:
+            incoming.append(installed[driver_path])
+        commands[:0] = [
+            _command(original, actual_outer, [plan, external["receipt"]], [stdout, stderr]),
+            _command(tool, guest_argv, incoming, guest_outputs, invocation),
+        ]
         result = graph.add(prefix + stage + ".result.json", archive[prefix + stage + ".result.json"], "result",
                            [invocation, stdout, stderr, *stage_outputs], index)
         graph.schema_step(stage, original, commands, invocation, result)
