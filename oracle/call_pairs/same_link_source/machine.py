@@ -167,7 +167,7 @@ def _target_symbol(images, symbols, raw_name, address):
 
 
 def _record(images, symbols, object_reloc, final_reloc, unbounded, cell,
-            object_row, linked_row, object_next, linked_next, place, named, evidence):
+            object_row, linked_row, object_next, linked_next, place, placements, named, evidence):
     name, source, line = cell
     obj, rich, stripped = images[name], images["rich"], images["stripped"]
     kind = classify(object_row.raw, object_row.text)
@@ -227,6 +227,24 @@ def _record(images, symbols, object_reloc, final_reloc, unbounded, cell,
             reasons.add("dynamic-write")
         if unknown or any(row["writeBytes"] is None for row in obj_rels + final_rels):
             reasons.add("unknown-relocation")
+        if linked_valid and lo.name == named and exact is not None:
+            definitions = []
+            for peer in OBJECTS:
+                if peer == name:
+                    continue
+                for symbol in symbols[peer]:
+                    if not _global(symbol) or symbol.kind != 2 or symbol.section <= 0 or symbol.name != exact.name:
+                        continue
+                    section = images[peer].sections[symbol.section]
+                    candidate = _exact_place(rich, images[peer], section,
+                        [p for p in placements if p.name == peer and p.source == symbol.section])
+                    if (candidate is not None and section.executable and symbol.address + symbol.size <= section.size
+                            and candidate.output == exact.section and _same_owner(symbol, exact, candidate)
+                            and rich.mapped(exact.address, exact.size, executable=True) ==
+                            rich.sections[exact.section].offset + exact.address - rich.sections[exact.section].address):
+                        definitions.append(symbol)
+            if len(definitions) != 1:
+                reasons.add("placement-mismatch")
         if linked_row is not None:
             offset = stripped.mapped(linked_row.address, len(linked_row.raw), executable=True)
             delta = target - linked_row.end if target is not None else None
@@ -326,7 +344,7 @@ def inspect(images, placements, listings, engine, tool, scratch, named, evidence
                             images, symbols, reloc, final_rows, final_unknown + object_unknown,
                             (name, section, source_lines.get(row.address)),
                             row, linked, row.end if row.end in starts else None,
-                            linked.end if linked and linked.end in final else None, place, named, evidence,
+                            linked.end if linked and linked.end in final else None, place, placements, named, evidence,
                         )
                         if record:
                             result.rows.append(record)

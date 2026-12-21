@@ -53,6 +53,7 @@ def entries(root):
             "invalid attachment directory")
     result = {}
     for directory, subdirs, names in os.walk(root, followlinks=False):
+        require(subdirs or names, "unexpected empty attachment directory")
         require(all(stat.S_ISDIR((Path(directory) / sub).lstat().st_mode) for sub in subdirs),
                 "linked attachment directory")
         for name in names:
@@ -70,18 +71,6 @@ def committed_inventory(raw):
                 and entry[0] >= 0 and isinstance(entry[1], str)
                 and re.fullmatch("[0-9a-f]{64}", entry[1]), "invalid inventory row")
     return table
-
-
-def check_inventory(root, raw, count):
-    expected = committed_inventory(raw)
-    observed = entries(root)
-    require(expected.keys() == observed.keys() and len(expected) == count, "attachment set differs")
-    files = {}
-    for key, path in observed.items():
-        data = read_regular(path)
-        require(file_identity(data) == expected[key], f"attachment identity differs: {key}")
-        files[key] = data
-    return files
 
 
 def verified_attachments(root):

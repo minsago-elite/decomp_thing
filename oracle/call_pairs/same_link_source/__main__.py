@@ -9,12 +9,12 @@ import shutil
 import subprocess
 import sys
 
-from .canonical import aid, canonical, digest, file_identity, identity, off, parse, require, source_id
+from .canonical import aid, canonical, digest, identity, off, parse, require, source_id
 from .dwarf import inspect as inspect_dwarf
 from .elf import Elf, ProjectedBytes, relocation_key
 from .graph import ATTESTATIONS, CHECKS, history_graph
 from .history import CONTROL, OBSERVED, PACKAGES, PROFILE, comparisons, policies, verify_history
-from .inputs import CELLS, POLICY, HistoricalInputs, private_path, read_regular
+from .inputs import BASE, CELLS, INVENTORIES, POLICY, HistoricalInputs, private_path, read_regular
 from .machine import bounds_metadata, contributions, inspect as inspect_machine, listing_rows
 from .reconcile import census
 from .reconstruction import reconstruct
@@ -327,6 +327,34 @@ def _normalize(document):
     return document
 
 
+
+def _attempt_failures(root):
+    inventory = root / "input/original/inventory.json"
+    retained = None
+    if inventory.is_file() and not inventory.is_symlink() and inventory.resolve() == inventory:
+        raw = read_regular(inventory)
+        if digest(raw) == INVENTORIES["original"][1]:
+            retained = parse(raw)
+    result = {}
+    for cell in CELLS:
+        relative = f"{cell}/measured/capture.json"
+        capture = root / "input/original/acceptance" / relative
+        expected = retained.get(relative, [None, None])[1] if retained is not None else None
+        try:
+            observed = digest(read_regular(capture)) if capture.resolve() == capture else None
+        except (OSError, ValueError):
+            observed = None
+        reason = "missing-input" if None in (expected, observed) else "artifact-mismatch"
+        if expected is not None and observed == expected:
+            continue
+        result[cell] = {
+            "schemaVersion": 1, "provider": "call-pair-same-link-failure-v1", "baseCommit": BASE,
+            "cell": cell, "capturePath": relative, "expectedCaptureSha256": expected,
+            "observedCaptureSha256": observed, "reasons": [reason],
+            "evidence": [] if retained is None else [aid("external/inventory.json")],
+        }
+    return result
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("seal", "run", "verify", "compare"))
@@ -355,7 +383,14 @@ def main(argv=None):
     require(args.inputs and args.map and args.mode, "missing frozen input, map or implementation")
     scratch = private_path(Path("build/tmp"))
     scratch.mkdir(parents=True, exist_ok=True)
-    context = _context(args.inputs, scratch)
+    try:
+        context = _context(args.inputs, scratch)
+    except (OSError, ValueError):
+        if args.action == "run" and args.out is not None and not args.out.exists():
+            failures = _attempt_failures(args.inputs)
+            if failures:
+                _write(args.out, {cell + ".failure.json": data for cell, data in failures.items()})
+        raise
     frozen, graphs, binary, engine = _frozen_mode(args.mode, context)
     if args.action == "seal":
         _freeze(args.map, frozen)

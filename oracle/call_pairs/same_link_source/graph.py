@@ -187,9 +187,6 @@ def history_graph(inputs, cell, base, lock, profile, effective, observed, enviro
                 commands.append(_command(tools[canonical], argv, [working, installed[canonical]], outputs, stderr))
                 if child["role"] != "assemble":
                     working = output
-            for name in record["files"]:
-                if name == stem + ".bc" and name not in work:
-                    produced(name, [*incoming, stderr, installed[driver_path]])
             tool = tools[driver_path]
         elif stage == "link":
             resolved = lock["lookup"][driver]["link_inputs"]
