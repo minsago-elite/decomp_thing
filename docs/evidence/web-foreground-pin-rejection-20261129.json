@@ -1,0 +1,212 @@
+{
+  "issue": 2063,
+  "driverCommit": "e5935409f557286c23bdf23a75950f125a21e25c",
+  "mode": "history",
+  "basePath": "/nested/",
+  "browser": "Chrome/149.0.7827.55",
+  "browserSha256": "2d18db9d8608b052b6a552ee00ec1e830f93692e928b65ecc67d693bd33fe801",
+  "displayMode": "headless",
+  "driverNode": "24.20.0",
+  "rejectionDeadlineMs": 20000,
+  "quietWindowMs": 3000,
+  "archiveSha256": {
+    "pre-fix": "74e53f12e42bad3a86919b2032bd3ad4a20d23f4f7a1acde48d59af75266f797",
+    "corrected": "a4db9d58bb93e5ddb6813ff5ae4b50646c222e98647aee52f09569a51ffba8d4"
+  },
+  "runs": [
+    {
+      "archive": "pre-fix",
+      "reportSha256": "f0f298e41df81ccf7fa9880e86a602293da23e599e43f3fc8bbe879c8df8ac38",
+      "status": "failed",
+      "shutdownConfirmed": true,
+      "workCleanupConfirmed": true,
+      "pinRejection": {
+        "activationSource": "disabled-attribute-observer",
+        "pinGets": 1,
+        "status": null,
+        "networkError": "canceled",
+        "completed": false,
+        "background": {
+          "hidden": true,
+          "visible": false,
+          "focused": false,
+          "connected": true,
+          "signInRequired": false,
+          "attemptLocked": false,
+          "pinControl": "disabled",
+          "activityPresent": true
+        },
+        "beforeClick": {
+          "hidden": false,
+          "visible": true,
+          "focused": false,
+          "connected": true,
+          "signInRequired": false,
+          "attemptLocked": false,
+          "pinControl": "enabled",
+          "activityPresent": true
+        },
+        "after": {
+          "hidden": false,
+          "visible": true,
+          "focused": true,
+          "connected": true,
+          "signInRequired": false,
+          "attemptLocked": false,
+          "pinControl": "enabled",
+          "activityPresent": true
+        },
+        "targetExceptions": 0
+      },
+      "failure": "Timed out waiting for server rejection clears shared attempt state"
+    },
+    {
+      "archive": "corrected",
+      "reportSha256": "60684c1c88914d924f39208da53cdfe8d1aaa9c018066537e870cf3b2fa25223",
+      "status": "failed",
+      "shutdownConfirmed": false,
+      "workCleanupConfirmed": false,
+      "failure": "DevTools Page.navigate deadline before pin activation"
+    },
+    {
+      "archive": "corrected",
+      "reportSha256": "d4bc9f89dd7be7bc001a9ed6f9ebecfc701bc61ae4758fa6497a2c6756326c00",
+      "status": "passed",
+      "shutdownConfirmed": true,
+      "workCleanupConfirmed": true,
+      "pinRejection": {
+        "activationSource": "disabled-attribute-observer",
+        "pinGets": 1,
+        "status": 401,
+        "networkError": null,
+        "completed": true,
+        "background": {
+          "hidden": true,
+          "visible": false,
+          "focused": false,
+          "connected": true,
+          "signInRequired": false,
+          "attemptLocked": false,
+          "pinControl": "disabled",
+          "activityPresent": true
+        },
+        "beforeClick": {
+          "hidden": false,
+          "visible": true,
+          "focused": false,
+          "connected": true,
+          "signInRequired": false,
+          "attemptLocked": false,
+          "pinControl": "enabled",
+          "activityPresent": true
+        },
+        "after": {
+          "hidden": false,
+          "visible": true,
+          "focused": true,
+          "connected": false,
+          "signInRequired": true,
+          "attemptLocked": true,
+          "pinControl": "absent",
+          "activityPresent": false
+        },
+        "targetExceptions": 0
+      },
+      "unnotifiedSessionRevocation": {
+        "peerNotificationsUnavailable": true,
+        "privateAttemptRetainedUntilRead": true,
+        "actualServer401": true,
+        "sharedAttemptStateCleared": true,
+        "pinControlsRemoved": true,
+        "activityRemoved": true,
+        "privateReadRequests": 1,
+        "automaticFollowupRequests": 0,
+        "mutationRequests": 0,
+        "workflowStateUnchanged": true,
+        "storageEntries": 0
+      }
+    },
+    {
+      "archive": "corrected",
+      "reportSha256": "cf22a9d7e94797ecfb6fb90801ba7f4a72bdc57c6168ae4d1a6e09cf0f12b7ea",
+      "status": "failed",
+      "shutdownConfirmed": true,
+      "workCleanupConfirmed": true,
+      "failure": "DevTools Page.navigate deadline before pin activation"
+    },
+    {
+      "archive": "corrected",
+      "reportSha256": "768041377473bcc9785e36f9f06558371127f7760d1693d08e40d35b00dab725",
+      "status": "passed",
+      "shutdownConfirmed": true,
+      "workCleanupConfirmed": true,
+      "pinRejection": {
+        "activationSource": "disabled-attribute-observer",
+        "pinGets": 1,
+        "status": 401,
+        "networkError": null,
+        "completed": true,
+        "background": {
+          "hidden": true,
+          "visible": false,
+          "focused": false,
+          "connected": true,
+          "signInRequired": false,
+          "attemptLocked": false,
+          "pinControl": "disabled",
+          "activityPresent": true
+        },
+        "beforeClick": {
+          "hidden": false,
+          "visible": true,
+          "focused": false,
+          "connected": true,
+          "signInRequired": false,
+          "attemptLocked": false,
+          "pinControl": "enabled",
+          "activityPresent": true
+        },
+        "after": {
+          "hidden": false,
+          "visible": true,
+          "focused": true,
+          "connected": false,
+          "signInRequired": true,
+          "attemptLocked": true,
+          "pinControl": "absent",
+          "activityPresent": false
+        },
+        "targetExceptions": 0
+      },
+      "unnotifiedSessionRevocation": {
+        "peerNotificationsUnavailable": true,
+        "privateAttemptRetainedUntilRead": true,
+        "actualServer401": true,
+        "sharedAttemptStateCleared": true,
+        "pinControlsRemoved": true,
+        "activityRemoved": true,
+        "privateReadRequests": 1,
+        "automaticFollowupRequests": 0,
+        "mutationRequests": 0,
+        "workflowStateUnchanged": true,
+        "storageEntries": 0
+      }
+    }
+  ],
+  "earlierDownloadTimeouts": {
+    "issue": 2073,
+    "driverCommit": "dd73132a6c9aaa8580931737b14e85db46efae3c",
+    "archive": "corrected",
+    "stage": "Native report download did not complete, before pin activation",
+    "reports": [
+      {
+        "sha256": "838a8cf616ff439c54423eed3a5c23664a6fec8e5051e13e4f61f79b9e6f30f9",
+        "shutdownConfirmed": true
+      },
+      {
+        "sha256": "8db6a56d69917c7655d3242f2f4bcbc5d3c4aa7f5fcf9cfc47a066d621be44d2",
+        "shutdownConfirmed": false
+      }
+    ]
+  }
+}
