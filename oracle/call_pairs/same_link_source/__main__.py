@@ -56,7 +56,9 @@ def environment(mode):
             "inspection implementation must be committed")
     tracked_sources = _command(["git", "ls-files", str(MODULE)]).decode().splitlines()
     sources = {CHECKOUT / file for file in tracked_sources if file.endswith(".py")}
-    version = _command([binary, "--version" if engine == "gnu" else "-v"]).decode().splitlines()[0]
+    banner = subprocess.run([binary, "--version" if engine == "gnu" else "-v"], check=True,
+                            capture_output=True, timeout=15)
+    version = (banner.stdout or banner.stderr).decode().splitlines()[0]
     pyversion = sys.version.replace("\n", " ")
     runtime = _native_files(sys.executable)
     deps = importlib.metadata.distribution("pyelftools")
