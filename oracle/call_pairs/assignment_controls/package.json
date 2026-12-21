@@ -1,0 +1,8 @@
+{
+  "name": "call-pair-assignment-controls",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "drand-client": "1.4.2"
+  }
+}
