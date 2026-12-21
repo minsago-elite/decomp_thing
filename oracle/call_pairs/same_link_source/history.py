@@ -83,11 +83,11 @@ def verify_history(inputs, base, scratch):
                 f"locked file differs: {key}")
 
     effective, receipt_ids = {}, set()
-    for tree in ("original", "integrated"):
+    for tree in ("integrated", "original"):
         private = inputs.root / "input" / tree
-        verified_graph, _summary = verify_original(
+        _integrated_graph, _summary = verify_original(
             private / "acceptance", private / "inventory.json", lock, profile, control
-        ) if tree == "original" else ({}, None)
+        ) if tree == "integrated" else ({}, None)
         receipts = {variant: inputs.tree(tree, f"receipt-{variant}.json")
                     for variant in ("measured", "rebuild")}
         for raw in receipts.values():
@@ -105,11 +105,10 @@ def verify_history(inputs, base, scratch):
                         {"size": b, "sha256": sha}, "attempt receipt differs")
                 require(capture["bindings"] == lock["bindings"], "retained root manifest differs")
                 if tree == "original":
-                    effective[cell, variant] = verified_graph[cell][variant]
-                else:
                     check_record_bindings(capture, lock, profile, control, driver, "-" + opt, variant, original=True)
-                    verify_steps(attempt, capture, recipe(control, profile, lock, driver, "-" + opt, variant),
-                                 lock, root, work, original=True)
+                    effective[cell, variant] = verify_steps(
+                        attempt, capture, recipe(control, profile, lock, driver, "-" + opt, variant),
+                        lock, root, work, original=True)
     require(len(receipt_ids) == 4, "historical root identities were reused")
     return lock, profile, control, effective, observed
 
