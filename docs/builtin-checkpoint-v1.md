@@ -41,11 +41,18 @@ records failure when storage remains available.
 
 On explicit `resumeReceipt`, the loop:
 
-1. Reads the private commitment and validates the complete journal against the expected immutable
-   request and workflow identities. The journal must end at that exact checkpoint.
-2. Acquires exclusive append authority and rechecks all inspected bytes under the retained lock.
-   An active writer or intervening append is rejected; no source/model work is replayed. A
-   JVM-wide lease per journal path is taken before any channel on the journal opens. A same-JVM
+1. Reads the private commitment, takes exclusive append authority and validates the complete journal
+   against the expected immutable request and workflow identities. The journal must end at that exact
+   checkpoint. Each record is parsed and verified once, including its canonical encoding, hash
+   chain and compliance with the active redaction policy; only the final checkpoint payload is retained.
+2. Rechecks the digest and scans all inspected bytes for declared secrets under the same retained
+   lock. Reopen's live memory is proportional to the largest individual record (limited by
+   maximum record bytes and including temporary parsed and serialized representations), the final
+   checkpoint/state size, the active redaction policy and fixed streaming buffers with a bounded
+   carry. It does not grow with the number or total size of historical records; cumulative parsing
+   allocations and read time still grow with journal length. Archive inspection remains a separate
+   collecting operation. An active writer or extra append is rejected; no source/model work is
+   replayed. A JVM-wide lease per journal path is taken before any channel on the journal opens. A same-JVM
    contender is refused without opening one, because closing its channel would also drop the
    holder's process-owned POSIX lock. Every exit path, including an `Error` from tool-session
    teardown, closes the journal and releases its lease. The lease is keyed by path: workflow

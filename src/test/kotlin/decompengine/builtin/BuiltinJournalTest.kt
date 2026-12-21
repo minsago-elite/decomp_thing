@@ -335,6 +335,86 @@ class BuiltinJournalTest {
         assertTrue(allocated < 1024L * 1024, "scan allocated $allocated bytes")
     }
 
+    @Test fun `reopen verifies a large journal under a heap smaller than its history`() {
+        Files.setPosixFilePermissions(directory, PosixFilePermissions.fromString("rwx------"))
+        val configuration = largeReopenConfiguration(directory.resolve("large-reopen"))
+        val checkpoint = largeReopenCheckpoint()
+        val historicalPayload = buildJsonObject { put("text", "x".repeat(1024 * 1024)) }
+        val expected = BuiltinJournal.open(configuration, largeReopenRequest(), emptyList()).use {
+            repeat(96) { _ -> it.append(BuiltinJournalKind.STATE, historicalPayload) }
+            it.append(BuiltinJournalKind.CHECKPOINT, checkpoint)
+            it.evidence.commitment
+        }
+        // Even the compact strings of the parsed history alone cannot fit in the child heap.
+        assertTrue(expected.bytes > 64L * 1024 * 1024)
+        val output = directory.resolve("large-reopen.log")
+        val process = ProcessBuilder(decompengine.testing.ChildJvm.command("-Xmx64m",
+            "-cp", System.getProperty("java.class.path"), BuiltinJournalReopenHeapProbe::class.java.name,
+            configuration.path.toString(), expected.records.toString(), expected.bytes.toString(), expected.headSha256))
+            .redirectErrorStream(true).redirectOutput(output.toFile()).start()
+        try {
+            assertTrue(process.waitFor(120, java.util.concurrent.TimeUnit.SECONDS), "reopen probe timed out")
+            val proof = Files.readString(output).trim()
+            assertEquals(0, process.exitValue(), proof)
+            assertTrue(proof.contains("REOPENED records=${expected.records} bytes=${expected.bytes}"))
+            println(proof)
+            assertTrue(Files.size(configuration.path) > expected.bytes, "reopened journal must retain append authority")
+        } finally {
+            if (process.isAlive) {
+                process.destroyForcibly()
+                assertTrue(process.waitFor(30, java.util.concurrent.TimeUnit.SECONDS), "reopen probe survived forced termination")
+            }
+        }
+    }
+
+    @Test fun `reopen verifies historical records even when final checkpoint is clean`() {
+        val configuration = configuration("historical")
+        val checkpoint = buildJsonObject { put("state", "clean-checkpoint") }
+        val expected = BuiltinJournal.open(configuration, request(), emptyList()).use {
+            it.append(BuiltinJournalKind.STATE, buildJsonObject { put("text", "historical-private-token") })
+            it.append(BuiltinJournalKind.CHECKPOINT, checkpoint)
+            it.evidence.commitment
+        }
+        val original = Files.readString(configuration.path)
+        assertFailsWith<BuiltinJournalException> {
+            BuiltinJournal.reopenCheckpoint(configuration, request(), expected, listOf("historical-private-token"))
+        }
+        assertEquals(original, Files.readString(configuration.path))
+        // Modify only a historical record, without changing the committed length or final record.
+        Files.writeString(configuration.path, original.replace("historical-private-token", "historical-changed-token"))
+        assertEquals(expected.bytes, Files.size(configuration.path))
+        assertFailsWith<BuiltinJournalException> {
+            BuiltinJournal.reopenCheckpoint(configuration, request(), expected, emptyList())
+        }
+        Files.writeString(configuration.path, original)
+        val (journal, payload) = BuiltinJournal.reopenCheckpoint(configuration, request(), expected, emptyList())
+        journal.use {
+            assertEquals(checkpoint, payload)
+            assertEquals(expected, it.evidence.commitment)
+            it.append(BuiltinJournalKind.STATE)
+        }
+        assertFailsWith<BuiltinJournalException> {
+            BuiltinJournal.reopenCheckpoint(configuration, request(), journal.evidence.commitment, emptyList())
+        }
+    }
+
+    @Test fun `reopen retains the byte scan carry for the next append`() {
+        val configuration = configuration("reopen-carry")
+        val expected = BuiltinJournal.open(configuration, request(), emptyList()).use {
+            it.append(BuiltinJournalKind.CHECKPOINT)
+            it.evidence.commitment
+        }
+        // This spelling only occurs when a RESUME frame is joined to the preceding committed frame.
+        val spanning = "\"version\":1}\n{\"kind\":\"RESUME\""
+        val before = Files.readString(configuration.path)
+        val (journal, _) = BuiltinJournal.reopenCheckpoint(configuration, request(), expected, listOf(spanning))
+        journal.use {
+            assertFailsWith<BuiltinJournalException> { it.append(BuiltinJournalKind.RESUME) }
+            assertEquals(expected, it.evidence.commitment)
+        }
+        assertEquals(before, Files.readString(configuration.path))
+    }
+
     @Test fun `partial provider streams and interrupted completion validation remain unresolved`() {
         val streaming = configuration("streaming")
         val partial = BuiltinAgentHarness(ModelProvider { _, emit ->
