@@ -55,7 +55,7 @@ export function AttemptControls({ jobId, runId, basePath, session, run, onChange
   const statusLine = useRef<HTMLParagraphElement>(null);
   const departingFocus = useDepartingFocus(section);
   /**
-   * The control focus departed from when this panel's read or command settled. After the settling render a removed
+   * The control focus departed from when this panel's read, command or explicit discard settled. After the settling render a removed
    * control (Replay once acknowledged, spent eligibility) hands focus to the persistent status line, and a re-enabled
    * one gets it back, so a later route deletion still departs from an owned element rather than the document.
    */
@@ -187,13 +187,13 @@ export function AttemptControls({ jobId, runId, basePath, session, run, onChange
       <div class="job-actions">
         <button type="button" disabled={!busy && !available} aria-disabled={busy ? 'true' : undefined} aria-describedby={describedBy}
           onClick={() => { if (!busy && pendingHere) void send(pending, true); }}>{copy.replay}</button>
-        {pendingHere && <button type="button" disabled={busy} onClick={() => { forget(); setStatus(copy.discarded); }}>{copy.discard}</button>}
+        {pendingHere && <button type="button" disabled={busy} onClick={() => { settle(); forget(); setStatus(copy.discarded); }}>{copy.discard}</button>}
       </div>
     </div>}
     {pending && !pendingHere && <p class="notice">{copy.otherPending} <a href={runPath(basePath, pending.jobId, pending.runId)}>{copy.openPending}</a></p>}
     {retained.kind === 'blocked' && <div class="notice">
       <p>{copy.storageBlocked}</p>
-      {retained.reason !== 'unavailable' && <button type="button" onClick={() => { forget(); setStatus(copy.discarded); }}>{copy.discard}</button>}
+      {retained.reason !== 'unavailable' && <button type="button" onClick={() => { settle(); forget(); setStatus(copy.discarded); }}>{copy.discard}</button>}
     </div>}
     <div class="job-actions">
       <button type="button" disabled={busy || !available} onClick={() => { void read(); }}>{copy.read}</button>

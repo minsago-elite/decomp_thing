@@ -61,6 +61,38 @@ it('reads eligibility explicitly and retry creates a visible new linked attempt 
   expect(screen.queryByRole('button', { name: 'Retry as a new attempt' })).toBeNull();
 });
 
+it.each(['pending', 'blocked'] as const)('restores focus when discarding a %s command removes its control', kind => {
+  sessionStorage.setItem(slot, kind === 'pending'
+    ? JSON.stringify({ version: 1, action: 'retry', jobId, runId, expectedVersion: failed.version,
+      key: 'k'.repeat(24), expectedInputRevisionId: null, createdAt: Date.now() })
+    : '{}');
+  mount();
+  const discard = button('Discard unconfirmed request');
+  discard.focus();
+  expect(document.activeElement).toBe(discard);
+  fireEvent.click(discard);
+  expect(screen.queryByRole('button', { name: 'Discard unconfirmed request' })).toBeNull();
+  expect(document.activeElement).toBe(screen.getByRole('status'));
+  expect(sessionStorage.getItem(slot)).toBeNull();
+  expect(transport.get).not.toHaveBeenCalled();
+  expect(transport.post).not.toHaveBeenCalled();
+});
+
+it('leaves focus outside the panel when discarding a retained command without owning focus', () => {
+  sessionStorage.setItem(slot, '{}');
+  const outside = document.createElement('button');
+  document.body.append(outside);
+  try {
+    mount();
+    outside.focus();
+    fireEvent.click(button('Discard unconfirmed request'));
+    expect(screen.queryByRole('button', { name: 'Discard unconfirmed request' })).toBeNull();
+    expect(document.activeElement).toBe(outside);
+    expect(sessionStorage.getItem(slot)).toBeNull();
+    expect(transport.post).not.toHaveBeenCalled();
+  } finally { outside.remove(); }
+});
+
 it('retains a lost acknowledgement across reload and replays it only on request with the same key and version', async () => {
   transport.get.mockResolvedValue(controls());
   transport.post.mockRejectedValueOnce(new ApiClientError('network_error'));
