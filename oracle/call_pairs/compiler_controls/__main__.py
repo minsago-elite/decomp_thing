@@ -13,7 +13,7 @@ from oracle.call_pairs.toolchain.__main__ import (
     _BUILD, local_path, read_json, read_registration, receipt, separate, write_new,
 )
 from oracle.call_pairs.toolchain.environment import guest_path
-from oracle.call_pairs.toolchain.metadata import VerificationError, require
+from oracle.call_pairs.toolchain.metadata import VerificationError, encode, require
 from oracle.elf_oracle import VerificationError as ElfVerificationError
 from .capture import (
     DATA, VARIANTS, capture_attempt, compare_identities, file_identity, recipe, registered_control,
@@ -30,6 +30,17 @@ def call_cells(control):
 
 def audit_attempt(attempt, output, root, receipt_path, control, pin, expected, driver, opt, variant):
     record = read_json(attempt / "capture.json")
+    summaries = {
+        "signed_release": pin["release"],
+        "signed_index": pin["index"],
+        "required_fingerprints": [
+            {key: keypin[key] for key in ("primary", "signer")} for keypin in pin["keys"]
+        ],
+        "toolchain_runtime": expected["runtime"],
+    }
+    for field, registered in summaries.items():
+        require(field in record, f"capture summary missing {field}")
+        require(encode(record[field]) == encode(registered), f"capture summary differs in {field}")
     require((record["driver"], record["optimization"], record["variant"]) == (driver, opt, variant)
             and record["bindings"] == expected["bindings"]
             and record["toolchain_files"] == expected["files"]
@@ -114,7 +125,12 @@ def audit(output, review, roots, receipts, control, pin, expected):
                 captures[variant], reports[variant] = audit_attempt(
                     output / name / variant, dest, roots[variant], receipts[variant], control, pin, expected,
                     driver, cell["optimization"], variant)
-                reports[variant]["status"] = "inspected"
+                report = reports[variant]
+                error = report.get("call_evidence", {}).get("dwarf_error")
+                if error is not None:
+                    report.update(status="unavailable", reason=f"DWARF inspection unavailable: {error}")
+                else:
+                    report["status"] = "inspected"
             except (VerificationError, ElfVerificationError, ELFError, OSError, ValueError, KeyError,
                     IndexError) as exc:
                 reports[variant] = {"status": "unavailable", "reason": str(exc)}
@@ -164,6 +180,8 @@ def audit(output, review, roots, receipts, control, pin, expected):
                 reasons.append("rebuild: complete artifact identities differ")
         if not evidence:
             reasons.append("same-link call evidence unavailable")
+        elif reports["measured"]["status"] == "unavailable":
+            reasons.append(reports["measured"]["reason"])
         elif cell["requires_pairs"] and not (
                 evidence["scope"]["local_associations"] == len(control["targets"]) == len(evidence["raw_sites"])):
             reasons.append("optimized typed call-site census incomplete")

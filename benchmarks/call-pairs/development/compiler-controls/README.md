@@ -78,7 +78,17 @@ unshare -Urn -- python3 -B -m oracle.call_pairs.compiler_controls audit "$state/
 
 Use a fresh sibling inspection directory for each audit. Keep the original
 run, roots and receipts together. The compiler worker never mounts the
-inspection outputs or trace records.
+inspection outputs or trace records. Audit each run with the revision that
+captured it. The [original controls](https://github.com/minsago-elite/decomp_thing/commit/dfdde19c95351c97f759b31a4c28ffed471c2dd7)
+recorded both the inherited and workspace working directories. New attempts
+specify only `--chdir /work`. The audit requires exact command equality, so
+retain the original records unchanged.
+
+In `cell.json`, an attempt with `status: unavailable` gives a reason why
+inspection could not finish. A cell with `fixture_conclusion: withheld`
+lists its `withheld_reasons`. That can happen even with three inspected
+attempts, for example when their loaded bytes differ. Both conditions can
+produce exit status 1. Read the individual records to tell them apart.
 
 ## Evidence and limitations
 
@@ -99,7 +109,22 @@ the linked global symbol and the unique concrete target DIE. Uniqueness is
 checked separately within each coordinate kind before targets are compared.
 The next decoded instruction gives the candidate return boundary. Its
 association requires a unique typed debug record. Unsupported and missing
-records stay visible in the ledger.
+records stay visible in the ledger. A completed DWARF census with no matching
+record reports `missing typed call-site record`. A failed census retains its
+`dwarf_error` and gives each affected call a `DWARF inspection unavailable`
+reason. The measured attempt remains unavailable and the cell is withheld
+even at `-O0` when both image comparisons match. The audit retains those
+comparisons and the machine calls on a reader or I/O failure. A completed
+empty census can still give the unoptimized diagnostic result. Neither
+outcome establishes any negative.
+
+The development regression suite exercises authored DWARF records and the
+actual audit entry. It checks retained signed release and index, required
+fingerprints, and runtime summaries against the registration and observation
+read for capture. The audit checks the consistency of these local records.
+It cannot independently attest to command output or producer custody.
+The capture comparison checks effective assembler and linker arguments
+and identities. It does not compare every compiler subprocess argument.
 
 The twin comparison checks program-header geometry, executable loads,
 allocated sections, BSS size, build IDs and bytes in every file-backed
@@ -126,15 +151,16 @@ production scoring capability require separate review and verification.
 
 ## Bounded offline tests
 
-Run these with Python 3.12, GNU binutils and the installed generation
-requirements. No namespaces, package acquisition or real compiler
-profiles are needed. The tests exercise authored coordinate,
+Use Python 3.12, GNU binutils and the installed generation requirements.
+Host checks used CPython 3.12.13 and 3.14.11, pyelftools 0.33, and GNU objdump
+and readelf 2.47.0. These host tools are distinct from the locked guest tools.
+No namespaces, package acquisition or real compiler profiles are needed. The tests exercise authored coordinate,
 provenance, loaded-image and tool-selection cases.
 
 ```sh
 python3 -B -m unittest discover -s tests/oracle -p 'test_call_pair_compiler_controls.py' -v
 python3 -B -m unittest discover -s tests/oracle -p 'test_call_pair_compiler_controls.py' -v
 python3 -B scripts/check-generic-leakage.py --json
-git diff --check dc60898b3920ae34220690452557c9e84b689923
+git diff --check dfdde19c95351c97f759b31a4c28ffed471c2dd7
 git diff --check
 ```
