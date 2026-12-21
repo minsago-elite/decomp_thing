@@ -255,12 +255,24 @@ class SameLinkSourceTest(unittest.TestCase):
         command = [sys.executable, "-B", "-m", "oracle.call_pairs.same_link_source"]
         help_text = subprocess.run([*command, "--help"], check=True, capture_output=True, text=True).stdout
         self.assertIn("seal,run,verify,compare", help_text)
-        for root in ("oracle", "build/../oracle", "build/tmp/unused-same-link-source"):
-            result = subprocess.run([*command, "run", "--inputs", root, "--mode", "producer",
-                                     "--map", "build/tmp/unused-map.json", "--map-sha256", POLICY,
-                                     "--out", "build/tmp/unused-result"], capture_output=True, text=True)
-            self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(Path("build/tmp/unused-result").exists())
+        scratch = Path("build/tmp")
+        scratch.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=scratch) as temporary:
+            root_dir = Path(temporary)
+            output = root_dir / "result"
+            for root in ("oracle", "build/../oracle", str(root_dir / "missing")):
+                result = subprocess.run([*command, "run", "--inputs", root, "--mode", "producer",
+                                         "--map", str(root_dir / "map.json"), "--map-sha256", POLICY,
+                                         "--out", str(output)], capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                if root in ("oracle", "build/../oracle"):
+                    self.assertFalse(output.exists())
+            failures = [parse(path.read_bytes()) for path in output.iterdir()]
+            self.assertEqual(len(failures), 4)
+            for failure in failures:
+                self.assertEqual(failure["provider"], "call-pair-same-link-failure-v1")
+                self.assertEqual(failure["reasons"], ["missing-input"])
+                self.assertNotIn("attemptId", failure)
 
     def test_relocation_effect_and_decoder_projection(self):
         def rel(start, width):
