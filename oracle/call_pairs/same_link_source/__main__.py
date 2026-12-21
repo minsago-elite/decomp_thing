@@ -13,7 +13,7 @@ from .canonical import aid, canonical, digest, file_identity, identity, off, par
 from .dwarf import inspect as inspect_dwarf
 from .elf import Elf, ProjectedBytes, relocation_key
 from .graph import ATTESTATIONS, CHECKS, history_graph
-from .history import comparisons, policies, verify_history
+from .history import CONTROL, OBSERVED, PACKAGES, PROFILE, comparisons, policies, verify_history
 from .inputs import CELLS, POLICY, HistoricalInputs, private_path, read_regular
 from .machine import bounds_metadata, contributions, inspect as inspect_machine
 from .reconcile import census

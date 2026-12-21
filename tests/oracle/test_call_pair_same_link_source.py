@@ -1,0 +1,222 @@
+"""Authored controls for the same-link source contract."""
+
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from oracle.call_pairs.same_link_source.canonical import (
+    EvidenceError, aid, canonical, digest, identity, installed_path, parse, rid, source_id,
+)
+from oracle.call_pairs.same_link_source.elf import ProjectedBytes, intersect_relocations
+from oracle.call_pairs.same_link_source.decoder import classify, decode
+from oracle.call_pairs.same_link_source.reconcile import (
+    Facts, census, coalesce, gap_rows, reconcile, span,
+)
+
+SUBJECT = ["fixture", "adjacent"]
+POLICY = "0" * 64
+RICH = "a/fixture/rich"
+OWNER = {"file": RICH, "table": 5, "index": 1}
+PARENT = ["dwarf", 1, "0x0", "0x10", 46]
+LOCATORS = [
+    ["dwarf", 1, "0x0", "0x20", 72],
+    ["dwarf", 1, "0x0", "0x30", 72],
+    ["object", "a/fixture/caller.o", 2, "0x80", [3, "0x80", "0x8b", 14]],
+    ["object", "a/fixture/caller.o", 2, "0x85", [3, "0x80", "0x8b", 14]],
+]
+FACTS = Facts((5, 1), OWNER, 0x160, True, (0x80, 0x10b), (RICH,))
+
+
+def attribute(code, address, ordinal=0):
+    return {"ordinal": ordinal, "code": code, "encodedForm": 1, "form": 1, "offset": "0x21",
+            "raw": int(address, 16).to_bytes(8, "little").hex(),
+            "decodedKind": "address", "decoded": address}
+
+
+def typed(locator, following, instruction=None, reasons=()):
+    i = attribute(0x81, instruction) if instruction else None
+    r = attribute(0x7d, following, int(i is not None)) if following else None
+    return {"id": rid(locator), "locator": locator, "parent": PARENT, "ancestors": [],
+            "children": [], "instruction": i, "return": r, "attributes": [a for a in (i, r) if a],
+            "origins": [], "reasonCodes": list(reasons)}
+
+
+def machine(locator, instruction, following, target, kind="ordinary-direct-call", reasons=()):
+    def located(value):
+        return {"space": "elf-va", "offset": value} if value is not None else None
+    return {"id": rid(locator), "locator": locator, "instruction": located(instruction),
+            "return": located(following), "target": located(target), "kind": kind, "reasonCodes": list(reasons)}
+
+
+def docs(role, rows, *, failed=False):
+    errors = [{"range": None, "reason": "inspection-failed", "evidence": []}] if failed else []
+    return census(SUBJECT, role, POLICY, POLICY, POLICY, [RICH], rows, errors=errors)
+
+
+def affected(dispositions, row):
+    return next(d for d in dispositions if d["raw"][1] == row["id"])
+
+
+class SameLinkSourceTest(unittest.TestCase):
+    def setUp(self):
+        self.d1 = typed(LOCATORS[0], "0x105")
+        self.d2 = typed(LOCATORS[1], "0x10a")
+        self.m1 = machine(LOCATORS[2], "0x100", "0x105", "0x160")
+        self.m2 = machine(LOCATORS[3], "0x105", "0x10a", "0x180")
+        self.returns = [
+            machine(["linked", RICH, 3, hex(va - 0x80)], hex(va), None, None, "return",
+                    ("unsupported-transfer",))
+            for va in (0x10a, 0x160, 0x180)
+        ]
+        self.typed = [self.d1, self.d2]
+        self.machine = [self.m1, self.m2, *self.returns]
+        self.facts = {r["id"]: FACTS for r in self.typed + self.machine}
+        for row in self.d2, self.m2:
+            self.facts[row["id"]] = Facts((5, 1), OWNER, 0x180, True, FACTS.extent, (RICH,))
+
+    def join(self, typed_rows=None, machine_rows=None, *, failed=False, unavailable=False, covered=True):
+        return reconcile(SUBJECT, None if unavailable else docs("dwarf", self.typed if typed_rows is None else typed_rows,
+                                                                  failed=failed),
+                         docs("machine", self.machine if machine_rows is None else machine_rows),
+                         self.facts, covered=lambda *_: covered)
+
+    def test_canonical_control_and_closed_parsing(self):
+        identities = [
+            {"id": role, "name": role, "kind": kind, "version": "1", "files": ["a/fixture/" + role]}
+            for role, kind in (("dwarf", "dwarf-reader"), ("machine", "machine-decoder"), ("producer", "producer"))
+        ]
+        files = {"a/fixture/" + role: {"bytes": 1, "sha256": digest(role[0].upper().encode())}
+                 for role in ("dwarf", "machine", "producer")}
+        producer = identity(identities[2], files)
+        self.assertEqual(producer, "9a95ef8d67b5272398507d8449eb571313d5f02b1b2238b9343a61a54257961a")
+        subject = ["fixture", "empty"]
+        for role, key, length, sha, expected in (
+            ("dwarf", RICH, 463, "00390cffe26aabec8f92c49d9f60283b7b82fc31ec4883753625a2500c9be230",
+             "5ed5ed44bbe2cbf508d2a8889474e3d21dda8eaf75ddfccfd9e1afdbbae5e5e4"),
+            ("machine", "a/fixture/caller.o", 469, "06c80d5dc1dd6eb02d60c1d58a17d3f12a4d655a901733fba00c83f06db5e084",
+             "9d2e42225e2326c7a3203564deed158488e85b900a93f3bd5b237929625d1bcf"),
+        ):
+            reader = identity(identities[role == "machine"], files)
+            raw = canonical(census(subject, role, reader, producer, POLICY, [key], []))
+            self.assertEqual((len(raw), digest(raw)), (length, sha))
+            self.assertEqual(source_id(subject, reader, producer, POLICY, role, raw), "oracle-" + expected)
+        self.assertEqual(canonical({"a": "\r\n\t\u2028"}), b'{"a":"\\u000d\\u000a\\u0009\xe2\x80\xa8"}\n')
+        for raw in (b'{"a":1,"a":2}\n', b'{"a":1.0}\n', b'{}', b'{"a":-0}\n', b'{"a":"\\t"}\n'):
+            with self.subTest(raw=raw), self.assertRaises(EvidenceError):
+                parse(raw)
+        for path in ("/x", "a//x", "a/../x", "./x", "x\x00", "a/é"):
+            with self.subTest(path=path), self.assertRaises(EvidenceError):
+                aid(path)
+        self.assertEqual(installed_path("/usr/a_+.so"), "installed/usr/a_5f_2b.so")
+
+    def test_adjacent_calls_and_conservation(self):
+        self.assertEqual([rid(locator).split("/")[1] for locator in LOCATORS], [
+            "5fed1389b68c7749d2bfb76a389186e8e35ff577540b67fc0d5088a0813e57f4",
+            "a2c1ac196c24c2efd5a18294a2f79e6c7f1a787ec7f4ec82a638e4c4b650bb68",
+            "965d04b34dbefcdf40764daaf9098109bbaa8ef2408724e8e2cc7a154d96dae1",
+            "802dc4b4b3305d6c2ebf67f35c008cd0ec5d5b66c9805e9d010100c95642ddfd",
+        ])
+        edges, groups, dispositions = self.join()
+        self.assertEqual([(e["instructionRva"], e["returnRva"], e["targetRva"]) for e in edges],
+                         [("0x100", "0x105", "0x160"), ("0x105", "0x10a", "0x180")])
+        self.assertEqual(len(groups), 5)
+        self.assertEqual([r["kind"] for r in dispositions].count("census-only"), 3)
+        self.assertEqual(affected(dispositions, self.d1)["kind"], "normalized")
+        self.assertEqual(affected(dispositions, self.m1)["kind"], "deduplicated")
+        with self.assertRaisesRegex(EvidenceError, "duplicate-record"):
+            self.join(typed_rows=[self.d1, self.d1, self.d2])
+
+    def test_ambiguous_candidate_in_each_direction(self):
+        d3 = typed(["dwarf", 1, "0x0", "0x40", 72], "0x105")
+        self.facts[d3["id"]] = FACTS
+        edges, _, _ = self.join(typed_rows=[self.d1, self.d2, d3])
+        self.assertEqual([e["reasons"] for e in edges if e["machine"] == self.m1["id"]],
+                         [["ambiguous-return"], ["ambiguous-return"]])
+        changed = typed(LOCATORS[0], "0x10a", "0x100")
+        edges, _, _ = self.join(typed_rows=[changed])
+        self.assertEqual(len(edges), 2)
+        self.assertTrue(all(e["reasons"] == ["ambiguous-instruction", "ambiguous-return"] for e in edges))
+
+    def test_bidirectional_conflicts_survive_failed_prefix(self):
+        left = typed(LOCATORS[0], "0x105", "0x100")
+        for instruction, following in (("0x101", "0x105"), ("0x100", "0x106")):
+            right = typed(LOCATORS[1], following, instruction)
+            self.facts[right["id"]] = FACTS
+            for failed in (False, True):
+                with self.subTest(instruction=instruction, return_pc=following, failed=failed):
+                    edges, _, dispositions = self.join(typed_rows=[left, right], failed=failed)
+                    self.assertTrue(all(e["status"] == "conflict" and e["owner"] is None for e in edges))
+                    self.assertIn("coordinate-conflict", affected(dispositions, right)["reasons"])
+                    if failed:
+                        self.assertTrue(all("dependency-unavailable" in e["reasons"] for e in edges))
+
+    def test_changed_target_and_unproved_census_variants(self):
+        self.facts[self.d1["id"]], self.facts[self.d2["id"]] = self.facts[self.d2["id"]], self.facts[self.d1["id"]]
+        edges, _, dispositions = self.join()
+        self.assertEqual([e["reasons"] for e in edges], [["target-mismatch"], ["target-mismatch"]])
+        self.assertEqual(sum(row["kind"] == "unresolved" for row in dispositions), 4)
+        self.setUp()
+        for rows, failed, unavailable, expected in (
+            ([self.d2], False, False, "missing-typed-record"),
+            ([], False, False, "missing-typed-record"),
+            ([self.d2], True, False, "dependency-unavailable"),
+            ([], False, True, "dependency-unavailable"),
+        ):
+            edges, _, dispositions = self.join(typed_rows=rows, failed=failed, unavailable=unavailable)
+            self.assertEqual(affected(dispositions, self.m1)["reasons"], [expected])
+            if failed:
+                self.assertEqual(edges[0]["reasons"], ["dependency-unavailable"])
+                self.assertIsNone(edges[0]["instructionRva"])
+        unresolved = deepcopy(self.d2)
+        unresolved["return"].update(form=0x29, encodedForm=0x29, raw="ff", decodedKind="unresolved", decoded=None)
+        unresolved["reasonCodes"] = ["unsupported-form"]
+        edges, _, dispositions = self.join(typed_rows=[unresolved])
+        self.assertFalse(edges)
+        self.assertEqual(affected(dispositions, self.m1)["reasons"], ["coverage-gap"])
+        self.assertEqual(affected(dispositions, self.m2)["reasons"], ["coverage-gap"])
+
+    def test_no_pair_and_gap_identifier(self):
+        other = machine(LOCATORS[3], "0x105", None, None, "possible-transfer", ("unsupported-encoding",))
+        for covered, expected in ((True, "missing-machine-record"), (False, "coverage-gap")):
+            edges, _, dispositions = self.join(typed_rows=[self.d1], machine_rows=[other], covered=covered)
+            self.assertFalse(edges)
+            self.assertEqual(affected(dispositions, self.d1)["reasons"], [expected])
+            self.assertEqual(affected(dispositions, other)["reasons"], ["unsupported-encoding"])
+        hole = span("linked-section", RICH, 3, 0x84, 0x85)
+        self.assertEqual(gap_rows("machine", [(hole, "unclaimed-range")]), [
+            {"range": hole, "count": None, "reason": "unclaimed-range",
+             "id": "gap-3b91cb7248cd593329ec8b3347da63177be2a3d3703903985ed437c455e84920"}
+        ])
+        self.assertEqual(len(gap_rows("machine", [(hole, "inspection-failed"), (hole, "unsupported-unit")])), 2)
+        self.assertEqual(coalesce([hole, hole, span("linked-section", RICH, 3, 0x85, 0x86)]),
+                         [span("linked-section", RICH, 3, 0x84, 0x86)])
+
+    def test_relocation_effect_and_decoder_projection(self):
+        def rel(start, width):
+            return {"offset": hex(start), "writeBytes": width}
+        rows = [rel(0x7c, 4), rel(0x84, 4), rel(0x74, None), rel(0x85, 4)]
+        self.assertEqual(intersect_relocations(rows, 0x80, 0x85), rows[1:3])
+        self.assertEqual(intersect_relocations(rows, 0x85, 0x8a), [rows[1], rows[3]])
+        self.assertEqual(classify(bytes.fromhex("66e800000000"), "call"), "other-call")
+        self.assertEqual(classify(bytes.fromhex("ffd0"), "call"), "indirect-call")
+        self.assertEqual(classify(bytes.fromhex("ffe0"), "jmp"), "indirect-jump")
+        self.assertEqual(classify(bytes.fromhex("c7f800000000"), "xbegin"), "conditional-transfer")
+        self.assertEqual(classify(bytes.fromhex("0f05"), "syscall"), "other-transfer")
+        raw = bytes.fromhex("e85b000000e876000000c3")
+        view = ProjectedBytes.from_bytes(b"debug" + raw + b"typed", [[5, 5 + len(raw)]])
+        with self.assertRaisesRegex(ValueError, "unauthorized-access"):
+            view.read(4, 2)
+        with self.assertRaisesRegex(ValueError, "unauthorized-access"):
+            view.read(5, len(raw) + 1)
+        scratch = Path("build/tmp")
+        scratch.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=scratch) as directory:
+            observed = decode("objdump", "gnu", 0x100, view.read(5, len(raw)), Path(directory))
+        self.assertEqual([(row.address, row.end) for row in observed],
+                         [(0x100, 0x105), (0x105, 0x10a), (0x10a, 0x10b)])
+        self.assertEqual(view.access, [(5, 5 + len(raw))])
+
+
+if __name__ == "__main__":
+    unittest.main()
