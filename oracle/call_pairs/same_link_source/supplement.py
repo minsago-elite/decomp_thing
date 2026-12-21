@@ -55,3 +55,14 @@ def package_member(root, verified):
     require(len(members) == 1, "unexpected package data archive")
     data = subprocess.check_output(["bsdtar", "-xOf", str(path), members[0]], timeout=20)
     return relative, read_member(data)
+
+
+def check_member(root, verified):
+    try:
+        return package_member(root, verified), None
+    except (FileNotFoundError, MissingMember):
+        return None, "missing-input"
+    except (ValueError, tarfile.TarError):
+        return None, "artifact-mismatch"
+    except (OSError, subprocess.SubprocessError):
+        return None, "dependency-unavailable"

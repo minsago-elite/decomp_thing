@@ -88,6 +88,56 @@ class SameLinkSourceVariantTest {
     }
 
     @Test
+    fun selectionEvidenceIsBoundToEachOriginalGroupAndExactFunction() {
+        fun check(case: String, ownerId: String?, ownerExcluded: Boolean,
+                  firstTarget: String?, firstExcluded: Boolean, firstReasons: Set<String>, secondReasons: Set<String>) {
+            val result = replay(case)
+            val source = SameLinkSourceSpecimens.prepare(case).source
+            val supported = source.document.rows("associations").filter { it.text("status") == "supported" }
+                .associateBy { it.text("targetRva") }
+            val groups = source.document.rows("groups").filter { it.text("kind") == "supported" }
+            assertEquals(2, groups.size)
+            data class Target(val rva: String, val id: String?, val excluded: Boolean, val reasons: Set<String>)
+            for ((target, selectionId, excluded, reasons) in listOf(
+                Target("0x160", firstTarget, firstExcluded, firstReasons),
+                Target("0x180", "oc", false, secondReasons),
+            )) {
+                val edge = supported.getValue(target)
+                val group = groups.single { group ->
+                    val members = group.getValue("members").jsonArray.map { it.jsonArray[1].jsonPrimitive.content }
+                    members == listOf(edge.text("dwarf"), edge.text("machine"))
+                }
+                val id = group.text("id")
+                val evidence = result.selection.getValue(id)
+                assertEquals(reasons, evidence.reasons)
+                val owner = assertNotNull(evidence.owner)
+                val checkedTarget = assertNotNull(evidence.target)
+                assertEquals(ownerId, owner.id)
+                assertEquals(0x80, owner.start)
+                assertEquals(selectionId, checkedTarget.id)
+                assertEquals(target.removePrefix("0x").toInt(16), checkedTarget.start)
+                val ownerClaims = source.functionEvidence.getValue("oa").jsonObject
+                val targetClaims = source.functionEvidence.getValue(if (target == "0x160") "ob" else "oc").jsonObject
+                assertEquals(listOf(ownerClaims.getValue("die"), ownerClaims.getValue("symbol")), owner.locators)
+                assertEquals(listOf(targetClaims.getValue("die"), targetClaims.getValue("symbol")), checkedTarget.locators)
+                assertEquals(ownerExcluded, owner.exclusion != null)
+                assertEquals(excluded, checkedTarget.exclusion != null)
+                if (ownerExcluded) assertEquals("oa", owner.exclusion?.text("oracleId"))
+                if (excluded == true) assertEquals("ob", checkedTarget.exclusion?.text("oracleId"))
+                val input = row(result.input)
+                val projection = input.rows(if (ownerExcluded) "exclusions" else "oracleSites").single { it.text("id") == id }
+                val key = if (ownerExcluded) "ownerId" else "callerId"
+                assertEquals(ownerId, projection[key]?.jsonPrimitive?.contentOrNull)
+            }
+        }
+
+        check("caller-missing", null, false, "ob", false, setOf("unselected-owner"), setOf("unselected-owner"))
+        check("target-missing", "oa", false, null, false, setOf("unselected-target"), emptySet())
+        check("target-excluded", "oa", false, "ob", true, setOf("unselected-target"), emptySet())
+        check("excluded", "oa", true, "ob", false, setOf("selected-owner-exclusion"), setOf("selected-owner-exclusion"))
+    }
+
+    @Test
     fun knownTargetWithUnknownOwnerDoesNotGetAnAnchor() {
         val unknown = replay("unknown-owner")
         assertTrue(row(unknown.input).rows("oracleSites").all { it["callerId"] == JsonNull &&

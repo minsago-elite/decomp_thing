@@ -31,9 +31,9 @@
     "a/fixture/unclassified.json"
   ],
   "policySha256": "47b9f6f1838dc0c42a9400d12ca63f8b979cb6c066b05fdb8d0b66fde497fddf",
-  "producerSha256": "09b43fd81177add7bee1b8e5c31a7745e9c3d4c89ccdf59e997daeee9b6f6d9d",
+  "producerSha256": "b21376cc5fe8b4af5445cdf1198e3e01a5ceef650f9696c6591334f5f18b63a5",
   "provider": "call-pair-same-link-census-v1",
-  "readerSha256": "4af683c1c2aeb3ded4661b20187e84d0109dcae76cd30fb3f5f2d4c0d921bad4",
+  "readerSha256": "a7653e0c4d515a37e699afc52224aeab63874b4d299476bc27186ad860508d02",
   "records": [
     {"assemblyLine":4,"id":"records/897c5ffcdeb7c33ab222c83a1cf7192b606005f93b2f29d81fa7e888bb18aac3","instruction":{"offset":"0x160","space":"elf-va"},"kind":"return","linkedBytes":"c3","linkedOwners":[{"end":"0x161","section":3,"start":"0x160","symbol":{"file":"a/fixture/rich","index":2,"table":5}}],"listingLine":7,"locator":["object","a/fixture/callees.o",2,"0x0",[3,"0x160","0x21",15]],"objectBytes":"c3","objectOwners":[{"end":"0x1","section":2,"start":"0x0","symbol":{"file":"a/fixture/callees.o","index":1,"table":3}}],"objectReturn":null,"reasonCodes":["outside-named-caller","unsupported-transfer"],"relocations":[],"return":null,"target":null,"targetSymbols":[],"unboundedRelocations":[]},
     {"assemblyLine":8,"id":"records/adce1475611f3b12285225d7fc861ba03b1b3a327ebe27f45368efe1160e20af","instruction":{"offset":"0x180","space":"elf-va"},"kind":"return","linkedBytes":"c3","linkedOwners":[{"end":"0x181","section":3,"start":"0x180","symbol":{"file":"a/fixture/rich","index":3,"table":5}}],"listingLine":18,"locator":["object","a/fixture/callees.o",2,"0x20",[3,"0x160","0x21",15]],"objectBytes":"c3","objectOwners":[{"end":"0x21","section":2,"start":"0x20","symbol":{"file":"a/fixture/callees.o","index":2,"table":3}}],"objectReturn":null,"reasonCodes":["outside-named-caller","unsupported-transfer"],"relocations":[],"return":null,"target":null,"targetSymbols":[],"unboundedRelocations":[]},

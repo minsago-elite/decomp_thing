@@ -42,7 +42,7 @@ MODE_SOURCES = {"producer": (),
 
 def reader_sources(mode):
     sources = {
-        "elf": {"elf.py", "canonical.py"},
+        "elf": {"elf.py", "canonical.py", "reconcile.py"},
         "dwarf": {"dwarf.py", "elf.py", "canonical.py", "reconcile.py"},
         "machine": {"machine.py", "elf.py", "decoder.py", "canonical.py", "reconcile.py", "project_text.py"},
     }
@@ -72,6 +72,15 @@ def _named_files(paths, prefix, source_root=None):
         require(key not in named or path == named[key], "dependency path collision")
         named[key] = path
     return {f"{prefix}/{key}": path.read_bytes() for key, path in sorted(named.items())}
+
+
+def local_role_files(mode, historical=()):
+    role_sources = {role: {HERE / file for file in filenames} for role, filenames in reader_sources(mode).items()}
+    role_sources["producer"] = {HERE / file for file in (*SHARED_SOURCES, *MODE_SOURCES[mode])} | set(historical)
+    return {
+        role: _named_files(files, "producer" if role == "producer" else f"reader/{role}", CHECKOUT)
+        for role, files in role_sources.items()
+    }
 
 
 def environment(mode):
@@ -105,18 +114,15 @@ def environment(mode):
         path = shutil.which(tool)
         require(path is not None, f"missing offline dependency: {tool}")
         native.setdefault("producer", set()).update(_native_files(path))
-    role_sources = {role: {HERE / file for file in filenames} for role, filenames in reader_sources(mode).items()}
-    role_sources["producer"] = sources | historical
     roles = {}
-    for role, kind in KINDS.items():
+    for role, files in local_role_files(mode, historical).items():
         prefix = "producer" if role == "producer" else f"reader/{role}"
-        files = _named_files(role_sources[role], prefix, CHECKOUT)
         files.update(_named_files(runtime | native.get(role, set()), f"{prefix}/runtime"))
         detail = version if role == "machine" else f"{revision} CPython {pyversion}"
         if role in ("producer", "dwarf") or mode == "reconstruction":
             detail += f" pyelftools {deps.version}"
             files.update(_named_files(python_files, f"{prefix}/python", dependency_root))
-        roles[role] = {"kind": kind, "name": mode + "/" + role, "version": detail, "files": files}
+        roles[role] = {"kind": KINDS[role], "name": mode + "/" + role, "version": detail, "files": files}
     return revision, binary, engine, roles
 
 
@@ -316,18 +322,12 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
               or typed["status"] != "complete" or machine["status"] != "complete"}
     checks = []
     for key in sorted(CHECKS):
+        if key == "graph":
+            checks.append(graph.link_check(evidence["checks"][key]))
+            continue
         status = comparisons_status.get(key, "fail" if failed.get(key) else "pass")
         reason = ("capture-mismatch" if key.startswith("capture-") else
                   key + "-mismatch" if key in ("twin", "rebuild") else "inspection-failed")
-        if key == "graph" and graph.missing_link_inputs:
-            status, reason = "unavailable", "missing-input"
-        if key == "graph" and graph.disputed_link_inputs:
-            reasons = set(graph.disputed_link_inputs.values())
-            if graph.missing_link_inputs:
-                reasons.add("missing-input")
-            checks.append({"kind": key, "status": "fail" if "artifact-mismatch" in reasons else "unavailable",
-                           "evidence": evidence["checks"][key], "reasons": sorted(reasons)})
-            continue
         checks.append({"kind": key, "status": status, "evidence": evidence["checks"][key],
                        "reasons": [reason] if status != "pass" else []})
     attestation_states = {

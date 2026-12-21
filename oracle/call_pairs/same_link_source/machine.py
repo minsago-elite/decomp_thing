@@ -584,4 +584,8 @@ def covered(boundaries, row, checked):
                        and (address in boundaries or address < insn.end)]
         if len(matches) != 1:
             return False
+        predecessor, = matches
+        if predecessor.kind == "possible-transfer" and address == (
+                predecessor.address if kind == "instruction" else predecessor.end):
+            return False
     return True

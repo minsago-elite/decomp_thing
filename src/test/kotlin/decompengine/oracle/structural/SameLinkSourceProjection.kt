@@ -12,7 +12,10 @@ import decompengine.oracle.structural.SameLinkSourceFixture.text
 import kotlinx.serialization.json.*
 
 internal object SameLinkSourceProjection {
-    private data class Function(val id: String?, val start: Int, val space: String)
+    data class Function(val id: String?, val start: Int, val space: String, val locators: List<JsonElement>,
+                        val exclusion: JsonObject?)
+    data class Selection(val owner: Function?, val target: Function?, val reasons: Set<String>)
+    data class Composition(val ledger: JsonObject, val selection: Map<String, Selection>)
 
     private fun number(value: JsonElement) = value.jsonPrimitive.content.removePrefix("0x").toInt(16)
 
@@ -40,7 +43,7 @@ internal object SameLinkSourceProjection {
     fun compose(
         source: SameLinkSourceBinding, oracle: StructuralFunctionOracleV1,
         boundary: StructuralSelectedBoundaryProjectionV1, fragment: JsonObject,
-    ): JsonObject {
+    ): Composition {
         val roles = listOf("dwarf", "machine")
         val census = roles.associateWith(source::census)
         val records = census.mapValues { (_, value) -> value.rows("records").associateBy { it.text("id") } }
@@ -51,6 +54,7 @@ internal object SameLinkSourceProjection {
         require(dispositions.size == source.document.rows("dispositions").size && refs.toSet() == dispositions.keys)
         val consumed = mutableSetOf<JsonArray>()
         val oracleSites = mutableListOf<JsonObject>()
+        val selection = sortedMapOf<String, Selection>()
         val exclusions = fragment.rows("exclusions").toMutableList()
         val functionEvidence = source.functionEvidence.values.map { it.jsonObject }
 
@@ -59,7 +63,11 @@ internal object SameLinkSourceProjection {
             val evidence = functionEvidence.singleOrNull { it[key] == locator } ?: return null
             val start = number(evidence.getValue("rva"))
             val id = selectedId(oracle, boundary, locator.toString(), start, kind)
-            return Function(id, start, space)
+            val exclusion = id?.let(boundary.excludedFunctions::get)
+            if (exclusion != null) {
+                require(exclusion.evidence in oracle.expectedExcludedFunctions) { "selected-binding-mismatch" }
+            }
+            return Function(id, start, space, listOf(locator), exclusion?.evidence)
         }
 
         fun dwarfFunction(locator: JsonElement?) =
@@ -117,13 +125,17 @@ internal object SameLinkSourceProjection {
                 require(instruction == machine(m, "instruction") && following == machine(m, "return") &&
                     (typed(d, "instruction") ?: instruction) == instruction &&
                     (typed(d, "return") ?: following) == following)
-                owner = requireNotNull(machineOwner)
-                require(dwarfOwner != null && owner.start == dwarfOwner.start && owner.id == dwarfOwner.id &&
+                val linkedOwner = requireNotNull(machineOwner)
+                require(dwarfOwner != null && linkedOwner.start == dwarfOwner.start && linkedOwner.id == dwarfOwner.id &&
                     edge["owner"] == m.rows("linkedOwners").single()["symbol"]) { "selected-binding-mismatch" }
-                target = symbolFunction(m.rows("targetSymbols").single())
+                owner = linkedOwner.copy(locators = dwarfOwner.locators + linkedOwner.locators)
+                val linkedTarget = symbolFunction(m.rows("targetSymbols").single())
                 val typedTarget = dwarfFunction(d.getValue("origins").jsonArray.single())
-                require(target != null && typedTarget != null && target.start == typedTarget.start && target.id == typedTarget.id &&
-                    number(edge.getValue("targetRva")) == target.start) { "selected-binding-mismatch" }
+                require(linkedTarget != null && typedTarget != null && linkedTarget.start == typedTarget.start &&
+                    linkedTarget.id == typedTarget.id && number(edge.getValue("targetRva")) == linkedTarget.start) {
+                    "selected-binding-mismatch"
+                }
+                target = linkedTarget.copy(locators = typedTarget.locators + linkedTarget.locators)
             } else {
                 require(members.size == 1)
                 instruction = d?.let { typed(it, "instruction") } ?: m?.let { machine(it, "instruction") }
@@ -133,11 +145,20 @@ internal object SameLinkSourceProjection {
                         instruction >= number(it.getValue("start")) && instruction < number(it.getValue("end"))
                 }
                 owner = dwarfOwner ?: machineOwner ?: objectExtent?.let {
-                    Function(null, number(it.getValue("start")), "machine-elf-section")
+                    val symbol = it.getValue("symbol").jsonObject
+                    val locator = arr(str("elf-symbol"), symbol.getValue("file"), symbol.getValue("table"),
+                        symbol.getValue("index"))
+                    Function(null, number(it.getValue("start")), "machine-elf-section", listOf(locator), null)
                 }
             }
             val raw = members.map { ref -> obj("sourceId" to str(sources.getValue(ref[0].jsonPrimitive.content)),
                 "recordId" to ref[1]) }.sortedWith(compareBy({ it.text("sourceId") }, { it.text("recordId") }))
+            val reasons = buildSet {
+                if (owner?.id == null) add("unselected-owner")
+                if (kind == "supported" && (target?.id == null || target.exclusion != null)) add("unselected-target")
+                if (owner?.exclusion != null) add("selected-owner-exclusion")
+            }
+            require(selection.put(id, Selection(owner, target, reasons)) == null) { "duplicate-record" }
             if (owner?.id in boundary.excludedOracleIds) {
                 exclusions += obj("id" to str(id), "side" to str("oracle"), "ownerId" to str(requireNotNull(owner?.id)),
                     "observations" to JsonArray(raw))
@@ -159,7 +180,7 @@ internal object SameLinkSourceProjection {
                 "instruction" to coordinate(projectedInstruction, space("instruction")),
                 "return" to coordinate(projectedReturn, space("return")), "category" to str(if (supported) "internal" else "unknown"),
                 "state" to str(if (supported) "observable" else "oracle-unobservable"),
-                "targets" to if (supported) arr(obj("kind" to str("function"), "id" to str(requireNotNull(target?.id))))
+                "targets" to if (supported) arr(obj("kind" to str("function"), "id" to str(requireNotNull(target.id))))
                     else JsonNull, "observations" to JsonArray(raw))
         }
         require(consumed == refs.toSet()) { "undisposed-record" }
@@ -171,6 +192,7 @@ internal object SameLinkSourceProjection {
         }
         val image = SameLinkSourceFixture.row(source.files.getValue("source/image.json"))
         fun gapOwner(range: JsonObject): String? {
+            if (range["start"] == JsonNull || range["end"] == JsonNull) return null
             val start = number(range.getValue("start"))
             val end = number(range.getValue("end"))
             val origin = when (range.text("axis")) {
@@ -198,11 +220,12 @@ internal object SameLinkSourceProjection {
                     "callerId" to (gapOwner(range)?.let(::str) ?: JsonNull), "reason" to gap.getValue("reason"))
             }
         }.sortedBy { it.text("id") }
-        return obj("schemaVersion" to JsonPrimitive(1), "provider" to str("structural-call-population-input-v1"),
+        val ledger = obj("schemaVersion" to JsonPrimitive(1), "provider" to str("structural-call-population-input-v1"),
             "binding" to fragment.getValue("binding"), "sources" to JsonArray(
                 (declarations + fragment.getValue("source").jsonObject).sortedBy { it.text("id") }),
             "oracleSites" to JsonArray(oracleSites.sortedBy { it.text("id") }),
             "recoveredSites" to fragment.getValue("sites"),
             "exclusions" to JsonArray(exclusions.sortedBy { it.text("id") }), "coverageGaps" to JsonArray(gaps))
+        return Composition(ledger, selection.toMap())
     }
 }

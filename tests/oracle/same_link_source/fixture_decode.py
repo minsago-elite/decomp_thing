@@ -47,8 +47,10 @@ def producer(native, raw):
     observations = {}
     for file, section, address, encoded in _rows(raw):
         key = file, section
-        require(key not in observations and file in {"a/fixture/caller.o", "a/fixture/rich"}
-                and type(section) is int and 0 < section < 8 and type(address) is int and 0 <= address <= 0x105
+        starts = {("a/fixture/rich", 3): 0x105,
+                  ("a/fixture/caller.o", 2): 0x85, ("a/fixture/caller.o", 5): 0}
+        require(key not in observations and type(section) is int and type(address) is int
+                and address == starts.get(key)
                 and encoded == "0f3f", "invalid authored decoder observation")
         observations[key] = address, bytes.fromhex(encoded)
     seen = set()
@@ -88,7 +90,8 @@ def reconstruction(raw):
                                         ("a/fixture/caller.o", 2, 0x85),
                                         ("a/fixture/caller.o", 5, 0)}
         )
-        require(valid_location and encoded == "0f3f" and (file, section) not in observations,
+        require(valid_location and type(section) is int and type(address) is int and
+                encoded == "0f3f" and (file, section) not in observations,
                 "invalid authored decoder observation")
         observations[file, section] = address
     seen = set()

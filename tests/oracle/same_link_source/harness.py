@@ -33,10 +33,12 @@ def role_graph(mode):
     if mode == "reconstruction":
         readers["machine"].remove("recon_decode.py")
     paths = {role: {MODULE / file for file in filenames} for role, filenames in readers.items()}
-    decoder = HELPERS / "fixture_decode.py"
-    paths["machine"].add(decoder)
+    paths["machine"].add(HELPERS / "fixture_decode.py")
+    for role in ("elf", "dwarf"):
+        paths[role].add(HELPERS / "function_evidence.py")
     paths["producer"] = set.union(*paths.values(), {
-        path for path in HELPERS.glob("*.py") if path.name not in {"controls.py", "scenarios.py", "fixture_source.py"}
+        HELPERS / name for name in ("__init__.py", "elfbuild.py", "fixture_source.py",
+                                    "fixtures.py", "harness.py", "scenarios.py")
     }, {MODULE / name for name in ("__main__.py", "graph.py", "inputs.py")})
     if mode == "reconstruction":
         paths["producer"].add(MODULE / "reconstruction.py")

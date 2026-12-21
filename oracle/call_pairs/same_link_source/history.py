@@ -2,7 +2,6 @@
 
 from pathlib import Path
 import subprocess
-import tarfile
 
 from oracle.call_pairs.capture_comparison.collection import verify_steps
 from oracle.call_pairs.capture_comparison.images import compare_images, image, twin_check
@@ -13,7 +12,7 @@ from oracle.call_pairs.toolchain.metadata import encode, VerificationError
 
 from .canonical import digest, file_identity, load, require
 from .inputs import BASE, CELLS, INTEGRATED, POLICY, PRODUCING, REGISTRATION
-from .supplement import GUEST_PATH, MissingMember, package_member
+from .supplement import GUEST_PATH, check_member
 
 CONTROL_DIR = "benchmarks/call-pairs/development/compiler-controls"
 TOOL_DIR = "benchmarks/call-pairs/development/toolchain"
@@ -84,16 +83,11 @@ def verify_history(inputs, base, scratch):
                 and not (inputs.root / "input" / key).stat().st_mode & 0o111,
                 f"locked file differs: {key}")
     link_faults = {}
-    try:
-        supplemental = package_member(inputs.root / "input" / "signed", verified)
-    except (FileNotFoundError, MissingMember):
-        link_faults[GUEST_PATH] = "missing-input"
-    except (ValueError, tarfile.TarError):
-        link_faults[GUEST_PATH] = "artifact-mismatch"
-    except (OSError, subprocess.SubprocessError):
-        link_faults[GUEST_PATH] = "dependency-unavailable"
-    else:
+    supplemental, reason = check_member(inputs.root / "input" / "signed", verified)
+    if reason is None:
         observed[GUEST_PATH] = supplemental
+    else:
+        link_faults[GUEST_PATH] = reason
 
     effective, receipt_ids = {}, set()
     for tree in ("integrated", "original"):

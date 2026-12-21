@@ -6,7 +6,8 @@ import java.time.Instant
 import kotlinx.serialization.json.*
 
 /** Test providers enforce the authored order before opening material. */
-internal class SameLinkSourceAccess(private val expected: List<Event>, private val supplied: List<Event>) {
+internal class SameLinkSourceAccess(private val expected: List<Event>, supplied: List<Event>) {
+    private val supplied = supplied.map { it.copy(material = it.material.toList()) }
     private val observed = mutableListOf<Event>()
     private val clockStart = Instant.parse("2026-01-01T00:00:00Z")
     private var opening = false

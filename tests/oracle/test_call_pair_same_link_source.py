@@ -17,7 +17,7 @@ from oracle.call_pairs.same_link_source.elf import Elf, ProjectedBytes, intersec
 from oracle.call_pairs.same_link_source.dwarf import inspect as inspect_dwarf
 from oracle.call_pairs.same_link_source.recon_dwarf import inspect as reconstruct_dwarf
 from oracle.call_pairs.same_link_source.decoder import classify, decode, decode_prefix
-from oracle.call_pairs.same_link_source.graph import link_input_path
+from oracle.call_pairs.same_link_source.graph import Graph, link_input_path
 from oracle.call_pairs.same_link_source import supplement
 from oracle.call_pairs.same_link_source import machine as machine_reader
 from oracle.call_pairs.same_link_source import dwarf as dwarf_reader
@@ -30,7 +30,7 @@ from oracle.call_pairs.same_link_source.reconcile import (
 from oracle.call_pairs.same_link_source.reconstruction import reconstruct
 
 from tests.oracle.same_link_source.controls import typed_elf
-from tests.oracle.same_link_source import fixtures, harness
+from tests.oracle.same_link_source import fixture_decode, fixtures, harness, identity_controls
 from tests.oracle.same_link_source.fixture_decode import reconstruction as bounded_decoder
 from tests.oracle.same_link_source import fixture_source
 from tests.oracle.same_link_source.scenarios import POSSIBLE, SCENARIOS
@@ -171,23 +171,139 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
                 with self.subTest(mode=mode, field=field), self.assertRaisesRegex(EvidenceError, "stale fixture"):
                     fixture_source.verify_functions(files["rich"], changed, mode)
 
-    def test_changed_active_helper_changes_both_reader_role_commitments(self):
-        from oracle.call_pairs.same_link_source.canonical import identity
+    def test_role_bindings_cover_every_active_local_helper(self):
+        modes = ("producer", "reconstruction")
+        authored_catalogs = [identity_controls.file_roles(harness.role_graph(mode)) for mode in modes]
+        self.assertLessEqual(identity_controls.profiled_fixture(), set().union(*authored_catalogs))
+        read = Path.read_bytes
+        for fixture in (False, True):
+            for mode in modes:
+                active = identity_controls.active_roles(mode, fixture=fixture)
+                baseline = identity_controls.role_bindings(mode, fixture=fixture)
+                declared = identity_controls.file_roles(baseline)
+                original = identity_controls.identities(baseline)
+                for helper in sorted(set.union(*active.values())):
+                    with self.subTest(fixture=fixture, mode=mode, helper=helper):
+                        roles = {role for role, paths in active.items() if helper in paths}
+                        self.assertLessEqual(roles, declared.get(helper, set()))
 
-        path = Path.read_bytes
+                        def changed(path):
+                            data = read(path)
+                            return data + b"\n# helper mutation\n" if path.resolve() == helper.resolve() else data
 
-        def changed(file):
-            data = path(file)
-            return data + b"\n# changed helper\n" if file.name == "canonical.py" else data
+                        with patch.object(Path, "read_bytes", changed):
+                            altered = identity_controls.role_bindings(mode, fixture=fixture)
+                        altered_hashes = identity_controls.identities(altered)
+                        self.assertEqual({role for role in original if original[role] != altered_hashes[role]},
+                                         declared[helper])
+                if fixture:
+                    self.assertNotIn(identity_controls.SOURCE / "recon_decode.py", declared)
+                    self.assertNotIn(identity_controls.AUTHORED / "controls.py", declared)
+
+    def test_unresolved_extent_can_conceal_only_matching_endpoints(self):
+        for split in (False, True):
+            for endpoint in (0x105, 0x107, 0x108):
+                with self.subTest(split=split, endpoint=hex(endpoint)):
+                    files, _ = fixtures.build(selected_geometry=True, possible=True, split_contribution=split,
+                                              sites=[{"ret": endpoint, "origin": "B"}])
+                    reason = "coverage-gap" if endpoint == 0x107 or (split and endpoint == 0x105) else "missing-machine-record"
+                    for mode in ("producer", "reconstruction"):
+                        _, typed, machine, edges, _, dispositions = harness.run(files, mode)
+                        self.assertEqual(edges, [])
+                        possible, = (row for row in machine["records"] if row["kind"] == "possible-transfer")
+                        self.assertEqual((possible["instruction"], possible["linkedBytes"], possible["return"]),
+                                         ({"space": "elf-va", "offset": "0x105"}, "0f3f", None))
+                        self.assertEqual(affected(dispositions, typed["records"][0])["reasons"], [reason])
+
+        # Simulate the earlier coverage decision without modifying either raw census.
+        files, _ = fixtures.build(selected_geometry=True, possible=True, sites=[{"ret": 0x107, "origin": "B"}])
+        before = harness.normalized(harness.run(files, "producer"))
+        actual = machine_reader.covered
+
+        def ignore_possible_transfer(boundaries, row, checked):
+            from dataclasses import replace
+            return actual({point: replace(insn, kind=None) if insn.kind == "possible-transfer" else insn
+                           for point, insn in boundaries.items()}, row, checked)
+
+        primary, other = self.assert_reader_fault(files, machine_reader, "covered", ignore_possible_transfer,
+                                                   document=5)
+        self.assertEqual(primary[:4], before[:4])
+        self.assertEqual(affected(primary[5], primary[1]["records"][0])["reasons"], ["missing-machine-record"])
+        self.assertEqual(affected(other[5], other[1]["records"][0])["reasons"], ["coverage-gap"])
+
+    def test_shared_encoder_cannot_drop_an_interval_retained_by_both_readers(self):
+        from oracle.call_pairs.same_link_source import reconcile as codec
+
+        files, _ = fixtures.build(selected_geometry=True, possible=True, split_contribution=True,
+                                  sites=[{"ret": 0x105, "origin": "B"}])
+        gap = span("linked-section", RICH, 3, 0x84, 0x85)
+        union = codec.union
+
+        def faulty(intervals):
+            return [extent for extent in union(intervals) if extent != (0x84, 0x85)]
 
         for mode in ("producer", "reconstruction"):
-            baseline = harness.role_graph(mode)
-            with patch.object(Path, "read_bytes", changed):
-                mutation = harness.role_graph(mode)
-            for role in ("dwarf", "machine", "producer", "elf"):
-                with self.subTest(mode=mode, role=role):
-                    self.assertNotEqual(identity(baseline.identities[role], baseline.artifacts),
-                                        identity(mutation.identities[role], mutation.artifacts))
+            machine = harness.run(files, mode)[2]
+            self.assertIn(gap, [item["range"] for item in machine["gaps"]])
+            raw_gaps = []
+
+            def record(subject, role, reader, producer, policy, inputs, records, coverage, gaps, errors):
+                if role == "machine":
+                    raw_gaps.extend(gaps)
+                return census(subject, role, reader, producer, policy, inputs, records, coverage, gaps, errors)
+
+            with self.subTest(mode=mode), patch.object(codec, "union", faulty), patch.object(harness, "census", record):
+                with self.assertRaisesRegex(EvidenceError, "census range conservation"):
+                    harness.run(files, mode)
+                self.assertIn((gap, "unclaimed-range"), raw_gaps)
+
+    def test_range_conservation_covers_unknown_ranges_keys_and_legal_coalescing(self):
+        from oracle.call_pairs.same_link_source import reconcile as codec
+
+        left = span("linked-section", RICH, 3, 1, 5)
+        right = span("linked-section", RICH, 3, 4, 8)
+        end = span("linked-section", RICH, 3, 8, 9)
+        unknown = span("linked-load", RICH, 0, None, None)
+        result = census(SUBJECT, "machine", POLICY, POLICY, POLICY, [RICH], [],
+                        [right, left, end], [(unknown, "unclaimed-range"), (left, "mapping-mismatch")])
+        self.assertEqual(result["coverage"], [span("linked-section", RICH, 3, 1, 9)])
+        self.assertEqual(len(result["gaps"]), 2)
+        for raw, wrong in (
+            ([(left, None)], [(left | {"file": "a/fixture/stripped"}, None)]),
+            ([(left, None)], [(left | {"axis": "linked-load", "section": None, "segment": 0}, None)]),
+            ([(left, None)], [(left | {"section": 4}, None)]),
+            ([(unknown, "unclaimed-range")], [(unknown | {"segment": 1}, "unclaimed-range")]),
+            ([(unknown, "unclaimed-range")], []),
+            ([(left, "mapping-mismatch")], [(left, "unclaimed-range")]),
+            ([(left, None)], [(left, None), (left, None)]),
+        ):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(EvidenceError, "census range conservation"):
+                codec._check_ranges(raw, wrong)
+
+    def test_each_authored_decoder_accepts_only_exact_unclassified_locations(self):
+        configured = (lambda raw: fixture_decode.producer(fixture_decode.bounded_primary, raw),
+                      fixture_decode.reconstruction)
+        for adapter in configured:
+            for file, section, point in ((RICH, 3, 0x105), ("a/fixture/caller.o", 2, 0x85),
+                                         ("a/fixture/caller.o", 5, 0)):
+                def observation(name, index, address):
+                    return canonical({"schemaVersion": 1, "profile": "authored-unclassified-x86-64",
+                                      "windows": [[name, index, address, "0f3f"]]})
+
+                decode, verify = adapter(observation(file, section, point))
+                with self.assertRaisesRegex(EvidenceError, "authored decoder bytes differ"):
+                    decode(file, section, point, b"\x90\x90")
+                with self.assertRaisesRegex(EvidenceError, "authored decoder observation omitted"):
+                    verify()
+                rows, failure = decode(file, section, point, b"\x0f\x3f")
+                verify()
+                self.assertIsNone(failure)
+                self.assertEqual([(row.address, row.raw, row.kind) for row in rows],
+                                 [(point, b"\x0f\x3f", "possible-transfer")])
+                for altered in ((file, section, point + 1), (file, 7, point), ("a/fixture/callees.o", section, point)):
+                    with self.subTest(adapter=adapter, altered=altered), self.assertRaisesRegex(
+                            EvidenceError, "invalid authored decoder observation"):
+                        adapter(observation(*altered))
 
     def assert_reader_fault(self, files, module, function, faulty, *, document):
         expected = harness.normalized(harness.run(files, "reconstruction"))
@@ -214,14 +330,12 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
 
     def test_reader_fault_suppresses_true_tail_flag(self):
         files, _ = fixtures.build(**SCENARIOS["tail-call"])
-        attribute_code = dwarf_reader.A
-
-        def omit_tail_from_classification(name):
-            return -1 if name == "call_tail_call" else attribute_code(name)
-
+        baseline = harness.run(files, "producer")
         producer, reconstruction = self.assert_reader_fault(
-            files, dwarf_reader, "A", omit_tail_from_classification, document=1)
-        self.assertEqual(producer[1]["records"][0]["attributes"], reconstruction[1]["records"][0]["attributes"])
+            files, dwarf_reader, "_true_tail_flag", lambda _flags: False, document=1)
+        self.assertEqual([row["attributes"] for row in producer[1]["records"]],
+                         [row["attributes"] for row in reconstruction[1]["records"]])
+        self.assertEqual(sum(edge["status"] == "supported" for edge in baseline[3]), 1)
         self.assertEqual(sum(edge["status"] == "supported" for edge in producer[3]), 2)
         self.assertEqual(sum(edge["status"] == "supported" for edge in reconstruction[3]), 1)
 
@@ -540,6 +654,27 @@ class SameLinkSourceGraphTest(unittest.TestCase):
                             [(member[0], tarfile.LNKTYPE, b"")], [(member[0], tarfile.REGTYPE, b"z" * len(payload))]):
                 with self.subTest(entries=entries), self.assertRaises(EvidenceError):
                     supplement.read_member(archive(entries))
+            changed = (member[0], member[1], b"z" * len(payload))
+            for entries, missing_other, status, reasons in (
+                ([], False, "unavailable", ["missing-input"]),
+                ([changed], False, "fail", ["artifact-mismatch"]),
+                ([changed], True, "fail", ["artifact-mismatch", "missing-input"]),
+            ):
+                with self.subTest(status=status, reasons=reasons):
+                    with patch.object(supplement, "package_member",
+                                      side_effect=lambda *_: ("signed/packages/authored.deb",
+                                                              supplement.read_member(archive(entries)))):
+                        value, fault = supplement.check_member(None, None)
+                    self.assertIsNone(value)
+                    graph = Graph()
+                    guest = supplement.GUEST_PATH
+                    self.assertIsNone(graph.bind_link_input(guest, guest, {}, {guest: fault}))
+                    if missing_other:
+                        graph.bind_link_input("/unavailable", "/unavailable", {}, {})
+                    evidence = [graph.add("fixture/link.map", f"LOAD {guest}\n".encode(), "link-map")]
+                    self.assertEqual(graph.link_check(evidence), {
+                        "kind": "graph", "status": status, "evidence": evidence, "reasons": reasons,
+                    })
 
 
 class SameLinkSourceTest(unittest.TestCase):

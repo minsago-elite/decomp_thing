@@ -1,0 +1,23 @@
+{
+  "cases": [
+    {"case":"addrx-unresolved","sha256":"69ea7b423aec294ef6c702ec31fe02b38507e8425875560df13f0bcf3e366da4"},
+    {"case":"adjacent","sha256":"753a0032a641845895d8b2e0d0f2d28e5821413d7d7854871727493b8f193d65"},
+    {"case":"caller-missing","sha256":"48a6b42b3bd67db25a46f97ce43525be70b9a14f2ac74d0e6c830a9560f910ae"},
+    {"case":"conflict-instruction","sha256":"f12bf1e653e37f94051d7c6ab66ed54d0177bb0c257b87e275ef3367094bb662"},
+    {"case":"conflict-return","sha256":"bda44a3eba20083a905135893705386ce0d84505d3310d94155a5f26a88beee0"},
+    {"case":"empty-typed","sha256":"875b7d8591add0986c1af33ea002ddac2ee840bccbdb9568d3de37540fbe0bf6"},
+    {"case":"excluded","sha256":"fbc4c3dca1580eca099458e5f1efd950f276cb276e45305bce5389435b2a0a65"},
+    {"case":"failed-after-second","sha256":"3af119fce4305ed615fde6a10d55efb42c4affb8256aae5b22dadb0d3a641e94"},
+    {"case":"native-ownerless","sha256":"b23a498fd4f6cd787f42103d9dc47900b9b99c06b2826f716de987b5d37279bc"},
+    {"case":"native-swap","sha256":"2a11638c4960e30688b899247470ac84a579de83ff47cb1288baa90ea08f3e68"},
+    {"case":"no-pair","sha256":"b03bb461ded3cb6a20bfa24bcef0b22335754f6158fb9c16b6dfc8fc4b1cb4b4"},
+    {"case":"no-pair-failed","sha256":"16a8bc33fe4f1dd53ba85f19697e958690c75f4c1014bb2164a80015c547f942"},
+    {"case":"no-pair-gap","sha256":"f564b09dd547c9f9af3957c810ed60accfd5408a355314aefd51df26cbd0b892"},
+    {"case":"only-second","sha256":"a51754cddb05e46c1a7c6dd8be59608d9c17df2a02633a7aba46d5f7edddb5ac"},
+    {"case":"swapped-targets","sha256":"826c95a76bdedcca18c6747b34a3441f4b8e648db005a5c039833ec2ea73ddc4"},
+    {"case":"target-excluded","sha256":"e69f0409081b4b9395c29448608d5ddd4cc97f65ce55de6805a99db6fec1bd65"},
+    {"case":"target-missing","sha256":"c623648fe8093bd2f070f50491dc434be7ab80193df1564c4a37a317935bb6ba"},
+    {"case":"unknown-owner","sha256":"f91b96a6248d87c4f9966e97692fa92297a9189c651247f9cf6ece4edd6b202e"}
+  ],
+  "catalogSha256": "00501690d3cc00d046fc6b1a962e946cb9e35b1fed1cdb72e085b64d27b78374"
+}

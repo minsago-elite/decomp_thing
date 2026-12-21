@@ -17,16 +17,6 @@ import kotlinx.serialization.json.*
 internal fun sameLinkFileBinding(path: String, data: ByteArray) =
     obj("path" to str(path), "bytes" to JsonPrimitive(data.size), "sha256" to str(sha(data)))
 
-internal fun sameLinkResource(name: String): JsonObject {
-    require(name.matches(Regex("[a-z0-9./-]+")) && name.split('/').none { it in listOf("", ".", "..") })
-    val path = "/oracle/structural/same-link-source/$name"
-    return checkNotNull(SameLinkSourceBinding::class.java.getResourceAsStream(path)).use {
-        val bytes = it.readNBytes(256 * 1024 + 1)
-        require(bytes.size <= 256 * 1024)
-        row(bytes)
-    }
-}
-
 internal fun sameLinkBlob(blobs: JsonObject, expected: String): ByteArray {
     require(expected.matches(Regex("[0-9a-f]{64}")))
     val chunks = blobs.getValue(expected).jsonArray
@@ -155,16 +145,12 @@ internal data class SameLinkSourceBinding(val case: String, val files: Map<Strin
     }
 
     companion object {
-        fun author(case: String): SameLinkSourceBinding {
-            val envelope = sameLinkResource("source/$case.json")
-            val roles = sameLinkResource("source/producer-roles.json")
-            val blobs = sameLinkResource("source/material.json")
+        fun fromResources(case: String, envelope: JsonObject, roles: JsonObject, blobs: JsonObject,
+                          documents: Map<String, ByteArray>): SameLinkSourceBinding {
             val files = envelope.getValue("files").jsonObject.mapValues { (_, hash) ->
                 sameLinkBlob(blobs, hash.jsonPrimitive.content)
             }.toMutableMap()
-            for (role in listOf("image", "dwarf", "machine")) {
-                files["source/$role.json"] = compact(sameLinkResource("source/$case.$role.json"))
-            }
+            files.putAll(documents)
             val functions = envelope.getValue("functions").jsonObject
             val evidencePath = "fixture/function-evidence.json"
             val oraclePath = "fixture/function-oracle.json"

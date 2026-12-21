@@ -347,6 +347,10 @@ def _origin(node, parent, unit_by_node, nodes, sections, symbols, registration):
     return matches[0] if len(matches) == 1 else None
 
 
+def _true_tail_flag(attributes):
+    return any(attr["decoded"] is True for attr in attributes)
+
+
 def inspect(elf, named, evidence, registration=None):
     sections = {section.name: elf.section_data(section) for section in elf.sections
                 if section.name in DEBUG_SECTIONS}
@@ -424,7 +428,7 @@ def inspect(elf, named, evidence, registration=None):
             if tail and (len(tail) != 1 or tail[0]["decodedKind"] != "flag"
                          or tail[0]["form"] not in (F("flag"), F("flag_present"))):
                 reasons.add("unsupported-form")
-            if any(attr["decoded"] is True for attr in tail):
+            if _true_tail_flag(tail):
                 reasons.add("tail-call")
             if any(attr["code"] in (A("call_target"), A("call_target_clobbered")) for attr in attrs):
                 reasons.add("indirect-transfer")

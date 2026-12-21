@@ -14,15 +14,81 @@ import decompengine.oracle.structural.SameLinkSourceFixture.rows
 import decompengine.oracle.structural.SameLinkSourceFixture.sha
 import decompengine.oracle.structural.SameLinkSourceFixture.str
 import decompengine.oracle.structural.SameLinkSourceFixture.text
+import java.io.InputStream
 import kotlin.test.*
 import kotlinx.serialization.json.*
+
+private const val FIXTURE_ROOT = "/oracle/structural/same-link-source/"
+private const val RECONSTRUCTION_PINS = "bc0551739403a05da8c9c244a2d5821ee832a1061db9d45218fb3abe5715d4fa"
+
+private fun openFixtureResource(name: String): InputStream? =
+    SameLinkSourceJoin::class.java.getResourceAsStream(FIXTURE_ROOT + name)
+
+private class SameLinkSourceFiles(private val backing: (String) -> InputStream? = ::openFixtureResource,
+                                  val combined: (String) -> Unit = {}) {
+    fun open(name: String): ByteArray {
+        val bytes = requireNotNull(backing(name)) { "dependency-unavailable" }.use { it.readNBytes(256 * 1024 + 1) }
+        require(bytes.size <= 256 * 1024) { "artifact-mismatch" }
+        return bytes
+    }
+}
+
+private val activeFixtureSession = ThreadLocal<Boolean>()
+
+private fun <T> inFixtureSession(action: () -> T): T {
+    require(activeFixtureSession.get() != true) { "unauthorized-access" }
+    activeFixtureSession.set(true)
+    try {
+        return action()
+    } finally {
+        activeFixtureSession.remove()
+    }
+}
+
+internal object SameLinkSourceSpecimens {
+    fun prepare(case: String): SameLinkSourceJoin.Material = inFixtureSession {
+        require(case.matches(Regex("[a-z0-9-]+"))) { "unauthorized-access" }
+        val files = SameLinkSourceFiles()
+        SameLinkSourceJoin.Material(readSource(case, files), readRecovery(case, files))
+    }
+}
+
+private fun readSource(case: String, files: SameLinkSourceFiles): SameLinkSourceBinding {
+    val envelope = row(files.open("source/$case.json"))
+    val pins = files.open("source/reconstruction-pins.json")
+    require(sha(pins) == RECONSTRUCTION_PINS) { "artifact-mismatch" }
+    val commitments = row(pins)
+    val reconstruction = envelope["reconstruction"]
+    require(reconstruction is JsonObject && sha(compact(reconstruction)) == commitments.rows("cases")
+        .single { it.text("case") == case }.text("sha256")) { "artifact-mismatch" }
+    require(sha(files.open("source/reconstruction-roles.json")) == commitments.text("catalogSha256")) {
+        "artifact-mismatch"
+    }
+    val roles = row(files.open("source/producer-roles.json"))
+    val blobs = row(files.open("source/material.json"))
+    val documents = listOf("image", "dwarf", "machine").associate { role ->
+        "source/$role.json" to compact(row(files.open("source/$case.$role.json")))
+    }
+    return SameLinkSourceBinding.fromResources(case, envelope, roles, blobs, documents)
+}
+
+private fun readRecovery(case: String, files: SameLinkSourceFiles): SameLinkSourceFixture.Recovery {
+    val data = row(files.open("recovery/cases.json")).getValue(case).jsonObject
+    val stripped = sameLinkBlob(row(files.open("recovery/stripped.json")), data.text("inputSha256"))
+    val sites = data.getValue("sites").jsonArray.map { item ->
+        val (instruction, target) = item.jsonArray
+        instruction.jsonPrimitive.int to target.jsonPrimitive.int
+    }
+    val owner = data.getValue("owner").jsonPrimitive.intOrNull
+    return SameLinkSourceFixture.recovery(stripped, SameLinkSourceFixture.modelBytes(stripped), sites, owner)
+}
 
 internal object SameLinkSourceJoin {
     private val fixture = SameLinkSourceFixture
 
     data class Material(val source: SameLinkSourceBinding, val recovery: SameLinkSourceFixture.Recovery)
     data class Projection(val report: JsonObject, val input: ByteArray, val observation: ByteArray, val fragment: ByteArray,
-                          val reportBytes: ByteArray)
+                          val reportBytes: ByteArray, val selection: Map<String, SameLinkSourceProjection.Selection>)
     data class Expected(val case: String, val document: JsonObject) {
         val source = document.text("sourceSealSha256")
         val recovery = document.text("recoverySealSha256")
@@ -48,65 +114,68 @@ internal object SameLinkSourceJoin {
         return Expected(case, data)
     }
 
-    private fun recovery(case: String): SameLinkSourceFixture.Recovery {
-        val data = sameLinkResource("recovery/cases.json").getValue(case).jsonObject
-        val stripped = sameLinkBlob(sameLinkResource("recovery/stripped.json"), data.text("inputSha256"))
-        val sites = data.getValue("sites").jsonArray.map { item ->
-            val (instruction, target) = item.jsonArray
-            instruction.jsonPrimitive.int to target.jsonPrimitive.int
-        }
-        val owner = data.getValue("owner").jsonPrimitive.intOrNull
-        return fixture.recovery(stripped, fixture.modelBytes(stripped), sites, owner)
-    }
-
-    // Mutations deliberately prepare a payload before presenting it to the gated readers.
-    fun material(case: String) = Material(SameLinkSourceBinding.author(case), recovery(case))
-
     fun events(expected: Expected) =
         SameLinkSourceAccess.expectations(expected.case, expected.source, expected.stripped, expected.recovery)
 
     fun run(case: String, expected: Expected, history: List<SameLinkSourceFixture.Event> = events(expected),
-            beforeSource: (SameLinkSourceAccess) -> Unit = {}): Projection =
-        execute(expected, history, expected.source, expected.recovery, { SameLinkSourceBinding.author(case) },
-            { recovery(case) }, beforeSource) { it }.also { verifyOutputs(expected, it) }
+            backing: (String) -> InputStream? = ::openFixtureResource,
+            onCombined: (String) -> Unit = {},
+            beforeSource: (() -> Unit) -> Unit = {}): Projection = inFixtureSession {
+        execute(case, expected, history, expected.source, expected.recovery, SameLinkSourceFiles(backing, onCombined), null, beforeSource) { it }
+            .also { verifyOutputs(expected, it) }
+    }
 
     fun run(material: Material, expected: Expected, history: List<SameLinkSourceFixture.Event> = events(expected),
             suppliedSourceSeal: String? = expected.source, suppliedRecoverySeal: String? = expected.recovery,
-            observation: (ByteArray) -> ByteArray = { it }): Projection =
-        execute(expected, history, suppliedSourceSeal, suppliedRecoverySeal, { material.source },
-            { material.recovery }, {}, observation).also { verifyOutputs(expected, it) }
+            observation: (ByteArray) -> ByteArray = { it }): Projection = inFixtureSession {
+        execute(material.source.case, expected, history, suppliedSourceSeal, suppliedRecoverySeal, null, material, {}, observation)
+            .also { verifyOutputs(expected, it) }
+    }
 
-    private fun execute(expected: Expected, history: List<SameLinkSourceFixture.Event>, suppliedSourceSeal: String?,
-                suppliedRecoverySeal: String?, openSource: () -> SameLinkSourceBinding,
-                openRecovery: () -> SameLinkSourceFixture.Recovery, beforeSource: (SameLinkSourceAccess) -> Unit,
-                observation: (ByteArray) -> ByteArray): Projection {
+    private fun execute(case: String, expected: Expected, history: List<SameLinkSourceFixture.Event>,
+                        suppliedSourceSeal: String?, suppliedRecoverySeal: String?, files: SameLinkSourceFiles?,
+                        specimen: Material?, beforeSource: (() -> Unit) -> Unit,
+                        observation: (ByteArray) -> ByteArray): Projection {
+        require(case == expected.case && case.matches(Regex("[a-z0-9-]+"))) { "unauthorized-access" }
         require(suppliedSourceSeal != null && suppliedRecoverySeal != null) { "missing-input" }
         require(suppliedSourceSeal == expected.source && suppliedRecoverySeal == expected.recovery) { "identity-mismatch" }
-        val case = expected.case
         val access = SameLinkSourceAccess(events(expected), history)
-        beforeSource(access)
-        val source = access.access("source-author", "open", "source", case, listOf(expected.source),
-            "source-material-audit", openSource)
-        access.access("source-author", "seal", "source", case, listOf(source.commitment), "source-seal-audit") {
-            require(source.case == case) { "selected-binding-mismatch" }
-            source.verify(suppliedSourceSeal)
-        }
-        val native = access.access("recovery-author", "open", "stripped", case, listOf(expected.stripped),
-            "stripped-material-audit", openRecovery)
-        val strippedHash = sha(native.stripped)
-        require(strippedHash == expected.stripped && expected.model == sha(native.model)) { "selected-binding-mismatch" }
-        val recoverySeal = sha(compact(native.document(arr(str("fixture"), str(case)))))
-        val frozen = access.access("recovery-author", "seal", "recovery", case, listOf(recoverySeal),
-            "native-freeze-audit") { native.freeze() }
-        val combined = listOf(source.commitment, recoverySeal)
-        access.access("fixture-authorizer", "authorize", "combined", case, combined, "fixture-authorization-audit") {
-            require(frozen.productionVerified == false) { "selected-binding-mismatch" }
-        }
-        access.access("fixture-joiner", "open", "combined", case, combined, "first-combined-open-audit") {
-            require(source.stripped.contentEquals(native.stripped) && expected.oracle == sha(source.oracle)) {
-                "selected-binding-mismatch"
+        var combinedSource: SameLinkSourceBinding? = null
+        var combinedRecovery: SameLinkSourceFixture.Recovery? = null
+        val combined = listOf(expected.source, expected.recovery)
+        fun openCombined(): Material =
+            access.access("fixture-joiner", "open", "combined", case, combined, "first-combined-open-audit") {
+                // Publish both sides to the join only inside the authorized provider.
+                val source = checkNotNull(combinedSource)
+                val recovery = checkNotNull(combinedRecovery)
+                require(source.stripped.contentEquals(recovery.stripped) && expected.oracle == sha(source.oracle)) {
+                    "selected-binding-mismatch"
+                }
+                files?.combined?.invoke(case)
+                Material(source, recovery)
             }
+
+        beforeSource { openCombined() }
+        val sealedSource = access.access("source-author", "open", "source", case, listOf(expected.source),
+            "source-material-audit") { specimen?.source ?: readSource(case, checkNotNull(files)) }
+        access.access("source-author", "seal", "source", case, listOf(sealedSource.commitment), "source-seal-audit") {
+            require(sealedSource.case == case) { "selected-binding-mismatch" }
+            sealedSource.verify(suppliedSourceSeal)
         }
+        val sealedRecovery = access.access("recovery-author", "open", "stripped", case, listOf(expected.stripped),
+            "stripped-material-audit") { specimen?.recovery ?: readRecovery(case, checkNotNull(files)) }
+        val strippedHash = sha(sealedRecovery.stripped)
+        require(strippedHash == expected.stripped && expected.model == sha(sealedRecovery.model)) { "selected-binding-mismatch" }
+        val recoverySeal = sha(compact(sealedRecovery.document(arr(str("fixture"), str(case)))))
+        val frozen = access.access("recovery-author", "seal", "recovery", case, listOf(recoverySeal),
+            "native-freeze-audit") { sealedRecovery.freeze() }
+        access.access("fixture-authorizer", "authorize", "combined", case,
+            listOf(sealedSource.commitment, recoverySeal), "fixture-authorization-audit") {
+            require(!frozen.productionVerified) { "selected-binding-mismatch" }
+            combinedSource = sealedSource
+            combinedRecovery = sealedRecovery
+        }
+        val (source, native) = openCombined()
         access.verifyCompleted()
         require(source.census("dwarf").text("status") == "complete" &&
             source.census("machine").text("status") == "complete") { "dependency-unavailable" }
@@ -155,15 +224,15 @@ internal object SameLinkSourceJoin {
                 "boundaryObservationSha256" to str(sha(verified.canonicalBytes)), "externalNamespaceSha256" to JsonNull)
             require(binding == fragment["binding"])
             val limits = StructuralCallPopulationLimitsV1()
-            val input = OracleJson.canonicalBytes(SameLinkSourceProjection.compose(source, oracle, boundary, fragment),
-                limits.json())
+            val composition = SameLinkSourceProjection.compose(source, oracle, boundary, fragment)
+            val input = OracleJson.canonicalBytes(composition.ledger, limits.json())
             val report = StructuralCallPopulationV1.derive(input, boundary, limits)
             StructuralCallPopulationV1.validateReport(input, boundary, report, limits)
             val result = row(report)
             for (flag in listOf("productionVerified", "scored", "complete", "releaseEligible",
                 "negativeCoverageAuthenticated", "otherTwinAvailable")) require(result[flag] == JsonPrimitive(false))
             require(result.text("authority") == "untrusted-population-projection")
-            Projection(result, input, verified.canonicalBytes, fragmentBytes, report)
+            Projection(result, input, verified.canonicalBytes, fragmentBytes, report, composition.selection)
         }
     }
 
@@ -216,7 +285,7 @@ class SameLinkSourceJoinTest {
         assertContentEquals(first.input, second.input)
         assertContentEquals(first.reportBytes, second.reportBytes)
         val sites = row(first.input).rows("oracleSites")
-        val source = SameLinkSourceJoin.material(case).source
+        val source = SameLinkSourceSpecimens.prepare(case).source
         val gaps = row(first.input).rows("coverageGaps")
         val machineSource = source.document.getValue("machine").jsonObject.text("id")
         assertEquals(source.census("machine").rows("gaps").map { it.text("id") }.sorted(), gaps.map { it.text("id") })

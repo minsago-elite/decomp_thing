@@ -74,16 +74,53 @@ def gap_rows(role, ranges):
     ), key=lambda row: (range_key(row["range"]), row["reason"]))
 
 
+def _range_events(rows):
+    """Encode each union as transitions between zero and nonzero occupancy."""
+    events = defaultdict(Counter)
+    unknown = set()
+    for row, reason in rows:
+        key = (row["axis"], row["file"], row["section"], row["segment"], reason)
+        if row["start"] is None:
+            require(row["end"] is None, "invalid unknown range")
+            unknown.add(key)
+            continue
+        start, end = int(row["start"], 16), int(row["end"], 16)
+        require(start < end, "invalid range")
+        events[key][start] += 1
+        events[key][end] -= 1
+
+    transitions = {}
+    for key, endpoints in events.items():
+        count = 0
+        changes = []
+        for position, delta in sorted(endpoints.items()):
+            occupied = count != 0
+            count += delta
+            if occupied != (count != 0):
+                changes.append(position)
+        transitions[key] = changes
+    return unknown, transitions
+
+
+def _check_ranges(raw, encoded):
+    require(len({(canonical(row), reason) for row, reason in encoded}) == len(encoded)
+            and _range_events(raw) == _range_events(encoded), "census range conservation")
+
+
 def census(subject, role, reader, producer, policy, inputs, records, coverage=(), gaps=(), errors=()):
     check_records(records)
     errors = sorted(errors, key=canonical)
     require(len({canonical(row) for row in errors}) == len(errors), "duplicate error")
+    coverage, gaps = list(coverage), list(gaps)
+    encoded_coverage, encoded_gaps = coalesce(coverage), gap_rows(role, gaps)
+    _check_ranges([(row, None) for row in coverage], [(row, None) for row in encoded_coverage])
+    _check_ranges(gaps, [(row["range"], row["reason"]) for row in encoded_gaps])
     return {
         "schemaVersion": 1, "provider": "call-pair-same-link-census-v1",
         "subject": subject, "role": role, "readerSha256": reader, "producerSha256": producer,
         "policySha256": policy, "inputs": sorted(set(inputs)), "status": "failed" if errors else "complete",
         "count": None if errors else len(records), "records": sorted(records, key=lambda r: canonical(r["locator"])),
-        "coverage": coalesce(coverage), "gaps": gap_rows(role, gaps), "errors": errors,
+        "coverage": encoded_coverage, "gaps": encoded_gaps, "errors": errors,
     }
 
 

@@ -28,6 +28,23 @@ class Graph:
     missing_link_inputs: set = field(default_factory=set)
     disputed_link_inputs: dict = field(default_factory=dict)
 
+    def bind_link_input(self, path, guest, installed, faults):
+        if guest in installed:
+            return installed[guest]
+        reason = faults.get(guest, "missing-input")
+        if reason == "missing-input":
+            self.missing_link_inputs.add(path)
+        else:
+            self.disputed_link_inputs[path] = reason
+        return None
+
+    def link_check(self, evidence):
+        reasons = set(self.disputed_link_inputs.values())
+        if self.missing_link_inputs:
+            reasons.add("missing-input")
+        status = "fail" if "artifact-mismatch" in reasons else "unavailable" if reasons else "pass"
+        return {"kind": "graph", "status": status, "evidence": evidence, "reasons": sorted(reasons)}
+
     def add(self, path, data, role, inputs=(), step=None):
         key = aid(path)
         require(key not in self.artifacts, "duplicate artifact")
@@ -230,12 +247,9 @@ def history_graph(inputs, cell, base, lock, profile, effective, observed, enviro
                 basename = value.rsplit("/", 1)[-1]
                 locked_selection = lock["lookup"][driver]["link_inputs"].get(basename)
                 require(locked_selection is None or locked_selection == guest, "link input selection differs")
-                if guest in installed:
-                    installed_link.append(installed[guest])
-                elif link_faults.get(guest, "missing-input") != "missing-input":
-                    graph.disputed_link_inputs[value] = link_faults[guest]
-                else:
-                    graph.missing_link_inputs.add(value)
+                bound = graph.bind_link_input(value, guest, installed, link_faults)
+                if bound is not None:
+                    installed_link.append(bound)
             direct_inputs = _ordered([*incoming, *installed_link, base_ids[OBSERVED], external["receipt"]])
             outputs = [produced(name, [*direct_inputs, stderr, installed[child["canonical"]]])
                        for name in ("rich", "link.map")]

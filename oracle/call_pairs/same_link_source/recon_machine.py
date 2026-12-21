@@ -583,6 +583,12 @@ def covered(boundaries, row, checked):
             # An exact return boundary still needs a verified predecessor.
             points = (point for point, entry in boundaries.items()
                       if point < address < entry.end or address in boundaries and address == entry.end)
-        if len(list(points)) != 1:
+        matches = list(points)
+        if len(matches) != 1:
+            return False
+        point, = matches
+        entry = boundaries[point]
+        if entry.kind == "possible-transfer" and (
+                (field == "instruction" and point == address) or (field == "return" and entry.end == address)):
             return False
     return True

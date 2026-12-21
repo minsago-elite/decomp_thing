@@ -10,9 +10,9 @@
     {"bytes":1696,"id":"a/fixture/rich","inputs":[],"path":"fixture/rich","role":"rich-elf","sha256":"84d736ccfb76a7ff7cc2f9a7021a3fe35e1a8f46522d6cc98d2f1ca3c6d5fb67","step":null},
     {"bytes":984,"id":"a/fixture/stripped","inputs":[],"path":"fixture/stripped","role":"stripped-elf","sha256":"d5ef21602f3440cbf378b0e50a6ddce1fc346fbbbade4dbf454d00d7d8f5df6c","step":null},
     {"bytes":141,"id":"a/fixture/unclassified.json","inputs":[],"path":"fixture/unclassified.json","role":"inspection-evidence","sha256":"f11a5b66d4607e5f5e58b8025bc29d5116b3bb2ec6e42ef5d15ae37d7a3bab18","step":null},
-    {"bytes":1324,"id":"a/source/dwarf.json","inputs":["a/fixture/rich","a/source/image.json"],"path":"source/dwarf.json","role":"dwarf-census","sha256":"710050e724e0dc4b24c075b51a810e33f39bb2169e7a3d4975edaf341caee7c0","step":null},
+    {"bytes":1324,"id":"a/source/dwarf.json","inputs":["a/fixture/rich","a/source/image.json"],"path":"source/dwarf.json","role":"dwarf-census","sha256":"a6051ee581a091fd1df9c3f73b9c67f58e2106404cf4eaed58253e21e12fca46","step":null},
     {"bytes":3724,"id":"a/source/image.json","inputs":["a/fixture/callees.o","a/fixture/caller.o","a/fixture/link.map","a/fixture/rich","a/fixture/stripped"],"path":"source/image.json","role":"image-mapping","sha256":"c85197f05541e09c8f865a33b927a91763b28d6f7ddeabb9b1dabd884fcbc0d2","step":null},
-    {"bytes":5347,"id":"a/source/machine.json","inputs":["a/fixture/callees.lst","a/fixture/callees.o","a/fixture/callees.s","a/fixture/caller.lst","a/fixture/caller.o","a/fixture/caller.s","a/fixture/link.map","a/fixture/rich","a/fixture/stripped","a/fixture/unclassified.json"],"path":"source/machine.json","role":"machine-census","sha256":"936373492f342a472bff8ee79bee817c728bf7f37eb0af8c78dfc9956bc39b3b","step":null}
+    {"bytes":5347,"id":"a/source/machine.json","inputs":["a/fixture/callees.lst","a/fixture/callees.o","a/fixture/callees.s","a/fixture/caller.lst","a/fixture/caller.o","a/fixture/caller.s","a/fixture/link.map","a/fixture/rich","a/fixture/stripped","a/fixture/unclassified.json"],"path":"source/machine.json","role":"machine-census","sha256":"9b40108e0cfd0c142ec5c9029806ae7a1248ec1959798c85b0d3d96e67560a0f","step":null}
   ],
   "associations": [],
   "dispositions": [
@@ -21,7 +21,7 @@
     {"group":"site-0f1fc19ce5718dde5ece203a430605644abc5aa48433294d0ba1806e0b091e23","kind":"census-only","raw":["machine","records/897c5ffcdeb7c33ab222c83a1cf7192b606005f93b2f29d81fa7e888bb18aac3"],"reasons":["outside-named-caller","unsupported-transfer"]},
     {"group":"site-4e0a22772c56eb9e4bcdbc8cc785f020ef8e451a4fc39e1242332a10c9e5de7e","kind":"census-only","raw":["machine","records/adce1475611f3b12285225d7fc861ba03b1b3a327ebe27f45368efe1160e20af"],"reasons":["outside-named-caller","unsupported-transfer"]}
   ],
-  "dwarf": {"artifact":"a/source/dwarf.json","id":"oracle-b4e6e8abb4fd8ee510b02e01cff1bf135409a7ab891899aad821be500474360a","producer":"producer","reader":"dwarf","role":"dwarf"},
+  "dwarf": {"artifact":"a/source/dwarf.json","id":"oracle-409ee06120034a075026324c6c3e2e47ee8d5e5c61b99f4ab7dbe9324f41bafa","producer":"producer","reader":"dwarf","role":"dwarf"},
   "files": {"fixture/callees.lst":"87513686ceffa08b12d962229e8c73739d9fda5f9c87e0b3acbecf580a0a0d81","fixture/callees.o":"33d2717d744b4eb53976165b5531868cbad249ad9a3bf1f609649404f0c7a523","fixture/callees.s":"bc6f5c62018a43b5c52578d50afac9d226628389168ad53352c84835f9ce654f","fixture/caller.lst":"158a5d3f88734a88d2123229b3037cb103dda3aa3291e443da7b88775df91d46","fixture/caller.o":"b9b4d263e6f70cf082f8f0154e723b6ebc5288f19bfc6041f2d9c88ca1d7d1f2","fixture/caller.s":"7462b733746855b057df44fa48fad7a2ce5d875a965f8416f170be24671e56a8","fixture/link.map":"aa86eeeb7991831a0de0633130e6a4f292eed4aa4b4408c12fec3cc6aa30aa9d","fixture/rich":"84d736ccfb76a7ff7cc2f9a7021a3fe35e1a8f46522d6cc98d2f1ca3c6d5fb67","fixture/stripped":"d5ef21602f3440cbf378b0e50a6ddce1fc346fbbbade4dbf454d00d7d8f5df6c","fixture/unclassified.json":"f11a5b66d4607e5f5e58b8025bc29d5116b3bb2ec6e42ef5d15ae37d7a3bab18"},
   "functions": {"oa":{"die":["dwarf",1,"0x0","0x10",46],"endRva":"0x10b","name":"A","rva":"0x80","symbol":["elf-symbol","a/fixture/rich",5,1]},"ob":{"die":["dwarf",1,"0x80","0x90",46],"endRva":"0x161","name":"B","rva":"0x160","symbol":["elf-symbol","a/fixture/rich",5,2]},"oc":{"die":["dwarf",1,"0x80","0xa0",46],"endRva":"0x181","name":"C","rva":"0x180","symbol":["elf-symbol","a/fixture/rich",5,3]}},
   "groups": [
@@ -31,10 +31,10 @@
     {"id":"site-4e0a22772c56eb9e4bcdbc8cc785f020ef8e451a4fc39e1242332a10c9e5de7e","kind":"census-only","members":[["machine","records/adce1475611f3b12285225d7fc861ba03b1b3a327ebe27f45368efe1160e20af"]],"reasons":["outside-named-caller","unsupported-transfer"]}
   ],
   "image": "a/source/image.json",
-  "machine": {"artifact":"a/source/machine.json","id":"oracle-b9a17279a4edd155a2f7dd770d9d73e48773c8700de972a12c3e2379e72dc55a","producer":"producer","reader":"machine","role":"machine"},
+  "machine": {"artifact":"a/source/machine.json","id":"oracle-3056e33b450c529395e22e93379515dcf12cc7eafae0e529492a6998e43b3deb","producer":"producer","reader":"machine","role":"machine"},
   "policySha256": "47b9f6f1838dc0c42a9400d12ca63f8b979cb6c066b05fdb8d0b66fde497fddf",
   "provider": "call-pair-same-link-fixture-source-v1",
-  "reconstruction": {"commitment":"365fd02160e68bff6c236bc18cc67329960cefe84a030921fe77af7a01e8e3cd","dwarf":{"artifact":"a/source/dwarf.json","id":"oracle-2ec76c6c953141df6186f0143fda947645c71150f9584ea37e5e5f69b473e975","producer":"producer","reader":"dwarf","role":"dwarf"},"machine":{"artifact":"a/source/machine.json","id":"oracle-91395103946038fdd7189b2645c18d91b845a0c9272c59589ee50285e7ffb0a3","producer":"producer","reader":"machine","role":"machine"},"machineSha256":"6e43fc21a2d15cb6187fd7950c8ad49b7957252ec7ad7b5c20b4d8b313e3c146","typedSha256":"7fab56c028452b0a097f10687bdf486630fa2f592f7bc52265a8eaa86248cc8c"},
+  "reconstruction": {"commitment":"3c581284d1be0f7bcf54693dcbce0c669a31fa60230eaefa1422ace8ca1c1de1","dwarf":{"artifact":"a/source/dwarf.json","id":"oracle-6009df0e53b30d0f060b5ee76ae16e730c87dc7159a053802f8f3214cbec94a0","producer":"producer","reader":"dwarf","role":"dwarf"},"machine":{"artifact":"a/source/machine.json","id":"oracle-c57fc5c8b5932e969d7af181cf27858d690c80b83c9b1355d65d0f3519b4c59f","producer":"producer","reader":"machine","role":"machine"},"machineSha256":"3423c986f3253edd37418c25700440e31ba7b09f0f5522aafc17f1ab95ef75ad","typedSha256":"e5dbf18b7c49467fb844b3053c269781441cd9716f6a831c60e3572b7b4a8482"},
   "schemaVersion": 1,
   "subject": [
     "fixture",

@@ -7,6 +7,7 @@ import decompengine.oracle.structural.SameLinkSourceFixture.rows
 import decompengine.oracle.structural.SameLinkSourceFixture.sha
 import decompengine.oracle.structural.SameLinkSourceFixture.str
 import decompengine.oracle.structural.SameLinkSourceFixture.text
+import java.io.InputStream
 import kotlin.test.*
 import kotlinx.serialization.json.*
 
@@ -16,7 +17,7 @@ class SameLinkSourceRejectionTest {
 
     @Test
     fun missingAndAlteredSealsStopBeforeTheLedger() {
-        val case = join.material("adjacent")
+        val case = SameLinkSourceSpecimens.prepare("adjacent")
         val expected = join.expected("adjacent")
         for ((source, recovery) in listOf(null to expected.recovery, expected.source to null,
             expected.recovery to expected.recovery, expected.source to "altered")) {
@@ -34,7 +35,6 @@ class SameLinkSourceRejectionTest {
 
     @Test
     fun missingHistoryPreSealAccessAndUnauthorizedActorsRefuseCombinedAccess() {
-        val case = join.material("adjacent")
         val expected = join.expected("adjacent")
         val original = join.events(expected)
         for (history in listOf(original.drop(1), original.reversed(), original.filterNot { it.action == "authorize" },
@@ -42,50 +42,122 @@ class SameLinkSourceRejectionTest {
             original.map { if (it.ordinal == 6) it.copy(actor = "recovery-author") else it },
             original.map { if (it.ordinal == 6) it.copy(time = original[1].time) else it },
             original.map { it.copy(evidence = "") })) {
-            val error = assertFailsWith<IllegalArgumentException> { join.run(case, expected, history) }
+            val error = assertFailsWith<IllegalArgumentException> {
+                join.run("adjacent", expected, history, backing = { fail("opened $it under invalid history") },
+                    onCombined = { fail("opened combined material under invalid history") })
+            }
             assertEquals("unauthorized-access", error.message)
         }
     }
+
+    private fun resource(name: String): InputStream =
+        checkNotNull(javaClass.getResourceAsStream("/oracle/structural/same-link-source/$name"))
 
     @Test
     fun prematureCombinedMaterialOpenFailsWithNominalHistoryIntact() {
         val expected = join.expected("adjacent")
         val nominal = join.events(expected)
-        var materialOpened = false
+        val opens = mutableListOf<String>()
         val error = assertFailsWith<IllegalArgumentException> {
-            join.run("adjacent", expected, nominal) { gate ->
-                gate.access("fixture-joiner", "open", "combined", expected.case,
-                    listOf(expected.source, expected.recovery), "first-combined-open-audit") {
-                    materialOpened = true
-                }
+            join.run("adjacent", expected, nominal, backing = {
+                opens.add(it)
+                resource(it)
+            }, onCombined = { opens.add("combined/$it") }) { openCombined ->
+                openCombined()
             }
         }
         assertEquals("unauthorized-access", error.message)
-        assertFalse(materialOpened)
+        assertTrue(opens.isEmpty())
     }
 
     @Test
-    fun priorResealingCannotRunInsideAnOpenMaterialProvider() {
+    fun sourceBackingCannotReenterProvidersOrOpenCombinedMaterial() {
         val expected = join.expected("adjacent")
-        var reopened = false
-        val error = assertFailsWith<IllegalArgumentException> {
-            join.run("adjacent", expected) { gate ->
-                gate.access("source-author", "open", "source", expected.case, listOf(expected.source),
-                    "source-material-audit") {
-                    gate.access("source-author", "seal", "source", expected.case, listOf(expected.source),
-                        "source-seal-audit") {}
-                    gate.access("source-author", "open", "source", expected.case, listOf(expected.source),
-                        "source-material-audit") { reopened = true }
+        lateinit var openCombined: () -> Unit
+        val opens = mutableListOf<String>()
+        var checked = false
+        val replay = join.run("adjacent", expected, backing = { name ->
+            if (name == "source/adjacent.json") {
+                assertTrue(opens.isEmpty())
+                for (attempt in listOf(openCombined,
+                    { SameLinkSourceSpecimens.prepare("adjacent"); Unit },
+                    { join.run("adjacent", expected, backing = { error("nested backing opened") }); Unit })) {
+                    val failure = assertFailsWith<IllegalArgumentException> { attempt() }
+                    assertEquals("unauthorized-access", failure.message)
                 }
+                assertTrue(opens.isEmpty())
+                checked = true
             }
+            opens.add(name)
+            resource(name)
+        }, onCombined = { opens.add("combined/$it") }) { openCombined = it }
+        assertTrue(checked)
+        assertEquals(listOf("source/adjacent.json", "source/reconstruction-pins.json",
+            "source/reconstruction-roles.json", "source/producer-roles.json", "source/material.json",
+            "source/adjacent.image.json", "source/adjacent.dwarf.json", "source/adjacent.machine.json",
+            "recovery/cases.json", "recovery/stripped.json", "combined/adjacent"), opens)
+        join.assertCounts(replay, 2, 2, 2, 6, 0)
+    }
+
+    @Test
+    fun wrongSubjectOpensNoSourceRecoveryOrCombinedMaterial() {
+        val expected = join.expected("adjacent")
+        val opens = mutableListOf<String>()
+        val failure = assertFailsWith<IllegalArgumentException> {
+            join.run("no-pair", expected, backing = {
+                opens.add(it)
+                resource(it)
+            }, onCombined = { opens.add(it) })
         }
-        assertEquals("unauthorized-access", error.message)
-        assertFalse(reopened)
+        assertEquals("unauthorized-access", failure.message)
+        assertTrue(opens.isEmpty())
+    }
+
+    @Test
+    fun reconstructionEnvelopeAndCatalogMustMatchFrozenExpectationsBeforeRecovery() {
+        fun bytes(name: String) = resource("source/$name").use { it.readAllBytes() }
+        val adjacent = row(bytes("adjacent.json"))
+        val reconstruction = adjacent.getValue("reconstruction").jsonObject
+        val copied = row(bytes("no-pair.json")).getValue("reconstruction")
+        val producerBinding = JsonObject(adjacent - setOf("files", "functions", "reconstruction"))
+        val coherentPrimarySubstitution = JsonObject(mapOf(
+            "commitment" to str(sha(compact(producerBinding))),
+            "dwarf" to adjacent.getValue("dwarf"),
+            "machine" to adjacent.getValue("machine"),
+            "typedSha256" to str(sha(compact(row(bytes("adjacent.dwarf.json"))))),
+            "machineSha256" to str(sha(compact(row(bytes("adjacent.machine.json"))))),
+        ))
+        val envelope = "source/adjacent.json"
+        val catalog = "source/reconstruction-roles.json"
+        val pins = "source/reconstruction-pins.json"
+        val controls = listOf(
+            mapOf(envelope to compact(JsonObject(adjacent - "reconstruction"))),
+            mapOf(envelope to compact(JsonObject(adjacent + ("reconstruction" to
+                JsonObject(reconstruction + ("commitment" to str("0".repeat(64)))))))),
+            mapOf(envelope to compact(JsonObject(adjacent + ("reconstruction" to copied)))),
+            mapOf(catalog to "{}\n".encodeToByteArray()),
+            mapOf(envelope to compact(JsonObject(adjacent + ("reconstruction" to coherentPrimarySubstitution))),
+                catalog to bytes("producer-roles.json")),
+            mapOf(pins to "{}\n".encodeToByteArray()),
+        )
+        val expected = join.expected("adjacent")
+        for (overlays in controls) {
+            val opened = mutableListOf<String>()
+            val error = assertFailsWith<IllegalArgumentException> {
+                join.run("adjacent", expected, backing = {
+                    opened.add(it)
+                    overlays[it]?.inputStream() ?: resource(it)
+                }, onCombined = { fail("opened combined material with invalid reconstruction evidence") })
+            }
+            assertEquals("artifact-mismatch", error.message)
+            assertTrue(opened.containsAll(overlays.keys.take(1)))
+            assertTrue(opened.all { it.startsWith("source/") })
+        }
     }
 
     @Test
     fun changedInputsBindingsCaseAndRehashedOutputAreRejected() {
-        val case = join.material("adjacent")
+        val case = SameLinkSourceSpecimens.prepare("adjacent")
         val expected = join.expected("adjacent")
         val native = case.recovery
         for (changed in listOf(native.copy(stripped = native.stripped + 0x20.toByte()),
@@ -106,7 +178,7 @@ class SameLinkSourceRejectionTest {
 
     @Test
     fun changedObservationImagePolicyAndPartitionsFailExactBoundaryReplay() {
-        val case = join.material("adjacent")
+        val case = SameLinkSourceSpecimens.prepare("adjacent")
         val expected = join.expected("adjacent")
         val other = str("0".repeat(64))
         val edits = mapOf("twin" to str("rich"), "inputSha256" to other, "selectedModelImageBase" to str("0x80"),
@@ -125,7 +197,7 @@ class SameLinkSourceRejectionTest {
 
     @Test
     fun wrongOwnerWithOtherwiseResolvedTargetsFailsTheOriginalFunctionEvidence() {
-        val source = join.material("adjacent").source
+        val source = SameLinkSourceSpecimens.prepare("adjacent").source
         val verified = source.functionEvidence
         val altered = JsonObject(verified + ("oa" to JsonObject(verified.getValue("oa").jsonObject +
             ("die" to verified.getValue("ob").jsonObject.getValue("die")))))
@@ -140,7 +212,7 @@ class SameLinkSourceRejectionTest {
 
     @Test
     fun missingCensusProducesExternalStopWithoutSubstitutingAnEmptyCensus() {
-        val case = join.material("no-pair")
+        val case = SameLinkSourceSpecimens.prepare("no-pair")
         val expected = join.expected("no-pair")
         val missing = case.copy(source = case.source.copy(files = case.source.files - "source/machine.json"))
         val failure = assertFailsWith<IllegalArgumentException> { join.run(missing, expected) }
@@ -152,7 +224,7 @@ class SameLinkSourceRejectionTest {
 
     @Test
     fun reSealingSwappedWitnessesCannotReplaceTheFrozenSource() {
-        val case = join.material("adjacent")
+        val case = SameLinkSourceSpecimens.prepare("adjacent")
         val expected = join.expected("adjacent")
         val source = case.source
         val edges = source.document.rows("associations")
@@ -181,7 +253,7 @@ class SameLinkSourceRejectionTest {
 
     @Test
     fun consistentlyDroppedD1AndItsDispositionCannotReplaceFrozenMembership() {
-        val case = join.material("adjacent")
+        val case = SameLinkSourceSpecimens.prepare("adjacent")
         val expected = join.expected("adjacent")
         val source = case.source
         val typed = source.census("dwarf")
@@ -221,12 +293,12 @@ class SameLinkSourceRejectionTest {
     @Test
     fun bothConflictDirectionsAndFailedPrefixStopWithoutLedgerOutput() {
         for (case in listOf("conflict-instruction", "conflict-return", "failed-after-second", "no-pair-failed")) {
-            val source = join.material(case)
+            val source = SameLinkSourceSpecimens.prepare(case)
             val expected = join.expected(case)
             val reasons = expected.document.getValue("reasons").jsonArray
             assertEquals("stop", expected.status)
             assertEquals(JsonNull, expected.document["expectedLedgerReport"])
-            val failure = assertFailsWith<IllegalArgumentException> { join.run(source, expected) }
+            val failure = assertFailsWith<IllegalArgumentException> { join.run(case, expected) }
             assertEquals(reasons.single().jsonPrimitive.content, failure.message)
             assertEquals(reasons, row(join.externalStop(source, expected, requireNotNull(failure.message)))["reasons"])
         }
