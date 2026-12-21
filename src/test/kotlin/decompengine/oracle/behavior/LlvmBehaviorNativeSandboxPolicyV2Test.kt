@@ -1,5 +1,6 @@
 package decompengine.oracle.behavior
 
+import decompengine.oracle.core.BuildRecordPathText
 import decompengine.oracle.core.OracleArtifacts
 import decompengine.oracle.core.OracleJson
 import decompengine.oracle.core.OracleSchemas
@@ -49,6 +50,35 @@ class LlvmBehaviorNativeSandboxPolicyV2Test {
         assertFalse(validation.scoringAuthority)
         assertFalse(validation.releaseEligible)
         assertFalse("llvm-behavior-native-sandbox-policy-v2" in OracleSchemas.supportedNames)
+    }
+
+    @Test
+    fun `compiler location must use the exact logical build root even with rebound digests`() = withFixture { fixture ->
+        for (location in listOf("/home/developer/toolchain/cc", "/usr/bin/cc", "compiler", "\${BUILD_ROOT}/tmp/../compiler")) {
+            fixture.writeBuildRecord(compilerExecutable = location)
+            fixture.writePolicy(fixture.validPolicy())
+            val failure = assertFailsWith<LlvmBehaviorNativeSandboxPolicyV2Exception> { fixture.verify() }
+            assertTrue(failure.message.orEmpty().contains("fixed recorded build root"))
+        }
+    }
+
+    @Test
+    fun `compiler version must not carry path text even with rebound digests`() = withFixture { fixture ->
+        for (version in listOf("cc 1.0 ('/home/developer/sdk')", "cc 1.0 -I/home/developer/include", "cc 1.0 sdk/bin",
+            "cc SDK C:\\Users\\developer\\sdk", "cc \\\\buildhost\\share\\sdk", "cc sdk\\bin", "cc D:sdk",
+            "cc %2Fhome%2Fdeveloper%2Fsdk", "cc %5cUsers%5cdeveloper", "cc -ID:sdk", "cc -isystemD:sdk", "cc v:1.0",
+            "cc %252fhome%252Fsdk", "cc %255C%255cserver%255Cshare", "cc %252525252Fhome")) {
+            fixture.writeBuildRecord(compilerVersion = version)
+            fixture.writePolicy(fixture.validPolicy())
+            val failure = assertFailsWith<LlvmBehaviorNativeSandboxPolicyV2Exception> { fixture.verify() }
+            assertTrue(failure.message.orEmpty().contains("must not carry path text"), failure.message)
+        }
+        // The neutralized token and a label whose colon ends its token are not path text.
+        for (version in listOf("cc 1.0 ${BuildRecordPathText.REDACTED_PATH}", "cc v: 1.0", "cc 1.0 v:", "cc v:\u00A01.0")) {
+            fixture.writeBuildRecord(compilerVersion = version)
+            fixture.writePolicy(fixture.validPolicy())
+            fixture.verify()
+        }
     }
 
     @Test
@@ -516,7 +546,7 @@ class LlvmBehaviorNativeSandboxPolicyV2Test {
         }
 
         fun writeBuildRecord(
-            compilerExecutable: String = "/usr/bin/cc",
+            compilerExecutable: String = NATIVE_HELPER_RECORDED_COMPILER,
             compilerVersion: String = "cc fixture 1.0",
         ) {
             val record = JsonObject(
