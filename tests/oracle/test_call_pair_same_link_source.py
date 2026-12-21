@@ -174,11 +174,14 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
     def test_role_bindings_cover_every_active_local_helper(self):
         modes = ("producer", "reconstruction")
         authored_catalogs = [identity_controls.file_roles(harness.role_graph(mode)) for mode in modes]
-        self.assertLessEqual(identity_controls.profiled_fixture(), set().union(*authored_catalogs))
+        self.assertLessEqual(identity_controls.profiled(lambda: fixture_source.resources(check_gnu=True)),
+                             set().union(*authored_catalogs))
+        elf_projection = identity_controls.profiled(lambda: ProjectedBytes.from_bytes(b"code", [[0, 4]]))
         read = Path.read_bytes
         for fixture in (False, True):
             for mode in modes:
                 active = identity_controls.active_roles(mode, fixture=fixture)
+                self.assertLessEqual(elf_projection, active["elf"])
                 baseline = identity_controls.role_bindings(mode, fixture=fixture)
                 declared = identity_controls.file_roles(baseline)
                 original = identity_controls.identities(baseline)

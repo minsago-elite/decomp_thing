@@ -32,7 +32,8 @@ def _closure(roots, *, fixture, reconstruction):
         path = _module_path(module)
         if path in found or not path.is_file() or not path.is_relative_to(SOURCE) and not path.is_relative_to(AUTHORED):
             continue
-        if (not reconstruction and path.name.startswith("recon")) or fixture and path == SOURCE / "recon_decode.py":
+        reconstruction_only = path.name.startswith("recon_") or path.name == "reconstruction.py"
+        if (not reconstruction and reconstruction_only) or fixture and path == SOURCE / "recon_decode.py":
             continue
         found.add(path)
         # Only the image encoder is used from the measured CLI module in fixture runs.
@@ -86,7 +87,7 @@ def active_roles(mode, *, fixture):
     return result
 
 
-def profiled_fixture():
+def profiled(action):
     active = set()
     checkout = str(Path.cwd()) + "/"
     prefixes = (str(SOURCE) + "/", str(AUTHORED) + "/")
@@ -100,7 +101,7 @@ def profiled_fixture():
     previous = sys.getprofile()
     try:
         sys.setprofile(call)
-        fixture_source.resources(check_gnu=True)
+        action()
     finally:
         sys.setprofile(previous)
     return {Path(name) for name in active}
