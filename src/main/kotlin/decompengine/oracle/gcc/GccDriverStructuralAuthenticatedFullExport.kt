@@ -44,9 +44,9 @@ internal class GccDriverStructuralAuthenticatedFullExportV1 private constructor(
 
         internal fun captureNative(
             profile: GccDriverStructuralInputsV1,
-            operation: GccBundledNativeCallOperation,
+            frozen: GccBundledNativeClaimFreezeOperation,
         ): GccDriverStructuralAuthenticatedFullExportV1 =
-            captureBoundModel(profile, profile.bindNativeModel(operation), operation.model)
+            captureBoundModel(profile, profile.bindNativeModel(frozen), frozen.native.model)
 
         private fun captureBoundModel(
             profile: GccDriverStructuralInputsV1,

@@ -437,8 +437,8 @@ class GccDriverStructuralProfileTest {
             assertFailsWith<IllegalStateException> {
                 GccBundledStructuralReplayOperation(driver, exported, request, capture, attachment, execution, deadline, Any())
             }
-            val permit = Class.forName("decompengine.oracle.gcc.GCC_BUNDLED_PREPARED_OPERATION_PERMIT")
-                .getDeclaredField("INSTANCE").also { it.isAccessible = true }.get(null)
+            val permit = GccBundledOperationCoordinator::class.java
+                .getDeclaredField("constructionPermit").also { it.isAccessible = true }.get(null)
             val operation = GccBundledStructuralReplayOperation(driver, exported, request, capture, attachment, execution, deadline, permit)
             val verified = StructuralReplayAdapterRegistry.production.admitSelectedBoundary(operation)
             assertEquals(exported.programModelSha256, verified.programModelSha256)
@@ -725,8 +725,8 @@ class GccDriverStructuralProfileTest {
             payload = assessmentWithDigest,
         )
         // Test-only fixture: production callers cannot obtain the coordinator's private permit.
-        val permitField = Class.forName("decompengine.oracle.gcc.GCC_BUNDLED_PREPARED_OPERATION_PERMIT")
-            .getDeclaredField("INSTANCE")
+        val permitField = GccBundledOperationCoordinator::class.java
+            .getDeclaredField("constructionPermit")
         permitField.isAccessible = true
         return GccBundledFullExportOperation(
             intentBytes, executionReceipt, exportReceipt, snapshot, permitField.get(null),

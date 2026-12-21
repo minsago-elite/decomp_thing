@@ -14,6 +14,8 @@ import decompengine.oracle.structural.StructuralProductionReplayContract
 import decompengine.oracle.structural.StructuralReplayAdapterRegistry
 import decompengine.oracle.structural.StructuralSelectedFunctionAssessmentV1
 import decompengine.oracle.structural.VerifiedStructuralInputsV1
+import decompengine.oracle.structural.FrozenNativeRecoveredCallPopulationV1
+import decompengine.oracle.structural.StructuralSelectedBoundaryProjectionV1
 import decompengine.oracle.machinecalls.IndependentMachineCallRequestV2
 import decompengine.oracle.machinecalls.IndependentMachineCallWorkerV1
 import decompengine.oracle.machinecalls.MachineCallFileV1
@@ -44,7 +46,10 @@ import decompengine.oracle.fulltree.findObservationCgroupsForUnit
 import decompengine.oracle.fulltree.isolatedObservationJvmTemporaryArguments
 import java.nio.file.Path
 
-private object GCC_BUNDLED_PREPARED_OPERATION_PERMIT
+/** Native code comes only from the authenticated read-only Java runtime, never noexec scratch. */
+internal fun gccIndependentMachineCallJvmArguments(controlPath: Path, nativeDirectory: Path): List<String> =
+    listOf("-XX:+DisableAttachMechanism", "-Duser.home=${controlPath.resolve("state")}") +
+        isolatedObservationJvmTemporaryArguments(controlPath, nativeDirectory)
 
 internal fun requireGccFullExportBindingMatchesOperation(
     binding: GccDriverStructuralFullExportBindingV2,
@@ -117,7 +122,7 @@ internal class GccBundledFullExportOperation(
     val exportAssessmentReceiptBytes: ByteArray get() = exportAssessment.copyOf()
 
     init {
-        check(constructionPermit === GCC_BUNDLED_PREPARED_OPERATION_PERMIT) {
+        check(GccBundledOperationCoordinator.ownsConstructionPermit(constructionPermit)) {
             "GCC full export requires retained coordinator ownership"
         }
     }
@@ -143,16 +148,67 @@ internal class GccBundledStructuralReplayOperation(
         deadline.requireCurrent()
     }
     init {
-        check(constructionPermit === GCC_BUNDLED_PREPARED_OPERATION_PERMIT) {
+        check(GccBundledOperationCoordinator.ownsConstructionPermit(constructionPermit)) {
             "structural replay requires retained live coordinator ownership"
         }
         requireCurrent()
     }
 }
 
+/** Host-owned recovery selection, issued before any boundary/profile oracle is opened. */
+internal class GccBundledNativeClaimFreezeOperation private constructor(
+    val native: GccBundledNativeCallOperation,
+    val population: FrozenNativeRecoveredCallPopulationV1,
+    constructionPermit: Any,
+) {
+    private val binding: ByteArray
+    val canonicalBytes: ByteArray get() = binding.copyOf()
+    val claimsSha256: String
+
+    companion object {
+        /** The constructor itself checks the private coordinator token, including synthetic JVM entry points. */
+        @JvmSynthetic
+        internal fun issue(native: GccBundledNativeCallOperation, population: FrozenNativeRecoveredCallPopulationV1,
+            constructionPermit: Any): GccBundledNativeClaimFreezeOperation =
+            GccBundledNativeClaimFreezeOperation(native, population, constructionPermit)
+    }
+    init {
+        check(GccBundledOperationCoordinator.ownsConstructionPermit(constructionPermit)) {
+            "native claim freeze requires retained live coordinator ownership"
+        }
+        val summary = native.snapshot.summary
+        require(population.observationsSha256 == summary.observationsSha256 &&
+            population.rawObservationBytes.size.toLong() == summary.observationsBytes &&
+            population.rawManifestBytes.contentEquals(native.snapshot.manifestBytes) &&
+            population.programModelSha256 == native.model.programModelSha256 &&
+            population.programModelBytes == native.model.programModelBytes &&
+            population.inputSha256 == native.model.inputSha256 &&
+            population.rawRecordCount == summary.records && population.rawSiteCount.toLong() == summary.scanSummary.sites) {
+            "native claim freeze substitutes its exact captured model, observations or census"
+        }
+        claimsSha256 = OracleArtifacts.sha256(population.canonicalEvidenceBytes)
+        binding = OracleJson.canonicalBytes(JsonObject(mapOf(
+            "provider" to JsonPrimitive("gcc-native-recovered-claim-freeze-v1"), "schemaVersion" to JsonPrimitive(1),
+            "phase" to JsonPrimitive("after-native-absence-before-boundary-oracle"),
+            "nativeBindingSha256" to JsonPrimitive(OracleArtifacts.sha256(GccNativeCallReceiptLineage.createBinding(native))),
+            "inputSha256" to JsonPrimitive(population.inputSha256),
+            "programModelSha256" to JsonPrimitive(population.programModelSha256),
+            "programModelBytes" to JsonPrimitive(native.model.programModelBytes),
+            "nativeObservationsSha256" to JsonPrimitive(population.observationsSha256),
+            "nativeObservationsBytes" to JsonPrimitive(summary.observationsBytes),
+            "nativeManifestSha256" to JsonPrimitive(OracleArtifacts.sha256(native.snapshot.manifestBytes)),
+            "rawRecordCount" to JsonPrimitive(population.rawRecordCount), "rawSiteCount" to JsonPrimitive(population.rawSiteCount),
+            "claimsSha256" to JsonPrimitive(claimsSha256),
+            "callAuthority" to JsonPrimitive("unavailable-pending-population-and-external-composition"),
+            "negativeCompleteness" to JsonPrimitive(false), "scored" to JsonPrimitive(false),
+            "complete" to JsonPrimitive(false), "releaseEligible" to JsonPrimitive(false),
+        )))
+    }
+}
+
 /** Real post-freeze producer execution. Call-domain scoring is deliberately not granted here. */
 internal class GccBundledMachineCallReplayOperation(
-    val native: GccBundledNativeCallOperation,
+    val frozenNativeClaims: GccBundledNativeClaimFreezeOperation,
     val selectedInputs: VerifiedStructuralInputsV1,
     val request: IndependentMachineCallRequestV2,
     val capture: GccBundledMachineCallReplayCapture,
@@ -160,12 +216,15 @@ internal class GccBundledMachineCallReplayOperation(
     executionBytes: ByteArray,
     constructionPermit: Any,
 ) {
+    val native: GccBundledNativeCallOperation get() = frozenNativeClaims.native
     private val attachment = attachmentBytes.copyOf()
     private val execution = executionBytes.copyOf()
+    private val projectedPopulation: ByteArray
     val attachmentBytes: ByteArray get() = attachment.copyOf()
     val executionBytes: ByteArray get() = execution.copyOf()
+    val projectedPopulationBytes: ByteArray get() = projectedPopulation.copyOf()
     init {
-        check(constructionPermit === GCC_BUNDLED_PREPARED_OPERATION_PERMIT) {
+        check(GccBundledOperationCoordinator.ownsConstructionPermit(constructionPermit)) {
             "independent machine-call replay requires retained live coordinator ownership"
         }
         require(selectedInputs.inputSha256 == native.model.inputSha256 &&
@@ -173,6 +232,8 @@ internal class GccBundledMachineCallReplayOperation(
             selectedInputs.programModelBytes == native.model.programModelBytes) {
             "independent producer mapping differs from the paired native model"
         }
+        projectedPopulation = frozenNativeClaims.population.project(StructuralSelectedBoundaryProjectionV1.project(selectedInputs))
+        require(OracleArtifacts.sha256(frozenNativeClaims.population.canonicalEvidenceBytes) == frozenNativeClaims.claimsSha256)
     }
 }
 
@@ -196,7 +257,7 @@ internal class GccBundledNativeCallOperation(
     val nativeAssessmentReceiptBytes: ByteArray get() = assessment.copyOf()
 
     init {
-        check(constructionPermit === GCC_BUNDLED_PREPARED_OPERATION_PERMIT) {
+        check(GccBundledOperationCoordinator.ownsConstructionPermit(constructionPermit)) {
             "GCC native call operation requires retained coordinator ownership"
         }
         val selected = OracleJson.parseCanonical(intent).let { it as JsonObject }
@@ -247,7 +308,7 @@ internal class GccBundledRecoveredCheckpoint internal constructor(
     constructionPermit: Any,
 ) {
     init {
-        check(constructionPermit === GCC_BUNDLED_PREPARED_OPERATION_PERMIT) {
+        check(GccBundledOperationCoordinator.ownsConstructionPermit(constructionPermit)) {
             "recovered GCC checkpoints require coordinator reconciliation"
         }
     }
@@ -261,7 +322,7 @@ internal class GccBundledPreparedOperation internal constructor(
     private val runRoot: FullTreeDiskScratchRunRoot,
     private val directories: Map<String, LinuxFileIdentity>,
     definitionBytes: ByteArray,
-    constructionPermit: Any,
+    private val constructionPermit: Any,
     private val recovered: GccBundledRecoveredCheckpoint? = null,
 ) : AutoCloseable {
     val authority: String = "gcc-bundled-live-prepared-operation-v1"
@@ -304,7 +365,7 @@ internal class GccBundledPreparedOperation internal constructor(
     }
 
     init {
-        check(constructionPermit === GCC_BUNDLED_PREPARED_OPERATION_PERMIT) { "GCC prepared operation requires retained coordinator ownership" }
+        check(GccBundledOperationCoordinator.ownsConstructionPermit(constructionPermit)) { "GCC prepared operation requires retained coordinator ownership" }
         recovered?.let { checkpoint ->
             // A later owner may only resume its reconciled checkpoint: no fresh or interrupted START remains.
             executionAttempted = true
@@ -364,7 +425,7 @@ internal class GccBundledPreparedOperation internal constructor(
             val exportReceipt = journal.recordExportAssessment(bindWallTime(captured.assessmentBytes))
             GccBundledFullExportOperation(
                 intent.canonicalBytes, receipt, exportReceipt, captured,
-                GCC_BUNDLED_PREPARED_OPERATION_PERMIT,
+                constructionPermit,
             )
         }.also { completedFullExport = it }
     }
@@ -387,30 +448,36 @@ internal class GccBundledPreparedOperation internal constructor(
         check(intent.bundledRuntime.invocationVersion == 8 && intent.engineId in setOf("cc1", "driver") &&
             intent.runKind == GccCompilerEngineContainmentRunKind.FRESH_CONTROL && intent.cliInvocation != null
         ) { "native observations require the retained fresh pinned cc1 or driver CLI operation" }
-        return executeRun(GccCompilerEngineContainmentRunKind.FRESH_CONTROL, null) { borrowed, execution ->
-            val receipt = journal.recordExecution(execution.canonicalBytes)
-            val deadline = checkNotNull(operationDeadline)
-            val target = inputs.nativeCallTargetEvidence { deadline.requireCurrent() }
-            val captured = borrowed.withPinnedDescriptor { descriptor ->
-                val model = GccBundledFullExportCapture.captureWithNativeCallSibling(
-                    descriptor, directories.getValue("reports"), intent.artifacts,
-                    checkpoint = { deadline.requireCurrent() },
-                )
-                val controlName = checkNotNull(intent.bundledRuntime.freshControlDirectoryName(borrowed.path))
-                val native = GccBundledNativeCallCapture.capture(
-                    descriptor, directories.getValue("reports"), controlName,
-                    checkNotNull(execution.controlDirectoryIdentity), model,
-                    checkNotNull(intent.bundledRuntime.nativeCallCollector).sourceSha256, target,
-                    checkpoint = { deadline.requireCurrent() },
-                )
-                model to native
-            }
-            inputs.verify("after GCC native call snapshot")
-            lease.requireCurrentOperationRunRootAfterCgroupAbsence(runRoot)
-            val assessment = journal.recordExportAssessment(bindWallTime(captured.second.assessmentBytes))
-            GccBundledNativeCallOperation(intent.canonicalBytes, receipt, assessment,
-                captured.first, captured.second, GCC_BUNDLED_PREPARED_OPERATION_PERMIT)
-        }.also { completedNativeCalls = it }
+        var retainedModel: GccBundledFullExportSnapshot? = null
+        try {
+            return executeRun(GccCompilerEngineContainmentRunKind.FRESH_CONTROL, null) { borrowed, execution ->
+                val receipt = journal.recordExecution(execution.canonicalBytes)
+                val deadline = checkNotNull(operationDeadline)
+                val target = inputs.nativeCallTargetEvidence { deadline.requireCurrent() }
+                val captured = borrowed.withPinnedDescriptor { descriptor ->
+                    val model = GccBundledFullExportCapture.captureWithNativeCallSibling(
+                        descriptor, directories.getValue("reports"), intent.artifacts,
+                        checkpoint = { deadline.requireCurrent() },
+                    ).also { retainedModel = it }
+                    val controlName = checkNotNull(intent.bundledRuntime.freshControlDirectoryName(borrowed.path))
+                    val native = GccBundledNativeCallCapture.capture(
+                        descriptor, directories.getValue("reports"), controlName,
+                        checkNotNull(execution.controlDirectoryIdentity), model,
+                        checkNotNull(intent.bundledRuntime.nativeCallCollector).sourceSha256, target,
+                        checkpoint = { deadline.requireCurrent() },
+                    )
+                    model to native
+                }
+                inputs.verify("after GCC native call snapshot")
+                lease.requireCurrentOperationRunRootAfterCgroupAbsence(runRoot)
+                val assessment = journal.recordExportAssessment(bindWallTime(captured.second.assessmentBytes))
+                GccBundledNativeCallOperation(intent.canonicalBytes, receipt, assessment,
+                    captured.first, captured.second, constructionPermit)
+            }.also { completedNativeCalls = it }
+        } catch (failure: Throwable) {
+            retainedModel?.close()
+            throw failure
+        }
     }
 
     @Synchronized
@@ -737,15 +804,16 @@ internal class GccBundledPreparedOperation internal constructor(
     private fun replayFullExportBoundary(
         snapshot: GccBundledFullExportSnapshot,
         authenticated: GccDriverStructuralAuthenticatedFullExportV1,
-        nativeOperation: GccBundledNativeCallOperation? = null,
+        nativeFreeze: GccBundledNativeClaimFreezeOperation? = null,
     ): VerifiedStructuralInputsV1 {
         val cli = checkNotNull(intent.cliInvocation)
         val deadline = checkNotNull(operationDeadline)
-        val profile = GccDriverStructuralInputsV1.load(cli.options.profile.parent, "driver")
+        val nativeOperation = nativeFreeze?.native
         authenticated.requireSameSnapshot(snapshot)
         require(nativeOperation == null || nativeOperation.model === snapshot) {
             "native boundary replay must use its exact paired model snapshot"
         }
+        val profile = GccDriverStructuralInputsV1.load(cli.options.profile.parent, "driver")
         val oraclePath = profile.root.resolve("function-recovery-oracle.json")
         val oracleBytes = 12_558_460
         val original = GccCompilerEngineContainmentContract.parseDefinitionForLiveController(definition)
@@ -842,7 +910,8 @@ internal class GccBundledPreparedOperation internal constructor(
                             "requestSha256" to JsonPrimitive(requestSha),
                             "attachmentSha256" to JsonPrimitive(OracleArtifacts.sha256(attachment.canonicalBytes)),
                             "fullExportBindingSha256" to JsonPrimitive(authenticated.binding.sha256),
-                        ))))
+                        ) + (nativeFreeze?.let { mapOf("nativeClaimFreezeSha256" to
+                            JsonPrimitive(OracleArtifacts.sha256(it.canonicalBytes))) } ?: emptyMap()))))
                         requireFrozenModel()
                         lease.requireCurrentOperationRunRootAfterScopeAttachment(runRoot)
                     },
@@ -860,7 +929,7 @@ internal class GccBundledPreparedOperation internal constructor(
                 publish("structural-replay-capture.json", captured.assessmentBytes)
                 completedControls[controlName] = checkNotNull(execution.controlDirectoryIdentity)
                 val replay = GccBundledStructuralReplayOperation(profile, authenticated, request, captured,
-                    checkNotNull(attachmentBytes), execution.canonicalBytes, deadline, GCC_BUNDLED_PREPARED_OPERATION_PERMIT)
+                    checkNotNull(attachmentBytes), execution.canonicalBytes, deadline, constructionPermit)
                 StructuralReplayAdapterRegistry.production.admitSelectedBoundary(replay).also { deadline.requireCurrent() }
             }
         } catch (failure: Throwable) {
@@ -1000,10 +1069,11 @@ internal class GccBundledPreparedOperation internal constructor(
 
     /** Introduces rich/oracle inputs only after the recovered native population has been frozen. */
     private fun replayNativeMachineCalls(
-        native: GccBundledNativeCallOperation,
+        frozenNativeClaims: GccBundledNativeClaimFreezeOperation,
         selected: VerifiedStructuralInputsV1,
         profile: GccDriverStructuralInputsV1,
     ): GccBundledMachineCallReplayOperation {
+        val native = frozenNativeClaims.native
         val cli = checkNotNull(intent.cliInvocation)
         val deadline = checkNotNull(operationDeadline)
         require(intent.engineId == "driver" && native.snapshot.target.engineId == "driver")
@@ -1065,13 +1135,12 @@ internal class GccBundledPreparedOperation internal constructor(
             calculateFullTreeObservationRuntimeManifestSha256(runtime))
         val unit = "decomp-machine-calls-${requestSha.take(32)}.scope"
         val command = listOf(configuration.javaExecutable.toString(),
-            "-Xmx${minOf(intent.budgets.maximumResidentBytes / (1024 * 1024) * 3 / 4, 3072)}m",
-            "-XX:+DisableAttachMechanism", "-Duser.home=${controlPath.resolve("state")}") +
-            isolatedObservationJvmTemporaryArguments(controlPath,
+            "-Xmx${minOf(intent.budgets.maximumResidentBytes / (1024 * 1024) * 3 / 4, 3072)}m") +
+            gccIndependentMachineCallJvmArguments(controlPath,
                 configuration.javaRuntime.destination.resolve(OracleNativeLibraries.relativeDirectory)) + listOf("-cp",
-            inputs.classPathEntries.indices.joinToString(java.io.File.pathSeparator) {
-                controlPath.resolve("runtime/classpath-$it.jar").toString()
-            }, IndependentMachineCallWorkerV1::class.java.name, requestPath.toString(), requestSha)
+                inputs.classPathEntries.indices.joinToString(java.io.File.pathSeparator) {
+                    controlPath.resolve("runtime/classpath-$it.jar").toString()
+                }, IndependentMachineCallWorkerV1::class.java.name, requestPath.toString(), requestSha)
         try {
             return StableControlFile.open(request.richFile.path, request.richFile.bytes, "independent rich ELF").use { rich ->
                 StableControlFile.open(request.canonicalOracle.path, request.canonicalOracle.bytes,
@@ -1125,6 +1194,8 @@ internal class GccBundledPreparedOperation internal constructor(
                                     "requestSha256" to JsonPrimitive(requestSha),
                                     "attachmentSha256" to JsonPrimitive(OracleArtifacts.sha256(attachment.canonicalBytes)),
                                     "nativeBindingSha256" to JsonPrimitive(OracleArtifacts.sha256(nativeBinding)),
+                                    "nativeClaimFreezeSha256" to JsonPrimitive(OracleArtifacts.sha256(frozenNativeClaims.canonicalBytes)),
+                                    "nativeClaimsSha256" to JsonPrimitive(frozenNativeClaims.claimsSha256),
                                     "programModelSha256" to JsonPrimitive(selected.programModelSha256),
                                     "selectedBoundaryScoreSha256" to JsonPrimitive(OracleArtifacts.sha256(
                                         StructuralProductionReplayContract.scoreSelectedBoundary(selected))),
@@ -1143,8 +1214,8 @@ internal class GccBundledPreparedOperation internal constructor(
                         requireFrozenInputs()
                         publish("independent-machine-call-capture.json", captured.assessmentBytes)
                         completedControls[controlName] = checkNotNull(execution.controlDirectoryIdentity)
-                        GccBundledMachineCallReplayOperation(native, selected, request, captured,
-                            checkNotNull(attachmentBytes), execution.canonicalBytes, GCC_BUNDLED_PREPARED_OPERATION_PERMIT)
+                        GccBundledMachineCallReplayOperation(frozenNativeClaims, selected, request, captured,
+                            checkNotNull(attachmentBytes), execution.canonicalBytes, constructionPermit)
                     }
                 }
             }
@@ -1185,12 +1256,30 @@ internal class GccBundledPreparedOperation internal constructor(
             val treeName = GccBundledFullExportCliResultV2.TREE_MANIFEST_NAME
             var boundaryEvidence: GccDriverStructuralBoundaryEvidenceV1? = null
             val replay = if (intent.engineId == "driver") {
+                // Recovery selection is frozen before loading profile, boundary or oracle data.
+                val population = lease.withCurrentOperationRunRootBeforeLaunch(runRoot) { borrowed ->
+                    borrowed.withPinnedDescriptor { run ->
+                        GccBundledNativeCallCapture.freezeRecoveredClaims(run, operation.snapshot, operation.model,
+                            intent.artifacts, checkpoint = { deadline.requireCurrent() })
+                    }
+                }
+                val frozenClaims = GccBundledNativeClaimFreezeOperation.issue(operation, population, constructionPermit)
+                requireCapturedOutputs()
+                LinuxFilesystemSyscalls.openRoot(cli.options.output).use { output ->
+                    cli.requireCurrent()
+                    DescriptorBoundAtomicStateFile.publishManifestNoReplace(output, GccBundledNativeStructuralEvidenceV1.CLAIMS_NAME,
+                        population.canonicalEvidenceBytes, 64 * 1024 * 1024)
+                    DescriptorBoundAtomicStateFile.publishNoReplace(output, GccBundledNativeStructuralEvidenceV1.FREEZE_NAME,
+                        frozenClaims.canonicalBytes, 256 * 1024)
+                    cli.requireCurrent()
+                }
+                requireCapturedOutputs()
                 val profile = GccDriverStructuralInputsV1.load(cli.options.profile.parent, "driver")
-                val authenticated = GccDriverStructuralAuthenticatedFullExportV1.captureNative(profile, operation)
+                val authenticated = GccDriverStructuralAuthenticatedFullExportV1.captureNative(profile, frozenClaims)
                 val hostBoundary = GccDriverStructuralBoundaryEvidenceV1.capture(profile, authenticated)
                 boundaryEvidence = hostBoundary
                 requireCapturedOutputs()
-                val selected = replayFullExportBoundary(operation.model, authenticated, operation)
+                val selected = replayFullExportBoundary(operation.model, authenticated, frozenClaims)
                 val score = OracleJson.parse(StructuralProductionReplayContract.scoreSelectedBoundary(selected),
                     decompengine.oracle.core.StrictJsonLimits(maximumInputBytes = 64 * 1024 * 1024,
                         maximumCanonicalBytes = 64 * 1024 * 1024, maximumNodes = 1_000_000,
@@ -1199,7 +1288,7 @@ internal class GccBundledPreparedOperation internal constructor(
                     "native contained boundary replay differs from the independent host observation"
                 }
                 requireCapturedOutputs()
-                replayNativeMachineCalls(operation, selected, profile).also { requireCapturedOutputs() }
+                replayNativeMachineCalls(frozenClaims, selected, profile).also { requireCapturedOutputs() }
             } else null
             val replayBinding = replay?.let(GccBundledNativeStructuralEvidenceV1::create)
             val result = GccBundledNativeCallCliResult.create(operation, binding,
@@ -1211,6 +1300,8 @@ internal class GccBundledPreparedOperation internal constructor(
                 DescriptorBoundAtomicStateFile.publishNoReplace(output, bindingName, binding, 256 * 1024)
                 replay?.let {
                     val boundary = checkNotNull(boundaryEvidence)
+                    DescriptorBoundAtomicStateFile.publishManifestNoReplace(output, GccBundledNativeStructuralEvidenceV1.POPULATION_NAME,
+                        it.projectedPopulationBytes, 64 * 1024 * 1024)
                     DescriptorBoundAtomicStateFile.publishManifestNoReplace(output, GccDriverStructuralBoundaryEvidenceV1.OBSERVATION_NAME,
                         boundary.observationBytes, GccDriverStructuralBoundaryEvidenceV1.MAXIMUM_OBSERVATION_BYTES)
                     DescriptorBoundAtomicStateFile.publishNoReplace(output, GccDriverStructuralBoundaryEvidenceV1.BINDING_NAME,
@@ -1377,6 +1468,7 @@ internal class GccBundledPreparedOperation internal constructor(
             val first = failure
             if (first == null) failure = next else if (next !== first) first.addSuppressed(next)
         }
+        runCatching { completedNativeCalls?.model?.close() }.exceptionOrNull()?.let(::record)
         runCatching { lease.abandonForRecovery() }.exceptionOrNull()?.let(::record)
         runCatching { journal.close() }.exceptionOrNull()?.let(::record)
         runCatching { inputs.close() }.exceptionOrNull()?.let(::record)
@@ -1385,6 +1477,12 @@ internal class GccBundledPreparedOperation internal constructor(
 }
 
 internal object GccBundledOperationCoordinator {
+    // This is a private JVM field on the coordinator itself, not a package-visible Kotlin object INSTANCE.
+    // Validation never returns the value, and only the prepared owner retains it for its guarded operations.
+    private val constructionPermit = Any()
+
+    internal fun ownsConstructionPermit(candidate: Any): Boolean = candidate === constructionPermit
+
     fun prepareNew(
         intent: GccBundledOperationIntent,
         journalRoot: Path,
@@ -1457,7 +1555,7 @@ internal object GccBundledOperationCoordinator {
             openedJournal.recordPrepared(definition, openedInputs.deploymentClosureSha256)
             val prepared = GccBundledPreparedOperation(
                 intent, openedInputs, openedJournal, openedLease, runRoot,
-                java.util.Map.copyOf(directories), definition, GCC_BUNDLED_PREPARED_OPERATION_PERMIT,
+                java.util.Map.copyOf(directories), definition, constructionPermit,
             )
             prepared.requireCurrent()
             inputs = null
@@ -1604,7 +1702,7 @@ internal object GccBundledOperationCoordinator {
                     GccBundledRecoveredCheckpoint(
                         GccBundledInterruptedOperation(stopped.interruptedRecordBytes, stopped.prefixRecordBytes,
                             snapshot.assessment, analysisState, stopped.stateRecordBytes),
-                        trigger, snapshot, controlName, control, deadline, GCC_BUNDLED_PREPARED_OPERATION_PERMIT,
+                        trigger, snapshot, controlName, control, deadline, constructionPermit,
                     )
                 }
             }
@@ -1613,7 +1711,7 @@ internal object GccBundledOperationCoordinator {
             }
             val prepared = GccBundledPreparedOperation(
                 intent, openedInputs, openedJournal, openedLease, runRoot, java.util.Map.copyOf(directories), definition,
-                GCC_BUNDLED_PREPARED_OPERATION_PERMIT, reconciled,
+                constructionPermit, reconciled,
             )
             inputs = null
             journal = null
