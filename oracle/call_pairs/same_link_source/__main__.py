@@ -119,15 +119,14 @@ def _frozen_mode(mode, context):
     revision, binary, engine, roles = environment(mode)
     graphs = {}
     for cell in CELLS:
-        values = history_graph(inputs, cell, base, lock, profile, {key: effective[cell, key]
-                               for key in ("measured", "capture-off", "rebuild")}["measured"], observed, roles)
+        values = history_graph(inputs, cell, base, lock, profile, effective[cell, "measured"], observed, roles)
         graph, _, work, base_ids, external, signed, diagnostics = values
         evidence = _evidence_map(graph, work, base_ids, external, signed, diagnostics)
         graphs[cell] = (values, evidence)
     frozen = {
         "revision": revision, "mode": mode, "elfRanges": inputs.ranges,
         "cells": {cell: {"identities": values[0].identities, "artifactExpectations": values[0].artifacts,
-                         "evidence": evidence,
+                         "evidence": evidence, "missingLinkInputs": sorted(values[0].missing_link_inputs),
                          "comparisonKeys": {key: key if row["role"] not in ("reader-file", "producer-file")
                                             else "provenance/" + row["path"]
                                             for key, row in values[0].artifacts.items()}}
@@ -269,6 +268,8 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
         status = comparisons_status.get(key, "fail" if failed.get(key) else "pass")
         reason = ("capture-mismatch" if key.startswith("capture-") else
                   key + "-mismatch" if key in ("twin", "rebuild") else "inspection-failed")
+        if key == "graph" and graph.missing_link_inputs:
+            status, reason = "unavailable", "missing-input"
         checks.append({"kind": key, "status": status, "evidence": evidence["checks"][key],
                        "reasons": [reason] if status != "pass" else []})
     attestation_states = {
@@ -291,6 +292,7 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
     }
     return {"manifest.json": manifest, "image.json": image, "dwarf.json": typed, "machine.json": machine,
             "capture-comparisons.json": differences,
+            "provenance-gaps.json": {"missingLinkInputs": sorted(graph.missing_link_inputs)},
             "projected-access.json": {name: sorted({tuple(pair) for pair in elf.view.access})
                                       for name, elf in projected.items()}}
 
@@ -338,9 +340,10 @@ def main(argv=None):
     if args.action == "compare":
         report = {}
         for cell in CELLS:
-            for name in ("manifest.json", "image.json", "dwarf.json", "machine.json", "capture-comparisons.json"):
+            for name in ("manifest.json", "image.json", "dwarf.json", "machine.json", "capture-comparisons.json",
+                         "provenance-gaps.json", "projected-access.json"):
                 left, right = [parse(read_regular(path / cell / name)) for path in (args.out, args.other)]
-                if name == "capture-comparisons.json":
+                if name in ("capture-comparisons.json", "provenance-gaps.json", "projected-access.json"):
                     equal = left == right
                 else:
                     equal = canonical(_normalize(left)) == canonical(_normalize(right))

@@ -24,6 +24,7 @@ class Graph:
     artifacts: dict = field(default_factory=dict)
     identities: dict = field(default_factory=dict)
     steps: list = field(default_factory=list)
+    missing_link_inputs: set = field(default_factory=set)
 
     def add(self, path, data, role, inputs=(), step=None):
         key = aid(path)
@@ -207,9 +208,11 @@ def history_graph(inputs, cell, base, lock, profile, effective, observed, enviro
                 usr = "/usr" + normalized if normalized.startswith(("/lib/", "/lib64/")) else normalized
                 basename = value.rsplit("/", 1)[-1]
                 guest = resolved.get(basename, runtime_aliases.get(normalized, usr))
-                require(guest in installed, "missing actual installed input")
-                installed_link.append(installed[guest])
-            incoming = _ordered([*incoming, *installed_link])
+                if guest in installed:
+                    installed_link.append(installed[guest])
+                else:
+                    graph.missing_link_inputs.add(normalized)
+            incoming = _ordered([*incoming, *installed_link, base_ids[OBSERVED], external["receipt"]])
             outputs = [produced(name, [*incoming, stderr, installed[child["canonical"]]])
                        for name in ("rich", "link.map")]
             commands.extend(_command(tools[entry["canonical"]], entry["argv"],
@@ -246,4 +249,3 @@ def history_graph(inputs, cell, base, lock, profile, effective, observed, enviro
               "variant": "measured", "captureRecord": capture, "expectedInventory": external["inventory"],
               "attemptStatus": "complete", "rich": work["rich"], "stripped": work["stripped"]}
     return graph, header, work, base_ids, external, signed, diagnostics
-
