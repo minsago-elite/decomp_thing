@@ -15,6 +15,14 @@ from tests.oracle.same_link_source import fixture_decode, fixture_source, functi
 
 SOURCE = Path("oracle/call_pairs/same_link_source")
 AUTHORED = Path("tests/oracle/same_link_source")
+REPOSITORY = Path(__file__).resolve().parents[3]
+
+
+def _repository_root():
+    root = REPOSITORY
+    if not (root / SOURCE).is_dir() or not (root / AUTHORED).is_dir():
+        raise RuntimeError(f"cannot locate repository root from {__file__}")
+    return root
 
 
 def _module_path(name):
@@ -27,11 +35,15 @@ def _entry(function):
 
 def _closure(roots, *, fixture, reconstruction):
     found = set()
+    root = _repository_root()
     while roots:
         module = roots.pop()
         path = _module_path(module)
         if path in found or not path.is_file() or not path.is_relative_to(SOURCE) and not path.is_relative_to(AUTHORED):
             continue
+        absolute = root / path
+        if not absolute.is_file():
+            raise RuntimeError(f"active local import is missing: {path}")
         reconstruction_only = path.name.startswith("recon_") or path.name == "reconstruction.py"
         if (not reconstruction and reconstruction_only) or fixture and path == SOURCE / "recon_decode.py":
             continue
@@ -44,7 +56,17 @@ def _closure(roots, *, fixture, reconstruction):
             found.remove(path)
             continue
         package = module.rpartition(".")[0]
-        for item in ast.parse(path.read_bytes()).body:
+        # Measured-mode code is walked through nested functions. Fixture-mode
+        # imports are taken from real execution profiles to avoid dead branches.
+        tree = ast.parse(absolute.read_bytes())
+        def module_nodes(node):
+            for child in ast.iter_child_nodes(node):
+                if fixture and isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                    continue
+                yield child
+                yield from module_nodes(child)
+
+        for item in module_nodes(tree):
             if isinstance(item, ast.Import):
                 roots.update(alias.name for alias in item.names)
             elif isinstance(item, ast.ImportFrom):
@@ -116,6 +138,15 @@ def role_bindings(mode, *, fixture):
             paths = [catalog.add(path, bytes_, "reader-file") for path, bytes_ in files.items()]
             catalog.identity(role, harness.KINDS[role], role, "authored-control", paths)
     return catalog
+
+
+def require_role_coverage(active, declared):
+    for role, paths in active.items():
+        if not paths:
+            raise AssertionError(f"empty active closure for {role}")
+        missing = paths - {path for path, roles in declared.items() if role in roles}
+        if missing:
+            raise AssertionError(f"unbound active {role} imports: {sorted(map(str, missing))}")
 
 
 def file_roles(catalog):

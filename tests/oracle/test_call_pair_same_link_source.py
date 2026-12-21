@@ -20,6 +20,8 @@ from oracle.call_pairs.same_link_source.decoder import classify, decode, decode_
 from oracle.call_pairs.same_link_source.graph import Graph, link_input_path
 from oracle.call_pairs.same_link_source import __main__ as replay, supplement
 from oracle.call_pairs.same_link_source import machine as machine_reader
+from oracle.call_pairs.same_link_source import recon_machine
+from oracle.call_pairs.same_link_source import reconcile as reconcile_module
 from oracle.call_pairs.same_link_source import dwarf as dwarf_reader
 from oracle.call_pairs.same_link_source.project_text import project as project_assembly
 from oracle.call_pairs.same_link_source.reconcile import (
@@ -176,13 +178,22 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
         self.assertLessEqual(identity_controls.profiled(lambda: fixture_source.resources(check_gnu=True)),
                              set().union(*authored_catalogs))
         elf_projection = identity_controls.profiled(lambda: ProjectedBytes.from_bytes(b"code", [[0, 4]]))
+        files, _ = fixtures.build()
         read = Path.read_bytes
         for fixture in (False, True):
             for mode in modes:
                 active = identity_controls.active_roles(mode, fixture=fixture)
+                self.assertTrue(active["producer"], mode)
                 self.assertLessEqual(elf_projection, active["elf"])
+                self.assertIn(identity_controls.SOURCE / "elf.py", active["elf"])
+                self.assertIn(identity_controls.SOURCE / "reconcile.py", active["producer"])
                 baseline = identity_controls.role_bindings(mode, fixture=fixture)
                 declared = identity_controls.file_roles(baseline)
+                identity_controls.require_role_coverage(active, declared)
+                if fixture:
+                    profiled = identity_controls.profiled(lambda: harness.run(files, mode))
+                    self.assertTrue(profiled, mode)
+                    self.assertLessEqual(profiled, set(declared))
                 original = identity_controls.identities(baseline)
                 for helper in sorted(set.union(*active.values())):
                     with self.subTest(fixture=fixture, mode=mode, helper=helper):
@@ -201,6 +212,34 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
                 if fixture:
                     self.assertNotIn(identity_controls.SOURCE / "recon_decode.py", declared)
                     self.assertNotIn(identity_controls.AUTHORED / "controls.py", declared)
+
+        # A deliberate omission of a live import is rejected in either reader mode.
+        for mode in modes:
+            active = identity_controls.active_roles(mode, fixture=False)
+            declared = identity_controls.file_roles(identity_controls.role_bindings(mode, fixture=False))
+            declared.pop(identity_controls.SOURCE / "elf.py", None)
+            with self.subTest(mode=mode, missing="elf.py"), self.assertRaisesRegex(
+                    AssertionError, "unbound active"):
+                identity_controls.require_role_coverage(active, declared)
+
+    def test_direct_coverage_predicates_isolate_one_sided_faults(self):
+        from types import SimpleNamespace
+
+        boundaries = {0x100: SimpleNamespace(address=0x100, end=0x105, kind="ordinary-direct-call"),
+                      0x105: SimpleNamespace(address=0x105, end=0x10a, kind="ordinary-direct-call"),
+                      0x10a: SimpleNamespace(address=0x10a, end=0x10f, kind="ordinary-direct-call")}
+        row = {"instruction": {"decodedKind": "address", "decoded": "0x105"},
+               "return": {"decodedKind": "address", "decoded": "0x10a"}}
+        checked = SimpleNamespace(extent=(0x100, 0x110))
+        typed = {"instruction": {"decodedKind": "address", "decoded": "0x105"},
+                 "return": {"decodedKind": "address", "decoded": "0x10a"}}
+        self.assertTrue(machine_reader.covered(boundaries, typed, checked))
+        self.assertTrue(recon_machine.covered(boundaries, row, checked))
+        broken = {0x100: boundaries[0x100]}
+        self.assertFalse(machine_reader.covered(broken, typed, checked))
+        self.assertTrue(recon_machine.covered(boundaries, row, checked))
+        self.assertTrue(machine_reader.covered(boundaries, typed, checked))
+        self.assertFalse(recon_machine.covered(broken, row, checked))
 
     def test_unresolved_extent_can_conceal_only_matching_endpoints(self):
         for split in (False, True):
@@ -618,6 +657,30 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
                                   [row["id"] for row in machine["gaps"]])
                     self.assertFalse(any(gap["range"]["axis"] == "object-section" and
                                          gap["reason"] == "unlisted-range" for gap in machine["gaps"]))
+
+    def test_possible_transfer_at_instruction_105_retains_an_unproved_edge_without_singleton_coverage(self):
+        for split in (False, True):
+            files, _ = fixtures.build(possible=True, split_contribution=split,
+                                      sites=[{"pc": 0x105, "ret": 0x10a, "origin": "C"}])
+            for mode in ("producer", "reconstruction"):
+                with self.subTest(split=split, mode=mode):
+                    calls = []
+                    actual = reconcile_module._singleton_reason
+
+                    def record(role, row, *args):
+                        calls.append(row["id"])
+                        return actual(role, row, *args)
+
+                    with patch.object(reconcile_module, "_singleton_reason", record):
+                        _, _, machine, edges, _, _ = harness.run(files, mode)
+                    possible, = (row for row in machine["records"]
+                                 if row["instruction"]["offset"] == "0x105")
+                    self.assertEqual((possible["kind"], possible["reasonCodes"]),
+                                     ("possible-transfer", ["unsupported-encoding"]))
+                    edge, = edges
+                    self.assertEqual((edge["status"], edge["reasons"]),
+                                     ("unproved", ["unsupported-encoding"]))
+                    self.assertNotIn(possible["id"], calls)
 
 
 class SameLinkSourceGraphTest(unittest.TestCase):

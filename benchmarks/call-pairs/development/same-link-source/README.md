@@ -67,7 +67,7 @@ Both Python paths regenerate the authored resources and verify the function orac
 python3 -B -m tests.oracle.same_link_source.fixture_source build/same-link-authored
 ```
 
-Compare the regenerated `source/` and `recovery/` directories to their tracked counterparts. Each source case records the producer's source artifacts and retains the reconstruction's separate commitments. The role catalogs bind the active fixture helpers and pinned Python reader dependencies. Native fixture material is text-encoded and content-addressed. The recovery resource contains stripped bytes and authored native site inputs.
+Compare the regenerated `source/` and `recovery/` directories to their tracked counterparts. Each source case records the producer's source artifacts and retains the reconstruction's separate commitments. The role catalogs bind the active fixture helpers and pinned Python reader dependencies. The authored role audit follows local imports inside nested functions in both producer modes and profiles both reader modes. `history.py` and `supplement.py` are measured producer-path helpers; the fixture path does not call them. Supplemental package modules are bound only where the measured history path uses them and are not fixture dependencies. Native fixture material is text-encoded and content-addressed. The recovery resource contains stripped bytes and authored native site inputs.
 
 | Original controls | Authored checks |
 | --- | --- |
