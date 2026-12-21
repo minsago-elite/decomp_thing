@@ -3,6 +3,13 @@
 .gradle
 .kotlin
 .env
+.env.*
+**/.env
+**/.env.*
+.git
+**/*.pem
+**/*.key
+**/*credentials*
 .codex
 build
 benchmarks/fixtures/c-vul

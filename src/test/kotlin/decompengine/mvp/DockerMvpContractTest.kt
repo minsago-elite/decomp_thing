@@ -16,6 +16,11 @@ class DockerMvpContractTest {
         val builder = compose.substringAfter("  fixture-builder:").substringBefore("\nvolumes:")
 
         assertTrue(dockerignore.lineSequence().any { it.trim() == "benchmarks/fixtures/c-vul" })
+        assertTrue(dockerignore.lineSequence().any { it.trim() == ".env.*" })
+        assertTrue(dockerignore.lineSequence().any { it.trim() == "**/.env.*" })
+        assertTrue(dockerignore.lineSequence().any { it.trim() == "**/*.pem" })
+        assertTrue(dockerignore.lineSequence().any { it.trim() == "**/*.key" })
+        assertTrue(dockerignore.lineSequence().any { it.trim() == "**/*credentials*" })
         assertFalse(dockerfile.contains("COPY --from=build /workspace/benchmarks/fixtures/c-vul"))
         assertFalse(dockerfile.contains("CVUL_HOME"))
         assertTrue(dockerfile.lineSequence().any { it.trim() == "USER llm-bin-patch" })

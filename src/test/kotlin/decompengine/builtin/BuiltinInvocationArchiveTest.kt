@@ -3,6 +3,13 @@ package decompengine.builtin
 import decompengine.agent.*
 import decompengine.builtin.provider.*
 import decompengine.repair.*
+import decompengine.jobs.AgentProgressJournal
+import decompengine.jobs.FullRunEventReader
+import java.io.ByteArrayOutputStream
+import java.io.PrintStream
+import java.util.UUID
+import org.junit.jupiter.api.parallel.ResourceLock
+import org.junit.jupiter.api.parallel.Resources
 import kotlinx.serialization.json.*
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Files
@@ -21,14 +28,16 @@ class BuiltinInvocationArchiveTest {
     private data class Invocation(val configuration: BuiltinJournalConfiguration, val request: AgentExecutionRequest,
         val receipt: AgentExecutionReceipt, val identity: BuiltinInvocationArchiveIdentity, val secrets: List<String>)
     private fun invocation(name: String = "invocation", ending: String = "done", declaredSecrets: List<String> = listOf("private-secret"),
-        echoedProviderState: String = ""): Invocation {
+        echoedProviderState: String = "", requestStarted: (AgentExecutionRequest) -> Unit = {},
+        onEvent: (AgentExecutionEvent) -> Unit = {}, streamEcho: Boolean = false): Invocation {
         val root = Files.createDirectory(directory.resolve(name))
         Files.setPosixFilePermissions(root, PosixFilePermissions.fromString("rwx------"))
         val source = BuiltinWorkspaceSnapshot.capture(base.mapKeys { AgentWorkspacePath("project", it.key) })
         val configuration = BuiltinJournalConfiguration(root.resolve("journal.jsonl"), BuiltinJournalIdentity("fixture", "scripted-v1", source.sha256,
             "b".repeat(64), "c".repeat(64)))
         var turns = 0
-        val provider = ModelProvider { _, _ ->
+        val provider = ModelProvider { _, emit ->
+            if (streamEcho) echoedProviderState.chunked(7).forEach { emit(ModelEvent.TextDelta(it)) }
             if (turns++ == 0) response(listOf(write()), text = echoedProviderState)
             else when (ending) {
                 "failed" -> throw ModelProviderException(ModelFailureKind.TRANSPORT)
@@ -39,7 +48,7 @@ class BuiltinInvocationArchiveTest {
         lateinit var request: AgentExecutionRequest
         val execution = CapturedRepairStagingAuthority.executeReceipt(BuiltinCapturedRepairHarness(provider,
             journalConfiguration = configuration, secrets = declaredSecrets), base, setOf("source.c"), RepairResourceBudget(),
-            { root -> request(root, declaredSecrets.joinToString(" ")).also { request = it } }) {}
+            { root -> request(root, declaredSecrets.joinToString(" ")).also { request = it; requestStarted(it) } }, onEvent)
         val identity = BuiltinInvocationArchiveIdentity("repair", "attempt-1", "d".repeat(64), AgentExecutionRequestBinding.capture(request), configuration.identity)
         return Invocation(configuration, request, execution.receipt, identity, declaredSecrets)
     }
@@ -110,6 +119,77 @@ class BuiltinInvocationArchiveTest {
             val copy = document.bytes; copy[0] = 0
             assertEquals('{'.code.toByte(), document.bytes[0])
             assertEquals(checkpointHash(bytes), document.sha256)
+        }
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_OUT)
+    @ResourceLock(Resources.SYSTEM_ERR)
+    fun `provider canaries never reach console progress summaries journal or invocation archive`() {
+        // Dynamic synthetic markers cannot accidentally be present in checked-in implementation.
+        val secrets = listOf("api-key", "authorization", "request", "sensitive-env").map {
+            "synthetic-$it-${UUID.randomUUID()}"
+        }
+        val echo = "provider echo: API_KEY=${secrets[0]} Authorization: Bearer ${secrets[1]} " +
+            "request=${secrets[2]} ENV=${secrets[3]}"
+        fun clean(surface: String, text: String) {
+            secrets.forEach { assertFalse(text.contains(it), "$surface leaked a synthetic marker") }
+        }
+        for (ending in listOf("done", "refused", "failed")) {
+            val reports = directory.resolve("reports-$ending")
+            val stdout = ByteArrayOutputStream()
+            val stderr = ByteArrayOutputStream()
+            val originalOut = System.out
+            val originalErr = System.err
+            lateinit var result: Invocation
+            lateinit var history: Path
+            lateinit var task: AgentTaskProgress
+            var summary = ""
+            try {
+                System.setOut(PrintStream(stdout, true, Charsets.UTF_8))
+                System.setErr(PrintStream(stderr, true, Charsets.UTF_8))
+                AgentProgressJournal(reports, "repair", secrets, recordFullRun = true).use { progress ->
+                    history = checkNotNull(progress.fullRunDirectory)
+                    result = invocation("console-$ending", ending, secrets, echo,
+                        requestStarted = { task = progress.beginTask("attempt", it) },
+                        onEvent = { event ->
+                            task.event(event)
+                            if (event is AgentMessageEvent) System.out.print(event.textDelta)
+                        }, streamEcho = true)
+                    task.complete(result.receipt)
+                    summary = when (val outcome = result.receipt.outcome) {
+                        is AgentExecutionOutcome.Returned -> checkNotNull(outcome.result.summary)
+                        is AgentExecutionOutcome.Failed -> outcome.failure.message
+                    }
+                    System.err.println(summary)
+                    progress.diagnostic(summary)
+                    progress.phase(AgentWorkflowPhase.UNRESOLVED)
+                }
+            } finally {
+                System.setOut(originalOut)
+                System.setErr(originalErr)
+            }
+            assertTrue(stdout.toString(Charsets.UTF_8).contains("[REDACTED]"), "expected redacted transcript")
+            assertTrue(stderr.size() > 0, "expected terminal diagnostic")
+            clean("stdout", stdout.toString(Charsets.UTF_8))
+            clean("stderr", stderr.toString(Charsets.UTF_8))
+            clean("summary", summary)
+            val terminalKinds = mutableListOf<String>()
+            FullRunEventReader(history).use { reader ->
+                while (true) {
+                    val event = reader.next() ?: break
+                    terminalKinds += event.getValue("kind").jsonPrimitive.content
+                }
+                assertEquals(JsonPrimitive(true), reader.verifyEnd()["complete"])
+            }
+            assertTrue("message" in terminalKinds && "agent_finished" in terminalKinds)
+            Files.walk(reports).use { paths ->
+                paths.filter { Files.isRegularFile(it) }.forEach { clean("progress log", Files.readString(it)) }
+            }
+            clean("journal", Files.readString(result.configuration.path))
+            val document = capture(result)
+            clean("invocation archive", document.bytes.decodeToString())
+            assertEquals(ending == "done", document.verified.candidateEvidenceComplete)
         }
     }
 
