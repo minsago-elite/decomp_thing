@@ -1,6 +1,8 @@
 """Authored controls for the same-link source contract."""
 
 from copy import deepcopy
+import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -8,13 +10,16 @@ import unittest
 from oracle.call_pairs.same_link_source.canonical import (
     EvidenceError, aid, canonical, digest, identity, installed_path, parse, rid, source_id,
 )
-from oracle.call_pairs.same_link_source.elf import ProjectedBytes, intersect_relocations
+from oracle.call_pairs.same_link_source.elf import Elf, ProjectedBytes, intersect_relocations
+from oracle.call_pairs.same_link_source.dwarf import inspect as inspect_dwarf
 from oracle.call_pairs.same_link_source.decoder import classify, decode
 from oracle.call_pairs.same_link_source.reconcile import (
     Facts, census, coalesce, gap_rows, reconcile, span,
 )
 
 from oracle.call_pairs.same_link_source.reconstruction import reconstruct
+
+from same_link_source.controls import typed_elf
 
 SUBJECT = ["fixture", "adjacent"]
 POLICY = "0" * 64
@@ -197,6 +202,46 @@ class SameLinkSourceTest(unittest.TestCase):
         self.assertEqual(len(gap_rows("machine", [(hole, "inspection-failed"), (hole, "unsupported-unit")])), 2)
         self.assertEqual(coalesce([hole, hole, span("linked-section", RICH, 3, 0x85, 0x86)]),
                          [span("linked-section", RICH, 3, 0x84, 0x86)])
+
+    def test_actual_dwarf_readers_preserve_native_width_and_failure(self):
+        raw = typed_elf()
+        elf = Elf.full(raw, RICH)
+        primary = inspect_dwarf(elf, raw, False, b"caller", [RICH])
+        secondary = inspect_dwarf(elf, raw, True, b"caller", [RICH])
+        self.assertEqual(primary, secondary)
+        rows, _, ranges, gaps, errors, inventory = primary
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["return"]["decoded"], "0x105")
+        self.assertEqual(rows[0]["return"]["raw"], "0501000000000000")
+        self.assertEqual([row[1] for row in inventory[0][2]], [1, 2, 3])
+        self.assertEqual(ranges[0]["start"], "0x0")
+        self.assertFalse(gaps or errors)
+
+        raw = typed_elf(unresolved=True)
+        elf = Elf.full(raw, RICH)
+        unresolved = inspect_dwarf(elf, raw, False, b"caller", [RICH])
+        self.assertEqual(unresolved, inspect_dwarf(elf, raw, True, b"caller", [RICH]))
+        rows, _, _, gaps, errors, _ = unresolved
+        self.assertEqual((rows[0]["return"]["raw"], rows[0]["return"]["decodedKind"],
+                          rows[0]["return"]["decoded"]), ("ff", "unresolved", None))
+        self.assertFalse(errors or gaps)
+
+        raw = typed_elf(unsupported_unit=True)
+        rows, _, ranges, gaps, errors, _ = inspect_dwarf(Elf.full(raw, RICH), raw, False, b"caller", [RICH])
+        self.assertEqual([reason for _, reason in gaps], ["inspection-failed", "unsupported-unit"])
+        self.assertEqual(errors[0]["reason"], "unsupported-unit")
+        self.assertFalse(rows or ranges)
+
+    def test_cli_rejects_unconfined_and_nonexistent_inputs(self):
+        command = [sys.executable, "-B", "-m", "oracle.call_pairs.same_link_source"]
+        help_text = subprocess.run([*command, "--help"], check=True, capture_output=True, text=True).stdout
+        self.assertIn("seal,run,verify,compare", help_text)
+        for root in ("oracle", "build/../oracle", "build/tmp/unused-same-link-source"):
+            result = subprocess.run([*command, "run", "--inputs", root, "--mode", "producer",
+                                     "--map", "build/tmp/unused-map.json", "--map-sha256", POLICY,
+                                     "--out", "build/tmp/unused-result"], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(Path("build/tmp/unused-result").exists())
 
     def test_relocation_effect_and_decoder_projection(self):
         def rel(start, width):

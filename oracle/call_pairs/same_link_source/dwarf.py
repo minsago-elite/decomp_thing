@@ -3,7 +3,8 @@
 from dataclasses import dataclass
 from io import BytesIO
 
-from elftools.dwarf.enums import ENUM_DW_AT, ENUM_DW_FORM, ENUM_DW_TAG
+from elftools.common.exceptions import ELFError
+from elftools.dwarf.enums import DW_FORM_raw2name, ENUM_DW_AT, ENUM_DW_FORM, ENUM_DW_TAG
 from elftools.elf.elffile import ELFFile
 
 from .canonical import canonical, off, require, rid
@@ -179,31 +180,53 @@ def walk_cursor(section_index, sections):
 
 
 def walk_pyelftools(section_index, sections, rich_bytes):
+    """Walk records using pyelftools' abbreviation and form structures.
+
+    Read raw form values without its eager address/string resolution. An invalid
+    table index remains a known-width attribute and cannot truncate traversal.
+    """
     raw = sections[b".debug_info"]
     reader = ELFFile(BytesIO(rich_bytes)).get_dwarf_info(relocate_dwarf_sections=False)
     for cu in reader.iter_CUs():
         require(cu["version"] == 5 and cu["unit_type"] == "DW_UT_compile"
                 and cu["address_size"] == 8, "unsupported-unit")
         width = 4 if cu.structs.dwarf_format == 32 else 8
-        nodes = []
-        for die in cu.iter_DIEs():
-            if die.is_null():
+        size = cu["unit_length"] + (4 if width == 4 else 12)
+        end = cu.cu_offset + size
+        require(end <= len(raw), "inspection-failed")
+        stream = BytesIO(raw[:end])
+        leb = cu.structs.the_Dwarf_uleb128
+        table = cu.get_abbrev_table()
+        stream.seek(cu.cu_die_offset)
+        nodes, ancestors = [], []
+        while stream.tell() < end:
+            here = stream.tell()
+            code = leb.parse_stream(stream)
+            if not code:
+                require(ancestors, "inspection-failed")
+                ancestors.pop()
                 continue
-            parent = die.get_parent()
-            declaration = cu.get_abbrev_table().get_abbrev(die.abbrev_code)
-            spec = declaration["attr_spec"]
-            attr_rows = list(die.attributes.values())
-            require(len(spec) == len(attr_rows), "inspection-failed")
-            attrs = []
-            for ordinal, (declared, observed) in enumerate(zip(spec, attr_rows, strict=True)):
-                stop = attr_rows[ordinal + 1].offset if ordinal + 1 < len(spec) else die.offset + die.size
-                attrs.append(Attribute(ENUM_DW_AT.get(declared.name, declared.name),
-                                       ENUM_DW_FORM[declared.form], ENUM_DW_FORM[observed.form],
-                                       observed.offset, raw[observed.offset:stop], observed.raw_value))
-            nodes.append(Node(["dwarf", section_index, off(cu.cu_offset), off(die.offset),
-                               ENUM_DW_TAG.get(die.tag, die.tag)], die.abbrev_code,
-                              parent.offset if parent else None, attrs))
-        yield Unit(cu.cu_offset, cu["unit_length"] + (4 if width == 4 else 12), width, nodes)
+            require(ancestors or not nodes, "inspection-failed")
+            declaration = table.get_abbrev(code)
+            tag = declaration["tag"]
+            attributes = []
+            for spec in declaration["attr_spec"]:
+                start = stream.tell()
+                form_name = spec.form
+                while form_name == "DW_FORM_indirect":
+                    form_name = DW_FORM_raw2name[leb.parse_stream(stream)]
+                if form_name == "DW_FORM_implicit_const":
+                    value = spec.value if form_name == spec.form else cu.structs.the_Dwarf_sleb128.parse_stream(stream)
+                else:
+                    value = cu.structs.Dwarf_dw_form[form_name].parse_stream(stream)
+                attributes.append(Attribute(ENUM_DW_AT.get(spec.name, spec.name), ENUM_DW_FORM[spec.form],
+                                            ENUM_DW_FORM[form_name], start, raw[start:stream.tell()], value))
+            nodes.append(Node(["dwarf", section_index, off(cu.cu_offset), off(here), ENUM_DW_TAG.get(tag, tag)],
+                              code, ancestors[-1] if ancestors else None, attributes))
+            if declaration.has_children():
+                ancestors.append(here)
+        require(not ancestors and nodes and stream.tell() == end, "inspection-failed")
+        yield Unit(cu.cu_offset, size, width, nodes)
 
 
 def unit_inventory(units):
@@ -354,7 +377,7 @@ def inspect(elf, rich_bytes, independent, named, evidence):
                   else walk_cursor(section.index, sections))
         for unit in reader:
             units.append(unit)
-    except (ValueError, TypeError, AttributeError, KeyError, IndexError, AssertionError) as exc:
+    except (ELFError, ValueError, TypeError, AttributeError, KeyError, IndexError, AssertionError) as exc:
         end = units[-1].start + units[-1].size if units else 0
         missing = span("dwarf-section", elf.file, section.index, end, len(sections[b".debug_info"]))
         reason = "unsupported-unit" if str(exc) == "unsupported-unit" else "inspection-failed"
