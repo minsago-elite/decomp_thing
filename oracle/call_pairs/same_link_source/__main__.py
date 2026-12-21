@@ -364,9 +364,13 @@ def _comparison_manifests(left, right, left_map, right_map):
     documents, maps = (left, right), (left_map, right_map)
     artifacts = [{row["id"]: row for row in doc["artifacts"]} for doc in documents]
     specific = [{key: row for key, row in rows.items() if row["role"] in PROVENANCE_ROLES} for rows in artifacts]
-    for rows, pin in zip(artifacts, maps, strict=True):
+    for doc, rows, pin in zip(documents, artifacts, maps, strict=True):
         require(all(rows.get(key) == value for key, value in pin["artifactExpectations"].items()),
                 "shared or implementation artifact differs from the frozen map")
+        require({row["id"]: row for row in doc["identities"]} == pin["identities"],
+                "identity or dependency list differs from the frozen map")
+    require(all(specific[0][key] == specific[1][key] for key in specific[0].keys() & specific[1].keys()),
+            "shared implementation evidence differs")
     implementation = {
         mode: {
             "artifacts": list(specific[index].values()),
