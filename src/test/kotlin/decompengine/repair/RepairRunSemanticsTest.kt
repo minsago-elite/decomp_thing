@@ -313,9 +313,44 @@ class RepairRunSemanticsTest {
         assertFalse(result.releaseComplete)
         assertEquals("broken", fixture.root.resolve("code.c").readText())
         assertEquals(RepairRunStatus.COMPILE_VALID, fixture.history.runStates().single().status)
+        assertCompileValidProgress(fixture, requireNotNull(result.revisionId))
         ModuleRevisionGraph.open(fixture.root, profile).use { graph ->
             assertNull(graph.snapshot.fullyAcceptedHeadId)
             assertNotNull(graph.snapshot.provisionalHeadId)
+        }
+    }
+
+    @Test
+    fun `repair without retained cases settles the compile valid task without acceptance`() {
+        val fixture = fixture("broken", "pass3")
+        val result = fixture.loop.runRepair(fixture.root, fixture.original, emptyList(), maxIterations = 1)
+        assertEquals(RepairRunStatus.COMPILE_VALID, result.runState.status)
+        assertCompileValidProgress(fixture, requireNotNull(result.iterations.single().revisionId), behaviorChecked = true)
+    }
+
+    private fun assertCompileValidProgress(fixture: Fixture, revisionId: String, behaviorChecked: Boolean = false) {
+        val events = assertNotNull(AgentProgressJournal.read(fixture.root.resolve("reports")))
+            .getValue("events").jsonArray.map { it.jsonObject }
+        val taskDigest = sha256(revisionId.toByteArray())
+        val runDigest = sha256(fixture.history.runStates().single().id.toByteArray())
+        val task = events.filter { it["taskIdSha256"]?.jsonPrimitive?.content == taskDigest }
+        assertEquals(listOf("task_started", "agent_finished"), task.filter {
+            it.getValue("kind").jsonPrimitive.content in setOf("task_started", "agent_finished")
+        }.map { it.getValue("kind").jsonPrimitive.content })
+        val taskStates = task.filter { it.getValue("kind").jsonPrimitive.content == "workflow_run_state" }
+        assertEquals(listOf("policy_checking", "build_validating") +
+            (if (behaviorChecked) listOf("behavior_validating") else emptyList()) +
+            listOf("provisional", "compile_valid"), taskStates.map { it.getValue("phase").jsonPrimitive.content })
+        val terminalTask = taskStates.last()
+        val terminalRun = events.last()
+        assertEquals("workflow_run_state", terminalRun.getValue("kind").jsonPrimitive.content)
+        assertEquals("compile_valid", terminalRun.getValue("phase").jsonPrimitive.content)
+        assertFalse(terminalRun.containsKey("taskIdSha256"))
+        assertTrue(events.indexOf(terminalTask) < events.indexOf(terminalRun))
+        for (event in listOf(terminalTask, terminalRun)) {
+            assertEquals(taskDigest, event.getValue("revisionIdSha256").jsonPrimitive.content)
+            assertEquals(runDigest, event.getValue("workflowRunIdSha256").jsonPrimitive.content)
+            assertFalse(event.containsKey("acceptedRevisionSha256"))
         }
     }
 

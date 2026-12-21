@@ -1256,8 +1256,7 @@ class TraceGuidedRepairLoop private constructor(
                             "iteration_${request.iterationIndex}", corpus.inputs, execution.attempt)
                         checkRunBudget()
                         if (after is RepairAssessment.CompileOnly) {
-                            execution.provisional(after.evidence, after.proof)
-                            graph.finishRun(RepairRunStatus.COMPILE_VALID, after.evidence)
+                            execution.compileValid(after.evidence, after.proof)
                         } else {
                             execution.reject(after.evidence)
                             graph.finishRun(RepairRunStatus.REJECTED, after.evidence)
@@ -1423,8 +1422,7 @@ class TraceGuidedRepairLoop private constructor(
                                         finalReport = after.report
                                     }
                                     after is RepairAssessment.CompileOnly -> {
-                                        execution.provisional(after.evidence, after.proof)
-                                        graph.finishRun(RepairRunStatus.COMPILE_VALID, after.evidence)
+                                        execution.compileValid(after.evidence, after.proof)
                                     }
                                     isProvisionalImprovement(assessment, after) -> {
                                         execution.provisional(after.evidence, after.proof)
@@ -1528,6 +1526,12 @@ class TraceGuidedRepairLoop private constructor(
                 finalized = true
                 progress?.state(graph, decompengine.agent.AgentWorkflowPhase.PROVISIONAL, it.id)
             }
+
+        fun compileValid(evidence: RepairEvidence, proof: RepairValidationProof) {
+            val node = provisional(evidence, proof)
+            graph.finishRun(RepairRunStatus.COMPILE_VALID, evidence)
+            progress?.state(graph, revisionId = node.id)
+        }
 
         fun reject(evidence: RepairEvidence?): ModuleRevisionNode = graph.reject(attempt, evidence).also {
             finalized = true
