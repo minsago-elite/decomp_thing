@@ -40,16 +40,6 @@ internal object SameLinkSourceFixture {
     fun coordinate(value: Int?, space: String = "image") =
         value?.let { obj("space" to str(space), "offset" to str(hex(it))) } ?: JsonNull
 
-    fun locator(name: String): String {
-        val (unit, offset) = when (name) {
-            "oa" -> "0x0" to "0x10"
-            "ob" -> "0x80" to "0x90"
-            "oc" -> "0x80" to "0xa0"
-            else -> error("unknown fixture function")
-        }
-        return """["dwarf",1,"$unit","$offset",46]"""
-    }
-
     fun selectedId(oracle: StructuralFunctionOracleV1, boundary: StructuralSelectedBoundaryProjectionV1,
                    locator: String, start: Int, kind: String = "dwarf-subprogram"): String? {
         val candidates = oracle.document.rows("functions").flatMap { function ->
@@ -67,18 +57,19 @@ internal object SameLinkSourceFixture {
         return id
     }
 
-    fun symbolLocator(index: Int) = """["elf-symbol","a/fixture/rich",5,$index]"""
-
-    fun oracleBytes(rich: ByteArray, stripped: ByteArray, exclude: Boolean, excludeTarget: Boolean = false): ByteArray {
+    fun oracleBytes(rich: ByteArray, stripped: ByteArray, case: String, functions: JsonObject): ByteArray {
         fun artifact(bytes: ByteArray) = obj(
             "inputSha256" to str(sha(bytes)), "elfType" to str("ET_EXEC"), "elfImageBase" to str("0x0"),
             "executableRvaRanges" to arr(obj("start" to str("0x80"), "endExclusive" to str("0x200"))))
-        val functions = listOf("oa" to A, "ob" to B, "oc" to C).mapIndexed { index, (id, start) ->
-            obj("id" to str(id), "rva" to str(hex(start)), "aliases" to arr(obj(
+        val rows = functions.entries.sortedBy { it.key }.filterNot {
+            case == "caller-missing" && it.key == "oa" || case == "target-missing" && it.key == "ob"
+        }.map { (id, claim) ->
+            val evidence = claim.jsonObject
+            obj("id" to str(id), "rva" to evidence.getValue("rva"), "aliases" to arr(obj(
                 "name" to str(id), "availability" to obj("rich" to str("surviving"), "stripped" to str("removed")),
-                "evidence" to arr(obj("kind" to str("dwarf-subprogram"), "locator" to str(locator(id))),
-                    obj("kind" to str("elf-symbol"), "locator" to str(symbolLocator(index + 1)))),
-            )), "exclusion" to if ((id == "oa" && exclude) || (id == "ob" && excludeTarget)) obj(
+                "evidence" to arr(obj("kind" to str("dwarf-subprogram"), "locator" to str(evidence.getValue("die").toString())),
+                    obj("kind" to str("elf-symbol"), "locator" to str(evidence.getValue("symbol").toString()))),
+            )), "exclusion" to if (id == "oa" && case == "excluded" || id == "ob" && case == "target-excluded") obj(
                 "kind" to str("compiler-generated"), "reason" to str("authored selected exclusion")
             ) else JsonNull)
         }
@@ -87,7 +78,7 @@ internal object SameLinkSourceFixture {
             "oracle" to obj("id" to str("same-link-adjacent"), "source" to str("dwarf-and-symbols"),
                 "artifactManifestSha256" to JsonNull),
             "artifacts" to obj("rich" to artifact(rich), "stripped" to artifact(stripped)),
-            "scoringPolicy" to obj("nearMissBytes" to JsonPrimitive(4)), "functions" to JsonArray(functions)))
+            "scoringPolicy" to obj("nearMissBytes" to JsonPrimitive(4)), "functions" to JsonArray(rows)))
     }
 
     fun modelBytes(stripped: ByteArray): ByteArray {
@@ -193,26 +184,6 @@ internal object SameLinkSourceFixture {
 
     data class Event(val ordinal: Int, val time: Instant, val actor: String, val action: String,
                      val subject: String, val scope: String, val material: List<String>, val evidence: String)
-
-    // This is authored chronology evidence for the fixture gate.
-    fun events(case: String, source: String, recovery: String, stripped: String): List<Event> {
-        val start = Instant.parse("2026-01-01T00:00:00Z")
-        fun event(ordinal: Int, actor: String, action: String, scope: String, vararg inputs: String) =
-            Event(ordinal, start.plusSeconds(ordinal.toLong()), actor, action, case, scope, inputs.toList(),
-                "authored-case-history")
-        return listOf(
-            event(1, "source-author", "read", "source", source),
-            event(2, "source-author", "seal", "source", source),
-            event(3, "recovery-author", "read", "stripped", stripped),
-            event(4, "recovery-author", "seal", "recovery", recovery),
-            event(5, "fixture-authorizer", "authorize", "combined", source, recovery),
-            event(6, "fixture-joiner", "read", "combined", source, recovery),
-        )
-    }
-
-    fun authorize(history: List<Event>, case: String, source: String, recovery: String, stripped: String) {
-        require(history == events(case, source, recovery, stripped)) { "unauthorized-access" }
-    }
 
     fun <T> withOracle(bytes: ByteArray, block: (StructuralFunctionOracleV1) -> T): T {
         val root = Files.createDirectories(Path.of("build/tmp/same-link-fixtures"))

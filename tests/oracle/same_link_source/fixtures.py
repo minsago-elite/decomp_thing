@@ -7,6 +7,8 @@ Adapted from candidate A (4e6473498cc3).
 
 import struct
 
+from oracle.call_pairs.same_link_source.canonical import canonical
+
 from . import elfbuild as B
 
 A_START, A_SIZE, B_START, C_START = 0x80, 0x8b, 0x160, 0x180
@@ -15,6 +17,7 @@ DW_TAG_SUBPROGRAM, DW_TAG_CU, DW_TAG_CALL_SITE, DW_TAG_UNSPEC = 0x2E, 0x11, 0x48
 AT_RETURN_PC, AT_ORIGIN, AT_CALL_PC, AT_TAIL = 0x7D, 0x7F, 0x81, 0x82
 AT_EXTERNAL, AT_NAME, AT_LOW_PC, AT_HIGH_PC, AT_DECL_LINE, AT_DECLARATION = 0x3F, 0x03, 0x11, 0x12, 0x3B, 0x3C
 AT_TARGET = 0x83
+UNCLASSIFIED = b"\x0f\x3f"
 
 
 def a_text(call1=b"\xe8\x5b\x00\x00\x00", call2=b"\xe8\x76\x00\x00\x00"):
@@ -111,7 +114,7 @@ def build_dwarf(sites, *, declaration=None, nonexternal=(), addr_table=None, bad
 
 
 def addr_section(values):
-    return struct.pack("<IHBB", 4 + 4 + 8 * len(values), 5, 8, 0) + b"".join(v.to_bytes(8, "little")
+    return struct.pack("<IHBB", 4 + 8 * len(values), 5, 8, 0) + b"".join(v.to_bytes(8, "little")
                                                                            for v in values)
 
 
@@ -119,20 +122,19 @@ def build(sites=None, obj_relocs=None, extra_obj_relocs=(), dyn_relocs=None, pac
           a_bytes=None, omit_listing_offsets=(), named_caller="A", dwarf_kwargs=None, strip_edits=None,
           obj_a_bytes=None, listing_text_overrides=None, extra_symbols=(), symbol_flags=None, map_dup=False,
           map_size=None, image_bias=0, possible=False, overlapping_load=False, selected_geometry=False,
-          no_pair_opcode=b"\x0f\x0b", assembler_align=False, residual_load=None):
+          split_contribution=False, failed_possible=False, assembler_align=False, residual_load=None):
     """Return ``(files, meta)`` for the adjacent fixture; *files* maps artifact path to bytes."""
     sites = default_sites() if sites is None else sites
     if possible:
-        # A: NOPs through 0x84, a two-byte `0f 0b` at section offset 0x85 (VA 0x105), three NOPs, then `ret`
-        assert len(no_pair_opcode) == 2
-        a_bytes = b"\x90" * 0x85 + no_pair_opcode + b"\x90" * 3 + b"\xc3"
+        ending = b"\x0f" if failed_possible else b"\xc3"
+        a_bytes = b"\x90" * 0x85 + UNCLASSIFIED + b"\x90" * 3 + ending
         obj_a_bytes = a_bytes
         obj_relocs = [] if obj_relocs is None else obj_relocs
     text = final_text(text_edits, a_bytes)
     # --- object files
     a_obj = obj_a_bytes if obj_a_bytes is not None else a_text(b"\xe8" + bytes(4), b"\xe8" + bytes(4))
     caller_syms = B.SymTab()
-    caller_syms.add("A", 0, A_SIZE, 2)
+    caller_syms.add("A", 0, 0x84 if split_contribution else A_SIZE, 2)
     caller_syms.add("B", 0, 0, 0, kind=0)
     caller_syms.add("C", 0, 0, 0, kind=0)
     for name, value, size, shndx in extra_symbols:
@@ -141,9 +143,11 @@ def build(sites=None, obj_relocs=None, extra_obj_relocs=(), dyn_relocs=None, pac
     rel_rows = list(rel_rows) + list(extra_obj_relocs)
     caller = B.Elf(1)
     caller.add(b".strtab", 3, 0, caller_syms.names)
-    caller.add(b".text", 1, 6, a_obj, align=16)
+    caller.add(b".text", 1, 6, a_obj[:0x84] if split_contribution else a_obj, align=16)
     caller.add(b".rela.text", 4, 0x40, B.rela(rel_rows), link=4, info=2, align=8, entsize=24)
     caller.add(b".symtab", 2, 0, caller_syms.symtab(), link=1, info=1, align=8, entsize=24)
+    if split_contribution:
+        next_section = caller.add(b".text.verified", 1, 6, a_obj[0x85:])
     callee_syms = B.SymTab()
     callee_syms.add("B", 0, 1, 2)
     callee_syms.add("C", 0x20, 1, 2)
@@ -233,25 +237,34 @@ def build(sites=None, obj_relocs=None, extra_obj_relocs=(), dyn_relocs=None, pac
     rows = [(1, None, None, "\t.text"), (2, None, None, "\t.globl A"), (3, None, None, "A:")]
     omitted = set(omit_listing_offsets)
     if possible:
-        encoded = int.from_bytes(no_pair_opcode, "little")
-        segments = [(0, 0x85, "\t.fill 133,1,0x90"), (0x85, 0x87, f"\t.value 0x{encoded:04x}"),
+        encoded = int.from_bytes(UNCLASSIFIED, "little")
+        segments = [(0, 0x84 if split_contribution else 0x85,
+                     f"\t.fill {132 if split_contribution else 133},1,0x90"), (0x85, 0x87, f"\t.value 0x{encoded:04x}"),
                     (0x87, 0x8a, "\t.fill 3,1,0x90"),
-                    (0x8a, 0x8b, "\tret")]
+                    (0x8a, 0x8b, "\t.byte 0x0f" if failed_possible else "\tret")]
     else:
         segments = [(0, 0x80, "\t.fill 128,1,0x90"), (0x80, 0x85, (listing_text_overrides or {}).get(5, "\tcall B@PLT")),
                     (0x85, 0x8a, (listing_text_overrides or {}).get(6, "\tcall C@PLT")), (0x8a, 0x8b, "\tret")]
-    caller_s = b"\n".join([*asm_lines[:3], *(text.encode() for _, _, text in segments)]) + b"\n"
+    source_lines = asm_lines[:3]
     line = 4
     for lo, hi, text_ in segments:
+        if split_contribution and lo == 0x85:
+            directive = "\t.section .text.verified"
+            source_lines.append(directive.encode())
+            rows.append((line, None, None, directive))
+            line += 1
+        source_lines.append(text_.encode())
         run = []
         for index in list(range(lo, hi)) + [None]:
             if index is not None and index not in omitted:
                 run.append(index)
                 continue
             if run:
-                rows.append((line, run[0], a_obj[run[0]:run[-1] + 1], text_))
+                start = run[0] - 0x85 if split_contribution and lo >= 0x85 else run[0]
+                rows.append((line, start, a_obj[run[0]:run[-1] + 1], text_))
             run = []
         line += 1
+    caller_s = b"\n".join(source_lines) + b"\n"
     caller_lst = B.listing(rows)
     fill = "\t.p2align 5, 0x90" if assembler_align else "\t.fill 31,1,0x90"
     callees_s = ("\t.text\n\t.globl B\nB:\n\tret\n" + fill + "\n\t.globl C\nC:\n\tret\n").encode()
@@ -264,15 +277,27 @@ def build(sites=None, obj_relocs=None, extra_obj_relocs=(), dyn_relocs=None, pac
                  "*default*        0x0000000000000000 0xffffffffffffffff", "", "LOAD caller.o", "LOAD callees.o",
                  "Linker script and memory map", "",
                  ".text           0x%016x      0x%x" % (TEXT_START + image_bias, TEXT_END - TEXT_START),
-                 " .text          0x%016x       0x%x caller.o" % (TEXT_START + image_bias, map_size or A_SIZE),
+                 " .text          0x%016x       0x%x caller.o" %
+                 (TEXT_START + image_bias, 0x84 if split_contribution else map_size or A_SIZE),
                  " .text          0x%016x       0x21 callees.o" % (B_START + image_bias)]
     if map_dup:
         map_lines.append(map_lines[13])
+    if split_contribution:
+        map_lines.append(" .text.verified 0x0000000000000105       0x6 caller.o")
     # The LOAD lines precede the memory map line; keep the contribution lines on map lines 14 and 15.
     map_text = ("\n".join(map_lines) + "\n").encode()
     files = {"rich": rich_bytes, "stripped": stripped_bytes, "caller.o": caller.build(), "callees.o": callees.build(),
              "caller.lst": caller_lst, "caller.s": caller_s, "callees.lst": callees_lst, "callees.s": callees_s,
              "link.map": map_text}
+    if possible:
+        files["unclassified.json"] = canonical({
+            "schemaVersion": 1, "profile": "authored-unclassified-x86-64",
+            "windows": [
+                ["a/fixture/caller.o", next_section if split_contribution else 2,
+                 0 if split_contribution else 0x85, UNCLASSIFIED.hex()],
+                ["a/fixture/rich", 3, 0x105, UNCLASSIFIED.hex()],
+            ],
+        })
     meta = {"text_index": text_idx, "symtab_index": sym_idx, "named_caller": named_caller,
             "info": info, "abbrev": abbrev}
     return files, meta

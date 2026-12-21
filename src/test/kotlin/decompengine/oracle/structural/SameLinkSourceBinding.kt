@@ -8,23 +8,41 @@ import decompengine.oracle.structural.SameLinkSourceFixture.rows
 import decompengine.oracle.structural.SameLinkSourceFixture.sha
 import decompengine.oracle.structural.SameLinkSourceFixture.str
 import decompengine.oracle.structural.SameLinkSourceFixture.text
-import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
-import java.nio.file.LinkOption
 import java.nio.file.Path
-import java.util.concurrent.TimeUnit
 import kotlinx.serialization.json.*
 
 internal fun sameLinkFileBinding(path: String, data: ByteArray) =
     obj("path" to str(path), "bytes" to JsonPrimitive(data.size), "sha256" to str(sha(data)))
+
+internal fun sameLinkResource(name: String): JsonObject {
+    require(name.matches(Regex("[a-z0-9./-]+")) && name.split('/').none { it in listOf("", ".", "..") })
+    val path = "/oracle/structural/same-link-source/$name"
+    return checkNotNull(SameLinkSourceBinding::class.java.getResourceAsStream(path)).use {
+        val bytes = it.readNBytes(256 * 1024 + 1)
+        require(bytes.size <= 256 * 1024)
+        row(bytes)
+    }
+}
+
+internal fun sameLinkBlob(blobs: JsonObject, expected: String): ByteArray {
+    require(expected.matches(Regex("[0-9a-f]{64}")))
+    val chunks = blobs.getValue(expected).jsonArray
+    require(chunks.size <= 160)
+    val hex = chunks.joinToString("") {
+        it.jsonPrimitive.content.also { chunk -> require(chunk.length <= 96 && chunk.matches(Regex("[0-9a-f]+"))) }
+    }
+    return hex.hexToByteArray().also { require(sha(it) == expected) { "artifact-mismatch" } }
+}
 
 internal data class SameLinkSourceBinding(val case: String, val files: Map<String, ByteArray>, val document: JsonObject) {
     val subject = arr(str("fixture"), str(case))
     val rich: ByteArray get() = files.getValue("fixture/rich")
     val stripped: ByteArray get() = files.getValue("fixture/stripped")
     val oracle: ByteArray get() = files.getValue("fixture/function-oracle.json")
+    val functionEvidence: JsonObject get() = row(files.getValue("fixture/function-evidence.json"))
     val bytes: ByteArray get() = compact(document)
     val commitment: String get() = sha(bytes)
 
@@ -35,14 +53,17 @@ internal data class SameLinkSourceBinding(val case: String, val files: Map<Strin
         val policy = Path.of("docs/decisions/call-pair-same-link-source-v1.md")
         require(sha(Files.readAllBytes(policy)) == SameLinkSourceFixture.policy) { "identity-mismatch" }
         val artifacts = document.rows("artifacts")
-        require(artifacts.all { it.text("path") in files }) { "dependency-unavailable" }
-        require(artifacts.map { it.text("path") } == files.keys.sorted()) { "artifact-mismatch" }
+        val material = artifacts.filter { it.text("role") !in setOf("reader-file", "producer-file") }
+        require(material.all { it.text("path") in files }) { "dependency-unavailable" }
+        require(material.map { it.text("path") } == files.keys.sorted()) { "artifact-mismatch" }
+        require(artifacts.map { it.text("path") } == artifacts.map { it.text("path") }.distinct().sorted())
         val byId = artifacts.associateBy { it.text("id") }
         for (artifact in artifacts) {
             val path = artifact.text("path")
-            val data = files.getValue(path)
-            require(artifact.text("id") == "a/$path" && artifact["step"] == JsonNull &&
-                artifact.text("sha256") == sha(data) && artifact["bytes"] == JsonPrimitive(data.size))
+            require(artifact.text("id") == "a/$path" && artifact["step"] == JsonNull)
+            files[path]?.let { data ->
+                require(artifact.text("sha256") == sha(data) && artifact["bytes"] == JsonPrimitive(data.size))
+            }
             val dependencies = artifact.getValue("inputs").jsonArray.map { it.jsonPrimitive.content }
             require(dependencies == dependencies.distinct().sorted() && dependencies.all { it in byId })
         }
@@ -135,48 +156,34 @@ internal data class SameLinkSourceBinding(val case: String, val files: Map<Strin
 
     companion object {
         fun author(case: String): SameLinkSourceBinding {
-            val parent = Files.createDirectories(Path.of("build/tmp/same-link-fixtures")).toAbsolutePath()
-            val workspace = Files.createTempDirectory(parent, "source-")
-            val output = workspace.resolve("source")
-            val process = ProcessBuilder("python3.12", "-B", "-m", "same_link_source.fixture_source", case,
-                output.toString()).redirectErrorStream(true).redirectOutput(workspace.resolve("producer.log").toFile())
-            val root = Path.of("").toAbsolutePath()
-            process.environment()["PYTHONPATH"] = listOfNotNull(root.resolve("tests/oracle").toString(),
-                process.environment()["PYTHONPATH"]).joinToString(File.pathSeparator)
-            process.environment()["TMPDIR"] = parent.toString()
-            val child = process.start()
-            try {
-                if (!child.waitFor(30, TimeUnit.SECONDS)) {
-                    child.destroyForcibly()
-                    error("authored fixture production timed out")
-                }
-                require(child.exitValue() == 0) { Files.readString(workspace.resolve("producer.log")) }
-                val sourcePath = output.resolve("source/binding.json")
-                val sourceBytes = Files.readAllBytes(sourcePath)
-                val binding = row(sourceBytes)
-                require(compact(binding).contentEquals(sourceBytes))
-                val files = binding.rows("artifacts").associate { artifact ->
-                    val relative = artifact.text("path")
-                    require(relative.split('/').all { it.matches(Regex("[A-Za-z0-9._-]+")) && it !in listOf(".", "..") })
-                    val path = output.resolve(relative)
-                    require(Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) && path.toRealPath() == path)
-                    relative to Files.readAllBytes(path)
-                }
-                val oracle = SameLinkSourceFixture.oracleBytes(files.getValue("fixture/rich"),
-                    files.getValue("fixture/stripped"), case == "excluded", case == "target-excluded")
-                val path = "fixture/function-oracle.json"
-                val entry = sameLinkFileBinding(path, oracle) + mapOf(
-                    "id" to str("a/$path"), "role" to str("fixture-function-oracle"), "step" to JsonNull,
-                    "inputs" to arr(str("a/fixture/rich"), str("a/fixture/stripped"), str("a/source/image.json")),
-                )
-                val document = binding + mapOf("functionOracle" to str("a/$path"),
-                    "artifacts" to JsonArray((binding.rows("artifacts") + JsonObject(entry)).sortedBy { it.text("path") }))
-                return SameLinkSourceBinding(case, files + mapOf(path to oracle), JsonObject(document))
-            } finally {
-                Files.walk(workspace).use { paths ->
-                    paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
-                }
+            val envelope = sameLinkResource("source/$case.json")
+            val roles = sameLinkResource("source/producer-roles.json")
+            val blobs = sameLinkResource("source/material.json")
+            val files = envelope.getValue("files").jsonObject.mapValues { (_, hash) ->
+                sameLinkBlob(blobs, hash.jsonPrimitive.content)
+            }.toMutableMap()
+            for (role in listOf("image", "dwarf", "machine")) {
+                files["source/$role.json"] = compact(sameLinkResource("source/$case.$role.json"))
             }
+            val functions = envelope.getValue("functions").jsonObject
+            val evidencePath = "fixture/function-evidence.json"
+            val oraclePath = "fixture/function-oracle.json"
+            files[evidencePath] = compact(functions)
+            files[oraclePath] = SameLinkSourceFixture.oracleBytes(
+                files.getValue("fixture/rich"), files.getValue("fixture/stripped"), case, functions)
+            fun evidence(path: String, role: String, inputs: List<String>) =
+                JsonObject(sameLinkFileBinding(path, files.getValue(path)) + mapOf(
+                    "id" to str("a/$path"), "role" to str(role), "step" to JsonNull,
+                    "inputs" to JsonArray(inputs.sorted().map(::str))))
+            val entries = envelope.rows("artifacts") + roles.rows("artifacts") + listOf(
+                evidence(evidencePath, "inspection-evidence", listOf("a/fixture/rich", "a/source/image.json")),
+                evidence(oraclePath, "fixture-function-oracle",
+                    listOf("a/fixture/rich", "a/fixture/stripped", "a/$evidencePath", "a/source/image.json")),
+            )
+            val document = envelope - setOf("files", "functions", "reconstruction") + mapOf(
+                "functionOracle" to str("a/$oraclePath"), "identities" to roles.getValue("identities"),
+                "artifacts" to JsonArray(entries.sortedBy { it.text("path") }))
+            return SameLinkSourceBinding(case, files, JsonObject(document))
         }
     }
 }

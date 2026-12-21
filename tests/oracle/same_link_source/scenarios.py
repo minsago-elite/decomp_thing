@@ -30,5 +30,6 @@ SCENARIOS = {
 
 POSSIBLE = {
     "possible-complete": {},
-    "possible-gap": {"omit_listing_offsets": (0x84,)},
+    "possible-gap": {"split_contribution": True},
+    "possible-failed": {"failed_possible": True},
 }

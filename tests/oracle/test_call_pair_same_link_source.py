@@ -31,6 +31,8 @@ from oracle.call_pairs.same_link_source.reconstruction import reconstruct
 
 from tests.oracle.same_link_source.controls import typed_elf
 from tests.oracle.same_link_source import fixtures, harness
+from tests.oracle.same_link_source.fixture_decode import reconstruction as bounded_decoder
+from tests.oracle.same_link_source import fixture_source
 from tests.oracle.same_link_source.scenarios import POSSIBLE, SCENARIOS
 
 SUBJECT = ["fixture", "adjacent"]
@@ -97,6 +99,19 @@ class SameLinkSourceDwarfTest(unittest.TestCase):
         ])
         self.assertEqual([facts[row["id"]].target for row in rows], [0x160, 0x180])
 
+    def test_invalid_addrx_is_the_only_malformed_address_evidence(self):
+        files, _ = fixtures.build(**SCENARIOS["addrx-unresolved"])
+        rich = Elf.full(files["rich"], RICH)
+        address_table = rich.section_data(rich.named(b".debug_addr"))
+        self.assertEqual(int.from_bytes(address_table[:4], "little"), len(address_table) - 4)
+        self.assertEqual(address_table[4:8], bytes.fromhex("05000800"))
+        rows, _, _, gaps, errors, _ = inspect_dwarf(rich, b"A", [RICH], harness.REGISTRATION)
+        self.assertFalse(gaps or errors)
+        row, = rows
+        self.assertEqual(row["reasonCodes"], ["unsupported-form"])
+        self.assertEqual(row["parent"], ["dwarf", 1, "0x0", "0x14", 46])
+        self.assertEqual((row["return"]["raw"], row["return"]["decoded"]), ("09", None))
+
     def test_same_unit_reference_and_section_relative_reference(self):
         for form, value, origin, reasons, target in (
             ("ref4", 0x90, [], ["unsupported-form", "unsupported-origin"], None),
@@ -132,18 +147,60 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
         self.assertEqual(left, right)
         return left
 
+    def test_every_portable_source_and_recovery_input_regenerates_exactly(self):
+        expected = fixture_source.resources(check_gnu=True)
+        resource_root = fixture_source.ROOT
+        paths = {path.relative_to(resource_root).as_posix()
+                 for part in ("source", "recovery") for path in (resource_root / part).iterdir()}
+        self.assertEqual(paths, expected.keys())
+        self.assertLess(sum(len(data) for data in expected.values()), 600_000)
+        for name, data in expected.items():
+            with self.subTest(name=name):
+                path = resource_root / name
+                self.assertFalse(path.is_symlink())
+                self.assertEqual(path.read_bytes(), data)
+
+    def test_stale_function_evidence_fails_at_each_native_reader(self):
+        files, _ = fixtures.build(selected_geometry=True, **SCENARIOS["addrx-unresolved"])
+        claims = fixture_source.expected_functions("addrx-unresolved")
+        for mode in ("producer", "reconstruction"):
+            fixture_source.verify_functions(files["rich"], claims, mode)
+            for field, part, stale in (("die", 3, "0x10"), ("symbol", 2, 5)):
+                changed = deepcopy(claims)
+                changed["oa"][field][part] = stale
+                with self.subTest(mode=mode, field=field), self.assertRaisesRegex(EvidenceError, "stale fixture"):
+                    fixture_source.verify_functions(files["rich"], changed, mode)
+
+    def test_changed_active_helper_changes_both_reader_role_commitments(self):
+        from oracle.call_pairs.same_link_source.canonical import identity
+
+        path = Path.read_bytes
+
+        def changed(file):
+            data = path(file)
+            return data + b"\n# changed helper\n" if file.name == "canonical.py" else data
+
+        for mode in ("producer", "reconstruction"):
+            baseline = harness.role_graph(mode)
+            with patch.object(Path, "read_bytes", changed):
+                mutation = harness.role_graph(mode)
+            for role in ("dwarf", "machine", "producer", "elf"):
+                with self.subTest(mode=mode, role=role):
+                    self.assertNotEqual(identity(baseline.identities[role], baseline.artifacts),
+                                        identity(mutation.identities[role], mutation.artifacts))
+
     def assert_reader_fault(self, files, module, function, faulty, *, document):
-        expected = harness.run(files, "reconstruction")
-        self.assertEqual(expected, harness.run(files, "producer"))
+        expected = harness.normalized(harness.run(files, "reconstruction"))
+        self.assertEqual(expected, harness.normalized(harness.run(files, "producer")))
         with patch.object(module, function, side_effect=faulty):
-            producer = harness.run(files, "producer")
-            reconstruction = harness.run(files, "reconstruction")
+            producer = harness.normalized(harness.run(files, "producer"))
+            reconstruction = harness.normalized(harness.run(files, "reconstruction"))
         self.assertEqual(expected, reconstruction)
         self.assertNotEqual(producer[document], reconstruction[document])
         return producer, reconstruction
 
     def test_reader_fault_loses_the_specific_linked_interval(self):
-        files, _ = fixtures.build(possible=True, omit_listing_offsets=(0x84,))
+        files, _ = fixtures.build(possible=True, split_contribution=True)
         complement = machine_reader.complement
 
         def omit(start, end, claimed):
@@ -340,12 +397,16 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
     def test_target_arithmetic_underflow_retains_the_native_instruction(self):
         scratch = Path("build/tmp")
         scratch.mkdir(parents=True, exist_ok=True)
-        for engine, tool in (("gnu", "objdump"), ("nasm", "ndisasm")):
-            with self.subTest(engine=engine):
-                rows, failure = decode_prefix(tool, engine, 0, bytes.fromhex("e8faffffffc3"), scratch)
+        code = bytes.fromhex("e8faffffffc3")
+        independent, verify = bounded_decoder(None)
+        for decoder in (lambda: decode_prefix("objdump", "gnu", 0, code, scratch),
+                        lambda: independent("a/fixture/caller.o", 2, 0, code)):
+            with self.subTest(decoder=decoder):
+                rows, failure = decoder()
                 self.assertIsNone(failure)
                 self.assertEqual([(row.kind, row.target, row.issue) for row in rows],
                                  [("ordinary-direct-call", None, "arithmetic-overflow"), ("return", None, None)])
+        verify()
 
     def test_two_conflicting_singletons_stop_without_a_same_kind_edge(self):
         _, dwarf, _, edges, groups, dispositions = self.run_both({"sites": [
@@ -377,6 +438,29 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
         self.assertIn((span("linked-section", RICH, 3, 0x8b, 0xe0), "unclaimed-range"),
                       [(gap["range"], gap["reason"]) for gap in machine["gaps"]])
 
+        files, _ = fixtures.build()
+        original = Elf.full(files["rich"], RICH)
+        binary = fixtures.B.Elf(2)
+        binary.add(b".text", 1, 6, original.section_data(original.named(b".text")), addr=0x80, offset=0x80)
+        binary.add(b".fini", 1, 6, b"\xc3", addr=0x240, offset=0x240)
+        binary.phdr(1, 5, 0, 0, 0x241, 0x241)
+        files["rich"] = files["stripped"] = binary.build(entry=0x80)
+        first = harness.normalized(harness.run(files, "producer"))
+        second = harness.normalized(harness.run(files, "reconstruction"))
+        self.assertEqual(first, second)
+        padding = span("linked-load", RICH, 0, 0x200, 0x240)
+        matching = [row["reason"] for row in first[2]["gaps"] if row["range"] == padding]
+        self.assertEqual(matching, ["unclaimed-range"])
+
+    def test_unclassified_bytes_without_exact_authored_evidence_leave_a_failed_prefix(self):
+        files, _ = fixtures.build(possible=True, sites=[{"ret": 0x105, "origin": "B"}])
+        without_attestation = {name: data for name, data in files.items() if name != "unclassified.json"}
+        left = harness.normalized(harness.run(without_attestation, "producer"))
+        right = harness.normalized(harness.run(without_attestation, "reconstruction"))
+        self.assertEqual(left, right)
+        self.assertIsNone(left[2]["count"])
+        self.assertFalse(any(row["kind"] == "possible-transfer" for row in left[2]["records"]))
+
     def test_emitted_alignment_bytes_remain_in_both_coverage_views(self):
         _, _, machine, _, _, _ = self.run_both({"assembler_align": True})
         self.assertIn(span("object-section", "a/fixture/callees.o", 2, 0, 0x21), machine["coverage"])
@@ -402,14 +486,22 @@ class SameLinkSourceAuthoredTest(unittest.TestCase):
                 })
                 self.assertFalse(edges)
                 row, = (row for row in machine["records"] if row["instruction"]["offset"] == "0x105")
-                # UD2 is a known trap in both decoders. The separate algebra
-                # control in SameLinkSourceTest exercises a possible transfer.
-                self.assertEqual((row["kind"], row["return"]), ("other-transfer", None))
+                self.assertEqual((row["kind"], row["return"], row["target"]),
+                                 ("possible-transfer", None, None))
+                self.assertEqual(row["reasonCodes"], ["unsupported-encoding"])
+                self.assertEqual(len(bytes.fromhex(row["linkedBytes"])), 2)
+                self.assertEqual(affected(dispositions, row)["reasons"], ["unsupported-encoding"])
                 self.assertEqual(affected(dispositions, dwarf["records"][0])["reasons"],
-                                 ["coverage-gap" if case == "possible-gap" else "missing-machine-record"])
+                                 [{"possible-gap": "coverage-gap", "possible-failed": "dependency-unavailable"}
+                                  .get(case, "missing-machine-record")])
+                if case == "possible-failed":
+                    self.assertIsNone(machine["count"])
+                    self.assertTrue(machine["errors"])
                 if case == "possible-gap":
                     self.assertIn("gap-3b91cb7248cd593329ec8b3347da63177be2a3d3703903985ed437c455e84920",
                                   [row["id"] for row in machine["gaps"]])
+                    self.assertFalse(any(gap["range"]["axis"] == "object-section" and
+                                         gap["reason"] == "unlisted-range" for gap in machine["gaps"]))
 
 
 class SameLinkSourceGraphTest(unittest.TestCase):

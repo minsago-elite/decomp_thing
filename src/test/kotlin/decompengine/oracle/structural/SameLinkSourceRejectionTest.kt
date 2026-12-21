@@ -48,6 +48,42 @@ class SameLinkSourceRejectionTest {
     }
 
     @Test
+    fun prematureCombinedMaterialOpenFailsWithNominalHistoryIntact() {
+        val expected = join.expected("adjacent")
+        val nominal = join.events(expected)
+        var materialOpened = false
+        val error = assertFailsWith<IllegalArgumentException> {
+            join.run("adjacent", expected, nominal) { gate ->
+                gate.access("fixture-joiner", "open", "combined", expected.case,
+                    listOf(expected.source, expected.recovery), "first-combined-open-audit") {
+                    materialOpened = true
+                }
+            }
+        }
+        assertEquals("unauthorized-access", error.message)
+        assertFalse(materialOpened)
+    }
+
+    @Test
+    fun priorResealingCannotRunInsideAnOpenMaterialProvider() {
+        val expected = join.expected("adjacent")
+        var reopened = false
+        val error = assertFailsWith<IllegalArgumentException> {
+            join.run("adjacent", expected) { gate ->
+                gate.access("source-author", "open", "source", expected.case, listOf(expected.source),
+                    "source-material-audit") {
+                    gate.access("source-author", "seal", "source", expected.case, listOf(expected.source),
+                        "source-seal-audit") {}
+                    gate.access("source-author", "open", "source", expected.case, listOf(expected.source),
+                        "source-material-audit") { reopened = true }
+                }
+            }
+        }
+        assertEquals("unauthorized-access", error.message)
+        assertFalse(reopened)
+    }
+
+    @Test
     fun changedInputsBindingsCaseAndRehashedOutputAreRejected() {
         val case = join.material("adjacent")
         val expected = join.expected("adjacent")
@@ -88,9 +124,24 @@ class SameLinkSourceRejectionTest {
     }
 
     @Test
+    fun wrongOwnerWithOtherwiseResolvedTargetsFailsTheOriginalFunctionEvidence() {
+        val source = join.material("adjacent").source
+        val verified = source.functionEvidence
+        val altered = JsonObject(verified + ("oa" to JsonObject(verified.getValue("oa").jsonObject +
+            ("die" to verified.getValue("ob").jsonObject.getValue("die")))))
+        val substituted = source.copy(files = source.files + ("fixture/function-evidence.json" to compact(altered)))
+        SameLinkSourceFixture.withOracle(source.oracle) { oracle ->
+            val failure = assertFailsWith<IllegalArgumentException> {
+                SameLinkSourceProjection.verifyFunctionEvidence(substituted, oracle)
+            }
+            assertEquals("selected-binding-mismatch", failure.message)
+        }
+    }
+
+    @Test
     fun missingCensusProducesExternalStopWithoutSubstitutingAnEmptyCensus() {
-        val case = join.material("adjacent")
-        val expected = join.expected("adjacent")
+        val case = join.material("no-pair")
+        val expected = join.expected("no-pair")
         val missing = case.copy(source = case.source.copy(files = case.source.files - "source/machine.json"))
         val failure = assertFailsWith<IllegalArgumentException> { join.run(missing, expected) }
         assertEquals("dependency-unavailable", failure.message)
@@ -169,7 +220,7 @@ class SameLinkSourceRejectionTest {
 
     @Test
     fun bothConflictDirectionsAndFailedPrefixStopWithoutLedgerOutput() {
-        for (case in listOf("conflict-instruction", "conflict-return", "failed-after-second")) {
+        for (case in listOf("conflict-instruction", "conflict-return", "failed-after-second", "no-pair-failed")) {
             val source = join.material(case)
             val expected = join.expected(case)
             val reasons = expected.document.getValue("reasons").jsonArray

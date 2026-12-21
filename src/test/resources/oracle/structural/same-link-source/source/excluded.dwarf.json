@@ -1,0 +1,27 @@
+{
+  "count": 2,
+  "coverage": [
+    {"axis":"dwarf-section","end":"0xb1","file":"a/fixture/rich","section":1,"segment":null,"start":"0x0"}
+  ],
+  "errors": [],
+  "gaps": [],
+  "inputs": [
+    "a/fixture/rich",
+    "a/source/image.json"
+  ],
+  "policySha256": "47b9f6f1838dc0c42a9400d12ca63f8b979cb6c066b05fdb8d0b66fde497fddf",
+  "producerSha256": "16e35d475eefe42ac1f190dcb6dbb8fefd50a3a91a6cfb6602328b1e3b5f9008",
+  "provider": "call-pair-same-link-census-v1",
+  "readerSha256": "b0a54c93e9d3a03993b88edc2fb860badfd1c24a4f62ad82ecbc452e9043e196",
+  "records": [
+    {"ancestors":[["dwarf",1,"0x0","0xc",17]],"attributes":[{"code":125,"decoded":"0x105","decodedKind":"address","encodedForm":1,"form":1,"offset":"0x21","ordinal":0,"raw":"0501000000000000"},{"code":127,"decoded":["dwarf",1,"0x80","0x90",46],"decodedKind":"reference","encodedForm":16,"form":16,"offset":"0x29","ordinal":1,"raw":"90000000"}],"children":[],"id":"records/5fed1389b68c7749d2bfb76a389186e8e35ff577540b67fc0d5088a0813e57f4","instruction":null,"locator":["dwarf",1,"0x0","0x20",72],"origins":[["dwarf",1,"0x80","0x90",46]],"parent":["dwarf",1,"0x0","0x10",46],"reasonCodes":[],"return":{"code":125,"decoded":"0x105","decodedKind":"address","encodedForm":1,"form":1,"offset":"0x21","ordinal":0,"raw":"0501000000000000"}},
+    {"ancestors":[["dwarf",1,"0x0","0xc",17]],"attributes":[{"code":125,"decoded":"0x10a","decodedKind":"address","encodedForm":1,"form":1,"offset":"0x31","ordinal":0,"raw":"0a01000000000000"},{"code":127,"decoded":["dwarf",1,"0x80","0xa0",46],"decodedKind":"reference","encodedForm":16,"form":16,"offset":"0x39","ordinal":1,"raw":"a0000000"}],"children":[],"id":"records/a2c1ac196c24c2efd5a18294a2f79e6c7f1a787ec7f4ec82a638e4c4b650bb68","instruction":null,"locator":["dwarf",1,"0x0","0x30",72],"origins":[["dwarf",1,"0x80","0xa0",46]],"parent":["dwarf",1,"0x0","0x10",46],"reasonCodes":[],"return":{"code":125,"decoded":"0x10a","decodedKind":"address","encodedForm":1,"form":1,"offset":"0x31","ordinal":0,"raw":"0a01000000000000"}}
+  ],
+  "role": "dwarf",
+  "schemaVersion": 1,
+  "status": "complete",
+  "subject": [
+    "fixture",
+    "excluded"
+  ]
+}

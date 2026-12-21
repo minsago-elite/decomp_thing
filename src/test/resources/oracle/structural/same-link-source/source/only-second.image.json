@@ -1,0 +1,40 @@
+{
+  "elfType": "ET_EXEC",
+  "finalRelocations": [],
+  "imageBase": "0x0",
+  "loadBias": "0x0",
+  "placements": [
+    {"inputSection":2,"mapLine":15,"object":"a/fixture/callees.o","outputSection":3,"size":"0x21","start":"0x160"},
+    {"inputSection":2,"mapLine":14,"object":"a/fixture/caller.o","outputSection":3,"size":"0x8b","start":"0x80"}
+  ],
+  "provider": "call-pair-same-link-image-v1",
+  "rich": "a/fixture/rich",
+  "richHeaders": [
+    {"alignment":"0x1","fileOffset":"0x0","fileSha256":"16b3522f3de2bbcd6a0c7a9bd682b19ff8e388ac6799da6acfcec4129ab6bfef","fileSize":"0x80","flags":4,"index":0,"memSize":"0x80","paddr":"0x0","type":1,"vaddr":"0x0"},
+    {"alignment":"0x1","fileOffset":"0x180","fileSha256":"c0df68d1a1767e092455c5cea1bf63e5e009776eb4a907e9b7ec88cd48a737b6","fileSize":"0x180","flags":5,"index":1,"memSize":"0x180","paddr":"0x80","type":1,"vaddr":"0x80"}
+  ],
+  "schemaVersion": 1,
+  "sections": [
+    {"file":"a/fixture/callees.o","fileOffset":"0x40","flags":"0x0","index":1,"name":"2e737472746162","sha256":"976e4634ccf51f331aa0107271db91554ccc5a2adb0e05217b546a85f0374de7","size":"0x5","type":3,"vaddr":"0x0"},
+    {"file":"a/fixture/callees.o","fileOffset":"0x50","flags":"0x6","index":2,"name":"2e74657874","sha256":"64afc2be6ef01e5410ba4e8693d6f860c19792e23a325d41953b2d65b3138587","size":"0x21","type":1,"vaddr":"0x0"},
+    {"file":"a/fixture/callees.o","fileOffset":"0x78","flags":"0x0","index":3,"name":"2e73796d746162","sha256":"eb98d7436b27964ea419732b2bef0df9ea69f34d47b794bf0342fea806506030","size":"0x48","type":2,"vaddr":"0x0"},
+    {"file":"a/fixture/callees.o","fileOffset":"0xc0","flags":"0x0","index":4,"name":"2e7368737472746162","sha256":"b80082c1b0d8be2f496294755d816d1ec08ad30a880e346598111960f7f26f99","size":"0x21","type":3,"vaddr":"0x0"},
+    {"file":"a/fixture/caller.o","fileOffset":"0x40","flags":"0x0","index":1,"name":"2e737472746162","sha256":"821990b65cd908d5eeaaae36b386e53cb6e014881356d04e6243e55b34b7bfbc","size":"0x7","type":3,"vaddr":"0x0"},
+    {"file":"a/fixture/caller.o","fileOffset":"0x50","flags":"0x6","index":2,"name":"2e74657874","sha256":"dff112d5c594796a7fd7be524c5ad4c71492f6ddddc609ff52d1c07a3931e401","size":"0x8b","type":1,"vaddr":"0x0"},
+    {"file":"a/fixture/caller.o","fileOffset":"0xe0","flags":"0x40","index":3,"name":"2e72656c612e74657874","sha256":"91796d1eeb505dd649893f40f6832c2b8b00c505729de0c5f7b444a6d73838f0","size":"0x30","type":4,"vaddr":"0x0"},
+    {"file":"a/fixture/caller.o","fileOffset":"0x110","flags":"0x0","index":4,"name":"2e73796d746162","sha256":"6145f1e05377bb9a45f1571d3aa45f5d1a8104dfe8ab77538abee0c41e30cc3a","size":"0x60","type":2,"vaddr":"0x0"},
+    {"file":"a/fixture/caller.o","fileOffset":"0x170","flags":"0x0","index":5,"name":"2e7368737472746162","sha256":"4bdec1fa28c0125b6bd6d9c0b892c3b1e35439d646d31287b4a31ac81458cdfc","size":"0x2c","type":3,"vaddr":"0x0"},
+    {"file":"a/fixture/rich","fileOffset":"0x180","flags":"0x6","index":3,"name":"2e74657874","sha256":"c0df68d1a1767e092455c5cea1bf63e5e009776eb4a907e9b7ec88cd48a737b6","size":"0x180","type":1,"vaddr":"0x80"},
+    {"file":"a/fixture/stripped","fileOffset":"0x180","flags":"0x6","index":1,"name":"2e74657874","sha256":"c0df68d1a1767e092455c5cea1bf63e5e009776eb4a907e9b7ec88cd48a737b6","size":"0x180","type":1,"vaddr":"0x80"}
+  ],
+  "stripped": "a/fixture/stripped",
+  "strippedHeaders": [
+    {"alignment":"0x1","fileOffset":"0x0","fileSha256":"9efcb8e71de1417218644e7efda8af16dc0ba1f6c1be78d10a8accd68a5018a5","fileSize":"0x80","flags":4,"index":0,"memSize":"0x80","paddr":"0x0","type":1,"vaddr":"0x0"},
+    {"alignment":"0x1","fileOffset":"0x180","fileSha256":"c0df68d1a1767e092455c5cea1bf63e5e009776eb4a907e9b7ec88cd48a737b6","fileSize":"0x180","flags":5,"index":1,"memSize":"0x180","paddr":"0x80","type":1,"vaddr":"0x80"}
+  ],
+  "subject": [
+    "fixture",
+    "only-second"
+  ],
+  "unboundedRelocations": []
+}

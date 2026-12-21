@@ -290,7 +290,9 @@ def _run_cell(context, values, evidence, cell, mode, binary, engine, scratch):
         listings[name] = machine_reader.listing_rows(projected[name], listing, assembly)
         text_access[name] = access
     machine_places = machine_reader.contributions(projected, map_bytes)
-    machine_result = machine_reader.inspect(projected, machine_places, listings, decoder, named, machine_inputs)
+    machine_result = machine_reader.inspect(projected, machine_places, listings,
+                                            lambda _file, _section, start, data: decoder(start, data),
+                                            named, machine_inputs)
     machine = census(subject, "machine", identity(graph.identities["machine"], graph.artifacts), producer,
                      POLICY, machine_inputs, machine_result.rows, machine_result.coverage, machine_result.gaps,
                      machine_result.errors)

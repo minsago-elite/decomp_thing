@@ -168,6 +168,8 @@ def object_record(images, symbols, object_reloc, final_reloc, unbounded, cell,
     owner = linked_owner if object_owner and linked_owner and (
         object_owner.address + place.start, object_owner.name, object_owner.size
     ) == (linked_owner.address, linked_owner.name, linked_owner.size) else None
+    if kind == "possible-transfer" and mapping_ok:
+        owner = linked_owner
     issues = {row.issue for row in (object_row, linked_row) if row is not None and row.issue}
     if max(len(object_owners), len(linked_owners)) > 1:
         issues.add("ambiguous-owner")
@@ -453,7 +455,8 @@ def inspect(images, placements, listings, decoder, named, evidence):
     def read(obj, section, start, end, axis):
         origin = section.address if axis == "linked-section" else 0
         try:
-            instructions, reason = decoder(origin + start, obj.read(section.offset + start, end - start))
+            instructions, reason = decoder(obj.file, section.index, origin + start,
+                                           obj.read(section.offset + start, end - start))
         except (OSError, SubprocessError, ValueError) as exc:
             instructions = []
             reason = "unauthorized-access" if str(exc) == "unauthorized-access" else "inspection-failed"

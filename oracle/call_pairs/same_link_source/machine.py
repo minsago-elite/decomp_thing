@@ -183,9 +183,10 @@ def _record(images, symbols, object_reloc, final_reloc, unbounded, cell,
     vl = _owners(symbols["rich"], linked_section.index, linked_row.address, linked_row.end) if linked_row else []
     lo = _whole(vl, linked_row.address, linked_row.end) if linked_row else None
     linked_valid = linked_row is not None and _same_owner(oo, lo, place)
+    linked_owner_proved = linked_valid or kind == "possible-transfer" and mapping_ok and _global(lo)
     if len(vo) > 1 or len(vl) > 1:
         reasons.add("ambiguous-owner")
-    elif not linked_valid:
+    elif not linked_owner_proved:
         reasons.add("unowned")
     elif lo.name != named:
         reasons.add("outside-named-caller")
@@ -279,7 +280,7 @@ def _record(images, symbols, object_reloc, final_reloc, unbounded, cell,
         "relocations": sorted(obj_rels + final_rels, key=relocation_key),
         "unboundedRelocations": sorted(unknown, key=relocation_key), "reasonCodes": sorted(reasons),
     }
-    key = (lo.table, lo.index) if linked_valid else None
+    key = (lo.table, lo.index) if linked_owner_proved else None
     return result, Facts(key, lo.reference(rich.file) if key else None, target,
                          bool(key and lo.name == named), (lo.address, lo.address + lo.size) if key else None,
                          tuple(evidence))
@@ -416,7 +417,7 @@ def inspect(images, placements, listings, decoder, named, evidence):
         interval = span(axis, elf.file, section.index, lower, upper)
         try:
             code = elf.read(section.offset + lower, upper - lower)
-            rows, failure = decoder(address + lower, code)
+            rows, failure = decoder(elf.file, section.index, address + lower, code)
         except (OSError, subprocess.SubprocessError, ValueError) as error:
             rows = []
             failure = "unauthorized-access" if str(error) == "unauthorized-access" else "inspection-failed"
